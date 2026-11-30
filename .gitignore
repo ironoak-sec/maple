@@ -1,0 +1,5 @@
+/target
+Cargo.lock
+*.sarif
+*.tmp
+.DS_Store
