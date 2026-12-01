@@ -6,8 +6,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-/// Current Maple assembly runtime ABI version (v2: 256-bit CharSet128 + Typestate VM).
-pub const MAPLE_ABI_VERSION: u32 = 2;
+/// Current Maple assembly runtime ABI version (v3: 256-bit CharSet128 + Inter-Procedural Typestate + Hardware Int/Bounds Check VM).
+pub const MAPLE_ABI_VERSION: u32 = 3;
 
 /// Sentinel indicating no outgoing CFG edge or no origin instruction.
 pub const MAPLE_NO_BLOCK: u32 = u32::MAX;
@@ -84,6 +84,12 @@ pub const TS_FREED: u64 = 1 << 41;
 pub const TS_TLS_INSECURE: u64 = 1 << 42;
 pub const TS_URL_VALIDATED: u64 = 1 << 43;
 pub const TS_DESER_UNSAFE: u64 = 1 << 44;
+/// Fixed-size stack/static buffer typestate bit (e.g., `char buf[N]`).
+pub const TS_FIXED_BUF: u64 = 1 << 45;
+/// Memory out-of-bounds / integer-bounds hazard bit (cleared by bounds guards).
+pub const HAZ_MEM_OOB: u64 = 1 << 46;
+/// Heap-allocated object typestate bit (e.g., `malloc`/`calloc`/`new`, cleared on `free`).
+pub const TS_ALLOCATED: u64 = 1 << 47;
 pub const ALL_TYPESTATE_BITS: u64 = 0x000F_FFF0_0000_0000;
 
 /// Bits 56..63 in `taint`: parameter provenance tags (bit `56 + p` set when value derives from param `p`).
@@ -354,15 +360,27 @@ pub const OP_CHARSET_GUARD: u8 = 17;
 /// (in final pass), emitting `MapleHit` with `rule_id = dst`.
 pub const OP_CHARSET_SINK: u8 = 18;
 /// Unified Typestate machine instruction:
-/// - `aux = 0` (`TS_OP_SET`): `out[dst].taint |= imm`
+/// - `aux = 0` (`TS_OP_SET`): `out[dst].taint |= imm` (+ records `param_typestate_out` on `out_summary`)
 /// - `aux = 1` (`TS_OP_CLEAR`): `out[dst].taint &= !imm`
 /// - `aux = 2` (`TS_OP_CHECK`): in final pass, if `(out[src1].taint & imm) != 0` emit `MapleHit` (`rule_id = dst`)
 pub const OP_TYPESTATE: u8 = 19;
+/// Hardware integer & buffer bounds check instruction (final pass only):
+/// - `aux = 0` (`INT_CHECK_NONZERO`): fire if `src1` is `CONST_INT` and `== 0` (div/mod by zero)
+/// - `aux = 1` (`INT_CHECK_IN_BOUNDS`): when `src2` is `CONST_INT` with `cap > 0`, fire if `src1` is
+///   const OOB (`v1 < 0 || v1 >= cap`) or tainted dynamic (`(taint & ALL_SOURCE_BITS) != 0 && (imm == 0 || (taint & imm) != 0)`)
+/// - `aux = 2` (`INT_CHECK_SIZE_LE`): when `src2` is `CONST_INT` with `cap > 0`, fire if `src1` is
+///   const OOB (`v1 < 0 || v1 > cap`) or tainted dynamic (`(taint & ALL_SOURCE_BITS) != 0 && (imm == 0 || (taint & imm) != 0)`)
+pub const OP_INT_CHECK: u8 = 20;
 
 // Sub-opcodes for `OP_TYPESTATE` (`aux` field)
 pub const TS_OP_SET: u8 = 0;
 pub const TS_OP_CLEAR: u8 = 1;
 pub const TS_OP_CHECK: u8 = 2;
+
+// Sub-opcodes for `OP_INT_CHECK` (`aux` field)
+pub const INT_CHECK_NONZERO: u8 = 0;
+pub const INT_CHECK_IN_BOUNDS: u8 = 1;
+pub const INT_CHECK_SIZE_LE: u8 = 2;
 
 // Sub-opcodes for `OP_CONST_BINOP` (`aux` field)
 pub const BIN_ADD: u8 = 0;
@@ -388,7 +406,7 @@ pub const SUMMARY_RETURNS_CONST: u32 = 1 << 1;
 pub const NEEDLE_CASE_INSENSITIVE: u16 = 1 << 0;
 
 // -----------------------------------------------------------------------------
-// Exact C-ABI Struct Definitions (v2)
+// Exact C-ABI Struct Definitions (v3)
 // -----------------------------------------------------------------------------
 
 /// 256-bit dual-SIMD abstract state for one SSA/local variable:
@@ -461,7 +479,7 @@ pub struct MapleHit {
     pub charset_hi: u64,
 }
 
-/// Compact 320-byte algebraic Kleene bit-matrix + CharSet128 summary for one function.
+/// Compact 384-byte algebraic Kleene bit-matrix + CharSet128 + Inter-Procedural Typestate summary for one function.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapleFuncSummary {
@@ -474,6 +492,9 @@ pub struct MapleFuncSummary {
     pub flags: u32,
     pub num_params: u32,
     pub param_charset_out: [MapleCharSet128; MAPLE_MAX_PARAMS],
+    /// Typestate bits (`ALL_TYPESTATE_BITS`) acquired by each parameter during callee execution
+    /// (e.g., `TS_FREED` set by a helper wrapper like `free_helper(p)`), propagated back to caller args.
+    pub param_typestate_out: [u64; MAPLE_MAX_PARAMS],
 }
 
 impl Default for MapleFuncSummary {
@@ -488,6 +509,7 @@ impl Default for MapleFuncSummary {
             flags: 0,
             num_params: 0,
             param_charset_out: [MapleCharSet128::EMPTY; MAPLE_MAX_PARAMS],
+            param_typestate_out: [0; MAPLE_MAX_PARAMS],
         }
     }
 }
@@ -517,7 +539,7 @@ impl Default for MapleSummaryEdge {
     }
 }
 
-/// Caller-supplied execution context for `maple_solve_cfg` (exact 144-byte C-ABI v2).
+/// Caller-supplied execution context for `maple_solve_cfg` (exact 144-byte C-ABI v3).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct MapleSolveCtx {

@@ -291,6 +291,18 @@ pub fn compile_regex_charset(pattern: &str) -> Option<MapleCharSet128> {
     Some(acc)
 }
 
+/// Returns `true` if the byte at `idx` in `bytes` is preceded by an odd number of `\` bytes.
+#[inline]
+fn is_escaped_at(bytes: &[u8], idx: usize) -> bool {
+    let mut bs = 0usize;
+    let mut k = idx;
+    while k > 0 && bytes[k - 1] == b'\\' {
+        bs += 1;
+        k -= 1;
+    }
+    (bs & 1) == 1
+}
+
 /// Compiles a regex pattern with explicit start/end anchoring requirements.
 ///
 /// - For `re.fullmatch` / `String.matches`: `(false, false)` (implicitly full-string).
@@ -319,9 +331,9 @@ pub fn compile_anchored_regex_charset(
         break;
     }
     let has_start = start_check.starts_with('^') || start_check.starts_with("\\A");
-    let has_end = (body.ends_with('$') && !body.ends_with("\\$"))
-        || body.ends_with("\\z")
-        || body.ends_with("\\Z");
+    let b = body.as_bytes();
+    let has_end = (!b.is_empty() && b[b.len() - 1] == b'$' && !is_escaped_at(b, b.len() - 1))
+        || (b.len() >= 2 && matches!(b[b.len() - 1], b'z' | b'Z') && is_escaped_at(b, b.len() - 1));
 
     if (require_start && !has_start) || (require_end && !has_end) {
         return None;
@@ -594,6 +606,47 @@ fn parse_posix_class(bytes: &[u8], pos: usize) -> Option<(MapleCharSet128, usize
         _ => return None,
     };
     Some((cs, pos + end + 2))
+}
+
+/// Unescapes a string literal's inner content for downstream regex or pattern compilation.
+///
+/// - When `is_raw_literal` is `true` (e.g., Python `r"..."`/`r'...'`, Rust `r#"..."#`,
+///   Go backtick `` `...` ``, C# `@"..."`, JS/Ruby `/.../` regex literals), returns `raw`
+///   unchanged.
+/// - When `is_raw_literal` is `false` (normal double/single-quoted string literals across
+///   Python, Java, Go, C/C++, JS/TS, Kotlin, Swift, PHP, Ruby), unescapes standard string
+///   escapes (`\\` -> `\`, `\"` -> `"`, `\'` -> `'`, `\n` -> newline, `\r` -> CR, `\t` -> tab)
+///   while preserving unknown `\X` escapes verbatim so regex escapes like `\.`, `\d`, `\w`,
+///   `\-`, `\s`, `\A`, `\z`, and `\Z` survive intact.
+pub fn unescape_string_literal(raw: &str, is_raw_literal: bool) -> String {
+    if is_raw_literal {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                match next {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    '\'' => out.push('\''),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            } else {
+                out.push('\\');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Unescapes standard string-literal escape sequences (`\r`, `\n`, `\t`, `\\`, `\'`, `\"`).
@@ -941,4 +994,115 @@ pub fn hazards_cleared_by_charset(cs: MapleCharSet128) -> u64 {
     }
 
     cleared
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unescape_string_literal_preserves_raw_literals() {
+        let raw_pat = r"^(api\.prod\.internal|cdn\.pycdn\.io)$";
+        assert_eq!(unescape_string_literal(raw_pat, true), raw_pat);
+        let raw_cls = r"^[a-zA-Z0-9 _.#%\-]+$";
+        assert_eq!(unescape_string_literal(raw_cls, true), raw_cls);
+        let ruby_pat = r"/\A[a-z0-9_]+\z/i";
+        assert_eq!(unescape_string_literal(ruby_pat, true), ruby_pat);
+    }
+
+    #[test]
+    fn unescape_string_literal_unescapes_standard_escapes_and_preserves_regex_escapes() {
+        // Java/Go/C/JS double-quoted string with doubled backslashes for regex escapes
+        assert_eq!(
+            unescape_string_literal(r"^(api\\.prod\\.internal|cdn\\.pycdn\\.io)$", false),
+            r"^(api\.prod\.internal|cdn\.pycdn\.io)$"
+        );
+        assert_eq!(
+            unescape_string_literal(r"^[a-zA-Z0-9 _.#%\\-]+$", false),
+            r"^[a-zA-Z0-9 _.#%\-]+$"
+        );
+        assert_eq!(
+            unescape_string_literal(r"\\A\\d+\\w*\\s*\\z", false),
+            r"\A\d+\w*\s*\z"
+        );
+        // Single-backslash unknown escapes survive untouched (e.g. Python non-raw "\d+\.txt")
+        assert_eq!(
+            unescape_string_literal(r"^\d+\.[a-z\-]+$", false),
+            r"^\d+\.[a-z\-]+$"
+        );
+        // Standard string escapes are decoded
+        assert_eq!(
+            unescape_string_literal(r#"a\"b\'c\nd\re\tf\\"#, false),
+            "a\"b'c\nd\re\tf\\"
+        );
+    }
+
+    #[test]
+    fn escaped_dot_host_allowlist_compiles_without_wildcard_abort() {
+        let pat = unescape_string_literal(r"^(api\\.prod\\.internal|cdn\\.pycdn\\.io)$", false);
+        let cs = compile_anchored_regex_charset(&pat, true, true)
+            .expect("host allowlist with escaped dots must compile");
+        assert!(cs.contains_byte(b'.'));
+        assert!(cs.contains_byte(b'a'));
+        assert!(cs.contains_byte(b'p'));
+        assert!(!cs.contains_byte(b'\\'));
+        assert!(!cs.contains_byte(b'/'));
+        assert!(!cs.contains_byte(b':'));
+        assert!(!cs.contains_byte(b'<'));
+        assert!(!cs.contains_byte(b'\''));
+        // Unescaped wildcard dot MUST still conservatively return None
+        assert!(compile_anchored_regex_charset("^(api.prod.internal)$", true, true).is_none());
+    }
+
+    #[test]
+    fn escaped_hyphen_in_char_class_does_not_add_backslash() {
+        let raw_pat = r"^[a-zA-Z0-9 _.#%\-]+$";
+        let cs_raw = compile_anchored_regex_charset(raw_pat, true, true)
+            .expect("raw regex with escaped hyphen must compile");
+        assert!(cs_raw.contains_byte(b'-'));
+        assert!(cs_raw.contains_byte(b' '));
+        assert!(cs_raw.contains_byte(b'.'));
+        assert!(!cs_raw.contains_byte(b'\\'));
+        assert!(!cs_raw.contains_byte(b'\''));
+        assert!(!cs_raw.contains_byte(b';'));
+
+        let java_pat = unescape_string_literal(r"^[a-zA-Z0-9 _.#%\\-]+$", false);
+        let cs_java = compile_anchored_regex_charset(&java_pat, true, true)
+            .expect("unescaped Java regex with escaped hyphen must compile");
+        assert_eq!(cs_java, cs_raw);
+        assert!(!cs_java.contains_byte(b'\\'));
+        let cleared = hazards_cleared_by_charset(cs_java);
+        assert_ne!(cleared & HAZ_SQLI, 0);
+        assert_ne!(cleared & HAZ_CMDI, 0);
+        assert_ne!(cleared & HAZ_XSS, 0);
+        assert_ne!(cleared & HAZ_PATH, 0);
+        assert_ne!(cleared & HAZ_LDAPI, 0);
+    }
+
+    #[test]
+    fn ruby_python_java_start_end_anchors_az() {
+        let pat_z = unescape_string_literal(r"\\A[a-z0-9_-]+\\z", false);
+        let cs_z = compile_anchored_regex_charset(&pat_z, true, true)
+            .expect("\\A...\\z must satisfy start and end anchoring");
+        assert!(cs_z.contains_byte(b'a'));
+        assert!(cs_z.contains_byte(b'0'));
+        assert!(cs_z.contains_byte(b'_'));
+        assert!(cs_z.contains_byte(b'-'));
+        assert!(!cs_z.contains_byte(b'A'));
+        assert!(!cs_z.contains_byte(b'\\'));
+
+        let pat_upper_z = r"/\A[a-z0-9]+\Z/i";
+        let cs_upper_z = compile_anchored_regex_charset(pat_upper_z, true, true)
+            .expect("/\\A...\\Z/i must satisfy anchoring and case folding");
+        assert!(cs_upper_z.contains_byte(b'A'));
+        assert!(cs_upper_z.contains_byte(b'z'));
+        assert!(!cs_upper_z.contains_byte(b'/'));
+
+        // Unanchored must fail when require_start / require_end are true
+        assert!(compile_anchored_regex_charset(r"[a-z]+", true, true).is_none());
+        // Escaped `\$` is NOT an end anchor
+        assert!(compile_anchored_regex_charset(r"^[a-z]+\$", true, true).is_none());
+        // Escaped `\\` before `$` IS a valid end anchor
+        assert!(compile_anchored_regex_charset(r"^[a-z]+\\$", true, true).is_some());
+    }
 }

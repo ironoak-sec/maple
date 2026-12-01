@@ -1,10 +1,10 @@
-# Maple Assembly Runtime ABI (`MAPLE_ABI_VERSION = 2`)
+# Maple Assembly Runtime ABI (`MAPLE_ABI_VERSION = 3`)
 
-Maple ABI v2 implements the **256-bit 3-Plane Abstract Virtual Machine** in hand-written AArch64 NEON (`crates/maple-runtime/asm/aarch64.S`) and x86_64 SSE2 (`crates/maple-runtime/asm/x86_64.S`):
+Maple ABI v3 implements the **256-bit 3-Plane Abstract Virtual Machine** with **Inter-Procedural Assembly Typestate (`param_typestate_out`)** and **Hardware Integer/Bounds Verification (`OP_INT_CHECK`)** in hand-written AArch64 NEON (`crates/maple-runtime/asm/aarch64.S`) and x86_64 SSE2 (`crates/maple-runtime/asm/x86_64.S`):
 
 - **Plane 1 (`MapleCharSet128`, 128 bits):** Exact attacker-controllable ASCII character set (`0x00..=0x7F`, 1 bit per byte) operated on natively in NEON `q` / SSE2 `xmm` registers. Compiles arbitrary regex whitelists, character replacements, encoders, and custom user sanitizers into single-cycle SIMD bitwise intersections, and intersects against Ironoak secondary-AST required metacharacter masks at sinks.
-- **Plane 2 (`val: i64`, 64 bits):** Micro-symbolic constant integer / string-hash lane enabling constant folding, dead-branch pruning (`OP_BRANCH_CONST`), and key-sensitive container slots.
-- **Plane 3 (`taint: u64`, 64 bits):** Source provenance (`0..16`), hazard bitmasks (`16..36`), unified object typestate (`36..52`), and parameter tags (`56..64`).
+- **Plane 2 (`val: i64`, 64 bits):** Micro-symbolic constant integer / string-hash lane enabling constant folding, dead-branch pruning (`OP_BRANCH_CONST`), key-sensitive container slots, and hardware integer/bounds checking (`OP_INT_CHECK`).
+- **Plane 3 (`taint: u64`, 64 bits):** Source provenance (`0..16`), hazard bitmasks (`16..36`), unified object typestate (`36..52`, including `TS_FIXED_BUF` bit 45, `HAZ_MEM_OOB` bit 46, `TS_ALLOCATED` bit 47), and parameter tags (`56..64`).
 
 ## Hard Invariants
 
@@ -13,7 +13,7 @@ Maple ABI v2 implements the **256-bit 3-Plane Abstract Virtual Machine** in hand
 3. **Architecture Parity:** AArch64 (Mach-O & ELF) and x86_64 (SysV Mach-O/ELF + Win64 COFF thunks) maintain bit-for-bit parity verified by differential oracle fuzzing. Both Linux ELF `.S` files emit `.section .note.GNU-stack,"",@progbits`.
 4. **`#![forbid(unsafe_code)]` Outside `maple-runtime`.**
 
-## Struct Sizes & Field Offsets (`MAPLE_ABI_VERSION = 2`)
+## Struct Sizes & Field Offsets (`MAPLE_ABI_VERSION = 3`)
 
 | Struct | Size | Align | Key Offsets |
 | :--- | :---: | :---: | :--- |
@@ -23,13 +23,13 @@ Maple ABI v2 implements the **256-bit 3-Plane Abstract Virtual Machine** in hand
 | `MapleBlock` | 16 B | 4 B | `inst_start @ 0`, `inst_len @ 4`, `succ_true @ 8`, `succ_false @ 12` |
 | `MapleKeyEntry` | 40 B | 8 B | `obj_id @ 0`, `occupied @ 4`, `key_hash @ 8`, `taint @ 16`, `charset_lo @ 24`, `charset_hi @ 32` |
 | `MapleHit` | 48 B | 8 B | `rule_id @ 0`, `inst_idx @ 4`, `var_id @ 8`, `origin_inst @ 12`, `taint_mask @ 16`, `sink_mask @ 24`, `charset_lo @ 32`, `charset_hi @ 40` |
-| `MapleFuncSummary` | 320 B | 16 B | `param_to_ret @ 0`, `param_to_sink @ 64`, `sink_rule_id @ 128`, `ret_sources @ 160`, `guard_clear_mask @ 168`, `param_to_receiver @ 176`, `flags @ 184`, `num_params @ 188`, `param_charset_out @ 192` |
+| `MapleFuncSummary` | 384 B | 16 B | `param_to_ret @ 0`, `param_to_sink @ 64`, `sink_rule_id @ 128`, `ret_sources @ 160`, `guard_clear_mask @ 168`, `param_to_receiver @ 176`, `flags @ 184`, `num_params @ 188`, `param_charset_out @ 192`, `param_typestate_out @ 320` |
 | `MapleSummaryEdge` | 32 B | 8 B | `caller_idx @ 0`, `callee_idx @ 4`, `arg_param_map @ 8`, `ret_reaches_caller_ret @ 16`, `arg_sanitize_mask @ 24` |
 | `MapleSolveCtx` | 144 B | 8 B | `abi_version @ 0`, `num_blocks @ 4`, `num_vars @ 8`, `num_insts @ 12`, `blocks @ 16`, `insts @ 24`, `summaries @ 32`, `num_summaries @ 40`, `max_iters @ 44`, `in_states @ 48`, `out_states @ 56`, `origins @ 64`, `block_reach @ 72`, `key_table @ 80`, `key_cap @ 88`, `hit_cap @ 92`, `hits @ 96`, `hit_count @ 104`, `iters_run @ 108`, `out_summary @ 112`, `charset_masks @ 120`, `num_charset_masks @ 128`, `pad_v2 @ 132`, `reserved @ 136` |
 | `MapleNeedle` | 16 B | 4 B | `bytes @ 0`, `len @ 8`, `bit_index @ 9`, `flags @ 10` |
 | `MapleMnetView` | 48 B | 8 B | `w1 @ 0`, `b1 @ 8`, `w2 @ 16`, `b2 @ 24`, `input_dim @ 32`, `hidden_dim @ 36`, `num_classes @ 40`, `shift1 @ 44` |
 
-## Canonical `MapleInst` Operand Layouts (20 Opcodes)
+## Canonical `MapleInst` Operand Layouts (21 Opcodes)
 
 | Opcode | Value | `aux` | `dst` | `src1` | `src2` | `imm` | Semantics |
 | :--- | :---: | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -45,11 +45,12 @@ Maple ABI v2 implements the **256-bit 3-Plane Abstract Virtual Machine** in hand
 | `OP_STORE_KEY` | 9 | `1=static, 0=dyn` | `obj` | `key_var` (dyn) | `val_var` | `key_hash` (static) | Monotonic join (`\|=`) of `taint` and `charset` into `(obj, key_hash)` slot |
 | `OP_LOAD_KEY` | 10 | `1=static, 0=dyn` | `dst` | `obj` | `key_var` (dyn) | `key_hash` (static) | Load `(obj, key_hash)` `taint` + `charset` or conservative `out[obj]` |
 | `OP_SINK` | 11 | `0` | `rule_id` | `var` | `0` | `sink_mask` | Emit `MapleHit` (including `charset`) + update `param_to_sink` if `(taint & imm) != 0` |
-| `OP_CALL_SUMMARY` | 12 | `0` | `ret_var` | `recv_var` (`0xFFFF`=none) | `0` | `summary_idx` | Apply `summaries[imm]` across `arg_slots[0..8]` including `param_charset_out` SIMD intersection |
-| `OP_ARG` | 13 | `arg_idx (0..7)` | `0` | `var` | `0` | `0` | Stage full 32-byte `arg_slots[aux] = out[src1]` |
+| `OP_CALL_SUMMARY` | 12 | `0` | `ret_var` | `recv_var` (`0xFFFF`=none) | `0` | `summary_idx` | Apply `summaries[imm]` across `arg_slots[0..8]` (preserving `ALL_SOURCE_BITS \| PARAM_TAG_MASK` on return/receiver flows whenever `contrib != 0`), `param_charset_out` SIMD intersection, and `param_typestate_out` back-propagation to caller arg vars |
+| `OP_ARG` | 13 | `arg_idx (0..7)` | `0` | `var` | `0` | `0` | Stage full 32-byte `arg_slots[aux] = out[src1]`, `arg_origins[aux]`, and `arg_vars[aux] = src1` |
 | `OP_RETURN` | 14 | `0` | `0` | `var` | `0` | `0` | Accumulate `ret_sources`, `param_to_ret`, and `param_charset_out` |
 | `OP_STORE_FIELD_SUMMARY` | 15 | `0` | `0` | `recv` | `val_var` | `0` | `out_summary.param_to_receiver \|= out[src2].taint & ~PARAM_TAG_MASK` |
 | `OP_CHARSET_INTERSECT` | 16 | `0` | `dst` | `src` | `0` | `mask_idx` | `out[dst].taint = src.taint; out[dst].charset = src.charset & charset_masks[imm]` (SIMD AND) |
 | `OP_CHARSET_GUARD` | 17 | `0=self, 1=+parent` | `parent_var` | `var` | `0` | `mask_idx` | `out[src1].charset &= charset_masks[imm]` (+ `out[dst]` if `aux == 1`) |
 | `OP_CHARSET_SINK` | 18 | `0` | `rule_id` | `var` | `0` | `mask_idx` | Emit `MapleHit` if `(out[src1].charset & charset_masks[imm]) != 0` (SIMD AND + non-zero check) |
-| `OP_TYPESTATE` | 19 | `0=SET, 1=CLR, 2=CHK` | `var` (0/1) / `rule_id` (2) | `var` (2) | `0` | `ts_mask` | Unified typestate set/clear/check on `taint` bits `36..52` |
+| `OP_TYPESTATE` | 19 | `0=SET, 1=CLR, 2=CHK` | `var` (0/1) / `rule_id` (2) | `var` (2) | `0` | `ts_mask` | Unified typestate set/clear/check on `taint` bits `36..52` (+ records `out_summary.param_typestate_out` on SET) |
+| `OP_INT_CHECK` | 20 | `0=NONZERO, 1=IN_BOUNDS, 2=SIZE_LE` | `rule_id` | `val_or_idx` | `cap_var` (1/2) | `guard_haz_mask` | Final-pass integer zero / constant OOB / tainted dynamic bounds check emitting `MapleHit` |

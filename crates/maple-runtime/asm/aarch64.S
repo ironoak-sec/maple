@@ -16,7 +16,7 @@
 #define MAPLE_ERR_LINE_CAP -4
 #define MAPLE_ERR_BAD_CFG -5
 
-#define MAPLE_ABI_VERSION  2
+#define MAPLE_ABI_VERSION  3
 #define MAPLE_NO_BLOCK     0xFFFFFFFF
 #define MAPLE_NO_ORIGIN    0xFFFFFFFF
 
@@ -24,7 +24,7 @@
 #define CONST_INT          1
 #define CONST_STR          2
 
-/* MapleSolveCtx offsets (ABI v2, 144 bytes) */
+/* MapleSolveCtx offsets (ABI v3, 144 bytes) */
 #define CTX_ABI_VERSION        0
 #define CTX_NUM_BLOCKS         4
 #define CTX_NUM_VARS           8
@@ -61,18 +61,19 @@
 /* Stack frame offsets for maple_solve_cfg (relative to x29, 16-byte aligned) */
 #define F_ARG_SLOTS        96   /* 8 * 32 = 256B [96..351]  */
 #define F_ARG_ORIGINS      352  /* 8 * 4  = 32B  [352..383] */
-#define F_MAX_ITERS        384
-#define F_ITERS_RUN        392
-#define F_BLOCK_STRIDE     400
-#define F_CHANGED          408
-#define F_FINAL_PASS       412
-#define F_BLOCK_IDX        416
-#define F_BRANCH_MODE      420
-#define F_CUR_BLOCK_PTR    424
-#define F_CUR_OUT_B        432
-#define F_INST_END         440
-#define F_INST_IDX         444
-#define F_FRAME_SIZE       448
+#define F_ARG_VARS         384  /* 8 * 4  = 32B  [384..415] */
+#define F_MAX_ITERS        416
+#define F_ITERS_RUN        424
+#define F_BLOCK_STRIDE     432
+#define F_CHANGED          440
+#define F_FINAL_PASS       444
+#define F_BLOCK_IDX        448
+#define F_BRANCH_MODE      452
+#define F_CUR_BLOCK_PTR    456
+#define F_CUR_OUT_B        464
+#define F_INST_END         472
+#define F_INST_IDX         476
+#define F_FRAME_SIZE       480
 
 .text
 
@@ -424,11 +425,11 @@ ENTRY(maple_compose_summaries):
     cmp x10, x3
     b.hs .Lcs_bad_cfg
 
-    /* caller = &summaries[caller_idx], callee = &summaries[callee_idx] (320B = 5*64) */
-    add x11, x9, x9, lsl #2
-    add x11, x2, x11, lsl #6
-    add x12, x10, x10, lsl #2
-    add x12, x2, x12, lsl #6
+    /* caller = &summaries[caller_idx], callee = &summaries[callee_idx] (384B = 3*128) */
+    add x11, x9, x9, lsl #1
+    add x11, x2, x11, lsl #7
+    add x12, x10, x10, lsl #1
+    add x12, x2, x12, lsl #7
 
     ldr x13, [x8, #24]
     mvn x13, x13                    /* san = !arg_sanitize_mask */
@@ -482,13 +483,13 @@ ENTRY(maple_compose_summaries):
     add x15, x12, #64
     ldr x15, [x15, x9, lsl #3]      /* callee.param_to_sink[j] */
     and x15, x15, x13               /* propagated_sink */
-    cbz x15, .Lcs_param_next
+    cbz x15, .Lcs_param_typestate
 
     add x16, x11, #64
     ldr x17, [x16, x10, lsl #3]     /* old = caller.param_to_sink[p] */
     and x16, x17, x15
     cmp x16, x15
-    b.eq .Lcs_param_next
+    b.eq .Lcs_param_typestate
 
     orr x17, x17, x15
     add x16, x11, #64
@@ -502,6 +503,19 @@ ENTRY(maple_compose_summaries):
     str w17, [x16, x10, lsl #2]
 
 .Lcs_sink_changed:
+    mov w6, #1
+
+.Lcs_param_typestate:
+    /* Propagate param_typestate_out: caller.param_typestate_out[p] |= callee.param_typestate_out[j] */
+    add x15, x12, #320
+    ldr x15, [x15, x9, lsl #3]      /* callee.param_typestate_out[j] */
+    cbz x15, .Lcs_param_next
+    add x16, x11, #320
+    ldr x17, [x16, x10, lsl #3]     /* caller.param_typestate_out[p] */
+    orr x15, x17, x15
+    cmp x15, x17
+    b.eq .Lcs_param_next
+    str x15, [x16, x10, lsl #3]
     mov w6, #1
 
 .Lcs_param_next:
@@ -625,6 +639,13 @@ ENTRY(maple_solve_cfg):
     subs x2, x2, #1
     b.ne .Lcfg_zero_states
 
+    /* Zero out_summary.param_typestate_out[0..8] (offsets 320..384) if out_summary != NULL */
+    ldr x3, [x19, #CTX_OUT_SUMMARY]
+    cbz x3, .Lcfg_zero_reach_init
+    stp q0, q0, [x3, #320]
+    stp q0, q0, [x3, #352]
+
+.Lcfg_zero_reach_init:
     /* Zero block_reach[0..num_blocks] and set block_reach[0] = 1 */
     mov x2, #0
 .Lcfg_zero_reach:
@@ -724,6 +745,8 @@ ENTRY(maple_solve_cfg):
     movi v1.16b, #0xFF
     add x6, x29, #F_ARG_ORIGINS
     stp q1, q1, [x6, #0]
+    add x6, x29, #F_ARG_VARS
+    stp q1, q1, [x6, #0]
 
     /* Default branch_mode = 3 (both successors enabled) */
     mov w2, #3
@@ -793,6 +816,8 @@ ENTRY(maple_solve_cfg):
     b.eq .Lop_charset_sink
     cmp w0, #19
     b.eq .Lop_typestate
+    cmp w0, #20
+    b.eq .Lop_int_check
     b .Lcfg_bad_cfg
 
 /* --- OP_SOURCE (1): dst |= imm, val = TOP, charset = ALL if src/haz, origin if NO_ORIGIN --- */
@@ -1338,6 +1363,8 @@ ENTRY(maple_solve_cfg):
     ldr w11, [x27, x3, lsl #2]
     add x12, x29, #F_ARG_ORIGINS
     str w11, [x12, x1, lsl #2]
+    add x12, x29, #F_ARG_VARS
+    str w3, [x12, x1, lsl #2]
     b .Lcfg_inst_next
 
 /* --- OP_CALL_SUMMARY (12): dst=ret_var, src1=receiver, imm=summary_id --- */
@@ -1349,9 +1376,9 @@ ENTRY(maple_solve_cfg):
     cmp w11, w10
     b.hs .Lcall_clear_args
 
-    /* s = &summaries[sid] (320B = 5*64) */
-    add x10, x11, x11, lsl #2
-    add x10, x9, x10, lsl #6
+    /* s = &summaries[sid] (384B = 3*128) */
+    add x10, x11, x11, lsl #1
+    add x10, x9, x10, lsl #7
 
     /* Final-pass sink checks for p in 0..8 */
     ldr w11, [x29, #F_FINAL_PASS]
@@ -1444,8 +1471,8 @@ ENTRY(maple_solve_cfg):
     ldr x17, [x10, x13, lsl #3]     /* s.param_to_ret[p] */
     and x1, x0, x17                 /* contrib */
     cbz x1, .Lcall_ret_next
-    lsr x17, x0, #56
-    orr x1, x1, x17, lsl #56        /* preserve PARAM_TAG_MASK bits */
+    and x17, x0, #0xff0000000000ffff /* preserve PARAM_TAG_MASK | ALL_SOURCE_BITS */
+    orr x1, x1, x17
     orr x11, x11, x1
     cmn w12, #1
     b.ne .Lcall_ret_cs
@@ -1477,22 +1504,77 @@ ENTRY(maple_solve_cfg):
 
 .Lcall_receiver:
     ldr x11, [x10, #176]            /* s.param_to_receiver */
-    cbz x11, .Lcall_clear_args
+    cbz x11, .Lcall_param_typestate
     cmp x3, x21
-    b.hs .Lcall_clear_args
+    b.hs .Lcall_param_typestate
     add x12, x8, x3, lsl #5         /* &out[src1] */
     ldr x13, [x12, #0]
     add x14, x29, #F_ARG_SLOTS
     mov x15, #0                     /* p = 0..8 */
 .Lcall_recv_loop:
     add x16, x14, x15, lsl #5
-    ldr x16, [x16]
-    and x16, x16, x11
+    ldr x0, [x16]                   /* slot.taint */
+    and x16, x0, x11                /* rcontrib = slot.taint & s.param_to_receiver */
+    cbz x16, .Lcall_recv_next
+    and x17, x0, #0xff0000000000ffff /* preserve PARAM_TAG_MASK | ALL_SOURCE_BITS */
+    orr x16, x16, x17
     orr x13, x13, x16
+.Lcall_recv_next:
     add x15, x15, #1
     cmp x15, #8
     b.lo .Lcall_recv_loop
     str x13, [x12, #0]
+
+.Lcall_param_typestate:
+    add x11, x29, #F_ARG_VARS
+    add x12, x10, #320              /* &s.param_typestate_out[0] */
+    mov x13, #0                     /* p = 0 */
+.Lcall_ts_loop:
+    ldr w14, [x11, x13, lsl #2]     /* arg_var = pending_args[p] */
+    cmp x14, x21
+    b.hs .Lcall_ts_next
+    ldr x15, [x12, x13, lsl #3]     /* ts_out = s.param_typestate_out[p] */
+    cbz x15, .Lcall_ts_next
+
+    add x16, x8, x14, lsl #5        /* &out[arg_var] */
+    ldr x17, [x16, #0]
+    orr x17, x17, x15
+    str x17, [x16, #0]
+
+    /* Record origin if unset */
+    ldr w0, [x27, x14, lsl #2]
+    cmn w0, #1
+    b.ne .Lcall_ts_summary
+    str w4, [x27, x14, lsl #2]
+
+.Lcall_ts_summary:
+    ldr w0, [x29, #F_FINAL_PASS]
+    cbz w0, .Lcall_ts_next
+    ldr x0, [x19, #CTX_OUT_SUMMARY]
+    cbz x0, .Lcall_ts_next
+    and x15, x15, #0x000ffff000000000 /* ts_out & ALL_TYPESTATE_BITS */
+    cbz x15, .Lcall_ts_next
+    lsr x16, x17, #56               /* caller ptags = out[arg_var].taint >> 56 */
+    cbz x16, .Lcall_ts_next
+    add x0, x0, #320                /* &out_summary.param_typestate_out[0] */
+    mov x1, #0                      /* cp = 0 */
+.Lcall_ts_cp_loop:
+    mov x5, #1
+    lsl x5, x5, x1
+    tst x16, x5
+    b.eq .Lcall_ts_cp_next
+    ldr x6, [x0, x1, lsl #3]
+    orr x6, x6, x15
+    str x6, [x0, x1, lsl #3]
+.Lcall_ts_cp_next:
+    add x1, x1, #1
+    cmp x1, #8
+    b.lo .Lcall_ts_cp_loop
+
+.Lcall_ts_next:
+    add x13, x13, #1
+    cmp x13, #8
+    b.lo .Lcall_ts_loop
 
 .Lcall_clear_args:
     movi v0.16b, #0
@@ -1507,6 +1589,8 @@ ENTRY(maple_solve_cfg):
     stp q0, q0, [x9, #224]
     movi v1.16b, #0xFF
     add x9, x29, #F_ARG_ORIGINS
+    stp q1, q1, [x9, #0]
+    add x9, x29, #F_ARG_VARS
     stp q1, q1, [x9, #0]
     b .Lcfg_inst_next
 
@@ -1738,8 +1822,31 @@ ENTRY(maple_solve_cfg):
     str x10, [x9, #0]
     ldr w11, [x27, x2, lsl #2]
     cmn w11, #1
-    b.ne .Lcfg_inst_next
+    b.ne .Lts_set_summary
     str w4, [x27, x2, lsl #2]
+.Lts_set_summary:
+    ldr w11, [x29, #F_FINAL_PASS]
+    cbz w11, .Lcfg_inst_next
+    ldr x11, [x19, #CTX_OUT_SUMMARY]
+    cbz x11, .Lcfg_inst_next
+    and x12, x7, #0x000ffff000000000 /* imm & ALL_TYPESTATE_BITS */
+    cbz x12, .Lcfg_inst_next
+    lsr x13, x10, #56                /* ptags = out[dst].taint >> 56 */
+    cbz x13, .Lcfg_inst_next
+    add x11, x11, #320               /* &out_summary.param_typestate_out[0] */
+    mov x14, #0                      /* p = 0 */
+.Lts_set_sum_loop:
+    mov x15, #1
+    lsl x15, x15, x14
+    tst x13, x15
+    b.eq .Lts_set_sum_next
+    ldr x16, [x11, x14, lsl #3]
+    orr x16, x16, x12
+    str x16, [x11, x14, lsl #3]
+.Lts_set_sum_next:
+    add x14, x14, #1
+    cmp x14, #8
+    b.lo .Lts_set_sum_loop
     b .Lcfg_inst_next
 
 .Lts_clear:
@@ -1777,6 +1884,95 @@ ENTRY(maple_solve_cfg):
     str w16, [x15, #12]
     str x10, [x15, #16]             /* taint_mask */
     str x7, [x15, #24]              /* sink_mask */
+    ldr q0, [x9, #16]               /* out[src1].charset */
+    str q0, [x15, #32]              /* charset_lo, charset_hi */
+    add w13, w13, #1
+    str w13, [x19, #CTX_HIT_COUNT]
+    b .Lcfg_inst_next
+
+/* --- OP_INT_CHECK (20): aux 0=NONZERO, 1=IN_BOUNDS, 2=SIZE_LE --- */
+.Lop_int_check:
+    cmp x3, x21
+    b.hs .Lcfg_bad_cfg
+    cbz w1, .Lic_check_final
+    cmp w1, #2
+    b.hi .Lcfg_bad_cfg
+    cmp x5, x21
+    b.hs .Lcfg_bad_cfg
+
+.Lic_check_final:
+    ldr w9, [x29, #F_FINAL_PASS]
+    cbz w9, .Lcfg_inst_next
+
+    add x9, x8, x3, lsl #5          /* &out[src1] */
+    cbnz w1, .Lic_bounds
+
+    /* aux == INT_CHECK_NONZERO (0): fire if tag1 == CONST_INT && v1 == 0 */
+    ldr x10, [x9, #8]               /* out[src1].val */
+    lsr x11, x10, #56               /* tag1 */
+    cmp x11, #CONST_INT
+    b.ne .Lcfg_inst_next
+    sbfx x10, x10, #0, #56          /* v1 (signed 56-bit) */
+    cbnz x10, .Lcfg_inst_next
+    b .Lic_emit_hit
+
+.Lic_bounds:
+    /* aux == 1 (IN_BOUNDS) or 2 (SIZE_LE): require tag2 == CONST_INT && cap > 0 */
+    add x10, x8, x5, lsl #5         /* &out[src2] */
+    ldr x11, [x10, #8]              /* out[src2].val */
+    lsr x12, x11, #56               /* tag2 */
+    cmp x12, #CONST_INT
+    b.ne .Lcfg_inst_next
+    sbfx x11, x11, #0, #56          /* cap (signed 56-bit) */
+    cmp x11, #0
+    b.le .Lcfg_inst_next
+
+    ldr x12, [x9, #8]               /* out[src1].val */
+    lsr x13, x12, #56               /* tag1 */
+    cmp x13, #CONST_INT
+    b.ne .Lic_tainted_check
+
+    /* Constant v1: fire if v1 < 0 || (aux==1 ? v1 >= cap : v1 > cap) */
+    sbfx x12, x12, #0, #56          /* v1 (signed 56-bit) */
+    cmp x12, #0
+    b.lt .Lic_emit_hit
+    cmp w1, #1
+    b.ne .Lic_size_le
+    cmp x12, x11
+    b.ge .Lic_emit_hit
+    b .Lcfg_inst_next
+.Lic_size_le:
+    cmp x12, x11
+    b.gt .Lic_emit_hit
+    b .Lcfg_inst_next
+
+.Lic_tainted_check:
+    /* Dynamic v1: fire if (taint & ALL_SOURCE_BITS) != 0 && (imm == 0 || (taint & imm) != 0) */
+    ldr x10, [x9, #0]               /* out[src1].taint */
+    tst x10, #0xFFFF                /* ALL_SOURCE_BITS */
+    b.eq .Lcfg_inst_next
+    cbz x7, .Lic_emit_hit
+    tst x10, x7
+    b.eq .Lcfg_inst_next
+
+.Lic_emit_hit:
+    ldr x12, [x19, #CTX_HITS]
+    cbz x12, .Lcfg_inst_next
+    ldr w13, [x19, #CTX_HIT_COUNT]
+    ldr w14, [x19, #CTX_HIT_CAP]
+    cmp w13, w14
+    b.hs .Lcfg_hit_cap
+
+    add x15, x13, x13, lsl #1       /* hit_count * 3 */
+    add x15, x12, x15, lsl #4       /* &hits[hit_count] (48B) */
+    str w2, [x15, #0]               /* rule_id = dst */
+    str w4, [x15, #4]               /* inst_idx */
+    str w3, [x15, #8]               /* var_id = src1 */
+    ldr w16, [x27, x3, lsl #2]      /* origin_inst = origins[src1] */
+    str w16, [x15, #12]
+    ldr x10, [x9, #0]               /* out[src1].taint */
+    str x10, [x15, #16]             /* taint_mask */
+    str x7, [x15, #24]              /* sink_mask = imm */
     ldr q0, [x9, #16]               /* out[src1].charset */
     str q0, [x15, #32]              /* charset_lo, charset_hi */
     add w13, w13, #1

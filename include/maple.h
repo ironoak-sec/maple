@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define MAPLE_ABI_VERSION 2u
+#define MAPLE_ABI_VERSION 3u
 #define MAPLE_NO_BLOCK    0xFFFFFFFFu
 #define MAPLE_NO_ORIGIN   0xFFFFFFFFu
 #define MAPLE_MAX_PARAMS  8u
@@ -50,17 +50,22 @@ extern "C" {
 #define MAPLE_OP_CHARSET_GUARD       17u
 #define MAPLE_OP_CHARSET_SINK        18u
 #define MAPLE_OP_TYPESTATE           19u
+#define MAPLE_OP_INT_CHECK           20u
 
 #define MAPLE_TS_OP_SET   0u
 #define MAPLE_TS_OP_CLEAR 1u
 #define MAPLE_TS_OP_CHECK 2u
 
+#define MAPLE_INT_CHECK_NONZERO   0u
+#define MAPLE_INT_CHECK_IN_BOUNDS 1u
+#define MAPLE_INT_CHECK_SIZE_LE   2u
+
 #if defined(_MSC_VER)
 #define MAPLE_ALIGN16 __declspec(align(16))
-#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-#define MAPLE_ALIGN16 _Alignas(16)
-#else
+#elif defined(__GNUC__) || defined(__clang__)
 #define MAPLE_ALIGN16 __attribute__((aligned(16)))
+#else
+#define MAPLE_ALIGN16
 #endif
 
 typedef struct MAPLE_ALIGN16 MapleCharSet128 {
@@ -111,16 +116,17 @@ typedef struct MapleHit {
 } MapleHit;               /* size 48   */
 
 typedef struct MapleFuncSummary {
-    uint64_t        param_to_ret[8];      /* offset 0   */
-    uint64_t        param_to_sink[8];     /* offset 64  */
-    uint32_t        sink_rule_id[8];      /* offset 128 */
-    uint64_t        ret_sources;          /* offset 160 */
-    uint64_t        guard_clear_mask;     /* offset 168 */
-    uint64_t        param_to_receiver;    /* offset 176 */
-    uint32_t        flags;                /* offset 184 */
-    uint32_t        num_params;           /* offset 188 */
-    MapleCharSet128 param_charset_out[8]; /* offset 192 */
-} MapleFuncSummary;                       /* size 320   */
+    uint64_t        param_to_ret[8];        /* offset 0   */
+    uint64_t        param_to_sink[8];       /* offset 64  */
+    uint32_t        sink_rule_id[8];        /* offset 128 */
+    uint64_t        ret_sources;            /* offset 160 */
+    uint64_t        guard_clear_mask;       /* offset 168 */
+    uint64_t        param_to_receiver;      /* offset 176 */
+    uint32_t        flags;                  /* offset 184 */
+    uint32_t        num_params;             /* offset 188 */
+    MapleCharSet128 param_charset_out[8];   /* offset 192 */
+    uint64_t        param_typestate_out[8]; /* offset 320 */
+} MapleFuncSummary;                         /* size 384   */
 
 typedef struct MapleSummaryEdge {
     uint32_t caller_idx;             /* offset 0  */

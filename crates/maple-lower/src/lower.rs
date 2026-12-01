@@ -26,13 +26,15 @@ use ironoak::{NodeRef, Tree};
 use maple_abi::{
     ALL_INJECTION_HAZ, BIN_ADD, BIN_AND, BIN_DIV, BIN_EQ, BIN_GE, BIN_GT, BIN_LE, BIN_LT, BIN_MOD,
     BIN_MUL, BIN_NE, BIN_OR, BIN_SUB, BIN_XOR, CONST_TOP_VAL, HAZ_CMDI, HAZ_HEADER, HAZ_LOGI,
-    HAZ_PATH, HAZ_REDIRECT, HAZ_SQLI, HAZ_SSRF, HAZ_TRUSTBOUND, HAZ_XSS, MAPLE_ARG_NONE,
-    MAPLE_MAX_PARAMS, MAPLE_NO_BLOCK, MapleBlock, MapleCharSet128, MapleInst, OP_ARG,
-    OP_BRANCH_CONST, OP_CALL_SUMMARY, OP_CHARSET_GUARD, OP_CHARSET_INTERSECT, OP_CONST_BINOP,
-    OP_COPY, OP_GUARD_SANITIZE, OP_KILL, OP_LOAD_KEY, OP_MERGE, OP_NOP, OP_RETURN, OP_SANITIZE,
-    OP_SINK, OP_SOURCE, OP_STORE_FIELD_SUMMARY, OP_STORE_KEY, OP_TYPESTATE, TS_COOKIE_NO_SECURE,
-    TS_DESER_SAFE, TS_MAYBE_NULL, TS_OP_CHECK, TS_OP_CLEAR, TS_OP_SET, TS_XML_UNSAFE, fnv1a_56,
-    pack_const_int, pack_const_str, param_tag_bit,
+    HAZ_MEM_OOB, HAZ_PATH, HAZ_REDIRECT, HAZ_SQLI, HAZ_SSRF, HAZ_TRUSTBOUND, HAZ_XSS,
+    INT_CHECK_IN_BOUNDS, INT_CHECK_NONZERO, INT_CHECK_SIZE_LE, MAPLE_ARG_NONE, MAPLE_MAX_PARAMS,
+    MAPLE_NO_BLOCK, MapleBlock, MapleCharSet128, MapleInst, OP_ARG, OP_BRANCH_CONST,
+    OP_CALL_SUMMARY, OP_CHARSET_GUARD, OP_CHARSET_INTERSECT, OP_CONST_BINOP, OP_COPY,
+    OP_GUARD_SANITIZE, OP_INT_CHECK, OP_KILL, OP_LOAD_KEY, OP_MERGE, OP_NOP, OP_RETURN,
+    OP_SANITIZE, OP_SINK, OP_SOURCE, OP_STORE_FIELD_SUMMARY, OP_STORE_KEY, OP_TYPESTATE,
+    TS_ALLOCATED, TS_COOKIE_NO_SECURE, TS_DESER_SAFE, TS_FIXED_BUF, TS_FREED, TS_MAYBE_NULL,
+    TS_OP_CHECK, TS_OP_CLEAR, TS_OP_SET, TS_XML_UNSAFE, fnv1a_56, pack_const_int, pack_const_str,
+    param_tag_bit,
 };
 
 use crate::{catalog, charset, mnet};
@@ -278,6 +280,7 @@ fn promote_to_entrypoint(func: &mut LoweredFunction) {
 // Function CFG Builder (`FnBuilder`)
 // -----------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct GuardSpec {
     var_id: u16,
     parent_var: Option<u16>,
@@ -292,6 +295,7 @@ struct FlowSnapshot {
     var_const_str: HashMap<u16, String>,
     var_const_int: HashMap<u16, i64>,
     var_list_items: HashMap<u16, Vec<u16>>,
+    var_template_str: HashMap<u16, String>,
 }
 
 struct FnBuilder<'s> {
@@ -326,6 +330,11 @@ struct FnBuilder<'s> {
     var_list_items: HashMap<u16, Vec<u16>>,
     var_regex_charset: HashMap<u16, MapleCharSet128>,
     var_allowlist_charset: HashMap<u16, MapleCharSet128>,
+    var_map_membership: HashMap<u16, (u16, u16)>,
+    var_err_validator: HashMap<u16, (u16, Option<u16>, u64)>,
+    module_allowlists: HashMap<String, MapleCharSet128>,
+    module_regexes: HashMap<String, MapleCharSet128>,
+    pending_bash_redir_var: Option<u16>,
     derived_from: HashMap<u16, u16>,
     url_derived_vars: HashSet<u16>,
     path_vars: HashSet<u16>,
@@ -334,6 +343,23 @@ struct FnBuilder<'s> {
     cookie_vars: HashSet<u16>,
     maybe_null_vars: HashSet<u16>,
     buffer_vars: HashSet<u16>,
+    /// Fixed-size stack arrays in C/C++ (`char buf[N]`, `int arr[N]`) — non-null by construction.
+    stack_array_vars: HashSet<u16>,
+    /// Tracked constant buffer capacities `(cap_var, cap_val)` for C/C++ stack arrays and heap allocs.
+    var_buf_cap: HashMap<u16, (u16, i64)>,
+    /// Upper bound reached by C/C++ `for` loop induction vars (`i < M` -> `M - 1`, `i <= M` -> `M`).
+    loop_var_max_const: HashMap<u16, i64>,
+    /// Constant executable path assigned to a Swift `Process` object (`proc.executableURL = ...`).
+    var_exec_bin: HashMap<u16, String>,
+    /// Implicit `this` receiver variable inside Kotlin `.apply { ... }` / `.run { ... }` / `with(x) { ... }`.
+    apply_recv_var: Option<u16>,
+    /// Maps an encoded/charset-narrowed variable back to its pre-encode variable so
+    /// reversible decoders (`Base64.decodeBase64`, `URLDecoder.decode`, `html.unescape`)
+    /// restore the exact original taint, `param_tag_bit`, and `MapleCharSet128`.
+    encoded_vars: HashMap<u16, u16>,
+    /// Suppresses eager path-constructor `OP_SINK` on `File(base, user)` / `Paths.get(base, user)`
+    /// when immediately chained with `.canonicalFile` / `.canonicalPath` / `.normalize()` / `.toRealPath()`.
+    suppress_eager_path_ctor_sink: bool,
     pydantic_field_charsets: HashMap<String, MapleCharSet128>,
     var_template_str: HashMap<u16, String>,
     var_from_call: HashMap<u16, usize>,
@@ -403,6 +429,11 @@ impl<'s> FnBuilder<'s> {
             var_list_items: HashMap::new(),
             var_regex_charset: HashMap::new(),
             var_allowlist_charset: HashMap::new(),
+            var_map_membership: HashMap::new(),
+            var_err_validator: HashMap::new(),
+            module_allowlists: HashMap::new(),
+            module_regexes: HashMap::new(),
+            pending_bash_redir_var: None,
             derived_from: HashMap::new(),
             url_derived_vars: HashSet::new(),
             path_vars: HashSet::new(),
@@ -411,6 +442,13 @@ impl<'s> FnBuilder<'s> {
             cookie_vars: HashSet::new(),
             maybe_null_vars: HashSet::new(),
             buffer_vars: HashSet::new(),
+            stack_array_vars: HashSet::new(),
+            var_buf_cap: HashMap::new(),
+            loop_var_max_const: HashMap::new(),
+            var_exec_bin: HashMap::new(),
+            apply_recv_var: None,
+            encoded_vars: HashMap::new(),
+            suppress_eager_path_ctor_sink: false,
             pydantic_field_charsets: HashMap::new(),
             var_template_str: HashMap::new(),
             var_from_call: HashMap::new(),
@@ -446,14 +484,52 @@ impl<'s> FnBuilder<'s> {
         if child == parent {
             return;
         }
-        let root = self.derived_from.get(&parent).copied().unwrap_or(parent);
-        if root != child {
-            self.derived_from.insert(child, root);
+        // Prevent cycles when walking the derivation chain (`child -> parent -> grandparent`)
+        let mut cur = parent;
+        for _ in 0..8 {
+            if cur == child {
+                return;
+            }
+            match self.derived_from.get(&cur) {
+                Some(&next) => cur = next,
+                None => break,
+            }
         }
+        self.derived_from.insert(child, parent);
     }
 
     fn root_parent_var(&self, var_id: u16) -> Option<u16> {
-        self.derived_from.get(&var_id).copied()
+        let mut cur = *self.derived_from.get(&var_id)?;
+        for _ in 0..8 {
+            match self.derived_from.get(&cur) {
+                Some(&next) if next != cur => cur = next,
+                _ => break,
+            }
+        }
+        Some(cur)
+    }
+
+    fn collect_ancestor_vars(&self, var_id: u16, extra_parent: Option<u16>) -> Vec<u16> {
+        let mut out = Vec::new();
+        let mut cur = var_id;
+        for _ in 0..8 {
+            if let Some(&p) = self.derived_from.get(&cur) {
+                if p == var_id || out.contains(&p) {
+                    break;
+                }
+                out.push(p);
+                cur = p;
+            } else {
+                break;
+            }
+        }
+        if let Some(ep) = extra_parent
+            && ep != var_id
+            && !out.contains(&ep)
+        {
+            out.push(ep);
+        }
+        out
     }
 
     fn snapshot_flow_state(&self) -> FlowSnapshot {
@@ -461,6 +537,7 @@ impl<'s> FnBuilder<'s> {
             var_const_str: self.var_const_str.clone(),
             var_const_int: self.var_const_int.clone(),
             var_list_items: self.var_list_items.clone(),
+            var_template_str: self.var_template_str.clone(),
         }
     }
 
@@ -468,6 +545,7 @@ impl<'s> FnBuilder<'s> {
         self.var_const_str = snap.var_const_str.clone();
         self.var_const_int = snap.var_const_int.clone();
         self.var_list_items = snap.var_list_items.clone();
+        self.var_template_str = snap.var_template_str.clone();
     }
 
     fn join_flow_states(&mut self, a: &FlowSnapshot, b: &FlowSnapshot) {
@@ -489,9 +567,64 @@ impl<'s> FnBuilder<'s> {
                 lists.insert(*k, va.clone());
             }
         }
+        let mut tpls = HashMap::new();
+        for (k, va) in &a.var_template_str {
+            if b.var_template_str.get(k) == Some(va) {
+                tpls.insert(*k, va.clone());
+            }
+        }
         self.var_const_str = strs;
         self.var_const_int = ints;
         self.var_list_items = lists;
+        self.var_template_str = tpls;
+    }
+
+    fn lookup_allowlist_charset(&self, raw_name: &str) -> Option<MapleCharSet128> {
+        let norm = normalize_var_name(self.language, raw_name);
+        self.var_ids
+            .get(&norm)
+            .and_then(|v| self.var_allowlist_charset.get(v).copied())
+            .or_else(|| self.module_allowlists.get(&norm).copied())
+    }
+
+    fn lookup_regex_charset(&self, raw_name: &str) -> Option<MapleCharSet128> {
+        let norm = normalize_var_name(self.language, raw_name);
+        self.var_ids
+            .get(&norm)
+            .and_then(|v| self.var_regex_charset.get(v).copied())
+            .or_else(|| self.module_regexes.get(&norm).copied())
+    }
+
+    fn collect_named_allowlists(&self) -> HashMap<String, MapleCharSet128> {
+        let mut out = self.module_allowlists.clone();
+        for (name, &vid) in &self.var_ids {
+            if let Some(&cs) = self.var_allowlist_charset.get(&vid) {
+                out.insert(name.clone(), cs);
+            }
+        }
+        out
+    }
+
+    fn collect_named_regexes(&self) -> HashMap<String, MapleCharSet128> {
+        let mut out = self.module_regexes.clone();
+        for (name, &vid) in &self.var_ids {
+            if let Some(&cs) = self.var_regex_charset.get(&vid) {
+                out.insert(name.clone(), cs);
+            }
+        }
+        out
+    }
+
+    fn collect_bash_tainted_vars(&self) -> HashMap<String, u64> {
+        let mut out = HashMap::new();
+        for (name, &vid) in &self.var_ids {
+            if let Some(&sm) = self.var_source_mask.get(&vid)
+                && sm != 0
+            {
+                out.insert(name.clone(), sm);
+            }
+        }
+        out
     }
 
     fn record_var_type(&mut self, var_name: &str, raw_type: &str) {
@@ -694,6 +827,16 @@ impl<'s> FnBuilder<'s> {
         } else {
             self.var_allowlist_charset.remove(&dst);
         }
+        if let Some(&mm) = self.var_map_membership.get(&src) {
+            self.var_map_membership.insert(dst, mm);
+        } else {
+            self.var_map_membership.remove(&dst);
+        }
+        if let Some(&ev) = self.var_err_validator.get(&src) {
+            self.var_err_validator.insert(dst, ev);
+        } else {
+            self.var_err_validator.remove(&dst);
+        }
         if let Some(&parent) = self.derived_from.get(&src) {
             if parent != dst {
                 self.derived_from.insert(dst, parent);
@@ -736,6 +879,21 @@ impl<'s> FnBuilder<'s> {
         } else {
             self.buffer_vars.remove(&dst);
         }
+        if self.stack_array_vars.contains(&src) {
+            self.stack_array_vars.insert(dst);
+        } else {
+            self.stack_array_vars.remove(&dst);
+        }
+        if let Some(&cap) = self.var_buf_cap.get(&src) {
+            self.var_buf_cap.insert(dst, cap);
+        } else {
+            self.var_buf_cap.remove(&dst);
+        }
+        if let Some(bin) = self.var_exec_bin.get(&src).cloned() {
+            self.var_exec_bin.insert(dst, bin);
+        } else {
+            self.var_exec_bin.remove(&dst);
+        }
         if let Some(t) = self.var_template_str.get(&src).cloned() {
             self.var_template_str.insert(dst, t);
         } else {
@@ -755,6 +913,11 @@ impl<'s> FnBuilder<'s> {
             self.var_attached_callbacks.insert(dst, cbs);
         } else {
             self.var_attached_callbacks.remove(&dst);
+        }
+        if let Some(&orig) = self.encoded_vars.get(&src) {
+            self.encoded_vars.insert(dst, orig);
+        } else {
+            self.encoded_vars.remove(&dst);
         }
     }
 
@@ -838,7 +1001,14 @@ impl<'s> FnBuilder<'s> {
                     has_route_decorator,
                 );
                 if entry_taint != 0 {
-                    tag_bit | entry_taint
+                    let oob_bit = if matches!(self.language, "c" | "cpp")
+                        && (entry_taint & maple_abi::ALL_SOURCE_BITS) != 0
+                    {
+                        HAZ_MEM_OOB
+                    } else {
+                        0
+                    };
+                    tag_bit | entry_taint | oob_bit
                 } else if tag_bit != 0 {
                     // Seed non-source params on entrypoint-signature helpers (e.g.,
                     // `doSomething(HttpServletRequest req, String param)`) with symbolic
@@ -848,6 +1018,8 @@ impl<'s> FnBuilder<'s> {
                 } else {
                     0
                 }
+            } else if is_c_or_cpp(self.language) && norm == "argv" {
+                tag_bit | maple_abi::BIT_CLI_ARG | ALL_INJECTION_HAZ | HAZ_MEM_OOB
             } else if tag_bit != 0 {
                 // Non-entrypoint helper params carry symbolic hazards + param tag bit (without
                 // `ALL_SOURCE_BITS`) so Pass 1 extracts non-zero `param_to_ret` / `param_to_sink` /
@@ -968,8 +1140,9 @@ impl<'s> FnBuilder<'s> {
 }
 
 /// Emits unified Maple-3D guard instructions (`OP_GUARD_SANITIZE`, `OP_CHARSET_GUARD` with
-/// optional derived-variable back-propagation, and `OP_TYPESTATE(TS_OP_CLEAR)`).
+/// optional derived-variable back-propagation across the full ancestor chain, and `OP_TYPESTATE(TS_OP_CLEAR)`).
 fn emit_guard_spec(fb: &mut FnBuilder<'_>, g: &GuardSpec, span: (u32, u32)) {
+    let ancestors = fb.collect_ancestor_vars(g.var_id, g.parent_var);
     if g.clear_mask != 0 {
         fb.emit(
             MapleInst {
@@ -982,9 +1155,7 @@ fn emit_guard_spec(fb: &mut FnBuilder<'_>, g: &GuardSpec, span: (u32, u32)) {
             },
             span,
         );
-        if let Some(pvar) = g.parent_var
-            && pvar != g.var_id
-        {
+        for &pvar in &ancestors {
             fb.emit(
                 MapleInst {
                     op: OP_GUARD_SANITIZE,
@@ -1000,20 +1171,31 @@ fn emit_guard_spec(fb: &mut FnBuilder<'_>, g: &GuardSpec, span: (u32, u32)) {
     }
     if let Some(cs) = g.charset_mask {
         let mask_idx = fb.intern_charset_mask(cs);
-        if let Some(pvar) = g.parent_var
-            && pvar != g.var_id
-        {
+        if let Some(&first_anc) = ancestors.first() {
             fb.emit(
                 MapleInst {
                     op: OP_CHARSET_GUARD,
                     aux: 1,
-                    dst: pvar,
+                    dst: first_anc,
                     src1: g.var_id,
                     src2: 0,
                     imm: mask_idx,
                 },
                 span,
             );
+            for &extra_anc in &ancestors[1..] {
+                fb.emit(
+                    MapleInst {
+                        op: OP_CHARSET_GUARD,
+                        aux: 0,
+                        dst: 0,
+                        src1: extra_anc,
+                        src2: 0,
+                        imm: mask_idx,
+                    },
+                    span,
+                );
+            }
         } else {
             fb.emit(
                 MapleInst {
@@ -1041,6 +1223,412 @@ fn emit_guard_spec(fb: &mut FnBuilder<'_>, g: &GuardSpec, span: (u32, u32)) {
             span,
         );
     }
+}
+
+// -----------------------------------------------------------------------------
+// C / C++ Systems Memory-Safety Helpers (ABI v3 Typestate + OP_INT_CHECK)
+// -----------------------------------------------------------------------------
+
+#[inline]
+fn is_c_or_cpp(lang: &str) -> bool {
+    matches!(lang, "c" | "cpp")
+}
+
+#[inline]
+fn c_augment_source_mask(lang: &str, mask: u64) -> u64 {
+    if is_c_or_cpp(lang) && (mask & maple_abi::ALL_SOURCE_BITS) != 0 {
+        mask | HAZ_MEM_OOB
+    } else {
+        mask
+    }
+}
+
+/// Emits C/C++ pointer dereference checks:
+/// - `rule_id = 22` (`TS_MAYBE_NULL`) when `check_null` is true and `ptr_var` is not a fixed stack array.
+/// - `rule_id = 23` (`TS_FREED`) unconditionally to catch intra- and inter-procedural Use-After-Free.
+fn emit_c_deref_checks(fb: &mut FnBuilder<'_>, ptr_var: u16, check_null: bool, span: (u32, u32)) {
+    if !is_c_or_cpp(fb.language) {
+        return;
+    }
+    if check_null && !fb.stack_array_vars.contains(&ptr_var) {
+        fb.emit(
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_CHECK,
+                dst: 22,
+                src1: ptr_var,
+                src2: 0,
+                imm: TS_MAYBE_NULL,
+            },
+            span,
+        );
+    }
+    fb.emit(
+        MapleInst {
+            op: OP_TYPESTATE,
+            aux: TS_OP_CHECK,
+            dst: 23,
+            src1: ptr_var,
+            src2: 0,
+            imm: TS_FREED,
+        },
+        span,
+    );
+}
+
+/// Emits C/C++ deallocation checks & transitions (`free`, `std::free`, `delete`, `delete[]`):
+/// 1. Check `TS_FREED` (`rule_id = 24`, Double-Free)
+/// 2. Set `TS_FREED` (propagated inter-procedurally via ABI v3 `param_typestate_out`)
+/// 3. Clear `TS_MAYBE_NULL`
+fn emit_c_free(fb: &mut FnBuilder<'_>, ptr_var: u16, span: (u32, u32)) {
+    if !is_c_or_cpp(fb.language) {
+        return;
+    }
+    fb.emit(
+        MapleInst {
+            op: OP_TYPESTATE,
+            aux: TS_OP_CHECK,
+            dst: 24,
+            src1: ptr_var,
+            src2: 0,
+            imm: TS_FREED,
+        },
+        span,
+    );
+    fb.emit(
+        MapleInst {
+            op: OP_TYPESTATE,
+            aux: TS_OP_SET,
+            dst: ptr_var,
+            src1: 0,
+            src2: 0,
+            imm: TS_FREED,
+        },
+        span,
+    );
+    fb.emit(
+        MapleInst {
+            op: OP_TYPESTATE,
+            aux: TS_OP_CLEAR,
+            dst: ptr_var,
+            src1: 0,
+            src2: 0,
+            imm: TS_MAYBE_NULL,
+        },
+        span,
+    );
+}
+
+/// Emits hardware `OP_INT_CHECK(INT_CHECK_IN_BOUNDS)` for C/C++ array subscript accesses
+/// (`rule_id = 26` for writes, `rule_id = 27` for reads), including off-by-one `for` loop bounds.
+fn emit_c_subscript_bounds_check(
+    fb: &mut FnBuilder<'_>,
+    obj_var: u16,
+    idx_var: u16,
+    is_write: bool,
+    span: (u32, u32),
+) {
+    if !is_c_or_cpp(fb.language) {
+        return;
+    }
+    let Some(&(cap_var, _cap)) = fb.var_buf_cap.get(&obj_var) else {
+        return;
+    };
+    let rule_id: u16 = if is_write { 26 } else { 27 };
+    fb.emit(
+        MapleInst {
+            op: OP_INT_CHECK,
+            aux: INT_CHECK_IN_BOUNDS,
+            dst: rule_id,
+            src1: idx_var,
+            src2: cap_var,
+            imm: HAZ_MEM_OOB,
+        },
+        span,
+    );
+    if let Some(&max_val) = fb.loop_var_max_const.get(&idx_var) {
+        let max_var = fb.emit_const_int(max_val, span);
+        fb.emit(
+            MapleInst {
+                op: OP_INT_CHECK,
+                aux: INT_CHECK_IN_BOUNDS,
+                dst: rule_id,
+                src1: max_var,
+                src2: cap_var,
+                imm: HAZ_MEM_OOB,
+            },
+            span,
+        );
+    }
+}
+
+/// Evaluates `sizeof(buf)` to `buf`'s tracked constant capacity when `buf` is a tracked fixed buffer.
+fn try_eval_c_sizeof_buf_cap(fb: &FnBuilder<'_>, node: NodeRef<'_, '_>) -> Option<i64> {
+    if !is_c_or_cpp(fb.language) {
+        return None;
+    }
+    let raw = node_text(node).trim();
+    let rest = raw.strip_prefix("sizeof")?.trim();
+    let inner = rest
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(rest)
+        .trim();
+    if is_simple_ident(inner) {
+        let norm = normalize_var_name(fb.language, inner);
+        if let Some(&vid) = fb.var_ids.get(&norm)
+            && let Some(&(_, cap)) = fb.var_buf_cap.get(&vid)
+        {
+            return Some(cap);
+        }
+    }
+    None
+}
+
+/// Registers a fixed C/C++ stack array declarator (`char buf[N]`, `int arr[N]`, `char buf[] = "lit"`)
+/// into `fb.stack_array_vars` and `fb.var_buf_cap`, clearing `TS_MAYBE_NULL | TS_FREED`.
+fn try_register_c_stack_array(
+    fb: &mut FnBuilder<'_>,
+    decl_node: NodeRef<'_, '_>,
+    init_node: Option<NodeRef<'_, '_>>,
+    span: (u32, u32),
+) -> Option<u16> {
+    if !is_c_or_cpp(fb.language) {
+        return None;
+    }
+    let decl_txt = node_text(decl_node).trim();
+    let lb = decl_txt.find('[')?;
+    let rb = decl_txt[lb + 1..].find(']').map(|off| lb + 1 + off)?;
+    if decl_txt[..lb].contains('(') {
+        return None;
+    }
+    let id_node = find_first(decl_node, is_ident_node)?;
+    let arr_name = node_text(id_node).trim();
+    if !is_simple_ident(arr_name) {
+        return None;
+    }
+    let size_txt = decl_txt[lb + 1..rb].trim();
+    let cap_opt = if !size_txt.is_empty() {
+        size_txt.parse::<i64>().ok().or_else(|| {
+            if is_simple_ident(size_txt) {
+                let norm = normalize_var_name(fb.language, size_txt);
+                fb.var_ids
+                    .get(&norm)
+                    .and_then(|v| fb.var_const_int.get(v).copied())
+            } else {
+                None
+            }
+        })
+    } else if let Some(init) = init_node {
+        let init_t = node_text(init).trim();
+        if is_quoted_string_literal_text(init_t) {
+            Some((unquote_string(init_t).len() + 1) as i64)
+        } else if init_t.starts_with('{') && init_t.ends_with('}') {
+            let inner = init_t[1..init_t.len() - 1].trim();
+            if inner.is_empty() {
+                None
+            } else {
+                Some(split_top_level_commas(inner).len() as i64)
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let arr_var = fb.get_or_alloc_var(arr_name);
+    fb.stack_array_vars.insert(arr_var);
+    fb.maybe_null_vars.remove(&arr_var);
+    fb.emit(
+        MapleInst {
+            op: OP_TYPESTATE,
+            aux: TS_OP_CLEAR,
+            dst: arr_var,
+            src1: 0,
+            src2: 0,
+            imm: TS_MAYBE_NULL | TS_FREED,
+        },
+        span,
+    );
+    fb.emit(
+        MapleInst {
+            op: OP_TYPESTATE,
+            aux: TS_OP_SET,
+            dst: arr_var,
+            src1: 0,
+            src2: 0,
+            imm: TS_FIXED_BUF,
+        },
+        span,
+    );
+    if let Some(cap) = cap_opt
+        && cap > 0
+    {
+        let cap_var = fb.emit_const_int(cap, span);
+        fb.var_buf_cap.insert(arr_var, (cap_var, cap));
+    }
+    Some(arr_var)
+}
+
+/// Extracts constant element/byte capacity from a C/C++ allocation size argument
+/// (`malloc(N)`, `malloc(N * sizeof(T))`, `malloc(sizeof(T) * N)`).
+fn extract_c_alloc_cap(fb: &FnBuilder<'_>, arg_node: NodeRef<'_, '_>, arg_var: u16) -> Option<i64> {
+    if let Some(&v) = fb.var_const_int.get(&arg_var)
+        && v > 0
+    {
+        return Some(v);
+    }
+    let unwrapped = unwrap_transparent_expr(arg_node);
+    let kids: Vec<_> = unwrapped
+        .children()
+        .filter(|c| !node_text(*c).trim().is_empty())
+        .collect();
+    if kids.len() == 3 && node_text(kids[1]).trim() == "*" {
+        let lt = node_text(kids[0]).trim();
+        let rt = node_text(kids[2]).trim();
+        if rt.starts_with("sizeof") {
+            return resolve_const_int_node(fb, kids[0]).filter(|&v| v > 0);
+        }
+        if lt.starts_with("sizeof") {
+            return resolve_const_int_node(fb, kids[2]).filter(|&v| v > 0);
+        }
+    }
+    None
+}
+
+/// Extracts `(induction_var, max_reached_const)` for C/C++ ascending `for` loops of the form
+/// `for (int i = 0; i < M; i++)` (`max = M - 1`) or `for (int i = 0; i <= M; i++)` (`max = M`).
+fn extract_c_for_loop_max_bound(
+    fb: &FnBuilder<'_>,
+    init_node: Option<NodeRef<'_, '_>>,
+    cond_node: Option<NodeRef<'_, '_>>,
+    update_node: Option<NodeRef<'_, '_>>,
+) -> Option<(u16, i64)> {
+    if !is_c_or_cpp(fb.language) {
+        return None;
+    }
+    let cond = unwrap_transparent_expr(cond_node?);
+    let kids: Vec<_> = cond
+        .children()
+        .filter(|c| !node_text(*c).trim().is_empty())
+        .collect();
+    if kids.len() != 3 {
+        return None;
+    }
+    let op = node_text(kids[1]).trim();
+    let (var_node, bound_node, is_strict) = match op {
+        "<" => (kids[0], kids[2], true),
+        "<=" => (kids[0], kids[2], false),
+        ">" => (kids[2], kids[0], true),
+        ">=" => (kids[2], kids[0], false),
+        _ => return None,
+    };
+    let var_name = node_text(var_node).trim();
+    if !is_simple_ident(var_name) {
+        return None;
+    }
+    let norm = normalize_var_name(fb.language, var_name);
+    let &i_var = fb.var_ids.get(&norm)?;
+
+    // Verify induction variable starts at a known non-negative integer
+    let init_ok = fb.var_const_int.get(&i_var).is_some_and(|&v| v >= 0)
+        || init_node.is_some_and(|n| {
+            node_text(n)
+                .rsplit_once('=')
+                .and_then(|(_, rhs)| rhs.trim().trim_end_matches(';').trim().parse::<i64>().ok())
+                .is_some_and(|v| v >= 0)
+        });
+    if !init_ok {
+        return None;
+    }
+
+    // Verify update increments `i` by +1 (`i++`, `++i`, `i += 1`, `i = i + 1`)
+    let upd_compact: String = node_text(update_node?)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let is_inc = upd_compact == format!("{var_name}++")
+        || upd_compact == format!("++{var_name}")
+        || upd_compact == format!("{var_name}+=1")
+        || upd_compact == format!("{var_name}={var_name}+1")
+        || upd_compact == format!("{var_name}=1+{var_name}");
+    if !is_inc {
+        return None;
+    }
+
+    let bound_val = resolve_const_int_node(fb, bound_node)
+        .or_else(|| try_eval_c_sizeof_buf_cap(fb, bound_node))?;
+    let max_val = if is_strict {
+        bound_val.checked_sub(1)?
+    } else {
+        bound_val
+    };
+    (max_val >= 0).then_some((i_var, max_val))
+}
+
+/// Returns 0-based destination-argument offsets (relative to the first arg after the format string)
+/// for every unbounded `%s` or `%[...]` conversion specifier in a C `scanf`/`fscanf`/`sscanf` format.
+fn find_unbounded_scanf_s_arg_offsets(fmt: &str) -> Vec<usize> {
+    let bytes = fmt.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut arg_off = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'%' {
+            i += 1;
+            continue;
+        }
+        let mut suppressed = false;
+        if bytes[i] == b'*' {
+            suppressed = true;
+            i += 1;
+        }
+        let mut has_width = false;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_width = true;
+            i += 1;
+        }
+        // Optional POSIX length modifiers (`hh`, `h`, `l`, `ll`, `j`, `z`, `t`, `L`, `m`)
+        while i < bytes.len() && matches!(bytes[i], b'h' | b'l' | b'j' | b'z' | b't' | b'L') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let spec = bytes[i];
+        i += 1;
+        if spec == b'[' {
+            // Skip scanset up to closing `]`
+            if i < bytes.len() && bytes[i] == b'^' {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b']' {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i] != b']' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+        }
+        if !suppressed {
+            if matches!(spec, b's' | b'[') && !has_width {
+                out.push(arg_off);
+            }
+            arg_off += 1;
+        }
+    }
+    out
 }
 
 // -----------------------------------------------------------------------------
@@ -1152,12 +1740,18 @@ fn walk_top_level<'t, 'g>(
         // TS `class_member` with `runtime_parameters` IS a method directly!
         if kind == "class_member" && matches!(file.language, "typescript" | "javascript") {
             if find_first(node, |n| n.kind() == "runtime_parameters").is_some() {
+                let mod_allowlists = top.collect_named_allowlists();
+                let mod_regexes = top.collect_named_regexes();
+                let empty_bash = HashMap::new();
                 lower_function_node(
                     file,
                     route_handlers,
                     class_stack,
                     class_fields,
                     &top.pydantic_field_charsets,
+                    &mod_allowlists,
+                    &mod_regexes,
+                    &empty_bash,
                     node,
                     &merged_decs,
                 );
@@ -1237,12 +1831,22 @@ fn walk_top_level<'t, 'g>(
 
     // Functions / Methods
     if is_function_node(file.language, node) {
+        let mod_allowlists = top.collect_named_allowlists();
+        let mod_regexes = top.collect_named_regexes();
+        let bash_enclosing_taint = if file.language == "bash" {
+            top.collect_bash_tainted_vars()
+        } else {
+            HashMap::new()
+        };
         lower_function_node(
             file,
             route_handlers,
             class_stack,
             class_fields,
             &top.pydantic_field_charsets,
+            &mod_allowlists,
+            &mod_regexes,
+            &bash_enclosing_taint,
             node,
             pending_decs,
         );
@@ -1255,6 +1859,17 @@ fn walk_top_level<'t, 'g>(
         && text.contains("require(")
     {
         extract_commonjs_require(file, node);
+    }
+
+    // Bash `command` wrapping a `compound_command` (`while_statement`) + sibling `redirects`
+    // (e.g. `while read -r line; do ... done <<< "$QUERY_STRING"`): keep them together in `lower_stmt`!
+    if file.language == "bash"
+        && kind == "command"
+        && find_first(node, |n| n.kind() == "while_statement").is_some()
+        && find_first(node, |n| matches!(n.kind(), "redirects" | "redirect")).is_some()
+    {
+        lower_stmt(top, node, 0);
+        return;
     }
 
     // Top-level statements lowered into `<top_level>`!
@@ -1334,6 +1949,8 @@ fn is_executable_statement_kind(language: &str, kind: &str) -> bool {
         | "assignment_statement"
         | "variable_declarator"
         | "var_decl"
+        | "var_spec"
+        | "const_spec"
         | "let_statement"
         | "init_declarator"
         | "variable_assignment"
@@ -1365,6 +1982,9 @@ fn lower_function_node<'t, 'g>(
     class_stack: &[String],
     class_fields: &[HashMap<String, String>],
     pydantic_patterns: &HashMap<String, MapleCharSet128>,
+    module_allowlists: &HashMap<String, MapleCharSet128>,
+    module_regexes: &HashMap<String, MapleCharSet128>,
+    bash_enclosing_taint: &HashMap<String, u64>,
     node: NodeRef<'t, 'g>,
     decorators: &[String],
 ) {
@@ -1412,10 +2032,15 @@ fn lower_function_node<'t, 'g>(
     fb.has_body = has_body;
     fb.class_field_flows = file.class_fields.clone();
     fb.pydantic_field_charsets = pydantic_patterns.clone();
+    fb.module_allowlists = module_allowlists.clone();
+    fb.module_regexes = module_regexes.clone();
     fb.seed_class_fields(class_fields);
     fb.seed_params(&params, has_route_dec);
 
     if let Some(body) = body_opt {
+        if file.language == "bash" && !bash_enclosing_taint.is_empty() {
+            seed_bash_dynamic_scope_vars(&mut fb, bash_enclosing_taint, body, span);
+        }
         scan_route_registration(body, route_handlers);
         if file.language == "rust" {
             lower_rust_fn_body(&mut fb, body, 0);
@@ -1477,7 +2102,12 @@ fn lower_nested_function(
             .iter()
             .map(|(p, _)| normalize_var_name(parent_fb.language, p))
             .collect();
-        let captured_vars: Vec<u16> = collect_identifiers_vec(body)
+        let ref_names = if parent_fb.language == "bash" {
+            extract_bash_referenced_vars(node_text(body))
+        } else {
+            collect_identifiers_vec(body)
+        };
+        let captured_vars: Vec<u16> = ref_names
             .into_iter()
             .filter_map(|id| {
                 let norm = normalize_var_name(parent_fb.language, &id);
@@ -1519,8 +2149,18 @@ fn lower_nested_function(
     );
     child_fb.var_types = parent_fb.var_types.clone();
     child_fb.pydantic_field_charsets = parent_fb.pydantic_field_charsets.clone();
+    child_fb.module_allowlists = parent_fb.collect_named_allowlists();
+    child_fb.module_regexes = parent_fb.collect_named_regexes();
     child_fb.seed_params(&params, has_route_dec);
     if let Some(body) = body_opt {
+        // Bash uses dynamic scoping: propagate enclosing tainted variables referenced
+        // in the nested helper body into `child_fb`!
+        if parent_fb.language == "bash" {
+            let enclosing = parent_fb.collect_bash_tainted_vars();
+            if !enclosing.is_empty() {
+                seed_bash_dynamic_scope_vars(&mut child_fb, &enclosing, body, span);
+            }
+        }
         if parent_fb.language == "rust" {
             lower_rust_fn_body(&mut child_fb, body, 0);
         } else {
@@ -1570,6 +2210,8 @@ fn extract_pattern_kwarg(text: &str) -> Option<String> {
         if let Some(pos) = text.find(key) {
             let rest = text[pos + key.len()..].trim_start();
             let after_prefix = rest.trim_start_matches(['r', 'R', 'u', 'U']);
+            let prefix = &rest[..rest.len() - after_prefix.len()];
+            let is_raw = prefix.contains('r') || prefix.contains('R');
             let quote = after_prefix.chars().next()?;
             if matches!(quote, '"' | '\'') {
                 let inner = &after_prefix[1..];
@@ -1584,7 +2226,7 @@ fn extract_pattern_kwarg(text: &str) -> Option<String> {
                         continue;
                     }
                     if ch == quote {
-                        return Some(inner[..idx].to_string());
+                        return Some(charset::unescape_string_literal(&inner[..idx], is_raw));
                     }
                 }
             }
@@ -2323,6 +2965,58 @@ fn lower_stmt(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
         return;
     }
 
+    // C++ most-vexing-parse disambiguation: a standalone single-argument qualified call
+    // such as `std::system(buf);` or `std::free(ptr);` parses syntactically as
+    // `declaration(type_specifier(qualified_type), init_declarator(parenthesized_declarator(arg)))`.
+    // When `arg` is already a known variable (or the qualified name is a known call/sink),
+    // lower it directly as a function call!
+    if fb.language == "cpp"
+        && kind == "declaration"
+        && let Some(ts) = child_of_kind(node, "type_specifier")
+        && let Some(qtype) = find_first(ts, |n| n.kind() == "qualified_type")
+        && let Some(init_list) = child_of_kind(node, "init_declarator_list")
+        && let Some(pdecl) = find_first(init_list, |n| n.kind() == "parenthesized_declarator")
+        && !node_text(init_list).contains('=')
+        && let Some(arg_node) = pdecl
+            .children()
+            .find(|c| !matches!(node_text(*c).trim(), "(" | ")" | ""))
+    {
+        let callee_raw = node_text(qtype).trim().to_string();
+        let arg_txt = node_text(arg_node).trim();
+        let arg_known = fb.var_ids.contains_key(&normalize_var_name("cpp", arg_txt));
+        let lower_callee = callee_raw.to_ascii_lowercase();
+        let (_, mname) = split_callee(&callee_raw);
+        let is_known_call = matches!(
+            lower_callee.as_str(),
+            "std::system" | "std::free" | "std::remove" | "std::puts" | "std::printf"
+        ) || catalog::classify_sink_with_type(
+            "cpp",
+            &callee_raw,
+            Some("std"),
+            None,
+            &mname,
+            &[arg_txt.to_string()],
+            &[None],
+        )
+        .is_some();
+        if arg_known || is_known_call {
+            let _ = lower_call_expr(
+                fb,
+                node,
+                CallParts {
+                    callee_raw,
+                    args: vec![arg_node],
+                    receiver_node: None,
+                    callee_expr_node: None,
+                    macro_arg_slices: Vec::new(),
+                },
+                node_span(node),
+                depth + 1,
+            );
+            return;
+        }
+    }
+
     // Record local variable declared types (`InitialDirContext idc = ...`, `XPath xp = ...`, etc.)
     if matches!(
         kind,
@@ -2403,10 +3097,47 @@ fn lower_stmt(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
         return;
     }
 
+    // Bash `command` pairing a `compound_command` (`while_statement`) with sibling `redirects`
+    // (e.g. `while IFS= read -r line; do ... done <<< "$user_input"`):
+    if fb.language == "bash"
+        && kind == "command"
+        && let Some(while_node) = find_first(node, |n| n.kind() == "while_statement")
+    {
+        let mut redir_var: Option<u16> = None;
+        for ch in node.children() {
+            if matches!(ch.kind(), "redirects" | "redirect") {
+                if let Some(rv) = extract_bash_input_redirect_var(fb, ch) {
+                    redir_var = Some(rv);
+                }
+                check_bash_net_redirects(fb, ch, node_span(ch));
+            }
+        }
+        let prev_redir = fb.pending_bash_redir_var;
+        if redir_var.is_some() {
+            fb.pending_bash_redir_var = redir_var;
+        }
+        lower_loop(fb, while_node, depth + 1);
+        fb.pending_bash_redir_var = prev_redir;
+        return;
+    }
+
     // Bash simple_command
     if fb.language == "bash" && kind == "simple_command" {
         if node.parent().is_none_or(|p| p.kind() != "simple_command") {
             lower_bash_command(fb, node);
+        }
+        return;
+    }
+
+    // C++ `delete p;` / `delete[] p;` statement
+    if fb.language == "cpp" && kind == "delete_expression" {
+        if let Some(target) = node
+            .children()
+            .filter(|c| !node_text(*c).trim().is_empty())
+            .last()
+        {
+            let ptr_var = lower_expr(fb, target, depth + 1);
+            emit_c_free(fb, ptr_var, node_span(node));
         }
         return;
     }
@@ -2674,7 +3405,11 @@ fn lower_if(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
         }
         if matches!(
             ck,
-            "condition_simple_statement" | "condition_short_var_declaration"
+            "condition_simple_statement"
+                | "condition_short_var_declaration"
+                | "for_initializer"
+                | "for_init"
+                | "init_statement"
         ) || semi_pos.is_some_and(|sp| i < sp)
         {
             if init_node.is_none() {
@@ -2700,7 +3435,8 @@ fn lower_if(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
         lower_stmt(fb, init, depth + 1);
     }
 
-    // Handle Rust `if let Pat = expr` (`let_tail` inside `condition_top`)
+    // Handle Rust `if let Pat = expr` (`let_tail` inside `condition_top`) and
+    // C++ `if (Type var = init_expr)` (`condition_declaration`)
     let mut if_let_bindings: Vec<(String, u16)> = Vec::new();
     let cond_var = match cond_node {
         Some(c) => {
@@ -2711,6 +3447,11 @@ fn lower_if(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
                     }
                 }
                 fb.emit_unknown_clean(span)
+            } else if is_c_or_cpp(fb.language)
+                && let Some(cdecl) = find_first(c, |n| n.kind() == "condition_declaration")
+            {
+                lower_cpp_condition_decl(fb, cdecl, depth + 1)
+                    .unwrap_or_else(|| fb.emit_unknown_clean(span))
             } else {
                 let prev_cond = fb.in_condition;
                 fb.in_condition = true;
@@ -2949,21 +3690,64 @@ fn lower_else_chain(fb: &mut FnBuilder<'_>, else_nodes: &[NodeRef<'_, '_>], dept
         // `else_clause` or bare else body
         for ch in cur.children() {
             let t = node_text(ch).trim();
-            if matches!(t, "else" | ":") {
+            if matches!(t, "else" | ":" | "fi") {
                 continue;
             }
             lower_stmt(fb, ch, depth + 1);
         }
-        if cur.children().next().is_none() {
+        if cur.children().next().is_none() && node_text(cur).trim() != "fi" {
             lower_stmt(fb, cur, depth + 1);
         }
         idx += 1;
     }
 }
 
+/// Collects all case pattern nodes inside a Java/C#/C/JS `switch_label` (supporting both
+/// multiple `switch_label` siblings and comma-separated `switch_case_items`).
+fn collect_switch_label_patterns<'t, 'g>(
+    label: NodeRef<'t, 'g>,
+    out_pats: &mut Vec<NodeRef<'t, 'g>>,
+    is_default: &mut bool,
+) {
+    let lt = node_text(label).trim();
+    if lt == "default" || lt.starts_with("default:") || lt.starts_with("default ") {
+        *is_default = true;
+    }
+    let mut found_item = false;
+    let mut stack = vec![label];
+    while let Some(cur) = stack.pop() {
+        let ck = cur.kind();
+        if ck == "switch_case_item" {
+            let ct = node_text(cur).trim();
+            if ct == "default" {
+                *is_default = true;
+            } else if !ct.is_empty() {
+                out_pats.push(cur);
+            }
+            found_item = true;
+            continue;
+        }
+        if matches!(ck, "case_const_expr" | "case_const_atom") {
+            out_pats.push(cur);
+            found_item = true;
+            continue;
+        }
+        push_children_rev(&mut stack, cur);
+    }
+    if !found_item && !*is_default {
+        // Fallback: non-keyword child of `switch_label`
+        for ch in label.children() {
+            let t = node_text(ch).trim();
+            if !matches!(t, "case" | "when" | ":" | "->" | "=>" | "" | ",") {
+                out_pats.push(ch);
+            }
+        }
+    }
+}
+
 fn lower_switch(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
     let span = node_span(node);
-    // Find scrutinee expression and case clauses/groups/arms.
+    // Find scrutinee expression and case clauses/groups/arms in source order.
     let mut scrut_node = None;
     let mut cases = Vec::new();
 
@@ -2978,6 +3762,7 @@ fn lower_switch(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
                 | "case_clause"
                 | "default_clause"
                 | "match_arm"
+                | "block_match_arm"
                 | "expr_case_clause"
         ) {
             cases.push(cur);
@@ -3023,130 +3808,188 @@ fn lower_switch(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
     let pre_snap = fb.snapshot_flow_state();
     let scrut_const_str = fb.var_const_str.get(&scrut_var).cloned();
     let scrut_const_int = fb.var_const_int.get(&scrut_var).copied();
-    let mut matched_snap: Option<FlowSnapshot> = None;
 
-    let mut default_case = None;
-    let mut normal_cases = Vec::new();
-    for c in cases {
-        let ct = node_text(c).trim();
-        if ct.starts_with("default")
+    struct ParsedSwitchCase<'t, 'g> {
+        cspan: (u32, u32),
+        is_default: bool,
+        is_arrow: bool,
+        pat_nodes: Vec<NodeRef<'t, 'g>>,
+        body_nodes: Vec<NodeRef<'t, 'g>>,
+        body_blk: u32,
+    }
+
+    let mut parsed_cases: Vec<ParsedSwitchCase<'_, '_>> = Vec::with_capacity(cases.len());
+    let mut default_idx: Option<usize> = None;
+
+    for (idx, case_node) in cases.into_iter().enumerate() {
+        let cspan = node_span(case_node);
+        let ct = node_text(case_node).trim();
+        let mut is_default = ct.starts_with("default")
             || ct.starts_with("_ =>")
             || ct.starts_with("_=>")
             || ct.starts_with("case _:")
-            || ct.starts_with("case _ ")
-        {
-            default_case = Some(c);
-        } else {
-            normal_cases.push(c);
-        }
-    }
-
-    for case_node in normal_cases {
-        let cspan = node_span(case_node);
-        // Extract case literal/pattern value and body statements
-        let mut pat_node = None;
+            || ct.starts_with("case _ ");
+        let mut is_arrow = false;
+        let mut pat_nodes = Vec::new();
         let mut body_nodes = Vec::new();
-        let mut saw_colon = false;
+        let mut saw_sep = false;
+
         for ch in case_node.children() {
+            let ck = ch.kind();
             let t = node_text(ch).trim();
-            if matches!(t, "case" | "when") {
+            if t.is_empty() {
                 continue;
             }
-            if matches!(t, ":" | "=>") {
-                saw_colon = true;
+            if ck == "switch_label" {
+                collect_switch_label_patterns(ch, &mut pat_nodes, &mut is_default);
+                saw_sep = false;
                 continue;
             }
-            if !saw_colon && pat_node.is_none() {
-                // Java `switch_label` wraps `(case) (switch_case_items (switch_case_item ...))`
-                if ch.kind() == "switch_label" {
-                    pat_node = find_first(ch, |n| {
-                        matches!(
-                            n.kind(),
-                            "switch_case_item" | "case_const_expr" | "case_const_atom"
-                        )
-                    })
-                    .or(Some(ch));
+            if matches!(t, "case" | "when" | "default") {
+                if t == "default" {
+                    is_default = true;
+                }
+                saw_sep = false;
+                continue;
+            }
+            if matches!(t, ":" | "=>" | "->") {
+                if matches!(t, "=>" | "->") {
+                    is_arrow = true;
+                }
+                saw_sep = true;
+                continue;
+            }
+            if !saw_sep {
+                if matches!(ck, "patterns" | "match_arm_head") {
+                    if t == "_" {
+                        is_default = true;
+                    } else {
+                        pat_nodes.push(ch);
+                    }
+                } else if t == "_" {
+                    is_default = true;
                 } else {
-                    pat_node = Some(ch);
+                    pat_nodes.push(ch);
                 }
             } else {
                 body_nodes.push(ch);
             }
         }
-        let pat_var = match pat_node {
-            Some(p) => lower_expr(fb, p, depth + 1),
-            None => fb.emit_unknown_clean(cspan),
-        };
-        let case_matches = match (&scrut_const_str, scrut_const_int) {
-            (Some(ss), _) => fb.var_const_str.get(&pat_var).is_some_and(|ps| ps == ss),
-            (_, Some(si)) => fb.var_const_int.get(&pat_var).is_some_and(|&pi| pi == si),
-            _ => false,
-        };
-        let cmp_var = fb.alloc_tmp();
-        fb.emit(
-            MapleInst {
-                op: OP_CONST_BINOP,
-                aux: BIN_EQ,
-                dst: cmp_var,
-                src1: scrut_var,
-                src2: pat_var,
-                imm: 0,
-            },
-            cspan,
-        );
-        let test_blk = fb.cur_block;
-        fb.emit(
-            MapleInst {
-                op: OP_BRANCH_CONST,
-                aux: 0,
-                dst: 0,
-                src1: cmp_var,
-                src2: 0,
-                imm: 0,
-            },
-            cspan,
-        );
-        let body_blk = fb.new_block();
-        let next_blk = fb.new_block();
-        fb.set_branch_edges(test_blk, body_blk, next_blk);
 
-        fb.restore_flow_state(&pre_snap);
-        fb.switch_to(body_blk);
+        if is_default && default_idx.is_none() {
+            default_idx = Some(idx);
+        }
+        let body_blk = fb.new_block();
+        parsed_cases.push(ParsedSwitchCase {
+            cspan,
+            is_default,
+            is_arrow,
+            pat_nodes,
+            body_nodes,
+            body_blk,
+        });
+    }
+
+    // 1. Emit dispatch chain for all case labels (OR'ing multiple labels to the same `body_blk`)
+    let mut matched_case_idx: Option<usize> = None;
+    for (idx, pc) in parsed_cases.iter().enumerate() {
+        for &pat_node in &pc.pat_nodes {
+            let pat_var = lower_expr(fb, pat_node, depth + 1);
+            let case_matches = match (&scrut_const_str, scrut_const_int) {
+                (Some(ss), _) => fb.var_const_str.get(&pat_var).is_some_and(|ps| ps == ss),
+                (_, Some(si)) => fb.var_const_int.get(&pat_var).is_some_and(|&pi| pi == si),
+                _ => false,
+            };
+            if case_matches && matched_case_idx.is_none() {
+                matched_case_idx = Some(idx);
+            }
+            let cmp_var = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_CONST_BINOP,
+                    aux: BIN_EQ,
+                    dst: cmp_var,
+                    src1: scrut_var,
+                    src2: pat_var,
+                    imm: 0,
+                },
+                pc.cspan,
+            );
+            let test_blk = fb.cur_block;
+            fb.emit(
+                MapleInst {
+                    op: OP_BRANCH_CONST,
+                    aux: 0,
+                    dst: 0,
+                    src1: cmp_var,
+                    src2: 0,
+                    imm: 0,
+                },
+                pc.cspan,
+            );
+            let next_test_blk = fb.new_block();
+            fb.set_branch_edges(test_blk, pc.body_blk, next_test_blk);
+            fb.switch_to(next_test_blk);
+        }
+    }
+    let dispatch_tail = fb.cur_block;
+    if let Some(def_i) = default_idx {
+        fb.connect_fallthrough(dispatch_tail, parsed_cases[def_i].body_blk);
+        if matched_case_idx.is_none() && (scrut_const_str.is_some() || scrut_const_int.is_some()) {
+            matched_case_idx = Some(def_i);
+        }
+    } else {
+        fb.connect_fallthrough(dispatch_tail, merge_blk);
+    }
+
+    // 2. Lower every case body in source order, wiring non-terminated colon cases to fall through
+    //    into the next case's `body_blk` (e.g. Java/C/JS `case 'C': case 'D': bar = param; break;`)!
+    let lang_allows_fallthrough = !matches!(fb.language, "go" | "rust" | "python");
+    let mut matched_snap: Option<FlowSnapshot> = None;
+    let mut in_matched_fallthrough = false;
+    let mut prev_fallthrough_snap: Option<FlowSnapshot> = None;
+
+    for idx in 0..parsed_cases.len() {
+        let is_matched_entry = matched_case_idx == Some(idx);
+        if is_matched_entry {
+            fb.restore_flow_state(&pre_snap);
+            in_matched_fallthrough = true;
+        } else if in_matched_fallthrough {
+            // Keep exact flow state flowing from the matched fallthrough predecessor
+        } else if let Some(ref prev_s) = prev_fallthrough_snap {
+            fb.join_flow_states(&pre_snap, prev_s);
+        } else {
+            fb.restore_flow_state(&pre_snap);
+        }
+
+        fb.switch_to(parsed_cases[idx].body_blk);
+        let body_nodes = parsed_cases[idx].body_nodes.clone();
         for b in body_nodes {
             if fb.is_cur_terminated() {
                 break;
             }
             lower_stmt(fb, b, depth + 1);
         }
-        if case_matches && matched_snap.is_none() {
-            matched_snap = Some(fb.snapshot_flow_state());
-        }
+
         let btail = fb.cur_block;
-        fb.connect_fallthrough(btail, merge_blk);
+        let terminated = fb.is_cur_terminated();
+        let allows_ft = lang_allows_fallthrough && !parsed_cases[idx].is_arrow;
 
-        fb.restore_flow_state(&pre_snap);
-        fb.switch_to(next_blk);
+        if !terminated && allows_ft && idx + 1 < parsed_cases.len() {
+            // Fallthrough to the next case's body_blk!
+            fb.connect_fallthrough(btail, parsed_cases[idx + 1].body_blk);
+            prev_fallthrough_snap = Some(fb.snapshot_flow_state());
+        } else {
+            if in_matched_fallthrough {
+                matched_snap = Some(fb.snapshot_flow_state());
+                in_matched_fallthrough = false;
+            }
+            fb.connect_fallthrough(btail, merge_blk);
+            prev_fallthrough_snap = None;
+        }
+        let _ = parsed_cases[idx].is_default;
     }
 
-    if let Some(def) = default_case {
-        for ch in def.children() {
-            let t = node_text(ch).trim();
-            if matches!(t, "default" | "case" | ":" | "=>" | "_")
-                || matches!(ch.kind(), "patterns" | "switch_label")
-            {
-                continue;
-            }
-            if fb.is_cur_terminated() {
-                break;
-            }
-            lower_stmt(fb, ch, depth + 1);
-        }
-        if matched_snap.is_none() && (scrut_const_str.is_some() || scrut_const_int.is_some()) {
-            matched_snap = Some(fb.snapshot_flow_state());
-        }
-    }
-    let tail = fb.cur_block;
-    fb.connect_fallthrough(tail, merge_blk);
     fb.break_targets.pop();
     if let Some(ms) = matched_snap {
         fb.restore_flow_state(&ms);
@@ -3397,7 +4240,7 @@ fn lower_loop(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
     // `for (const target of iterable)`, `foreach ($arr as $item)`).
     let mut foreach_targets: Vec<String> = Vec::new();
     let mut foreach_iter: Option<NodeRef<'_, '_>> = None;
-    let mut init_node: Option<NodeRef<'_, '_>> = None;
+    let mut init_nodes: Vec<NodeRef<'_, '_>> = Vec::new();
     let mut cond_node: Option<NodeRef<'_, '_>> = None;
     let mut update_node: Option<NodeRef<'_, '_>> = None;
 
@@ -3412,8 +4255,10 @@ fn lower_loop(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
         ) {
             continue;
         }
-        if hk == "foreach_head"
-            || (ht.starts_with('(') && ht.ends_with(')') && h.children().count() > 2)
+        if matches!(
+            hk,
+            "foreach_head" | "for_header" | "for_init" | "for_initializer"
+        ) || (ht.starts_with('(') && ht.ends_with(')') && h.children().count() > 2)
         {
             for ch in h.children() {
                 let ct = node_text(ch).trim();
@@ -3477,7 +4322,7 @@ fn lower_loop(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
                 parts.last_mut().unwrap().push(n);
             }
         }
-        init_node = parts.first().and_then(|p| p.first().copied());
+        init_nodes = parts.first().cloned().unwrap_or_default();
         cond_node = parts.get(1).and_then(|p| p.first().copied());
         update_node = parts.get(2).and_then(|p| p.first().copied());
     } else {
@@ -3486,10 +4331,47 @@ fn lower_loop(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
     }
 
     // Lower `init` statement or `iterable` expression BEFORE entering loop header.
-    if let Some(init) = init_node {
-        lower_stmt(fb, init, depth + 1);
+    if init_nodes.len() == 1 {
+        lower_stmt(fb, init_nodes[0], depth + 1);
+    } else if init_nodes.len() >= 2 {
+        // Flattened C `for (int i = 0; ...)` -> `[type_spec, declarator_name, optional_initializer]`
+        // or `[type_spec, declarator, "=", expr]`.
+        if let Some(opt_init) = init_nodes
+            .iter()
+            .copied()
+            .find(|n| n.kind() == "optional_initializer" || node_text(*n).trim().starts_with('='))
+        {
+            let rhs = child_of_kind(opt_init, "initializer_value")
+                .or_else(|| {
+                    opt_init.children().find(|c| {
+                        let t = node_text(*c).trim();
+                        !t.is_empty() && t != "="
+                    })
+                })
+                .unwrap_or(opt_init);
+            if let Some(decl_id) = init_nodes
+                .iter()
+                .rev()
+                .skip(1)
+                .find_map(|n| find_first(*n, is_ident_node))
+            {
+                lower_assign_pair(fb, decl_id, "=", rhs, span, depth + 1);
+            }
+        } else if let Some(eq_pos) = init_nodes.iter().position(|n| node_text(*n).trim() == "=")
+            && eq_pos > 0
+            && let Some(&rhs) = init_nodes.get(eq_pos + 1)
+            && let Some(decl_id) = find_first(init_nodes[eq_pos - 1], is_ident_node)
+        {
+            lower_assign_pair(fb, decl_id, "=", rhs, span, depth + 1);
+        } else {
+            for &init_n in &init_nodes {
+                lower_stmt(fb, init_n, depth + 1);
+            }
+        }
     }
     let iter_var = foreach_iter.map(|it| lower_expr(fb, it, depth + 1));
+    let c_for_max =
+        extract_c_for_loop_max_bound(fb, init_nodes.last().copied(), cond_node, update_node);
 
     let pre_snap = fb.snapshot_flow_state();
     let entry_tail = fb.cur_block;
@@ -3502,16 +4384,28 @@ fn lower_loop(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
     fb.switch_to(hdr_blk);
     let mut while_let_bindings: Vec<(String, u16)> = Vec::new();
     if let Some(c) = cond_node {
-        let cond_var = if let Some(lt) = find_first(c, |n| n.kind() == "let_tail") {
-            if let Some((bound_names, rhs_v)) = lower_rust_let_tail(fb, lt, depth + 1) {
-                for bn in bound_names {
-                    while_let_bindings.push((bn, rhs_v));
+        let cond_var =
+            if fb.language == "bash" && find_first(c, |n| n.kind() == "simple_command").is_some() {
+                // Lower Bash `while IFS= read -r line; do ... done` condition command(s) directly!
+                let mut sc_stack = vec![c];
+                while let Some(cur) = sc_stack.pop() {
+                    if cur.kind() == "simple_command" {
+                        lower_bash_command(fb, cur);
+                        continue;
+                    }
+                    push_children_rev(&mut sc_stack, cur);
                 }
-            }
-            fb.emit_unknown_clean(span)
-        } else {
-            lower_expr(fb, c, depth + 1)
-        };
+                fb.emit_unknown_clean(span)
+            } else if let Some(lt) = find_first(c, |n| n.kind() == "let_tail") {
+                if let Some((bound_names, rhs_v)) = lower_rust_let_tail(fb, lt, depth + 1) {
+                    for bn in bound_names {
+                        while_let_bindings.push((bn, rhs_v));
+                    }
+                }
+                fb.emit_unknown_clean(span)
+            } else {
+                lower_expr(fb, c, depth + 1)
+            };
         fb.emit(
             MapleInst {
                 op: OP_BRANCH_CONST,
@@ -3575,13 +4469,72 @@ fn lower_loop(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
         );
         fb.emit_copy_metadata(dst, *rhs_v);
     }
+    let prev_loop_max = c_for_max.map(|(ivar, max_v)| {
+        let old = fb.loop_var_max_const.insert(ivar, max_v);
+        (ivar, old)
+    });
     if let Some(b) = body_node {
         lower_stmt(fb, b, depth + 1);
+    }
+    if let Some((ivar, old)) = prev_loop_max {
+        if let Some(prev_v) = old {
+            fb.loop_var_max_const.insert(ivar, prev_v);
+        } else {
+            fb.loop_var_max_const.remove(&ivar);
+        }
     }
     if let Some(upd) = update_node
         && !fb.is_cur_terminated()
     {
-        lower_stmt(fb, upd, depth + 1);
+        // In C/C++ `for (int i = 0; ...; i++)`, mutate `i` via `OP_CONST_BINOP(BIN_ADD, i, i, 1)`
+        // so the CFG fixed point widens `i.val` to `CONST_TOP_VAL` instead of freezing it at `0`.
+        let upd_t = node_text(upd).trim();
+        let mut handled_inc = false;
+        if is_c_or_cpp(fb.language) {
+            let compact: String = upd_t.chars().filter(|c| !c.is_whitespace()).collect();
+            let inc_var = compact
+                .strip_suffix("++")
+                .or_else(|| compact.strip_prefix("++"));
+            let dec_var = compact
+                .strip_suffix("--")
+                .or_else(|| compact.strip_prefix("--"));
+            if let Some(vn) = inc_var.filter(|s| is_simple_ident(s)) {
+                let v = fb.get_or_alloc_var(vn);
+                let one = fb.emit_const_int(1, node_span(upd));
+                fb.emit(
+                    MapleInst {
+                        op: OP_CONST_BINOP,
+                        aux: BIN_ADD,
+                        dst: v,
+                        src1: v,
+                        src2: one,
+                        imm: 0,
+                    },
+                    node_span(upd),
+                );
+                fb.var_const_int.remove(&v);
+                handled_inc = true;
+            } else if let Some(vn) = dec_var.filter(|s| is_simple_ident(s)) {
+                let v = fb.get_or_alloc_var(vn);
+                let one = fb.emit_const_int(1, node_span(upd));
+                fb.emit(
+                    MapleInst {
+                        op: OP_CONST_BINOP,
+                        aux: BIN_SUB,
+                        dst: v,
+                        src1: v,
+                        src2: one,
+                        imm: 0,
+                    },
+                    node_span(upd),
+                );
+                fb.var_const_int.remove(&v);
+                handled_inc = true;
+            }
+        }
+        if !handled_inc {
+            lower_stmt(fb, upd, depth + 1);
+        }
     }
     let body_tail = fb.cur_block;
     // Back-edge to loop header!
@@ -3606,12 +4559,117 @@ fn lower_php_echo(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
     }
 }
 
+fn lower_bash_assign_str(fb: &mut FnBuilder<'_>, raw: &str, span: (u32, u32)) -> bool {
+    let Some((lhs_raw, rhs_raw)) = raw.split_once('=') else {
+        return false;
+    };
+    let lhs_trimmed = lhs_raw.trim();
+    let (lhs_clean, is_append) = match lhs_trimmed.strip_suffix('+') {
+        Some(stripped) => (stripped.trim(), true),
+        None => (lhs_trimmed, false),
+    };
+    if lhs_clean.is_empty() || !is_simple_ident(lhs_clean) {
+        return false;
+    }
+    let lhs_var = fb.get_or_alloc_var(lhs_clean);
+    let val_var = lower_bash_value(fb, rhs_raw.trim(), span);
+    if is_append {
+        fb.emit(
+            MapleInst {
+                op: OP_MERGE,
+                aux: 0,
+                dst: lhs_var,
+                src1: lhs_var,
+                src2: val_var,
+                imm: 0,
+            },
+            span,
+        );
+        fb.emit_merge_metadata(lhs_var, lhs_var, val_var);
+    } else {
+        fb.emit(
+            MapleInst {
+                op: OP_COPY,
+                aux: 0,
+                dst: lhs_var,
+                src1: val_var,
+                src2: 0,
+                imm: 0,
+            },
+            span,
+        );
+        fb.emit_copy_metadata(lhs_var, val_var);
+    }
+    true
+}
+
+fn extract_bash_input_redirect_var(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>) -> Option<u16> {
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        if cur.kind() == "redirect" {
+            let mut is_input = false;
+            let mut target_word = None;
+            for ch in cur.children() {
+                let ck = ch.kind();
+                let ct = node_text(ch).trim();
+                if ck == "redirect_<<<" || ck == "redirect_<" || matches!(ct, "<<<" | "<") {
+                    is_input = true;
+                } else if ck == "word" {
+                    target_word = Some(ch);
+                }
+            }
+            if is_input {
+                if let Some(w) = target_word {
+                    return Some(lower_bash_word(fb, w));
+                }
+                let raw = node_text(cur).trim();
+                let stripped = raw
+                    .strip_prefix("<<<")
+                    .or_else(|| raw.strip_prefix('<'))
+                    .unwrap_or("")
+                    .trim();
+                if !stripped.is_empty() {
+                    return Some(lower_bash_value(fb, stripped, node_span(cur)));
+                }
+            }
+            continue;
+        }
+        push_children_rev(&mut stack, cur);
+    }
+    None
+}
+
+fn check_bash_net_redirects(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, span: (u32, u32)) {
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        if cur.kind() == "redirect" {
+            let raw = node_text(cur);
+            if raw.contains("/dev/tcp/") || raw.contains("/dev/udp/") {
+                let target_txt = cur
+                    .children()
+                    .find(|c| c.kind() == "word")
+                    .map(|w| node_text(w).trim())
+                    .unwrap_or_else(|| raw.trim());
+                let v = lower_bash_value(fb, target_txt, node_span(cur));
+                emit_sink_inst(fb, 5, HAZ_SSRF, None, v, span);
+            }
+            continue;
+        }
+        push_children_rev(&mut stack, cur);
+    }
+}
+
 fn lower_bash_command(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>) {
     let span = node_span(node);
     let mut words = Vec::new();
     let mut assignments = Vec::new();
+    let mut redirects = Vec::new();
     let mut stack = vec![node];
     while let Some(cur) = stack.pop() {
+        if cur.kind() == "redirect" {
+            redirects.push(cur);
+            continue;
+        }
         if cur.kind() == "word" {
             words.push(cur);
             continue;
@@ -3629,75 +4687,223 @@ fn lower_bash_command(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>) {
         push_children_rev(&mut stack, cur);
     }
 
-    // Handle `local user_hook="$1"`, `export x="$1"`, `declare x="$1"`, `readonly x="$1"`, or bare `x="$1"`
+    // Check network redirects (`/dev/tcp/$host/80`, `/dev/udp/$host/53`) on `exec` or any command
+    for &rnode in &redirects {
+        check_bash_net_redirects(fb, rnode, span);
+    }
+
+    // Handle `local user_hook="$1"`, `export x="$1"`, `data+=...`, or bare `x="$1"`
     for assign_node in &assignments {
         let raw = node_text(*assign_node).trim();
-        if let Some((lhs, rhs)) = raw.split_once('=') {
-            let lhs_clean = lhs.trim();
-            if !lhs_clean.is_empty() {
-                let lhs_var = fb.get_or_alloc_var(lhs_clean);
-                let val_var = lower_bash_value(fb, rhs.trim(), node_span(*assign_node));
-                fb.emit(
-                    MapleInst {
-                        op: OP_COPY,
-                        aux: 0,
-                        dst: lhs_var,
-                        src1: val_var,
-                        src2: 0,
-                        imm: 0,
-                    },
-                    node_span(*assign_node),
-                );
-                fb.emit_copy_metadata(lhs_var, val_var);
-            }
-        }
+        let _ = lower_bash_assign_str(fb, raw, node_span(*assign_node));
     }
 
     if words.is_empty() {
         return;
     }
     let cmd = node_text(words[0]).trim();
+    if matches!(cmd, "exit" | "return") {
+        fb.mark_terminated();
+        return;
+    }
     if matches!(cmd, "local" | "export" | "declare" | "readonly" | "typeset") {
-        // Also handle any `word` containing `=` after `local`/`export` (in case grammar emitted a word)
         for &w in &words[1..] {
             let wt = node_text(w).trim();
-            if let Some((lhs, rhs)) = wt.split_once('=')
-                && is_simple_ident(lhs.trim())
+            let _ = lower_bash_assign_str(fb, wt, node_span(w));
+        }
+        return;
+    }
+    if cmd == "printf" && words.len() >= 2 {
+        // `printf -v <var> <fmt> <args...>` vs stdout `printf <fmt> <args...>`
+        let mut idx = 1usize;
+        let mut target_name: Option<&str> = None;
+        while idx < words.len() {
+            let wt = node_text(words[idx]).trim();
+            if wt == "--" {
+                idx += 1;
+                break;
+            }
+            if wt == "-v" && idx + 1 < words.len() {
+                target_name = Some(node_text(words[idx + 1]).trim());
+                idx += 2;
+                break;
+            }
+            if let Some(rest) = wt.strip_prefix("-v")
+                && !rest.is_empty()
             {
-                let lhs_var = fb.get_or_alloc_var(lhs.trim());
-                let val_var = lower_bash_value(fb, rhs.trim(), node_span(w));
-                fb.emit(
-                    MapleInst {
-                        op: OP_COPY,
-                        aux: 0,
-                        dst: lhs_var,
-                        src1: val_var,
-                        src2: 0,
-                        imm: 0,
-                    },
-                    node_span(w),
-                );
-                fb.emit_copy_metadata(lhs_var, val_var);
+                target_name = Some(rest);
+                idx += 1;
+                break;
+            }
+            if wt.starts_with('-') {
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+        if let Some(tname) = target_name {
+            if is_simple_ident(tname) && idx < words.len() {
+                let fmt_word = words[idx];
+                let val_words = &words[idx + 1..];
+                let dst = fb.get_or_alloc_var(tname);
+                if val_words.is_empty() {
+                    let v = lower_bash_word(fb, fmt_word);
+                    fb.emit(
+                        MapleInst {
+                            op: OP_COPY,
+                            aux: 0,
+                            dst,
+                            src1: v,
+                            src2: 0,
+                            imm: 0,
+                        },
+                        span,
+                    );
+                    fb.emit_copy_metadata(dst, v);
+                } else {
+                    let mut acc: Option<u16> = None;
+                    let mut val_vars = Vec::with_capacity(val_words.len());
+                    for &vw in val_words {
+                        let v = lower_bash_word(fb, vw);
+                        val_vars.push(v);
+                        acc = Some(merge_bash_acc(fb, acc, v, span));
+                    }
+                    if let Some(res_v) = acc {
+                        fb.emit(
+                            MapleInst {
+                                op: OP_COPY,
+                                aux: 0,
+                                dst,
+                                src1: res_v,
+                                src2: 0,
+                                imm: 0,
+                            },
+                            span,
+                        );
+                        fb.emit_copy_metadata(dst, res_v);
+                        let fmt_raw = unquote_string(node_text(fmt_word).trim());
+                        let tpl = format_template_with_args(&fmt_raw, &val_vars, fb);
+                        if tpl.contains(TAINT_SENTINEL) {
+                            fb.var_const_str.remove(&dst);
+                            fb.var_template_str.insert(dst, tpl);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        // Inside non-`<top_level>` Bash functions, stdout `printf` acts as a command-substitution
+        // return value (`OP_RETURN` without terminating subsequent commands in the function).
+        if fb.name != "<top_level>" && idx < words.len() {
+            let val_words = if idx + 1 < words.len() {
+                &words[idx + 1..]
+            } else {
+                &words[idx..idx + 1]
+            };
+            let mut acc: Option<u16> = None;
+            for &vw in val_words {
+                let v = lower_bash_word(fb, vw);
+                acc = Some(merge_bash_acc(fb, acc, v, span));
+            }
+            if let Some(res_v) = acc {
+                emit_bash_stdout_return(fb, res_v, span);
             }
         }
         return;
     }
-    if cmd == "read" && words.len() >= 2 {
-        let target = node_text(*words.last().unwrap()).trim();
-        if is_simple_ident(target) {
-            let v = fb.get_or_alloc_var(target);
-            fb.emit(
-                MapleInst {
-                    op: OP_SOURCE,
-                    aux: 0,
-                    dst: v,
-                    src1: 0,
-                    src2: 0,
-                    imm: maple_abi::BIT_CLI_ARG | ALL_INJECTION_HAZ,
-                },
-                span,
-            );
+    if cmd == "echo" && fb.name != "<top_level>" && words.len() >= 2 {
+        let mut acc: Option<u16> = None;
+        for &w in &words[1..] {
+            let wt = node_text(w).trim();
+            if matches!(wt, "-n" | "-e" | "-E" | "-ne" | "-en") {
+                continue;
+            }
+            let v = lower_bash_word(fb, w);
+            acc = Some(merge_bash_acc(fb, acc, v, span));
         }
+        if let Some(res_v) = acc {
+            emit_bash_stdout_return(fb, res_v, span);
+        }
+        return;
+    }
+    if cmd == "read" && words.len() >= 2 {
+        let mut inline_redir: Option<u16> = None;
+        for &rnode in &redirects {
+            if let Some(rv) = extract_bash_input_redirect_var(fb, rnode) {
+                inline_redir = Some(rv);
+            }
+        }
+        let source_redir = inline_redir.or(fb.pending_bash_redir_var);
+        let mut targets = Vec::new();
+        let mut i = 1usize;
+        while i < words.len() {
+            let wt = node_text(words[i]).trim();
+            if matches!(wt, "-d" | "-n" | "-N" | "-p" | "-t" | "-u" | "-i" | "-a") {
+                i += 2;
+                continue;
+            }
+            if wt.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            if is_simple_ident(wt) {
+                targets.push(wt);
+            }
+            i += 1;
+        }
+        for target in targets {
+            let v = fb.get_or_alloc_var(target);
+            if let Some(rv) = source_redir {
+                fb.emit(
+                    MapleInst {
+                        op: OP_COPY,
+                        aux: 0,
+                        dst: v,
+                        src1: rv,
+                        src2: 0,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_copy_metadata(v, rv);
+            } else {
+                let mask = maple_abi::BIT_CLI_ARG | ALL_INJECTION_HAZ;
+                fb.emit(
+                    MapleInst {
+                        op: OP_SOURCE,
+                        aux: 0,
+                        dst: v,
+                        src1: 0,
+                        src2: 0,
+                        imm: mask,
+                    },
+                    span,
+                );
+                fb.var_source_mask.insert(v, mask);
+            }
+        }
+        return;
+    }
+    if cmd == "cat"
+        && words
+            .iter()
+            .skip(1)
+            .any(|w| unquote_string(node_text(*w).trim()) == "/dev/stdin")
+    {
+        let dst = fb.alloc_tmp();
+        let mask = maple_abi::BIT_HTTP_BODY | maple_abi::BIT_CLI_ARG | ALL_INJECTION_HAZ;
+        fb.emit(
+            MapleInst {
+                op: OP_SOURCE,
+                aux: 0,
+                dst,
+                src1: 0,
+                src2: 0,
+                imm: mask,
+            },
+            span,
+        );
+        fb.var_source_mask.insert(dst, mask);
         return;
     }
     if matches!(cmd, "eval" | "sh" | "bash") && words.len() >= 2 {
@@ -3708,6 +4914,102 @@ fn lower_bash_command(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>) {
             }
             let v = lower_bash_word(fb, w);
             emit_sink_inst(fb, 2, HAZ_CMDI, Some("bash"), v, span);
+        }
+        return;
+    }
+    if matches!(cmd, "sqlite3" | "mysql" | "psql") && words.len() >= 2 {
+        let mut i = 1usize;
+        while i < words.len() {
+            let wt = node_text(words[i]).trim();
+            if matches!(wt, "-c" | "-e" | "--execute" | "--command") && i + 1 < words.len() {
+                let v = lower_bash_word(fb, words[i + 1]);
+                emit_sink_inst(fb, 1, HAZ_SQLI, Some("sql"), v, span);
+                i += 2;
+                continue;
+            }
+            if matches!(wt, "-u" | "-p" | "-h" | "-P" | "-d" | "-U" | "-D" | "-f") {
+                i += 2;
+                continue;
+            }
+            if wt.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            let v = lower_bash_word(fb, words[i]);
+            if !fb.var_const_str.contains_key(&v) {
+                emit_sink_inst(fb, 1, HAZ_SQLI, Some("sql"), v, span);
+            }
+            i += 1;
+        }
+        return;
+    }
+    if matches!(cmd, "curl" | "wget") && words.len() >= 2 {
+        let mut i = 1usize;
+        while i < words.len() {
+            let wt = node_text(words[i]).trim();
+            if matches!(
+                wt,
+                "-X" | "-H"
+                    | "-d"
+                    | "-o"
+                    | "-O"
+                    | "-A"
+                    | "-u"
+                    | "-m"
+                    | "-T"
+                    | "--request"
+                    | "--header"
+                    | "--data"
+                    | "--data-raw"
+                    | "--data-binary"
+                    | "--output"
+                    | "--output-document"
+                    | "--max-time"
+                    | "--connect-timeout"
+                    | "--user-agent"
+            ) {
+                i += 2;
+                continue;
+            }
+            if wt.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            let v = lower_bash_word(fb, words[i]);
+            emit_sink_inst(fb, 5, HAZ_SSRF, None, v, span);
+            i += 1;
+        }
+        return;
+    }
+    if matches!(
+        cmd,
+        "cat" | "head" | "tail" | "rm" | "cp" | "mv" | "source" | "."
+    ) && words.len() >= 2
+    {
+        let mut i = 1usize;
+        while i < words.len() {
+            let wt = node_text(words[i]).trim();
+            if matches!(cmd, "head" | "tail") && matches!(wt, "-n" | "-c") {
+                i += 2;
+                continue;
+            }
+            if wt.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            let unq = unquote_string(wt);
+            if matches!(
+                unq.as_str(),
+                "/dev/stdin" | "/dev/null" | "/dev/stdout" | "/dev/stderr"
+            ) {
+                i += 1;
+                continue;
+            }
+            let v = lower_bash_word(fb, words[i]);
+            if !fb.var_const_str.contains_key(&v) {
+                emit_sink_inst(fb, 4, HAZ_PATH, None, v, span);
+            }
+            i += 1;
         }
     }
 }
@@ -3728,6 +5030,109 @@ fn lower_bash_value(fb: &mut FnBuilder<'_>, txt: &str, span: (u32, u32)) -> u16 
         .unwrap_or(txt)
         .trim();
 
+    // Command substitution `$(...)` / `` `...` ``:
+    // 1. Stdin-reading command/pipeline (`$(cat /dev/stdin)`, `$(cat)`, `$(tr ... | grep ... | cut ...)`,
+    //    `$(sed ...)`, `$(awk ...)`, `$(jq ...)`, `$(head ...)`, `$(tail ...)` with no file operand
+    //    and no unquoted `$var` already present) -> tainted stdin/HTTP body source.
+    // 2. Bash helper function invocation (`$(make_reader)`, `$(helper "$x")`) -> `OP_CALL_SUMMARY`.
+    if let Some(sub_cmd) = inner
+        .strip_prefix("$(")
+        .and_then(|s| s.strip_suffix(')'))
+        .or_else(|| inner.strip_prefix('`').and_then(|s| s.strip_suffix('`')))
+    {
+        let first_stage = split_bash_first_pipeline_stage(sub_cmd);
+        let stage_tokens = tokenize_bash_stage(first_stage);
+        let parts: Vec<&str> = sub_cmd.split_whitespace().collect();
+        if (parts.len() >= 2 && parts[0] == "cat" && parts[1] == "/dev/stdin")
+            || is_bash_stdin_filter_stage(first_stage, &stage_tokens)
+        {
+            let dst = fb.alloc_tmp();
+            let mask = maple_abi::BIT_HTTP_BODY | maple_abi::BIT_CLI_ARG | ALL_INJECTION_HAZ;
+            fb.emit(
+                MapleInst {
+                    op: OP_SOURCE,
+                    aux: 0,
+                    dst,
+                    src1: 0,
+                    src2: 0,
+                    imm: mask,
+                },
+                span,
+            );
+            fb.var_source_mask.insert(dst, mask);
+            return dst;
+        }
+        if let Some((cmd_tok, false)) = stage_tokens.first()
+            && is_simple_ident(cmd_tok)
+            && !is_bash_builtin_or_external_cmd(cmd_tok)
+        {
+            let mut arg_vars = Vec::new();
+            for (arg_raw, is_sq) in &stage_tokens[1..] {
+                let av = if *is_sq {
+                    fb.emit_const_str(arg_raw, span)
+                } else {
+                    lower_bash_value(fb, arg_raw, span)
+                };
+                arg_vars.push(av);
+            }
+            let capped = arg_vars.len().min(MAPLE_MAX_PARAMS);
+            let mut arg_param_map = [MAPLE_ARG_NONE; MAPLE_MAX_PARAMS];
+            let mut arg_sanitize_mask = 0u64;
+            for (idx, &av) in arg_vars.iter().take(capped).enumerate() {
+                fb.emit(
+                    MapleInst {
+                        op: OP_ARG,
+                        aux: idx as u8,
+                        dst: 0,
+                        src1: av,
+                        src2: 0,
+                        imm: 0,
+                    },
+                    span,
+                );
+                if let Some(&p) = fb.var_param_origin.get(&av) {
+                    arg_param_map[idx] = p;
+                }
+                if let Some(&sm) = fb.var_sanitize_mask.get(&av) {
+                    arg_sanitize_mask |= sm;
+                }
+            }
+            let ret_var = fb.alloc_tmp();
+            let (blk, local_off) = fb.emit(
+                MapleInst {
+                    op: OP_CALL_SUMMARY,
+                    aux: capped as u8,
+                    dst: ret_var,
+                    src1: u16::MAX,
+                    src2: 0,
+                    imm: u32::MAX as u64,
+                },
+                span,
+            );
+            let cs_idx = fb.call_sites.len();
+            fb.call_sites.push(PendingCallSite {
+                inst_idx: 0,
+                callee_raw: cmd_tok.clone(),
+                receiver_name: None,
+                receiver_type: None,
+                method_name: cmd_tok.clone(),
+                receiver_var: None,
+                arg_vars,
+                ret_var,
+                arg_param_map,
+                arg_sanitize_mask,
+                ret_reaches_caller_ret: false,
+                start_byte: span.0,
+                end_byte: span.1,
+                receiver_source_call: None,
+                speculative_sink_insts: Vec::new(),
+            });
+            fb.call_locs.push((cs_idx, blk, local_off));
+            fb.var_from_call.insert(ret_var, cs_idx);
+            return ret_var;
+        }
+    }
+
     if let Some(mask) = catalog::classify_source_expr("bash", inner) {
         let dst = fb.alloc_tmp();
         fb.emit(
@@ -3741,6 +5146,7 @@ fn lower_bash_value(fb: &mut FnBuilder<'_>, txt: &str, span: (u32, u32)) -> u16 
             },
             span,
         );
+        fb.var_source_mask.insert(dst, mask);
         return dst;
     }
     if let Some(var) = inner.strip_prefix('$') {
@@ -3769,6 +5175,7 @@ fn lower_bash_value(fb: &mut FnBuilder<'_>, txt: &str, span: (u32, u32)) -> u16 
                 let next = bytes[idx + 1];
                 if next.is_ascii_digit() || matches!(next, b'@' | b'*') {
                     let src_v = fb.alloc_tmp();
+                    let mask = maple_abi::BIT_CLI_ARG | ALL_INJECTION_HAZ;
                     fb.emit(
                         MapleInst {
                             op: OP_SOURCE,
@@ -3776,10 +5183,11 @@ fn lower_bash_value(fb: &mut FnBuilder<'_>, txt: &str, span: (u32, u32)) -> u16 
                             dst: src_v,
                             src1: 0,
                             src2: 0,
-                            imm: maple_abi::BIT_CLI_ARG | ALL_INJECTION_HAZ,
+                            imm: mask,
                         },
                         span,
                     );
+                    fb.var_source_mask.insert(src_v, mask);
                     acc = Some(merge_bash_acc(fb, acc, src_v, span));
                     tpl.push_str(TAINT_SENTINEL);
                     idx += 2;
@@ -3791,6 +5199,7 @@ fn lower_bash_value(fb: &mut FnBuilder<'_>, txt: &str, span: (u32, u32)) -> u16 
                     let tok = &inner[idx + 2..idx + 2 + rel_end];
                     let v = if tok.as_bytes().first().is_some_and(u8::is_ascii_digit) {
                         let src_v = fb.alloc_tmp();
+                        let mask = maple_abi::BIT_CLI_ARG | ALL_INJECTION_HAZ;
                         fb.emit(
                             MapleInst {
                                 op: OP_SOURCE,
@@ -3798,10 +5207,11 @@ fn lower_bash_value(fb: &mut FnBuilder<'_>, txt: &str, span: (u32, u32)) -> u16 
                                 dst: src_v,
                                 src1: 0,
                                 src2: 0,
-                                imm: maple_abi::BIT_CLI_ARG | ALL_INJECTION_HAZ,
+                                imm: mask,
                             },
                             span,
                         );
+                        fb.var_source_mask.insert(src_v, mask);
                         src_v
                     } else {
                         let vn = tok
@@ -3809,7 +5219,27 @@ fn lower_bash_value(fb: &mut FnBuilder<'_>, txt: &str, span: (u32, u32)) -> u16 
                             .next()
                             .unwrap_or(tok)
                             .trim();
-                        fb.get_or_alloc_var(vn)
+                        if catalog::is_cgi_http_env_var(vn) {
+                            let src_v = fb.alloc_tmp();
+                            let mask = maple_abi::BIT_HTTP_HEADER
+                                | maple_abi::BIT_HTTP_PARAM
+                                | ALL_INJECTION_HAZ;
+                            fb.emit(
+                                MapleInst {
+                                    op: OP_SOURCE,
+                                    aux: 0,
+                                    dst: src_v,
+                                    src1: 0,
+                                    src2: 0,
+                                    imm: mask,
+                                },
+                                span,
+                            );
+                            fb.var_source_mask.insert(src_v, mask);
+                            src_v
+                        } else {
+                            fb.get_or_alloc_var(vn)
+                        }
                     };
                     acc = Some(merge_bash_acc(fb, acc, v, span));
                     tpl.push_str(TAINT_SENTINEL);
@@ -3823,7 +5253,28 @@ fn lower_bash_value(fb: &mut FnBuilder<'_>, txt: &str, span: (u32, u32)) -> u16 
                     {
                         j += 1;
                     }
-                    let v = fb.get_or_alloc_var(&inner[start..j]);
+                    let vn = &inner[start..j];
+                    let v = if catalog::is_cgi_http_env_var(vn) {
+                        let src_v = fb.alloc_tmp();
+                        let mask = maple_abi::BIT_HTTP_HEADER
+                            | maple_abi::BIT_HTTP_PARAM
+                            | ALL_INJECTION_HAZ;
+                        fb.emit(
+                            MapleInst {
+                                op: OP_SOURCE,
+                                aux: 0,
+                                dst: src_v,
+                                src1: 0,
+                                src2: 0,
+                                imm: mask,
+                            },
+                            span,
+                        );
+                        fb.var_source_mask.insert(src_v, mask);
+                        src_v
+                    } else {
+                        fb.get_or_alloc_var(vn)
+                    };
                     acc = Some(merge_bash_acc(fb, acc, v, span));
                     tpl.push_str(TAINT_SENTINEL);
                     idx = j;
@@ -3862,6 +5313,556 @@ fn merge_bash_acc(fb: &mut FnBuilder<'_>, acc: Option<u16>, next: u16, span: (u3
             tmp
         }
     }
+}
+
+/// Emits `OP_RETURN` for Bash function stdout output (`printf` without `-v` / `echo`) WITHOUT
+/// marking the current block terminated, so subsequent commands in the same Bash function still execute.
+fn emit_bash_stdout_return(fb: &mut FnBuilder<'_>, ret_var: u16, span: (u32, u32)) {
+    if let Some(&cs_idx) = fb.var_from_call.get(&ret_var)
+        && let Some(cs) = fb.call_sites.get_mut(cs_idx)
+    {
+        cs.ret_reaches_caller_ret = true;
+    }
+    fb.emit(
+        MapleInst {
+            op: OP_RETURN,
+            aux: 0,
+            dst: 0,
+            src1: ret_var,
+            src2: 0,
+            imm: 0,
+        },
+        span,
+    );
+}
+
+/// Extracts Bash variable names referenced via `$var` / `${var...}` in `text`.
+fn extract_bash_referenced_vars(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut in_single_quote = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            in_single_quote = !in_single_quote;
+            i += 1;
+            continue;
+        }
+        if !in_single_quote && b == b'$' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if next == b'{'
+                && let Some(rel_end) = text[i + 2..].find('}')
+            {
+                let tok = &text[i + 2..i + 2 + rel_end];
+                let name = tok
+                    .split([':', '-', '+', '=', '?', '/', '#', '%'])
+                    .next()
+                    .unwrap_or(tok)
+                    .trim();
+                if is_simple_ident(name) && !out.iter().any(|s| s == name) {
+                    out.push(name.to_string());
+                }
+                i += 3 + rel_end;
+                continue;
+            }
+            if next.is_ascii_alphabetic() || next == b'_' {
+                let start = i + 1;
+                let mut j = start;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                let name = &text[start..j];
+                if !out.iter().any(|s| s == name) {
+                    out.push(name.to_string());
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Seeds Bash dynamic-scope variables from an enclosing scope's tainted variables into `fb`
+/// whenever they are referenced inside `body`.
+fn seed_bash_dynamic_scope_vars(
+    fb: &mut FnBuilder<'_>,
+    enclosing_taint: &HashMap<String, u64>,
+    body: NodeRef<'_, '_>,
+    span: (u32, u32),
+) {
+    for vn in extract_bash_referenced_vars(node_text(body)) {
+        if let Some(&mask) = enclosing_taint.get(&vn)
+            && mask != 0
+        {
+            let v = fb.get_or_alloc_var(&vn);
+            fb.emit(
+                MapleInst {
+                    op: OP_SOURCE,
+                    aux: 0,
+                    dst: v,
+                    src1: 0,
+                    src2: 0,
+                    imm: mask,
+                },
+                span,
+            );
+            fb.var_source_mask.insert(v, mask);
+        }
+    }
+}
+
+/// Extracts the first pipeline stage of a Bash command substitution respecting single/double quotes.
+fn split_bash_first_pipeline_stage(cmd: &str) -> &str {
+    let bytes = cmd.as_bytes();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && !in_sq {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' && !in_dq {
+            in_sq = !in_sq;
+        } else if b == b'"' && !in_sq {
+            in_dq = !in_dq;
+        } else if !in_sq && !in_dq && b == b'|' {
+            return cmd[..i].trim();
+        }
+        i += 1;
+    }
+    cmd.trim()
+}
+
+/// Tokenizes a single Bash pipeline stage into `(token, was_single_quoted)` pairs.
+fn tokenize_bash_stage(stage: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let bytes = stage.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'\'' {
+            let start = i + 1;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\'' {
+                i += 1;
+            }
+            out.push((stage[start..i].to_string(), true));
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            out.push((stage[start..i].to_string(), false));
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        out.push((stage[start..i].to_string(), false));
+    }
+    out
+}
+
+/// Returns true if the first stage of a Bash command substitution is a stdin-reading filter
+/// (`tr`, `grep`, `sed`, `awk`, `cut`, `jq`, `cat`, `head`, `tail`) with NO unquoted `$var`
+/// reference and NO regular file path operand.
+fn is_bash_stdin_filter_stage(stage: &str, tokens: &[(String, bool)]) -> bool {
+    let Some((cmd, false)) = tokens.first() else {
+        return false;
+    };
+    let cmd = cmd.as_str();
+    if !matches!(
+        cmd,
+        "tr" | "grep"
+            | "egrep"
+            | "fgrep"
+            | "sed"
+            | "awk"
+            | "gawk"
+            | "mawk"
+            | "cut"
+            | "jq"
+            | "cat"
+            | "head"
+            | "tail"
+    ) {
+        return false;
+    }
+    // If an unquoted `$var` / `$1` is already referenced in the first stage, let variable
+    // propagation handle it rather than synthesizing a fresh stdin source.
+    for (tok, is_sq) in &tokens[1..] {
+        if !*is_sq && tok.contains('$') {
+            return false;
+        }
+    }
+    // Check for explicit file redirection `< file` (allow `/dev/stdin`, reject regular files).
+    if stage.contains('<') && !stage.contains("/dev/stdin") {
+        return false;
+    }
+    let is_stdin_operand = |t: &str| matches!(t, "-" | "/dev/stdin");
+    match cmd {
+        // `tr` never takes file operands — it always reads stdin.
+        "tr" => true,
+        "cat" => {
+            let mut has_file = false;
+            for (tok, is_sq) in &tokens[1..] {
+                if !*is_sq && tok.starts_with('-') && tok != "-" {
+                    continue;
+                }
+                if !is_stdin_operand(tok) {
+                    has_file = true;
+                    break;
+                }
+            }
+            !has_file
+        }
+        "head" | "tail" => {
+            let mut i = 1usize;
+            while i < tokens.len() {
+                let (tok, is_sq) = &tokens[i];
+                if !*is_sq && matches!(tok.as_str(), "-n" | "-c") {
+                    i += 2;
+                    continue;
+                }
+                if !*is_sq && tok.starts_with('-') && tok != "-" {
+                    i += 1;
+                    continue;
+                }
+                if !is_stdin_operand(tok) {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+        "cut" => {
+            let mut i = 1usize;
+            while i < tokens.len() {
+                let (tok, is_sq) = &tokens[i];
+                if !*is_sq && matches!(tok.as_str(), "-d" | "-f" | "-c" | "-b") {
+                    i += 2;
+                    continue;
+                }
+                if !*is_sq && tok.starts_with('-') && tok != "-" {
+                    i += 1;
+                    continue;
+                }
+                if !is_stdin_operand(tok) {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+        "grep" | "egrep" | "fgrep" => {
+            let mut has_pattern = false;
+            let mut i = 1usize;
+            while i < tokens.len() {
+                let (tok, is_sq) = &tokens[i];
+                if !*is_sq && tok == "-e" {
+                    has_pattern = true;
+                    i += 2;
+                    continue;
+                }
+                if !*is_sq && matches!(tok.as_str(), "-f" | "-m" | "-A" | "-B" | "-C") {
+                    if tok == "-f" {
+                        has_pattern = true;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if !*is_sq && tok.starts_with('-') && tok != "-" {
+                    i += 1;
+                    continue;
+                }
+                if !has_pattern {
+                    has_pattern = true;
+                    i += 1;
+                    continue;
+                }
+                if !is_stdin_operand(tok) {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+        "sed" => {
+            let mut has_script = false;
+            let mut i = 1usize;
+            while i < tokens.len() {
+                let (tok, is_sq) = &tokens[i];
+                if !*is_sq && matches!(tok.as_str(), "-e" | "-f") {
+                    has_script = true;
+                    i += 2;
+                    continue;
+                }
+                if !*is_sq && tok.starts_with('-') && tok != "-" {
+                    i += 1;
+                    continue;
+                }
+                if !has_script {
+                    has_script = true;
+                    i += 1;
+                    continue;
+                }
+                if !is_stdin_operand(tok) {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+        "awk" | "gawk" | "mawk" => {
+            let mut has_prog = false;
+            let mut i = 1usize;
+            while i < tokens.len() {
+                let (tok, is_sq) = &tokens[i];
+                if !*is_sq && matches!(tok.as_str(), "-F" | "-v" | "-f") {
+                    if tok == "-f" {
+                        has_prog = true;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if !*is_sq && tok.starts_with('-') && tok != "-" {
+                    i += 1;
+                    continue;
+                }
+                if !has_prog {
+                    has_prog = true;
+                    i += 1;
+                    continue;
+                }
+                if !is_stdin_operand(tok) {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+        "jq" => {
+            let mut has_filter = false;
+            let mut i = 1usize;
+            while i < tokens.len() {
+                let (tok, is_sq) = &tokens[i];
+                if !*is_sq && matches!(tok.as_str(), "--arg" | "--argjson") {
+                    i += 3;
+                    continue;
+                }
+                if !*is_sq && matches!(tok.as_str(), "-f" | "--from-file") {
+                    has_filter = true;
+                    i += 2;
+                    continue;
+                }
+                if !*is_sq && tok.starts_with('-') && tok != "-" {
+                    i += 1;
+                    continue;
+                }
+                if !has_filter {
+                    has_filter = true;
+                    i += 1;
+                    continue;
+                }
+                if !is_stdin_operand(tok) {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Returns true if `cmd` is a standard shell builtin or external utility rather than a
+/// user-defined Bash helper function.
+fn is_bash_builtin_or_external_cmd(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "echo"
+            | "printf"
+            | "tr"
+            | "grep"
+            | "egrep"
+            | "fgrep"
+            | "sed"
+            | "awk"
+            | "gawk"
+            | "mawk"
+            | "cut"
+            | "jq"
+            | "cat"
+            | "head"
+            | "tail"
+            | "sort"
+            | "uniq"
+            | "wc"
+            | "ls"
+            | "date"
+            | "uname"
+            | "pwd"
+            | "basename"
+            | "dirname"
+            | "mktemp"
+            | "id"
+            | "whoami"
+            | "hostname"
+            | "true"
+            | "false"
+            | "test"
+            | "expr"
+            | "seq"
+            | "env"
+            | "printenv"
+            | "readlink"
+            | "realpath"
+            | "base64"
+            | "rev"
+            | "xargs"
+            | "find"
+            | "curl"
+            | "wget"
+            | "python"
+            | "python3"
+            | "perl"
+            | "ruby"
+            | "node"
+            | "sh"
+            | "bash"
+            | "eval"
+            | "sqlite3"
+            | "mysql"
+            | "psql"
+    )
+}
+
+/// Lowers a C++ `condition_declaration` (`if (FILE *_fp = std::fopen(...))`) by binding the
+/// declared variable to its initializer expression and returning the variable's slot ID.
+fn lower_cpp_condition_decl(
+    fb: &mut FnBuilder<'_>,
+    decl: NodeRef<'_, '_>,
+    depth: u32,
+) -> Option<u16> {
+    let span = node_span(decl);
+    let kids: Vec<_> = decl
+        .children()
+        .filter(|c| !node_text(*c).trim().is_empty())
+        .collect();
+    if let Some(eq_pos) = kids.iter().position(|k| node_text(*k).trim() == "=")
+        && eq_pos > 0
+        && let Some(&rhs) = kids.get(eq_pos + 1)
+    {
+        let lhs_decl = kids[eq_pos - 1];
+        if let Some(id) = find_first(lhs_decl, is_ident_node) {
+            lower_assign_pair(fb, id, "=", rhs, span, depth);
+            return Some(fb.get_or_alloc_var(node_text(id).trim()));
+        }
+    }
+    if let Some(init_node) = find_first(decl, |n| n.kind() == "init_declarator")
+        && lower_assignment_or_decl(fb, init_node, depth)
+        && let Some(id) = find_first(init_node, is_ident_node)
+    {
+        return Some(fb.get_or_alloc_var(node_text(id).trim()));
+    }
+    None
+}
+
+/// Extracts ordered tuple binding slots from a Rust tuple pattern `(a, _, mut b)` ->
+/// `Some(vec![Some("a"), None, Some("b")])`. Returns `None` for non-tuple patterns.
+fn extract_rust_tuple_pattern_slots(pat: NodeRef<'_, '_>) -> Option<Vec<Option<String>>> {
+    let inner = find_first(pat, |n| n.kind() == "tuple_pattern")?;
+    let mut elem_nodes: Vec<NodeRef<'_, '_>> = Vec::new();
+    let mut stack = vec![inner];
+    while let Some(cur) = stack.pop() {
+        let k = cur.kind();
+        let t = node_text(cur).trim();
+        if matches!(t, "(" | ")" | "," | "") {
+            continue;
+        }
+        if matches!(
+            k,
+            "tuple_pattern" | "tuple_pattern_tail" | "pattern_list" | "patterns"
+        ) || is_list_spine(k)
+        {
+            push_children_rev(&mut stack, cur);
+            continue;
+        }
+        elem_nodes.push(cur);
+    }
+    if elem_nodes.len() < 2 {
+        return None;
+    }
+    let mut slots = Vec::with_capacity(elem_nodes.len());
+    for elem in elem_nodes {
+        let txt = node_text(elem).trim();
+        if txt == "_" {
+            slots.push(None);
+        } else {
+            let idents = extract_rust_pattern_idents(elem);
+            slots.push(idents.into_iter().next());
+        }
+    }
+    Some(slots)
+}
+
+/// Extracts ordered tuple expression element nodes from a Rust tuple literal `(expr1, expr2, ...)`.
+fn extract_rust_tuple_expr_elements<'t, 'g>(rhs: NodeRef<'t, 'g>) -> Option<Vec<NodeRef<'t, 'g>>> {
+    let unwrapped = unwrap_transparent_expr(rhs);
+    if unwrapped.kind() != "tuple_expression" {
+        return None;
+    }
+    let mut out: Vec<NodeRef<'t, 'g>> = Vec::new();
+    let mut stack = vec![unwrapped];
+    while let Some(cur) = stack.pop() {
+        let k = cur.kind();
+        let t = node_text(cur).trim();
+        if matches!(t, "(" | ")" | "," | "") {
+            continue;
+        }
+        if matches!(
+            k,
+            "tuple_expression"
+                | "tuple_expression_tail"
+                | "tuple_expression_elements"
+                | "tuple_items"
+                | "tuple_suffix"
+        ) || is_list_spine(k)
+        {
+            push_children_rev(&mut stack, cur);
+            continue;
+        }
+        out.push(cur);
+    }
+    (out.len() >= 2).then_some(out)
 }
 
 // -----------------------------------------------------------------------------
@@ -3923,18 +5924,117 @@ fn lower_assignment_or_decl(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth
         | "short_var_declaration"
         | "condition_short_var_declaration"
         | "assignment_statement" => {
-            let kids: Vec<_> = node.children().collect();
+            let kids: Vec<_> = node
+                .children()
+                .filter(|c| !node_text(*c).trim().is_empty())
+                .collect();
             if kids.len() < 3 {
                 return false;
             }
-            let op = node_text(kids[1]).trim();
-            if !op.ends_with('=') || matches!(op, "==" | "===" | "!=" | "!==" | "<=" | ">=") {
+            let Some(op_pos) = kids.iter().position(|k| {
+                let op = node_text(*k).trim();
+                op.ends_with('=') && !matches!(op, "==" | "===" | "!=" | "!==" | "<=" | ">=")
+            }) else {
+                return false;
+            };
+            if op_pos == 0 || op_pos + 1 >= kids.len() {
                 return false;
             }
-            lower_assign_pair(fb, kids[0], op, kids[2], span, depth);
+            let op = node_text(kids[op_pos]).trim();
+            if op_pos == 1 && kids.len() == 3 {
+                lower_assign_pair(fb, kids[0], op, kids[2], span, depth);
+                return true;
+            }
+            // Go multi-LHS short-var decl / assignment flattened into siblings:
+            // `[lhs0, ",", lhs1..., ":=" | "=", rhs0, ("," rhs1...)]`
+            let mut lhs_nodes: Vec<NodeRef<'_, '_>> = Vec::new();
+            for &ch in &kids[..op_pos] {
+                if node_text(ch).trim() == "," {
+                    continue;
+                }
+                if ch.kind().ends_with("_list") {
+                    for sub in ch.children() {
+                        let st = node_text(sub).trim();
+                        if !st.is_empty() && st != "," {
+                            lhs_nodes.push(sub);
+                        }
+                    }
+                } else {
+                    lhs_nodes.push(ch);
+                }
+            }
+            let mut rhs_nodes: Vec<NodeRef<'_, '_>> = Vec::new();
+            for &ch in &kids[op_pos + 1..] {
+                if node_text(ch).trim() == "," {
+                    continue;
+                }
+                if ch.kind().ends_with("_list") {
+                    for sub in ch.children() {
+                        let st = node_text(sub).trim();
+                        if !st.is_empty() && st != "," {
+                            rhs_nodes.push(sub);
+                        }
+                    }
+                } else {
+                    rhs_nodes.push(ch);
+                }
+            }
+            if rhs_nodes.is_empty() || lhs_nodes.is_empty() {
+                return false;
+            }
+            if lhs_nodes.len() == rhs_nodes.len() {
+                for (ln, rn) in lhs_nodes.into_iter().zip(rhs_nodes) {
+                    if node_text(ln).trim() == "_" {
+                        let _ = lower_expr(fb, rn, depth + 1);
+                    } else {
+                        lower_assign_pair(fb, ln, op, rn, span, depth);
+                    }
+                }
+                return true;
+            }
+            // Multi-value return (`rawBytes, _ := io.ReadAll(r.Body)`, `v, ok := m[k]`, `val, err := fn(x)`)
+            let rhs_expr = rhs_nodes[0];
+            let rhs_var = lower_expr(fb, rhs_expr, depth + 1);
+            let lhs0_txt = node_text(lhs_nodes[0]).trim();
+            if lhs0_txt != "_" && is_simple_ident(lhs0_txt) {
+                let dst0 = fb.get_or_alloc_var(lhs0_txt);
+                fb.emit(
+                    MapleInst {
+                        op: OP_COPY,
+                        aux: 0,
+                        dst: dst0,
+                        src1: rhs_var,
+                        src2: 0,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_copy_metadata(dst0, rhs_var);
+            }
+            if let Some(&lhs1) = lhs_nodes.get(1) {
+                let lhs1_txt = node_text(lhs1).trim();
+                if lhs1_txt != "_" && is_simple_ident(lhs1_txt) {
+                    let dst1 = fb.get_or_alloc_var(lhs1_txt);
+                    let unwrapped_rhs = unwrap_transparent_expr(rhs_expr);
+                    if let Some((map_node, key_node)) = decompose_subscript(unwrapped_rhs) {
+                        let map_txt = node_text(map_node).trim();
+                        let map_var = if is_simple_ident(map_txt) {
+                            fb.get_or_alloc_var(map_txt)
+                        } else {
+                            lower_container_target(fb, map_node, depth + 1)
+                        };
+                        if let Some((key_v, _, _)) = resolve_guarded_target(fb, key_node) {
+                            fb.var_map_membership.insert(dst1, (map_var, key_v));
+                        }
+                    }
+                    if let Some(&ev) = fb.var_err_validator.get(&rhs_var) {
+                        fb.var_err_validator.insert(dst1, ev);
+                    }
+                }
+            }
             true
         }
-        "variable_declarator" | "var_decl" => {
+        "variable_declarator" | "var_decl" | "var_spec" | "const_spec" => {
             let kids: Vec<_> = node.children().collect();
             // TypeScript uses `optional_initializer`; Java/C# uses `"=" rhs`
             let id_node = find_first(node, is_ident_node);
@@ -3969,9 +6069,39 @@ fn lower_assignment_or_decl(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth
                 .copied()
                 .find(|k| !matches!(node_text(*k).trim(), "let" | "mut" | ":"));
             if let (Some(pat), Some(r)) = (pat_node, rhs) {
+                // Exact element-wise Rust tuple pattern destructuring:
+                // `let (a, b) = (expr1, expr2);` -> bind `a = expr1`, `b = expr2` individually!
+                if let (Some(slots), Some(elems)) = (
+                    extract_rust_tuple_pattern_slots(pat),
+                    extract_rust_tuple_expr_elements(r),
+                ) && slots.len() == elems.len()
+                {
+                    for (slot, elem_node) in slots.into_iter().zip(elems) {
+                        let ev = lower_expr(fb, elem_node, depth + 1);
+                        if let Some(name) = slot {
+                            let dst = fb.get_or_alloc_var(&name);
+                            fb.emit(
+                                MapleInst {
+                                    op: OP_COPY,
+                                    aux: 0,
+                                    dst,
+                                    src1: ev,
+                                    src2: 0,
+                                    imm: 0,
+                                },
+                                span,
+                            );
+                            fb.emit_copy_metadata(dst, ev);
+                        }
+                    }
+                    return true;
+                }
                 let bound = extract_rust_pattern_idents(pat);
-                if bound.len() > 1 {
-                    // Tuple / struct destructuring: `let (a, b) = expr;`
+                if bound.len() > 1
+                    || (bound.len() == 1
+                        && find_first(pat, |n| n.kind() == "tuple_pattern").is_some())
+                {
+                    // Non-literal tuple / struct destructuring: `let (a, b) = expr;` or `let (_, b) = expr;`
                     let rhs_var = lower_expr(fb, r, depth + 1);
                     for name in bound {
                         let dst = fb.get_or_alloc_var(&name);
@@ -3997,11 +6127,15 @@ fn lower_assignment_or_decl(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth
             }
             false
         }
+        "condition_declaration" if is_c_or_cpp(fb.language) => {
+            lower_cpp_condition_decl(fb, node, depth).is_some()
+        }
         "init_declarator" => {
             let kids: Vec<_> = node.children().collect();
             if kids.len() >= 3 && node_text(kids[1]).trim() == "=" {
                 if let Some(id) = find_first(kids[0], is_ident_node) {
                     lower_assign_pair(fb, id, "=", kids[2], span, depth);
+                    try_register_c_stack_array(fb, kids[0], Some(kids[2]), span);
                     return true;
                 }
             } else if let Some(opt_init) = child_of_kind(node, "optional_initializer") {
@@ -4009,31 +6143,65 @@ fn lower_assignment_or_decl(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth
                     .or_else(|| opt_init.children().nth(1));
                 if let (Some(id), Some(r)) = (find_first(kids[0], is_ident_node), rhs) {
                     lower_assign_pair(fb, id, "=", r, span, depth);
+                    try_register_c_stack_array(fb, kids[0], Some(r), span);
                     return true;
                 }
+            }
+            if !kids.is_empty() && try_register_c_stack_array(fb, kids[0], None, span).is_some() {
+                return true;
+            }
+            false
+        }
+        "for_init" | "for_initializer" => {
+            let kids: Vec<_> = node
+                .children()
+                .filter(|c| !node_text(*c).trim().is_empty())
+                .collect();
+            if let Some(opt_init) = child_of_kind(node, "optional_initializer") {
+                let rhs = child_of_kind(opt_init, "initializer_value")
+                    .or_else(|| opt_init.children().nth(1));
+                let decl = child_of_kind(node, "for_declarator")
+                    .or_else(|| kids.iter().rev().nth(1).copied());
+                if let (Some(d), Some(r)) = (decl, rhs)
+                    && let Some(id) = find_first(d, is_ident_node)
+                {
+                    lower_assign_pair(fb, id, "=", r, span, depth);
+                    return true;
+                }
+            } else if let Some(eq_pos) = kids.iter().position(|k| node_text(*k).trim() == "=")
+                && eq_pos > 0
+                && let Some(&rhs) = kids.get(eq_pos + 1)
+                && let Some(id) = find_first(kids[eq_pos - 1], is_ident_node)
+            {
+                lower_assign_pair(fb, id, "=", rhs, span, depth);
+                return true;
+            }
+            false
+        }
+        "unresolved_init_declarator" | "unresolved_array_declarator" | "array_declarator"
+            if is_c_or_cpp(fb.language) =>
+        {
+            let kids: Vec<_> = node
+                .children()
+                .filter(|c| !node_text(*c).trim().is_empty())
+                .collect();
+            if let Some(eq_pos) = kids.iter().position(|k| node_text(*k).trim() == "=")
+                && eq_pos > 0
+                && let Some(&rhs) = kids.get(eq_pos + 1)
+                && let Some(id) = find_first(kids[0], is_ident_node)
+            {
+                lower_assign_pair(fb, id, "=", rhs, span, depth);
+                try_register_c_stack_array(fb, kids[0], Some(rhs), span);
+                return true;
+            }
+            if try_register_c_stack_array(fb, node, None, span).is_some() {
+                return true;
             }
             false
         }
         "variable_assignment" => {
             let raw = node_text(node).trim();
-            if let Some((lhs, rhs)) = raw.split_once('=') {
-                let lhs_var = fb.get_or_alloc_var(lhs.trim());
-                let val_var = lower_bash_value(fb, rhs.trim(), span);
-                fb.emit(
-                    MapleInst {
-                        op: OP_COPY,
-                        aux: 0,
-                        dst: lhs_var,
-                        src1: val_var,
-                        src2: 0,
-                        imm: 0,
-                    },
-                    span,
-                );
-                fb.emit_copy_metadata(lhs_var, val_var);
-                return true;
-            }
-            false
+            lower_bash_assign_str(fb, raw, span)
         }
         _ => false,
     }
@@ -4081,6 +6249,8 @@ fn lower_assign_pair(
 
     // 1. Subscript assignment: `d["a"] = x` / `map[k] = x` -> `OP_STORE_KEY`
     //    Also detects `session["k"] = bar` / `flask.session["k"] = bar` -> Trust Boundary sink!
+    //    In C/C++, also emits pointer deref checks (`TS_MAYBE_NULL`/`TS_FREED`) and hardware
+    //    `OP_INT_CHECK(INT_CHECK_IN_BOUNDS)` write bounds checks (`rule_id = 26`).
     if let Some((obj_node, key_node)) = decompose_subscript(lhs) {
         let obj_txt = node_text(obj_node).trim().to_ascii_lowercase();
         if obj_txt == "session" || obj_txt.ends_with(".session") {
@@ -4091,11 +6261,70 @@ fn lower_assign_pair(
             }
         }
         let obj_var = lower_container_target(fb, obj_node, depth + 1);
+        if is_c_or_cpp(fb.language) {
+            let idx_var = lower_expr(fb, key_node, depth + 1);
+            emit_c_deref_checks(fb, obj_var, !fb.stack_array_vars.contains(&obj_var), span);
+            emit_c_subscript_bounds_check(fb, obj_var, idx_var, true, span);
+            if let Some(sk) = extract_static_key_bytes(key_node) {
+                fb.emit(
+                    MapleInst {
+                        op: OP_STORE_KEY,
+                        aux: 1,
+                        dst: obj_var,
+                        src1: 0,
+                        src2: rhs_var,
+                        imm: fnv1a_56(sk.as_bytes()),
+                    },
+                    span,
+                );
+            } else {
+                fb.emit(
+                    MapleInst {
+                        op: OP_STORE_KEY,
+                        aux: 0,
+                        dst: obj_var,
+                        src1: idx_var,
+                        src2: rhs_var,
+                        imm: 0,
+                    },
+                    span,
+                );
+            }
+            return;
+        }
         emit_store_key_node(fb, obj_var, key_node, rhs_var, span, depth + 1);
         return;
     }
 
-    // 2. Field assignment: `obj.field = x` / `self.field = x` -> `OP_STORE_KEY` (+ `OP_STORE_FIELD_SUMMARY` + DOM XSS check)
+    // 1b. C/C++ pointer dereference assignment LHS: `*p = val` -> null & UAF checks!
+    if is_c_or_cpp(fb.language) && lhs_text.starts_with('*') {
+        let unwrapped_lhs = unwrap_transparent_expr(lhs);
+        let lhs_kids: Vec<_> = unwrapped_lhs
+            .children()
+            .filter(|c| !node_text(*c).trim().is_empty())
+            .collect();
+        let ptr_var = if lhs_kids.len() == 2 && node_text(lhs_kids[0]).trim() == "*" {
+            lower_expr(fb, lhs_kids[1], depth + 1)
+        } else {
+            let inner_name = lhs_text.trim_start_matches('*').trim();
+            fb.get_or_alloc_var(inner_name)
+        };
+        emit_c_deref_checks(fb, ptr_var, true, span);
+        fb.emit(
+            MapleInst {
+                op: OP_STORE_KEY,
+                aux: 1,
+                dst: ptr_var,
+                src1: 0,
+                src2: rhs_var,
+                imm: fnv1a_56(b"*"),
+            },
+            span,
+        );
+        return;
+    }
+
+    // 2. Field assignment: `obj.field = x` / `p->field = x` / `self.field = x` -> `OP_STORE_KEY`
     if let Some((obj_text, field_name)) = decompose_field_lhs(lhs_text) {
         if matches!(
             field_name.as_str(),
@@ -4104,6 +6333,9 @@ fn lower_assign_pair(
             emit_sink_inst(fb, 3, HAZ_XSS, Some("html"), rhs_var, span);
         }
         let obj_var = fb.get_or_alloc_var(&obj_text);
+        if is_c_or_cpp(fb.language) && lhs_text.contains("->") {
+            emit_c_deref_checks(fb, obj_var, true, span);
+        }
         let khash = fnv1a_56(field_name.as_bytes());
         fb.emit(
             MapleInst {
@@ -4177,6 +6409,49 @@ fn lower_assign_pair(
         return;
     }
 
+    // 2b. Go multi-target assignment / short-var decl (`_, ok := allowed[x]`, `v, ok := m[k]`,
+    //     `val, err := fn(x)`): bind each non-`_` LHS identifier cleanly and link comma-ok map
+    //     membership (`ok -> (map_var, key_var)`) or validator error (`err -> validator`).
+    if fb.language == "go" && lhs_text.contains(',') {
+        let lhs_names: Vec<&str> = lhs_text.split(',').map(str::trim).collect();
+        if lhs_names.len() == 2 && lhs_names.iter().all(|n| *n == "_" || is_simple_ident(n)) {
+            if lhs_names[0] != "_" {
+                let dst0 = fb.get_or_alloc_var(lhs_names[0]);
+                fb.emit(
+                    MapleInst {
+                        op: OP_COPY,
+                        aux: 0,
+                        dst: dst0,
+                        src1: rhs_var,
+                        src2: 0,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_copy_metadata(dst0, rhs_var);
+            }
+            if lhs_names[1] != "_" {
+                let dst1 = fb.get_or_alloc_var(lhs_names[1]);
+                let unwrapped_rhs = unwrap_transparent_expr(rhs_expr);
+                if let Some((map_node, key_node)) = decompose_subscript(unwrapped_rhs) {
+                    let map_txt = node_text(map_node).trim();
+                    let map_var = if is_simple_ident(map_txt) {
+                        fb.get_or_alloc_var(map_txt)
+                    } else {
+                        lower_container_target(fb, map_node, depth + 1)
+                    };
+                    if let Some((key_v, _, _)) = resolve_guarded_target(fb, key_node) {
+                        fb.var_map_membership.insert(dst1, (map_var, key_v));
+                    }
+                }
+                if let Some(&ev) = fb.var_err_validator.get(&rhs_var) {
+                    fb.var_err_validator.insert(dst1, ev);
+                }
+            }
+            return;
+        }
+    }
+
     // 3. Simple variable assignment (or augmented `+=`, `.=`)
     let (var_name, opt_ann_type) = match lhs_text.split_once(':') {
         Some((n, ty)) => (n.trim(), Some(ty.trim())),
@@ -4213,6 +6488,19 @@ fn lower_assign_pair(
         );
         fb.emit_merge_metadata(dst, dst, rhs_var);
     } else if matches!(op, "-=" | "*=" | "/=" | "%=") {
+        if is_c_or_cpp(fb.language) && matches!(op, "/=" | "%=") {
+            fb.emit(
+                MapleInst {
+                    op: OP_INT_CHECK,
+                    aux: INT_CHECK_NONZERO,
+                    dst: 28,
+                    src1: rhs_var,
+                    src2: 0,
+                    imm: HAZ_MEM_OOB,
+                },
+                span,
+            );
+        }
         let aux = match op {
             "-=" => BIN_SUB,
             "*=" => BIN_MUL,
@@ -4243,6 +6531,29 @@ fn lower_assign_pair(
             span,
         );
         fb.emit_copy_metadata(dst, rhs_var);
+        // In C/C++, explicitly clear `TS_FREED` when reassigning a pointer to a fresh value
+        // (e.g. `p = NULL;`, `p = malloc(...);`, `p = &x;`, `p = buf;`) so `free(p); p = NULL; free(p);`
+        // never false-positives!
+        if is_c_or_cpp(fb.language)
+            && (matches!(rhs_text, "NULL" | "nullptr" | "0")
+                || rhs_text.starts_with('&')
+                || rhs_text.starts_with("new ")
+                || fb.stack_array_vars.contains(&rhs_var)
+                || fb.var_buf_cap.contains_key(&rhs_var)
+                || fb.maybe_null_vars.contains(&rhs_var))
+        {
+            fb.emit(
+                MapleInst {
+                    op: OP_TYPESTATE,
+                    aux: TS_OP_CLEAR,
+                    dst,
+                    src1: 0,
+                    src2: 0,
+                    imm: TS_FREED,
+                },
+                span,
+            );
+        }
     }
 }
 
@@ -4358,16 +6669,158 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
             node = kids[1];
             continue;
         }
-        // Java / C / C# cast `(Type) expr` (e.g. `(String) map.get("keyB")`)
+        // Go `type_conversion_expression` (`string(rawBytes)`, `[]byte(s)`, `int(x)`)
+        if fb.language == "go"
+            && kind == "type_conversion_expression"
+            && kids.len() >= 4
+            && node_text(kids[1]).trim() == "("
+        {
+            let conv_ty = node_text(kids[0]).trim();
+            if matches!(
+                conv_ty,
+                "int"
+                    | "int8"
+                    | "int16"
+                    | "int32"
+                    | "int64"
+                    | "uint"
+                    | "uint8"
+                    | "uint16"
+                    | "uint32"
+                    | "uint64"
+                    | "uintptr"
+                    | "float32"
+                    | "float64"
+                    | "bool"
+            ) {
+                let span = node_span(node);
+                let inner_var = lower_expr(fb, kids[2], depth + 1);
+                let san_var = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_SANITIZE,
+                        aux: 0,
+                        dst: san_var,
+                        src1: inner_var,
+                        src2: 0,
+                        imm: ALL_INJECTION_HAZ,
+                    },
+                    span,
+                );
+                let prev = fb.var_sanitize_mask.get(&inner_var).copied().unwrap_or(0);
+                fb.var_sanitize_mask
+                    .insert(san_var, prev | ALL_INJECTION_HAZ);
+                return san_var;
+            }
+            node = kids[2];
+            continue;
+        }
+        // Python keyword argument `key=val` inside call argument list -> unwrap to `val`
+        if fb.language == "python"
+            && kind == "argument"
+            && kids.len() == 3
+            && node_text(kids[1]).trim() == "="
+        {
+            node = kids[2];
+            continue;
+        }
+        // Java / C / C# / PHP cast `(Type) expr` (e.g. `(String) map.get("keyB")`, `(int)$data`, `(string)$data`)
         if kids.len() == 4
             && node_text(kids[0]).trim() == "("
             && node_text(kids[2]).trim() == ")"
             && matches!(
                 kind,
-                "unary_not_pm" | "cast_expression" | "unary_expression" | "s_unary_npm"
+                "unary_not_pm"
+                    | "cast_expression"
+                    | "unary_expression"
+                    | "s_unary_npm"
+                    | "unary"
+                    | "open_unary"
             )
         {
+            if matches!(fb.language, "php" | "php_only") {
+                let cast_ty = node_text(kids[1]).trim().to_ascii_lowercase();
+                if matches!(
+                    cast_ty.as_str(),
+                    "int" | "integer" | "float" | "double" | "real" | "bool" | "boolean"
+                ) {
+                    let span = node_span(node);
+                    let inner_var = lower_expr(fb, kids[3], depth + 1);
+                    let san_var = fb.alloc_tmp();
+                    fb.emit(
+                        MapleInst {
+                            op: OP_SANITIZE,
+                            aux: 0,
+                            dst: san_var,
+                            src1: inner_var,
+                            src2: 0,
+                            imm: ALL_INJECTION_HAZ,
+                        },
+                        span,
+                    );
+                    if let Some(&p) = fb.var_param_origin.get(&inner_var) {
+                        fb.var_param_origin.insert(san_var, p);
+                    }
+                    let prev = fb.var_sanitize_mask.get(&inner_var).copied().unwrap_or(0);
+                    fb.var_sanitize_mask
+                        .insert(san_var, prev | ALL_INJECTION_HAZ);
+                    let num_cs =
+                        MapleCharSet128::digits().union(MapleCharSet128::from_bytes(b"+-."));
+                    let mask_idx = fb.intern_charset_mask(num_cs);
+                    let dst = fb.alloc_tmp();
+                    fb.emit(
+                        MapleInst {
+                            op: OP_CHARSET_INTERSECT,
+                            aux: 0,
+                            dst,
+                            src1: san_var,
+                            src2: 0,
+                            imm: mask_idx,
+                        },
+                        span,
+                    );
+                    if let Some(&p) = fb.var_param_origin.get(&san_var) {
+                        fb.var_param_origin.insert(dst, p);
+                    }
+                    fb.var_sanitize_mask.insert(dst, prev | ALL_INJECTION_HAZ);
+                    return dst;
+                }
+            }
             node = kids[3];
+            continue;
+        }
+        // PHP / C-style 2-child `cast_expression` (`["(int)", expr]`)
+        if matches!(fb.language, "php" | "php_only") && kind == "cast_expression" && kids.len() == 2
+        {
+            let cast_ty = node_text(kids[0])
+                .trim()
+                .trim_matches(['(', ')'])
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(
+                cast_ty.as_str(),
+                "int" | "integer" | "float" | "double" | "real" | "bool" | "boolean"
+            ) {
+                let span = node_span(node);
+                let inner_var = lower_expr(fb, kids[1], depth + 1);
+                let san_var = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_SANITIZE,
+                        aux: 0,
+                        dst: san_var,
+                        src1: inner_var,
+                        src2: 0,
+                        imm: ALL_INJECTION_HAZ,
+                    },
+                    span,
+                );
+                let prev = fb.var_sanitize_mask.get(&inner_var).copied().unwrap_or(0);
+                fb.var_sanitize_mask
+                    .insert(san_var, prev | ALL_INJECTION_HAZ);
+                return san_var;
+            }
+            node = kids[1];
             continue;
         }
         // Rust / TypeScript `expr as Type`
@@ -4378,6 +6831,18 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
                 "cast_expression" | "as_expression" | "condition_cast_expression"
             )
         {
+            node = kids[0];
+            continue;
+        }
+        // Rust postfix `.await` (`[inner, ".", "await"]`) and try operator `?` (`[inner, "?"]`)
+        if kids.len() == 3
+            && node_text(kids[1]).trim() == "."
+            && (kids[2].kind() == "keyword_await" || node_text(kids[2]).trim() == "await")
+        {
+            node = kids[0];
+            continue;
+        }
+        if kids.len() == 2 && node_text(kids[1]).trim() == "?" {
             node = kids[0];
             continue;
         }
@@ -4393,6 +6858,14 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
         return res;
     }
 
+    // 0a. Rust value-returning `if_expression` and `match_expression` / `bare_match_expression`
+    if kind == "if_expression" || (fb.language == "rust" && kind == "if_statement") {
+        return lower_if_expr(fb, node, span, depth);
+    }
+    if matches!(kind, "match_expression" | "bare_match_expression") {
+        return lower_match_expr(fb, node, span, depth);
+    }
+
     // 0b. Java `new Type[] { elem1, elem2 }` array creation with initializer -> tracked ordered list
     if matches!(
         kind,
@@ -4402,24 +6875,96 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
         return lower_list_literal(fb, arr_init, span, depth);
     }
 
+    // 0c. C/C++ `sizeof(...)`, C++ `delete` / `delete[]`, C++ `new T[N]`, and `NULL` / `nullptr`
+    if is_c_or_cpp(fb.language) {
+        if kind == "sizeof_expression" {
+            if let Some(cap) = try_eval_c_sizeof_buf_cap(fb, node) {
+                return fb.emit_const_int(cap, span);
+            }
+            return fb.emit_unknown_clean(span);
+        }
+        if fb.language == "cpp" && kind == "delete_expression" {
+            if let Some(target) = node
+                .children()
+                .filter(|c| !node_text(*c).trim().is_empty())
+                .last()
+            {
+                let ptr_var = lower_expr(fb, target, depth + 1);
+                emit_c_free(fb, ptr_var, span);
+            }
+            return fb.emit_unknown_clean(span);
+        }
+        if fb.language == "cpp" && kind == "new_expression" {
+            let dst = fb.emit_unknown_clean(span);
+            fb.emit(
+                MapleInst {
+                    op: OP_TYPESTATE,
+                    aux: TS_OP_SET,
+                    dst,
+                    src1: 0,
+                    src2: 0,
+                    imm: TS_ALLOCATED,
+                },
+                span,
+            );
+            if let Some(lb) = txt.find('[')
+                && let Some(rb) = txt[lb + 1..].find(']').map(|o| lb + 1 + o)
+                && let Ok(cap) = txt[lb + 1..rb].trim().parse::<i64>()
+                && cap > 0
+            {
+                let cap_var = fb.emit_const_int(cap, span);
+                fb.var_buf_cap.insert(dst, (cap_var, cap));
+            }
+            return dst;
+        }
+        if matches!(txt, "NULL" | "nullptr") {
+            let dst = fb.emit_const_int(0, span);
+            fb.emit(
+                MapleInst {
+                    op: OP_TYPESTATE,
+                    aux: TS_OP_SET,
+                    dst,
+                    src1: 0,
+                    src2: 0,
+                    imm: TS_MAYBE_NULL,
+                },
+                span,
+            );
+            fb.maybe_null_vars.insert(dst);
+            return dst;
+        }
+    }
+
     // 1. Source expression check FIRST (e.g., `request.args["id"]`, `$_GET['q']`, `req.query.name`, `process.env.X`)
     if let Some(mask) = catalog::classify_source_expr(fb.language, txt)
         && decompose_call(node).is_none()
     {
-        let dst = fb.alloc_tmp();
-        fb.emit(
-            MapleInst {
-                op: OP_SOURCE,
-                aux: 0,
-                dst,
-                src1: 0,
-                src2: 0,
-                imm: mask,
-            },
-            span,
-        );
-        fb.var_source_mask.insert(dst, mask);
-        return dst;
+        let mask = c_augment_source_mask(fb.language, mask);
+        // For C/C++ `argv[i]` when `argv` is already seeded as a CLI source parameter, fall through
+        // to step 6 (`OP_LOAD_KEY`) so dominating bounds/format guards on `argv[i]` persist!
+        let use_seeded_argv = is_c_or_cpp(fb.language)
+            && decompose_subscript(node)
+                .is_some_and(|(obj_node, _)| node_text(obj_node).trim() == "argv")
+            && fb
+                .var_ids
+                .get("argv")
+                .is_some_and(|v| fb.var_source_mask.contains_key(v));
+        if !use_seeded_argv {
+            let dst = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_SOURCE,
+                    aux: 0,
+                    dst,
+                    src1: 0,
+                    src2: 0,
+                    imm: mask,
+                },
+                span,
+            );
+            fb.var_source_mask.insert(dst, mask);
+            return dst;
+        }
     }
 
     // 2. Integer / Boolean literals
@@ -4440,8 +6985,17 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
         return lower_string_expr(fb, node, span, depth);
     }
 
-    // 4. Inline Arrow Function / Java / Python Lambda Expression
-    if matches!(kind, "arrow_function" | "lambda_expression" | "lambda") {
+    // 4. Inline Arrow Function / Java / Python / Rust / Go Closure Expression
+    if matches!(
+        kind,
+        "arrow_function"
+            | "lambda_expression"
+            | "lambda"
+            | "closure_expression"
+            | "condition_closure_expression"
+            | "function_literal"
+            | "func_literal"
+    ) {
         let (lambda_name, captured_vars) = lower_inline_lambda(fb, node, false);
         let tmp = if let Some(&first_cap) = captured_vars.first() {
             let d = fb.alloc_tmp();
@@ -4488,6 +7042,44 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
     //    or Ordered List Index (`list[i]`)
     if let Some((obj_node, key_node)) = decompose_subscript(node) {
         let obj_var = lower_container_target(fb, obj_node, depth + 1);
+        if is_c_or_cpp(fb.language) {
+            let idx_var = lower_expr(fb, key_node, depth + 1);
+            emit_c_deref_checks(fb, obj_var, !fb.stack_array_vars.contains(&obj_var), span);
+            emit_c_subscript_bounds_check(fb, obj_var, idx_var, false, span);
+            let dst = fb.alloc_tmp();
+            if let Some(sk) = extract_static_key_bytes(key_node) {
+                fb.emit(
+                    MapleInst {
+                        op: OP_LOAD_KEY,
+                        aux: 1,
+                        dst,
+                        src1: obj_var,
+                        src2: 0,
+                        imm: fnv1a_56(sk.as_bytes()),
+                    },
+                    span,
+                );
+            } else {
+                fb.emit(
+                    MapleInst {
+                        op: OP_LOAD_KEY,
+                        aux: 0,
+                        dst,
+                        src1: obj_var,
+                        src2: idx_var,
+                        imm: 0,
+                    },
+                    span,
+                );
+            }
+            if let Some(&p) = fb.var_param_origin.get(&obj_var) {
+                fb.var_param_origin.insert(dst, p);
+            }
+            if let Some(&sm) = fb.var_source_mask.get(&obj_var) {
+                fb.var_source_mask.insert(dst, sm);
+            }
+            return dst;
+        }
         if is_slice_node(key_node) {
             if let Some(s) = fb.var_const_str.get(&obj_var).cloned()
                 && s.len() <= 128
@@ -4551,11 +7143,12 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
         return res;
     }
 
-    // 9. Dictionary / Object literal (`{"a": x, "b": "safe"}`)
+    // 9. Dictionary / Object / Go Map literal (`{"a": x, "b": "safe"}`, `map[string]bool{...}`)
     if matches!(
         kind,
         "dict" | "dictionary" | "object" | "object_literal" | "map_literal"
-    ) || (txt.starts_with('{') && txt.ends_with('}') && txt.contains(':'))
+    ) || (kind == "composite_literal" && txt.contains('{') && txt.contains(':'))
+        || (txt.starts_with('{') && txt.ends_with('}') && txt.contains(':'))
     {
         return lower_dict_literal(fb, node, span, depth);
     }
@@ -4563,7 +7156,14 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
     // 10. List / Array / Tuple literal (`[a, b]`, `(a, b)`, `{a, b}`)
     if matches!(
         kind,
-        "list" | "array" | "array_literal" | "array_initializer" | "tuple" | "list_literal" | "set"
+        "list"
+            | "array"
+            | "array_literal"
+            | "array_initializer"
+            | "tuple"
+            | "tuple_expression"
+            | "list_literal"
+            | "set"
     ) || (txt.starts_with('[') && txt.ends_with(']') && !txt.starts_with("[]"))
     {
         return lower_list_literal(fb, node, span, depth);
@@ -4574,10 +7174,12 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
         return fb.get_or_alloc_var(txt);
     }
 
-    // 12. Field / Member read (`obj.field`, `self.field`, `this.field`, `u.netloc`, `u.hostname`)
+    // 12. Field / Member read (`obj.field`, `p->field`, `self.field`, `this.field`, `u.netloc`, `u.hostname`)
     if let Some((obj_text, field_name)) = decompose_field_lhs(txt) {
         let obj_var = fb.get_or_alloc_var(&obj_text);
-        if fb.maybe_null_vars.contains(&obj_var) {
+        if is_c_or_cpp(fb.language) && txt.contains("->") {
+            emit_c_deref_checks(fb, obj_var, true, span);
+        } else if fb.maybe_null_vars.contains(&obj_var) {
             fb.emit(
                 MapleInst {
                     op: OP_TYPESTATE,
@@ -4786,6 +7388,428 @@ fn try_lower_ternary_expr(
     Some(res_var)
 }
 
+/// Lowers a Rust block or expression in value position (e.g. an arm of `if_expression` or
+/// `match_expression`), lowering all leading statements and returning the trailing `block_tail`
+/// expression's variable if the block did not terminate.
+fn lower_rust_block_value(
+    fb: &mut FnBuilder<'_>,
+    node: NodeRef<'_, '_>,
+    depth: u32,
+) -> Option<u16> {
+    if depth > 128 || fb.is_cur_terminated() {
+        return None;
+    }
+    let kind = node.kind();
+    if kind == "match_arm_return_expression" || is_return_node(node) {
+        lower_return(fb, node, depth + 1);
+        return None;
+    }
+    if is_terminating_jump_node(node) {
+        lower_terminating_jump(fb, node, depth + 1);
+        return None;
+    }
+    if kind == "match_arm_value" {
+        if let Some(inner) = node.children().find(|c| !node_text(*c).trim().is_empty()) {
+            return lower_rust_block_value(fb, inner, depth + 1);
+        }
+        return None;
+    }
+    if kind == "if_expression" || (fb.language == "rust" && kind == "if_statement") {
+        return Some(lower_if_expr(fb, node, node_span(node), depth + 1));
+    }
+    if matches!(kind, "match_expression" | "bare_match_expression") {
+        return Some(lower_match_expr(fb, node, node_span(node), depth + 1));
+    }
+    if !is_block_container(kind) {
+        return Some(lower_expr(fb, node, depth + 1));
+    }
+
+    let mut tail_node = None;
+    for child in node.children() {
+        if fb.is_cur_terminated() {
+            break;
+        }
+        let ck = child.kind();
+        let ct = node_text(child).trim();
+        if matches!(ct, "{" | "}" | "") {
+            continue;
+        }
+        if ck == "block_tail" {
+            tail_node = Some(child);
+            continue;
+        }
+        lower_stmt(fb, child, depth + 1);
+    }
+    if fb.is_cur_terminated() {
+        return None;
+    }
+    tail_node.map(|t| lower_expr(fb, t, depth + 1))
+}
+
+/// Lowers a Rust value-returning `if cond { a } else { b }` expression branch-sensitively,
+/// copying each branch's trailing expression into a fresh merged result variable.
+fn lower_if_expr(
+    fb: &mut FnBuilder<'_>,
+    node: NodeRef<'_, '_>,
+    span: (u32, u32),
+    depth: u32,
+) -> u16 {
+    let kids: Vec<_> = node
+        .children()
+        .filter(|c| !node_text(*c).trim().is_empty())
+        .collect();
+    let mut cond_node = None;
+    let mut then_body = None;
+    let mut else_node = None;
+    let mut saw_else = false;
+    for &ch in &kids {
+        let ct = node_text(ch).trim();
+        if matches!(ct, "if" | "(" | ")" | "") {
+            continue;
+        }
+        if ct == "else" {
+            saw_else = true;
+            continue;
+        }
+        if saw_else {
+            else_node = Some(ch);
+            break;
+        }
+        if cond_node.is_none() {
+            cond_node = Some(ch);
+        } else if then_body.is_none() {
+            then_body = Some(ch);
+        }
+    }
+
+    let mut if_let_bindings: Vec<(String, u16)> = Vec::new();
+    let cond_var = match cond_node {
+        Some(c) => {
+            if let Some(lt) = find_first(c, |n| n.kind() == "let_tail") {
+                if let Some((bound_names, rhs_v)) = lower_rust_let_tail(fb, lt, depth + 1) {
+                    for bn in bound_names {
+                        if_let_bindings.push((bn, rhs_v));
+                    }
+                }
+                fb.emit_unknown_clean(span)
+            } else {
+                let prev_cond = fb.in_condition;
+                fb.in_condition = true;
+                let v = lower_expr(fb, c, depth + 1);
+                fb.in_condition = prev_cond;
+                v
+            }
+        }
+        None => fb.emit_unknown_clean(span),
+    };
+    let guards = cond_node
+        .map(|c| extract_guard_sanitizers(fb, c))
+        .unwrap_or_default();
+    let cond_const = fb.var_const_int.get(&cond_var).copied();
+    let pre_snap = fb.snapshot_flow_state();
+
+    let cond_blk = fb.cur_block;
+    fb.emit(
+        MapleInst {
+            op: OP_BRANCH_CONST,
+            aux: 0,
+            dst: 0,
+            src1: cond_var,
+            src2: 0,
+            imm: 0,
+        },
+        span,
+    );
+    let then_blk = fb.new_block();
+    let else_blk = fb.new_block();
+    let merge_blk = fb.new_block();
+    fb.set_branch_edges(cond_blk, then_blk, else_blk);
+    let res_var = fb.alloc_tmp();
+
+    // True branch
+    fb.switch_to(then_blk);
+    for (bn, rhs_v) in &if_let_bindings {
+        let dst = fb.get_or_alloc_var(bn);
+        fb.emit(
+            MapleInst {
+                op: OP_COPY,
+                aux: 0,
+                dst,
+                src1: *rhs_v,
+                src2: 0,
+                imm: 0,
+            },
+            span,
+        );
+        fb.emit_copy_metadata(dst, *rhs_v);
+    }
+    for g in &guards {
+        if g.on_true {
+            emit_guard_spec(fb, g, span);
+        }
+    }
+    let then_val = then_body.and_then(|tb| lower_rust_block_value(fb, tb, depth + 1));
+    if let Some(tv) = then_val {
+        fb.emit(
+            MapleInst {
+                op: OP_COPY,
+                aux: 0,
+                dst: res_var,
+                src1: tv,
+                src2: 0,
+                imm: 0,
+            },
+            span,
+        );
+        fb.emit_copy_metadata(res_var, tv);
+    }
+    let then_tail = fb.cur_block;
+    let then_term = fb.is_cur_terminated();
+    let then_snap = fb.snapshot_flow_state();
+    fb.connect_fallthrough(then_tail, merge_blk);
+
+    // False branch
+    fb.restore_flow_state(&pre_snap);
+    fb.switch_to(else_blk);
+    for g in &guards {
+        if !g.on_true {
+            emit_guard_spec(fb, g, span);
+        }
+    }
+    let else_val = else_node.and_then(|eb| lower_rust_block_value(fb, eb, depth + 1));
+    if let Some(fv) = else_val {
+        fb.emit(
+            MapleInst {
+                op: OP_COPY,
+                aux: 0,
+                dst: res_var,
+                src1: fv,
+                src2: 0,
+                imm: 0,
+            },
+            span,
+        );
+        fb.emit_copy_metadata(res_var, fv);
+    }
+    let else_tail = fb.cur_block;
+    let else_term = fb.is_cur_terminated();
+    let else_snap = fb.snapshot_flow_state();
+    fb.connect_fallthrough(else_tail, merge_blk);
+
+    if let Some(c) = cond_const {
+        if c != 0 {
+            fb.restore_flow_state(&then_snap);
+        } else {
+            fb.restore_flow_state(&else_snap);
+        }
+    } else if then_term && !else_term {
+        fb.restore_flow_state(&else_snap);
+    } else if !then_term && else_term {
+        fb.restore_flow_state(&then_snap);
+    } else {
+        fb.join_flow_states(&then_snap, &else_snap);
+    }
+    fb.switch_to(merge_blk);
+    res_var
+}
+
+/// Lowers a Rust value-returning `match expr { pat => val, ... }` expression into a merged
+/// result variable, binding pattern variables from the scrutinee in each arm.
+fn lower_match_expr(
+    fb: &mut FnBuilder<'_>,
+    node: NodeRef<'_, '_>,
+    span: (u32, u32),
+    depth: u32,
+) -> u16 {
+    let mut scrut_node = None;
+    let mut arms = Vec::new();
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        let ck = cur.kind();
+        if matches!(ck, "match_arm" | "block_match_arm") {
+            arms.push(cur);
+            continue;
+        }
+        if cur.byte_range() == node.byte_range() {
+            let mut to_push = Vec::new();
+            for ch in cur.children() {
+                let t = node_text(ch).trim();
+                if matches!(t, "match" | "{" | "}" | "") {
+                    continue;
+                }
+                if scrut_node.is_none() && !ch.kind().contains("arm") {
+                    scrut_node = Some(ch);
+                } else {
+                    to_push.push(ch);
+                }
+            }
+            to_push.reverse();
+            stack.extend(to_push);
+            continue;
+        }
+        push_children_rev(&mut stack, cur);
+    }
+
+    let scrut_var = match scrut_node {
+        Some(s) => lower_expr(fb, s, depth + 1),
+        None => fb.emit_unknown_clean(span),
+    };
+    if arms.is_empty() {
+        return scrut_var;
+    }
+
+    let merge_blk = fb.new_block();
+    let res_var = fb.alloc_tmp();
+    let pre_snap = fb.snapshot_flow_state();
+    let scrut_const_str = fb.var_const_str.get(&scrut_var).cloned();
+    let scrut_const_int = fb.var_const_int.get(&scrut_var).copied();
+    let mut matched_snap: Option<FlowSnapshot> = None;
+
+    for arm in arms {
+        let aspan = node_span(arm);
+        let mut head_node = None;
+        let mut val_node = None;
+        let mut saw_arrow = false;
+        for ch in arm.children() {
+            let t = node_text(ch).trim();
+            if t.is_empty() {
+                continue;
+            }
+            if t == "=>" {
+                saw_arrow = true;
+                continue;
+            }
+            if !saw_arrow {
+                head_node = Some(ch);
+            } else {
+                val_node = Some(ch);
+            }
+        }
+        let head_txt = head_node.map(|h| node_text(h).trim()).unwrap_or("_");
+        let is_wildcard = head_txt == "_";
+        let bound_names = head_node
+            .map(extract_rust_pattern_idents)
+            .unwrap_or_default();
+
+        let arm_blk = fb.new_block();
+        let next_blk = fb.new_block();
+        let mut arm_matches = false;
+
+        if !is_wildcard
+            && let Some(hn) = head_node
+            && (is_quoted_string_literal_text(head_txt) || head_txt.parse::<i64>().is_ok())
+        {
+            let pat_var = lower_expr(fb, hn, depth + 1);
+            arm_matches = match (&scrut_const_str, scrut_const_int) {
+                (Some(ss), _) => fb.var_const_str.get(&pat_var).is_some_and(|ps| ps == ss),
+                (_, Some(si)) => fb.var_const_int.get(&pat_var).is_some_and(|&pi| pi == si),
+                _ => false,
+            };
+            let cmp_var = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_CONST_BINOP,
+                    aux: BIN_EQ,
+                    dst: cmp_var,
+                    src1: scrut_var,
+                    src2: pat_var,
+                    imm: 0,
+                },
+                aspan,
+            );
+            let test_blk = fb.cur_block;
+            fb.emit(
+                MapleInst {
+                    op: OP_BRANCH_CONST,
+                    aux: 0,
+                    dst: 0,
+                    src1: cmp_var,
+                    src2: 0,
+                    imm: 0,
+                },
+                aspan,
+            );
+            fb.set_branch_edges(test_blk, arm_blk, next_blk);
+        } else {
+            let test_blk = fb.cur_block;
+            if is_wildcard {
+                fb.connect_fallthrough(test_blk, arm_blk);
+            } else {
+                let cond_v = fb.emit_unknown_clean(aspan);
+                fb.emit(
+                    MapleInst {
+                        op: OP_BRANCH_CONST,
+                        aux: 0,
+                        dst: 0,
+                        src1: cond_v,
+                        src2: 0,
+                        imm: 0,
+                    },
+                    aspan,
+                );
+                fb.set_branch_edges(test_blk, arm_blk, next_blk);
+            }
+        }
+
+        fb.restore_flow_state(&pre_snap);
+        fb.switch_to(arm_blk);
+        for bn in &bound_names {
+            let dst = fb.get_or_alloc_var(bn);
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst,
+                    src1: scrut_var,
+                    src2: 0,
+                    imm: 0,
+                },
+                aspan,
+            );
+            fb.emit_copy_metadata(dst, scrut_var);
+        }
+        if let Some(vn) = val_node
+            && let Some(av) = lower_rust_block_value(fb, vn, depth + 1)
+        {
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst: res_var,
+                    src1: av,
+                    src2: 0,
+                    imm: 0,
+                },
+                aspan,
+            );
+            fb.emit_copy_metadata(res_var, av);
+        }
+        if (arm_matches
+            || (is_wildcard && (scrut_const_str.is_some() || scrut_const_int.is_some())))
+            && matched_snap.is_none()
+            && !fb.is_cur_terminated()
+        {
+            matched_snap = Some(fb.snapshot_flow_state());
+        }
+        let atail = fb.cur_block;
+        fb.connect_fallthrough(atail, merge_blk);
+
+        fb.restore_flow_state(&pre_snap);
+        fb.switch_to(next_blk);
+    }
+
+    let tail = fb.cur_block;
+    fb.connect_fallthrough(tail, merge_blk);
+    if let Some(ms) = matched_snap {
+        fb.restore_flow_state(&ms);
+    } else {
+        let cur_snap = fb.snapshot_flow_state();
+        fb.join_flow_states(&pre_snap, &cur_snap);
+    }
+    fb.switch_to(merge_blk);
+    res_var
+}
+
 fn try_lower_binary_expr(
     fb: &mut FnBuilder<'_>,
     node: NodeRef<'_, '_>,
@@ -4907,6 +7931,19 @@ fn try_lower_binary_expr(
             fb.emit_merge_metadata(dst, acc, rhs);
             acc = dst;
         } else if let Some(bin_aux) = map_binary_op(op_str) {
+            if is_c_or_cpp(fb.language) && matches!(bin_aux, BIN_DIV | BIN_MOD) {
+                fb.emit(
+                    MapleInst {
+                        op: OP_INT_CHECK,
+                        aux: INT_CHECK_NONZERO,
+                        dst: 28,
+                        src1: rhs,
+                        src2: 0,
+                        imm: HAZ_MEM_OOB,
+                    },
+                    span,
+                );
+            }
             let dst = fb.alloc_tmp();
             fb.emit(
                 MapleInst {
@@ -5018,6 +8055,50 @@ fn try_lower_unary_expr(
                 span,
             );
             Some(dst)
+        }
+        "&" if is_c_or_cpp(fb.language) => {
+            // `&(*p)` cancels out dereference — do NOT emit null/UAF deref check on `*p`!
+            let inner_unwrapped = unwrap_transparent_expr(kids[1]);
+            let inner_kids: Vec<_> = inner_unwrapped
+                .children()
+                .filter(|c| !node_text(*c).trim().is_empty())
+                .collect();
+            let base = if inner_kids.len() == 2 && node_text(inner_kids[0]).trim() == "*" {
+                lower_expr(fb, inner_kids[1], depth + 1)
+            } else {
+                lower_expr(fb, kids[1], depth + 1)
+            };
+            let dst = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst,
+                    src1: base,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(dst, base);
+            fb.maybe_null_vars.remove(&dst);
+            fb.emit(
+                MapleInst {
+                    op: OP_TYPESTATE,
+                    aux: TS_OP_CLEAR,
+                    dst,
+                    src1: 0,
+                    src2: 0,
+                    imm: TS_MAYBE_NULL | TS_FREED,
+                },
+                span,
+            );
+            Some(dst)
+        }
+        "*" if is_c_or_cpp(fb.language) => {
+            let ptr_var = lower_expr(fb, kids[1], depth + 1);
+            emit_c_deref_checks(fb, ptr_var, true, span);
+            Some(ptr_var)
         }
         "+" | "await" | "try" | "try?" | "try!" | "&" | "*" | "~" => {
             Some(lower_expr(fb, kids[1], depth + 1))
@@ -5137,7 +8218,7 @@ fn lower_string_expr(
         }
     }
 
-    let unquoted = unquote_string(raw);
+    let unquoted = unquote_regex_literal(raw);
     fb.emit_const_str(&unquoted, span)
 }
 
@@ -5209,6 +8290,7 @@ fn lower_dict_literal(
     depth: u32,
 ) -> u16 {
     let obj_var = fb.emit_unknown_clean(span);
+    let mut all_const_keys: Option<Vec<String>> = Some(Vec::new());
     let mut stack = vec![node];
     while let Some(cur) = stack.pop() {
         let ck = cur.kind();
@@ -5221,6 +8303,7 @@ fn lower_dict_literal(
                 | "object_property"
                 | "dict_entry"
                 | "keyed_element"
+                | "literal_element"
         ) {
             let kids: Vec<_> = cur.children().collect();
             if let Some(colon_pos) = kids.iter().position(|k| node_text(*k).trim() == ":")
@@ -5230,7 +8313,15 @@ fn lower_dict_literal(
                 let key_node = kids[colon_pos - 1];
                 let val_node = kids[colon_pos + 1];
                 let val_var = lower_expr(fb, val_node, depth + 1);
-                let key_txt = unquote_string(node_text(key_node).trim());
+                let key_raw = node_text(key_node).trim();
+                let key_txt = unquote_string(key_raw);
+                if let Some(ref mut keys) = all_const_keys {
+                    if is_quoted_string_literal_text(key_raw) {
+                        keys.push(key_txt.clone());
+                    } else {
+                        all_const_keys = None;
+                    }
+                }
                 let val_txt = node_text(val_node).trim();
                 if let Some(cs) = fb.var_const_str.get(&val_var).cloned() {
                     if let Some(m) = catalog::check_direct_assignment(&key_txt, &cs) {
@@ -5247,6 +8338,12 @@ fn lower_dict_literal(
             }
         }
         push_children_rev(&mut stack, cur);
+    }
+    if let Some(keys) = all_const_keys
+        && !keys.is_empty()
+        && let Some(cs) = charset::charset_for_literal_allowlist(&keys)
+    {
+        fb.var_allowlist_charset.insert(obj_var, cs);
     }
     obj_var
 }
@@ -5321,24 +8418,91 @@ fn lower_inline_lambda(
     let qualified_name = format!("{}.{lambda_name}", parent_fb.qualified_name);
     let span = node_span(node);
 
-    // Split parameters (before `=>` / `->` / Python `:`) and body (after separator)
+    // Split parameters (before `=>` / `->` / Python `:` / Rust `|...|` or `||`) and body
     let kids: Vec<_> = node
         .children()
         .filter(|c| !node_text(*c).trim().is_empty())
         .collect();
-    let arrow_pos = kids
-        .iter()
-        .position(|c| matches!(node_text(*c).trim(), "=>" | "->"))
-        .or_else(|| {
-            if node.kind() == "lambda" {
-                kids.iter().position(|c| node_text(*c).trim() == ":")
-            } else {
-                None
-            }
-        });
+    let is_rust_closure = matches!(
+        node.kind(),
+        "closure_expression" | "condition_closure_expression"
+    );
+    let is_cpp_lambda = parent_fb.language == "cpp" && node.kind() == "lambda_expression";
+    let is_go_func_lit = matches!(node.kind(), "function_literal" | "func_literal");
+    let arrow_pos = if is_rust_closure || is_cpp_lambda || is_go_func_lit {
+        None
+    } else {
+        kids.iter()
+            .position(|c| matches!(node_text(*c).trim(), "=>" | "->"))
+            .or_else(|| {
+                if node.kind() == "lambda" {
+                    kids.iter().position(|c| node_text(*c).trim() == ":")
+                } else {
+                    None
+                }
+            })
+    };
     let mut params: Vec<(String, String)> = Vec::new();
     let mut body_node = None;
-    if let Some(ap) = arrow_pos {
+    if is_go_func_lit {
+        // Go `func(a string, b int) string { ... }`
+        body_node = kids
+            .iter()
+            .rev()
+            .copied()
+            .find(|c| is_block_container(c.kind()))
+            .or_else(|| kids.last().copied());
+        if let Some(pnode) = find_first(node, |c| {
+            matches!(c.kind(), "parameter_list" | "parameters")
+        }) {
+            let mut pstack = vec![pnode];
+            while let Some(cur) = pstack.pop() {
+                if cur.kind() == "parameter_declaration" {
+                    let pt = node_text(cur).trim();
+                    let ids = collect_identifiers_vec(cur);
+                    // In Go `a, b string`, trailing ident is type if >= 2 idents
+                    let names = if ids.len() >= 2 {
+                        &ids[..ids.len() - 1]
+                    } else {
+                        &ids[..]
+                    };
+                    for pname in names {
+                        if !params.iter().any(|(n, _)| n == pname) {
+                            params.push((pname.clone(), pt.to_string()));
+                        }
+                    }
+                    continue;
+                }
+                push_children_rev(&mut pstack, cur);
+            }
+        }
+    } else if is_cpp_lambda {
+        // C++ `[captures](params) -> Ret { body }`
+        body_node = kids
+            .iter()
+            .rev()
+            .copied()
+            .find(|c| is_block_container(c.kind()))
+            .or_else(|| kids.last().copied());
+        if let Some(pnode) = kids.iter().copied().find(|c| {
+            matches!(
+                c.kind(),
+                "parameter_list" | "parameters" | "lambda_parameters"
+            )
+        }) {
+            for ch in pnode.children() {
+                if matches!(ch.kind(), "parameter_declaration" | "parameter") {
+                    let pt = node_text(ch).trim();
+                    let ids = collect_identifiers_vec(ch);
+                    if let Some(pname) = ids.last()
+                        && !params.iter().any(|(n, _)| n == pname)
+                    {
+                        params.push((pname.clone(), pt.to_string()));
+                    }
+                }
+            }
+        }
+    } else if let Some(ap) = arrow_pos {
         for &p in &kids[..ap] {
             let pt = node_text(p).trim();
             if matches!(pt, "(" | ")" | "," | "async" | "lambda") {
@@ -5351,6 +8515,42 @@ fn lower_inline_lambda(
             }
         }
         body_node = kids.get(ap + 1).copied();
+    } else if is_rust_closure {
+        // Rust `|a, b| body` or `move || body` or `|a| -> T { ... }`
+        let pipe_positions: Vec<usize> = kids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| matches!(node_text(*c).trim(), "|" | "||").then_some(i))
+            .collect();
+        if let Some(&last_pipe) = pipe_positions.last() {
+            if pipe_positions.len() >= 2 {
+                let first_pipe = pipe_positions[0];
+                for &p in &kids[first_pipe + 1..last_pipe] {
+                    for id in extract_rust_pattern_idents(p) {
+                        if !params.iter().any(|(n, _)| n == &id) {
+                            params.push((id, node_text(p).trim().to_string()));
+                        }
+                    }
+                }
+            }
+            body_node = kids.last().copied().filter(|_| last_pipe + 1 < kids.len());
+        } else {
+            // Parameter list wrapped in a single `closure_parameters` node: `[closure_params, body]`
+            if let Some(body) = kids.last().copied() {
+                for &p in &kids[..kids.len().saturating_sub(1)] {
+                    let pt = node_text(p).trim();
+                    if matches!(pt, "move" | "async" | "static") {
+                        continue;
+                    }
+                    for id in extract_rust_pattern_idents(p) {
+                        if !params.iter().any(|(n, _)| n == &id) {
+                            params.push((id, pt.to_string()));
+                        }
+                    }
+                }
+                body_node = Some(body);
+            }
+        }
     }
 
     let is_entry = is_route_handler
@@ -5384,6 +8584,36 @@ fn lower_inline_lambda(
     );
     child_fb.var_types = parent_fb.var_types.clone();
     child_fb.seed_params(&params, is_route_handler);
+    if (is_cpp_lambda || is_go_func_lit)
+        && let Some(body) = body_node
+    {
+        let param_set: HashSet<String> = params
+            .iter()
+            .map(|(p, _)| normalize_var_name(parent_fb.language, p))
+            .collect();
+        for id in collect_identifiers_vec(body) {
+            let norm = normalize_var_name(parent_fb.language, &id);
+            if !param_set.contains(&norm)
+                && let Some(&parent_v) = parent_fb.var_ids.get(&norm)
+                && let Some(&sm) = parent_fb.var_source_mask.get(&parent_v)
+                && sm != 0
+            {
+                let child_v = child_fb.get_or_alloc_var(&norm);
+                child_fb.emit(
+                    MapleInst {
+                        op: OP_SOURCE,
+                        aux: 0,
+                        dst: child_v,
+                        src1: 0,
+                        src2: 0,
+                        imm: sm,
+                    },
+                    span,
+                );
+                child_fb.var_source_mask.insert(child_v, sm);
+            }
+        }
+    }
 
     if let Some(body) = body_node {
         // Unwrap `arrow_body` / `lambda_body`
@@ -5508,7 +8738,25 @@ fn lower_call_expr(
     // 0b. ALWAYS lower compound receiver expression FIRST so inner sinks, inner sources,
     //     inner direct checks (`new Random()`), and inner cross-file calls execute AND their
     //     taint propagates through the outer call!
-    let recv_expr_var = receiver_node.map(|rnode| lower_expr(fb, rnode, depth + 1));
+    let is_path_canon_method = matches!(
+        method_name.to_ascii_lowercase().as_str(),
+        "getcanonicalfile"
+            | "getcanonicalpath"
+            | "canonicalfile"
+            | "canonicalpath"
+            | "normalize"
+            | "torealpath"
+            | "toabsolutepath"
+    );
+    let recv_expr_var = receiver_node.map(|rnode| {
+        let prev_sup = fb.suppress_eager_path_ctor_sink;
+        if is_path_canon_method {
+            fb.suppress_eager_path_ctor_sink = true;
+        }
+        let rv = lower_expr(fb, rnode, depth + 1);
+        fb.suppress_eager_path_ctor_sink = prev_sup;
+        rv
+    });
 
     let is_route_reg = catalog::is_route_registration_call(&callee_raw);
 
@@ -5532,7 +8780,13 @@ fn lower_call_expr(
             let unwrapped = unwrap_transparent_expr(arg_node);
             if matches!(
                 unwrapped.kind(),
-                "arrow_function" | "lambda_expression" | "lambda"
+                "arrow_function"
+                    | "lambda_expression"
+                    | "lambda"
+                    | "closure_expression"
+                    | "condition_closure_expression"
+                    | "function_literal"
+                    | "func_literal"
             ) {
                 let (lname, caps) = lower_inline_lambda(fb, unwrapped, is_route_reg);
                 let tmp = if let Some(&first_cap) = caps.first() {
@@ -5691,6 +8945,430 @@ fn lower_call_expr(
         fb.push_direct(m.rule_id, span, m.message, &callee_raw);
     }
 
+    // 1a. C / C++ Systems Memory Safety (ABI v3 Typestate + OP_INT_CHECK + Format String)
+    if is_c_or_cpp(fb.language) {
+        // (i) Deallocation: `free(p)` / `std::free(p)` -> Double-Free check (24) + set TS_FREED
+        if matches!(callee_lower.as_str(), "free" | "std::free")
+            && let Some(&p_var) = arg_vars.first()
+        {
+            emit_c_free(fb, p_var, span);
+            return fb.emit_unknown_clean(span);
+        }
+
+        // (ii) Nullable heap allocators: `malloc`, `calloc`, `realloc`
+        if matches!(
+            callee_lower.as_str(),
+            "malloc" | "std::malloc" | "calloc" | "std::calloc" | "realloc" | "std::realloc"
+        ) {
+            let dst = fb.emit_unknown_clean(span);
+            fb.emit(
+                MapleInst {
+                    op: OP_TYPESTATE,
+                    aux: TS_OP_SET,
+                    dst,
+                    src1: 0,
+                    src2: 0,
+                    imm: TS_MAYBE_NULL | TS_ALLOCATED,
+                },
+                span,
+            );
+            fb.maybe_null_vars.insert(dst);
+            let cap_opt = match method_lower.as_str() {
+                "malloc" => arg_nodes
+                    .first()
+                    .zip(arg_vars.first())
+                    .and_then(|(&an, &av)| extract_c_alloc_cap(fb, an, av)),
+                "realloc" => arg_nodes
+                    .get(1)
+                    .zip(arg_vars.get(1))
+                    .and_then(|(&an, &av)| extract_c_alloc_cap(fb, an, av)),
+                "calloc" => arg_nodes
+                    .first()
+                    .zip(arg_vars.first())
+                    .and_then(|(&an, &av)| extract_c_alloc_cap(fb, an, av)),
+                _ => None,
+            };
+            if let Some(cap) = cap_opt
+                && cap > 0
+            {
+                let cap_var = fb.emit_const_int(cap, span);
+                fb.var_buf_cap.insert(dst, (cap_var, cap));
+            }
+            return dst;
+        }
+
+        // (iii) Nullable string search/dup helpers: `strdup`, `strndup`, `strchr`, `strrchr`, `strstr`
+        if matches!(
+            method_lower.as_str(),
+            "strdup" | "strndup" | "strchr" | "strrchr" | "strstr"
+        ) {
+            let dst = if let Some(&a0) = arg_vars.first() {
+                let d = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_COPY,
+                        aux: 0,
+                        dst: d,
+                        src1: a0,
+                        src2: 0,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_copy_metadata(d, a0);
+                d
+            } else {
+                fb.emit_unknown_clean(span)
+            };
+            fb.emit(
+                MapleInst {
+                    op: OP_TYPESTATE,
+                    aux: TS_OP_SET,
+                    dst,
+                    src1: 0,
+                    src2: 0,
+                    imm: TS_MAYBE_NULL,
+                },
+                span,
+            );
+            fb.maybe_null_vars.insert(dst);
+            return dst;
+        }
+
+        // (iv) UAF check (`rule_id = 23`, `TS_FREED`) when passing pointers to C string/mem/print sinks
+        if matches!(
+            method_lower.as_str(),
+            "printf"
+                | "fprintf"
+                | "puts"
+                | "strcpy"
+                | "strncpy"
+                | "strcat"
+                | "strncat"
+                | "memcpy"
+                | "memmove"
+                | "strlen"
+                | "strcmp"
+                | "strncmp"
+        ) {
+            for &av in &arg_vars {
+                if !fb.var_const_str.contains_key(&av) && !fb.var_const_int.contains_key(&av) {
+                    fb.emit(
+                        MapleInst {
+                            op: OP_TYPESTATE,
+                            aux: TS_OP_CHECK,
+                            dst: 23,
+                            src1: av,
+                            src2: 0,
+                            imm: TS_FREED,
+                        },
+                        span,
+                    );
+                }
+            }
+        }
+
+        // (v) CWE-134 Format String (`rule_id = 25`): non-constant format string argument
+        let fmt_arg_idx = match method_lower.as_str() {
+            "printf" | "vprintf" => Some(0usize),
+            "fprintf" | "vfprintf" | "sprintf" | "vsprintf" | "syslog" => Some(1usize),
+            "snprintf" | "vsnprintf" | "_snprintf" => Some(2usize),
+            _ => None,
+        };
+        if let Some(fidx) = fmt_arg_idx
+            && let Some(&fmt_var) = arg_vars.get(fidx)
+            && arg_const_strs.get(fidx).and_then(|o| o.as_ref()).is_none()
+            && !arg_texts
+                .get(fidx)
+                .is_some_and(|t| is_quoted_string_literal_text(t))
+        {
+            emit_sink_inst(fb, 25, ALL_INJECTION_HAZ, None, fmt_var, span);
+        }
+
+        // (vi) CWE-787/120 Buffer Overflow (`rule_id = 26`) via hardware `OP_INT_CHECK`
+        //      - `gets(buf)`: unconditionally unsafe!
+        if method_lower == "gets" {
+            let over = fb.emit_const_int(2, span);
+            let one = fb.emit_const_int(1, span);
+            fb.emit(
+                MapleInst {
+                    op: OP_INT_CHECK,
+                    aux: INT_CHECK_SIZE_LE,
+                    dst: 26,
+                    src1: over,
+                    src2: one,
+                    imm: HAZ_MEM_OOB,
+                },
+                span,
+            );
+            if let Some(buf_name) = arg_texts.first().and_then(|t| extract_out_param_var(t)) {
+                let buf_var = fb.get_or_alloc_var(&buf_name);
+                let mask = maple_abi::BIT_CLI_ARG | ALL_INJECTION_HAZ | HAZ_MEM_OOB;
+                fb.emit(
+                    MapleInst {
+                        op: OP_SOURCE,
+                        aux: 0,
+                        dst: buf_var,
+                        src1: 0,
+                        src2: 0,
+                        imm: mask,
+                    },
+                    span,
+                );
+                fb.var_source_mask.insert(buf_var, mask);
+            }
+            return fb.emit_unknown_clean(span);
+        }
+
+        //      - `scanf` / `fscanf` / `sscanf`: unbounded `%s` / `%[...]`
+        if matches!(method_lower.as_str(), "scanf" | "fscanf" | "sscanf") {
+            let fidx = if method_lower == "scanf" {
+                0usize
+            } else {
+                1usize
+            };
+            if let Some(Some(fmt)) = arg_const_strs.get(fidx) {
+                let unbounded = find_unbounded_scanf_s_arg_offsets(fmt);
+                for _off in unbounded {
+                    let over = fb.emit_const_int(2, span);
+                    let one = fb.emit_const_int(1, span);
+                    fb.emit(
+                        MapleInst {
+                            op: OP_INT_CHECK,
+                            aux: INT_CHECK_SIZE_LE,
+                            dst: 26,
+                            src1: over,
+                            src2: one,
+                            imm: HAZ_MEM_OOB,
+                        },
+                        span,
+                    );
+                }
+            }
+            if matches!(method_lower.as_str(), "scanf" | "fscanf") {
+                let mask = maple_abi::BIT_CLI_ARG | ALL_INJECTION_HAZ | HAZ_MEM_OOB;
+                for atxt in arg_texts.iter().skip(fidx + 1) {
+                    if let Some(tname) = extract_out_param_var(atxt) {
+                        let dst = fb.get_or_alloc_var(&tname);
+                        fb.emit(
+                            MapleInst {
+                                op: OP_SOURCE,
+                                aux: 0,
+                                dst,
+                                src1: 0,
+                                src2: 0,
+                                imm: mask,
+                            },
+                            span,
+                        );
+                        fb.var_source_mask.insert(dst, mask);
+                    }
+                }
+            } else if let Some(&src_v) = arg_vars.first() {
+                for atxt in arg_texts.iter().skip(2) {
+                    if let Some(tname) = extract_out_param_var(atxt) {
+                        let dst = fb.get_or_alloc_var(&tname);
+                        let saved_stack = fb.stack_array_vars.contains(&dst);
+                        let saved_cap = fb.var_buf_cap.get(&dst).copied();
+                        fb.emit(
+                            MapleInst {
+                                op: OP_COPY,
+                                aux: 0,
+                                dst,
+                                src1: src_v,
+                                src2: 0,
+                                imm: 0,
+                            },
+                            span,
+                        );
+                        fb.emit_copy_metadata(dst, src_v);
+                        if saved_stack {
+                            fb.stack_array_vars.insert(dst);
+                        }
+                        if let Some(c) = saved_cap {
+                            fb.var_buf_cap.insert(dst, c);
+                        }
+                    }
+                }
+            }
+            return fb.emit_unknown_clean(span);
+        }
+
+        //      - `strcpy(buf, src)` / `strcat(buf, src)` / `sprintf(buf, fmt, ...)` into tracked buffer
+        if matches!(method_lower.as_str(), "strcpy" | "strcat")
+            && arg_vars.len() >= 2
+            && let Some(buf_var) = arg_texts
+                .first()
+                .and_then(|t| extract_out_param_var(t))
+                .and_then(|n| {
+                    fb.var_ids
+                        .get(&normalize_var_name(fb.language, &n))
+                        .copied()
+                })
+                .or_else(|| arg_vars.first().copied())
+            && let Some(&(cap_var, _cap)) = fb.var_buf_cap.get(&buf_var)
+        {
+            let src_v = arg_vars[1];
+            if let Some(Some(src_lit)) = arg_const_strs.get(1) {
+                let req_len = fb.emit_const_int((src_lit.len() + 1) as i64, span);
+                fb.emit(
+                    MapleInst {
+                        op: OP_INT_CHECK,
+                        aux: INT_CHECK_SIZE_LE,
+                        dst: 26,
+                        src1: req_len,
+                        src2: cap_var,
+                        imm: HAZ_MEM_OOB,
+                    },
+                    span,
+                );
+            } else {
+                fb.emit(
+                    MapleInst {
+                        op: OP_INT_CHECK,
+                        aux: INT_CHECK_SIZE_LE,
+                        dst: 26,
+                        src1: src_v,
+                        src2: cap_var,
+                        imm: HAZ_MEM_OOB,
+                    },
+                    span,
+                );
+            }
+        }
+        if matches!(method_lower.as_str(), "sprintf" | "vsprintf")
+            && arg_vars.len() >= 2
+            && let Some(buf_var) = arg_texts
+                .first()
+                .and_then(|t| extract_out_param_var(t))
+                .and_then(|n| {
+                    fb.var_ids
+                        .get(&normalize_var_name(fb.language, &n))
+                        .copied()
+                })
+                .or_else(|| arg_vars.first().copied())
+            && let Some(&(cap_var, _cap)) = fb.var_buf_cap.get(&buf_var)
+        {
+            for &av in arg_vars.iter().skip(2) {
+                if !fb.var_const_str.contains_key(&av) && !fb.var_const_int.contains_key(&av) {
+                    fb.emit(
+                        MapleInst {
+                            op: OP_INT_CHECK,
+                            aux: INT_CHECK_SIZE_LE,
+                            dst: 26,
+                            src1: av,
+                            src2: cap_var,
+                            imm: HAZ_MEM_OOB,
+                        },
+                        span,
+                    );
+                }
+            }
+            if let Some(Some(fs)) = arg_const_strs.get(1)
+                && arg_vars.len() == 2
+            {
+                let req_len = fb.emit_const_int((fs.len() + 1) as i64, span);
+                fb.emit(
+                    MapleInst {
+                        op: OP_INT_CHECK,
+                        aux: INT_CHECK_SIZE_LE,
+                        dst: 26,
+                        src1: req_len,
+                        src2: cap_var,
+                        imm: HAZ_MEM_OOB,
+                    },
+                    span,
+                );
+            }
+        }
+
+        //      - Bounded-size writes into tracked buffer:
+        //        `memcpy(buf, src, n)`, `memmove(buf, src, n)`, `strncpy(buf, src, n)`,
+        //        `strncat(buf, src, n)`, `read(fd, buf, n)`, `recv(fd, buf, n, f)`, `fgets(buf, n, f)`
+        let bounded_write_spec: Option<(usize, usize)> = match method_lower.as_str() {
+            "memcpy" | "memmove" | "strncpy" | "strncat" => Some((0, 2)),
+            "fgets" => Some((0, 1)),
+            "read" | "recv" => Some((1, 2)),
+            _ => None,
+        };
+        if let Some((buf_idx, n_idx)) = bounded_write_spec
+            && let Some(&n_var) = arg_vars.get(n_idx)
+        {
+            let buf_var_opt = arg_texts
+                .get(buf_idx)
+                .and_then(|t| extract_out_param_var(t))
+                .and_then(|n| {
+                    fb.var_ids
+                        .get(&normalize_var_name(fb.language, &n))
+                        .copied()
+                })
+                .or_else(|| arg_vars.get(buf_idx).copied());
+            if let Some(buf_var) = buf_var_opt {
+                if let Some(&(cap_var, _cap)) = fb.var_buf_cap.get(&buf_var) {
+                    fb.emit(
+                        MapleInst {
+                            op: OP_INT_CHECK,
+                            aux: INT_CHECK_SIZE_LE,
+                            dst: 26,
+                            src1: n_var,
+                            src2: cap_var,
+                            imm: HAZ_MEM_OOB,
+                        },
+                        span,
+                    );
+                }
+                if matches!(method_lower.as_str(), "memcpy" | "memmove")
+                    && let Some(&src_v) = arg_vars.get(1)
+                {
+                    let saved_stack = fb.stack_array_vars.contains(&buf_var);
+                    let saved_cap = fb.var_buf_cap.get(&buf_var).copied();
+                    fb.emit(
+                        MapleInst {
+                            op: OP_COPY,
+                            aux: 0,
+                            dst: buf_var,
+                            src1: src_v,
+                            src2: 0,
+                            imm: 0,
+                        },
+                        span,
+                    );
+                    fb.emit_copy_metadata(buf_var, src_v);
+                    if saved_stack {
+                        fb.stack_array_vars.insert(buf_var);
+                    }
+                    if let Some(c) = saved_cap {
+                        fb.var_buf_cap.insert(buf_var, c);
+                    }
+                    return buf_var;
+                }
+                if matches!(method_lower.as_str(), "fgets" | "read" | "recv") {
+                    let src_bit = if method_lower == "recv" {
+                        maple_abi::BIT_IPC_NET
+                    } else {
+                        maple_abi::BIT_CLI_ARG
+                    };
+                    let mask = src_bit | ALL_INJECTION_HAZ | HAZ_MEM_OOB;
+                    fb.emit(
+                        MapleInst {
+                            op: OP_SOURCE,
+                            aux: 0,
+                            dst: buf_var,
+                            src1: 0,
+                            src2: 0,
+                            imm: mask,
+                        },
+                        span,
+                    );
+                    fb.var_source_mask.insert(buf_var, mask);
+                    if method_lower == "fgets" {
+                        return buf_var;
+                    }
+                }
+            }
+        }
+    }
+
     // 1b. Unified Typestate Machine Producers, Transitions & Checks (`OP_TYPESTATE`)
     //     - XML Parser Factory / Builder (`TS_XML_UNSAFE`)
     if matches!(
@@ -5794,6 +9472,20 @@ fn lower_call_expr(
         && arg_vars.len() >= 2
     {
         let dst = fb.emit_unknown_clean(span);
+        for &av in &arg_vars {
+            fb.emit(
+                MapleInst {
+                    op: OP_MERGE,
+                    aux: 0,
+                    dst,
+                    src1: dst,
+                    src2: av,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_merge_metadata(dst, dst, av);
+        }
         fb.emit(
             MapleInst {
                 op: OP_TYPESTATE,
@@ -5845,16 +9537,50 @@ fn lower_call_expr(
         return fb.emit_unknown_clean(span);
     }
 
-    // 1c. Compiled regex tracking (`re.compile(pat)`, `regexp.MustCompile(pat)`, `Pattern.compile(pat)`)
+    // 1c. Compiled regex tracking (`re.compile(pat)`, `regexp.MustCompile(pat)`, `Pattern.compile(pat)`,
+    //     Rust `Regex::new(pat)`, C POSIX `regcomp(&re, pat, flags)`)
+    if callee_lower == "regcomp" && arg_vars.len() >= 2 {
+        let pat_opt = arg_texts
+            .get(1)
+            .and_then(|raw| {
+                let t = raw.trim();
+                is_quoted_string_literal_text(t).then(|| unquote_regex_literal(t))
+            })
+            .or_else(|| arg_const_strs.get(1).and_then(|o| o.clone()));
+        if let Some(pat) = pat_opt
+            && let Some(cs) = charset::compile_anchored_regex_charset(&pat, true, true)
+            && let Some(re_txt) = arg_texts.first()
+            && let Some(re_name) = extract_out_param_var(re_txt)
+        {
+            let re_var = fb.get_or_alloc_var(&re_name);
+            fb.var_regex_charset.insert(re_var, cs);
+        }
+        return fb.emit_unknown_clean(span);
+    }
     if matches!(
         callee_lower.as_str(),
-        "re.compile" | "regexp.mustcompile" | "regexp.compile" | "pattern.compile" | "regexp"
-    ) && let Some(Some(pat)) = arg_const_strs.first()
-        && let Some(cs) = charset::compile_regex_charset(pat)
-    {
-        let dst = fb.emit_unknown_clean(span);
-        fb.var_regex_charset.insert(dst, cs);
-        return dst;
+        "re.compile"
+            | "regexp.mustcompile"
+            | "regexp.compile"
+            | "pattern.compile"
+            | "regexp"
+            | "regex::new"
+            | "regex.new"
+    ) {
+        let pat_opt = arg_texts
+            .first()
+            .and_then(|raw| {
+                let t = raw.trim();
+                is_quoted_string_literal_text(t).then(|| unquote_regex_literal(t))
+            })
+            .or_else(|| arg_const_strs.first().and_then(|o| o.clone()));
+        if let Some(pat) = pat_opt
+            && let Some(cs) = charset::compile_regex_charset(&pat)
+        {
+            let dst = fb.emit_unknown_clean(span);
+            fb.var_regex_charset.insert(dst, cs);
+            return dst;
+        }
     }
 
     // 1d. Ordered List / Set / Buffer constructors
@@ -5870,8 +9596,17 @@ fn lower_call_expr(
     }
     if matches!(
         callee_lower.as_str(),
-        "arrays.aslist" | "list.of" | "set.of" | "collections.singletonlist"
-    ) {
+        "arrays.aslist"
+            | "list.of"
+            | "set.of"
+            | "collections.singletonlist"
+            | "collections.singleton"
+    ) || callee_lower.ends_with(".arrays.aslist")
+        || callee_lower.ends_with(".list.of")
+        || callee_lower.ends_with(".set.of")
+        || callee_lower.ends_with(".collections.singletonlist")
+        || callee_lower.ends_with(".collections.singleton")
+    {
         let dst = fb.emit_unknown_clean(span);
         let mut all_const: Option<Vec<String>> = Some(Vec::new());
         for (idx, &av) in arg_vars.iter().enumerate() {
@@ -6018,17 +9753,29 @@ fn lower_call_expr(
         return dst;
     }
 
-    // 2. Out-param sources (`ShouldBindJSON(&x)`, `json.Unmarshal(b, &x)`, `Decode(&x)`)
+    // 2. Out-param sources (`ShouldBindJSON(&x)`, `json.Unmarshal(b, &x)`, `Decode(&x)`,
+    //    C++ `std::getline(std::cin, s)`, `std::cin.read(buf, n)`).
     //    Skip Go-style `Decoder.Decode(&out)` matching for Python `JSONDecoder(...).decode(data)`
-    //    (where `data` is an input argument, not an `&out` pointer!) or when callbacks are attached.
-    let skip_out_param = method_lower == "decode"
+    //    or when callbacks are attached.
+    let skip_out_param = (method_lower == "decode"
         && (fb.language == "python"
-            || resolved_recv_var.is_some_and(|rv| fb.var_attached_callbacks.contains_key(&rv)));
+            || resolved_recv_var.is_some_and(|rv| fb.var_attached_callbacks.contains_key(&rv))))
+        || (is_c_or_cpp(fb.language)
+            && matches!(
+                method_lower.as_str(),
+                "sprintf" | "snprintf" | "vsprintf" | "vsnprintf" | "_snprintf" | "asprintf"
+            ));
     if !skip_out_param
-        && let Some(out_kind) = catalog::classify_out_param_call(&callee_lower, &method_lower)
+        && let Some(out_kind) = catalog::classify_out_param_call_with_args(
+            fb.language,
+            &callee_lower,
+            &method_lower,
+            &arg_texts,
+        )
     {
         match out_kind {
             catalog::OutParamKind::DirectSource { target_arg, mask } => {
+                let mask = c_augment_source_mask(fb.language, mask);
                 if let Some(atxt) = arg_texts.get(target_arg)
                     && let Some(tname) = extract_out_param_var(atxt)
                 {
@@ -6044,6 +9791,10 @@ fn lower_call_expr(
                         },
                         span,
                     );
+                    fb.var_source_mask.insert(dst, mask);
+                    if is_c_or_cpp(fb.language) && method_lower == "fgets" {
+                        return dst;
+                    }
                 }
                 return fb.emit_unknown_clean(span);
             }
@@ -6052,6 +9803,8 @@ fn lower_call_expr(
                     && let Some(tname) = extract_out_param_var(atxt)
                 {
                     let dst = fb.get_or_alloc_var(&tname);
+                    let saved_stack = fb.stack_array_vars.contains(&dst);
+                    let saved_cap = fb.var_buf_cap.get(&dst).copied();
                     fb.emit(
                         MapleInst {
                             op: OP_COPY,
@@ -6064,6 +9817,17 @@ fn lower_call_expr(
                         span,
                     );
                     fb.emit_copy_metadata(dst, src_v);
+                    if saved_stack {
+                        fb.stack_array_vars.insert(dst);
+                    }
+                    if let Some(c) = saved_cap {
+                        fb.var_buf_cap.insert(dst, c);
+                    }
+                    if is_c_or_cpp(fb.language)
+                        && matches!(method_lower.as_str(), "strcpy" | "strncpy" | "memcpy")
+                    {
+                        return dst;
+                    }
                 }
                 return fb.emit_unknown_clean(span);
             }
@@ -6121,22 +9885,58 @@ fn lower_call_expr(
     }
 
     // 3. Source calls (`request.args.get(...)`, `req.getParameter(...)`, `os.getenv(...)`, etc.)
-    //    Do NOT taint `System.getProperty(...)` for trusted JVM platform properties (`user.dir`, `os.name`, etc.)!
+    //    - Static server config `getenv("LDAP_BIND_DN")` / `System.getProperty("user.dir")` short-circuit
+    //      to clean BEFORE Step 8 so MNET never speculatively re-taints trusted server config!
+    //    - Local `new Cookie(k, v)` tracked in `fb.cookie_vars` propagates its own constructor taint
+    //      via Step 7 rather than being blindly marked as untrusted `BIT_HTTP_COOKIE`.
     let is_safe_sysprop = callee_lower == "system.getproperty"
         && arg_const_strs
             .first()
             .and_then(|o| o.as_deref())
             .is_some_and(catalog::is_safe_system_property);
-    if is_safe_sysprop {
-        return fb.emit_unknown_clean(span);
+    let is_safe_env_config = (callee_lower.contains("getenv")
+        || callee_lower.contains("envor")
+        || callee_lower.contains("lookupenv")
+        || callee_lower.contains("env::var")
+        || matches!(
+            method_lower.as_str(),
+            "getenv" | "envor" | "lookupenv" | "getenvironmentvariable"
+        ))
+        && arg_const_strs
+            .first()
+            .and_then(|o| o.as_deref())
+            .is_some_and(catalog::is_safe_server_config_env_var);
+    if is_safe_sysprop || is_safe_env_config {
+        let dst = fb.emit_unknown_clean(span);
+        if is_c_or_cpp(fb.language) && method_lower == "getenv" {
+            fb.emit(
+                MapleInst {
+                    op: OP_TYPESTATE,
+                    aux: TS_OP_SET,
+                    dst,
+                    src1: 0,
+                    src2: 0,
+                    imm: TS_MAYBE_NULL,
+                },
+                span,
+            );
+            fb.maybe_null_vars.insert(dst);
+        }
+        return dst;
     }
-    if let Some(source_mask) = catalog::classify_source_call_with_type(
-        fb.language,
-        &callee_raw,
-        recv_str,
-        recv_type_opt.as_deref(),
-        &method_name,
-    ) {
+    let is_local_cookie_accessor = matches!(method_name.as_str(), "getValue" | "getName")
+        && resolved_recv_var.is_some_and(|rv| fb.cookie_vars.contains(&rv));
+    if !is_local_cookie_accessor
+        && let Some(source_mask) = catalog::classify_source_call_with_args(
+            fb.language,
+            &callee_raw,
+            recv_str,
+            recv_type_opt.as_deref(),
+            &method_name,
+            &arg_const_strs,
+        )
+    {
+        let source_mask = c_augment_source_mask(fb.language, source_mask);
         let dst = fb.alloc_tmp();
         fb.emit(
             MapleInst {
@@ -6150,7 +9950,123 @@ fn lower_call_expr(
             span,
         );
         fb.var_source_mask.insert(dst, source_mask);
+        if is_c_or_cpp(fb.language) && method_lower == "getenv" {
+            fb.emit(
+                MapleInst {
+                    op: OP_TYPESTATE,
+                    aux: TS_OP_SET,
+                    dst,
+                    src1: 0,
+                    src2: 0,
+                    imm: TS_MAYBE_NULL,
+                },
+                span,
+            );
+            fb.maybe_null_vars.insert(dst);
+        }
         return dst;
+    }
+
+    // 3b. Go error-returning validators (`err := validate.Var(data, ...)`, `validate.Struct(req)`,
+    //     `govalidator.ValidateStruct(req)`): bind pending error-validator mapping on the returned
+    //     `err` var so `if err != nil { return }` or `if err == nil` emits `GuardSpec` on `data`!
+    if fb.language == "go" {
+        let is_validator_recv = callee_lower.contains("validate")
+            || callee_lower.contains("validator")
+            || recv_type_opt
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_lowercase().contains("validate"));
+        let err_target_idx = if is_validator_recv
+            && matches!(
+                method_lower.as_str(),
+                "var" | "varwithvalue" | "struct" | "structexcept" | "structpartial"
+            ) {
+            Some(0usize)
+        } else if is_validator_recv && matches!(method_lower.as_str(), "varctx" | "structctx") {
+            Some(1usize)
+        } else if callee_lower.starts_with("govalidator.validate") {
+            Some(0usize)
+        } else {
+            None
+        };
+        if let Some(tidx) = err_target_idx
+            && let Some(&target_v) = arg_vars.get(tidx)
+        {
+            let dst = fb.emit_unknown_clean(span);
+            fb.var_err_validator.insert(
+                dst,
+                (target_v, fb.root_parent_var(target_v), ALL_INJECTION_HAZ),
+            );
+            return dst;
+        }
+    }
+
+    // 3c. Rust iterator character-predicate `.filter(|c| c.is_alphanumeric())` / `.is_ascii_digit()`
+    //     narrowing on string char streams (`.chars().filter(...).collect()`)!
+    if fb.language == "rust"
+        && method_lower == "filter"
+        && let Some(rv) = resolved_recv_var
+        && let Some(pred_txt) = arg_texts.first()
+    {
+        let pl = pred_txt.to_ascii_lowercase();
+        let has_alnum = pl.contains("is_alphanumeric") || pl.contains("is_ascii_alphanumeric");
+        let has_alpha = pl.contains("is_alphabetic") || pl.contains("is_ascii_alphabetic");
+        let has_digit = pl.contains("is_ascii_digit") || pl.contains("is_numeric");
+        let mut cs_opt = if has_alnum || (has_alpha && has_digit) {
+            Some(MapleCharSet128::alnum())
+        } else if has_digit {
+            Some(MapleCharSet128::digits())
+        } else if has_alpha {
+            Some(MapleCharSet128::alpha())
+        } else {
+            None
+        };
+        if let Some(mut cs) = cs_opt {
+            // Also preserve any explicitly OR'd safe punctuation characters like `'-'` / `'_'` / `'.'`
+            for ch in *b"-_." {
+                let pat = format!("'{}'", ch as char);
+                if pl.contains(&pat) {
+                    cs = cs.union(MapleCharSet128::from_bytes(&[ch]));
+                }
+            }
+            cs_opt = Some(cs);
+        }
+        if let Some(cs) = cs_opt {
+            let mask_idx = fb.intern_charset_mask(cs);
+            let narrowed = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_CHARSET_INTERSECT,
+                    aux: 0,
+                    dst: narrowed,
+                    src1: rv,
+                    src2: 0,
+                    imm: mask_idx,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(narrowed, rv);
+            let clear_mask = charset::hazards_cleared_by_charset(cs);
+            if clear_mask != 0 {
+                let dst = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_SANITIZE,
+                        aux: 0,
+                        dst,
+                        src1: narrowed,
+                        src2: 0,
+                        imm: clear_mask,
+                    },
+                    span,
+                );
+                fb.emit_copy_metadata(dst, narrowed);
+                let prev = fb.var_sanitize_mask.get(&rv).copied().unwrap_or(0);
+                fb.var_sanitize_mask.insert(dst, prev | clear_mask);
+                return dst;
+            }
+            return narrowed;
+        }
     }
 
     // 4. Bitmask Sanitizers & Plane-1 Charset Narrowing (`html.escape`, `html.EscapeString`, `int`, etc.)
@@ -6183,6 +10099,14 @@ fn lower_call_expr(
         }
         let prev = fb.var_sanitize_mask.get(&input_var).copied().unwrap_or(0);
         fb.var_sanitize_mask.insert(san_var, prev | clear_mask);
+        let pre_encode = fb
+            .encoded_vars
+            .get(&input_var)
+            .copied()
+            .unwrap_or(input_var);
+        if clear_mask != ALL_INJECTION_HAZ {
+            fb.encoded_vars.insert(san_var, pre_encode);
+        }
 
         if let Some(cs) = charset::charset_for_builtin_sanitizer(&callee_lower) {
             let mask_idx = fb.intern_charset_mask(cs);
@@ -6202,6 +10126,9 @@ fn lower_call_expr(
                 fb.var_param_origin.insert(dst, p);
             }
             fb.var_sanitize_mask.insert(dst, prev | clear_mask);
+            if clear_mask != ALL_INJECTION_HAZ {
+                fb.encoded_vars.insert(dst, pre_encode);
+            }
             return dst;
         }
         return san_var;
@@ -6280,25 +10207,86 @@ fn lower_call_expr(
             return fb.emit_unknown_clean(span);
         }
 
-        // Precision override 3: Non-shell argv array/list in Java `Runtime.exec(args)` / `ProcessBuilder(args)`
+        // Precision override 3: Non-shell argv array/list in Java `Runtime.exec(args)` / `ProcessBuilder(args)`.
+        // For `Runtime.exec(cmd, envp, workingDir)`: skip safe non-shell `arg 0`, still check `arg 1`
+        // (`envp`, unless literal `null`), and never check `arg 2` (`workingDir`)!
+        let is_java_runtime_exec = spec.rule_id == 2
+            && method_name == "exec"
+            && (recv_str
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("runtime")
+                || recv_type_opt
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("runtime"));
         if spec.rule_id == 2
-            && (method_name == "ProcessBuilder"
-                || method_name == "command"
-                || (method_name == "exec"
-                    && (recv_str
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                        .contains("runtime")
-                        || recv_type_opt
-                            .as_deref()
-                            .unwrap_or("")
-                            .to_ascii_lowercase()
-                            .contains("runtime"))))
+            && matches!(method_name.as_str(), "ProcessBuilder" | "command")
             && let Some(&a0) = arg_vars.first()
             && is_safe_non_shell_argv(fb, a0)
         {
             return fb.emit_unknown_clean(span);
         }
+        if is_java_runtime_exec {
+            if let Some(&a0) = arg_vars.first()
+                && !is_safe_non_shell_argv(fb, a0)
+            {
+                emit_sink_inst(
+                    fb,
+                    spec.rule_id,
+                    spec.hazard_mask,
+                    spec.secondary_lang,
+                    a0,
+                    span,
+                );
+            }
+            if let Some(&a1) = arg_vars.get(1)
+                && arg_texts.get(1).is_none_or(|t| t.trim() != "null")
+            {
+                emit_sink_inst(
+                    fb,
+                    spec.rule_id,
+                    spec.hazard_mask,
+                    spec.secondary_lang,
+                    a1,
+                    span,
+                );
+            }
+            return fb.emit_unknown_clean(span);
+        }
+
+        // Precision override 3b: PHP `file_get_contents($url)` when arg 0 carries a URL scheme
+        // template (`http://...` / `https://...`) or URL-derived variable -> SSRF (rule 5).
+        let spec = if callee_lower == "file_get_contents"
+            && spec.rule_id == 4
+            && let Some(&a0) = arg_vars.first()
+            && (fb.url_derived_vars.contains(&a0)
+                || fb.var_template_str.get(&a0).is_some_and(|t| {
+                    let tl = t.trim().to_ascii_lowercase();
+                    tl.starts_with("http://") || tl.starts_with("https://")
+                })) {
+            catalog::SinkSpec {
+                rule_id: 5,
+                name: "Server-Side Request Forgery (SSRF)",
+                cwe: "CWE-918",
+                hazard_mask: HAZ_SSRF,
+                secondary_lang: None,
+                primary_arg: Some(0),
+            }
+        } else {
+            spec
+        };
+
+        // Precision override 4: Suppress eager `OP_SINK` on Java/Kotlin `File(base, user)` /
+        // `Paths.get(base, user)` when immediately chained with `.getCanonicalFile()` / `.normalize()`
+        // so a subsequent prefix guard can clear `HAZ_PATH` before actual file I/O sinks!
+        let suppress_path_ctor_sink = spec.rule_id == 4
+            && fb.suppress_eager_path_ctor_sink
+            && matches!(
+                callee_lower.as_str(),
+                "file" | "java.io.file" | "paths.get" | "path.of"
+            );
 
         // Python `pathlib.Path` receiver methods (`p.read_text()`, `p.open("r")`, `p.exists()`)
         let is_py_path_recv_sink = spec.rule_id == 4
@@ -6317,7 +10305,9 @@ fn lower_call_expr(
                     | "iterdir"
                     | "glob"
             );
-        if is_py_path_recv_sink && let Some(rv) = resolved_recv_var {
+        if suppress_path_ctor_sink {
+            // Skip eager sink emission; fall through to value-returning sink propagation below!
+        } else if is_py_path_recv_sink && let Some(rv) = resolved_recv_var {
             emit_sink_inst(
                 fb,
                 spec.rule_id,
@@ -6336,6 +10326,22 @@ fn lower_call_expr(
                     v,
                     span,
                 );
+            } else if arg_vars.is_empty()
+                && let Some(rv) = resolved_recv_var.or_else(|| {
+                    recv_str.and_then(|r| {
+                        is_simple_ident(r.trim_start_matches('$')).then(|| fb.get_or_alloc_var(r))
+                    })
+                })
+            {
+                // 0-arg receiver sink fallback (`URL(t).openConnection()`, `parser.parse()`, etc.)
+                emit_sink_inst(
+                    fb,
+                    spec.rule_id,
+                    spec.hazard_mask,
+                    spec.secondary_lang,
+                    rv,
+                    span,
+                );
             }
         } else if !arg_vars.is_empty() {
             for &v in &arg_vars {
@@ -6348,7 +10354,7 @@ fn lower_call_expr(
                     span,
                 );
             }
-        } else if let Some(rv) = recv_expr_var.or_else(|| {
+        } else if let Some(rv) = resolved_recv_var.or_else(|| {
             recv_str.and_then(|r| {
                 is_simple_ident(r.trim_start_matches('$')).then(|| fb.get_or_alloc_var(r))
             })
@@ -6413,18 +10419,40 @@ fn lower_call_expr(
             }
             if let Some(acc) = acc_opt {
                 if method_lower == "path"
+                    || method_lower == "file"
                     || callee_lower == "pathlib.path"
                     || callee_lower == "paths.get"
+                    || callee_lower == "path.of"
                 {
                     fb.path_vars.insert(acc);
-                    if let Some(&a0) = arg_vars.first() {
-                        fb.record_derived_from(acc, a0);
+                    if let Some(&target_arg) = arg_vars
+                        .iter()
+                        .rev()
+                        .find(|av| !fb.var_const_str.contains_key(av))
+                        .or_else(|| arg_vars.first())
+                    {
+                        fb.record_derived_from(acc, target_arg);
                     }
                 }
                 return acc;
             }
         }
-        return fb.emit_unknown_clean(span);
+        let ret_clean = fb.emit_unknown_clean(span);
+        if is_c_or_cpp(fb.language) && method_lower == "fopen" {
+            fb.emit(
+                MapleInst {
+                    op: OP_TYPESTATE,
+                    aux: TS_OP_SET,
+                    dst: ret_clean,
+                    src1: 0,
+                    src2: 0,
+                    imm: TS_MAYBE_NULL,
+                },
+                span,
+            );
+            fb.maybe_null_vars.insert(ret_clean);
+        }
+        return ret_clean;
     }
 
     // 6. Container map/dict/ordered-list/ConfigParser operations (`map.put("k", v)`, `map.get("k")`,
@@ -6439,10 +10467,11 @@ fn lower_call_expr(
             emit_store_key_node(fb, obj_var, arg_nodes[1], arg_vars[2], span, depth + 1);
             return obj_var;
         }
-        if matches!(
+        if (matches!(
             method_name.as_str(),
             "put" | "set" | "setdefault" | "insert"
-        ) && arg_nodes.len() >= 2
+        ) || (method_name == "setProperty" && !is_static_namespace_receiver(recv)))
+            && arg_nodes.len() >= 2
         {
             let obj_var = fb.get_or_alloc_var(recv);
             if method_name == "set" && fb.var_list_items.contains_key(&obj_var) {
@@ -6480,7 +10509,8 @@ fn lower_call_expr(
         if matches!(
             method_name.as_str(),
             "get" | "getOrDefault" | "remove" | "pop"
-        ) {
+        ) || (method_name == "getProperty" && !is_static_namespace_receiver(recv))
+        {
             let obj_var = fb.get_or_alloc_var(recv);
             // Exact ordered-list `.pop()` (0-arg)
             if method_name == "pop"
@@ -6577,7 +10607,7 @@ fn lower_call_expr(
                     );
                     fb.maybe_null_vars.insert(loaded);
                 }
-                if method_name == "getOrDefault"
+                if matches!(method_name.as_str(), "getOrDefault" | "getProperty")
                     && let Some(&def_v) = arg_vars.get(1)
                     && !fb.var_const_str.contains_key(&def_v)
                 {
@@ -6651,7 +10681,34 @@ fn lower_call_expr(
     }
 
     // 7. Pure taint-preserving stdlib / string / encoding / path / option transformers
-    if catalog::is_taint_preserving_transformer(&callee_lower, &method_lower) {
+    //    and de-sanitizing reversible decoders (`Base64.decodeBase64`, `URLDecoder.decode`, `html.unescape`)
+    let is_desan_decoder = catalog::is_desanitizing_decoder(&callee_lower, &method_lower)
+        || (method_lower == "decode"
+            && recv_type_opt
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_lowercase().contains("base64")));
+    if is_desan_decoder {
+        let arg_var = arg_vars.first().copied().or(resolved_recv_var);
+        if let Some(av) = arg_var
+            && let Some(&pre_encode_var) = fb.encoded_vars.get(&av)
+        {
+            let dst = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst,
+                    src1: pre_encode_var,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(dst, pre_encode_var);
+            return dst;
+        }
+    }
+    if is_desan_decoder || catalog::is_taint_preserving_transformer(&callee_lower, &method_lower) {
         let mut res = lower_taint_preserving_transformer(
             fb,
             &method_lower,
@@ -6688,7 +10745,10 @@ fn lower_call_expr(
             }
         }
         // Apply Plane-1 charset intersection for alphabet-restricting encoders (`b64encode`, etc.)
+        // and record `encoded_vars[narrowed] -> pre_encode_var` so reversible decoders restore
+        // the exact original taint, `param_tag_bit`, and `MapleCharSet128`.
         if let Some(cs) = charset::charset_for_builtin_sanitizer(&callee_lower) {
+            let pre_encode = fb.encoded_vars.get(&res).copied().unwrap_or(res);
             let mask_idx = fb.intern_charset_mask(cs);
             let narrowed = fb.alloc_tmp();
             fb.emit(
@@ -6703,9 +10763,29 @@ fn lower_call_expr(
                 span,
             );
             fb.emit_copy_metadata(narrowed, res);
+            fb.encoded_vars.insert(narrowed, pre_encode);
             res = narrowed;
         }
         return res;
+    }
+
+    // 7b. Hardened/safe XML parsing & YAML/object deserialization short-circuit BEFORE Step 8
+    //     so MNET speculative inference NEVER overrides explicitly safe parsers/loaders!
+    if catalog::is_safe_xml_or_deser_call(fb.language, &callee_lower, &arg_texts) {
+        let dst = fb.emit_unknown_clean(span);
+        fb.emit(
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_SET,
+                dst,
+                src1: 0,
+                src2: 0,
+                imm: TS_DESER_SAFE,
+            },
+            span,
+        );
+        fb.safe_deser_vars.insert(dst);
+        return dst;
     }
 
     // 8. Regular / Inter-procedural Call (`OP_ARG` + `OP_CALL_SUMMARY` + `PendingCallSite`)
@@ -6816,6 +10896,9 @@ fn lower_call_expr(
                 span,
             );
             fb.emit_merge_metadata(ret_var, ret_var, av);
+            if !fb.var_const_str.contains_key(&av) && !fb.var_const_int.contains_key(&av) {
+                fb.record_derived_from(ret_var, av);
+            }
         }
     }
 
@@ -6825,6 +10908,7 @@ fn lower_call_expr(
     let all_args_const_or_empty = arg_vars
         .iter()
         .all(|av| fb.var_const_str.contains_key(av) || fb.var_const_int.contains_key(av));
+    let mut emitted_getter_merge = false;
     if (method_lower.starts_with("get")
         || method_lower.starts_with("read")
         || method_lower.starts_with("fetch")
@@ -6845,26 +10929,69 @@ fn lower_call_expr(
             },
             span,
         );
+        emitted_getter_merge = true;
     }
 
     // Assembly INT8 unseen-API micro-classifier (`mnet`): runs ONLY for calls not matched by
     // deterministic `catalog.rs` tables, tagging all speculative `OP_SOURCE`/`OP_SINK`/`OP_MERGE`
     // instructions so `linker.rs` neutralizes them to `OP_NOP` if the call resolves internally!
-    if !is_local_closure_var && !is_ctor_call && !callee_raw.starts_with("__lambda_") {
-        apply_mnet_speculative_inference(
-            fb,
-            cs_idx,
-            &method_name,
-            recv_str,
-            recv_type_opt.as_deref(),
-            receiver_var,
-            &arg_vars,
-            &arg_texts,
-            &arg_const_strs,
-            ret_var,
-            &emitted_spec_sinks,
+    let mnet_role =
+        if !is_local_closure_var && !is_ctor_call && !callee_raw.starts_with("__lambda_") {
+            apply_mnet_speculative_inference(
+                fb,
+                cs_idx,
+                &method_name,
+                recv_str,
+                recv_type_opt.as_deref(),
+                receiver_var,
+                &arg_vars,
+                &arg_texts,
+                &arg_const_strs,
+                ret_var,
+                &emitted_spec_sinks,
+                span,
+            )
+        } else {
+            None
+        };
+
+    // Sound-by-default receiver-chain propagation for unresolved external method calls
+    // (guarded by boolean-predicate & numeric-reducer exclusions + neutralized to `OP_NOP` by
+    // `linker.rs` whenever the call resolves to an internal workspace function!).
+    let mnet_handled_ret = matches!(
+        mnet_role,
+        Some(
+            mnet::InferredApiRole::Sanitize { .. }
+                | mnet::InferredApiRole::GuardPredicate
+                | mnet::InferredApiRole::SafeDeserXml
+                | mnet::InferredApiRole::SourceHttp
+                | mnet::InferredApiRole::SourceEnvFile
+                | mnet::InferredApiRole::Propagator
+        )
+    );
+    if !is_local_closure_var
+        && !is_ctor_call
+        && !emitted_getter_merge
+        && !callee_raw.starts_with("__lambda_")
+        && !mnet_handled_ret
+        && !is_excluded_receiver_chain_method(&method_name, &method_lower)
+        && let Some(rv) = receiver_var
+        && recv_str.is_none_or(|r| !is_static_namespace_receiver(r))
+        && !fb.xml_parser_vars.contains(&rv)
+        && !fb.safe_deser_vars.contains(&rv)
+    {
+        let (sblk, slocal) = fb.emit(
+            MapleInst {
+                op: OP_COPY,
+                aux: 0,
+                dst: ret_var,
+                src1: rv,
+                src2: 0,
+                imm: 0,
+            },
             span,
         );
+        fb.speculative_sink_locs.push((cs_idx, sblk, slocal));
     }
 
     let receiver_source_call = receiver_var.and_then(|rv| fb.var_from_call.get(&rv).copied());
@@ -7043,13 +11170,35 @@ fn try_eval_const_string_call(
     arg_vars: &[u16],
     span: (u32, u32),
 ) -> Option<u16> {
-    // 1. Free-function `len(s)`
+    // 1. Free-function `len(s)` and C/C++ integer string parsers (`atoi`, `atol`, `std::stoi`)
     if method_lower == "len"
         && recv_var.is_none()
         && let Some(&a0) = arg_vars.first()
         && let Some(s) = fb.var_const_str.get(&a0)
     {
         return Some(fb.emit_const_int(s.chars().count() as i64, span));
+    }
+    if matches!(
+        method_lower,
+        "atoi" | "atol" | "atoll" | "stoi" | "stol" | "stoll"
+    ) && let Some(&a0) = arg_vars.first()
+        && let Some(s) = fb.var_const_str.get(&a0)
+    {
+        let trimmed = s.trim_start();
+        let bytes = trimmed.as_bytes();
+        let mut idx = 0usize;
+        if idx < bytes.len() && matches!(bytes[idx], b'+' | b'-') {
+            idx += 1;
+        }
+        let digit_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx > digit_start
+            && let Ok(v) = trimmed[..idx].parse::<i64>()
+        {
+            return Some(fb.emit_const_int(v, span));
+        }
     }
 
     // 2. Base64 encode/decode on concrete string (`<= 128` bytes)
@@ -7334,6 +11483,8 @@ fn lower_taint_preserving_transformer(
             Some(tmp)
         } else if is_static_namespace_receiver(r) {
             None
+        } else if is_quoted_string_literal_text(r) {
+            Some(fb.emit_const_str(&unquote_string(r), span))
         } else if let Some((obj_t, field_n)) = decompose_field_lhs(r) {
             if is_static_namespace_receiver(&obj_t) {
                 None
@@ -7395,6 +11546,7 @@ fn lower_taint_preserving_transformer(
     } else {
         return fb.emit_unknown_clean(span);
     };
+    let primary_var = acc;
 
     // Preserve call origin & template for 0-arg or fallback unwrappers (`x.trim()`, `load(x).unwrap_or_default()`)
     let orig_call = fb.var_from_call.get(&acc).copied();
@@ -7402,8 +11554,9 @@ fn lower_taint_preserving_transformer(
     let orig_san = fb.var_sanitize_mask.get(&acc).copied();
 
     if arg_vars.len() <= start_idx {
-        // Unary transformer (e.g. `x.trim()`, `x.to_string()`, `load(x).unwrap_or_default()`, `x.decode()`):
-        // emit `OP_COPY` preserving all metadata including `var_from_call` and `var_template_str`.
+        // Unary transformer (e.g. `x.trim()`, `String(data)`, `load(x).unwrap_or_default()`, `x.decode()`):
+        // emit `OP_COPY` preserving all metadata including `var_from_call` and `var_template_str`,
+        // and link `derived_from` so `new URL(String(data)).hostname` tracks back to `data`.
         let dst = fb.alloc_tmp();
         fb.emit(
             MapleInst {
@@ -7417,9 +11570,13 @@ fn lower_taint_preserving_transformer(
             span,
         );
         fb.emit_copy_metadata(dst, acc);
+        fb.record_derived_from(dst, primary_var);
         return dst;
     }
 
+    let extra_all_const = arg_vars[start_idx..]
+        .iter()
+        .all(|av| fb.var_const_str.contains_key(av) || fb.var_const_int.contains_key(av));
     for &av in &arg_vars[start_idx..] {
         let tmp = fb.alloc_tmp();
         fb.emit(
@@ -7435,6 +11592,12 @@ fn lower_taint_preserving_transformer(
         );
         fb.emit_merge_metadata(tmp, acc, av);
         acc = tmp;
+    }
+    if extra_all_const {
+        fb.record_derived_from(acc, primary_var);
+        if let Some(&orig) = fb.encoded_vars.get(&primary_var) {
+            fb.encoded_vars.insert(acc, orig);
+        }
     }
 
     if let Some(oc) = orig_call {
@@ -7532,17 +11695,77 @@ fn extract_guard_sanitizers(fb: &mut FnBuilder<'_>, cond: NodeRef<'_, '_>) -> Ve
 }
 
 /// Resolves a guarded target expression (`x`, `u.netloc`, `u.Hostname()`, `urlparse(bar).netloc`,
-/// `str(p)`) into `(target_var_id, optional_root_parent_var, is_url_component)`.
+/// `str(p)`, `String(data)`, `parsed.hostname or ''`, `host ?? ""`, Bash `"$x"`) into
+/// `(target_var_id, optional_root_parent_var, is_url_component)`.
 fn resolve_guarded_target(
     fb: &mut FnBuilder<'_>,
-    expr: NodeRef<'_, '_>,
+    mut expr: NodeRef<'_, '_>,
 ) -> Option<(u16, Option<u16>, bool)> {
+    // Iteratively unwrap single-child wrappers and parentheses
+    for _ in 0..64 {
+        let kids: Vec<_> = expr
+            .children()
+            .filter(|c| !node_text(*c).trim().is_empty())
+            .collect();
+        if kids.len() == 1 {
+            expr = kids[0];
+            continue;
+        }
+        if kids.len() == 3 && node_text(kids[0]).trim() == "(" && node_text(kids[2]).trim() == ")" {
+            expr = kids[1];
+            continue;
+        }
+        // Unwrap fallback expressions (`parsed.hostname or ''`, `host ?? ""`, `host || ""`)
+        if kids.len() == 3
+            && matches!(node_text(kids[1]).trim(), "or" | "??" | "||")
+            && is_const_literal_text(node_text(kids[2]).trim())
+        {
+            expr = kids[0];
+            continue;
+        }
+        break;
+    }
+
     let t = node_text(expr).trim();
+    if fb.language == "bash" {
+        let stripped = t
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(t)
+            .trim();
+        if let Some(rest) = stripped.strip_prefix('$') {
+            let inner = rest
+                .strip_prefix('{')
+                .and_then(|s| s.strip_suffix('}'))
+                .unwrap_or(rest);
+            let name = inner
+                .split([':', '-', '+', '=', '?', '/', '#', '%'])
+                .next()
+                .unwrap_or(inner)
+                .trim();
+            if is_simple_ident(name) {
+                let v = fb.get_or_alloc_var(name);
+                return Some((v, fb.root_parent_var(v), fb.url_derived_vars.contains(&v)));
+            }
+        }
+    }
     if is_simple_ident(t.trim_start_matches('$')) {
         let v = fb.get_or_alloc_var(t);
         let pvar = fb.root_parent_var(v);
         let is_url = fb.url_derived_vars.contains(&v);
         return Some((v, pvar, is_url));
+    }
+    // C/C++ subscript target (`argv[1]` in `strlen(argv[1]) >= sizeof(buf)`): resolve base array var
+    if is_c_or_cpp(fb.language)
+        && let Some((obj_node, _)) = decompose_subscript(expr)
+    {
+        let obj_t = node_text(obj_node).trim();
+        if is_simple_ident(obj_t) {
+            let v = fb.get_or_alloc_var(obj_t);
+            let pvar = fb.root_parent_var(v);
+            let is_url = fb.url_derived_vars.contains(&v);
+            return Some((v, pvar, is_url));
+        }
     }
     // Member access `u.netloc` / `u.hostname` / `u.scheme` / `u.Host` / `u.Scheme`
     if let Some((obj_txt, field_name)) = decompose_field_lhs(t) {
@@ -7559,7 +11782,8 @@ fn resolve_guarded_target(
             is_url || fb.url_derived_vars.contains(&obj_v),
         ));
     }
-    // Zero-arg URL/string accessor call: `u.Hostname()`, `u.Scheme()`, `str(p)`, `urlparse(bar).netloc`
+    // Zero-arg URL/string accessor call: `u.Hostname()`, `u.Scheme()`, `str(p)`, `String(x)`,
+    // `urlparse(bar).netloc`, `new URL(String(data)).hostname`
     let tl = t.to_ascii_lowercase();
     if tl.contains(".hostname()")
         || tl.contains(".scheme()")
@@ -7567,6 +11791,7 @@ fn resolve_guarded_target(
         || tl.contains(".netloc")
         || tl.contains(".hostname")
         || tl.starts_with("str(")
+        || tl.starts_with("string(")
     {
         let ids = collect_identifiers_vec(expr);
         for id in ids {
@@ -7583,6 +11808,70 @@ fn resolve_guarded_target(
         }
     }
     None
+}
+
+/// Helper for C `strcmp`/`strncmp`/`strcasecmp`/`strncasecmp` and POSIX `regexec(&re, x, ...)`
+/// guards. `match_on_true` indicates whether `call == 0` (match/equal) holds on the TRUE branch.
+fn try_extract_c_zero_return_guard(
+    fb: &mut FnBuilder<'_>,
+    call_node: NodeRef<'_, '_>,
+    match_on_true: bool,
+    guards: &mut Vec<GuardSpec>,
+) -> bool {
+    let unwrapped = unwrap_transparent_expr(call_node);
+    let Some(parts) = decompose_call(unwrapped) else {
+        return false;
+    };
+    let callee_lower = parts.callee_raw.to_ascii_lowercase();
+    let args = parts.args;
+    if matches!(
+        callee_lower.as_str(),
+        "strcmp" | "strncmp" | "strcasecmp" | "strncasecmp"
+    ) && args.len() >= 2
+    {
+        let a0_t = node_text(args[0]).trim();
+        let a1_t = node_text(args[1]).trim();
+        let (target_opt, lit_opt) = if is_quoted_string_literal_text(a1_t) {
+            (resolve_guarded_target(fb, args[0]), Some(a1_t))
+        } else if is_quoted_string_literal_text(a0_t) {
+            (resolve_guarded_target(fb, args[1]), Some(a0_t))
+        } else {
+            (None, None)
+        };
+        if let (Some((v, pvar, _)), Some(lit_raw)) = (target_opt, lit_opt) {
+            let unq = unquote_regex_literal(lit_raw);
+            let cs = MapleCharSet128::from_bytes(unq.as_bytes());
+            guards.push(GuardSpec {
+                var_id: v,
+                parent_var: pvar,
+                clear_mask: ALL_INJECTION_HAZ,
+                charset_mask: Some(cs),
+                clear_typestate: 0,
+                on_true: match_on_true,
+            });
+            return true;
+        }
+    }
+    if callee_lower == "regexec" && args.len() >= 2 {
+        let re_txt = node_text(args[0]).trim();
+        let re_cs = extract_out_param_var(re_txt).and_then(|name| fb.lookup_regex_charset(&name));
+        if let (Some(cs), Some((v, pvar, is_url))) = (re_cs, resolve_guarded_target(fb, args[1])) {
+            let mut clear_mask = charset::hazards_cleared_by_charset(cs);
+            if is_url {
+                clear_mask |= HAZ_SSRF | HAZ_REDIRECT;
+            }
+            guards.push(GuardSpec {
+                var_id: v,
+                parent_var: pvar,
+                clear_mask,
+                charset_mask: Some(cs),
+                clear_typestate: 0,
+                on_true: match_on_true,
+            });
+            return true;
+        }
+    }
+    false
 }
 
 /// Extracts all constant string literals from a tuple/list/set/array literal expression
@@ -7624,20 +11913,29 @@ fn extract_guard_sanitizers_rec(
     guards: &mut Vec<GuardSpec>,
     depth: u32,
 ) {
-    if depth > 16 {
+    if depth > 32 {
         return;
     }
-    // Unwrap parentheses and leading unary `!` / `not`
-    for _ in 0..16 {
+    // Unwrap transparent wrappers (matching `lower_expr`'s 64-level depth for Java!),
+    // parentheses, Bash `[[ ... ]]` / `[ ... ]` (ignoring trailing `;` in Bash condition blocks),
+    // and leading unary `!` / `not`.
+    for _ in 0..64 {
         let kids: Vec<_> = cond
             .children()
-            .filter(|c| !node_text(*c).trim().is_empty())
+            .filter(|c| {
+                let t = node_text(*c).trim();
+                !t.is_empty() && t != ";"
+            })
             .collect();
         if kids.len() == 1 {
             cond = kids[0];
             continue;
         }
-        if kids.len() == 3 && node_text(kids[0]).trim() == "(" && node_text(kids[2]).trim() == ")" {
+        if kids.len() == 3
+            && ((node_text(kids[0]).trim() == "(" && node_text(kids[2]).trim() == ")")
+                || (node_text(kids[0]).trim() == "[[" && node_text(kids[2]).trim() == "]]")
+                || (node_text(kids[0]).trim() == "[" && node_text(kids[2]).trim() == "]"))
+        {
             cond = kids[1];
             continue;
         }
@@ -7655,38 +11953,152 @@ fn extract_guard_sanitizers_rec(
         .collect();
 
     // 0. Compound boolean clauses via De Morgan's Law:
-    //    - `a && b` / `a and b` when `!negated`: BOTH guards hold on true
-    //    - `a || b` / `a or b` when `negated`: BOTH guards hold on false (e.g. `if a not in X or b not in Y: return`)
+    //    - `!negated && (&& | and)`: `A && B` -> guards with `on_true == true` hold on true;
+    //      if BOTH sides have exact allowlist guards (`on_true == false`, `ALL_INJECTION_HAZ`) on
+    //      the same variable (e.g. `if (strcmp(x, "a") != 0 && strcmp(x, "b") != 0) return;`),
+    //      their charset union holds on the false/post-early-return branch!
+    //    - `negated && (|| | or)`: `!(A || B) == !A && !B` -> guards with `on_true == true` hold
+    //    - `!negated && (|| | or)`: `A || B` -> on FALSE branch `!(A || B) == !A && !B`, so
+    //      guards with `on_true == false` hold on the false/post-early-return branch!
+    //    - `negated && (&& | and)`: `!(A && B)` -> on FALSE branch `A && B`, so `on_true == false`
     if kids.len() >= 3 {
         let op = node_text(kids[1]).trim();
-        if (!negated && matches!(op, "&&" | "and")) || (negated && matches!(op, "||" | "or")) {
-            extract_guard_sanitizers_rec(fb, kids[0], negated, guards, depth + 1);
-            extract_guard_sanitizers_rec(fb, kids[2], negated, guards, depth + 1);
+        if matches!(op, "&&" | "and" | "||" | "or") {
+            let is_and = matches!(op, "&&" | "and");
+            let keep_on_true = is_and != negated;
+            let mut lhs_guards = Vec::new();
+            let mut rhs_guards = Vec::new();
+            extract_guard_sanitizers_rec(fb, kids[0], negated, &mut lhs_guards, depth + 1);
+            extract_guard_sanitizers_rec(fb, kids[2], negated, &mut rhs_guards, depth + 1);
+            for g in lhs_guards.iter().chain(rhs_guards.iter()) {
+                if g.on_true == keep_on_true {
+                    guards.push(g.clone());
+                }
+            }
+            // Exact equality allowlist union across `&&` (e.g. `x != "a" && x != "b"` -> on FALSE, `x ∈ {"a", "b"}`)
+            if is_and && !negated {
+                for lg in &lhs_guards {
+                    if !lg.on_true
+                        && lg.clear_mask == ALL_INJECTION_HAZ
+                        && let Some(lcs) = lg.charset_mask
+                    {
+                        for rg in &rhs_guards {
+                            if !rg.on_true
+                                && rg.var_id == lg.var_id
+                                && rg.clear_mask == ALL_INJECTION_HAZ
+                                && let Some(rcs) = rg.charset_mask
+                            {
+                                guards.push(GuardSpec {
+                                    var_id: lg.var_id,
+                                    parent_var: lg.parent_var.or(rg.parent_var),
+                                    clear_mask: ALL_INJECTION_HAZ,
+                                    charset_mask: Some(lcs.union(rcs)),
+                                    clear_typestate: 0,
+                                    on_true: false,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             return;
         }
     }
 
-    // 0b. Simple truthiness null-check (`if x:` / `if not x: return`) clears `TS_MAYBE_NULL`
+    // 0b. Simple identifier: truthiness null-check (`if x:` / `if not x: return`) AND
+    //     Go comma-ok map allowlist check (`_, ok := allowed[x]; if !ok { return }`)
     let cond_txt = node_text(cond).trim();
     if is_simple_ident(cond_txt.trim_start_matches('$')) {
         let norm = normalize_var_name(fb.language, cond_txt);
-        if let Some(&v) = fb.var_ids.get(&norm)
-            && fb.maybe_null_vars.contains(&v)
-        {
-            guards.push(GuardSpec {
-                var_id: v,
-                parent_var: None,
-                clear_mask: 0,
-                charset_mask: None,
-                clear_typestate: TS_MAYBE_NULL,
-                on_true: !negated,
-            });
+        if let Some(&v) = fb.var_ids.get(&norm) {
+            if fb.maybe_null_vars.contains(&v) || is_c_or_cpp(fb.language) {
+                guards.push(GuardSpec {
+                    var_id: v,
+                    parent_var: None,
+                    clear_mask: 0,
+                    charset_mask: None,
+                    clear_typestate: TS_MAYBE_NULL,
+                    on_true: !negated,
+                });
+            }
+            if let Some(&(map_var, key_var)) = fb.var_map_membership.get(&v) {
+                let cs = fb.var_allowlist_charset.get(&map_var).copied().or_else(|| {
+                    fb.var_ids.iter().find_map(|(name, &vid)| {
+                        (vid == map_var)
+                            .then(|| fb.module_allowlists.get(name).copied())
+                            .flatten()
+                    })
+                });
+                let is_allowlist_name = fb.var_ids.iter().any(|(name, &vid)| {
+                    if vid != map_var {
+                        return false;
+                    }
+                    let nl = name.to_ascii_lowercase();
+                    nl.contains("allow")
+                        || nl.contains("white")
+                        || nl.contains("permit")
+                        || nl.contains("valid")
+                        || nl.contains("safe")
+                });
+                if cs.is_some() || is_allowlist_name {
+                    guards.push(GuardSpec {
+                        var_id: key_var,
+                        parent_var: fb.root_parent_var(key_var),
+                        clear_mask: if cs.is_some() {
+                            ALL_INJECTION_HAZ
+                        } else {
+                            HAZ_SSRF | HAZ_PATH | HAZ_REDIRECT | HAZ_CMDI | HAZ_SQLI | HAZ_XSS
+                        },
+                        charset_mask: cs,
+                        clear_typestate: 0,
+                        on_true: !negated,
+                    });
+                }
+            }
         }
         return;
     }
 
+    // 0c. Go/Python/JS map allowlist subscript guard (`if !allowed[x] { return }` / `if allowed[x] { ... }`)
+    if let Some((map_node, key_node)) = decompose_subscript(cond) {
+        let map_txt = node_text(map_node).trim();
+        if is_simple_ident(map_txt)
+            && let Some((v, pvar, _)) = resolve_guarded_target(fb, key_node)
+        {
+            let cs = fb.lookup_allowlist_charset(map_txt);
+            let ml = map_txt.to_ascii_lowercase();
+            let is_allowlist_name = fb.language == "go"
+                && (ml.contains("allow")
+                    || ml.contains("white")
+                    || ml.contains("permit")
+                    || ml.contains("valid")
+                    || ml.contains("safe"));
+            if cs.is_some() || is_allowlist_name {
+                guards.push(GuardSpec {
+                    var_id: v,
+                    parent_var: pvar,
+                    clear_mask: if cs.is_some() {
+                        ALL_INJECTION_HAZ
+                    } else {
+                        HAZ_SSRF | HAZ_PATH | HAZ_REDIRECT | HAZ_CMDI | HAZ_SQLI | HAZ_XSS
+                    },
+                    charset_mask: cs,
+                    clear_typestate: 0,
+                    on_true: !negated,
+                });
+                return;
+            }
+        }
+    }
+
     // 1. Boolean validator / regex / allowlist / negative-substring call
     if let Some(parts) = decompose_call(cond) {
+        // 1-pre. C zero-return guards: `!strcmp(x, "lit")`, `if (strcmp(x, "lit")) return;`,
+        //        `!regexec(&re, x, ...)`, `if (regexec(&re, x, ...)) return;`
+        if try_extract_c_zero_return_guard(fb, cond, negated, guards) {
+            return;
+        }
+
         let callee_raw = parts.callee_raw;
         let callee_lower = callee_raw.to_ascii_lowercase();
         let args = parts.args;
@@ -7695,7 +12107,7 @@ fn extract_guard_sanitizers_rec(
 
         // 1a. Regex matching guards (`re.match(pat, x)`, `re.fullmatch(pat, x)`, `x.matches(pat)`,
         //     `regexp.MustCompile(pat).MatchString(x)`, `regexp.MatchString(pat, x)`, `/pat/.test(x)`,
-        //     `preg_match(pat, x)`)
+        //     `preg_match(pat, x)`, Rust `re.is_match(x)`)
         let is_regex_call = matches!(
             callee_lower.as_str(),
             "re.match"
@@ -7706,20 +12118,18 @@ fn extract_guard_sanitizers_rec(
                 | "preg_match"
         ) || matches!(
             method_lower.as_str(),
-            "matches" | "fullmatch" | "matchstring"
+            "matches" | "fullmatch" | "matchstring" | "is_match"
         ) || (method_lower == "test"
             && recv_opt.as_deref().is_some_and(|r| {
                 r.trim().starts_with('/')
                     || r.to_ascii_lowercase().contains("reg")
                     || r.to_ascii_lowercase().contains("pat")
+                    || fb.lookup_regex_charset(r).is_some()
             }))
             || (method_lower == "match"
-                && recv_opt.as_deref().is_some_and(|r| {
-                    let norm = normalize_var_name(fb.language, r);
-                    fb.var_ids
-                        .get(&norm)
-                        .is_some_and(|v| fb.var_regex_charset.contains_key(v))
-                }));
+                && recv_opt
+                    .as_deref()
+                    .is_some_and(|r| fb.lookup_regex_charset(r).is_some()));
         if is_regex_call {
             let (require_start, require_end) = match method_lower.as_str() {
                 "fullmatch" | "matches" => (false, false),
@@ -7734,15 +12144,23 @@ fn extract_guard_sanitizers_rec(
             if args.len() >= 2 {
                 let pat_txt = node_text(args[0]).trim();
                 if is_quoted_string_literal_text(pat_txt) {
-                    let pat = unquote_string(pat_txt);
+                    let pat = unquote_regex_literal(pat_txt);
                     regex_cs =
                         charset::compile_anchored_regex_charset(&pat, require_start, require_end);
                 } else if is_simple_ident(pat_txt) {
                     let norm = normalize_var_name(fb.language, pat_txt);
-                    regex_cs = fb
-                        .var_ids
-                        .get(&norm)
-                        .and_then(|v| fb.var_regex_charset.get(v).copied());
+                    regex_cs = fb.lookup_regex_charset(pat_txt).or_else(|| {
+                        fb.var_ids
+                            .get(&norm)
+                            .and_then(|v| fb.var_const_str.get(v))
+                            .and_then(|pat| {
+                                charset::compile_anchored_regex_charset(
+                                    pat,
+                                    require_start,
+                                    require_end,
+                                )
+                            })
+                    });
                 }
                 target_info = resolve_guarded_target(fb, args[1]);
             }
@@ -7750,10 +12168,22 @@ fn extract_guard_sanitizers_rec(
             else if args.len() == 1
                 && method_lower == "matches"
                 && let Some(ref recv) = recv_opt
-                && is_quoted_string_literal_text(node_text(args[0]).trim())
             {
-                let pat = unquote_string(node_text(args[0]).trim());
-                regex_cs = charset::compile_anchored_regex_charset(&pat, false, false);
+                let pat_txt = node_text(args[0]).trim();
+                if is_quoted_string_literal_text(pat_txt) {
+                    let pat = unquote_regex_literal(pat_txt);
+                    regex_cs = charset::compile_anchored_regex_charset(&pat, false, false);
+                } else if is_simple_ident(pat_txt) {
+                    let norm = normalize_var_name(fb.language, pat_txt);
+                    regex_cs = fb.lookup_regex_charset(pat_txt).or_else(|| {
+                        fb.var_ids
+                            .get(&norm)
+                            .and_then(|v| fb.var_const_str.get(v))
+                            .and_then(|pat| {
+                                charset::compile_anchored_regex_charset(pat, false, false)
+                            })
+                    });
+                }
                 if let Some(rn) = parts.receiver_node {
                     target_info = resolve_guarded_target(fb, rn);
                 } else if is_simple_ident(recv.trim_start_matches('$')) {
@@ -7779,11 +12209,7 @@ fn extract_guard_sanitizers_rec(
                             require_end,
                         );
                     } else if is_simple_ident(rtrim) {
-                        let norm = normalize_var_name(fb.language, rtrim);
-                        regex_cs = fb
-                            .var_ids
-                            .get(&norm)
-                            .and_then(|v| fb.var_regex_charset.get(v).copied());
+                        regex_cs = fb.lookup_regex_charset(rtrim);
                     }
                 }
                 target_info = resolve_guarded_target(fb, args[0]);
@@ -7920,12 +12346,9 @@ fn extract_guard_sanitizers_rec(
                     .and_then(extract_literal_allowlist_strings)
                     .and_then(|lits| charset::charset_for_literal_allowlist(&lits))
                     .or_else(|| {
-                        recv_opt.as_deref().and_then(|r| {
-                            let norm = normalize_var_name(fb.language, r);
-                            fb.var_ids
-                                .get(&norm)
-                                .and_then(|rv| fb.var_allowlist_charset.get(rv).copied())
-                        })
+                        recv_opt
+                            .as_deref()
+                            .and_then(|r| fb.lookup_allowlist_charset(r))
                     });
                 let clear_mask = if cs.is_some() {
                     ALL_INJECTION_HAZ
@@ -8128,11 +12551,96 @@ fn extract_guard_sanitizers_rec(
         }
     }
 
-    // 3. Binary comparisons: `in`, `is None`, `==`, `!=`
+    // 3. Binary comparisons: Bash `=~` / glob, `in`, `is None`, `==`, `!=`
     if kids.len() >= 3 {
         let op = node_text(kids[1]).trim();
         let lhs_t = node_text(kids[0]).trim();
         let rhs_t = node_text(kids[2]).trim();
+
+        // 3a. Bash `[[ "$x" =~ $re ]]` / `[[ ! "$x" =~ $re ]]`
+        if fb.language == "bash" && op == "=~" {
+            if let Some((v, pvar, is_url)) = resolve_guarded_target(fb, kids[0]) {
+                let rhs_unq = rhs_t
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(rhs_t)
+                    .trim();
+                let pat_opt = if let Some(rest) = rhs_unq.strip_prefix('$') {
+                    let var_n = rest
+                        .strip_prefix('{')
+                        .and_then(|s| s.strip_suffix('}'))
+                        .unwrap_or(rest)
+                        .trim();
+                    let norm = normalize_var_name(fb.language, var_n);
+                    fb.var_ids
+                        .get(&norm)
+                        .and_then(|rv| fb.var_const_str.get(rv).cloned())
+                } else {
+                    Some(unquote_string(rhs_t))
+                };
+                if let Some(pat) = pat_opt
+                    && let Some(cs) = charset::compile_anchored_regex_charset(&pat, true, true)
+                {
+                    let mut clear_mask = charset::hazards_cleared_by_charset(cs);
+                    if is_url {
+                        clear_mask |= HAZ_SSRF | HAZ_REDIRECT;
+                    }
+                    guards.push(GuardSpec {
+                        var_id: v,
+                        parent_var: pvar,
+                        clear_mask,
+                        charset_mask: Some(cs),
+                        clear_typestate: 0,
+                        on_true: !negated,
+                    });
+                }
+            }
+            return;
+        }
+
+        // 3b. Bash `[[ "$x" == /var/app/data/* ]]` / `[[ "$x" != *..* ]]` / `[[ "$x" == "lit" ]]`
+        if fb.language == "bash" && matches!(op, "==" | "=" | "!=") {
+            if let Some((v, pvar, _)) = resolve_guarded_target(fb, kids[0]) {
+                let is_eq = matches!(op, "==" | "=");
+                let rhs_unq = unquote_string(rhs_t);
+                if rhs_unq.contains("..") {
+                    // Negative traversal glob (`[[ "$x" == *..* ]]` -> safe on false; `!= *..*` -> safe on true)
+                    guards.push(GuardSpec {
+                        var_id: v,
+                        parent_var: pvar,
+                        clear_mask: HAZ_PATH,
+                        charset_mask: None,
+                        clear_typestate: 0,
+                        on_true: if is_eq { negated } else { !negated },
+                    });
+                } else if rhs_unq.ends_with('*') && rhs_unq.starts_with('/') {
+                    // Prefix directory glob (`[[ "$x" == /var/app/data/* ]]`)
+                    guards.push(GuardSpec {
+                        var_id: v,
+                        parent_var: pvar,
+                        clear_mask: HAZ_PATH,
+                        charset_mask: None,
+                        clear_typestate: 0,
+                        on_true: if is_eq { !negated } else { negated },
+                    });
+                } else if !rhs_unq.contains('*')
+                    && !rhs_unq.contains('?')
+                    && !rhs_unq.starts_with('$')
+                {
+                    let cs = MapleCharSet128::from_bytes(rhs_unq.as_bytes());
+                    guards.push(GuardSpec {
+                        var_id: v,
+                        parent_var: pvar,
+                        clear_mask: ALL_INJECTION_HAZ,
+                        charset_mask: Some(cs),
+                        clear_typestate: 0,
+                        on_true: if is_eq { !negated } else { negated },
+                    });
+                }
+            }
+            return;
+        }
+
         if op == "in" {
             extract_in_guard(fb, kids[0], kids[2], negated, guards);
         } else if op == "is" && rhs_t == "None" {
@@ -8149,10 +12657,36 @@ fn extract_guard_sanitizers_rec(
         } else if matches!(op, "==" | "===" | "!=" | "!==") {
             let is_eq = matches!(op, "==" | "===");
             let effective_on_true = if is_eq { !negated } else { negated };
-            // Nullability guard (`x != null` / `x != None` / `x == None`)
-            if matches!(rhs_t, "None" | "null" | "nil" | "undefined")
+
+            // C `strcmp(x, "lit") == 0` / `!= 0` and POSIX `regexec(&re, x, ...) == 0` / `!= 0`
+            if rhs_t == "0"
+                && try_extract_c_zero_return_guard(fb, kids[0], effective_on_true, guards)
+            {
+                return;
+            }
+            if lhs_t == "0"
+                && try_extract_c_zero_return_guard(fb, kids[2], effective_on_true, guards)
+            {
+                return;
+            }
+
+            // Nullability & Go error-validator guard (`x != null` / `p == NULL` / `p == nullptr` / `p == 0`)
+            if (matches!(
+                rhs_t,
+                "None" | "null" | "nil" | "undefined" | "NULL" | "nullptr"
+            ) || (is_c_or_cpp(fb.language) && rhs_t == "0"))
                 && let Some((v, _, _)) = resolve_guarded_target(fb, kids[0])
             {
+                if let Some(&(target_v, pvar, clear_mask)) = fb.var_err_validator.get(&v) {
+                    guards.push(GuardSpec {
+                        var_id: target_v,
+                        parent_var: pvar,
+                        clear_mask,
+                        charset_mask: None,
+                        clear_typestate: 0,
+                        on_true: effective_on_true,
+                    });
+                }
                 guards.push(GuardSpec {
                     var_id: v,
                     parent_var: None,
@@ -8163,9 +12697,22 @@ fn extract_guard_sanitizers_rec(
                 });
                 return;
             }
-            if matches!(lhs_t, "None" | "null" | "nil" | "undefined")
+            if (matches!(
+                lhs_t,
+                "None" | "null" | "nil" | "undefined" | "NULL" | "nullptr"
+            ) || (is_c_or_cpp(fb.language) && lhs_t == "0"))
                 && let Some((v, _, _)) = resolve_guarded_target(fb, kids[2])
             {
+                if let Some(&(target_v, pvar, clear_mask)) = fb.var_err_validator.get(&v) {
+                    guards.push(GuardSpec {
+                        var_id: target_v,
+                        parent_var: pvar,
+                        clear_mask,
+                        charset_mask: None,
+                        clear_typestate: 0,
+                        on_true: effective_on_true,
+                    });
+                }
                 guards.push(GuardSpec {
                     var_id: v,
                     parent_var: None,
@@ -8207,6 +12754,65 @@ fn extract_guard_sanitizers_rec(
                     charset_mask: cs,
                     clear_typestate: 0,
                     on_true: effective_on_true,
+                });
+            }
+        } else if is_c_or_cpp(fb.language) && matches!(op, "<" | "<=" | ">" | ">=") {
+            // C/C++ upper-bounds guards clearing `HAZ_MEM_OOB`:
+            // `n < cap`, `n <= cap`, `if (n >= cap) return;`, `if (n > sizeof(buf)) return;`,
+            // `if (strlen(s) >= sizeof(buf)) return;`
+            let resolve_len_or_var = |fb: &mut FnBuilder<'_>, n: NodeRef<'_, '_>| -> Option<u16> {
+                if let Some((v, _, _)) = resolve_guarded_target(fb, n) {
+                    return Some(v);
+                }
+                if let Some(parts) = decompose_call(unwrap_transparent_expr(n))
+                    && matches!(
+                        parts.callee_raw.to_ascii_lowercase().as_str(),
+                        "strlen" | "strnlen" | "std::strlen"
+                    )
+                    && let Some(&a0) = parts.args.first()
+                    && let Some((v, _, _)) = resolve_guarded_target(fb, a0)
+                {
+                    return Some(v);
+                }
+                None
+            };
+            let is_non_pos_literal = |s: &str| {
+                let t = s.trim();
+                t == "0" || t.starts_with('-')
+            };
+            let is_pos_bound_expr = |s: &str| {
+                let t = s.trim();
+                t.starts_with("sizeof")
+                    || t.parse::<i64>().is_ok_and(|v| v > 0)
+                    || (!is_non_pos_literal(t) && !t.is_empty())
+            };
+            let lhs_is_bound_const =
+                lhs_t.starts_with("sizeof") || lhs_t.parse::<i64>().is_ok_and(|v| v > 0);
+
+            if !lhs_is_bound_const
+                && is_pos_bound_expr(rhs_t)
+                && let Some(v) = resolve_len_or_var(fb, kids[0])
+            {
+                // `v < cap` / `v <= cap` -> bounded on TRUE; `v > cap` / `v >= cap` -> bounded on FALSE
+                let bounded_on_true = matches!(op, "<" | "<=");
+                guards.push(GuardSpec {
+                    var_id: v,
+                    parent_var: fb.root_parent_var(v),
+                    clear_mask: HAZ_MEM_OOB,
+                    charset_mask: None,
+                    clear_typestate: 0,
+                    on_true: if bounded_on_true { !negated } else { negated },
+                });
+            } else if lhs_is_bound_const && let Some(v) = resolve_len_or_var(fb, kids[2]) {
+                // `cap > v` / `cap >= v` -> bounded on TRUE; `cap < v` / `cap <= v` -> bounded on FALSE
+                let bounded_on_true = matches!(op, ">" | ">=");
+                guards.push(GuardSpec {
+                    var_id: v,
+                    parent_var: fb.root_parent_var(v),
+                    clear_mask: HAZ_MEM_OOB,
+                    charset_mask: None,
+                    clear_typestate: 0,
+                    on_true: if bounded_on_true { !negated } else { negated },
                 });
             }
         }
@@ -8256,12 +12862,9 @@ fn extract_in_guard(
         let cs = extract_literal_allowlist_strings(rhs)
             .and_then(|lits| charset::charset_for_literal_allowlist(&lits))
             .or_else(|| {
-                is_simple_ident(rhs_t).then(|| {
-                    let norm = normalize_var_name(fb.language, rhs_t);
-                    fb.var_ids
-                        .get(&norm)
-                        .and_then(|rv| fb.var_allowlist_charset.get(rv).copied())
-                })?
+                is_simple_ident(rhs_t)
+                    .then(|| fb.lookup_allowlist_charset(rhs_t))
+                    .flatten()
             });
         let clear_mask = if cs.is_some() {
             ALL_INJECTION_HAZ
@@ -8291,7 +12894,7 @@ fn extract_inline_regex_arg(recv_text: &str) -> Option<String> {
     }
     let inner = recv_text[open + 1..close].trim();
     if is_quoted_string_literal_text(inner) {
-        Some(unquote_string(inner))
+        Some(unquote_regex_literal(inner))
     } else {
         None
     }
@@ -8552,6 +13155,8 @@ fn lower_flat_top_items<'t, 'g>(
                     );
                     fb.is_constructor = is_ctor;
                     fb.class_field_flows = file.class_fields.clone();
+                    fb.module_allowlists = top.collect_named_allowlists();
+                    fb.module_regexes = top.collect_named_regexes();
                     fb.seed_class_fields(class_fields);
                     fb.seed_params(&params, has_route);
                     let inner = flat_block_inner(node, lang);
@@ -8716,6 +13321,8 @@ fn lower_flat_top_items<'t, 'g>(
                     );
                     fb.is_constructor = is_ctor;
                     fb.class_field_flows = file.class_fields.clone();
+                    fb.module_allowlists = top.collect_named_allowlists();
+                    fb.module_regexes = top.collect_named_regexes();
                     fb.seed_class_fields(class_fields);
                     fb.seed_params(&params, has_route);
                     let inner = flat_block_inner(items[bidx], lang);
@@ -8774,6 +13381,8 @@ fn lower_flat_top_items<'t, 'g>(
                         std::mem::take(&mut pending_decs),
                     );
                     fb.class_field_flows = file.class_fields.clone();
+                    fb.module_allowlists = top.collect_named_allowlists();
+                    fb.module_regexes = top.collect_named_regexes();
                     fb.seed_class_fields(class_fields);
                     fb.seed_params(&params, has_route);
                     let rhs_txt: String = items[eq_idx + 1..end]
@@ -8931,8 +13540,198 @@ fn lower_flat_one_stmt(
         return (end - i, None);
     }
 
-    // Kotlin / Swift `if (cond) { ... } else { ... }`
+    // Swift `guard <clauses...> else { ... }` (supports `guard let x = expr`, `guard let (a, b) = expr`,
+    // `guard cond`, and multi-clause `guard let url = URL(string: s), let host = url.host, allowed.contains(host) else { throw ... }`)
+    if lang == FlatLang::Swift && (kind == "guard" || txt == "guard") {
+        let mut else_pos = None;
+        let mut j = i + 1;
+        while j + 1 < items.len() {
+            if (items[j].kind() == "else" || node_text(items[j]).trim() == "else")
+                && items[j + 1].kind() == "block"
+            {
+                else_pos = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        if let Some(ep) = else_pos {
+            let clauses_slice = &items[i + 1..ep];
+            let else_block_node = items[ep + 1];
+            let clauses = split_flat_args(clauses_slice);
+            let mut on_true_guards: Vec<GuardSpec> = Vec::new();
+
+            for cl in clauses {
+                if cl.is_empty() {
+                    continue;
+                }
+                let first_t = node_text(cl[0]).trim();
+                if matches!(first_t, "let" | "var")
+                    && let Some(eq_pos) = cl.iter().position(|n| node_text(*n).trim() == "=")
+                    && eq_pos >= 2
+                {
+                    let rhs_slice = &cl[eq_pos + 1..];
+                    let rhs_var = lower_flat_expr(fb, rhs_slice, lang, span, depth + 1);
+                    let rhs_raw: String = rhs_slice.iter().map(|n| node_text(*n)).collect();
+                    if cl[1].kind() == "parenthesized" {
+                        let tup_inner = flat_block_inner(cl[1], lang);
+                        for seg in split_flat_args(&tup_inner) {
+                            if let Some(id_node) = seg.first()
+                                && is_ident_node(*id_node)
+                            {
+                                let bn = node_text(*id_node).trim();
+                                if bn != "_" {
+                                    let dst = fb.get_or_alloc_var(bn);
+                                    fb.emit(
+                                        MapleInst {
+                                            op: OP_COPY,
+                                            aux: 0,
+                                            dst,
+                                            src1: rhs_var,
+                                            src2: 0,
+                                            imm: 0,
+                                        },
+                                        span,
+                                    );
+                                    fb.emit_copy_metadata(dst, rhs_var);
+                                }
+                            }
+                        }
+                    } else {
+                        let name = node_text(cl[1]).trim();
+                        if eq_pos >= 4 && node_text(cl[2]).trim() == ":" {
+                            fb.record_var_type(name, node_text(cl[3]).trim());
+                        }
+                        if let Some(inferred_ty) = infer_type_from_rhs_text(rhs_raw.trim()) {
+                            fb.record_var_type(name, &inferred_ty);
+                        }
+                        let dst = fb.get_or_alloc_var(name);
+                        fb.emit(
+                            MapleInst {
+                                op: OP_COPY,
+                                aux: 0,
+                                dst,
+                                src1: rhs_var,
+                                src2: 0,
+                                imm: 0,
+                            },
+                            span,
+                        );
+                        fb.emit_copy_metadata(dst, rhs_var);
+                        if !fb.derived_from.contains_key(&dst) {
+                            fb.record_derived_from(dst, rhs_var);
+                        }
+                    }
+                } else {
+                    let prev_cond = fb.in_condition;
+                    fb.in_condition = true;
+                    let _ = lower_flat_expr(fb, cl, lang, span, depth + 1);
+                    fb.in_condition = prev_cond;
+                    for g in extract_flat_guard_sanitizers(fb, cl, lang) {
+                        if g.on_true {
+                            on_true_guards.push(g);
+                        }
+                    }
+                }
+            }
+
+            // Branch to `cont_blk` (guard passed) vs `else_blk` (must exit in Swift — never joins!)
+            let cond_var = fb.emit_unknown_clean(span);
+            let cblk = fb.cur_block;
+            fb.emit(
+                MapleInst {
+                    op: OP_BRANCH_CONST,
+                    aux: 0,
+                    dst: 0,
+                    src1: cond_var,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            let cont_blk = fb.new_block();
+            let else_blk = fb.new_block();
+            fb.set_branch_edges(cblk, cont_blk, else_blk);
+
+            let snap = fb.snapshot_flow_state();
+            fb.switch_to(else_blk);
+            let einner = flat_block_inner(else_block_node, lang);
+            lower_flat_stmts(fb, &einner, lang, depth + 1);
+            fb.mark_terminated();
+            fb.restore_flow_state(&snap);
+
+            fb.switch_to(cont_blk);
+            for g in &on_true_guards {
+                emit_guard_spec(fb, g, span);
+            }
+            return (ep + 2 - i, None);
+        }
+    }
+
+    // Kotlin / Swift `if (cond) { ... } else { ... }` (including braceless single-stmt Kotlin `if`)
     if matches!(lang, FlatLang::Kotlin | FlatLang::Swift) && (kind == "if" || txt == "if") {
+        // Braceless Kotlin `if (cond) stmt` (e.g. `if (!ok) return@get`)
+        if lang == FlatLang::Kotlin
+            && i + 2 < items.len()
+            && items[i + 1].kind() == "parenthesized"
+            && items[i + 2].kind() != "block"
+        {
+            let cond_inner = flat_block_inner(items[i + 1], lang);
+            let prev_cond = fb.in_condition;
+            fb.in_condition = true;
+            let cond_var = lower_flat_expr(fb, &cond_inner, lang, span, depth + 1);
+            fb.in_condition = prev_cond;
+            let guards = extract_flat_guard_sanitizers(fb, &cond_inner, lang);
+            let then_end = find_flat_stmt_end(items, i + 2);
+            let cblk = fb.cur_block;
+            fb.emit(
+                MapleInst {
+                    op: OP_BRANCH_CONST,
+                    aux: 0,
+                    dst: 0,
+                    src1: cond_var,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            let tblk = fb.new_block();
+            let fblk = fb.new_block();
+            let mblk = fb.new_block();
+            fb.set_branch_edges(cblk, tblk, fblk);
+
+            let pre_snap = fb.snapshot_flow_state();
+            fb.switch_to(tblk);
+            for g in &guards {
+                if g.on_true {
+                    emit_guard_spec(fb, g, span);
+                }
+            }
+            lower_flat_stmts(fb, &items[i + 2..then_end], lang, depth + 1);
+            let ttail = fb.cur_block;
+            let tterm = fb.is_cur_terminated();
+            let tsnap = fb.snapshot_flow_state();
+            fb.connect_fallthrough(ttail, mblk);
+
+            fb.restore_flow_state(&pre_snap);
+            fb.switch_to(fblk);
+            for g in &guards {
+                if !g.on_true {
+                    emit_guard_spec(fb, g, span);
+                }
+            }
+            let ftail = fb.cur_block;
+            let fsnap = fb.snapshot_flow_state();
+            fb.connect_fallthrough(ftail, mblk);
+
+            if tterm {
+                fb.restore_flow_state(&fsnap);
+            } else {
+                fb.join_flow_states(&tsnap, &fsnap);
+            }
+            fb.switch_to(mblk);
+            return (then_end - i, None);
+        }
+
         let mut j = i + 1;
         let cond_start = j;
         while j < items.len() && items[j].kind() != "block" {
@@ -8940,21 +13739,35 @@ fn lower_flat_one_stmt(
         }
         if j < items.len() && items[j].kind() == "block" {
             let cond_slice = &items[cond_start..j];
-            let cond_var = if cond_slice.len() == 1 && cond_slice[0].kind() == "parenthesized" {
-                let inner = flat_block_inner(cond_slice[0], lang);
-                lower_flat_expr(fb, &inner, lang, span, depth + 1)
-            } else {
-                lower_flat_expr(fb, cond_slice, lang, span, depth + 1)
-            };
+            let unwrapped_cond: Vec<NodeRef<'_, '_>>;
+            let cond_eff: &[NodeRef<'_, '_>] =
+                if cond_slice.len() == 1 && cond_slice[0].kind() == "parenthesized" {
+                    unwrapped_cond = flat_block_inner(cond_slice[0], lang);
+                    &unwrapped_cond
+                } else {
+                    cond_slice
+                };
+            let prev_cond = fb.in_condition;
+            fb.in_condition = true;
+            let cond_var = lower_flat_expr(fb, cond_eff, lang, span, depth + 1);
+            fb.in_condition = prev_cond;
+            let guards = extract_flat_guard_sanitizers(fb, cond_eff, lang);
+
             let then_block_node = items[j];
             let mut next_i = j + 1;
             let mut else_block_node = None;
+            let mut else_if_idx = None;
             if next_i + 1 < items.len()
                 && (items[next_i].kind() == "else" || node_text(items[next_i]).trim() == "else")
-                && items[next_i + 1].kind() == "block"
             {
-                else_block_node = Some(items[next_i + 1]);
-                next_i += 2;
+                if items[next_i + 1].kind() == "block" {
+                    else_block_node = Some(items[next_i + 1]);
+                    next_i += 2;
+                } else if items[next_i + 1].kind() == "if"
+                    || node_text(items[next_i + 1]).trim() == "if"
+                {
+                    else_if_idx = Some(next_i + 1);
+                }
             }
 
             let cblk = fb.cur_block;
@@ -8974,20 +13787,48 @@ fn lower_flat_one_stmt(
             let mblk = fb.new_block();
             fb.set_branch_edges(cblk, tblk, fblk);
 
+            let pre_snap = fb.snapshot_flow_state();
             fb.switch_to(tblk);
+            for g in &guards {
+                if g.on_true {
+                    emit_guard_spec(fb, g, span);
+                }
+            }
             let tinner = flat_block_inner(then_block_node, lang);
             lower_flat_stmts(fb, &tinner, lang, depth + 1);
             let ttail = fb.cur_block;
+            let tterm = fb.is_cur_terminated();
+            let tsnap = fb.snapshot_flow_state();
             fb.connect_fallthrough(ttail, mblk);
 
+            fb.restore_flow_state(&pre_snap);
             fb.switch_to(fblk);
+            for g in &guards {
+                if !g.on_true {
+                    emit_guard_spec(fb, g, span);
+                }
+            }
             if let Some(eb) = else_block_node {
                 let einner = flat_block_inner(eb, lang);
                 lower_flat_stmts(fb, &einner, lang, depth + 1);
+            } else if let Some(eif) = else_if_idx {
+                let (consumed_eif, _) = lower_flat_one_stmt(fb, items, eif, lang, depth + 1);
+                next_i = eif + consumed_eif.max(1);
             }
             let ftail = fb.cur_block;
+            let fterm = fb.is_cur_terminated();
+            let fsnap = fb.snapshot_flow_state();
             fb.connect_fallthrough(ftail, mblk);
+
+            match (tterm, fterm) {
+                (true, false) => fb.restore_flow_state(&fsnap),
+                (false, true) => fb.restore_flow_state(&tsnap),
+                _ => fb.join_flow_states(&tsnap, &fsnap),
+            }
             fb.switch_to(mblk);
+            if tterm && fterm {
+                fb.mark_terminated();
+            }
             return (next_i - i, None);
         }
     }
@@ -9029,11 +13870,28 @@ fn lower_flat_one_stmt(
         }
     }
 
-    // `return expr`
-    if kind == "return" || txt == "return" {
+    // Kotlin / Swift terminating `throw expr`
+    if matches!(lang, FlatLang::Kotlin | FlatLang::Swift) && (kind == "throw" || txt == "throw") {
         let end = find_flat_stmt_end(items, i);
-        let rv = if i + 1 < end {
-            lower_flat_expr(fb, &items[i + 1..end], lang, span, depth + 1)
+        if i + 1 < end {
+            let _ = lower_flat_expr(fb, &items[i + 1..end], lang, span, depth + 1);
+        }
+        fb.mark_terminated();
+        return (end - i, None);
+    }
+
+    // `return expr` and Kotlin labeled `return@get` / `return@post` / `return@...`
+    if kind == "return" || txt == "return" || txt.starts_with("return@") {
+        let end = find_flat_stmt_end(items, i);
+        let mut expr_start = i + 1;
+        if lang == FlatLang::Kotlin
+            && expr_start + 1 < end
+            && node_text(items[expr_start]).trim() == "@"
+        {
+            expr_start += 2;
+        }
+        let rv = if expr_start < end {
+            lower_flat_expr(fb, &items[expr_start..end], lang, span, depth + 1)
         } else {
             fb.emit_unknown_clean(span)
         };
@@ -9041,9 +13899,44 @@ fn lower_flat_one_stmt(
         return (end - i, None);
     }
 
-    // `val x = expr` / `var x = expr` / `let x = expr` (with optional `: Type` annotation)
+    // `val x = expr` / `var x = expr` / `let x = expr` (with optional `: Type` annotation
+    // and tuple destructuring `let (data, _) = expr` / `val (a, b) = expr`)
     if matches!(txt, "val" | "var" | "let") && i + 1 < items.len() {
         let end = find_flat_stmt_end(items, i);
+        if items[i + 1].kind() == "parenthesized" {
+            if let Some(eq_rel) = items[i + 2..end]
+                .iter()
+                .position(|n| node_text(*n).trim() == "=")
+            {
+                let rhs_start = i + 2 + eq_rel + 1;
+                let rhs_slice = &items[rhs_start..end];
+                let rhs_var = lower_flat_expr(fb, rhs_slice, lang, span, depth + 1);
+                let tup_inner = flat_block_inner(items[i + 1], lang);
+                for seg in split_flat_args(&tup_inner) {
+                    if let Some(id_node) = seg.first()
+                        && is_ident_node(*id_node)
+                    {
+                        let bn = node_text(*id_node).trim();
+                        if bn != "_" {
+                            let dst = fb.get_or_alloc_var(bn);
+                            fb.emit(
+                                MapleInst {
+                                    op: OP_COPY,
+                                    aux: 0,
+                                    dst,
+                                    src1: rhs_var,
+                                    src2: 0,
+                                    imm: 0,
+                                },
+                                span,
+                            );
+                            fb.emit_copy_metadata(dst, rhs_var);
+                        }
+                    }
+                }
+            }
+            return (end - i, None);
+        }
         let name = node_text(items[i + 1]).trim();
         if i + 3 < end && node_text(items[i + 2]).trim() == ":" {
             fb.record_var_type(name, node_text(items[i + 3]).trim());
@@ -9171,6 +14064,67 @@ fn lower_flat_one_stmt(
             span,
         );
         fb.emit_merge_metadata(obj_var, obj_var, rhs_var);
+        // Relational link for Ruby/Kotlin/Swift validator objects (`validator.field = data`):
+        if !fb.var_const_str.contains_key(&rhs_var) && !fb.var_const_int.contains_key(&rhs_var) {
+            fb.record_derived_from(obj_var, rhs_var);
+        }
+        // Track Swift `proc.executableURL = URL(fileURLWithPath: "/usr/bin/sips")` / `launchPath`
+        if lang == FlatLang::Swift
+            && matches!(field_name, "executableURL" | "launchPath")
+            && let Some(bin_str) = fb.var_const_str.get(&rhs_var).cloned()
+        {
+            fb.var_exec_bin.insert(obj_var, bin_str);
+        }
+        // Track Swift `XMLParser.shouldResolveExternalEntities = true/false`
+        if lang == FlatLang::Swift && field_name == "shouldResolveExternalEntities" {
+            let rtrim = rhs_raw.trim();
+            if rtrim.eq_ignore_ascii_case("true") {
+                fb.emit(
+                    MapleInst {
+                        op: OP_TYPESTATE,
+                        aux: TS_OP_SET,
+                        dst: obj_var,
+                        src1: 0,
+                        src2: 0,
+                        imm: TS_XML_UNSAFE,
+                    },
+                    span,
+                );
+                fb.xml_parser_vars.insert(obj_var);
+            } else if rtrim.eq_ignore_ascii_case("false") {
+                fb.emit(
+                    MapleInst {
+                        op: OP_TYPESTATE,
+                        aux: TS_OP_CLEAR,
+                        dst: obj_var,
+                        src1: 0,
+                        src2: 0,
+                        imm: TS_XML_UNSAFE,
+                    },
+                    span,
+                );
+            }
+        }
+        // Track Kotlin `XMLInputFactory` property syntax: `factory.isSupportingExternalEntities = false`
+        if lang == FlatLang::Kotlin
+            && matches!(
+                field_name,
+                "isSupportingExternalEntities" | "isExpandEntityReferences"
+            )
+            && rhs_raw.trim().eq_ignore_ascii_case("false")
+        {
+            fb.emit(
+                MapleInst {
+                    op: OP_TYPESTATE,
+                    aux: TS_OP_CLEAR,
+                    dst: obj_var,
+                    src1: 0,
+                    src2: 0,
+                    imm: TS_XML_UNSAFE,
+                },
+                span,
+            );
+        }
         if op == "+=" || matches!(obj_name, "self" | "this") {
             fb.emit(
                 MapleInst {
@@ -9294,13 +14248,23 @@ fn lower_flat_expr(
         return lower_flat_expr(fb, &inner, lang, span, depth + 1);
     }
 
-    // Array literal: `[elem1, elem2, ...]` (e.g., Swift `proc.arguments = ["-c", q]`)
+    // Array literal: `[elem1, elem2, ...]` (e.g., Swift `proc.arguments = ["-c", q]`, `allowed = ["a", "b"]`)
     if slice.len() == 1 && slice[0].kind() == "bracketed" {
         let inner = flat_block_inner(slice[0], lang);
         let elem_slices = split_flat_args(&inner);
         let obj_var = fb.emit_unknown_clean(span);
+        let mut elem_vars = Vec::with_capacity(elem_slices.len());
+        let mut all_const: Option<Vec<String>> = Some(Vec::new());
         for (idx, esl) in elem_slices.into_iter().enumerate() {
             let ev = lower_flat_expr(fb, esl, lang, span, depth + 1);
+            elem_vars.push(ev);
+            if let Some(ref mut lits) = all_const {
+                if let Some(s) = fb.var_const_str.get(&ev) {
+                    lits.push(s.clone());
+                } else {
+                    all_const = None;
+                }
+            }
             fb.emit(
                 MapleInst {
                     op: OP_STORE_KEY,
@@ -9323,6 +14287,12 @@ fn lower_flat_expr(
                 },
                 span,
             );
+        }
+        fb.var_list_items.insert(obj_var, elem_vars);
+        if let Some(lits) = all_const
+            && let Some(cs) = charset::charset_for_literal_allowlist(&lits)
+        {
+            fb.var_allowlist_charset.insert(obj_var, cs);
         }
         return obj_var;
     }
@@ -9420,6 +14390,23 @@ fn lower_flat_expr(
         let callee_raw: String = callee_slice.iter().map(|n| node_text(*n).trim()).collect();
 
         // Check for compound chained receiver before the last `.` / `?.` / `::` (e.g. `sql.raw(q)` in `sql.raw(q).all()`)
+        let outer_method_lower = callee_raw
+            .rsplit(['.', ':', '?'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_path_canon_call = matches!(
+            outer_method_lower.as_str(),
+            "canonicalfile"
+                | "canonicalpath"
+                | "getcanonicalfile"
+                | "getcanonicalpath"
+                | "normalize"
+                | "torealpath"
+                | "toabsolutepath"
+                | "standardizedfileurl"
+                | "standardized"
+        );
         let recv_expr_var = callee_slice
             .iter()
             .rposition(|n| matches!(node_text(*n).trim(), "." | "?." | "::"))
@@ -9429,7 +14416,13 @@ fn lower_flat_expr(
                     .iter()
                     .any(|n| matches!(n.kind(), "parenthesized" | "bracketed" | "block"));
                 if has_compound {
-                    Some(lower_flat_expr(fb, recv_sl, lang, span, depth + 1))
+                    let prev_sup = fb.suppress_eager_path_ctor_sink;
+                    if is_path_canon_call {
+                        fb.suppress_eager_path_ctor_sink = true;
+                    }
+                    let rv = lower_flat_expr(fb, recv_sl, lang, span, depth + 1);
+                    fb.suppress_eager_path_ctor_sink = prev_sup;
+                    Some(rv)
                 } else {
                     None
                 }
@@ -9502,15 +14495,31 @@ fn lower_flat_expr(
         return fb.get_or_alloc_var(at);
     }
 
-    // Dotted field access: `obj.field` (or chained `foo(x).bar`)
+    // Dotted field access: `obj.field` (or chained `File(base, user).canonicalFile`, `url.host`)
     if let Some(dot_idx) = slice
         .iter()
         .rposition(|n| matches!(node_text(*n).trim(), "." | "?."))
         && dot_idx > 0
         && dot_idx + 1 < slice.len()
     {
-        let obj_var = lower_flat_expr(fb, &slice[..dot_idx], lang, span, depth + 1);
         let field_name = node_text(slice[dot_idx + 1]).trim();
+        let fl = field_name.to_ascii_lowercase();
+        let is_path_canon_prop = matches!(
+            fl.as_str(),
+            "canonicalfile"
+                | "canonicalpath"
+                | "absolutefile"
+                | "absolutepath"
+                | "standardizedfileurl"
+                | "standardized"
+                | "resolvingsymlinksinpath"
+        );
+        let prev_sup = fb.suppress_eager_path_ctor_sink;
+        if is_path_canon_prop {
+            fb.suppress_eager_path_ctor_sink = true;
+        }
+        let obj_var = lower_flat_expr(fb, &slice[..dot_idx], lang, span, depth + 1);
+        fb.suppress_eager_path_ctor_sink = prev_sup;
         let dst = fb.alloc_tmp();
         fb.emit(
             MapleInst {
@@ -9550,6 +14559,29 @@ fn lower_flat_expr(
                 span,
             );
             fb.var_source_mask.insert(dst, seed_mask);
+        }
+        let is_url_comp = matches!(
+            fl.as_str(),
+            "host" | "hostname" | "scheme" | "port" | "authority" | "absolutestring"
+        );
+        let is_path_comp = is_path_canon_prop
+            || matches!(
+                fl.as_str(),
+                "path" | "lastpathcomponent" | "name" | "parent"
+            );
+        if fb.derived_from.contains_key(&obj_var)
+            || fb.url_derived_vars.contains(&obj_var)
+            || fb.path_vars.contains(&obj_var)
+            || is_url_comp
+            || is_path_comp
+        {
+            fb.record_derived_from(dst, obj_var);
+            if is_url_comp || fb.url_derived_vars.contains(&obj_var) {
+                fb.url_derived_vars.insert(dst);
+            }
+            if is_path_comp || fb.path_vars.contains(&obj_var) {
+                fb.path_vars.insert(dst);
+            }
         }
         return dst;
     }
@@ -9594,7 +14626,11 @@ fn lower_flat_string_atom(
     let mut vars: Vec<u16> = Vec::new();
     let mut has_interp = false;
     collect_flat_string_parts(fb, atom, lang, &mut tpl, &mut vars, &mut has_interp, depth);
-    if has_interp && !vars.is_empty() {
+    if has_interp {
+        if vars.is_empty() {
+            // All interpolations were safe parameterized binds (e.g. Swift SQLKit `\(bind: x)`).
+            return fb.emit_const_str(&tpl, span);
+        }
         let mut acc = fb.emit_const_str(&tpl, span);
         for v in vars {
             let tmp = fb.alloc_tmp();
@@ -9726,8 +14762,26 @@ fn collect_flat_string_parts(
                     )
                 })
                 .collect();
-            let v = if !expr_slice.is_empty() {
-                lower_flat_expr(fb, &expr_slice, lang, node_span(node), depth + 1)
+            // Swift SQLKit safe parameterized bind `\(bind: email)`: emit `?`, do NOT merge taint!
+            if lang == FlatLang::Swift
+                && expr_slice.len() >= 2
+                && node_text(expr_slice[0]).trim() == "bind"
+                && node_text(expr_slice[1]).trim() == ":"
+            {
+                tpl.push('?');
+                return;
+            }
+            // Strip Swift SQLKit unsafe labels (`\(unsafeRaw: x)`, `\(raw: x)`, `\(ident: x)`)
+            let lowered_slice = if lang == FlatLang::Swift
+                && expr_slice.len() >= 3
+                && node_text(expr_slice[1]).trim() == ":"
+            {
+                &expr_slice[2..]
+            } else {
+                &expr_slice[..]
+            };
+            let v = if !lowered_slice.is_empty() {
+                lower_flat_expr(fb, lowered_slice, lang, node_span(node), depth + 1)
             } else {
                 fb.emit_unknown_clean(node_span(node))
             };
@@ -9784,6 +14838,8 @@ fn lower_flat_trailing_lambda(
             vec![format!("@{verb_leaf}")],
         );
         child_fb.var_types = fb.var_types.clone();
+        child_fb.module_allowlists = fb.collect_named_allowlists();
+        child_fb.module_regexes = fb.collect_named_regexes();
 
         // Parse optional closure header (`req in ...` for Swift, `param -> ...` for Kotlin)
         let mut body_start = 0usize;
@@ -9824,8 +14880,7 @@ fn lower_flat_trailing_lambda(
         return fb.emit_unknown_clean(span);
     }
 
-    // Ruby / Kotlin / Swift iterator blocks (`items.each { |tok| ... }`, `items.map { |x| ... }`):
-    // bind block parameters (`|tok|`) from the receiver iterable before lowering the block body!
+    // Ruby `|tok|`, Kotlin `st -> ...`, and Swift `x in ...` lambda parameter headers
     let mut body_start = 0usize;
     let mut block_params: Vec<String> = Vec::new();
     if lang == FlatLang::Ruby
@@ -9842,6 +14897,36 @@ fn lower_flat_trailing_lambda(
             }
         }
         body_start = close_bar + 2;
+    } else if lang == FlatLang::Kotlin
+        && let Some(arrow_pos) = inner
+            .iter()
+            .take(8)
+            .position(|n| node_text(*n).trim() == "->")
+    {
+        for &p in &inner[..arrow_pos] {
+            if is_ident_node(p) {
+                let pn = node_text(p).trim();
+                if pn != "_" {
+                    block_params.push(pn.to_string());
+                }
+            }
+        }
+        body_start = arrow_pos + 1;
+    } else if lang == FlatLang::Swift
+        && let Some(in_pos) = inner
+            .iter()
+            .take(8)
+            .position(|n| node_text(*n).trim() == "in")
+    {
+        for &p in &inner[..in_pos] {
+            if is_ident_node(p) {
+                let pn = node_text(p).trim();
+                if pn != "_" {
+                    block_params.push(pn.to_string());
+                }
+            }
+        }
+        body_start = in_pos + 1;
     }
 
     let is_iter_block = matches!(
@@ -9855,14 +14940,94 @@ fn lower_flat_trailing_lambda(
             | "collect"
             | "foreach"
     );
-    if is_iter_block
-        && !block_params.is_empty()
+    let is_kotlin_scope = lang == FlatLang::Kotlin
+        && matches!(
+            verb_leaf.as_str(),
+            "use" | "apply" | "also" | "let" | "run" | "with"
+        );
+    let mut recv_var_opt: Option<u16> = None;
+    let mut is_apply_like = false;
+
+    if (is_iter_block || is_kotlin_scope)
         && let Some(dot_idx) = head
             .iter()
             .rposition(|n| matches!(node_text(*n).trim(), "." | "?."))
         && dot_idx > 0
+        && head.last().is_some_and(|n| is_ident_node(*n))
     {
-        let iter_var = lower_flat_expr(fb, &head[..dot_idx], lang, span, depth + 1);
+        let recv_sl = &head[..dot_idx];
+        let recv_raw: String = recv_sl.iter().map(|n| node_text(*n).trim()).collect();
+        let recv_var = lower_flat_expr(fb, recv_sl, lang, span, depth + 1);
+        recv_var_opt = Some(recv_var);
+
+        // Infer common receiver types (e.g. `conn.createStatement().use { st -> ... }`)
+        let recv_lower = recv_raw.to_ascii_lowercase();
+        let inferred_param_type: Option<&str> = if recv_lower.contains("preparestatement") {
+            Some("PreparedStatement")
+        } else if recv_lower.contains("createstatement") {
+            Some("Statement")
+        } else if recv_lower.contains("documentbuilderfactory") {
+            Some("DocumentBuilderFactory")
+        } else if recv_lower.contains("newdocumentbuilder") {
+            Some("DocumentBuilder")
+        } else {
+            None
+        };
+
+        if lang == FlatLang::Kotlin && matches!(verb_leaf.as_str(), "apply" | "run") {
+            is_apply_like = true;
+        } else if !block_params.is_empty() {
+            for bp in &block_params {
+                if let Some(ty) = inferred_param_type {
+                    fb.record_var_type(bp, ty);
+                }
+                let dst = fb.get_or_alloc_var(bp);
+                fb.emit(
+                    MapleInst {
+                        op: OP_COPY,
+                        aux: 0,
+                        dst,
+                        src1: recv_var,
+                        src2: 0,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_copy_metadata(dst, recv_var);
+            }
+        } else if is_kotlin_scope {
+            // Implicit Kotlin `it` parameter when no explicit `x ->` header is given
+            if let Some(ty) = inferred_param_type {
+                fb.record_var_type("it", ty);
+            }
+            let it_var = fb.get_or_alloc_var("it");
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst: it_var,
+                    src1: recv_var,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(it_var, recv_var);
+        }
+    } else if lang == FlatLang::Kotlin
+        && verb_leaf == "with"
+        && head.len() >= 2
+        && head.last().is_some_and(|n| n.kind() == "parenthesized")
+    {
+        let arg_inner = flat_block_inner(*head.last().unwrap(), lang);
+        let recv_var = lower_flat_expr(fb, &arg_inner, lang, span, depth + 1);
+        recv_var_opt = Some(recv_var);
+        is_apply_like = true;
+    } else if !head.is_empty() {
+        // ALWAYS lower `head` even when `head.last().kind() != "parenthesized"` so receiver call
+        // chains and side effects are never dropped!
+        let head_var = lower_flat_expr(fb, head, lang, span, depth + 1);
+        recv_var_opt = Some(head_var);
         for bp in &block_params {
             let dst = fb.get_or_alloc_var(bp);
             fb.emit(
@@ -9870,87 +15035,530 @@ fn lower_flat_trailing_lambda(
                     op: OP_COPY,
                     aux: 0,
                     dst,
-                    src1: iter_var,
+                    src1: head_var,
                     src2: 0,
                     imm: 0,
                 },
                 span,
             );
-            fb.emit_copy_metadata(dst, iter_var);
+            fb.emit_copy_metadata(dst, head_var);
         }
-    } else if head.len() >= 2 && head.last().is_some_and(|n| n.kind() == "parenthesized") {
-        let _ = lower_flat_expr(fb, head, lang, span, depth + 1);
     }
 
+    let prev_apply = if is_apply_like {
+        recv_var_opt.and_then(|rv| fb.apply_recv_var.replace(rv))
+    } else {
+        None
+    };
     let saved_term = fb.is_cur_terminated();
-    lower_flat_stmts(fb, &inner[body_start..], lang, depth + 1);
+    let mut last_body_val: Option<u16> = None;
+    let body_slice = &inner[body_start..];
+    let mut bi = 0;
+    while bi < body_slice.len() && !fb.is_cur_terminated() {
+        let (consumed, ev) = lower_flat_one_stmt(fb, body_slice, bi, lang, depth + 1);
+        if ev.is_some() {
+            last_body_val = ev;
+        }
+        bi += consumed.max(1);
+    }
+    if is_apply_like {
+        fb.apply_recv_var = prev_apply;
+    }
     if !saved_term && let Some(t) = fb.terminated.get_mut(fb.cur_block as usize) {
         *t = false;
+    }
+    if lang == FlatLang::Kotlin
+        && matches!(verb_leaf.as_str(), "apply" | "also")
+        && let Some(rv) = recv_var_opt
+    {
+        return rv;
+    }
+    if lang == FlatLang::Kotlin
+        && matches!(verb_leaf.as_str(), "let" | "run" | "use" | "with")
+        && let Some(lv) = last_body_val
+    {
+        return lv;
     }
     fb.emit_unknown_clean(span)
 }
 
-/// Extracts guard sanitizers / charset allowlists from flat-grammar conditions (Ruby `unless`/`if`,
-/// e.g. `%w[ls cat].include?(x)`, `ALLOWED.include?(x)`, `x =~ /\A[a-z0-9_-]+\z/`).
+/// Resolves a flat-grammar guarded target (`x`, `url.host`, `candidate.path`, `candidate.canonicalPath`)
+/// into `(var_id, root_parent_var, is_url_derived, is_path_derived)`.
+fn resolve_flat_guarded_target(
+    fb: &mut FnBuilder<'_>,
+    slice: &[NodeRef<'_, '_>],
+    lang: FlatLang,
+) -> Option<(u16, Option<u16>, bool, bool)> {
+    let mut s = strip_flat_prefix_keywords(slice);
+    if s.len() == 1 && s[0].kind() == "parenthesized" {
+        let inner = flat_block_inner(s[0], lang);
+        if inner.is_empty() {
+            return None;
+        }
+        return resolve_flat_guarded_target(fb, &inner, lang);
+    }
+    // Strip trailing `()` if this is a 0-arg accessor like `candidate.getCanonicalPath()`
+    if s.len() >= 2
+        && s.last().is_some_and(|n| n.kind() == "parenthesized")
+        && flat_block_inner(*s.last().unwrap(), lang).is_empty()
+    {
+        s = &s[..s.len() - 1];
+    }
+    if s.is_empty() {
+        return None;
+    }
+    if s.len() == 1 && is_ident_node(s[0]) {
+        let name = node_text(s[0]).trim();
+        let v = fb.get_or_alloc_var(name);
+        return Some((
+            v,
+            fb.root_parent_var(v),
+            fb.url_derived_vars.contains(&v),
+            fb.path_vars.contains(&v),
+        ));
+    }
+    // Dotted projection (`url.host`, `candidate.path`, `candidate.canonicalFile.path`)
+    if let Some(dot_idx) = s
+        .iter()
+        .rposition(|n| matches!(node_text(*n).trim(), "." | "?."))
+        && dot_idx > 0
+        && dot_idx + 1 < s.len()
+    {
+        let field = node_text(s[dot_idx + 1]).trim().to_ascii_lowercase();
+        let (base_v, base_p, base_url, base_path) =
+            resolve_flat_guarded_target(fb, &s[..dot_idx], lang)?;
+        let is_url = base_url
+            || matches!(
+                field.as_str(),
+                "host" | "hostname" | "scheme" | "port" | "authority" | "absolutestring"
+            );
+        let is_path = base_path
+            || matches!(
+                field.as_str(),
+                "path"
+                    | "canonicalpath"
+                    | "canonicalfile"
+                    | "absolutepath"
+                    | "absolutefile"
+                    | "standardizedfileurl"
+                    | "lastpathcomponent"
+            );
+        return Some((base_v, base_p, is_url, is_path));
+    }
+    None
+}
+
+/// Extracts literal allowlist charset from a flat-grammar expression (`ALLOWED`, `%w[a b]`,
+/// `setOf("a", "b")`, `listOf("a", "b")`, `["a", "b"]`).
+fn resolve_flat_allowlist_charset(
+    fb: &FnBuilder<'_>,
+    slice: &[NodeRef<'_, '_>],
+    lang: FlatLang,
+) -> Option<MapleCharSet128> {
+    if slice.is_empty() {
+        return None;
+    }
+    let raw: String = slice.iter().map(|n| node_text(*n)).collect();
+    let trimmed = raw.trim().trim_end_matches('.');
+    if let Some(lits) = parse_ruby_percent_words(trimmed) {
+        return charset::charset_for_literal_allowlist(&lits);
+    }
+    if is_simple_ident(trimmed) {
+        return fb.lookup_allowlist_charset(trimmed);
+    }
+    // Inline `["a", "b"]`
+    if slice.len() == 1 && slice[0].kind() == "bracketed" {
+        let inner = flat_block_inner(slice[0], lang);
+        let mut lits = Vec::new();
+        for seg in split_flat_args(&inner) {
+            if seg.len() == 1 {
+                let t = node_text(seg[0]).trim();
+                if is_quoted_string_literal_text(t) {
+                    lits.push(unquote_string(t));
+                    continue;
+                }
+            }
+            return None;
+        }
+        return charset::charset_for_literal_allowlist(&lits);
+    }
+    // Inline Kotlin `setOf("a", "b")` / `listOf("a", "b")` / `arrayOf("a", "b")`
+    if slice.len() >= 2
+        && slice.last().is_some_and(|n| n.kind() == "parenthesized")
+        && let Some(first_name) = slice
+            .iter()
+            .take(slice.len() - 1)
+            .rfind(|n| is_ident_node(**n))
+            .map(|n| node_text(*n).trim().to_ascii_lowercase())
+        && matches!(
+            first_name.as_str(),
+            "setof" | "listof" | "arrayof" | "mutablesetof" | "hashsetof" | "of"
+        )
+    {
+        let inner = flat_block_inner(*slice.last().unwrap(), lang);
+        let mut lits = Vec::new();
+        for seg in split_flat_args(&inner) {
+            if seg.len() == 1 {
+                let t = node_text(seg[0]).trim();
+                if is_quoted_string_literal_text(t) {
+                    lits.push(unquote_string(t));
+                    continue;
+                }
+            }
+            return None;
+        }
+        return charset::charset_for_literal_allowlist(&lits);
+    }
+    None
+}
+
+/// Extracts a regex charset from a flat-grammar expression (`re_var`, `Regex("...")`, `"..."`).
+fn resolve_flat_regex_charset(
+    fb: &FnBuilder<'_>,
+    slice: &[NodeRef<'_, '_>],
+    lang: FlatLang,
+    require_start: bool,
+    require_end: bool,
+) -> Option<MapleCharSet128> {
+    if slice.is_empty() {
+        return None;
+    }
+    if slice.len() == 1 {
+        let t = node_text(slice[0]).trim();
+        if is_quoted_string_literal_text(t) {
+            let pat = unquote_regex_literal(t);
+            return charset::compile_anchored_regex_charset(&pat, require_start, require_end);
+        }
+        if is_simple_ident(t) {
+            return fb.lookup_regex_charset(t).or_else(|| {
+                let norm = normalize_var_name(fb.language, t);
+                fb.var_ids
+                    .get(&norm)
+                    .and_then(|v| fb.var_const_str.get(v))
+                    .and_then(|pat| {
+                        charset::compile_anchored_regex_charset(pat, require_start, require_end)
+                    })
+            });
+        }
+    }
+    // Inline `Regex("...")` / `Pattern.compile("...")`
+    if slice.len() >= 2 && slice.last().is_some_and(|n| n.kind() == "parenthesized") {
+        let head_t: String = slice[..slice.len() - 1]
+            .iter()
+            .map(|n| node_text(*n).trim())
+            .collect();
+        let hl = head_t.to_ascii_lowercase();
+        if matches!(
+            hl.as_str(),
+            "regex" | "regexp" | "pattern.compile" | "regexp.new"
+        ) {
+            let inner = flat_block_inner(*slice.last().unwrap(), lang);
+            if let Some(first_seg) = split_flat_args(&inner).first()
+                && first_seg.len() == 1
+            {
+                let t = node_text(first_seg[0]).trim();
+                if is_quoted_string_literal_text(t) {
+                    let pat = unquote_regex_literal(t);
+                    return charset::compile_anchored_regex_charset(
+                        &pat,
+                        require_start,
+                        require_end,
+                    );
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extracts guard sanitizers / charset allowlists from flat-grammar conditions (Kotlin `if`/`require`/`check`,
+/// Swift `if`/`guard`, Ruby `unless`/`if`), supporting De Morgan `&&`/`||`, regexes, allowlists,
+/// path prefix checks, Swift `range(of:options:.regularExpression)`, and Ruby `validator.valid?`.
 fn extract_flat_guard_sanitizers(
     fb: &mut FnBuilder<'_>,
     cond: &[NodeRef<'_, '_>],
     lang: FlatLang,
 ) -> Vec<GuardSpec> {
     let mut guards = Vec::new();
+    extract_flat_guard_sanitizers_rec(fb, cond, lang, false, &mut guards, 0);
+    guards
+}
+
+fn extract_flat_guard_sanitizers_rec(
+    fb: &mut FnBuilder<'_>,
+    cond: &[NodeRef<'_, '_>],
+    lang: FlatLang,
+    mut negated: bool,
+    guards: &mut Vec<GuardSpec>,
+    depth: u32,
+) {
+    if depth > 24 {
+        return;
+    }
     let mut slice = cond;
-    let mut negated = false;
     while !slice.is_empty() && matches!(node_text(slice[0]).trim(), "!" | "not") {
         negated = !negated;
         slice = &slice[1..];
     }
-    if slice.is_empty() {
-        return guards;
+    if slice.len() == 1 && slice[0].kind() == "parenthesized" {
+        let inner = flat_block_inner(slice[0], lang);
+        extract_flat_guard_sanitizers_rec(fb, &inner, lang, negated, guards, depth + 1);
+        return;
     }
-    let full: String = slice.iter().map(|n| node_text(*n)).collect();
-    let full_trim = full.trim();
+    if slice.is_empty() {
+        return;
+    }
 
-    // 1. Ruby `%w[ls cat].include?(x)` / `["a", "b"].include?(x)` / `ALLOWED.include?(x)`
+    // 0. Compound boolean clauses via De Morgan's Law (`&&`/`and`, `||`/`or`)
+    for (op_set, is_and) in [(&["||", "or"][..], false), (&["&&", "and"][..], true)] {
+        if let Some(op_idx) = slice
+            .iter()
+            .position(|n| op_set.contains(&node_text(*n).trim()))
+            && op_idx > 0
+            && op_idx + 1 < slice.len()
+        {
+            let keep_on_true = is_and != negated;
+            let mut lhs_g = Vec::new();
+            let mut rhs_g = Vec::new();
+            extract_flat_guard_sanitizers_rec(
+                fb,
+                &slice[..op_idx],
+                lang,
+                negated,
+                &mut lhs_g,
+                depth + 1,
+            );
+            extract_flat_guard_sanitizers_rec(
+                fb,
+                &slice[op_idx + 1..],
+                lang,
+                negated,
+                &mut rhs_g,
+                depth + 1,
+            );
+            for g in lhs_g.iter().chain(rhs_g.iter()) {
+                if g.on_true == keep_on_true {
+                    guards.push(g.clone());
+                }
+            }
+            return;
+        }
+    }
+
+    // 1. Swift `x.range(of: pattern, options: .regularExpression) != nil` (or `== nil`)
+    if lang == FlatLang::Swift
+        && slice.len() >= 4
+        && node_text(*slice.last().unwrap()).trim() == "nil"
+        && matches!(node_text(slice[slice.len() - 2]).trim(), "!=" | "==")
+    {
+        let is_not_nil = node_text(slice[slice.len() - 2]).trim() == "!=";
+        let lhs_sl = &slice[..slice.len() - 2];
+        if let Some(range_pos) = lhs_sl.iter().rposition(|n| node_text(*n).trim() == "range")
+            && range_pos >= 2
+            && let Some(arg_paren) = lhs_sl.get(range_pos + 1)
+            && arg_paren.kind() == "parenthesized"
+        {
+            let arg_inner = flat_block_inner(*arg_paren, lang);
+            let args = split_flat_args(&arg_inner);
+            let has_regex_opt = args.iter().any(|seg| {
+                let s: String = seg.iter().map(|n| node_text(*n)).collect();
+                s.to_ascii_lowercase().contains("regularexpression")
+            });
+            if has_regex_opt
+                && let Some(first_arg) = args.first()
+                && let Some((v, pvar, is_url, _)) =
+                    resolve_flat_guarded_target(fb, &lhs_sl[..range_pos - 1], lang)
+            {
+                let pat_sl = if first_arg.len() >= 3 && node_text(first_arg[1]).trim() == ":" {
+                    &first_arg[2..]
+                } else {
+                    *first_arg
+                };
+                if let Some(cs) = resolve_flat_regex_charset(fb, pat_sl, lang, true, true) {
+                    let mut clear_mask = charset::hazards_cleared_by_charset(cs);
+                    if is_url {
+                        clear_mask |= HAZ_SSRF | HAZ_REDIRECT;
+                    }
+                    guards.push(GuardSpec {
+                        var_id: v,
+                        parent_var: pvar,
+                        clear_mask,
+                        charset_mask: Some(cs),
+                        clear_typestate: 0,
+                        on_true: if is_not_nil { !negated } else { negated },
+                    });
+                    return;
+                }
+            }
+        }
+    }
+
+    // 2. Kotlin `regex.matches(x)` / `x.matches(regex)` / `Regex("...").matches(x)`
+    if let Some(m_pos) = slice
+        .iter()
+        .rposition(|n| matches!(node_text(*n).trim(), "matches" | "fullMatch"))
+        && m_pos >= 2
+        && let Some(arg_paren) = slice.get(m_pos + 1)
+        && arg_paren.kind() == "parenthesized"
+    {
+        let recv_sl = &slice[..m_pos - 1];
+        let arg_inner = flat_block_inner(*arg_paren, lang);
+        let args = split_flat_args(&arg_inner);
+        if let Some(arg0) = args.first() {
+            // Case A: `regex.matches(x)` (pattern on receiver, target in arg0)
+            if let Some(cs) = resolve_flat_regex_charset(fb, recv_sl, lang, false, false)
+                && let Some((v, pvar, is_url, _)) = resolve_flat_guarded_target(fb, arg0, lang)
+            {
+                let mut clear_mask = charset::hazards_cleared_by_charset(cs);
+                if is_url {
+                    clear_mask |= HAZ_SSRF | HAZ_REDIRECT;
+                }
+                guards.push(GuardSpec {
+                    var_id: v,
+                    parent_var: pvar,
+                    clear_mask,
+                    charset_mask: Some(cs),
+                    clear_typestate: 0,
+                    on_true: !negated,
+                });
+                return;
+            }
+            // Case B: `x.matches(regex)` (target on receiver, pattern in arg0)
+            if let Some(cs) = resolve_flat_regex_charset(fb, arg0, lang, false, false)
+                && let Some((v, pvar, is_url, _)) = resolve_flat_guarded_target(fb, recv_sl, lang)
+            {
+                let mut clear_mask = charset::hazards_cleared_by_charset(cs);
+                if is_url {
+                    clear_mask |= HAZ_SSRF | HAZ_REDIRECT;
+                }
+                guards.push(GuardSpec {
+                    var_id: v,
+                    parent_var: pvar,
+                    clear_mask,
+                    charset_mask: Some(cs),
+                    clear_typestate: 0,
+                    on_true: !negated,
+                });
+                return;
+            }
+        }
+    }
+
+    // 3. Kotlin `path.startsWith(base)` and Swift `path.hasPrefix(base)` -> clears `HAZ_PATH`
+    if let Some(p_pos) = slice
+        .iter()
+        .rposition(|n| matches!(node_text(*n).trim(), "startsWith" | "hasPrefix"))
+        && p_pos >= 2
+        && let Some(arg_paren) = slice.get(p_pos + 1)
+        && arg_paren.kind() == "parenthesized"
+        && let Some((v, pvar, _, _)) = resolve_flat_guarded_target(fb, &slice[..p_pos - 1], lang)
+    {
+        guards.push(GuardSpec {
+            var_id: v,
+            parent_var: pvar,
+            clear_mask: HAZ_PATH,
+            charset_mask: None,
+            clear_typestate: 0,
+            on_true: !negated,
+        });
+        return;
+    }
+
+    // 4. Ruby `%w[ls cat].include?(x)` / Kotlin `set.contains(x)` / Swift `allowed.contains(x)`
     if let Some(inc_pos) = slice
         .iter()
-        .position(|n| matches!(node_text(*n).trim(), "include?" | "contains"))
+        .rposition(|n| matches!(node_text(*n).trim(), "include?" | "contains"))
+        && inc_pos >= 1
         && let Some(arg_paren) = slice.get(inc_pos + 1)
         && arg_paren.kind() == "parenthesized"
     {
         let arg_inner = flat_block_inner(*arg_paren, lang);
-        if let Some(target_node) = arg_inner.iter().find(|n| is_ident_node(**n)) {
-            let tname = node_text(*target_node).trim();
-            let v = fb.get_or_alloc_var(tname);
-            let pvar = fb.root_parent_var(v);
-            let recv_text: String = slice[..inc_pos].iter().map(|n| node_text(*n)).collect();
-            let recv_trim = recv_text.trim().trim_end_matches('.');
-            let cs = parse_ruby_percent_words(recv_trim)
-                .and_then(|lits| charset::charset_for_literal_allowlist(&lits))
-                .or_else(|| {
-                    is_simple_ident(recv_trim).then(|| {
-                        let norm = normalize_var_name(fb.language, recv_trim);
-                        fb.var_ids
-                            .get(&norm)
-                            .and_then(|rv| fb.var_allowlist_charset.get(rv).copied())
-                    })?
-                });
+        if let Some((v, pvar, is_url, _)) = resolve_flat_guarded_target(fb, &arg_inner, lang) {
+            let recv_end =
+                if inc_pos >= 1 && matches!(node_text(slice[inc_pos - 1]).trim(), "." | "?.") {
+                    inc_pos - 1
+                } else {
+                    inc_pos
+                };
+            let cs = resolve_flat_allowlist_charset(fb, &slice[..recv_end], lang);
+            let mut clear_mask = if cs.is_some() {
+                ALL_INJECTION_HAZ
+            } else {
+                HAZ_SSRF | HAZ_PATH | HAZ_REDIRECT | HAZ_CMDI | HAZ_SQLI | HAZ_XSS
+            };
+            if is_url {
+                clear_mask |= HAZ_SSRF | HAZ_REDIRECT;
+            }
             guards.push(GuardSpec {
                 var_id: v,
                 parent_var: pvar,
-                clear_mask: if cs.is_some() {
-                    ALL_INJECTION_HAZ
-                } else {
-                    HAZ_SSRF | HAZ_PATH | HAZ_REDIRECT | HAZ_CMDI | HAZ_SQLI | HAZ_XSS
-                },
+                clear_mask,
                 charset_mask: cs,
                 clear_typestate: 0,
                 on_true: !negated,
             });
-            return guards;
+            return;
         }
     }
 
-    // 2. Ruby regex guard `x =~ /\A[a-z0-9_-]+\z/` or `x !~ /.../`
+    // 5. Kotlin `x in set` / `x !in set`
+    if lang == FlatLang::Kotlin
+        && let Some(in_pos) = slice
+            .iter()
+            .position(|n| matches!(node_text(*n).trim(), "in" | "!in"))
+        && in_pos > 0
+        && in_pos + 1 < slice.len()
+    {
+        let mut is_not_in = node_text(slice[in_pos]).trim() == "!in";
+        let lhs_end = if !is_not_in && in_pos >= 2 && node_text(slice[in_pos - 1]).trim() == "!" {
+            is_not_in = true;
+            in_pos - 1
+        } else {
+            in_pos
+        };
+        if let Some((v, pvar, is_url, _)) = resolve_flat_guarded_target(fb, &slice[..lhs_end], lang)
+        {
+            let cs = resolve_flat_allowlist_charset(fb, &slice[in_pos + 1..], lang);
+            let mut clear_mask = if cs.is_some() {
+                ALL_INJECTION_HAZ
+            } else {
+                HAZ_SSRF | HAZ_PATH | HAZ_REDIRECT | HAZ_CMDI | HAZ_SQLI | HAZ_XSS
+            };
+            if is_url {
+                clear_mask |= HAZ_SSRF | HAZ_REDIRECT;
+            }
+            guards.push(GuardSpec {
+                var_id: v,
+                parent_var: pvar,
+                clear_mask,
+                charset_mask: cs,
+                clear_typestate: 0,
+                on_true: if is_not_in { negated } else { !negated },
+            });
+            return;
+        }
+    }
+
+    // 6. Ruby `validator.valid?` guard
+    if lang == FlatLang::Ruby
+        && slice.len() >= 3
+        && node_text(*slice.last().unwrap()).trim() == "valid?"
+        && node_text(slice[slice.len() - 2]).trim() == "."
+        && let Some((v, pvar, _, _)) =
+            resolve_flat_guarded_target(fb, &slice[..slice.len() - 2], lang)
+    {
+        guards.push(GuardSpec {
+            var_id: v,
+            parent_var: pvar,
+            clear_mask: ALL_INJECTION_HAZ,
+            charset_mask: None,
+            clear_typestate: 0,
+            on_true: !negated,
+        });
+        return;
+    }
+
+    // 7. Ruby regex guard `x =~ /\A[a-z0-9_-]+\z/` or `x !~ /.../`
     if let Some(op_idx) = slice
         .iter()
         .position(|n| matches!(node_text(*n).trim(), "=~" | "!~"))
@@ -9958,15 +15566,12 @@ fn extract_flat_guard_sanitizers(
         && op_idx + 1 < slice.len()
     {
         let is_not_match = node_text(slice[op_idx]).trim() == "!~";
-        let lhs_t = node_text(slice[op_idx - 1]).trim();
         let rhs_t: String = slice[op_idx + 1..].iter().map(|n| node_text(*n)).collect();
-        if is_simple_ident(lhs_t)
+        if let Some((v, pvar, is_url, _)) = resolve_flat_guarded_target(fb, &slice[..op_idx], lang)
             && let Some(cs) = charset::compile_anchored_regex_charset(rhs_t.trim(), true, true)
         {
-            let v = fb.get_or_alloc_var(lhs_t);
-            let pvar = fb.root_parent_var(v);
             let mut clear_mask = charset::hazards_cleared_by_charset(cs);
-            if fb.url_derived_vars.contains(&v) {
+            if is_url {
                 clear_mask |= HAZ_SSRF | HAZ_REDIRECT;
             }
             guards.push(GuardSpec {
@@ -9977,11 +15582,65 @@ fn extract_flat_guard_sanitizers(
                 clear_typestate: 0,
                 on_true: if is_not_match { negated } else { !negated },
             });
-            return guards;
+            return;
         }
     }
 
-    // 3. Flat-grammar boolean guard predicate call (`is_safe_redirect_url(target)`,
+    // 8. Constant-literal equality guards (`url.scheme == "https"`, `host != "api.example.com"`)
+    if let Some(eq_idx) = slice
+        .iter()
+        .position(|n| matches!(node_text(*n).trim(), "==" | "!="))
+        && eq_idx > 0
+        && eq_idx + 1 < slice.len()
+    {
+        let is_eq = node_text(slice[eq_idx]).trim() == "==";
+        let lhs_sl = &slice[..eq_idx];
+        let rhs_sl = &slice[eq_idx + 1..];
+        let lhs_t: String = lhs_sl.iter().map(|n| node_text(*n)).collect();
+        let rhs_t: String = rhs_sl.iter().map(|n| node_text(*n)).collect();
+        let lhs_trim = lhs_t.trim();
+        let rhs_trim = rhs_t.trim();
+        if is_quoted_string_literal_text(rhs_trim)
+            && let Some((v, pvar, is_url, _)) = resolve_flat_guarded_target(fb, lhs_sl, lang)
+        {
+            let cs = MapleCharSet128::from_bytes(unquote_string(rhs_trim).as_bytes());
+            let clear_mask = if is_url && pvar.is_some() {
+                HAZ_SSRF | HAZ_REDIRECT
+            } else {
+                ALL_INJECTION_HAZ
+            };
+            guards.push(GuardSpec {
+                var_id: v,
+                parent_var: pvar,
+                clear_mask,
+                charset_mask: Some(cs),
+                clear_typestate: 0,
+                on_true: if is_eq { !negated } else { negated },
+            });
+            return;
+        }
+        if is_quoted_string_literal_text(lhs_trim)
+            && let Some((v, pvar, is_url, _)) = resolve_flat_guarded_target(fb, rhs_sl, lang)
+        {
+            let cs = MapleCharSet128::from_bytes(unquote_string(lhs_trim).as_bytes());
+            let clear_mask = if is_url && pvar.is_some() {
+                HAZ_SSRF | HAZ_REDIRECT
+            } else {
+                ALL_INJECTION_HAZ
+            };
+            guards.push(GuardSpec {
+                var_id: v,
+                parent_var: pvar,
+                clear_mask,
+                charset_mask: Some(cs),
+                clear_typestate: 0,
+                on_true: if is_eq { !negated } else { negated },
+            });
+            return;
+        }
+    }
+
+    // 9. Flat-grammar boolean guard predicate call (`is_safe_redirect_url(target)`,
     //    `verify_allowed_host(host)`, `is_whitelisted_host(host)`) via catalog or MNET0002
     if slice.len() >= 2
         && let Some(arg_paren) = slice.last()
@@ -10000,13 +15659,10 @@ fn extract_flat_guard_sanitizers(
             let mut arg_count = 0usize;
             for seg in split_flat_args(&arg_inner) {
                 arg_count += 1;
-                if seg.len() == 1 && is_ident_node(seg[0]) {
-                    let tname = node_text(seg[0]).trim();
-                    let v = fb.get_or_alloc_var(tname);
-                    let is_url = fb.url_derived_vars.contains(&v);
+                if let Some((v, pvar, is_url, _)) = resolve_flat_guarded_target(fb, seg, lang) {
                     has_url_arg |= is_url;
                     if !targets.iter().any(|(vid, _, _)| *vid == v) {
-                        targets.push((v, fb.root_parent_var(v), is_url));
+                        targets.push((v, pvar, is_url));
                     }
                 }
             }
@@ -10051,9 +15707,6 @@ fn extract_flat_guard_sanitizers(
             }
         }
     }
-
-    let _ = full_trim;
-    guards
 }
 
 fn parse_ruby_percent_words(s: &str) -> Option<Vec<String>> {
@@ -10112,6 +15765,23 @@ fn lower_flat_call(
     let callee_lower = callee_raw.to_ascii_lowercase();
     let method_lower = method.to_ascii_lowercase();
 
+    // 0. Kotlin inline guards `require(cond)` / `check(cond)`: emit `on_true` guards directly!
+    if lang == FlatLang::Kotlin
+        && matches!(callee_lower.as_str(), "require" | "check")
+        && let Some(&cond_sl) = arg_slices.first()
+    {
+        let prev_cond = fb.in_condition;
+        fb.in_condition = true;
+        let _ = lower_flat_expr(fb, cond_sl, lang, span, depth + 1);
+        fb.in_condition = prev_cond;
+        for g in extract_flat_guard_sanitizers(fb, cond_sl, lang) {
+            if g.on_true {
+                emit_guard_spec(fb, &g, span);
+            }
+        }
+        return fb.emit_unknown_clean(span);
+    }
+
     let mut arg_vars = Vec::new();
     let mut arg_texts = Vec::new();
     let mut arg_const_strs = Vec::new();
@@ -10130,15 +15800,357 @@ fn lower_flat_call(
         arg_vars.push(v);
     }
 
+    let resolved_recv_var = recv_expr_var
+        .or_else(|| recv_str.and_then(|r| is_simple_ident(r).then(|| fb.get_or_alloc_var(r))));
+
     if let Some(m) = catalog::check_direct_call(callee_raw, &method, &arg_texts, &arg_const_strs) {
         fb.push_direct(m.rule_id, span, m.message, callee_raw);
     }
-    if let Some(mask) = catalog::classify_source_call_with_type(
+
+    // 1. Unified Typestate Machine (XML parsers & SnakeYAML SafeConstructor)
+    if matches!(
+        callee_lower.as_str(),
+        "documentbuilderfactory.newinstance"
+            | "saxparserfactory.newinstance"
+            | "xmlinputfactory.newinstance"
+            | "transformerfactory.newinstance"
+            | "schemafactory.newinstance"
+            | "saxbuilder"
+            | "saxreader"
+    ) || (method_lower == "newinstance"
+        && (callee_lower.contains("documentbuilder")
+            || callee_lower.contains("saxparser")
+            || callee_lower.contains("xmlinput")
+            || callee_lower.contains("transformerfactory")))
+    {
+        let dst = fb.emit_unknown_clean(span);
+        fb.emit(
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_SET,
+                dst,
+                src1: 0,
+                src2: 0,
+                imm: TS_XML_UNSAFE,
+            },
+            span,
+        );
+        fb.xml_parser_vars.insert(dst);
+        return dst;
+    }
+    if lang == FlatLang::Swift && method == "XMLParser" {
+        // Swift Foundation `XMLParser` defaults `shouldResolveExternalEntities = false` (safe by default)
+        let dst = fb.emit_unknown_clean(span);
+        fb.xml_parser_vars.insert(dst);
+        return dst;
+    }
+    if matches!(
+        method_lower.as_str(),
+        "newdocumentbuilder" | "newsaxparser" | "createxmlstreamreader" | "createxmleventreader"
+    ) && let Some(rv) = resolved_recv_var
+    {
+        let dst = fb.alloc_tmp();
+        fb.emit(
+            MapleInst {
+                op: OP_COPY,
+                aux: 0,
+                dst,
+                src1: rv,
+                src2: 0,
+                imm: 0,
+            },
+            span,
+        );
+        fb.emit_copy_metadata(dst, rv);
+        fb.xml_parser_vars.insert(dst);
+        return dst;
+    }
+    if matches!(
+        method_lower.as_str(),
+        "setfeature" | "setproperty" | "setattribute"
+    ) && let Some(rv) = resolved_recv_var.or(fb.apply_recv_var)
+        && is_xxe_hardening_call(&arg_texts, &arg_const_strs)
+    {
+        fb.emit(
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_CLEAR,
+                dst: rv,
+                src1: 0,
+                src2: 0,
+                imm: TS_XML_UNSAFE,
+            },
+            span,
+        );
+        return rv;
+    }
+    if method_lower == "yaml"
+        && arg_texts
+            .iter()
+            .any(|a| a.to_ascii_lowercase().contains("safeconstructor"))
+    {
+        let dst = fb.emit_unknown_clean(span);
+        fb.emit(
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_SET,
+                dst,
+                src1: 0,
+                src2: 0,
+                imm: TS_DESER_SAFE,
+            },
+            span,
+        );
+        fb.safe_deser_vars.insert(dst);
+        return dst;
+    }
+
+    // 1b. Compiled regex tracking (`Regex(pat)`, `Pattern.compile(pat)`, `Regexp.new(pat)`)
+    if matches!(
+        callee_lower.as_str(),
+        "regex" | "pattern.compile" | "regexp.new" | "regexp"
+    ) {
+        let pat_opt = arg_texts
+            .first()
+            .and_then(|raw| {
+                let t = raw.trim();
+                is_quoted_string_literal_text(t).then(|| unquote_regex_literal(t))
+            })
+            .or_else(|| arg_const_strs.first().and_then(|o| o.clone()));
+        if let Some(pat) = pat_opt
+            && let Some(cs) = charset::compile_regex_charset(&pat)
+        {
+            let dst = fb.emit_unknown_clean(span);
+            fb.var_regex_charset.insert(dst, cs);
+            return dst;
+        }
+    }
+
+    // 1c. Kotlin collection constructors `arrayOf(...)`, `listOf(...)`, `mutableListOf(...)`, `setOf(...)`
+    if lang == FlatLang::Kotlin
+        && matches!(
+            method_lower.as_str(),
+            "arrayof"
+                | "listof"
+                | "mutablelistof"
+                | "setof"
+                | "mutablesetof"
+                | "hashsetof"
+                | "linkedsetof"
+        )
+    {
+        let dst = fb.emit_unknown_clean(span);
+        let mut all_const: Option<Vec<String>> = Some(Vec::new());
+        for (idx, &av) in arg_vars.iter().enumerate() {
+            if let Some(ref mut lits) = all_const {
+                if let Some(s) = fb.var_const_str.get(&av) {
+                    lits.push(s.clone());
+                } else {
+                    all_const = None;
+                }
+            }
+            fb.emit(
+                MapleInst {
+                    op: OP_STORE_KEY,
+                    aux: 1,
+                    dst,
+                    src1: 0,
+                    src2: av,
+                    imm: fnv1a_56(idx.to_string().as_bytes()),
+                },
+                span,
+            );
+            fb.emit(
+                MapleInst {
+                    op: OP_MERGE,
+                    aux: 0,
+                    dst,
+                    src1: dst,
+                    src2: av,
+                    imm: 0,
+                },
+                span,
+            );
+        }
+        fb.var_list_items.insert(dst, arg_vars.clone());
+        if let Some(lits) = all_const
+            && let Some(cs) = charset::charset_for_literal_allowlist(&lits)
+        {
+            fb.var_allowlist_charset.insert(dst, cs);
+        }
+        return dst;
+    }
+
+    // 1d. Relational URL / Path parser projections (`URI.parse(data)`, `URL(string: s)`,
+    //     `URL(fileURLWithPath: p)`, `url.appendingPathComponent(x)`, `.host`, `.canonicalFile`, etc.)
+    if (matches!(callee_lower.as_str(), "uri.parse" | "uri" | "url")
+        || matches!(method.as_str(), "URL" | "URI") && recv_str.is_none())
+        && let Some(&src_v) = arg_vars.first()
+    {
+        let is_file_url = arg_texts
+            .first()
+            .is_some_and(|a| a.to_ascii_lowercase().starts_with("fileurlwithpath"));
+        let dst = fb.alloc_tmp();
+        fb.emit(
+            MapleInst {
+                op: OP_COPY,
+                aux: 0,
+                dst,
+                src1: src_v,
+                src2: 0,
+                imm: 0,
+            },
+            span,
+        );
+        fb.emit_copy_metadata(dst, src_v);
+        fb.record_derived_from(dst, src_v);
+        if is_file_url {
+            fb.path_vars.insert(dst);
+        } else {
+            fb.url_derived_vars.insert(dst);
+        }
+        return dst;
+    }
+    if method_lower == "appendingpathcomponent"
+        && let Some(&arg0) = arg_vars.first()
+    {
+        let dst = fb.alloc_tmp();
+        if let Some(rv) = resolved_recv_var {
+            fb.emit(
+                MapleInst {
+                    op: OP_MERGE,
+                    aux: 0,
+                    dst,
+                    src1: rv,
+                    src2: arg0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_merge_metadata(dst, rv, arg0);
+        } else {
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst,
+                    src1: arg0,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(dst, arg0);
+        }
+        fb.path_vars.insert(dst);
+        if !fb.var_const_str.contains_key(&arg0) {
+            fb.record_derived_from(dst, arg0);
+        } else if let Some(rv) = resolved_recv_var {
+            fb.record_derived_from(dst, rv);
+        }
+        return dst;
+    }
+    if matches!(
+        method_lower.as_str(),
+        "hostname" | "host" | "scheme" | "gethost" | "getprotocol"
+    ) && arg_vars.is_empty()
+        && let Some(rv) = resolved_recv_var
+    {
+        let dst = fb.alloc_tmp();
+        fb.emit(
+            MapleInst {
+                op: OP_COPY,
+                aux: 0,
+                dst,
+                src1: rv,
+                src2: 0,
+                imm: 0,
+            },
+            span,
+        );
+        fb.emit_copy_metadata(dst, rv);
+        fb.record_derived_from(dst, rv);
+        fb.url_derived_vars.insert(dst);
+        return dst;
+    }
+    if matches!(
+        method_lower.as_str(),
+        "canonicalfile"
+            | "canonicalpath"
+            | "getcanonicalfile"
+            | "getcanonicalpath"
+            | "absolutefile"
+            | "absolutepath"
+            | "normalize"
+            | "torealpath"
+            | "standardizedfileurl"
+            | "standardized"
+            | "lastpathcomponent"
+    ) && arg_vars.is_empty()
+        && let Some(rv) = resolved_recv_var
+    {
+        let dst = fb.alloc_tmp();
+        fb.emit(
+            MapleInst {
+                op: OP_COPY,
+                aux: 0,
+                dst,
+                src1: rv,
+                src2: 0,
+                imm: 0,
+            },
+            span,
+        );
+        fb.emit_copy_metadata(dst, rv);
+        fb.record_derived_from(dst, rv);
+        fb.path_vars.insert(dst);
+        return dst;
+    }
+
+    // Kotlin `File` receiver I/O sinks (`candidate.readText()`, `candidate.readBytes()`, `candidate.delete()`)
+    if lang == FlatLang::Kotlin
+        && matches!(
+            method.as_str(),
+            "readText"
+                | "readBytes"
+                | "writeText"
+                | "writeBytes"
+                | "readLines"
+                | "forEachLine"
+                | "delete"
+                | "inputStream"
+                | "outputStream"
+                | "bufferedReader"
+        )
+        && let Some(rv) = resolved_recv_var
+        && fb.path_vars.contains(&rv)
+    {
+        emit_sink_inst(fb, 4, HAZ_PATH, None, rv, span);
+        return fb.emit_unknown_clean(span);
+    }
+    let is_safe_sysprop = callee_lower == "system.getproperty"
+        && arg_const_strs
+            .first()
+            .and_then(|o| o.as_deref())
+            .is_some_and(catalog::is_safe_system_property);
+    let is_safe_env_config = (callee_lower.contains("getenv")
+        || callee_lower.contains("envor")
+        || callee_lower.contains("lookupenv")
+        || matches!(method_lower.as_str(), "getenv" | "envor" | "lookupenv"))
+        && arg_const_strs
+            .first()
+            .and_then(|o| o.as_deref())
+            .is_some_and(catalog::is_safe_server_config_env_var);
+    if is_safe_sysprop || is_safe_env_config {
+        return fb.emit_unknown_clean(span);
+    }
+    if let Some(mask) = catalog::classify_source_call_with_args(
         fb.language,
         callee_raw,
         recv_str,
         recv_type_opt.as_deref(),
         &method,
+        &arg_const_strs,
     ) {
         let dst = fb.alloc_tmp();
         fb.emit(
@@ -10152,6 +16164,7 @@ fn lower_flat_call(
             },
             span,
         );
+        fb.var_source_mask.insert(dst, mask);
         return dst;
     }
     if let Some(clear) = catalog::classify_sanitizer(fb.language, callee_raw, &method, &arg_texts) {
@@ -10173,6 +16186,10 @@ fn lower_flat_call(
             },
             span,
         );
+        let pre_encode = fb.encoded_vars.get(&inp).copied().unwrap_or(inp);
+        if clear != ALL_INJECTION_HAZ {
+            fb.encoded_vars.insert(san_var, pre_encode);
+        }
         if let Some(cs) = charset::charset_for_builtin_sanitizer(&callee_lower) {
             let mask_idx = fb.intern_charset_mask(cs);
             let dst = fb.alloc_tmp();
@@ -10187,6 +16204,9 @@ fn lower_flat_call(
                 },
                 span,
             );
+            if clear != ALL_INJECTION_HAZ {
+                fb.encoded_vars.insert(dst, pre_encode);
+            }
             return dst;
         }
         return san_var;
@@ -10200,7 +16220,106 @@ fn lower_flat_call(
         &arg_texts,
         &arg_const_strs,
     ) {
-        if let Some(pidx) = spec.primary_arg {
+        // Typestate override 1: XML parser created in-function (`DocumentBuilderFactory`, `XMLParser`)
+        if spec.rule_id == 7
+            && method == "parse"
+            && let Some(rv) = resolved_recv_var
+            && fb.xml_parser_vars.contains(&rv)
+        {
+            fb.emit(
+                MapleInst {
+                    op: OP_TYPESTATE,
+                    aux: TS_OP_CHECK,
+                    dst: 7,
+                    src1: rv,
+                    src2: 0,
+                    imm: TS_XML_UNSAFE,
+                },
+                span,
+            );
+            return fb.emit_unknown_clean(span);
+        }
+
+        // Typestate override 2: SnakeYAML `Yaml(SafeConstructor(...))` -> `TS_DESER_SAFE`
+        if spec.rule_id == 6
+            && method_lower == "load"
+            && let Some(rv) = resolved_recv_var
+            && fb.safe_deser_vars.contains(&rv)
+        {
+            return fb.emit_unknown_clean(span);
+        }
+
+        // Precision override 3: Swift `Process()` with known non-shell `executableURL`
+        if spec.rule_id == 2
+            && lang == FlatLang::Swift
+            && matches!(method.as_str(), "run" | "launch")
+            && let Some(rv) = resolved_recv_var
+            && let Some(bin) = fb.var_exec_bin.get(&rv)
+            && !catalog::is_shell_binary(bin)
+        {
+            return fb.emit_unknown_clean(span);
+        }
+
+        // Precision override 4: Kotlin `Runtime.getRuntime().exec(arrayOf(...))` / `ProcessBuilder(...)`
+        // with non-shell first element (still checking `arg 1` `envp` on `Runtime.exec`, ignoring `workingDir`).
+        let is_flat_runtime_exec = spec.rule_id == 2
+            && method == "exec"
+            && (recv_str
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("runtime")
+                || recv_type_opt
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("runtime"));
+        if spec.rule_id == 2
+            && matches!(method.as_str(), "ProcessBuilder" | "command")
+            && let Some(&a0) = arg_vars.first()
+            && is_safe_non_shell_argv(fb, a0)
+        {
+            return fb.emit_unknown_clean(span);
+        }
+        if is_flat_runtime_exec {
+            if let Some(&a0) = arg_vars.first()
+                && !is_safe_non_shell_argv(fb, a0)
+            {
+                emit_sink_inst(
+                    fb,
+                    spec.rule_id,
+                    spec.hazard_mask,
+                    spec.secondary_lang,
+                    a0,
+                    span,
+                );
+            }
+            if let Some(&a1) = arg_vars.get(1)
+                && arg_texts.get(1).is_none_or(|t| t.trim() != "null")
+            {
+                emit_sink_inst(
+                    fb,
+                    spec.rule_id,
+                    spec.hazard_mask,
+                    spec.secondary_lang,
+                    a1,
+                    span,
+                );
+            }
+            return fb.emit_unknown_clean(span);
+        }
+
+        // Precision override 5: Suppress eager `OP_SINK` on Kotlin `File(base, user)` / `Paths.get(base, user)`
+        // when immediately chained with `.canonicalFile` / `.canonicalPath` / `.normalize()` / `.toRealPath()`.
+        let suppress_path_ctor_sink = spec.rule_id == 4
+            && fb.suppress_eager_path_ctor_sink
+            && matches!(
+                callee_lower.as_str(),
+                "file" | "java.io.file" | "paths.get" | "path.of"
+            );
+
+        if suppress_path_ctor_sink {
+            // Skip eager sink emission; propagate taint + `derived_from` below!
+        } else if let Some(pidx) = spec.primary_arg {
             if let Some(&v) = arg_vars.get(pidx) {
                 emit_sink_inst(
                     fb,
@@ -10208,6 +16327,17 @@ fn lower_flat_call(
                     spec.hazard_mask,
                     spec.secondary_lang,
                     v,
+                    span,
+                );
+            } else if arg_vars.is_empty()
+                && let Some(rv) = resolved_recv_var
+            {
+                emit_sink_inst(
+                    fb,
+                    spec.rule_id,
+                    spec.hazard_mask,
+                    spec.secondary_lang,
+                    rv,
                     span,
                 );
             }
@@ -10222,10 +16352,8 @@ fn lower_flat_call(
                     span,
                 );
             }
-        } else if let Some(rv) = recv_expr_var
-            .or_else(|| recv_str.and_then(|r| is_simple_ident(r).then(|| fb.get_or_alloc_var(r))))
-        {
-            // 0-arg receiver sink (`proc.run()`, `proc.launch()`)
+        } else if let Some(rv) = resolved_recv_var {
+            // 0-arg receiver sink (`proc.run()`, `proc.launch()`, `url.openConnection()`)
             emit_sink_inst(
                 fb,
                 spec.rule_id,
@@ -10260,15 +16388,57 @@ fn lower_flat_call(
                 });
             }
             if let Some(acc) = acc_opt {
+                if matches!(
+                    callee_lower.as_str(),
+                    "file" | "java.io.file" | "paths.get" | "path.of"
+                ) {
+                    fb.path_vars.insert(acc);
+                    if let Some(&target_arg) = arg_vars
+                        .iter()
+                        .rev()
+                        .find(|av| !fb.var_const_str.contains_key(av))
+                        .or_else(|| arg_vars.first())
+                    {
+                        fb.record_derived_from(acc, target_arg);
+                    }
+                }
                 return acc;
             }
         }
         return fb.emit_unknown_clean(span);
     }
 
-    // Pure taint-preserving transformers in Kotlin/Swift/Ruby
-    if catalog::is_taint_preserving_transformer(&callee_lower, &method_lower) {
-        return lower_taint_preserving_transformer(
+    // Pure taint-preserving transformers & reversible de-sanitizing decoders in Kotlin/Swift/Ruby
+    let is_flat_desan_decoder = catalog::is_desanitizing_decoder(&callee_lower, &method_lower)
+        || (method_lower == "decode"
+            && recv_type_opt
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_lowercase().contains("base64")));
+    if is_flat_desan_decoder {
+        let arg_var = arg_vars.first().copied().or(resolved_recv_var);
+        if let Some(av) = arg_var
+            && let Some(&pre_encode_var) = fb.encoded_vars.get(&av)
+        {
+            let dst = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst,
+                    src1: pre_encode_var,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(dst, pre_encode_var);
+            return dst;
+        }
+    }
+    if is_flat_desan_decoder
+        || catalog::is_taint_preserving_transformer(&callee_lower, &method_lower)
+    {
+        let mut res = lower_taint_preserving_transformer(
             fb,
             &method_lower,
             recv_str,
@@ -10277,6 +16447,43 @@ fn lower_flat_call(
             &arg_const_strs,
             span,
         );
+        if let Some(cs) = charset::charset_for_builtin_sanitizer(&callee_lower) {
+            let pre_encode = fb.encoded_vars.get(&res).copied().unwrap_or(res);
+            let mask_idx = fb.intern_charset_mask(cs);
+            let narrowed = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_CHARSET_INTERSECT,
+                    aux: 0,
+                    dst: narrowed,
+                    src1: res,
+                    src2: 0,
+                    imm: mask_idx,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(narrowed, res);
+            fb.encoded_vars.insert(narrowed, pre_encode);
+            res = narrowed;
+        }
+        return res;
+    }
+
+    if catalog::is_safe_xml_or_deser_call(fb.language, &callee_lower, &arg_texts) {
+        let dst = fb.emit_unknown_clean(span);
+        fb.emit(
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_SET,
+                dst,
+                src1: 0,
+                src2: 0,
+                imm: TS_DESER_SAFE,
+            },
+            span,
+        );
+        fb.safe_deser_vars.insert(dst);
+        return dst;
     }
 
     let recv_var = recv_expr_var
@@ -10349,9 +16556,12 @@ fn lower_flat_call(
                 span,
             );
             fb.emit_merge_metadata(ret_var, ret_var, av);
+            if !fb.var_const_str.contains_key(&av) && !fb.var_const_int.contains_key(&av) {
+                fb.record_derived_from(ret_var, av);
+            }
         }
     }
-    if !is_ctor_call {
+    let mnet_role = if !is_ctor_call {
         apply_mnet_speculative_inference(
             fb,
             cs_idx,
@@ -10365,7 +16575,39 @@ fn lower_flat_call(
             ret_var,
             &emitted_spec_sinks,
             span,
+        )
+    } else {
+        None
+    };
+    let mnet_handled_ret = matches!(
+        mnet_role,
+        Some(
+            mnet::InferredApiRole::Sanitize { .. }
+                | mnet::InferredApiRole::GuardPredicate
+                | mnet::InferredApiRole::SafeDeserXml
+                | mnet::InferredApiRole::SourceHttp
+                | mnet::InferredApiRole::SourceEnvFile
+                | mnet::InferredApiRole::Propagator
+        )
+    );
+    if !is_ctor_call
+        && !mnet_handled_ret
+        && !is_excluded_receiver_chain_method(&method, &method_lower)
+        && let Some(rv) = recv_var
+        && recv_str.is_none_or(|r| !is_static_namespace_receiver(r))
+    {
+        let (sblk, slocal) = fb.emit(
+            MapleInst {
+                op: OP_COPY,
+                aux: 0,
+                dst: ret_var,
+                src1: rv,
+                src2: 0,
+                imm: 0,
+            },
+            span,
         );
+        fb.speculative_sink_locs.push((cs_idx, sblk, slocal));
     }
     let receiver_source_call = recv_var.and_then(|rv| fb.var_from_call.get(&rv).copied());
     fb.call_sites.push(PendingCallSite {
@@ -10531,7 +16773,27 @@ struct CallParts<'t, 'g> {
     macro_arg_slices: Vec<Vec<NodeRef<'t, 'g>>>,
 }
 
-fn decompose_call<'t, 'g>(node: NodeRef<'t, 'g>) -> Option<CallParts<'t, 'g>> {
+fn decompose_call<'t, 'g>(mut node: NodeRef<'t, 'g>) -> Option<CallParts<'t, 'g>> {
+    // Unwrap Rust postfix `.await` (`[inner, ".", "await"]`) and `?` (`[inner, "?"]`)
+    for _ in 0..8 {
+        let k: Vec<_> = node
+            .children()
+            .filter(|c| !node_text(*c).trim().is_empty())
+            .collect();
+        if k.len() == 3
+            && node_text(k[1]).trim() == "."
+            && (k[2].kind() == "keyword_await" || node_text(k[2]).trim() == "await")
+        {
+            node = k[0];
+            continue;
+        }
+        if k.len() == 2 && node_text(k[1]).trim() == "?" {
+            node = k[0];
+            continue;
+        }
+        break;
+    }
+
     let kind = node.kind();
     let kids: Vec<_> = node.children().collect();
     if kids.len() < 2 {
@@ -10540,12 +16802,26 @@ fn decompose_call<'t, 'g>(node: NodeRef<'t, 'g>) -> Option<CallParts<'t, 'g>> {
 
     // Standard `call_expression` / `statement_call_expression` (TS, Go, C/C++)
     if matches!(kind, "call_expression" | "statement_call_expression") {
-        let callee_raw = node_text(kids[0]).trim().to_string();
-        let args_node = *kids.last().unwrap();
-        let args = collect_arg_nodes(args_node);
-        let receiver_node = extract_compound_receiver(&kids[..1]);
+        let last = *kids.last().unwrap();
+        let (callee_slice, args) = if kids.len() >= 3
+            && node_text(last).trim() == ")"
+            && let Some(open_idx) = kids.iter().rposition(|k| node_text(*k).trim() == "(")
+            && open_idx > 0
+        {
+            // C++ `call_expression -> [postfix, "(", args?, ")"]`
+            let mut a = Vec::new();
+            for &mid in &kids[open_idx + 1..kids.len() - 1] {
+                a.extend(collect_arg_nodes(mid));
+            }
+            (&kids[..open_idx], a)
+        } else {
+            (&kids[..1], collect_arg_nodes(last))
+        };
+        let callee_raw: String = callee_slice.iter().map(|k| node_text(*k)).collect();
+        let callee_raw = callee_raw.trim().to_string();
+        let receiver_node = extract_compound_receiver(callee_slice);
         let callee_expr_node = if receiver_node.is_none() {
-            extract_direct_callee_expr(&kids[..1])
+            extract_direct_callee_expr(callee_slice)
         } else {
             None
         };
@@ -10653,7 +16929,16 @@ fn decompose_call<'t, 'g>(node: NodeRef<'t, 'g>) -> Option<CallParts<'t, 'g>> {
             last.kind(),
             "arguments" | "argument_list" | "call_arguments"
         ) {
-            let callee_slice = &kids[..kids.len() - 1];
+            let mut callee_slice = &kids[..kids.len() - 1];
+            // Strip Rust turbofish `["::", type_arguments]` (e.g. `.collect::<String>()`)
+            if callee_slice.len() >= 5
+                && node_text(callee_slice[callee_slice.len() - 2]).trim() == "::"
+                && node_text(callee_slice[callee_slice.len() - 1])
+                    .trim()
+                    .starts_with('<')
+            {
+                callee_slice = &callee_slice[..callee_slice.len() - 2];
+            }
             let callee_raw: String = callee_slice.iter().map(|k| node_text(*k)).collect();
             let callee_raw = callee_raw.trim().to_string();
             if !callee_raw.is_empty() {
@@ -10711,7 +16996,16 @@ fn extract_direct_callee_expr<'t, 'g>(callee_slice: &[NodeRef<'t, 'g>]) -> Optio
     }
     let u = unwrap_transparent_expr(callee_slice[0]);
     if decompose_call(u).is_some()
-        || matches!(u.kind(), "arrow_function" | "lambda_expression" | "lambda")
+        || matches!(
+            u.kind(),
+            "arrow_function"
+                | "lambda_expression"
+                | "lambda"
+                | "closure_expression"
+                | "condition_closure_expression"
+                | "function_literal"
+                | "func_literal"
+        )
     {
         return Some(callee_slice[0]);
     }
@@ -10780,6 +17074,10 @@ fn is_compound_receiver_node(node: NodeRef<'_, '_>) -> bool {
             | "class_instance_creation_expression"
             | "arrow_function"
             | "lambda_expression"
+            | "closure_expression"
+            | "condition_closure_expression"
+            | "function_literal"
+            | "func_literal"
             | "string"
             | "string_literal"
             | "formatted_string"
@@ -10906,6 +17204,10 @@ fn collect_arg_nodes<'t, 'g>(container: NodeRef<'t, 'g>) -> Vec<NodeRef<'t, 'g>>
             out.push(cur);
             continue;
         }
+        if matches!(k, "tuple" | "tuple_expression") && cur.byte_range() == container.byte_range() {
+            push_children_rev(&mut stack, cur);
+            continue;
+        }
         if matches!(
             k,
             "arguments"
@@ -10920,6 +17222,8 @@ fn collect_arg_nodes<'t, 'g>(container: NodeRef<'t, 'g>) -> Vec<NodeRef<'t, 'g>>
                 | "array_initializer"
                 | "array_init_vals"
                 | "array_literal"
+                | "tuple_expression_tail"
+                | "tuple_expression_elements"
                 | "tuple_items"
                 | "tuple_suffix"
                 | "items"
@@ -11144,16 +17448,52 @@ fn map_binary_op(op: &str) -> Option<u8> {
 
 pub(crate) fn split_callee(callee: &str) -> (Option<String>, String) {
     let trimmed = callee.trim();
-    for sep in ["::", "->", "?.", "."] {
-        if let Some(pos) = trimmed.rfind(sep) {
-            let recv = trimmed[..pos].trim();
-            let leaf = trimmed[pos + sep.len()..].trim();
-            if !leaf.is_empty() {
-                return (
-                    (!recv.is_empty()).then(|| recv.to_string()),
-                    leaf.to_string(),
-                );
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+    let mut best: Option<(usize, usize)> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
             }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if depth == 0
+            && i + 1 < bytes.len()
+            && matches!(
+                (b, bytes[i + 1]),
+                (b':', b':') | (b'-', b'>') | (b'?', b'.')
+            )
+        {
+            best = Some((i, 2));
+            i += 2;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' | b'`' => in_quote = Some(b),
+            b'(' | b'[' | b'<' => depth += 1,
+            b')' | b']' | b'>' => depth = (depth - 1).max(0),
+            b'.' if depth == 0 => best = Some((i, 1)),
+            _ => {}
+        }
+        i += 1;
+    }
+    if let Some((pos, sep_len)) = best {
+        let recv = trimmed[..pos].trim();
+        let leaf = trimmed[pos + sep_len..].trim();
+        if !leaf.is_empty() {
+            return (
+                (!recv.is_empty()).then(|| recv.to_string()),
+                leaf.to_string(),
+            );
         }
     }
     (None, trimmed.to_string())
@@ -11255,6 +17595,7 @@ fn is_ident_kind(kind: &str) -> bool {
             | "expr_identifier"
             | "variable_name"
             | "preprocessor_identifier"
+            | "dot_identifier"
     )
 }
 
@@ -11530,6 +17871,29 @@ fn is_punct_or_keyword_leaf(node: NodeRef<'_, '_>) -> bool {
 
 fn unquote_string(raw: &str) -> String {
     let orig = raw.trim();
+    // C# verbatim raw string (`@"..."`, `$@"..."`, `@$"..."`)
+    if let Some(after_at) = orig
+        .strip_prefix("@\"")
+        .or_else(|| orig.strip_prefix("$@\""))
+        .or_else(|| orig.strip_prefix("@$\""))
+        && let Some(inner) = after_at.strip_suffix('"')
+    {
+        return inner.to_string();
+    }
+    // Rust raw string (`r#"..."#`, `br#"..."#`, `r##"..."##`)
+    if let Some(after_r) = orig.strip_prefix("br").or_else(|| orig.strip_prefix('r')) {
+        let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
+        if hashes > 0 {
+            let prefix = format!("{}\"", "#".repeat(hashes));
+            let suffix = format!("\"{}", "#".repeat(hashes));
+            if let Some(inner) = after_r
+                .strip_prefix(&prefix)
+                .and_then(|t| t.strip_suffix(&suffix))
+            {
+                return inner.to_string();
+            }
+        }
+    }
     let after_prefix = orig.trim_start_matches(['b', 'B', 'r', 'R', 'f', 'F', 'u', 'U']);
     if let Some(inner) = after_prefix
         .strip_prefix("\"\"\"")
@@ -11551,6 +17915,41 @@ fn unquote_string(raw: &str) -> String {
     orig.to_string()
 }
 
+/// Detects whether a quoted string or regex literal is raw (does not interpret `\X` escapes):
+/// Python `r"..."`/`r'...'`/`rb"..."`, Rust `r"..."`/`r#"..."#`, Go backtick `` `...` ``,
+/// C# `@"..."`, JS/TS/Ruby `/.../` regex literal.
+fn is_raw_string_or_regex_literal(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.starts_with('`') && s.ends_with('`') {
+        return true;
+    }
+    if s.starts_with('/') && s.len() >= 2 && s[1..].contains('/') {
+        return true;
+    }
+    if s.starts_with("@\"") || s.starts_with("$@\"") || s.starts_with("@$\"") {
+        return true;
+    }
+    let prefix_end = s.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(0);
+    if prefix_end > 0 {
+        let prefix = &s[..prefix_end];
+        let rest = &s[prefix_end..];
+        if (prefix.contains('r') || prefix.contains('R'))
+            && (rest.starts_with('"') || rest.starts_with('\'') || rest.starts_with('#'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Unquotes a string literal and unescapes non-raw string escapes via
+/// `charset::unescape_string_literal` so regex compilation receives the true runtime pattern.
+fn unquote_regex_literal(raw: &str) -> String {
+    let is_raw = is_raw_string_or_regex_literal(raw);
+    let inner = unquote_string(raw);
+    charset::unescape_string_literal(&inner, is_raw)
+}
+
 fn truncate_text(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
@@ -11568,11 +17967,19 @@ fn truncate_text(s: &str, max: usize) -> String {
 // -----------------------------------------------------------------------------
 
 fn unwrap_transparent_expr<'t, 'g>(mut node: NodeRef<'t, 'g>) -> NodeRef<'t, 'g> {
-    for _ in 0..48 {
+    for _ in 0..64 {
         let kind = node.kind();
         if is_literal_kind(kind)
             || is_ident_kind(kind)
-            || matches!(kind, "arrow_function" | "lambda_expression")
+            || matches!(
+                kind,
+                "arrow_function"
+                    | "lambda_expression"
+                    | "closure_expression"
+                    | "condition_closure_expression"
+                    | "function_literal"
+                    | "func_literal"
+            )
         {
             break;
         }
@@ -11586,6 +17993,17 @@ fn unwrap_transparent_expr<'t, 'g>(mut node: NodeRef<'t, 'g>) -> NodeRef<'t, 'g>
         }
         if kids.len() == 3 && node_text(kids[0]).trim() == "(" && node_text(kids[2]).trim() == ")" {
             node = kids[1];
+            continue;
+        }
+        if kids.len() == 3
+            && node_text(kids[1]).trim() == "."
+            && (kids[2].kind() == "keyword_await" || node_text(kids[2]).trim() == "await")
+        {
+            node = kids[0];
+            continue;
+        }
+        if kids.len() == 2 && node_text(kids[1]).trim() == "?" {
+            node = kids[0];
             continue;
         }
         break;
@@ -11784,11 +18202,84 @@ fn infer_type_from_rhs_text(rhs: &str) -> Option<String> {
 
 fn is_quoted_string_literal_text(s: &str) -> bool {
     let t = s.trim();
+    if (t.starts_with("@\"") || t.starts_with("$@\"") || t.starts_with("@$\"")) && t.ends_with('"')
+    {
+        return true;
+    }
+    if let Some(after_r) = t.strip_prefix("br").or_else(|| t.strip_prefix('r')) {
+        let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
+        if hashes > 0 {
+            let prefix = format!("{}\"", "#".repeat(hashes));
+            let suffix = format!("\"{}", "#".repeat(hashes));
+            if after_r.starts_with(&prefix) && after_r.ends_with(&suffix) {
+                return true;
+            }
+        }
+    }
     let t = t.trim_start_matches(['b', 'B', 'r', 'R', 'u', 'U']);
     t.len() >= 2
         && ((t.starts_with('"') && t.ends_with('"'))
             || (t.starts_with('\'') && t.ends_with('\''))
             || (t.starts_with('`') && t.ends_with('`') && !t.contains("${")))
+}
+
+/// Returns true if an unresolved method call returns a boolean predicate or numeric/size scalar
+/// and therefore must NOT propagate receiver taint via sound-by-default receiver-chain copying.
+fn is_excluded_receiver_chain_method(method_raw: &str, method_lower: &str) -> bool {
+    if method_lower.is_empty() || method_lower.ends_with('?') {
+        return true;
+    }
+    let camel_prefix = |p: &str| {
+        method_raw.len() > p.len()
+            && method_lower.starts_with(p)
+            && method_raw.as_bytes()[p.len()].is_ascii_uppercase()
+    };
+    // Boolean predicates
+    if method_lower.starts_with("is_")
+        || method_lower.starts_with("has_")
+        || method_lower.starts_with("can_")
+        || method_lower.starts_with("should_")
+        || camel_prefix("is")
+        || camel_prefix("has")
+        || camel_prefix("can")
+        || camel_prefix("should")
+        || method_lower.starts_with("starts")
+        || method_lower.starts_with("ends")
+        || method_lower.starts_with("contains")
+        || method_lower.starts_with("equals")
+        || method_lower.starts_with("matches")
+        || method_lower.starts_with("valid")
+        || method_lower.starts_with("check")
+        || matches!(method_lower, "empty" | "exists" | "test" | "eq" | "ne")
+    {
+        return true;
+    }
+    // Numeric / size / index reducers
+    method_lower.starts_with("index")
+        || method_lower.starts_with("lastindex")
+        || method_lower.starts_with("compare")
+        || method_lower.starts_with("codepoint")
+        || method_lower.ends_with("_len")
+        || method_lower.ends_with("length")
+        || method_lower.ends_with("_size")
+        || method_lower.ends_with("_count")
+        || matches!(
+            method_lower,
+            "len"
+                | "length"
+                | "size"
+                | "count"
+                | "hashcode"
+                | "cmp"
+                | "ord"
+                | "charcodeat"
+                | "pos"
+                | "find"
+                | "search"
+                | "min"
+                | "max"
+                | "capacity"
+        )
 }
 
 fn is_bool_or_zero_one_literal(s: &str) -> bool {
@@ -12996,6 +19487,8 @@ fn try_lower_buffer_out_param_call(
         let buf_var = fb.get_or_alloc_var(&buf_name);
         let src_v = arg_vars[1];
         if matches!(method_lower, "strcpy" | "strncpy") {
+            let saved_stack = fb.stack_array_vars.contains(&buf_var);
+            let saved_cap = fb.var_buf_cap.get(&buf_var).copied();
             fb.emit(
                 MapleInst {
                     op: OP_COPY,
@@ -13008,6 +19501,12 @@ fn try_lower_buffer_out_param_call(
                 span,
             );
             fb.emit_copy_metadata(buf_var, src_v);
+            if saved_stack {
+                fb.stack_array_vars.insert(buf_var);
+            }
+            if let Some(c) = saved_cap {
+                fb.var_buf_cap.insert(buf_var, c);
+            }
         } else {
             fb.emit(
                 MapleInst {
@@ -13164,7 +19663,7 @@ fn apply_mnet_speculative_inference(
     ret_var: u16,
     already_emitted_sinks: &[(u16, u32)],
     span: (u32, u32),
-) {
+) -> Option<mnet::InferredApiRole> {
     let mut has_sql_tpl = false;
     let mut has_html_tpl = false;
     let mut has_bash_tpl = false;
@@ -13220,9 +19719,7 @@ fn apply_mnet_speculative_inference(
         has_out_ref,
     };
 
-    let Some(role) = mnet::infer_unseen_api(&feat_input) else {
-        return;
-    };
+    let role = mnet::infer_unseen_api(&feat_input)?;
 
     match role {
         mnet::InferredApiRole::SourceHttp => {
@@ -13264,13 +19761,13 @@ fn apply_mnet_speculative_inference(
             // (e.g. `cursor.execute("SELECT * FROM users WHERE id = ?", (uid,))`) or a
             // non-shell argv list for CMDi, never emit a false speculative sink!
             if rule_id == 1 && arg_const_strs.first().and_then(|o| o.as_deref()).is_some() {
-                return;
+                return Some(role);
             }
             if rule_id == 2
                 && let Some(&a0) = arg_vars.first()
                 && is_safe_non_shell_argv(fb, a0)
             {
-                return;
+                return Some(role);
             }
             if !arg_vars.is_empty() {
                 for &av in arg_vars {
@@ -13399,4 +19896,5 @@ fn apply_mnet_speculative_inference(
             }
         }
     }
+    Some(role)
 }

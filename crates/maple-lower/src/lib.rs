@@ -662,8 +662,8 @@ class Other:
     #[test]
     fn catalog_rules_complete_and_indexed() {
         let rules = all_sast_rules();
-        assert_eq!(rules.len(), 22);
-        for id in 1..=22 {
+        assert_eq!(rules.len(), 28);
+        for id in 1..=28 {
             let r = rule_by_id(id).expect("rule exists");
             assert_eq!(r.rule_id, id);
             assert!(!r.cwe.is_empty());
@@ -3854,6 +3854,1539 @@ func searchHandler(w http.ResponseWriter, r *http.Request) {
                     && (h.taint_mask & HAZ_SQLI) != 0
             }),
             "Go fmt.Fprintf(&buf, ...) must propagate HTTP taint through buf.String() into SQLi hit; hits = {go_hits:?}"
+        );
+    }
+
+    #[test]
+    fn wave2a_java_urldecoder_flowsnapshot_foreach_switch_fallthrough_deep_guard() {
+        let java_src = r#"
+import javax.servlet.http.*;
+import java.net.URL;
+import java.net.URLDecoder;
+import java.sql.Statement;
+import java.util.Set;
+
+public class ServletHandlers {
+    public void urlDecodeAndNullFallback(HttpServletRequest req, Statement stmt) throws Exception {
+        String param = req.getParameter("q");
+        if (param == null) {
+            param = "";
+        }
+        String decoded = URLDecoder.decode(param, "UTF-8");
+        String sql = "SELECT * FROM accounts WHERE name = '" + decoded + "'";
+        stmt.executeQuery(sql);
+    }
+
+    public void enhancedForCookiesAndCleanCookie(HttpServletRequest req, Statement stmt) throws Exception {
+        Cookie[] cookies = req.getCookies();
+        String tainted = "";
+        for (Cookie c : cookies) {
+            tainted = c.getValue();
+        }
+        stmt.executeQuery("SELECT * FROM sessions WHERE sid = '" + tainted + "'");
+    }
+
+    public void cleanLocalCookieIsNotSource(Statement stmt) throws Exception {
+        Cookie paramCookie = new Cookie("theme", "dark");
+        String val = paramCookie.getValue();
+        stmt.executeQuery("SELECT * FROM prefs WHERE theme = '" + val + "'");
+    }
+
+    public void switchFallthroughAndReceiverSink(HttpServletRequest req, Statement stmt) throws Exception {
+        String param = req.getParameter("target");
+        char sel = 'C';
+        String bar = "";
+        switch (sel) {
+            case 'A':
+                bar = "safe_a";
+                break;
+            case 'C':
+            case 'D':
+                bar = param;
+                break;
+            default:
+                bar = "safe_default";
+                break;
+        }
+        stmt.executeQuery("SELECT * FROM items WHERE code = '" + bar + "'");
+        new URL(bar).openConnection();
+    }
+
+    public void deepNegatedAllowlistGuard(HttpServletRequest req, Statement stmt) throws Exception {
+        String data = req.getParameter("env");
+        Set<String> allowed = java.util.Set.of("staging", "prod");
+        if (!allowed.contains(data)) {
+            return;
+        }
+        stmt.executeQuery("SELECT * FROM deploys WHERE env = '" + data + "'");
+    }
+}
+"#;
+        let mut files = vec![parse_and_lower(0, "ServletHandlers.java", "java", java_src)];
+        let (_linked, hits) = solve_linked_workspace(&mut files);
+
+        let fn_decode = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "urlDecodeAndNullFallback")
+            .expect("urlDecodeAndNullFallback");
+        let fn_for = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "enhancedForCookiesAndCleanCookie")
+            .expect("enhancedForCookiesAndCleanCookie");
+        let fn_clean_cookie = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "cleanLocalCookieIsNotSource")
+            .expect("cleanLocalCookieIsNotSource");
+        let fn_switch = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "switchFallthroughAndReceiverSink")
+            .expect("switchFallthroughAndReceiverSink");
+        let fn_guard = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "deepNegatedAllowlistGuard")
+            .expect("deepNegatedAllowlistGuard");
+
+        assert!(
+            fn_decode.sink_templates.iter().any(|t| {
+                t.secondary_lang == "sql"
+                    && t.template.contains("SELECT * FROM accounts WHERE name = '")
+                    && t.template.contains(TAINT_SENTINEL)
+            }),
+            "if (param == null) param = \"\" must NOT poison var_template_str; templates = {:?}",
+            fn_decode.sink_templates
+        );
+        assert!(
+            hits.iter()
+                .any(|(gid, h)| *gid == fn_decode.func_id && h.rule_id == 1),
+            "URLDecoder.decode must propagate taint to SQLi; hits = {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(gid, h)| *gid == fn_for.func_id && h.rule_id == 1),
+            "Java enhanced-for `for (Cookie c : cookies)` must propagate cookie taint; hits = {hits:?}"
+        );
+        assert!(
+            !hits
+                .iter()
+                .any(|(gid, h)| *gid == fn_clean_cookie.func_id && h.rule_id == 1),
+            "clean local `new Cookie(\"theme\", \"dark\").getValue()` must NOT fire SQLi; hits = {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(gid, h)| *gid == fn_switch.func_id && h.rule_id == 1),
+            "Java switch fallthrough `case 'C': case 'D': bar = param;` must propagate taint to SQLi; hits = {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(gid, h)| *gid == fn_switch.func_id && h.rule_id == 5),
+            "0-arg receiver sink `new URL(bar).openConnection()` must fire SSRF; hits = {hits:?}"
+        );
+        assert!(
+            !hits
+                .iter()
+                .any(|(gid, h)| *gid == fn_guard.func_id && h.rule_id == 1),
+            "Java deep guard `!allowed.contains(data)` with `java.util.Set.of(...)` must clear SQLi; hits = {hits:?}"
+        );
+    }
+
+    #[test]
+    fn wave2a_regex_unescaping_demorgan_js_url_go_map_validator_c_guards() {
+        // 1. Java non-raw regex escaping + De Morgan `||` early-return
+        let java_src = r#"
+import javax.servlet.http.*;
+import java.sql.Statement;
+import java.util.Set;
+
+public class GuardChecks {
+    public void regexEscapedHostAndHyphen(HttpServletRequest req, Statement stmt) throws Exception {
+        String id = req.getParameter("id");
+        if (!id.matches("^[a-zA-Z0-9\\-]+$")) {
+            return;
+        }
+        stmt.executeQuery("SELECT * FROM items WHERE id = '" + id + "'");
+    }
+
+    public void deMorganOrEarlyReturn(HttpServletRequest req, Statement stmt) throws Exception {
+        String host = req.getParameter("host");
+        Set<String> allowed = Set.of("api.prod.internal", "cdn.prod.internal");
+        if (!allowed.contains(host) || !host.matches("^(api\\.prod\\.internal)$")) {
+            return;
+        }
+        stmt.executeQuery("SELECT * FROM hosts WHERE name = '" + host + "'");
+    }
+}
+"#;
+        let mut java_files = vec![parse_and_lower(0, "GuardChecks.java", "java", java_src)];
+        let (_jl, jhits) = solve_linked_workspace(&mut java_files);
+        assert!(
+            jhits.is_empty(),
+            "Non-raw Java regex unescaping and De Morgan `||` early-return must clear SQLi; hits = {jhits:?}"
+        );
+
+        // 2. JS `new URL(String(data)).hostname` + De Morgan `||` + safe libxmljs/js-yaml
+        let js_src = r#"
+const libxmljs = require("libxmljs");
+const yaml = require("js-yaml");
+
+function handleUrlAndSafeParsers(req, res) {
+    const data = req.query.url;
+    const parsed = new URL(String(data));
+    if (parsed.protocol !== "https:" || parsed.hostname !== "api.example.com") {
+        return res.status(400).end();
+    }
+    fetch(data);
+
+    const payload = req.body.doc;
+    libxmljs.parseXml(payload);
+    yaml.load(payload, { schema: yaml.JSON_SCHEMA });
+}
+"#;
+        let mut js_files = vec![parse_and_lower(1, "handlers.js", "javascript", js_src)];
+        let (_jsl, jshits) = solve_linked_workspace(&mut js_files);
+        assert!(
+            jshits.is_empty(),
+            "JS `new URL(String(data))` + De Morgan `||` + safe libxmljs/js-yaml must have 0 hits; hits = {jshits:?}"
+        );
+
+        // 3. Go map allowlist (`!allowed[x]` and comma-ok `_, ok := allowed[x]`) + `validate.Var` + safe env
+        let go_src = r#"
+package main
+
+import (
+    "database/sql"
+    "net/http"
+    "os"
+)
+
+func safeGoHandlers(w http.ResponseWriter, r *http.Request, db *sql.DB, validate *Validator) {
+    name := r.URL.Query().Get("file")
+    allowed := map[string]bool{"config.json": true, "readme.md": true}
+    if !allowed[name] {
+        return
+    }
+    os.ReadFile(name)
+
+    name2 := r.URL.Query().Get("file2")
+    if _, ok := allowed[name2]; !ok {
+        return
+    }
+    os.ReadFile(name2)
+
+    id := r.URL.Query().Get("id")
+    if err := validate.Var(id, "alphanum"); err != nil {
+        return
+    }
+    db.Query("SELECT * FROM items WHERE id = '" + id + "'")
+
+    bindDn := os.Getenv("LDAP_BIND_DN")
+    db.Query("SELECT * FROM cfg WHERE dn = '" + bindDn + "'")
+}
+"#;
+        let mut go_files = vec![parse_and_lower(2, "safe.go", "go", go_src)];
+        let (_gl, ghits) = solve_linked_workspace(&mut go_files);
+        assert!(
+            ghits.is_empty(),
+            "Go map allowlist, comma-ok, validate.Var, and static config os.Getenv must have 0 hits; hits = {ghits:?}"
+        );
+
+        // 4. C `strcmp` allowlist, POSIX `regcomp`/`regexec`, safe `libxml2`, and C++ `std::getline(std::cin, s)`
+        let c_src = r#"
+void safe_c_guards(void) {
+    char *q = getenv("QUERY_STRING");
+    if (strcmp(q, "status") != 0) {
+        return;
+    }
+    system(q);
+
+    char *arg = getenv("HTTP_X_ARG");
+    regex_t re;
+    regcomp(&re, "^[a-zA-Z0-9\\-]+$", REG_EXTENDED);
+    if (regexec(&re, arg, 0, NULL, 0) != 0) {
+        return;
+    }
+    system(arg);
+
+    char *xml = getenv("QUERY_STRING");
+    xmlReadMemory(xml, 100, NULL, NULL, 0);
+}
+"#;
+        let mut c_files = vec![parse_and_lower(3, "guards.c", "c", c_src)];
+        let (_cl, chits) = solve_linked_workspace(&mut c_files);
+        assert!(
+            chits.is_empty(),
+            "C strcmp, regcomp/regexec with non-raw unescaping, and safe xmlReadMemory must have 0 hits; hits = {chits:?}"
+        );
+
+        let cpp_src = r#"
+void read_stdin_cmd() {
+    std::string line;
+    std::getline(std::cin, line);
+    system(line.c_str());
+}
+"#;
+        let mut cpp_files = vec![parse_and_lower(4, "stdin.cpp", "cpp", cpp_src)];
+        let (_cppl, cpphits) = solve_linked_workspace(&mut cpp_files);
+        assert!(
+            cpphits.iter().any(|(_, h)| h.rule_id == 2),
+            "C++ std::getline(std::cin, line) must taint line into system(); hits = {cpphits:?}"
+        );
+    }
+
+    #[test]
+    fn wave2a_rust_await_if_match_closure_filter_tuple_headers() {
+        let rust_src = r#"
+async fn vulnerable_handler(req_param: String, flag: bool, maybe_val: Option<String>) {
+    let chosen = if flag {
+        req_param.clone()
+    } else {
+        String::from("default")
+    };
+    let sql = format!("SELECT * FROM users WHERE name = '{}'", chosen);
+    sqlx::query(&sql).fetch_all(&pool).await;
+
+    let cmd_arg = match maybe_val {
+        Some(v) => v,
+        None => String::from("ok"),
+    };
+    Command::new("sh").arg("-c").arg(cmd_arg).output().await;
+
+    HttpResponse::build().insert_header((LOCATION, req_param.clone()));
+}
+
+async fn safe_filtered_handler(req_param: String) {
+    let clean: String = req_param.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let sql = format!("SELECT * FROM users WHERE id = '{}'", clean);
+    sqlx::query(&sql).fetch_all(&pool).await;
+}
+"#;
+        let mut files = vec![parse_and_lower(0, "handler.rs", "rust", rust_src)];
+        let (_linked, hits) = solve_linked_workspace(&mut files);
+
+        let vuln_fn = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "vulnerable_handler")
+            .expect("vulnerable_handler");
+        let safe_fn = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "safe_filtered_handler")
+            .expect("safe_filtered_handler");
+
+        assert!(
+            hits.iter()
+                .any(|(gid, h)| *gid == vuln_fn.func_id && h.rule_id == 1),
+            "Rust `if` value expr + `.await` must fire SQLi; hits = {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(gid, h)| *gid == vuln_fn.func_id && h.rule_id == 2),
+            "Rust `match` value expr + `Command::new(\"sh\").arg(\"-c\").arg(...).output().await` must fire CMDi; hits = {hits:?}\nblocks = {:?}\ninsts = {:?}",
+            vuln_fn.blocks,
+            vuln_fn.insts
+        );
+        assert!(
+            hits.iter()
+                .any(|(gid, h)| *gid == vuln_fn.func_id && h.rule_id == 11),
+            "Rust `HttpResponse::build().insert_header((LOCATION, x))` must fire Open Redirect (rule 11); hits = {hits:?}, insts = {:?}",
+            vuln_fn.insts
+        );
+        assert!(
+            !hits
+                .iter()
+                .any(|(gid, h)| *gid == safe_fn.func_id && h.rule_id == 1),
+            "Rust `.chars().filter(|c| c.is_alphanumeric()).collect::<String>()` must suppress SQLi; hits = {hits:?}"
+        );
+    }
+
+    #[test]
+    fn wave2a_bash_printf_append_while_read_sinks_and_extended_test_guards() {
+        // 1. Vulnerable Bash script exercising printf -v, +=, while read <<<, cat /dev/stdin, sqlite3, curl, exec /dev/tcp
+        let bash_vuln = r#"
+#!/usr/bin/env bash
+printf -v query "SELECT * FROM items WHERE name='%s'" "$1"
+sqlite3 app.db "$query"
+
+url="https://example.com/"
+url+="$2"
+curl -s "$url"
+
+while IFS= read -r line; do
+    curl "$line"
+done <<< "$QUERY_STRING"
+
+raw=$(cat /dev/stdin)
+cat "$raw"
+
+host="$3"
+exec 3<>"/dev/tcp/$host/80"
+"#;
+        let mut vfiles = vec![parse_and_lower(0, "vuln.sh", "bash", bash_vuln)];
+        let (_vl, vhits) = solve_linked_workspace(&mut vfiles);
+        let top_fn = &vfiles[0].functions[0];
+
+        assert!(
+            vhits.iter().any(|(_, h)| h.rule_id == 1),
+            "Bash `printf -v` + `sqlite3` must fire SQLi; hits = {vhits:?}"
+        );
+        assert!(
+            top_fn
+                .sink_templates
+                .iter()
+                .any(|t| t.secondary_lang == "sql" && t.template.contains("SELECT * FROM items")),
+            "Bash `printf -v` + `sqlite3` must record SQL template; templates = {:?}",
+            top_fn.sink_templates
+        );
+        let ssrf_count = vhits.iter().filter(|(_, h)| h.rule_id == 5).count();
+        assert!(
+            ssrf_count >= 3,
+            "Bash `+=`+curl, `while read <<< $QUERY_STRING`+curl, and `exec 3<>/dev/tcp/$host/80` must fire >=3 SSRF hits; got {ssrf_count}, hits = {vhits:?}"
+        );
+        assert!(
+            vhits.iter().any(|(_, h)| h.rule_id == 4),
+            "Bash `raw=$(cat /dev/stdin); cat \"$raw\"` must fire Path Traversal; hits = {vhits:?}"
+        );
+
+        // 2. Guarded Bash script with `[[ ! "$x" =~ $re ]]; then exit 1; fi`
+        let bash_safe = r#"
+#!/usr/bin/env bash
+x="$1"
+re='^[a-zA-Z0-9_-]+$'
+if [[ ! "$x" =~ $re ]]; then
+    exit 1
+fi
+sqlite3 app.db "SELECT * FROM items WHERE id='$x'"
+"#;
+        let mut sfiles = vec![parse_and_lower(1, "safe.sh", "bash", bash_safe)];
+        let (_sl, shits) = solve_linked_workspace(&mut sfiles);
+        assert!(
+            shits.is_empty(),
+            "Bash `[[ ! \"$x\" =~ $re ]]` + `exit 1` must clear SQLi; hits = {shits:?}"
+        );
+    }
+
+    #[test]
+    fn wave2a_sound_by_default_receiver_chain_and_linker_override() {
+        let py_src = r#"
+class SafeHelper:
+    def clean_step(self):
+        return "hardcoded_safe"
+
+@app.get("/chain")
+def chain_handler(user_input):
+    # Unresolved external receiver chain must conservatively propagate taint
+    transformed = user_input.custom_normalize().custom_wrap()
+    cursor.execute("SELECT * FROM t WHERE k='" + transformed + "'")
+
+@app.get("/predicates")
+def predicate_handler(user_input):
+    # Boolean predicate / numeric reducer must NOT propagate receiver taint
+    flag = user_input.is_valid_token()
+    n = user_input.byte_len()
+    cursor.execute("SELECT * FROM t WHERE f=" + flag + " AND n=" + n)
+
+@app.get("/linked")
+def linked_handler(user_input):
+    # Internal workspace method returning a clean constant overrides speculative OP_COPY
+    h = SafeHelper()
+    out = h.clean_step()
+    cursor.execute("SELECT * FROM t WHERE k='" + out + "'")
+"#;
+        let mut files = vec![parse_and_lower(0, "chains.py", "python", py_src)];
+        let (_linked, hits) = solve_linked_workspace(&mut files);
+
+        let chain_fn = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "chain_handler")
+            .expect("chain_handler");
+        let pred_fn = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "predicate_handler")
+            .expect("predicate_handler");
+        let linked_fn = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "linked_handler")
+            .expect("linked_handler");
+
+        assert!(
+            hits.iter()
+                .any(|(gid, h)| *gid == chain_fn.func_id && h.rule_id == 1),
+            "Unresolved receiver chain `user_input.custom_normalize().custom_wrap()` must propagate taint to SQLi; hits = {hits:?}"
+        );
+        assert!(
+            !hits
+                .iter()
+                .any(|(gid, h)| *gid == pred_fn.func_id && h.rule_id == 1),
+            "Boolean predicate / numeric reducer calls must NOT propagate receiver taint; hits = {hits:?}"
+        );
+        assert!(
+            !hits
+                .iter()
+                .any(|(gid, h)| *gid == linked_fn.func_id && h.rule_id == 1),
+            "Internally resolved SafeHelper.clean_step() must override speculative OP_COPY and stay clean; hits = {hits:?}"
+        );
+    }
+
+    #[test]
+    fn wave2b_c_null_deref_uaf_double_free_and_cpp_delete_lambda() {
+        let c_src = r#"
+#include <stdlib.h>
+#include <stdio.h>
+
+struct Item { int val; };
+
+void release_ptr(char *ptr) {
+    free(ptr);
+}
+
+void null_deref_vuln(void) {
+    int *p = malloc(sizeof(int));
+    *p = 42;
+    struct Item *it = malloc(sizeof(struct Item));
+    it->val = 7;
+}
+
+void null_deref_safe(void) {
+    int *p = malloc(sizeof(int));
+    if (p == NULL) {
+        return;
+    }
+    *p = 42;
+    free(p);
+    p = NULL;
+    free(p);
+
+    int x = 10;
+    int *q = &x;
+    *q = 20;
+
+    char stack_buf[8];
+    stack_buf[0] = 'a';
+
+    char *p2 = malloc(8);
+    if (!p2) {
+        return;
+    }
+    p2[0] = 'b';
+    free(p2);
+}
+
+void uaf_printf_vuln(void) {
+    char *s = malloc(16);
+    if (s == NULL) {
+        return;
+    }
+    free(s);
+    printf("%s", s);
+}
+
+void interproc_uaf_vuln(void) {
+    char *buf = malloc(16);
+    if (buf == NULL) {
+        return;
+    }
+    release_ptr(buf);
+    *buf = 'z';
+}
+
+void interproc_double_free_vuln(void) {
+    char *buf = malloc(16);
+    if (buf == NULL) {
+        return;
+    }
+    release_ptr(buf);
+    free(buf);
+}
+"#;
+        let mut c_files = vec![parse_and_lower(0, "mem.c", "c", c_src)];
+        let (_cl, c_hits) = solve_linked_workspace(&mut c_files);
+
+        let fn_null_v = c_files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "null_deref_vuln")
+            .expect("null_deref_vuln");
+        let fn_null_s = c_files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "null_deref_safe")
+            .expect("null_deref_safe");
+        let fn_uaf = c_files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "interproc_uaf_vuln")
+            .expect("interproc_uaf_vuln");
+        let fn_df = c_files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "interproc_double_free_vuln")
+            .expect("interproc_double_free_vuln");
+        let fn_uaf_printf = c_files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "uaf_printf_vuln")
+            .expect("uaf_printf_vuln");
+
+        let null_hits = c_hits
+            .iter()
+            .filter(|(gid, h)| *gid == fn_null_v.func_id && h.rule_id == 22)
+            .count();
+        assert!(
+            null_hits >= 2,
+            "C malloc + `*p = 42` and `it->val = 7` must fire >=2 CWE-476 null-deref hits; got {null_hits}, hits = {c_hits:?}"
+        );
+        assert!(
+            !c_hits.iter().any(|(gid, _)| *gid == fn_null_s.func_id),
+            "Guarded null check, `free(p); p = NULL; free(p)`, `&x`, and stack array must produce 0 hits; hits = {c_hits:?}"
+        );
+        assert!(
+            c_hits
+                .iter()
+                .any(|(gid, h)| *gid == fn_uaf.func_id && h.rule_id == 23),
+            "Inter-procedural `release_ptr(buf)` + `*buf = 'z'` must fire CWE-416 UAF (rule 23); hits = {c_hits:?}"
+        );
+        assert!(
+            c_hits
+                .iter()
+                .any(|(gid, h)| *gid == fn_df.func_id && h.rule_id == 24),
+            "Inter-procedural `release_ptr(buf)` + `free(buf)` must fire CWE-415 Double-Free (rule 24); hits = {c_hits:?}"
+        );
+        assert!(
+            c_hits
+                .iter()
+                .any(|(gid, h)| *gid == fn_uaf_printf.func_id && h.rule_id == 23),
+            "Passing freed pointer `s` to `printf(\"%s\", s)` must fire CWE-416 UAF (rule 23); hits = {c_hits:?}"
+        );
+
+        let cpp_src = r#"
+#include <cstdlib>
+
+void cpp_delete_and_lambda(int argc, char **argv) {
+    int *p = new int(5);
+    delete p;
+    *p = 9;
+
+    char *cmd = getenv("QUERY_STRING");
+    auto runner = [&]() {
+        system(cmd);
+    };
+    runner();
+}
+"#;
+        let mut cpp_files = vec![parse_and_lower(1, "mem.cpp", "cpp", cpp_src)];
+        let (_cppl, cpp_hits) = solve_linked_workspace(&mut cpp_files);
+        assert!(
+            cpp_hits.iter().any(|(_, h)| h.rule_id == 23),
+            "C++ `delete p; *p = 9;` must fire CWE-416 UAF (rule 23); hits = {cpp_hits:?}"
+        );
+        assert!(
+            cpp_hits.iter().any(|(_, h)| h.rule_id == 2),
+            "C++ lambda capturing tainted `cmd` into `system(cmd)` must fire CMDi (rule 2); hits = {cpp_hits:?}"
+        );
+    }
+
+    #[test]
+    fn wave2b_c_format_string_buffer_overflow_oob_loop_and_div_by_zero() {
+        let c_src = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+void fmt_and_overflow_vuln(int argc, char **argv) {
+    printf(argv[1]);
+
+    char buf[16];
+    gets(buf);
+    scanf("%s", buf);
+    strcpy(buf, argv[1]);
+
+    int arr[5];
+    for (int i = 0; i <= 5; i++) {
+        arr[i] = i;
+    }
+    int sum = 0;
+    for (int j = 0; j <= 5; j++) {
+        sum += arr[j];
+    }
+
+    int a = atoi("-42");
+    int b = 22;
+    int denom = a + 20 + b;
+    int res = 17 / denom;
+}
+
+void fmt_and_overflow_safe(int argc, char **argv, int flag) {
+    printf("%s", argv[1]);
+    const char *fmt = flag ? "%d" : "%u";
+    printf(fmt, argc);
+
+    char buf[16];
+    scanf("%15s", buf);
+    if (strlen(argv[1]) >= sizeof(buf)) {
+        return;
+    }
+    strcpy(buf, argv[1]);
+
+    int n = atoi(argv[1]);
+    if (n < 0 || n > sizeof(buf)) {
+        return;
+    }
+    memcpy(buf, argv[1], n);
+
+    int arr[5];
+    for (int i = 0; i < 5; i++) {
+        arr[i] = i;
+    }
+
+    int a = atoi("-42");
+    int safe_res = 17 / (a + 20 + 23);
+}
+"#;
+        let mut files = vec![parse_and_lower(0, "checks.c", "c", c_src)];
+        let (_linked, hits) = solve_linked_workspace(&mut files);
+
+        let fn_v = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "fmt_and_overflow_vuln")
+            .expect("fmt_and_overflow_vuln");
+        let fn_s = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "fmt_and_overflow_safe")
+            .expect("fmt_and_overflow_safe");
+
+        assert!(
+            hits.iter()
+                .any(|(gid, h)| *gid == fn_v.func_id && h.rule_id == 25),
+            "C `printf(argv[1])` must fire CWE-134 Format String (rule 25); hits = {hits:?}"
+        );
+        let bof_count = hits
+            .iter()
+            .filter(|(gid, h)| *gid == fn_v.func_id && h.rule_id == 26)
+            .count();
+        assert!(
+            bof_count >= 4,
+            "C `gets`, `scanf(\"%s\")`, `strcpy(buf, argv[1])`, and `for (i <= 5) arr[i] = i` must fire >=4 rule 26 hits; got {bof_count}, hits = {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(gid, h)| *gid == fn_v.func_id && h.rule_id == 27),
+            "C `for (j <= 5) sum += arr[j]` must fire CWE-125 OOB Read (rule 27); hits = {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(gid, h)| *gid == fn_v.func_id && h.rule_id == 28),
+            "C `atoi(\"-42\") + 20 + 22` division must fold to 0 and fire CWE-369 Div-by-Zero (rule 28); hits = {hits:?}"
+        );
+        assert!(
+            !hits.iter().any(|(gid, _)| *gid == fn_s.func_id),
+            "Safe printf, bounded scanf/strcpy/memcpy, `i < 5` loop, and nonzero division must have 0 hits; hits = {hits:?}"
+        );
+    }
+
+    #[test]
+    fn wave2b_kotlin_guards_trailing_lambda_xml_apply_argv_and_path_canon() {
+        let kt_src = r#"
+import java.io.File
+import java.sql.Connection
+import javax.xml.parsers.DocumentBuilderFactory
+
+class KotlinHandlers {
+    @GetMapping("/require-safe")
+    fun requireSafe(host: String) {
+        val hostRe = Regex("^[a-zA-Z0-9-]+$")
+        require(hostRe.matches(host))
+        Runtime.getRuntime().exec(arrayOf("/bin/sh", "-c", "ping $host"))
+    }
+
+    @GetMapping("/use-sqli")
+    fun useSqli(conn: Connection, q: String) {
+        conn.createStatement().use { st ->
+            st.executeQuery("SELECT * FROM items WHERE name = '$q'")
+        }
+    }
+
+    @GetMapping("/xxe-safe")
+    fun xxeSafe(xml: String) {
+        val dbf = DocumentBuilderFactory.newInstance().apply {
+            setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+        }
+        dbf.newDocumentBuilder().parse(xml)
+    }
+
+    @GetMapping("/xxe-vuln")
+    fun xxeVuln(xml: String) {
+        val dbf = DocumentBuilderFactory.newInstance()
+        dbf.newDocumentBuilder().parse(xml)
+    }
+
+    @GetMapping("/argv-vuln")
+    fun argvVuln(host: String) {
+        Runtime.getRuntime().exec(arrayOf("/bin/sh", "-c", "ping $host"))
+    }
+
+    @GetMapping("/argv-safe")
+    fun argvSafe(host: String) {
+        Runtime.getRuntime().exec(arrayOf("/bin/echo", host))
+    }
+
+    @GetMapping("/path-safe")
+    fun pathSafe(userPath: String) {
+        val baseDir = File("/var/app/uploads")
+        val candidate = File(baseDir, userPath).canonicalFile
+        if (!candidate.path.startsWith(baseDir.canonicalPath)) {
+            return@pathSafe
+        }
+        candidate.readText()
+    }
+
+    @GetMapping("/path-vuln")
+    fun pathVuln(userPath: String) {
+        val baseDir = File("/var/app/uploads")
+        val candidate = File(baseDir, userPath).canonicalFile
+        candidate.readText()
+    }
+}
+"#;
+        let mut files = vec![parse_and_lower(0, "KotlinHandlers.kt", "kotlin", kt_src)];
+        let (_linked, hits) = solve_linked_workspace(&mut files);
+
+        let by_name = |name: &str| {
+            files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("missing fn {name}"))
+                .func_id
+        };
+
+        assert!(
+            !hits.iter().any(|(gid, _)| *gid == by_name("requireSafe")),
+            "Kotlin `require(hostRe.matches(host))` must clear CMDi; hits = {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(gid, h)| *gid == by_name("useSqli") && h.rule_id == 1),
+            "Kotlin `conn.createStatement().use {{ st -> st.executeQuery(...) }}` must fire SQLi (rule 1); hits = {hits:?}"
+        );
+        assert!(
+            !hits.iter().any(|(gid, _)| *gid == by_name("xxeSafe")),
+            "Kotlin `DocumentBuilderFactory.newInstance().apply {{ setFeature(...) }}` must clear TS_XML_UNSAFE; hits = {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(gid, h)| *gid == by_name("xxeVuln") && h.rule_id == 7),
+            "Kotlin unhardened `DocumentBuilderFactory.newInstance()` must fire XXE (rule 7); hits = {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(gid, h)| *gid == by_name("argvVuln") && h.rule_id == 2),
+            "Kotlin `Runtime.getRuntime().exec(arrayOf(\"/bin/sh\", \"-c\", ...))` must fire CMDi (rule 2); hits = {hits:?}"
+        );
+        assert!(
+            !hits.iter().any(|(gid, _)| *gid == by_name("argvSafe")),
+            "Kotlin `Runtime.getRuntime().exec(arrayOf(\"/bin/echo\", host))` must be suppressed; hits = {hits:?}"
+        );
+        assert!(
+            !hits.iter().any(|(gid, _)| *gid == by_name("pathSafe")),
+            "Kotlin `File(baseDir, userPath).canonicalFile` + `startsWith` guard + `return@label` must have 0 hits; hits = {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(gid, h)| *gid == by_name("pathVuln") && h.rule_id == 4),
+            "Kotlin unguarded `File(baseDir, userPath).canonicalFile.readText()` must fire Path Traversal (rule 4); hits = {hits:?}"
+        );
+    }
+
+    #[test]
+    fn wave2b_swift_guard_let_sqlkit_process_and_ruby_uri_validator() {
+        let swift_src = r#"
+import Foundation
+
+func ssrfSafe(req: Request) async throws {
+    let rawUrl = req.query["url"]
+    let allowed = ["api.example.com", "cdn.example.com"]
+    guard let url = URL(string: rawUrl), let host = url.host, allowed.contains(host) else {
+        throw Abort(.badRequest)
+    }
+    let (data, _) = try await URLSession.shared.data(from: url)
+}
+
+func ssrfVuln(req: Request) async throws {
+    let rawUrl = req.query["url"]
+    guard let url = URL(string: rawUrl) else {
+        throw Abort(.badRequest)
+    }
+    let (data, _) = try await URLSession.shared.data(from: url)
+}
+
+func pathGuardSafe(req: Request) throws {
+    let name = req.query["file"]
+    let base = "/var/app/uploads"
+    let candidate = URL(fileURLWithPath: base).appendingPathComponent(name).standardizedFileURL
+    guard candidate.path.hasPrefix(base) else {
+        throw Abort(.forbidden)
+    }
+    let _ = try Data(contentsOf: candidate)
+}
+
+func sqlkitSafe(req: Request, sql: SQLDatabase) async throws {
+    let email = req.query["email"]
+    let _ = try await sql.raw("SELECT * FROM users WHERE email = \(bind: email)").all()
+}
+
+func sqlkitVuln(req: Request, sql: SQLDatabase) async throws {
+    let email = req.query["email"]
+    let _ = try await sql.raw("SELECT * FROM users WHERE email = '\(unsafeRaw: email)'").all()
+}
+
+func processNonShellSafe(req: Request) throws {
+    let size = req.query["size"]
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/sips")
+    proc.arguments = ["-Z", size, "/tmp/img.png"]
+    try proc.run()
+}
+
+func processShellVuln(req: Request) throws {
+    let target = req.query["target"]
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+    proc.arguments = ["-c", "ls \(target)"]
+    try proc.run()
+}
+
+func regexGuardSafe(req: Request, sql: SQLDatabase) async throws {
+    let slug = req.query["slug"]
+    guard slug.range(of: "^[a-zA-Z0-9_-]+$", options: .regularExpression) != nil else {
+        throw Abort(.badRequest)
+    }
+    let _ = try await sql.raw("SELECT * FROM posts WHERE slug = '\(unsafeRaw: slug)'").all()
+}
+"#;
+        let mut s_files = vec![parse_and_lower(0, "Handlers.swift", "swift", swift_src)];
+        let (_sl, s_hits) = solve_linked_workspace(&mut s_files);
+
+        let s_by_name = |name: &str| {
+            s_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("missing swift fn {name}"))
+                .func_id
+        };
+
+        assert!(
+            !s_hits.iter().any(|(gid, _)| *gid == s_by_name("ssrfSafe")),
+            "Swift `guard let url = URL(string: rawUrl), let host = url.host, allowed.contains(host)` must clear SSRF; hits = {s_hits:?}"
+        );
+        assert!(
+            s_hits
+                .iter()
+                .any(|(gid, h)| *gid == s_by_name("ssrfVuln") && h.rule_id == 5),
+            "Swift unguarded `guard let url = URL(string: rawUrl)` -> `URLSession.shared.data(from: url)` must fire SSRF (rule 5); hits = {s_hits:?}"
+        );
+        assert!(
+            !s_hits
+                .iter()
+                .any(|(gid, _)| *gid == s_by_name("pathGuardSafe")),
+            "Swift `guard candidate.path.hasPrefix(base)` must clear Path Traversal; hits = {s_hits:?}"
+        );
+        assert!(
+            !s_hits
+                .iter()
+                .any(|(gid, _)| *gid == s_by_name("sqlkitSafe")),
+            "Swift SQLKit `\\(bind: email)` must be clean (0 SQLi hits); hits = {s_hits:?}"
+        );
+        assert!(
+            s_hits
+                .iter()
+                .any(|(gid, h)| *gid == s_by_name("sqlkitVuln") && h.rule_id == 1),
+            "Swift SQLKit `\\(unsafeRaw: email)` must fire SQLi (rule 1); hits = {s_hits:?}"
+        );
+        assert!(
+            !s_hits
+                .iter()
+                .any(|(gid, _)| *gid == s_by_name("processNonShellSafe")),
+            "Swift `Process()` with non-shell `/usr/bin/sips` must NOT fire CMDi; hits = {s_hits:?}"
+        );
+        assert!(
+            s_hits
+                .iter()
+                .any(|(gid, h)| *gid == s_by_name("processShellVuln") && h.rule_id == 2),
+            "Swift `Process()` with `/bin/sh -c` must fire CMDi (rule 2); hits = {s_hits:?}"
+        );
+        assert!(
+            !s_hits
+                .iter()
+                .any(|(gid, _)| *gid == s_by_name("regexGuardSafe")),
+            "Swift `guard slug.range(of: \"^[a-zA-Z0-9_-]+$\", options: .regularExpression) != nil` must clear SQLi; hits = {s_hits:?}"
+        );
+
+        let ruby_src = r#"
+get '/fetch' do
+  data = params["url"]
+  uri = URI.parse(data)
+  host = uri.host
+  unless host =~ /\A(api\.example\.com|cdn\.example\.com)\z/
+    halt 400
+  end
+  Net::HTTP.get(uri)
+end
+
+get '/validated' do
+  data = params["q"]
+  validator = QueryValidator.new
+  validator.field = data
+  unless validator.valid?
+    halt 400
+  end
+  system(data)
+end
+"#;
+        let mut r_files = vec![parse_and_lower(1, "app.rb", "ruby", ruby_src)];
+        let (_rl, r_hits) = solve_linked_workspace(&mut r_files);
+        assert!(
+            r_hits.is_empty(),
+            "Ruby `URI.parse(data).host =~ /\\A...\\z/` and `validator.field = data; unless validator.valid?` must clear SSRF/CMDi; hits = {r_hits:?}"
+        );
+    }
+
+    #[test]
+    fn wave3_same_file_inline_new_class_linking_no_cross_file_ambiguity() {
+        let file_a = r#"
+package com.app.web;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+import java.sql.Statement;
+
+public class AlphaHandler {
+    public void doPost(HttpServletRequest request, HttpServletResponse response, Statement stmt) throws Exception {
+        String param = request.getParameter("q");
+        String bar = new Helper().transform(request, param);
+        stmt.executeQuery("SELECT * FROM items WHERE name = '" + bar + "'");
+    }
+
+    private class Helper {
+        public String transform(HttpServletRequest req, String s) {
+            return s;
+        }
+    }
+}
+"#;
+        let file_b = r#"
+package com.app.web;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+import java.sql.Statement;
+
+public class BetaHandler {
+    public void doPost(HttpServletRequest request, HttpServletResponse response, Statement stmt) throws Exception {
+        String param = request.getParameter("q");
+        String bar = new Helper().transform(request, param);
+        stmt.executeQuery("SELECT * FROM items WHERE name = '" + bar + "'");
+    }
+
+    private class Helper {
+        public String transform(HttpServletRequest req, String s) {
+            return "static_safe_value";
+        }
+    }
+}
+"#;
+        let mut files = vec![
+            parse_and_lower(0, "com/app/web/AlphaHandler.java", "java", file_a),
+            parse_and_lower(1, "com/app/web/BetaHandler.java", "java", file_b),
+        ];
+        let (linked, hits) = solve_linked_workspace(&mut files);
+
+        let a_post = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "doPost")
+            .unwrap()
+            .func_id;
+        let a_helper = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "transform" && f.class_name.as_deref() == Some("Helper"))
+            .unwrap()
+            .func_id;
+        let b_post = files[1]
+            .functions
+            .iter()
+            .find(|f| f.name == "doPost")
+            .unwrap()
+            .func_id;
+        let b_helper = files[1]
+            .functions
+            .iter()
+            .find(|f| f.name == "transform" && f.class_name.as_deref() == Some("Helper"))
+            .unwrap()
+            .func_id;
+
+        assert!(
+            linked
+                .summary_edges
+                .iter()
+                .any(|e| e.caller_idx == a_post && e.callee_idx == a_helper),
+            "AlphaHandler.doPost must link to AlphaHandler's own Helper.transform; edges = {:?}",
+            linked.summary_edges
+        );
+        assert!(
+            linked
+                .summary_edges
+                .iter()
+                .any(|e| e.caller_idx == b_post && e.callee_idx == b_helper),
+            "BetaHandler.doPost must link to BetaHandler's own Helper.transform; edges = {:?}",
+            linked.summary_edges
+        );
+        assert!(
+            !linked
+                .summary_edges
+                .iter()
+                .any(|e| e.caller_idx == a_post && e.callee_idx == b_helper),
+            "AlphaHandler must NEVER link cross-file to BetaHandler's Helper.transform"
+        );
+        assert!(
+            hits.iter().any(|(gid, h)| *gid == a_post && h.rule_id == 1),
+            "AlphaHandler must fire SQLi (rule 1) through new Helper().transform; hits = {hits:?}"
+        );
+        assert!(
+            !hits.iter().any(|(gid, _)| *gid == b_post),
+            "BetaHandler (returning static_safe_value) must have 0 hits; hits = {hits:?}"
+        );
+    }
+
+    #[test]
+    fn wave3_desanitizing_decoders_restore_exact_taint_and_keep_constants_clean() {
+        let java_src = r#"
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+import java.net.URLEncoder;
+import java.net.URLDecoder;
+import org.apache.commons.codec.binary.Base64;
+
+public class CodecHandlers {
+    public void doPost(HttpServletRequest request, HttpServletResponse response) throws Exception {
+        String param = request.getParameter("p");
+        String b64 = new String(Base64.encodeBase64(param.getBytes()));
+        String decoded = new String(Base64.decodeBase64(b64.getBytes()));
+        response.getWriter().println(decoded);
+    }
+
+    public void doGet(HttpServletRequest request, HttpServletResponse response) throws Exception {
+        String param = request.getParameter("p");
+        String viaHelper = new Helper().roundtrip(request, param);
+        response.getWriter().println(viaHelper);
+    }
+
+    public void doPut(HttpServletRequest request, HttpServletResponse response) throws Exception {
+        String clean = new String(Base64.decodeBase64(Base64.encodeBase64("safe_lit".getBytes())));
+        response.getWriter().println(clean);
+    }
+
+    public void doDelete(HttpServletRequest request, HttpServletResponse response) throws Exception {
+        String param = request.getParameter("p");
+        String enc = URLEncoder.encode(param, "UTF-8");
+        String dec = URLDecoder.decode(enc, "UTF-8");
+        response.getWriter().println(dec);
+    }
+
+    private class Helper {
+        public String roundtrip(HttpServletRequest req, String s) {
+            byte[] enc = Base64.encodeBase64(s.getBytes());
+            return new String(Base64.decodeBase64(enc));
+        }
+    }
+}
+"#;
+        let mut jfiles = vec![parse_and_lower(0, "CodecHandlers.java", "java", java_src)];
+        let (_jl, jhits) = solve_linked_workspace(&mut jfiles);
+        let j_by = |name: &str| {
+            jfiles[0]
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap()
+                .func_id
+        };
+        assert!(
+            jhits
+                .iter()
+                .any(|(gid, h)| *gid == j_by("doPost") && h.rule_id == 3),
+            "Base64.decodeBase64(Base64.encodeBase64(param)) must restore XSS taint; hits = {jhits:?}"
+        );
+        assert!(
+            jhits
+                .iter()
+                .any(|(gid, h)| *gid == j_by("doGet") && h.rule_id == 3),
+            "Helper Base64 roundtrip must preserve param_tag_bit and fire XSS; hits = {jhits:?}"
+        );
+        assert!(
+            !jhits.iter().any(|(gid, _)| *gid == j_by("doPut")),
+            "Decoding a hardcoded clean constant must produce 0 hits; hits = {jhits:?}"
+        );
+        assert!(
+            jhits
+                .iter()
+                .any(|(gid, h)| *gid == j_by("doDelete") && h.rule_id == 3),
+            "URLDecoder.decode(URLEncoder.encode(param)) must restore XSS taint; hits = {jhits:?}"
+        );
+
+        let py_src = r#"
+import html
+
+@app.route("/unescape")
+def unescape_vuln(raw):
+    escaped = html.escape(raw)
+    unescaped = html.unescape(escaped)
+    return make_response(unescaped)
+
+@app.route("/escaped_only")
+def escaped_safe(raw):
+    escaped = html.escape(raw)
+    return make_response(escaped)
+"#;
+        let mut pfiles = vec![parse_and_lower(1, "codec.py", "python", py_src)];
+        let (_pl, phits) = solve_linked_workspace(&mut pfiles);
+        let p_by = |name: &str| {
+            pfiles[0]
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap()
+                .func_id
+        };
+        assert!(
+            phits
+                .iter()
+                .any(|(gid, h)| *gid == p_by("unescape_vuln") && h.rule_id == 3),
+            "html.unescape(html.escape(raw)) must fire XSS; hits = {phits:?}"
+        );
+        assert!(
+            !phits.iter().any(|(gid, _)| *gid == p_by("escaped_safe")),
+            "html.escape(raw) alone must stay clean; hits = {phits:?}"
+        );
+    }
+
+    #[test]
+    fn wave3_java_query_string_exec_env_format_properties_collections_and_file() {
+        let java_src = r#"
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+import java.io.File;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Properties;
+
+public class JavaFeatures {
+    private static final String BASE_DIR = "/var/app/data";
+
+    public void doPost(HttpServletRequest request, HttpServletResponse response) throws Exception {
+        String qs = request.getQueryString();
+        String sub = qs.substring(qs.indexOf("=") + 1);
+        StringBuilder sb = new StringBuilder("prefix_");
+        sb.append(sub);
+        String built = sb.toString();
+
+        // 1. Runtime.exec with tainted envp
+        String[] args = { "echo", "hello" };
+        String[] argsEnv = { "FOO=" + built };
+        Runtime.getRuntime().exec(args, argsEnv);
+
+        // 2. PrintWriter.format with Locale + Object[]
+        Object[] obj = { "a", built };
+        response.getWriter().format(Locale.US, "Formatted: %1$s %2$s", obj);
+
+        // 3. java.util.Properties key-sensitive taint
+        Properties props = new Properties();
+        props.setProperty("taintedKey", built);
+        props.setProperty("safeKey", "clean.txt");
+        String pBad = props.getProperty("taintedKey");
+
+        // 4. new File(dir, tainted) followed by exists() (not chained with canonicalFile)
+        File target = new File(BASE_DIR, pBad);
+        if (target.exists()) {
+            response.getWriter().println("ok");
+        }
+    }
+
+    public void doGet(HttpServletRequest request, HttpServletResponse response) throws Exception {
+        String param = request.getParameter("k");
+        // Safe Runtime.exec (1-arg non-shell argv) + safe Properties key + guarded canonicalFile
+        Runtime.getRuntime().exec(new String[]{"/bin/echo", param});
+        Properties props = new Properties();
+        props.setProperty("taintedKey", param);
+        props.setProperty("safeKey", "clean.txt");
+        String pSafe = props.getProperty("safeKey");
+        response.getWriter().println(pSafe);
+
+        File canon = new File(BASE_DIR, param).getCanonicalFile();
+        if (!canon.getPath().startsWith(BASE_DIR)) {
+            return;
+        }
+        new java.io.FileInputStream(canon);
+    }
+
+    public void doPut(HttpServletRequest request, HttpServletResponse response) throws Exception {
+        String param = request.getParameter("v");
+        String fromList = new Helper().viaList(request, param);
+        String fromMap = new Helper().viaMap(request, param);
+        response.getWriter().println(fromList);
+        response.getWriter().println(fromMap);
+    }
+
+    private class Helper {
+        public String viaList(HttpServletRequest req, String s) {
+            ArrayList<String> list = new ArrayList<>();
+            list.add("safe");
+            list.add(s);
+            return list.get(1);
+        }
+
+        public String viaMap(HttpServletRequest req, String s) {
+            HashMap<String, String> m = new HashMap<>();
+            m.put("k", s);
+            return m.get("k");
+        }
+    }
+}
+"#;
+        let mut files = vec![parse_and_lower(0, "JavaFeatures.java", "java", java_src)];
+        let (_linked, hits) = solve_linked_workspace(&mut files);
+        let by = |name: &str| {
+            files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap()
+                .func_id
+        };
+
+        assert!(
+            hits.iter()
+                .any(|(gid, h)| *gid == by("doPost") && h.rule_id == 2),
+            "Runtime.exec(args, argsEnv) with tainted envp must fire CMDi (rule 2); hits = {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(gid, h)| *gid == by("doPost") && h.rule_id == 3),
+            "PrintWriter.format(Locale.US, fmt, obj) must fire XSS (rule 3); hits = {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(gid, h)| *gid == by("doPost") && h.rule_id == 4),
+            "new File(BASE_DIR, tainted) + exists() must fire Path Traversal (rule 4); hits = {hits:?}"
+        );
+        assert!(
+            !hits.iter().any(|(gid, _)| *gid == by("doGet")),
+            "1-arg non-shell Runtime.exec, safe Properties key, and guarded canonicalFile must have 0 hits; hits = {hits:?}"
+        );
+        let put_xss: Vec<_> = hits
+            .iter()
+            .filter(|(gid, h)| *gid == by("doPut") && h.rule_id == 3)
+            .collect();
+        assert_eq!(
+            put_xss.len(),
+            2,
+            "ArrayList and HashMap inside helper methods must both propagate param_tag_bit taint to doPut; hits = {hits:?}"
+        );
+    }
+
+    #[test]
+    fn wave3_polyglot_python_php_go_rust_cpp_bash_general_fixes() {
+        // 1. Python: urllib.request.Request + '{}'.format(x) -> urlopen
+        let py_src = r#"
+import urllib.request
+
+@app.route("/fetch")
+def py_ssrf(target):
+    url = 'https://internal.local/{}'.format(target)
+    req = urllib.request.Request(url, headers={"User-Agent": "agent"})
+    return urllib.request.urlopen(req)
+"#;
+        let mut py_files = vec![parse_and_lower(0, "fetch.py", "python", py_src)];
+        let (_l, py_hits) = solve_linked_workspace(&mut py_files);
+        assert!(
+            py_hits.iter().any(|(_, h)| h.rule_id == 5),
+            "Python urllib.request.Request + format must fire SSRF (rule 5); hits = {py_hits:?}"
+        );
+
+        // 2. PHP: explode/implode + (string)/(int) casts + file_get_contents SSRF vs Path Traversal
+        let php_src = r#"<?php
+function php_vuln_casts_and_ssrf() {
+    $raw = $_GET['q'];
+    $parts = explode(",", $raw);
+    $joined = implode("-", $parts);
+    $strVal = (string)$joined;
+    $intVal = (int)$joined;
+    mysqli_query($conn, "SELECT * FROM t WHERE a = '" . $strVal . "'");
+    mysqli_query($conn, "SELECT * FROM t WHERE id = " . $intVal);
+    $url = "https://example.org/api?q=" . $strVal;
+    file_get_contents($url);
+    $filePath = "/var/data/" . $strVal;
+    file_get_contents($filePath);
+}
+"#;
+        let mut php_files = vec![parse_and_lower(1, "app.php", "php", php_src)];
+        let (_l, php_hits) = solve_linked_workspace(&mut php_files);
+        assert_eq!(
+            php_hits.iter().filter(|(_, h)| h.rule_id == 1).count(),
+            1,
+            "PHP (string) cast must fire SQLi while (int) cast must sanitize; hits = {php_hits:?}"
+        );
+        assert!(
+            php_hits.iter().any(|(_, h)| h.rule_id == 5),
+            "PHP file_get_contents($url) with https:// URL must fire SSRF (rule 5); hits = {php_hits:?}"
+        );
+        assert!(
+            php_hits.iter().any(|(_, h)| h.rule_id == 4),
+            "PHP file_get_contents($filePath) with path must fire Path Traversal (rule 4); hits = {php_hits:?}"
+        );
+
+        // 3. Go: func_literal closure + io.ReadAll(c.Request.Body)
+        let go_src = r#"
+package main
+
+import (
+    "io"
+    "strings"
+    "os/exec"
+    "github.com/gin-gonic/gin"
+)
+
+func handleBody(c *gin.Context) {
+    rawBytes, _ := io.ReadAll(c.Request.Body)
+    rawBody := string(rawBytes)
+    capture := func() string {
+        return strings.TrimSpace(rawBody)
+    }
+    data := capture()
+    exec.Command("sh", "-c", data).Run()
+}
+"#;
+        let mut go_files = vec![parse_and_lower(2, "handler.go", "go", go_src)];
+        let (_l, go_hits) = solve_linked_workspace(&mut go_files);
+        assert!(
+            go_hits.iter().any(|(_, h)| h.rule_id == 2),
+            "Go io.ReadAll(c.Request.Body) + func literal closure must fire CMDi (rule 2); hits = {go_hits:?}"
+        );
+
+        // 4. Rust: tuple destructuring `let (a, b) = (tainted, "safe");` + TcpStream::connect + Client::post
+        let rust_src = r#"
+use std::net::TcpStream;
+
+#[get("/proxy")]
+async fn rust_ssrf(target: Query<String>, client: reqwest::Client) {
+    let (bad_addr, safe_addr) = (target, "127.0.0.1:8080");
+    let _ = TcpStream::connect(bad_addr);
+    let _ = TcpStream::connect(safe_addr);
+    let _ = client.post(bad_addr).send().await;
+}
+"#;
+        let mut rs_files = vec![parse_and_lower(3, "proxy.rs", "rust", rust_src)];
+        let (_l, rs_hits) = solve_linked_workspace(&mut rs_files);
+        let rs_ssrf_count = rs_hits.iter().filter(|(_, h)| h.rule_id == 5).count();
+        assert_eq!(
+            rs_ssrf_count, 2,
+            "Rust tuple destructuring must fire SSRF on bad_addr (TcpStream::connect + client.post) and NOT on safe_addr; hits = {rs_hits:?}"
+        );
+
+        // 5. C++: std::fgets out-param + C++17 `if (std::FILE *_fp = std::fopen(...))`
+        let cpp_src = r#"
+#include <cstdio>
+#include <cstdlib>
+
+int main(int argc, char **argv) {
+    char buf[256];
+    if (std::FILE *_fp = std::fopen(argv[1], "r")) {
+        std::fgets(buf, sizeof(buf), _fp);
+        std::system(buf);
+    }
+    return 0;
+}
+"#;
+        let mut cpp_files = vec![parse_and_lower(4, "reader.cpp", "cpp", cpp_src)];
+        let (_l, cpp_hits) = solve_linked_workspace(&mut cpp_files);
+        assert!(
+            cpp_hits.iter().any(|(_, h)| h.rule_id == 4),
+            "C++ `if (std::FILE *_fp = std::fopen(argv[1], \"r\"))` must fire Path Traversal (rule 4); hits = {cpp_hits:?}"
+        );
+        assert!(
+            cpp_hits.iter().any(|(_, h)| h.rule_id == 2),
+            "C++ `std::fgets(buf, ...)` -> `std::system(buf)` must fire CMDi (rule 2); hits = {cpp_hits:?}"
+        );
+        assert!(
+            catalog::classify_out_param_call_with_args(
+                "cpp",
+                "std::fgets",
+                "fgets",
+                &["buf".to_string(), "64".to_string(), "fp".to_string()]
+            )
+            .is_some(),
+            "classify_out_param_call_with_args must strip leading std:: on std::fgets"
+        );
+        assert!(
+            catalog::classify_out_param_call_with_args(
+                "cpp",
+                "std::sscanf",
+                "sscanf",
+                &["src".to_string(), "\"%s\"".to_string(), "dst".to_string()]
+            )
+            .is_some(),
+            "classify_out_param_call_with_args must strip leading std:: on std::sscanf"
+        );
+
+        // 6. Bash: stdin filter pipeline + nested helper function `data=$(make_reader)`
+        let bash_vuln = r#"#!/usr/bin/env bash
+handle_req() {
+    local _captured
+    _captured=$(tr -d '\r' | grep '^url=' | cut -d= -f2)
+    make_reader() {
+        printf "%s" "$_captured" | sed 's/ //g'
+    }
+    local data
+    data=$(make_reader)
+    curl "$data"
+}
+"#;
+        let mut sh_vfiles = vec![parse_and_lower(5, "vuln_pipe.sh", "bash", bash_vuln)];
+        let (_l, sh_vhits) = solve_linked_workspace(&mut sh_vfiles);
+        assert!(
+            sh_vhits.iter().any(|(_, h)| h.rule_id == 5),
+            "Bash stdin pipeline + nested make_reader() helper must fire SSRF (rule 5); hits = {sh_vhits:?}"
+        );
+
+        let bash_safe = r#"#!/usr/bin/env bash
+handle_clean() {
+    local _captured="https://static.example.com/health"
+    local host
+    host=$(cat /etc/hostname)
+    make_reader() {
+        printf "%s" "$_captured"
+    }
+    local data
+    data=$(make_reader)
+    curl "$data"
+    echo "$host"
+}
+"#;
+        let mut sh_sfiles = vec![parse_and_lower(6, "safe_pipe.sh", "bash", bash_safe)];
+        let (_l, sh_shits) = solve_linked_workspace(&mut sh_sfiles);
+        assert!(
+            sh_shits.is_empty(),
+            "Bash clean constant through nested make_reader() and `cat /etc/hostname` must have 0 hits; hits = {sh_shits:?}"
         );
     }
 }

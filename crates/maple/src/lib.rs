@@ -422,7 +422,7 @@ pub fn builtin_rules() -> Vec<RuleMeta> {
     rules
 }
 
-/// Remediation guidance for built-in SAST rules (`rule_id = 1..=21`).
+/// Remediation guidance for built-in SAST rules (`rule_id = 1..=28`).
 pub const fn sast_remediation(rule_id: u32) -> &'static str {
     match rule_id {
         1 => "Use parameterized queries or prepared statements instead of string concatenation.",
@@ -482,6 +482,24 @@ pub const fn sast_remediation(rule_id: u32) -> &'static str {
         }
         22 => {
             "Check nullable or optional values for None/null before dereferencing or calling methods on them."
+        }
+        23 => {
+            "Do not dereference or access memory after it has been freed; nullify freed pointers and enforce clear ownership lifetimes."
+        }
+        24 => {
+            "Ensure each heap allocation is freed at most once and nullify pointers immediately after deallocation."
+        }
+        25 => {
+            "Use a constant format string literal (e.g. `printf(\"%s\", input)`) instead of passing untrusted data as the format argument."
+        }
+        26 => {
+            "Validate destination buffer sizes and use bounds-checked copy/write routines (such as `snprintf` or bounded slice copies)."
+        }
+        27 => {
+            "Validate array indices and slice lengths against the allocated buffer bounds before reading memory."
+        }
+        28 => {
+            "Validate that divisors are non-zero before executing integer division or modulo operations."
         }
         _ => {
             "Validate and sanitize untrusted input before passing it to security-sensitive operations."

@@ -536,6 +536,17 @@ fn resolve_call_site(
         {
             return Some(gid);
         }
+        // Inline object construction in same file (`new Test().method(...)`,
+        // `new com.foo.Helper(a, b).method(...)`, `new Inner<String>().method(...)`)
+        if let Some(cls_leaf) = extract_inline_new_class(r)
+            && let Some(&gid) = index.by_file_class_method.get(&(
+                file_idx,
+                cls_leaf.to_string(),
+                method.to_string(),
+            ))
+        {
+            return Some(gid);
+        }
         // Static / qualified class call in same file (`MyClass.helper()`)
         if let Some(&gid) =
             index
@@ -559,6 +570,17 @@ fn resolve_call_site(
                     .get(&(file_idx, rt.to_string(), method.to_string()))
         {
             return Some(gid);
+        }
+        // Same-file expression with a single unique non-generic function in this file
+        // (checked before falling out to noisy package/workspace-wide pools, while
+        // preserving explicitly imported module calls for Layer 2)
+        if !is_generic_method_name(method)
+            && !recv_matches_any_import(imports, r, recv_type)
+            && let Some(cands) = index.by_file_name.get(&(file_idx, method.to_string()))
+            && cands.len() == 1
+            && cands[0] != caller_gid
+        {
+            return Some(cands[0]);
         }
     } else {
         // Prefer same-file constructor `Class.Class` / `Class.__init__` / `Class.constructor` for `new Class(...)`
@@ -691,7 +713,8 @@ fn resolve_call_site(
                 return Some(filtered[0]);
             }
         }
-        let class_leaf = r.rsplit(['.', ':', '>']).next().unwrap_or(r);
+        let class_leaf = extract_inline_new_class(r)
+            .unwrap_or_else(|| r.rsplit(['.', ':', '>']).next().unwrap_or(r));
         if let Some(cands) = index.by_pkg_class_method.get(&(
             pkg_key.clone(),
             class_leaf.to_string(),
@@ -749,7 +772,8 @@ fn resolve_call_site(
                 return Some(same_lang[0]);
             }
         }
-        let class_leaf = r.rsplit(['.', ':', '>']).next().unwrap_or(r);
+        let class_leaf = extract_inline_new_class(r)
+            .unwrap_or_else(|| r.rsplit(['.', ':', '>']).next().unwrap_or(r));
         if let Some(cands) = index
             .by_class_method
             .get(&(class_leaf.to_string(), method.to_string()))
@@ -975,6 +999,47 @@ fn module_leaf(module_path: &str) -> &str {
         .unwrap_or(leaf)
 }
 
+/// Extracts the constructed class leaf name from an inline object construction receiver
+/// such as `"new Test()"`, `"new com.foo.Helper(a, b)"`, `"new Inner<String>()"`, or `"(new Foo())"`.
+fn extract_inline_new_class(recv: &str) -> Option<&str> {
+    let mut s = recv.trim();
+    while let Some(inner) = s.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        s = inner.trim();
+    }
+    let rest = s.strip_prefix("new ")?.trim_start();
+    let type_part = rest
+        .split(['(', '<', '{', ' ', '\t', '\n', '\r'])
+        .next()?
+        .trim();
+    let leaf = type_part.rsplit(['.', ':']).next()?.trim();
+    if leaf.is_empty() { None } else { Some(leaf) }
+}
+
+/// Returns true if `recv` or `recv_type` explicitly matches a module leaf or imported symbol
+/// from `imports` (so Layer 1 same-file fallback defers to Layer 2 explicit import resolution).
+fn recv_matches_any_import(imports: &[FileImport], recv: &str, recv_type: Option<&str>) -> bool {
+    for imp in imports {
+        let mod_leaf = module_leaf(&imp.module_path);
+        if recv == mod_leaf
+            || imp.imported_names.iter().any(|(orig, alias)| {
+                alias.as_deref() == Some(recv) || (alias.is_none() && orig == recv)
+            })
+        {
+            return true;
+        }
+        if let Some(rt) = recv_type
+            && !rt.is_empty()
+            && (rt == mod_leaf
+                || imp.imported_names.iter().any(|(orig, alias)| {
+                    alias.as_deref() == Some(rt) || (alias.is_none() && orig == rt)
+                }))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Generic method/function names that must never be linked blindly across unrelated files.
 fn is_generic_method_name(name: &str) -> bool {
     matches!(
@@ -1021,6 +1086,9 @@ fn is_generic_method_name(name: &str) -> bool {
             | "append"
             | "format"
             | "parse"
+            | "exec"
+            | "query"
+            | "send"
             | "log"
             | "info"
             | "debug"
