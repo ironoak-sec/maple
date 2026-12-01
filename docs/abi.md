@@ -4,7 +4,7 @@ Maple ABI v3 implements the **256-bit 3-Plane Abstract Virtual Machine** with **
 
 - **Plane 1 (`MapleCharSet128`, 128 bits):** Exact attacker-controllable ASCII character set (`0x00..=0x7F`, 1 bit per byte) operated on natively in NEON `q` / SSE2 `xmm` registers. Compiles arbitrary regex whitelists, character replacements, encoders, and custom user sanitizers into single-cycle SIMD bitwise intersections, and intersects against Ironoak secondary-AST required metacharacter masks at sinks.
 - **Plane 2 (`val: i64`, 64 bits):** Micro-symbolic constant integer / string-hash lane enabling constant folding, dead-branch pruning (`OP_BRANCH_CONST`), key-sensitive container slots, and hardware integer/bounds checking (`OP_INT_CHECK`).
-- **Plane 3 (`taint: u64`, 64 bits):** Source provenance (`0..16`), hazard bitmasks (`16..36`), unified object typestate (`36..52`, including `TS_FIXED_BUF` bit 45, `HAZ_MEM_OOB` bit 46, `TS_ALLOCATED` bit 47), and parameter tags (`56..64`).
+- **Plane 3 (`taint: u64`, 64 bits):** Source provenance (`0..16`), hazard bitmasks (`16..36`), unified object typestate (`36..52`, including `TS_FIXED_BUF` bit 45, `HAZ_MEM_OOB` bit 46, `TS_ALLOCATED` bit 47, `TS_PTR_OFFSET` bit 48), and parameter tags (`56..64`).
 
 ## Hard Invariants
 
@@ -45,7 +45,7 @@ Maple ABI v3 implements the **256-bit 3-Plane Abstract Virtual Machine** with **
 | `OP_STORE_KEY` | 9 | `1=static, 0=dyn` | `obj` | `key_var` (dyn) | `val_var` | `key_hash` (static) | Monotonic join (`\|=`) of `taint` and `charset` into `(obj, key_hash)` slot |
 | `OP_LOAD_KEY` | 10 | `1=static, 0=dyn` | `dst` | `obj` | `key_var` (dyn) | `key_hash` (static) | Load `(obj, key_hash)` `taint` + `charset` or conservative `out[obj]` |
 | `OP_SINK` | 11 | `0` | `rule_id` | `var` | `0` | `sink_mask` | Emit `MapleHit` (including `charset`) + update `param_to_sink` if `(taint & imm) != 0` |
-| `OP_CALL_SUMMARY` | 12 | `0` | `ret_var` | `recv_var` (`0xFFFF`=none) | `0` | `summary_idx` | Apply `summaries[imm]` across `arg_slots[0..8]` (preserving `ALL_SOURCE_BITS \| PARAM_TAG_MASK` on return/receiver flows whenever `contrib != 0`), `param_charset_out` SIMD intersection, and `param_typestate_out` back-propagation to caller arg vars |
+| `OP_CALL_SUMMARY` | 12 | `0` | `ret_var` | `recv_var` (`0xFFFF`=none) | `0` | `summary_idx` | Apply `summaries[imm]` across `arg_slots[0..8]` (preserving `ALL_SOURCE_BITS \| PARAM_TAG_MASK` on return/receiver flows whenever `contrib != 0`), `param_charset_out` SIMD intersection, and `param_typestate_out` back-propagation to caller arg vars; if unresolved (`summaries == NULL` or `imm >= num_summaries`) and `dst < num_vars`, sets `out[dst].val = CONST_TOP_VAL` (leaving taint/charset/origin unchanged) |
 | `OP_ARG` | 13 | `arg_idx (0..7)` | `0` | `var` | `0` | `0` | Stage full 32-byte `arg_slots[aux] = out[src1]`, `arg_origins[aux]`, and `arg_vars[aux] = src1` |
 | `OP_RETURN` | 14 | `0` | `0` | `var` | `0` | `0` | Accumulate `ret_sources`, `param_to_ret`, and `param_charset_out` |
 | `OP_STORE_FIELD_SUMMARY` | 15 | `0` | `0` | `recv` | `val_var` | `0` | `out_summary.param_to_receiver \|= out[src2].taint & ~PARAM_TAG_MASK` |
@@ -53,4 +53,4 @@ Maple ABI v3 implements the **256-bit 3-Plane Abstract Virtual Machine** with **
 | `OP_CHARSET_GUARD` | 17 | `0=self, 1=+parent` | `parent_var` | `var` | `0` | `mask_idx` | `out[src1].charset &= charset_masks[imm]` (+ `out[dst]` if `aux == 1`) |
 | `OP_CHARSET_SINK` | 18 | `0` | `rule_id` | `var` | `0` | `mask_idx` | Emit `MapleHit` if `(out[src1].charset & charset_masks[imm]) != 0` (SIMD AND + non-zero check) |
 | `OP_TYPESTATE` | 19 | `0=SET, 1=CLR, 2=CHK` | `var` (0/1) / `rule_id` (2) | `var` (2) | `0` | `ts_mask` | Unified typestate set/clear/check on `taint` bits `36..52` (+ records `out_summary.param_typestate_out` on SET) |
-| `OP_INT_CHECK` | 20 | `0=NONZERO, 1=IN_BOUNDS, 2=SIZE_LE` | `rule_id` | `val_or_idx` | `cap_var` (1/2) | `guard_haz_mask` | Final-pass integer zero / constant OOB / tainted dynamic bounds check emitting `MapleHit` |
+| `OP_INT_CHECK` | 20 | `0=NONZERO, 1=IN_BOUNDS, 2=SIZE_LE, 3=I32_RANGE` | `rule_id` | `val_or_idx` | `cap_var` (1/2) | `guard_haz_mask` | Final-pass integer zero / constant OOB / tainted dynamic bounds / 32-bit signed range check emitting `MapleHit` |

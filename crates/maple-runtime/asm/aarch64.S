@@ -1370,11 +1370,11 @@ ENTRY(maple_solve_cfg):
 /* --- OP_CALL_SUMMARY (12): dst=ret_var, src1=receiver, imm=summary_id --- */
 .Lop_call_summary:
     ldr x9, [x19, #CTX_SUMMARIES]
-    cbz x9, .Lcall_clear_args
+    cbz x9, .Lcall_unresolved
     ldr w10, [x19, #CTX_NUM_SUMMARIES]
     mov w11, w7                     /* sid = imm as u32 */
     cmp w11, w10
-    b.hs .Lcall_clear_args
+    b.hs .Lcall_unresolved
 
     /* s = &summaries[sid] (384B = 3*128) */
     add x10, x11, x11, lsl #1
@@ -1575,6 +1575,15 @@ ENTRY(maple_solve_cfg):
     add x13, x13, #1
     cmp x13, #8
     b.lo .Lcall_ts_loop
+    b .Lcall_clear_args
+
+.Lcall_unresolved:
+    /* Unresolved external call: mark out[dst].val = CONST_TOP_VAL (leave taint/charset/origin intact) */
+    cmp x2, x21
+    b.hs .Lcall_clear_args
+    add x9, x8, x2, lsl #5
+    movz x10, #0x0300, lsl #48      /* CONST_TOP_VAL */
+    str x10, [x9, #8]
 
 .Lcall_clear_args:
     movi v0.16b, #0
@@ -1890,12 +1899,13 @@ ENTRY(maple_solve_cfg):
     str w13, [x19, #CTX_HIT_COUNT]
     b .Lcfg_inst_next
 
-/* --- OP_INT_CHECK (20): aux 0=NONZERO, 1=IN_BOUNDS, 2=SIZE_LE --- */
+/* --- OP_INT_CHECK (20): aux 0=NONZERO, 1=IN_BOUNDS, 2=SIZE_LE, 3=I32_RANGE --- */
 .Lop_int_check:
     cmp x3, x21
     b.hs .Lcfg_bad_cfg
     cbz w1, .Lic_check_final
-    cmp w1, #2
+    cmp w1, #3
+    b.eq .Lic_check_final
     b.hi .Lcfg_bad_cfg
     cmp x5, x21
     b.hs .Lcfg_bad_cfg
@@ -1905,6 +1915,8 @@ ENTRY(maple_solve_cfg):
     cbz w9, .Lcfg_inst_next
 
     add x9, x8, x3, lsl #5          /* &out[src1] */
+    cmp w1, #3
+    b.eq .Lic_i32_range
     cbnz w1, .Lic_bounds
 
     /* aux == INT_CHECK_NONZERO (0): fire if tag1 == CONST_INT && v1 == 0 */
@@ -1914,6 +1926,18 @@ ENTRY(maple_solve_cfg):
     b.ne .Lcfg_inst_next
     sbfx x10, x10, #0, #56          /* v1 (signed 56-bit) */
     cbnz x10, .Lcfg_inst_next
+    b .Lic_emit_hit
+
+.Lic_i32_range:
+    /* aux == INT_CHECK_I32_RANGE (3): fire if tag1 == CONST_INT && (v1 as i32 as i64) != v1 */
+    ldr x10, [x9, #8]               /* out[src1].val */
+    lsr x11, x10, #56               /* tag1 */
+    cmp x11, #CONST_INT
+    b.ne .Lcfg_inst_next
+    sbfx x10, x10, #0, #56          /* v1 (signed 56-bit) */
+    sxtw x11, w10
+    cmp x11, x10
+    b.eq .Lcfg_inst_next
     b .Lic_emit_hit
 
 .Lic_bounds:

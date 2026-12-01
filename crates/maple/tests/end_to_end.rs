@@ -691,3 +691,488 @@ spec:
     assert!(written.contains("\"version\": \"2.1.0\""));
     assert!(written.contains("MAPLE-IAC-001"));
 }
+
+#[test]
+fn tagless_php_only_auto_detection_and_lang_aliases() {
+    let ws = TempWorkspace::new("php_only");
+    // Tagless PHP script (no `<?php` opening tag) — must auto-switch to `php_only`.
+    ws.write(
+        "tagless.php",
+        r#"$id = $_GET['id'];
+$sql = "SELECT * FROM users WHERE id = '" . $id . "'";
+mysqli_query($conn, $sql);
+"#,
+    );
+    // Standard tagged PHP script — must remain `php`.
+    ws.write(
+        "tagged.php",
+        r#"<?php
+$name = $_GET['name'];
+echo "<div>" . $name . "</div>";
+?>
+"#,
+    );
+
+    // 1. Default scan auto-detects `php_only` for tagless and `php` for tagged.
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+    let report = scanner.scan_path(ws.path()).expect("scan php workspace");
+    assert_eq!(report.stats.files_scanned, 2);
+    assert_eq!(report.stats.files_parsed, 2);
+    assert_eq!(report.stats.parse_errors, 0);
+    assert_eq!(report.stats.language_counts.get("php_only"), Some(&1));
+    assert_eq!(report.stats.language_counts.get("php"), Some(&1));
+
+    let tagless_sqli = report
+        .findings
+        .iter()
+        .find(|f| f.location.path == "tagless.php" && f.rule_id == "maple/sqli");
+    assert!(
+        tagless_sqli.is_some(),
+        "tagless PHP script must parse via php_only and catch SQLi; findings = {:?}",
+        report.findings
+    );
+    assert_eq!(tagless_sqli.unwrap().language, "php_only");
+
+    // 2. `--lang php` matches both tagged and tagless `.php` files.
+    let php_only_filter = Scanner::new(ScanConfig {
+        languages: Some(vec!["php".to_string()]),
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+    let rep_php = php_only_filter
+        .scan_path(ws.path())
+        .expect("scan with --lang php");
+    assert_eq!(rep_php.stats.files_scanned, 2);
+    assert!(
+        rep_php
+            .findings
+            .iter()
+            .any(|f| f.location.path == "tagless.php" && f.rule_id == "maple/sqli")
+    );
+
+    // 3. `--lang php_only` also matches `.php` files cleanly.
+    let php_only_alias = Scanner::new(ScanConfig {
+        languages: Some(vec!["php_only".to_string()]),
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+    let rep_alias = php_only_alias
+        .scan_path(ws.path())
+        .expect("scan with --lang php_only");
+    assert_eq!(rep_alias.stats.files_scanned, 2);
+    assert!(
+        rep_alias
+            .findings
+            .iter()
+            .any(|f| f.location.path == "tagless.php" && f.rule_id == "maple/sqli")
+    );
+}
+
+#[test]
+fn parallel_pass1_and_pass3_bit_for_bit_determinism() {
+    let files = vec![
+        (
+            "helpers.py".to_string(),
+            "python",
+            r#"import os
+
+def run_sql_leaf(uid):
+    q = "SELECT * FROM items WHERE id = '" + uid + "'"
+    cursor.execute(q)
+    return uid
+
+def safe_sql_comment_leaf(note):
+    q = "SELECT * FROM items -- " + note
+    cursor.execute(q)
+
+def safe_bash_comment_leaf(host):
+    cmd = "echo ok # " + host
+    os.system(cmd)
+
+def vuln_bash_leaf(host):
+    cmd = "ls " + host
+    os.system(cmd)
+
+def passthrough_leaf(x):
+    return x
+"#
+            .to_string(),
+        ),
+        (
+            "routes.py".to_string(),
+            "python",
+            r#"import html
+from helpers import run_sql_leaf, safe_sql_comment_leaf, safe_bash_comment_leaf, vuln_bash_leaf, passthrough_leaf
+
+@app.get("/a")
+def route_a(user_id):
+    mid = passthrough_leaf(user_id)
+    return run_sql_leaf(mid)
+
+@app.get("/b")
+def route_b(note):
+    safe_sql_comment_leaf(note)
+
+@app.get("/c")
+def route_c(host):
+    safe_bash_comment_leaf(host)
+    vuln_bash_leaf(host)
+
+@app.get("/d")
+def route_d(name):
+    escaped = html.escape(name)
+    out = "<script>var u = '" + escaped + "';</script>"
+    HttpResponse(out)
+"#
+            .to_string(),
+        ),
+    ];
+
+    let rep_single = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        max_workers: 1,
+        ..ScanConfig::default()
+    })
+    .scan_in_memory(&files)
+    .expect("single-threaded scan");
+
+    let rep_parallel = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        max_workers: 4,
+        ..ScanConfig::default()
+    })
+    .scan_in_memory(&files)
+    .expect("multi-threaded scan");
+
+    assert!(!rep_single.findings.is_empty());
+    assert_eq!(rep_single.findings, rep_parallel.findings);
+    assert_eq!(
+        rep_single.stats.files_scanned,
+        rep_parallel.stats.files_scanned
+    );
+    assert_eq!(
+        rep_single.stats.functions_analyzed,
+        rep_parallel.stats.functions_analyzed
+    );
+    assert_eq!(
+        rep_single.stats.cross_file_edges,
+        rep_parallel.stats.cross_file_edges
+    );
+    assert_eq!(
+        rep_single.stats.secondary_verified,
+        rep_parallel.stats.secondary_verified
+    );
+    assert_eq!(
+        rep_single.stats.secondary_suppressed,
+        rep_parallel.stats.secondary_suppressed
+    );
+}
+
+#[test]
+fn sibling_context_only_interprocedural_resolution_and_properties() {
+    let ws = TempWorkspace::new("sibling_ctx");
+
+    // Target directory: `src/controllers/` — imports from sibling `../helpers/`.
+    ws.write(
+        "src/controllers/UserController.java",
+        r#"package com.acme.controllers;
+
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+import com.acme.helpers.QueryHelper;
+
+public class UserController {
+    public void doGet(HttpServletRequest request, HttpServletResponse response) throws Exception {
+        String id = request.getParameter("id");
+        QueryHelper.runUnsafeLookup(id);
+    }
+}
+"#,
+    );
+
+    // Sibling helper directory: `src/helpers/` — imported by controller!
+    // Contains both a cross-file SQLi sink (for summary extraction) and a direct weak-hash
+    // finding (MD5) that MUST NOT be emitted because this file is `context_only = true`.
+    ws.write(
+        "src/helpers/QueryHelper.java",
+        r#"package com.acme.helpers;
+
+import java.security.MessageDigest;
+
+public class QueryHelper {
+    public static void runUnsafeLookup(String id) throws Exception {
+        String sql = "SELECT * FROM accounts WHERE id = '" + id + "'";
+        statement.executeQuery(sql);
+        MessageDigest.getInstance("MD5");
+    }
+}
+"#,
+    );
+
+    // Unrelated sibling directory NOT imported by target — must NOT be loaded or emit findings.
+    ws.write(
+        "src/unrelated/UnrelatedService.java",
+        r#"package com.acme.unrelated;
+
+import java.security.MessageDigest;
+
+public class UnrelatedService {
+    public void hashIt() throws Exception {
+        MessageDigest.getInstance("MD5");
+    }
+}
+"#,
+    );
+
+    // Sibling configuration properties file.
+    ws.write(
+        "src/resources/app.properties",
+        "# Application config\ndb.mode = strict\n[security]\nissuer = \"acme-corp\"\n",
+    );
+
+    let controllers_dir = ws.path().join("src/controllers");
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+    let report = scanner
+        .scan_path(&controllers_dir)
+        .expect("scan controllers subdirectory");
+
+    // `files_scanned` must ONLY count target files, never sibling context files.
+    assert_eq!(report.stats.files_scanned, 1);
+    assert_eq!(report.stats.files_parsed, 1);
+    assert!(
+        report.stats.cross_file_edges >= 1,
+        "expected cross-directory call edge into sibling QueryHelper; stats = {:?}",
+        report.stats
+    );
+
+    // Cross-directory SQLi in UserController.java must be detected via sibling summary!
+    let sqli = report
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "maple/sqli" && f.location.path == "UserController.java");
+    assert!(
+        sqli.is_some(),
+        "expected SQLi finding in UserController.java via sibling QueryHelper summary; findings = {:?}",
+        report.findings
+    );
+
+    // ZERO findings may be emitted for context_only sibling files or unrelated siblings!
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.location.path == "UserController.java"),
+        "context_only sibling files must never emit findings; got {:?}",
+        report.findings
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/weak-hash"),
+        "direct findings in context_only sibling QueryHelper must be suppressed; got {:?}",
+        report.findings
+    );
+
+    // Verify `ResourceProperties` parses `.properties` and `.ini` config files cleanly.
+    let mut props = maple::engine::ResourceProperties::default();
+    props.parse_into("# comment\ndb.mode = strict\n[security]\nissuer = \"acme-corp\"\n");
+    assert_eq!(props.get("db.mode"), Some("strict"));
+    assert_eq!(props.get("issuer"), Some("acme-corp"));
+    assert_eq!(props.get("security.issuer"), Some("acme-corp"));
+
+    // Verify Maven-style `src/main/java/.../controllers` discovers both sibling `helpers/`
+    // and companion `src/main/resources/*.properties` (bounded & skipping target files).
+    let maven_ws = TempWorkspace::new("sibling_maven");
+    maven_ws.write(
+        "src/main/java/com/acme/controllers/OrderServlet.java",
+        r#"package com.acme.controllers;
+
+import com.acme.helpers.*;
+
+public class OrderServlet {
+    public String handle(String raw) {
+        Formatter fmt = FormatterFactory.create();
+        return fmt.format(raw);
+    }
+}
+"#,
+    );
+    maven_ws.write(
+        "src/main/java/com/acme/helpers/Formatter.java",
+        "package com.acme.helpers;\npublic interface Formatter { String format(String s); }\n",
+    );
+    maven_ws.write(
+        "src/main/java/com/acme/helpers/FormatterFactory.java",
+        "package com.acme.helpers;\npublic class FormatterFactory { public static Formatter create() { return new SafeFormatter(); } }\n",
+    );
+    maven_ws.write(
+        "src/main/java/com/acme/helpers/SafeFormatter.java",
+        "package com.acme.helpers;\npublic class SafeFormatter implements Formatter { public String format(String s) { return \"fixed\"; } }\n",
+    );
+    maven_ws.write(
+        "src/main/resources/service.properties",
+        "formatter.impl = SafeFormatter\n",
+    );
+
+    let maven_target = maven_ws.path().join("src/main/java/com/acme/controllers");
+    let servlet_src = fs::read_to_string(maven_target.join("OrderServlet.java")).unwrap();
+    let mut java_parser = Parser::new(Language::java());
+    let servlet_tree = java_parser.parse(&servlet_src).expect("parse java servlet");
+    let lowered_target = vec![maple_lower::lower_file(
+        0,
+        "OrderServlet.java",
+        "java",
+        &servlet_tree,
+    )];
+    let sib_ctx = maple::engine::discover_sibling_context_files(
+        &maven_target,
+        &lowered_target,
+        &ScanConfig::default(),
+    );
+    assert_eq!(
+        sib_ctx.source_files.len(),
+        3,
+        "expected all 3 sibling helper files via wildcard import; got {:?}",
+        sib_ctx
+            .source_files
+            .iter()
+            .map(|(p, _, _)| p)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        sib_ctx.properties.get("formatter.impl"),
+        Some("SafeFormatter")
+    );
+}
+
+#[test]
+fn single_file_sibling_resolution_with_python_local_import_and_root_bounds() {
+    let ws = TempWorkspace::new("single_file_py_sib");
+
+    // Project root marker stops ancestor climbing above `proj/`.
+    ws.write("proj/pyproject.toml", "[project]\nname = \"demo\"\n");
+
+    // Unrelated file outside the project root must NEVER be loaded.
+    ws.write(
+        "outside_repo/myapp/factory.py",
+        "import hashlib\ndef run_query(uid):\n    hashlib.md5(uid.encode())\n",
+    );
+
+    // Target single file inside `proj/web/routes.py` using a function-local Python import!
+    ws.write(
+        "proj/web/routes.py",
+        r#"from flask import Flask, request
+
+app = Flask(__name__)
+
+@app.route("/user")
+def show_user():
+    import myapp.factory
+    uid = request.args.get("uid")
+    return myapp.factory.lookup_user(uid)
+"#,
+    );
+
+    // Sibling helper inside `proj/myapp/factory.py` (context-only: summary feeds SQLi into
+    // `routes.py`, while its own direct weak-hash finding MUST be suppressed).
+    ws.write(
+        "proj/myapp/factory.py",
+        r#"import hashlib
+
+def lookup_user(uid):
+    hashlib.md5(b"seed")
+    sql = "SELECT * FROM users WHERE id = '" + uid + "'"
+    cursor.execute(sql)
+    return "ok"
+"#,
+    );
+
+    // Unrelated directory inside `proj/` not matching imports must be skipped.
+    ws.write(
+        "proj/unrelated_dir/noise.py",
+        "import hashlib\ndef noisy():\n    hashlib.md5(b'x')\n",
+    );
+
+    let routes_file = ws.path().join("proj/web/routes.py");
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+    let report = scanner
+        .scan_path(&routes_file)
+        .expect("scan single python file with local import");
+
+    assert_eq!(report.stats.files_scanned, 1);
+    assert_eq!(report.stats.files_parsed, 1);
+    assert!(
+        report.stats.cross_file_edges >= 1,
+        "expected cross-file call edge from single-file target into sibling `myapp/factory.py`; stats = {:?}",
+        report.stats
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli" && f.location.path == "routes.py"),
+        "expected SQLi finding in routes.py via single-file sibling summary; findings = {:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.location.path == "routes.py"),
+        "context_only sibling files must never emit findings; got {:?}",
+        report.findings
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/weak-hash"),
+        "direct weak-hash in sibling factory.py must stay suppressed; got {:?}",
+        report.findings
+    );
+
+    // Scanning the project root directory itself must NOT climb into parent directories.
+    let proj_root = ws.path().join("proj");
+    let lowered_dummy = vec![{
+        let mut py_parser = Parser::new(Language::python());
+        let src = fs::read_to_string(&routes_file).unwrap();
+        let tree = py_parser.parse(&src).expect("parse routes.py");
+        maple_lower::lower_file(0, "web/routes.py", "python", &tree)
+    }];
+    let root_sib = maple::engine::discover_sibling_context_files(
+        &proj_root,
+        &lowered_dummy,
+        &ScanConfig::default(),
+    );
+    assert!(
+        root_sib.source_files.is_empty(),
+        "scanning a project root directory must NOT climb above it for sibling files; got {:?}",
+        root_sib
+            .source_files
+            .iter()
+            .map(|(p, _, _)| p)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn remediation_arms_cover_rules_29_through_38() {
+    let fallback = maple::sast_remediation(999);
+    for rule_id in 29..=38 {
+        let msg = maple::sast_remediation(rule_id);
+        assert!(
+            !msg.is_empty() && msg != fallback,
+            "expected dedicated remediation text for rule_id {rule_id}"
+        );
+    }
+}

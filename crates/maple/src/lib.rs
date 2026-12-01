@@ -419,10 +419,22 @@ pub fn builtin_rules() -> Vec<RuleMeta> {
         });
     }
 
+    for r in maple_verify::all_polyglot_static_rules() {
+        rules.push(RuleMeta {
+            id: r.id,
+            name: r.title,
+            cwe: r.cwe,
+            severity: Severity::from_iac(r.severity),
+            pack: RulePack::Sast,
+            description: r.description,
+            remediation: r.remediation,
+        });
+    }
+
     rules
 }
 
-/// Remediation guidance for built-in SAST rules (`rule_id = 1..=28`).
+/// Remediation guidance for built-in SAST rules (`rule_id = 1..=38`).
 pub const fn sast_remediation(rule_id: u32) -> &'static str {
     match rule_id {
         1 => "Use parameterized queries or prepared statements instead of string concatenation.",
@@ -500,6 +512,36 @@ pub const fn sast_remediation(rule_id: u32) -> &'static str {
         }
         28 => {
             "Validate that divisors are non-zero before executing integer division or modulo operations."
+        }
+        29 => {
+            "Release allocated heap memory along every control-flow and error-handling path, or use RAII/smart pointers to manage ownership automatically."
+        }
+        30 => {
+            "Pass only the original base pointer returned by the allocator to `free`/`delete`, never an offset or incremented pointer."
+        }
+        31 => {
+            "Use checked or saturating arithmetic and validate numeric ranges before computing buffer sizes, offsets, or loop bounds."
+        }
+        32 => {
+            "Ensure every loop condition can terminate along all reachable paths by updating loop state or enforcing an explicit iteration bound."
+        }
+        33 => {
+            "Add a validated base case and enforce an explicit recursion depth limit, or convert the algorithm to an iterative implementation."
+        }
+        34 => {
+            "Check the exact documented error return value of the called API (e.g. negative status, NULL, or errno) rather than using an incorrect comparison."
+        }
+        35 => {
+            "Encrypt sensitive data at rest with authenticated encryption or hash credentials with a memory-hard KDF before writing to storage."
+        }
+        36 => {
+            "Transmit sensitive data exclusively over encrypted channels (TLS 1.2+/HTTPS) instead of plaintext protocols such as HTTP, FTP, or Telnet."
+        }
+        37 => {
+            "Avoid nested or overlapping quantifiers in regular expressions applied to untrusted input, or use a linear-time regex engine with input length limits."
+        }
+        38 => {
+            "Initialize all local variables and buffers before reading them across every control-flow path."
         }
         _ => {
             "Validate and sanitize untrusted input before passing it to security-sensitive operations."

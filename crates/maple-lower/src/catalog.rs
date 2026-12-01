@@ -11,11 +11,12 @@
 //!   insecure cookies, hardcoded secrets)
 
 use maple_abi::{
-    ALL_INJECTION_HAZ, BIT_CLI_ARG, BIT_ENV_VAR, BIT_FILE_INPUT, BIT_HTTP_BODY, BIT_HTTP_COOKIE,
-    BIT_HTTP_HEADER, BIT_HTTP_PARAM, BIT_IPC_NET, HAZ_CMDI, HAZ_CODEI, HAZ_COOKIE_INSEC,
-    HAZ_CRYPTO_WEAK, HAZ_DESER, HAZ_HEADER, HAZ_LDAPI, HAZ_LOGI, HAZ_PATH, HAZ_REDIRECT,
-    HAZ_SECRET_LEAK, HAZ_SQLI, HAZ_SSRF, HAZ_SSTI, HAZ_TLS_BYPASS, HAZ_TRUSTBOUND, HAZ_XPATHI,
-    HAZ_XSS, HAZ_XXE, TS_FREED, TS_MAYBE_NULL,
+    ALL_INJECTION_HAZ, BIT_CLI_ARG, BIT_DB_DATA, BIT_ENV_VAR, BIT_FILE_INPUT, BIT_HTTP_BODY,
+    BIT_HTTP_COOKIE, BIT_HTTP_HEADER, BIT_HTTP_PARAM, BIT_IPC_NET, HAZ_CMDI, HAZ_CODEI,
+    HAZ_COOKIE_INSEC, HAZ_CRYPTO_WEAK, HAZ_DESER, HAZ_HEADER, HAZ_LDAPI, HAZ_LOGI, HAZ_MEM_OOB,
+    HAZ_PATH, HAZ_REDIRECT, HAZ_SECRET_LEAK, HAZ_SQLI, HAZ_SSRF, HAZ_SSTI, HAZ_TLS_BYPASS,
+    HAZ_TRUSTBOUND, HAZ_XPATHI, HAZ_XSS, HAZ_XXE, TS_ALLOCATED, TS_FREED, TS_MAYBE_NULL,
+    TS_PTR_OFFSET,
 };
 
 // -----------------------------------------------------------------------------
@@ -48,7 +49,7 @@ pub struct SinkSpec {
     pub primary_arg: Option<usize>,
 }
 
-/// Complete built-in Maple SAST rule catalog (`rule_id = 1..=28`).
+/// Complete built-in Maple SAST rule catalog (`rule_id = 1..=38`).
 pub const SAST_RULES: &[RuleInfo] = &[
     RuleInfo {
         rule_id: 1,
@@ -330,6 +331,106 @@ pub const SAST_RULES: &[RuleInfo] = &[
         secondary_lang: None,
         description: "A division or modulo operation executes with a zero or unchecked untrusted divisor.",
     },
+    RuleInfo {
+        rule_id: 29,
+        id: "maple/memory-leak",
+        name: "Memory Leak",
+        cwe: "CWE-401",
+        severity: "medium",
+        hazard_mask: TS_ALLOCATED,
+        secondary_lang: None,
+        description: "Dynamically allocated memory is not released before all references go out of scope.",
+    },
+    RuleInfo {
+        rule_id: 30,
+        id: "maple/invalid-free-offset",
+        name: "Free of Pointer Not at Start of Buffer",
+        cwe: "CWE-761",
+        severity: "high",
+        hazard_mask: TS_PTR_OFFSET,
+        secondary_lang: None,
+        description: "A pointer that has been offset from its allocation base is passed to a deallocation routine.",
+    },
+    RuleInfo {
+        rule_id: 31,
+        id: "maple/int-overflow",
+        name: "Integer Overflow or Wraparound",
+        cwe: "CWE-190",
+        severity: "high",
+        hazard_mask: HAZ_MEM_OOB,
+        secondary_lang: None,
+        description: "Arithmetic on untrusted or unchecked integer operands can overflow or wrap around before allocation or indexing.",
+    },
+    RuleInfo {
+        rule_id: 32,
+        id: "maple/infinite-loop",
+        name: "Loop with Unreachable Exit Condition",
+        cwe: "CWE-835",
+        severity: "medium",
+        hazard_mask: 0,
+        secondary_lang: None,
+        description: "A loop executes with an exit condition that can never become false or has no terminating break path.",
+    },
+    RuleInfo {
+        rule_id: 33,
+        id: "maple/uncontrolled-recursion",
+        name: "Uncontrolled Recursion",
+        cwe: "CWE-674",
+        severity: "medium",
+        hazard_mask: 0,
+        secondary_lang: None,
+        description: "A recursive function lacks a bounded base case or depth limit on untrusted input.",
+    },
+    RuleInfo {
+        rule_id: 34,
+        id: "maple/wrong-return-check",
+        name: "Incorrect Check of Function Return Value",
+        cwe: "CWE-253",
+        severity: "medium",
+        hazard_mask: 0,
+        secondary_lang: None,
+        description: "The return value of a security-sensitive or fallible function is checked against the wrong error sentinel.",
+    },
+    RuleInfo {
+        rule_id: 35,
+        id: "maple/cleartext-storage",
+        name: "Cleartext Storage of Sensitive Information",
+        cwe: "CWE-312",
+        severity: "high",
+        hazard_mask: HAZ_SECRET_LEAK,
+        secondary_lang: None,
+        description: "Sensitive credentials or private data are stored without encryption or adequate filesystem protection.",
+    },
+    RuleInfo {
+        rule_id: 36,
+        id: "maple/cleartext-transport",
+        name: "Cleartext Transmission of Sensitive Information",
+        cwe: "CWE-319",
+        severity: "high",
+        hazard_mask: HAZ_TLS_BYPASS,
+        secondary_lang: None,
+        description: "Sensitive credentials or authorization tokens are transmitted over an unencrypted plaintext channel.",
+    },
+    RuleInfo {
+        rule_id: 37,
+        id: "maple/redos",
+        name: "Inefficient Regular Expression Complexity (ReDoS)",
+        cwe: "CWE-1333",
+        severity: "medium",
+        hazard_mask: 0,
+        secondary_lang: None,
+        description: "A regular expression with catastrophic backtracking is evaluated on untrusted input.",
+    },
+    RuleInfo {
+        rule_id: 38,
+        id: "maple/uninitialized-var",
+        name: "Use of Uninitialized Variable",
+        cwe: "CWE-457",
+        severity: "medium",
+        hazard_mask: 0,
+        secondary_lang: None,
+        description: "A local variable is read before being definitively initialized on all control-flow paths.",
+    },
 ];
 
 /// Returns all built-in Maple SAST rules.
@@ -471,13 +572,17 @@ pub fn is_entrypoint_signature(
     ) {
         return true;
     }
-    if func_name == "main"
-        && matches!(language, "c" | "cpp" | "java" | "csharp" | "kotlin")
-        && params
-            .iter()
-            .any(|(n, _)| matches!(n.as_str(), "argv" | "args"))
-    {
-        return true;
+    if func_name == "main" {
+        if matches!(language, "c" | "cpp") {
+            return true;
+        }
+        if matches!(language, "java" | "csharp" | "kotlin")
+            && params
+                .iter()
+                .any(|(n, _)| matches!(n.as_str(), "argv" | "args"))
+        {
+            return true;
+        }
     }
     // Check parameter types or conventional request/context parameter names.
     for (pname, ptype) in params {
@@ -850,12 +955,13 @@ pub fn classify_source_expr(language: &str, expr_text: &str) -> Option<u64> {
     }
     let lower = t.to_ascii_lowercase();
 
-    // PHP superglobals
+    // PHP superglobals and Laravel / Symfony `$request->...`
     if matches!(language, "php" | "php_only") {
         if t.starts_with("$_GET")
             || t.starts_with("$_POST")
             || t.starts_with("$_REQUEST")
             || t.starts_with("$_FILES")
+            || t.starts_with("$_SESSION")
         {
             return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
         }
@@ -873,6 +979,33 @@ pub fn classify_source_expr(language: &str, expr_text: &str) -> Option<u64> {
         }
         if t.starts_with("$argv") {
             return Some(BIT_CLI_ARG | ALL_INJECTION_HAZ);
+        }
+        let php_norm = lower.trim_start_matches('$').replace("->", ".");
+        if php_norm.starts_with("request.query")
+            || php_norm.starts_with("req.query")
+            || php_norm.starts_with("request.request")
+            || php_norm.starts_with("request.input")
+            || php_norm.starts_with("request.post")
+            || php_norm.starts_with("request.json")
+            || php_norm.starts_with("request.route")
+            || php_norm.starts_with("request.file")
+            || php_norm.starts_with("request.content")
+            || php_norm.starts_with("request.body")
+            || php_norm.starts_with("req.body")
+        {
+            return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
+        }
+        if php_norm.starts_with("request.headers")
+            || php_norm.starts_with("req.headers")
+            || php_norm.starts_with("request.header")
+        {
+            return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
+        }
+        if php_norm.starts_with("request.cookies")
+            || php_norm.starts_with("req.cookies")
+            || php_norm.starts_with("request.cookie")
+        {
+            return Some(BIT_HTTP_COOKIE | ALL_INJECTION_HAZ);
         }
     }
 
@@ -910,7 +1043,12 @@ pub fn classify_source_expr(language: &str, expr_text: &str) -> Option<u64> {
         if t == "cookies" || t.starts_with("cookies[") || lower.starts_with("request.cookies") {
             return Some(BIT_HTTP_COOKIE | ALL_INJECTION_HAZ);
         }
-        if lower.starts_with("request.headers") || lower.starts_with("request.env") {
+        if lower.starts_with("request.headers")
+            || lower.starts_with("request.env")
+            || lower.starts_with("request.referer")
+            || lower.starts_with("request.referrer")
+            || lower.starts_with("request.user_agent")
+        {
             return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
         }
         if t == "ARGV" || t.starts_with("ARGV[") {
@@ -1006,6 +1144,11 @@ pub fn classify_source_expr(language: &str, expr_text: &str) -> Option<u64> {
         }
     }
 
+    // C/C++ standard input stream
+    if matches!(language, "c" | "cpp") && matches!(lower.as_str(), "std::cin" | "cin") {
+        return Some(BIT_CLI_ARG | ALL_INJECTION_HAZ);
+    }
+
     // Go / C# / C++ / Kotlin / Swift member-based request inputs
     if lower.starts_with("os.args")
         || lower.starts_with("commandline.arguments")
@@ -1017,9 +1160,17 @@ pub fn classify_source_expr(language: &str, expr_text: &str) -> Option<u64> {
         return Some(BIT_ENV_VAR | ALL_INJECTION_HAZ);
     }
     if lower.starts_with("request.querystring")
+        || lower.contains("httprequest.querystring")
+        || lower.contains(".request.querystring")
         || lower.starts_with("request.query")
         || lower.starts_with("request.form")
+        || lower.contains("httprequest.form")
+        || lower.contains(".request.form")
         || lower.starts_with("request.params")
+        || lower.contains("httprequest.params")
+        || lower.contains(".request.params")
+        || lower.starts_with("request.path_params")
+        || lower.starts_with("request->path_params")
         || lower.starts_with("request.body")
         || lower.starts_with("request->body")
         || lower.starts_with("request.content")
@@ -1028,6 +1179,8 @@ pub fn classify_source_expr(language: &str, expr_text: &str) -> Option<u64> {
         || lower.starts_with("call.request.queryparameters")
         || lower.starts_with("req.query")
         || lower.starts_with("req.parameters")
+        || lower.starts_with("req.path_params")
+        || lower.starts_with("req->path_params")
         || lower.starts_with("req.content")
         || lower.starts_with("req.body")
         || lower.starts_with("req->body")
@@ -1044,15 +1197,24 @@ pub fn classify_source_expr(language: &str, expr_text: &str) -> Option<u64> {
         return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
     }
     if lower.starts_with("request.headers")
+        || lower.contains("httprequest.headers")
+        || lower.contains(".request.headers")
         || lower.starts_with("req.headers")
         || (language == "go"
             && (lower.starts_with("r.header")
                 || lower.starts_with("req.header")
-                || lower.ends_with(".request.header")))
+                || lower.ends_with(".request.header")
+                || lower == "r.host"
+                || lower == "req.host"
+                || lower.ends_with(".request.host")))
     {
         return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
     }
-    if lower.starts_with("request.cookies") || lower.starts_with("req.cookies") {
+    if lower.starts_with("request.cookies")
+        || lower.contains("httprequest.cookies")
+        || lower.contains(".request.cookies")
+        || lower.starts_with("req.cookies")
+    {
         return Some(BIT_HTTP_COOKIE | ALL_INJECTION_HAZ);
     }
 
@@ -1060,16 +1222,17 @@ pub fn classify_source_expr(language: &str, expr_text: &str) -> Option<u64> {
 }
 
 /// Returns true if a receiver identifier/path represents an HTTP request or handler context
-/// object (e.g. `req`, `request`, `self.request`, `r`, `ctx`, `c`) rather than an outbound HTTP
+/// object (e.g. `req`, `$request`, `self.request`, `r`, `ctx`, `c`) rather than an outbound HTTP
 /// client library such as Python's `requests` or Rust's `reqwest`.
 fn is_http_request_receiver(recv_lower: &str) -> bool {
+    let s = recv_lower.trim_start_matches('$');
     matches!(
-        recv_lower,
+        s,
         "req" | "request" | "http_req" | "httprequest" | "http_request" | "r" | "ctx" | "c"
-    ) || recv_lower.ends_with(".request")
-        || recv_lower.ends_with(".req")
-        || recv_lower.ends_with("->request")
-        || recv_lower.ends_with("->req")
+    ) || s.ends_with(".request")
+        || s.ends_with(".req")
+        || s.ends_with("->request")
+        || s.ends_with("->req")
 }
 
 /// Classifies a function or method call as a polyglot taint source.
@@ -1208,6 +1371,19 @@ pub fn classify_source_call_with_args(
         return Some(BIT_CLI_ARG | ALL_INJECTION_HAZ);
     }
 
+    // PHP `stream_get_contents` (external stream read) and constant-command `shell_exec`/`system`
+    // (dynamic `shell_exec($cmd)`/`system($cmd)` must fall through to the CMDi sink check!).
+    if matches!(language, "php" | "php_only") {
+        if raw_lower == "stream_get_contents" || method == "stream_get_contents" {
+            return Some(BIT_FILE_INPUT | BIT_IPC_NET | ALL_INJECTION_HAZ);
+        }
+        if matches!(raw_lower.as_str(), "shell_exec" | "system")
+            && arg_const_strs.first().is_some_and(Option::is_some)
+        {
+            return Some(BIT_CLI_ARG | BIT_IPC_NET | ALL_INJECTION_HAZ);
+        }
+    }
+
     classify_source_call_with_type(language, callee_raw, receiver, receiver_type, method)
 }
 
@@ -1220,11 +1396,13 @@ pub fn classify_source_call_with_type(
     method: &str,
 ) -> Option<u64> {
     let raw_lower = callee_raw.to_ascii_lowercase();
-    // Strip trailing/embedded `()` on chained method receivers (e.g. Go `r.URL.Query().Get("host")`).
+    // Strip trailing/embedded `()` on chained method receivers (e.g. Go `r.URL.Query().Get("host")`),
+    // and normalize PHP `$request->query` to `request.query`.
     let recv_lower = receiver
         .unwrap_or("")
         .to_ascii_lowercase()
         .replace("()", "");
+    let recv_norm = recv_lower.trim_start_matches('$').replace("->", ".");
     let recv_type_lower = receiver_type.unwrap_or("").to_ascii_lowercase();
     let is_req_type = recv_type_lower.contains("httpservletrequest")
         || recv_type_lower.contains("http.request")
@@ -1247,16 +1425,30 @@ pub fn classify_source_call_with_type(
         return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
     }
 
-    // Rust Axum `HeaderMap::get` / `get_all`
-    if language == "rust"
-        && matches!(method, "get" | "get_all")
-        && (recv_type_lower == "headermap" || recv_type_lower.ends_with("::headermap"))
+    // Rust Axum `HeaderMap::get` / `get_all` and `Multipart::next_field`
+    if language == "rust" {
+        if matches!(method, "get" | "get_all")
+            && (recv_type_lower == "headermap" || recv_type_lower.ends_with("::headermap"))
+        {
+            return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
+        }
+        if method == "next_field" {
+            return Some(BIT_HTTP_BODY | ALL_INJECTION_HAZ);
+        }
+    }
+
+    // C# `SqlDataReader.GetString` / `IDataReader.GetString`
+    if language == "csharp"
+        && method == "GetString"
+        && (recv_norm.contains("reader")
+            || recv_type_lower.contains("reader")
+            || recv_type_lower.contains("sqldatareader"))
     {
-        return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
+        return Some(BIT_DB_DATA | ALL_INJECTION_HAZ);
     }
 
     // First check if the receiver itself is a known source container (e.g., `request.args.get("id")`,
-    // `request.form.keys()`, `request.headers.items()`, `req.match_info().get("id")`)
+    // `request.form.keys()`, `request.headers.items()`, `req.match_info().get("id")`, `$request->query->get("id")`)
     if let Some(recv) = receiver
         && let Some(mask) = classify_source_expr(language, recv)
         && matches!(
@@ -1277,6 +1469,7 @@ pub fn classify_source_call_with_type(
                 | "copy"
                 | "query"
                 | "load"
+                | "all"
         )
     {
         return Some(mask);
@@ -1287,26 +1480,33 @@ pub fn classify_source_call_with_type(
         "getParameter" | "getParameterValues" | "getParameterMap" | "getParameterNames"
         | "getQueryString" | "getPathInfo" | "getRequestURI" | "getRequestURL" | "getPart"
         | "getParts" | "getInputStream" | "getReader" | "FormValue" | "PostFormValue"
-        | "PathValue" | "QueryParam" | "DefaultQuery" | "PostForm" | "get_json" | "get_data"
-        | "getStringExtra" | "getData" | "query_string" | "match_info" | "get_param_value" => {
+        | "FormFile" | "PathValue" | "QueryParam" | "DefaultQuery" | "PostForm" | "get_json"
+        | "get_data" | "getStringExtra" | "getData" | "query_string" | "match_info"
+        | "get_param_value" => {
             return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
+        }
+        "getContent" if is_req_recv => {
+            return Some(BIT_HTTP_BODY | ALL_INJECTION_HAZ);
         }
         "getHeader" | "getHeaders" | "getHeaderNames" | "GetHeader" | "getRemoteUser"
         | "get_header_value" => {
             return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
         }
+        "referer" | "referrer" | "user_agent" if is_req_recv => {
+            return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
+        }
         "getCookies" => {
             if is_req_recv
-                || recv_lower.contains("req")
-                || recv_lower.contains("ctx")
-                || recv_lower.is_empty()
+                || recv_norm.contains("req")
+                || recv_norm.contains("ctx")
+                || recv_norm.is_empty()
             {
                 return Some(BIT_HTTP_COOKIE | ALL_INJECTION_HAZ);
             }
         }
         "Cookie" | "Cookies" => {
-            // Only HTTP request accessors (e.g. Go `r.Cookie("sid")`), NEVER `new Cookie(k, v)`.
-            if is_req_recv || recv_lower.contains("req") || recv_lower.contains("ctx") {
+            // Only HTTP request accessors (e.g. Go `r.Cookie("sid")`, `c.Cookie("sid")`), NEVER `new Cookie(k, v)`.
+            if is_req_recv || recv_norm.contains("req") || recv_norm.contains("ctx") {
                 return Some(BIT_HTTP_COOKIE | ALL_INJECTION_HAZ);
             }
         }
@@ -1315,9 +1515,9 @@ pub fn classify_source_call_with_type(
         // clean `new Cookie("k", "safe").getValue()` is never falsely tainted.
         "getValue" | "getName"
             if is_req_recv
-                || recv_lower.contains("getcookies")
-                || recv_lower.contains("param")
-                || recv_lower.contains("header") =>
+                || recv_norm.contains("getcookies")
+                || recv_norm.contains("param")
+                || recv_norm.contains("header") =>
         {
             return Some(BIT_HTTP_COOKIE | ALL_INJECTION_HAZ);
         }
@@ -1326,42 +1526,51 @@ pub fn classify_source_call_with_type(
 
     // Receiver-qualified HTTP calls
     if is_req_recv
-        || recv_lower.contains("ctx")
-        || recv_lower == "call"
-        || recv_lower.ends_with(".call")
-        || recv_lower.contains("searchparams")
-        || recv_lower.ends_with(".query")
-        || recv_lower.ends_with(".parameters")
-        || recv_lower.ends_with(".content")
-        || recv_lower.ends_with(".header")
-        || recv_lower.ends_with(".headers")
-        || recv_lower.ends_with(".url")
-        || recv_lower == "match_info"
-        || recv_lower.ends_with(".match_info")
+        || recv_norm.contains("ctx")
+        || recv_norm == "call"
+        || recv_norm.ends_with(".call")
+        || recv_norm.contains("searchparams")
+        || recv_norm.ends_with(".query")
+        || recv_norm.ends_with(".parameters")
+        || recv_norm.ends_with(".content")
+        || recv_norm.ends_with(".header")
+        || recv_norm.ends_with(".headers")
+        || recv_norm.ends_with(".cookies")
+        || recv_norm.ends_with(".url")
+        || recv_norm == "match_info"
+        || recv_norm.ends_with(".match_info")
     {
         match method {
             "Query" | "Param" | "Params" | "Body" | "input" | "query" | "post" | "all"
-            | "receive" | "receiveText" | "decode" | "require" => {
+            | "receive" | "receiveText" | "decode" | "require" | "json" | "route" | "file" => {
                 return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
             }
-            "header" | "Header" | "Get" | "first" if recv_lower.contains("header") => {
+            "header" | "Header" if is_req_recv || recv_norm.contains("header") => {
+                return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
+            }
+            "Get" | "first" if recv_norm.contains("header") => {
                 return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
             }
             "Get"
-                if recv_lower.contains("query")
-                    || recv_lower.contains("url")
-                    || recv_lower.contains("searchparams") =>
+                if recv_norm.contains("query")
+                    || recv_norm.contains("url")
+                    || recv_norm.contains("searchparams") =>
             {
                 return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
             }
+            "get" if recv_norm.ends_with(".cookies") => {
+                return Some(BIT_HTTP_COOKIE | ALL_INJECTION_HAZ);
+            }
+            "get" if recv_norm.ends_with(".headers") => {
+                return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
+            }
             "get"
                 if is_req_recv
-                    || recv_lower.contains("searchparams")
-                    || recv_lower.ends_with(".parameters")
-                    || recv_lower.ends_with(".query")
-                    || recv_lower.ends_with(".headers")
-                    || recv_lower == "match_info"
-                    || recv_lower.ends_with(".match_info") =>
+                    || recv_norm.contains("searchparams")
+                    || recv_norm.ends_with(".parameters")
+                    || recv_norm.ends_with(".query")
+                    || recv_norm == "match_info"
+                    || recv_norm.ends_with(".match_info") =>
             {
                 return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
             }
@@ -1377,7 +1586,7 @@ pub fn classify_source_call_with_type(
         return Some(BIT_ENV_VAR | ALL_INJECTION_HAZ);
     }
 
-    // CLI / stdin / interactive inputs
+    // CLI / stdin / interactive inputs (incl. C# `StreamReader.ReadLine` / `ReadToEnd`)
     let raw_no_std = raw_lower.strip_prefix("std::").unwrap_or(&raw_lower);
     if matches!(
         raw_no_std,
@@ -1399,8 +1608,10 @@ pub fn classify_source_call_with_type(
             | "getline"
             | "getchar"
             | "read"
-    ) || matches!(method, "readLine" | "nextLine" | "read_line" | "ReadString")
-    {
+    ) || matches!(
+        method,
+        "readLine" | "ReadLine" | "ReadToEnd" | "nextLine" | "read_line" | "ReadString"
+    ) {
         if language == "python" && method == "read" && !recv_lower.contains("stdin") {
             return Some(BIT_FILE_INPUT | ALL_INJECTION_HAZ);
         }
@@ -1481,6 +1692,35 @@ pub fn classify_sanitizer(
         "uuid.uuid" | "int32.parse" | "int64.parse" | "int.parse" | "guid.parse"
     ) {
         return Some(ALL_INJECTION_HAZ);
+    }
+
+    // 1b. PHP `filter_var` & `addslashes`
+    if method_lower == "filter_var" {
+        let args_upper = arg_texts.join(",").to_ascii_uppercase();
+        if args_upper.contains("FILTER_SANITIZE_EMAIL")
+            || args_upper.contains("FILTER_VALIDATE_EMAIL")
+        {
+            return None;
+        }
+        if args_upper.contains("FILTER_SANITIZE_NUMBER_INT")
+            || args_upper.contains("FILTER_VALIDATE_INT")
+            || args_upper.contains("FILTER_VALIDATE_FLOAT")
+            || args_upper.contains("FILTER_VALIDATE_BOOLEAN")
+            || args_upper.contains("FILTER_VALIDATE_BOOL")
+            || args_upper.contains("FILTER_VALIDATE_IP")
+            || args_upper.contains("FILTER_VALIDATE_MAC")
+        {
+            return Some(ALL_INJECTION_HAZ);
+        }
+        if args_upper.contains("FILTER_SANITIZE_SPECIAL_CHARS")
+            || args_upper.contains("FILTER_SANITIZE_FULL_SPECIAL_CHARS")
+        {
+            return Some(HAZ_XSS);
+        }
+        return None;
+    }
+    if method_lower == "addslashes" {
+        return Some(HAZ_SQLI | HAZ_XPATHI);
     }
 
     // 2. XSS / HTML contextual encoders -> HAZ_XSS
@@ -1685,6 +1925,8 @@ pub fn classify_guard_predicate(callee_raw: &str, method: &str) -> Option<u64> {
             | "fullmatch"
             | "ismatch"
             | "matchstring"
+            | "preg_match"
+            | "in_array"
             | "isalnum"
             | "isalpha"
             | "isdigit"
@@ -1694,7 +1936,10 @@ pub fn classify_guard_predicate(callee_raw: &str, method: &str) -> Option<u64> {
             | "is_alphanumeric"
             | "is_numeric"
             | "is_ascii_alphanumeric"
-    ) || raw_lower.contains("regex") && method_lower == "test"
+    ) || ((raw_lower.contains("regex")
+        || raw_lower.starts_with('/')
+        || raw_lower.starts_with("new regexp"))
+        && method_lower == "test")
     {
         return Some(ALL_INJECTION_HAZ);
     }
@@ -1708,7 +1953,7 @@ pub fn classify_guard_predicate(callee_raw: &str, method: &str) -> Option<u64> {
 
     if matches!(
         method_lower.as_str(),
-        "contains" | "includes" | "allowlist" | "whitelist" | "equals" | "equalsignorecase"
+        "contains" | "includes" | "has" | "allowlist" | "whitelist" | "equals" | "equalsignorecase"
     ) {
         return Some(HAZ_SSRF | HAZ_PATH | HAZ_REDIRECT | HAZ_CMDI | HAZ_SQLI | HAZ_XSS);
     }
@@ -1895,7 +2140,12 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
             | "into_owned"
             | "as_str"
             | "as_bytes"
+            | "as_ptr"
+            | "as_mut_ptr"
+            | "as_c_str"
             | "into_bytes"
+            | "bytes"
+            | "chunk"
             | "to_vec"
             | "to_s"
             | "getbytes"
@@ -1921,6 +2171,7 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
             | "unmarshal"
             | "stringbuilder"
             | "stringbuffer"
+            | "stringreader"
             | "newdecoder"
             | "xmlparser"
             // Path / URL / File wrappers
@@ -2149,6 +2400,26 @@ pub fn classify_out_param_call_with_args(
         }
     }
 
+    // PHP `exec($cmd, $result, $ret)` populates `$result` out-param when `$cmd` is a static literal
+    // (dynamic `$cmd` falls through to the CMDi sink check!).
+    if matches!(lang, "php" | "php_only") && callee_lower == "exec" && arg_texts.len() >= 2 {
+        let cmd_is_static_lit = arg_texts.first().is_some_and(|a0| {
+            let t = a0.trim();
+            (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+                || (t.starts_with('"')
+                    && t.ends_with('"')
+                    && t.len() >= 2
+                    && !t.contains('$')
+                    && !t.contains('.'))
+        });
+        if cmd_is_static_lit {
+            return Some(OutParamKind::DirectSource {
+                target_arg: 1,
+                mask: BIT_CLI_ARG | BIT_IPC_NET | ALL_INJECTION_HAZ,
+            });
+        }
+    }
+
     if method_lower == "decode" {
         if callee_lower.contains("urldecoder")
             || callee_lower.contains("base64")
@@ -2200,6 +2471,15 @@ pub fn is_value_returning_sink(callee_lower: &str, method_lower: &str) -> bool {
             | "text"
             | "raw"
             | "prepare"
+            | "sqlcommand"
+            | "oledbcommand"
+            | "odbccommand"
+            | "npgsqlcommand"
+            | "mysqlcommand"
+            | "directorysearcher"
+            | "newsearchrequest"
+            | "shell_exec"
+            | "system"
     )
 }
 
@@ -2282,11 +2562,59 @@ pub fn is_safe_xml_or_deser_call(lang: &str, callee_lower: &str, arg_texts: &[St
         return true;
     }
 
-    // Ruby `Nokogiri::XML` with `NONET` / `NODTDLOAD` and without `NOENT`
+    // Ruby `Nokogiri::XML` with `NONET` / `NODTDLOAD` and without `NOENT` / `DTDLOAD`
     if lang == "ruby"
-        && callee_lower == "nokogiri::xml"
+        && matches!(
+            callee_lower,
+            "nokogiri::xml" | "nokogiri::xml.parse" | "nokogiri::xml::document.parse"
+        )
         && (compact_args.contains("nonet") || compact_args.contains("nodtdload"))
         && !compact_args.contains("noent")
+        && !(compact_args.contains("dtdload") && !compact_args.contains("nodtdload"))
+    {
+        return true;
+    }
+
+    // PHP `simplexml_load_string` / `DOMDocument::loadXML` with `LIBXML_NONET` and without
+    // `LIBXML_NOENT` / `LIBXML_DTDLOAD`, and `Yaml::parse` without `PARSE_OBJECT`
+    if matches!(lang, "php" | "php_only") {
+        if matches!(leaf, "simplexml_load_string" | "loadxml")
+            && compact_args.contains("libxml_nonet")
+            && !compact_args.contains("libxml_noent")
+            && !compact_args.contains("libxml_dtdload")
+        {
+            return true;
+        }
+        if callee_lower.contains("yaml::parse") && !compact_args.contains("parse_object") {
+            return true;
+        }
+    }
+
+    // Python `xml.dom.minidom.parseString` using default `xml.sax.make_parser()` without
+    // `feature_external_ges=True` is safe against XXE; also exclude `resp.set_cookie(...)`
+    // from speculative MNET header-injection sinks (cookie flags are checked directly by rule 20).
+    if lang == "python" {
+        if matches!(
+            callee_lower,
+            "xml.dom.minidom.parsestring" | "minidom.parsestring"
+        ) && compact_args.contains("make_parser")
+            && !compact_args.contains("feature_external_ges=true")
+        {
+            return true;
+        }
+        if leaf == "set_cookie" && callee_lower.contains('.') {
+            return true;
+        }
+    }
+
+    // Swift `NSKeyedUnarchiver.unarchivedObject(ofClass:from:)` enforces NSSecureCoding
+    if lang == "swift"
+        && callee_lower.contains("nskeyedunarchiver")
+        && matches!(
+            leaf,
+            "unarchivedobject" | "unarchivedarrayofobjects" | "unarchiveddictionary"
+        )
+        && (compact_args.contains("ofclass:") || compact_args.contains("ofclasses:"))
     {
         return true;
     }
@@ -2386,8 +2714,10 @@ pub fn is_parameterized_sql_call(
             | "sqlite3_prepare"
             | "sqlite3_prepare_v3"
             | "sqlite3_prepare16_v2"
-    ) || (matches!(mlower.as_str(), "fetchall" | "fetchone" | "fetchcursor")
-        && arg_const_strs.first().is_some_and(Option::is_none)
+    ) || (matches!(
+        mlower.as_str(),
+        "fetchall" | "fetchone" | "fetchcursor" | "mysql_query" | "mysql_real_query"
+    ) && arg_const_strs.first().is_some_and(Option::is_none)
         && arg_const_strs.get(1).is_some_and(Option::is_some))
     {
         1
@@ -2498,7 +2828,30 @@ pub fn classify_sink_with_type(
             || recv_or_type("database"));
     let is_rust_sqlx = matches!(
         raw_lower.as_str(),
-        "sqlx::query" | "sqlx::raw_sql" | "sqlx::query_as" | "sqlx::query_scalar"
+        "sqlx::query"
+            | "sqlx::raw_sql"
+            | "sqlx::query_as"
+            | "sqlx::query_scalar"
+            | "diesel::sql_query"
+    );
+    let is_php_laravel_db = matches!(language, "php" | "php_only")
+        && (recv_or_type("db") || raw_lower.starts_with("db::"))
+        && matches!(
+            method,
+            "select" | "selectOne" | "statement" | "unprepared" | "insert" | "update" | "delete"
+        );
+    let is_csharp_sql_cmd_exec = matches!(
+        method,
+        "ExecuteNonQuery"
+            | "ExecuteReader"
+            | "ExecuteScalar"
+            | "ExecuteNonQueryAsync"
+            | "ExecuteReaderAsync"
+            | "ExecuteScalarAsync"
+    );
+    let is_csharp_sql_cmd_ctor = matches!(
+        method,
+        "SqlCommand" | "OleDbCommand" | "OdbcCommand" | "NpgsqlCommand" | "MySqlCommand"
     );
     // Exclude HTTP `session.update(...)` (e.g. Ruby Rails/Sinatra session) from SQLi so it
     // classifies as Trust Boundary Violation (rule 15) instead.
@@ -2535,6 +2888,7 @@ pub fn classify_sink_with_type(
                 | "sqlite3_prepare_v3"
                 | "sqlite3_prepare16_v2"
                 | "mysql_query"
+                | "mysql_real_query"
                 | "ExecuteSqlRaw"
                 | "FromSqlRaw"
                 | "ExecuteSqlCommand"
@@ -2550,10 +2904,14 @@ pub fn classify_sink_with_type(
             || is_kotlin_exposed_exec
             || is_db_prepare
             || is_rust_sqlx
+            || is_php_laravel_db
+            || is_csharp_sql_cmd_exec
+            || is_csharp_sql_cmd_ctor
             || (matches!(
                 method,
                 "execute" | "query" | "Query" | "Exec" | "raw" | "Raw" | "update"
             ) && (recv_or_type("db")
+                || recv_or_type("gorm")
                 || recv_or_type("conn")
                 || recv_or_type("cur")
                 || recv_or_type("cursor")
@@ -2575,10 +2933,24 @@ pub fn classify_sink_with_type(
                 || recv_or_type("database")
                 || recv_lower.is_empty() && matches!(language, "php" | "php_only"))))
     {
-        if is_parameterized_sql_call(callee_raw, method, arg_const_strs) {
+        // Spring JdbcTemplate `queryForObject(sql, new Object[] {}, ...)` with an empty bind
+        // array is NOT parameterized — never suppress SQLi on it.
+        let has_empty_bind_array = matches!(
+            method,
+            "queryForObject"
+                | "queryForList"
+                | "queryForMap"
+                | "queryForRowSet"
+                | "query"
+                | "update"
+        ) && arg_texts.iter().skip(1).any(|a| {
+            let c = a.replace([' ', '\t', '\n', '\r'], "");
+            c == "newObject[]{}" || c == "newObject[0]" || c == "[]"
+        });
+        if !has_empty_bind_array && is_parameterized_sql_call(callee_raw, method, arg_const_strs) {
             return None;
         }
-        let primary = if is_swift_grdb {
+        let primary = if is_swift_grdb || is_csharp_sql_cmd_exec {
             None
         } else if matches!(
             mlower.as_str(),
@@ -2593,7 +2965,9 @@ pub fn classify_sink_with_type(
                 | "sqlite3_prepare"
                 | "sqlite3_prepare_v3"
                 | "sqlite3_prepare16_v2"
-        ) {
+        ) || (matches!(language, "c" | "cpp")
+            && matches!(mlower.as_str(), "mysql_query" | "mysql_real_query"))
+        {
             Some(1)
         } else {
             Some(0)
@@ -2606,6 +2980,7 @@ pub fn classify_sink_with_type(
         && (recv_or_type("processbuilder")
             || recv_lower == "pb"
             || recv_lower.contains("procbuilder"));
+    let is_csharp_process_start = method == "Start" && recv_or_type("process");
     let is_rust_command_new = language == "rust"
         && (raw_lower == "command::new" || raw_lower.ends_with("::command::new"));
     let is_rust_command_method = language == "rust"
@@ -2639,7 +3014,10 @@ pub fn classify_sink_with_type(
             | "tokio::process::command::new"
             | "process.start"
             | "open3.capture2"
+            | "open3.capture2e"
             | "open3.capture3"
+            | "open3.popen2"
+            | "open3.popen2e"
             | "open3.popen3"
             | "kernel.system"
             | "kernel.exec"
@@ -2654,6 +3032,7 @@ pub fn classify_sink_with_type(
         method,
         "execSync" | "spawnSync" | "shell_exec" | "passthru" | "proc_open" | "ProcessBuilder"
     ) || is_java_process_builder
+        || is_csharp_process_start
         || is_rust_command_new
         || is_rust_command_method
         || is_swift_process_run
@@ -2663,7 +3042,7 @@ pub fn classify_sink_with_type(
                 || recv_lower.contains("cp")
                 || recv_lower.is_empty()
                     && matches!(language, "php" | "php_only" | "c" | "cpp" | "ruby")))
-        || (method == "Command" && recv_lower.contains("exec"))
+        || (matches!(method, "Command" | "CommandContext") && recv_lower.contains("exec"))
         || (language == "bash" && matches!(method, "eval" | "sh" | "bash"))
     {
         // For `subprocess.run(["ls", x])` without `shell=True`, argv list with literal binary is safe.
@@ -2674,6 +3053,29 @@ pub fn classify_sink_with_type(
             && !arg_texts
                 .iter()
                 .any(|a| a.replace(' ', "").contains("shell=True"))
+        {
+            return None;
+        }
+        // Go `exec.Command("ls", user)` (arg 0) & `exec.CommandContext(ctx, "ls", user)` (arg 1):
+        // direct execve with a literal non-shell binary cannot suffer shell command injection.
+        if (raw_lower == "exec.command" || (method == "Command" && recv_lower.contains("exec")))
+            && let Some(bin) = extract_quoted_arg(arg_const_strs, arg_texts, 0)
+            && (!is_shell_binary(bin) || is_safe_env_argv(bin, arg_const_strs, arg_texts))
+        {
+            return None;
+        }
+        if (raw_lower == "exec.commandcontext"
+            || (method == "CommandContext" && recv_lower.contains("exec")))
+            && let Some(bin) = extract_quoted_arg(arg_const_strs, arg_texts, 1)
+            && (!is_shell_binary(bin)
+                || (bin
+                    .trim()
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(bin)
+                    .eq_ignore_ascii_case("env")
+                    && extract_quoted_arg(arg_const_strs, arg_texts, 2)
+                        .is_some_and(|next| !is_shell_binary(next))))
         {
             return None;
         }
@@ -2715,6 +3117,15 @@ pub fn classify_sink_with_type(
     ) {
         return Some(sink_spec(14, Some(0)));
     }
+    // Freemarker `new Template(name, reader, cfg)`, `putTemplate(name, src)`, `Template.process(...)`
+    if method == "putTemplate"
+        || (matches!(language, "java" | "kotlin") && method == "Template" && arg_texts.len() >= 2)
+    {
+        return Some(sink_spec(14, Some(1)));
+    }
+    if matches!(language, "java" | "kotlin") && method == "process" && recv_or_type("template") {
+        return Some(sink_spec(14, None));
+    }
 
     // 4. Cross-Site Scripting (XSS) (rule_id = 3)
     let is_swift_response_body =
@@ -2737,6 +3148,16 @@ pub fn classify_sink_with_type(
                     || ctl.starts_with("application/octet-stream"))
                     && !ctl.contains("html")
             });
+    let is_ruby_send_data_html = language == "ruby"
+        && method == "send_data"
+        && arg_texts
+            .iter()
+            .any(|a| a.to_ascii_lowercase().contains("text/html"));
+    let is_go_fprintf_http = raw_lower == "fmt.fprintf"
+        && !arg_texts.first().is_some_and(|a0| {
+            let l = a0.trim().to_ascii_lowercase();
+            l == "os.stdout" || l == "os.stderr" || is_in_memory_writer(&l)
+        });
     let is_mem_writer = is_in_memory_writer(&raw_lower)
         || is_in_memory_writer(&recv_lower)
         || is_in_memory_writer(&recv_type_lower);
@@ -2749,22 +3170,26 @@ pub fn classify_sink_with_type(
                 | "res.write"
                 | "res.end"
                 | "response.write"
+                | "httpresponse.write"
                 | "make_response"
                 | "httpresponse"
                 | "mark_safe"
                 | "markup"
-                | "fmt.fprintf"
+                | "template.html"
                 | "io.writestring"
-        ) || matches!(
-            method,
-            "insertAdjacentHTML"
-                | "html_safe"
-                | "mark_safe"
-                | "respondText"
-                | "respondHtml"
-                | "loadHTMLString"
-                | "evaluateJavaScript"
-        ) || is_swift_response_body
+        ) || is_go_fprintf_http
+            || is_ruby_send_data_html
+            || matches!(
+                method,
+                "insertAdjacentHTML"
+                    | "html_safe"
+                    | "mark_safe"
+                    | "respondText"
+                    | "respondHtml"
+                    | "loadHTMLString"
+                    | "evaluateJavaScript"
+            )
+            || is_swift_response_body
             || is_cpp_set_content_xss
             || (matches!(
                 method,
@@ -2779,14 +3204,21 @@ pub fn classify_sink_with_type(
                 && !is_mem_writer)
             || (matches!(language, "php" | "php_only") && matches!(method, "echo" | "print")))
     {
-        let primary = if matches!(raw_lower.as_str(), "fmt.fprintf" | "io.writestring")
-            || matches!(method, "HTML" | "String")
+        let primary = if raw_lower == "io.writestring"
+            || (matches!(method, "HTML" | "String") && raw_lower != "template.html")
         {
             Some(1)
+        } else if is_go_fprintf_http {
+            // `fmt.Fprintf(w, format, args...)`: check format AND interpolated args (`None`)
+            None
         } else if matches!(
             method,
             "respondText" | "respondHtml" | "loadHTMLString" | "evaluateJavaScript"
-        ) || is_cpp_set_content_xss
+        ) || raw_lower == "make_response"
+            || method == "make_response"
+            || raw_lower == "template.html"
+            || is_cpp_set_content_xss
+            || is_ruby_send_data_html
         {
             Some(0)
         } else {
@@ -2812,6 +3244,12 @@ pub fn classify_sink_with_type(
     }
 
     // 5. Path Traversal (rule_id = 4)
+    let is_swift_filemanager_path = language == "swift"
+        && matches!(
+            method,
+            "contents" | "contentsOfDirectory" | "removeItem" | "createFile"
+        )
+        && recv_or_type("filemanager");
     let is_swift_path_sink = language == "swift"
         && ((method == "Data"
             && arg_texts
@@ -2823,10 +3261,7 @@ pub fn classify_sink_with_type(
                     t.starts_with("contentsOfFile:") || t.starts_with("contentsOf:")
                 }))
             || (is_swift_write_to_file && !recv_or_type("response") && !recv_or_type("writer"))
-            || (matches!(
-                method,
-                "contents" | "contentsOfDirectory" | "removeItem" | "createFile"
-            ) && recv_or_type("filemanager")));
+            || is_swift_filemanager_path);
     let is_py_pathlib_method = language == "python"
         && matches!(
             method,
@@ -2846,6 +3281,24 @@ pub fn classify_sink_with_type(
     let is_cpp_fstream = matches!(language, "cpp" | "c")
         && matches!(method, "ifstream" | "ofstream" | "fstream")
         && (recv_lower.is_empty() || recv_lower == "std");
+    let is_c_remove_file = matches!(language, "c" | "cpp")
+        && matches!(raw_lower.as_str(), "std::remove" | "remove")
+        && arg_texts.len() == 1;
+    let is_csharp_stream_reader_path = method == "StreamReader"
+        && !arg_texts.first().is_some_and(|a| {
+            let l = a.to_ascii_lowercase();
+            l.contains("stream") || l.contains("body")
+        });
+    let is_java_files_io = matches!(
+        method,
+        "newInputStream"
+            | "newOutputStream"
+            | "readAllBytes"
+            | "readString"
+            | "readAllLines"
+            | "newBufferedReader"
+            | "newBufferedWriter"
+    ) && recv_or_type("files");
     if matches!(
         raw_lower.as_str(),
         "open"
@@ -2892,6 +3345,14 @@ pub fn classify_sink_with_type(
             | "std::fs::metadata"
             | "std::fs::file::open"
             | "std::fs::file::create"
+            | "tokio::fs::read"
+            | "tokio::fs::read_to_string"
+            | "tokio::fs::write"
+            | "tokio::fs::remove_file"
+            | "tokio::fs::metadata"
+            | "tokio::fs::file::open"
+            | "tokio::fs::file::create"
+            | "tokio::fs::open"
             | "fs::read"
             | "fs::read_to_string"
             | "fs::write"
@@ -2909,36 +3370,55 @@ pub fn classify_sink_with_type(
             | "ifstream"
             | "ofstream"
             | "fstream"
-            | "readfile"
             | "file.read"
             | "file.open"
+            | "file.exists"
+            | "file.delete"
+            | "file.create"
             | "file.readalltext"
+            | "file.writealltext"
+            | "file.readallbytes"
+            | "file.writeallbytes"
+            | "file.readalllines"
             | "file.openread"
-    ) || matches!(
-        method,
-        "FileInputStream"
-            | "FileOutputStream"
-            | "FileReader"
-            | "FileWriter"
-            | "sendFile"
-            | "send_file"
-            | "send_from_directory"
-            | "readFile"
-            | "readFileSync"
-            | "writeFile"
-            | "writeFileSync"
-            | "createReadStream"
-            | "ReadAllText"
-            | "OpenRead"
-    ) || (method == "File" && (recv_lower.is_empty() || recv_lower == "java.io"))
+            | "file.openwrite"
+    ) || (raw_lower == "readfile" && !matches!(language, "c" | "cpp"))
+        || matches!(
+            method,
+            "FileInputStream"
+                | "FileOutputStream"
+                | "FileReader"
+                | "FileWriter"
+                | "FileStream"
+                | "StreamWriter"
+                | "sendFile"
+                | "send_file"
+                | "send_from_directory"
+                | "readFileSync"
+                | "writeFile"
+                | "writeFileSync"
+                | "createReadStream"
+                | "ReadAllText"
+                | "WriteAllText"
+                | "ReadAllBytes"
+                | "WriteAllBytes"
+                | "ReadAllLines"
+                | "OpenRead"
+                | "OpenWrite"
+        )
+        || (method == "readFile" && (!matches!(language, "c" | "cpp") || !recv_lower.is_empty()))
+        || (method == "File" && (recv_lower.is_empty() || recv_lower == "java.io"))
         || (language == "python" && method == "Path" && recv_lower.is_empty())
         || is_py_pathlib_method
         || is_swift_path_sink
         || is_cpp_fstream
+        || is_c_remove_file
+        || is_csharp_stream_reader_path
+        || is_java_files_io
     {
         let primary = if raw_lower == "http.servefile" {
             Some(2)
-        } else if is_swift_write_to_file {
+        } else if is_swift_write_to_file || is_swift_filemanager_path {
             Some(0)
         } else if is_swift_path_sink
             || is_py_pathlib_method
@@ -2988,6 +3468,15 @@ pub fn classify_sink_with_type(
             || recv_or_type("reqwest")
             || recv_or_type("ureq")
             || recv_or_type("surf"));
+    let is_c_curl_url = raw_lower == "curl_easy_setopt"
+        && arg_texts
+            .get(1)
+            .is_some_and(|a| a.to_ascii_uppercase().contains("CURLOPT_URL"));
+    let is_okhttp_builder_url = method == "url"
+        && (recv_or_type("request.builder")
+            || recv_or_type("requestbuilder")
+            || recv_lower.contains("builder")
+            || recv_lower.contains("okhttp"));
     if matches!(
         raw_lower.as_str(),
         "requests.get"
@@ -3011,6 +3500,9 @@ pub fn classify_sink_with_type(
             | "https.request"
             | "http.newrequest"
             | "http.newrequestwithcontext"
+            | "net.dial"
+            | "net.dialtimeout"
+            | "net.dialcontext"
             | "reqwest::get"
             | "reqwest::blocking::get"
             | "tcpstream::connect"
@@ -3021,6 +3513,10 @@ pub fn classify_sink_with_type(
             | "std::net::udpsocket::connect"
             | "tokio::net::udpsocket::connect"
             | "net::http.get"
+            | "net::http.new"
+            | "net::http.start"
+            | "net::http.get_response"
+            | "net::http.post_form"
             | "uri.open"
             | "curl_setopt"
     ) || is_open_connection
@@ -3028,6 +3524,8 @@ pub fn classify_sink_with_type(
         || is_swift_vapor_client
         || is_rust_socket_connect
         || is_rust_http_client
+        || is_c_curl_url
+        || is_okhttp_builder_url
         || (matches!(
             method,
             "getForObject" | "GetAsync" | "GetStringAsync" | "dataTask" | "newBuilder"
@@ -3041,9 +3539,16 @@ pub fn classify_sink_with_type(
         let primary = if is_open_connection || (is_rust_http_client && method == "request") {
             // `url.openConnection()` takes 0 arguments; `client.request(method, url)` carries URL in arg 1 (or arg 0).
             None
-        } else if raw_lower == "http.newrequest" {
+        } else if matches!(
+            raw_lower.as_str(),
+            "http.newrequest" | "net.dial" | "net.dialtimeout"
+        ) {
             Some(1)
-        } else if raw_lower == "http.newrequestwithcontext" || raw_lower == "curl_setopt" {
+        } else if matches!(
+            raw_lower.as_str(),
+            "http.newrequestwithcontext" | "net.dialcontext" | "curl_setopt"
+        ) || is_c_curl_url
+        {
             Some(2)
         } else {
             Some(0)
@@ -3058,6 +3563,9 @@ pub fn classify_sink_with_type(
         && (args_joined_nospace.contains("create_additions:true")
             || args_joined_nospace.contains("create_additions=>true")))
         || (language == "ruby" && raw_lower == "json.load");
+    let is_php_yaml_parse_object = matches!(language, "php" | "php_only")
+        && raw_lower.contains("yaml::parse")
+        && args_joined_nospace.contains("parse_object");
     let is_yaml_unsafe_load = !is_safe_xml_deser
         && (raw_lower == "yaml.load" || (method == "load" && recv_or_type("yaml")))
         && !arg_texts.iter().any(|a| {
@@ -3081,12 +3589,13 @@ pub fn classify_sink_with_type(
             | "netdatacontractserializer.deserialize"
     ) || is_yaml_unsafe_load
         || is_ruby_json_unsafe
+        || is_php_yaml_parse_object
         || matches!(
             method,
             "readObject" | "readUnshared" | "XMLDecoder" | "fromXML"
         )
     {
-        let primary = if is_ruby_json_unsafe || is_yaml_unsafe_load {
+        let primary = if is_ruby_json_unsafe || is_yaml_unsafe_load || is_php_yaml_parse_object {
             Some(0)
         } else {
             None
@@ -3110,7 +3619,7 @@ pub fn classify_sink_with_type(
         && method == "XMLDocument"
         && !args_joined_nospace.contains("nodeloadexternalentitiesnever");
     if (!is_safe_xml_deser
-        && matches!(
+        && (matches!(
             raw_lower.as_str(),
             "xml.etree.elementtree.fromstring"
                 | "xml.dom.minidom.parsestring"
@@ -3119,11 +3628,12 @@ pub fn classify_sink_with_type(
                 | "simplexml_load_string"
                 | "domdocument::loadxml"
                 | "nokogiri::xml"
-        ))
+                | "nokogiri::xml.parse"
+                | "nokogiri::xml::document.parse"
+        ) || matches!(method, "loadXML" | "LoadXml")))
         || is_libxml_noent
         || is_c_libxml2_unsafe
         || is_swift_xml_doc
-        || matches!(method, "loadXML" | "LoadXml")
         || (method == "parse"
             && (recv_or_type("builder")
                 || recv_or_type("sax")
@@ -3139,29 +3649,78 @@ pub fn classify_sink_with_type(
     }
 
     // 9. LDAP Injection (rule_id = 8)
+    let is_csharp_dir_searcher = method == "DirectorySearcher"
+        || (matches!(method, "FindOne" | "FindAll")
+            && (recv_or_type("searcher") || recv_or_type("directory") || language == "csharp"));
     if matches!(
         method,
-        "search_s" | "search_ext" | "search_ext_s" | "ldap_search"
-    ) || (method == "search"
-        && (recv_or_type("ldap")
-            || recv_or_type("dir")
-            || recv_or_type("dircontext")
-            || recv_or_type("ctx")))
-        || (method == "compare" && (recv_or_type("ldap") || recv_or_type("dircontext")))
+        "search_s"
+            | "search_ext"
+            | "search_ext_s"
+            | "ldap_search"
+            | "ldap_list"
+            | "ldap_read"
+            | "NewSearchRequest"
+    ) || is_csharp_dir_searcher
+        || (matches!(method, "search" | "Search" | "SearchWithPaging")
+            && (recv_or_type("ldap")
+                || recv_or_type("dir")
+                || recv_or_type("dircontext")
+                || recv_or_type("ctx")))
+        || (matches!(
+            method,
+            "compare" | "Compare" | "modify" | "Modify" | "replace_attribute" | "construct"
+        ) && (recv_or_type("ldap") || recv_or_type("dircontext")))
     {
         return Some(sink_spec(8, None));
     }
 
     // 10. XPath Injection (rule_id = 9)
+    let is_py_elementpath = raw_lower == "elementpath.select"
+        || (language == "python" && method == "select" && recv_or_type("elementpath"));
+    let is_go_xmlquery = raw_lower.starts_with("xmlquery.find");
+    let is_ruby_rexml_xpath =
+        raw_lower.starts_with("rexml::xpath.") && matches!(method, "first" | "each" | "match");
+    let is_rust_sxd_xpath = raw_lower == "sxd_xpath::evaluate_xpath" || method == "evaluate_xpath";
+    if is_py_elementpath || is_go_xmlquery {
+        return Some(sink_spec(9, Some(1)));
+    }
+    if is_ruby_rexml_xpath {
+        let primary = if arg_texts.len() >= 2 {
+            Some(1)
+        } else {
+            Some(0)
+        };
+        return Some(sink_spec(9, primary));
+    }
+    if is_rust_sxd_xpath {
+        return Some(sink_spec(9, None));
+    }
     if matches!(
         method,
-        "SelectNodes" | "SelectSingleNode" | "selectNodes" | "selectSingleNode"
-    ) || (matches!(method, "evaluate" | "compile" | "query") && recv_or_type("xpath"))
+        "SelectNodes"
+            | "SelectSingleNode"
+            | "selectNodes"
+            | "selectSingleNode"
+            | "xmlXPathEvalExpression"
+            | "xmlXPathEval"
+            | "xmlXPathCtxtCompile"
+    ) || matches!(
+        raw_lower.as_str(),
+        "lxml.etree.xpath" | "domxpath::query" | "domxpath::evaluate"
+    ) || (language == "python" && matches!(method, "XPath" | "xpath"))
+        || (matches!(
+            method,
+            "evaluate" | "Evaluate" | "compile" | "Compile" | "query" | "Select"
+        ) && (recv_or_type("xpath") || recv_or_type("navigator")))
     {
         return Some(sink_spec(9, Some(0)));
     }
 
     // 11. Code Injection / Eval (rule_id = 10)
+    if method == "CompileAssemblyFromSource" {
+        return Some(sink_spec(10, None));
+    }
     if matches!(
         raw_lower.as_str(),
         "eval"
@@ -3172,11 +3731,16 @@ pub fn classify_sink_with_type(
             | "create_function"
             | "ognl.getvalue"
             | "mvel.eval"
+            | "class.forname"
+            | "rubyvm::instructionsequence.compile"
+            | "rubyvm::instructionsequence.compile_file"
     ) || matches!(
         method,
         "instance_eval" | "class_eval" | "module_eval" | "parseExpression"
-    ) || (method == "eval"
-        && (recv_lower.is_empty() || recv_or_type("engine") || recv_or_type("script")))
+    ) || (method == "forName" && recv_or_type("class"))
+        || (raw_lower.contains("instructionsequence") && mlower == "compile")
+        || (method == "eval"
+            && (recv_lower.is_empty() || recv_or_type("engine") || recv_or_type("script")))
     {
         return Some(sink_spec(10, Some(0)));
     }
@@ -3187,11 +3751,21 @@ pub fn classify_sink_with_type(
         "sendRedirect"
             | "redirect"
             | "redirect_to"
+            | "redirect_back_or_to"
             | "Redirect"
+            | "RedirectHandler"
+            | "RedirectResponse"
             | "LocalRedirect"
             | "RedirectPermanent"
             | "set_redirect"
-    ) {
+    ) || matches!(
+        raw_lower.as_str(),
+        "redirect::to" | "redirect::permanent" | "redirect::temporary" | "http.redirecthandler"
+    ) || raw_lower.ends_with("::redirect::to")
+        || (language == "swift"
+            && method == "open"
+            && (recv_or_type("uiapplication") || recv_lower.contains("uiapplication")))
+    {
         let primary = if raw_lower == "http.redirect" {
             Some(2)
         } else if recv_lower == "c" && method == "Redirect" {
@@ -3205,7 +3779,15 @@ pub fn classify_sink_with_type(
     // 13. HTTP Header / CRLF Injection (rule_id = 12) — or Open Redirect (rule_id = 11) for `Location`
     if matches!(
         method,
-        "setHeader" | "addHeader" | "set_header" | "add_header" | "insert_header" | "append_header"
+        "setHeader"
+            | "addHeader"
+            | "AddHeader"
+            | "AppendHeader"
+            | "AppendCookie"
+            | "set_header"
+            | "add_header"
+            | "insert_header"
+            | "append_header"
     ) || (matches!(method, "Set" | "Add") && recv_or_type("header"))
         || (matches!(language, "php" | "php_only") && method == "header")
     {
@@ -3241,15 +3823,50 @@ pub fn classify_sink_with_type(
     }
 
     // 15. Trust Boundary Violation (rule_id = 15) — check BOTH key and value args (`None`)
-    if matches!(method, "setAttribute" | "putValue" | "update") && recv_or_type("session") {
+    if (matches!(method, "setAttribute" | "putValue" | "update") && recv_or_type("session"))
+        || (matches!(language, "php" | "php_only")
+            && ((raw_lower == "session"
+                && (arg_texts.len() >= 2
+                    || arg_texts
+                        .first()
+                        .is_some_and(|a| a.contains("=>") || a.trim_start().starts_with('['))))
+                || (method == "put" && recv_or_type("session"))))
+        || (language == "go"
+            && ((method == "Set"
+                && (recv_lower == "c"
+                    || recv_lower == "ctx"
+                    || recv_or_type("gin.context")
+                    || recv_or_type("echo.context")
+                    || recv_or_type("session")))
+                || (matches!(method, "HSet" | "Set") && recv_or_type("redis"))))
+        || (language == "rust"
+            && matches!(method, "insert" | "extend" | "insert_raw")
+            && (recv_or_type("session") || recv_or_type("app_context") || recv_or_type("context")))
+        || (language == "ruby"
+            && (raw_lower == "settings.set" || method == "set" && recv_or_type("settings")))
+        || (raw_lower == "object.assign"
+            && arg_texts
+                .first()
+                .is_some_and(|a| a.to_ascii_lowercase().contains("session")))
+    {
         return Some(sink_spec(15, None));
+    }
+
+    // 16. Externally-Controlled Format String (rule_id = 25) — Swift `String(format: ...)`
+    if language == "swift"
+        && method == "String"
+        && arg_texts
+            .first()
+            .is_some_and(|a| a.trim_start().starts_with("format:"))
+    {
+        return Some(sink_spec(25, Some(0)));
     }
 
     None
 }
 
 // -----------------------------------------------------------------------------
-// Direct Semantic Checks (`rule_id = 16..=21`)
+// Direct Semantic Checks (`rule_id = 7, 16..=21, 35, 36`)
 // -----------------------------------------------------------------------------
 
 /// Result of a direct non-taint semantic check.
@@ -3259,7 +3876,362 @@ pub struct DirectMatch {
     pub message: String,
 }
 
-/// Inspects a call site for direct crypto, TLS, cookie, or deserialization misconfigurations.
+/// Returns true if a Go call invokes a non-cryptographic `math/rand` PRNG function.
+///
+/// Intended to be gated on a `math/rand` import in the caller file so `crypto/rand`
+/// (`rand.Read`, `rand.Int`, etc.) has 0% false positives.
+pub fn is_go_math_rand_call(callee_lower: &str) -> bool {
+    let trimmed = callee_lower.trim();
+    if trimmed.starts_with("math/rand.") {
+        return true;
+    }
+    matches!(
+        trimmed,
+        "rand.intn"
+            | "rand.int32n"
+            | "rand.int64n"
+            | "rand.int31n"
+            | "rand.int63n"
+            | "rand.int"
+            | "rand.int31"
+            | "rand.int63"
+            | "rand.float64"
+            | "rand.float32"
+            | "rand.new"
+            | "rand.newsource"
+            | "rand.uint32"
+            | "rand.uint64"
+            | "rand.perm"
+            | "rand.shuffle"
+            | "rand.seed"
+    )
+}
+
+fn is_opaque_options_ident(arg: &str) -> bool {
+    let t = arg.trim().trim_start_matches('$');
+    if t.is_empty() || t.contains(['{', '}', '[', ']', '(', ')', '"', '\'', ':', '=', ',']) {
+        return false;
+    }
+    t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_set_cookie_header_name(arg0: &str) -> bool {
+    let trimmed = arg0.trim();
+    let unq = trimmed.trim_matches(['"', '\'', '`']).trim();
+    if unq.eq_ignore_ascii_case("set-cookie") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("httpheaders.set_cookie")
+        || lower.ends_with("::set_cookie")
+        || lower.ends_with(".set_cookie")
+        || lower == "set_cookie"
+}
+
+fn cookie_value_has_assignment_without_secure(val_text: &str) -> bool {
+    let trimmed = val_text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("secure") {
+        return false;
+    }
+    // Require a cookie literal/template containing `=` (e.g. `"session=abc"`, `"sid=" + tok`)
+    // rather than an opaque variable whose flags cannot be proven absent.
+    trimmed.contains('=') && trimmed.contains(['"', '\'', '`'])
+}
+
+/// Checks whether a cookie-setting call or raw `Set-Cookie` header setter omits the `Secure`
+/// attribute (or explicitly sets it to `false`) across web frameworks and languages.
+///
+/// Designed for 0% false positives on hardened cookies and opaque options objects.
+pub fn check_cookie_options_missing_secure(
+    lang: &str,
+    call_text: &str,
+    callee_lower: &str,
+    arg_texts: &[String],
+) -> bool {
+    let leaf = callee_lower
+        .rsplit(['.', ':', '>'])
+        .next()
+        .unwrap_or(callee_lower);
+    let compact_args = arg_texts
+        .join(",")
+        .to_ascii_lowercase()
+        .replace([' ', '\t', '\n', '\r'], "");
+    let compact_callee = callee_lower.replace([' ', '\t', '\n', '\r'], "");
+    let compact_call = call_text
+        .to_ascii_lowercase()
+        .replace([' ', '\t', '\n', '\r'], "");
+
+    // 1. Raw `Set-Cookie` header setters across languages
+    let is_header_setter = matches!(
+        leaf,
+        "set_header"
+            | "setheader"
+            | "addheader"
+            | "add_header"
+            | "append_header"
+            | "insert_header"
+            | "header"
+            | "printf"
+            | "fprintf"
+            | "snprintf"
+    ) || matches!(
+        callee_lower,
+        "res.append"
+            | "response.append"
+            | "response.headers.set"
+            | "response.headers.append"
+            | "headers.set"
+            | "headers.append"
+    ) || (matches!(leaf, "add" | "set" | "append")
+        && (callee_lower.contains("header") || callee_lower.contains("headers")));
+
+    if is_header_setter && !arg_texts.is_empty() {
+        // 2-arg form: `setHeader("Set-Cookie", "session=...")` / `Header().Add("Set-Cookie", ...)`
+        if arg_texts.len() >= 2 && is_set_cookie_header_name(&arg_texts[0]) {
+            return cookie_value_has_assignment_without_secure(&arg_texts[1]);
+        }
+        // 1-arg / printf / fprintf / snprintf form: `header("Set-Cookie: session=...")` / `printf("Set-Cookie: sid=%s", v)`
+        for arg in arg_texts {
+            let a_unq = arg
+                .trim()
+                .trim_start_matches(['f', 'r', 'b', 'u'])
+                .trim_matches(['"', '\'', '`'])
+                .trim();
+            let a_lower = a_unq.to_ascii_lowercase();
+            if let Some(after_colon) = a_lower.strip_prefix("set-cookie:")
+                && after_colon.contains('=')
+                && !a_lower.contains("secure")
+                && !compact_args.contains("secure")
+            {
+                return true;
+            }
+        }
+    }
+
+    // 2. Ruby `Rack::Utils.set_cookie_header!`
+    if leaf == "set_cookie_header!" || callee_lower.contains("set_cookie_header") {
+        return !compact_args.contains("secure:true") && !compact_args.contains("secure=>true");
+    }
+
+    // 3. Java / Kotlin Spring `ResponseCookie.from(...).build()`
+    if leaf == "build"
+        && (compact_callee.contains("responsecookie.from")
+            || compact_call.contains("responsecookie.from"))
+    {
+        return !compact_callee.contains(".secure(true)")
+            && !compact_call.contains(".secure(true)");
+    }
+
+    // 4. Swift Vapor `HTTPCookies.Value(...)`
+    if callee_lower == "httpcookies.value" || callee_lower.ends_with(".httpcookies.value") {
+        return !compact_args.contains("issecure:true");
+    }
+
+    // 5. Rust `Cookie::build(...)` / `Cookie::new(...)`
+    if (matches!(leaf, "finish" | "build" | "to_string" | "encoded")
+        && (compact_callee.contains("cookie::build(")
+            || compact_callee.contains("cookie::new(")
+            || compact_call.contains("cookie::build(")
+            || compact_call.contains("cookie::new(")))
+        || (matches!(
+            leaf,
+            "add" | "add_private" | "add_signed" | "cookie" | "set_cookie" | "insert"
+        ) && (compact_args.contains("cookie::build(") || compact_args.contains("cookie::new(")))
+    {
+        let has_secure = compact_callee.contains(".secure(true)")
+            || compact_call.contains(".secure(true)")
+            || compact_args.contains(".secure(true)")
+            || compact_callee.contains(".set_secure(true)")
+            || compact_call.contains(".set_secure(true)");
+        return !has_secure;
+    }
+
+    // 6. JS/TS: `res.cookie(...)`, `ctx.cookies.set(...)`, `stringifySetCookie({...})`, `cookie.serialize(...)`
+    if matches!(lang, "" | "javascript" | "typescript") {
+        if leaf == "stringifysetcookie" {
+            if arg_texts
+                .first()
+                .is_some_and(|a| is_opaque_options_ident(a))
+            {
+                return false;
+            }
+            return !compact_args.contains("secure:true");
+        }
+        let is_js_cookie_setter = matches!(
+            callee_lower,
+            "res.cookie"
+                | "response.cookie"
+                | "reply.cookie"
+                | "reply.setcookie"
+                | "cookie.serialize"
+        ) || callee_lower.ends_with(".cookies.set")
+            || callee_lower == "cookies.set";
+        if is_js_cookie_setter && arg_texts.len() >= 2 {
+            if compact_args.contains("secure:false") {
+                return true;
+            }
+            if arg_texts.len() == 2 {
+                return true;
+            }
+            let opts = arg_texts[2].trim();
+            if opts.starts_with('{') {
+                return !opts
+                    .to_ascii_lowercase()
+                    .replace([' ', '\t', '\n', '\r'], "")
+                    .contains("secure:true");
+            }
+            return false;
+        }
+    }
+
+    // 7. Python & Ruby: `response.set_cookie(...)` / `resp.set_cookie(...)`
+    if leaf == "set_cookie" && arg_texts.len() >= 2 && matches!(lang, "" | "python" | "ruby") {
+        if compact_args.contains("secure=false")
+            || compact_args.contains("secure:false")
+            || compact_args.contains("secure=>false")
+        {
+            return true;
+        }
+        if compact_args.contains("secure=true")
+            || compact_args.contains("secure:true")
+            || compact_args.contains("secure=>true")
+            || compact_args.contains("\"secure\"=>true")
+            || compact_args.contains("'secure'=>true")
+        {
+            return false;
+        }
+        // Python positional `secure` parameter (7th argument, index 6) or `**kwargs` unpacking
+        if arg_texts
+            .get(6)
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case("true"))
+            || arg_texts.iter().any(|a| a.trim_start().starts_with("**"))
+        {
+            return false;
+        }
+        // Avoid FP on opaque options hash variable passed as last arg (e.g. `set_cookie("sid", opts)`)
+        if arg_texts.len() == 2
+            && arg_texts[1].trim().to_ascii_lowercase().contains("opt")
+            && is_opaque_options_ident(&arg_texts[1])
+        {
+            return false;
+        }
+        return true;
+    }
+
+    // 8. PHP: `setcookie(...)`, `setrawcookie(...)`, `cookie(...)`, `Cookie::create(...)`
+    let is_php_cookie_call = matches!(
+        callee_lower,
+        "setcookie" | "setrawcookie" | "cookie::create"
+    ) || callee_lower.ends_with("\\cookie::create")
+        || (callee_lower == "cookie"
+            && arg_texts.len() >= 2
+            && (matches!(lang, "php" | "php_only")
+                || call_text.trim_start().starts_with("cookie(")));
+    if is_php_cookie_call && arg_texts.len() >= 2 {
+        if compact_args.contains("secure:false")
+            || compact_args.contains("'secure'=>false")
+            || compact_args.contains("\"secure\"=>false")
+        {
+            return true;
+        }
+        if compact_args.contains("secure:true")
+            || compact_args.contains("'secure'=>true")
+            || compact_args.contains("\"secure\"=>true")
+            || compact_call.contains("withsecure(true)")
+        {
+            return false;
+        }
+        // Positional 6th argument (`index 5`) is `$secure`
+        if arg_texts
+            .get(5)
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case("true"))
+        {
+            return false;
+        }
+        // PHP 7.3+ `setcookie($name, $val, $options)` when 3rd arg is an opaque options var
+        if arg_texts.len() == 3
+            && arg_texts[2].trim().to_ascii_lowercase().contains("opt")
+            && is_opaque_options_ident(&arg_texts[2])
+        {
+            return false;
+        }
+        return true;
+    }
+
+    false
+}
+
+fn is_non_local_http_url(lower: &str) -> bool {
+    let mut rest = lower;
+    while let Some(idx) = rest.find("http://") {
+        let after = &rest[idx + "http://".len()..];
+        let is_local = after.starts_with("localhost")
+            || after.starts_with("127.0.0.1")
+            || after.starts_with("[::1]")
+            || after.starts_with("::1")
+            || after.starts_with("0.0.0.0");
+        if !is_local && !after.is_empty() {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn has_credential_or_auth_context(lower: &str) -> bool {
+    if lower.contains("authorization")
+        || lower.contains("bearer ")
+        || lower.contains("basic ")
+        || lower.contains("x-api-key")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("credential")
+        || lower.contains("auth=")
+    {
+        return true;
+    }
+    // Embedded basic auth credentials in URL: `http://user:pass@host/...`
+    if let Some(idx) = lower.find("http://") {
+        let after = &lower[idx + "http://".len()..];
+        let authority = after
+            .split(['/', '?', '#', '"', '\'', ' '])
+            .next()
+            .unwrap_or("");
+        if authority.contains('@') && authority.contains(':') {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_sensitive_storage_context(lower: &str) -> bool {
+    lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("apikey")
+        || lower.contains("api_key")
+        || lower.contains("credential")
+        || lower.contains("private_key")
+        || lower.contains("privatekey")
+        || lower.contains("jwt")
+        || lower.contains("auth")
+        || lower.contains("ssn")
+        || lower.contains("credit_card")
+        || lower.contains("creditcard")
+        || lower.contains("session_id")
+        || lower.contains("sessionid")
+}
+
+/// Inspects a call site for direct crypto, TLS, cookie, secret, or cleartext storage/transport misconfigurations.
 pub fn check_direct_call(
     callee_raw: &str,
     method: &str,
@@ -3275,10 +4247,11 @@ pub fn check_direct_call(
     let first_upper = first_str.to_ascii_uppercase();
     let all_args_joined = arg_texts.join(", ");
     let all_args_lower = all_args_joined.to_ascii_lowercase();
+    let compact_args = all_args_lower.replace([' ', '\t', '\n', '\r'], "");
 
     // Rule 16: Weak Cipher / ECB Mode (CWE-327)
     if (raw_lower.contains("cipher.getinstance")
-        || mlower == "getinstance" && raw_lower.contains("cipher"))
+        || (mlower == "getinstance" && raw_lower.contains("cipher")))
         && (first_upper.starts_with("DES")
             || first_upper.starts_with("RC2")
             || first_upper.starts_with("RC4")
@@ -3292,35 +4265,125 @@ pub fn check_direct_call(
             message: format!("Weak cipher or ECB mode `{first_str}` in `{callee_raw}`"),
         });
     }
+    let is_ruby_weak_cipher = (raw_lower == "openssl::cipher.new"
+        && (first_upper.starts_with("DES")
+            || first_upper.starts_with("RC4")
+            || first_upper.starts_with("RC2")
+            || first_upper.starts_with("BF")
+            || first_upper.starts_with("BLOWFISH")
+            || first_upper.contains("ECB")))
+        || (raw_lower.starts_with("openssl::cipher::")
+            && mlower == "new"
+            && (raw_lower.contains("::des")
+                || raw_lower.contains("::rc4")
+                || raw_lower.contains("::rc2")
+                || raw_lower.contains("::bf")
+                || first_upper.contains("ECB")));
+    let is_rust_weak_cipher = raw_lower.starts_with("blowfish::")
+        || raw_lower.starts_with("des::")
+        || raw_lower.starts_with("rc4::")
+        || raw_lower.starts_with("tdesede3::")
+        || raw_lower.starts_with("tdesede2::")
+        || (mlower == "encrypt_block"
+            && (raw_lower.contains("aes")
+                || raw_lower.contains("cipher")
+                || raw_lower.contains("block")
+                || raw_lower.ends_with("::encrypt_block")));
+    let is_c_weak_cipher = raw_lower.starts_with("evp_des_")
+        || raw_lower.starts_with("evp_bf_")
+        || raw_lower.starts_with("evp_rc2_")
+        || raw_lower.starts_with("evp_rc4")
+        || (raw_lower.starts_with("evp_") && raw_lower.ends_with("_ecb"))
+        || raw_lower.starts_with("des_set_key")
+        || matches!(
+            raw_lower.as_str(),
+            "des_ecb_encrypt" | "des_ecb3_encrypt" | "des_cbc_encrypt" | "des_ncbc_encrypt"
+        );
+    let is_bc_weak_cipher = matches!(
+        mlower.as_str(),
+        "rc4engine" | "desengine" | "desedeengine" | "blowfishengine" | "rc2engine"
+    ) || (mlower == "paddedbufferedblockcipher"
+        && !all_args_lower.contains("cbc")
+        && !all_args_lower.contains("gcm")
+        && !all_args_lower.contains("ctr")
+        && !all_args_lower.contains("cfb")
+        && !all_args_lower.contains("ofb"));
+    let is_php_weak_cipher = matches!(mlower.as_str(), "openssl_encrypt" | "openssl_decrypt")
+        && arg_const_strs
+            .get(1)
+            .and_then(|o| o.as_deref())
+            .is_some_and(|a| {
+                let au = a.to_ascii_uppercase();
+                au.contains("DES")
+                    || au.contains("RC4")
+                    || au.contains("RC2")
+                    || au.contains("ECB")
+                    || au.starts_with("BF-")
+                    || au.starts_with("BF_")
+                    || au.contains("BLOWFISH")
+            });
+    let is_phpseclib_weak = (raw_lower.contains("phpseclib")
+        && matches!(mlower.as_str(), "rc4" | "des" | "tripledes" | "blowfish"))
+        || matches!(
+            raw_lower.as_str(),
+            "crypt_rc4" | "crypt_des" | "crypt_tripledes" | "crypt_blowfish"
+        )
+        || raw_lower.ends_with("\\rc4")
+        || raw_lower.ends_with("\\des")
+        || raw_lower.ends_with("\\tripledes")
+        || raw_lower.ends_with("\\blowfish");
+    let is_swift_cccrypt_weak = mlower == "cccrypt"
+        && (all_args_lower.contains("kccalgorithmdes")
+            || all_args_lower.contains("kccalgorithm3des")
+            || all_args_lower.contains("kccalgorithmrc4")
+            || all_args_lower.contains("kccalgorithmrc2")
+            || all_args_lower.contains("kccoptionecbmode"));
+
     if matches!(
         raw_lower.as_str(),
         "des.new"
             | "des3.new"
             | "arc4.new"
             | "blowfish.new"
+            | "algorithms.tripledes"
+            | "algorithms.blowfish"
+            | "algorithms.arc4"
+            | "modes.ecb"
             | "crypto.createcipher"
             | "des.newcipher"
+            | "des.newtripledescipher"
             | "rc4.newcipher"
+            | "blowfish.newcipher"
+            | "blowfish.newsaltedcipher"
             | "descryptoserviceprovider"
+            | "tripledescryptoserviceprovider"
             | "rc2cryptoserviceprovider"
-            | "evp_des_ecb"
-            | "evp_des_cbc"
-            | "evp_rc4"
-            | "evp_aes_128_ecb"
-            | "evp_aes_256_ecb"
+            | "des.create"
+            | "tripledes.create"
+            | "rc2.create"
+    ) || matches!(
+        method,
+        "TripleDES" | "Blowfish" | "ARC4" | "RC4" | "DES" | "ECB"
+    ) || matches!(
+        mlower.as_str(),
+        "descryptoserviceprovider" | "tripledescryptoserviceprovider" | "rc2cryptoserviceprovider"
     ) || (raw_lower.contains("aes.new") && all_args_lower.contains("mode_ecb"))
+        || (mlower == "cipher" && all_args_lower.contains("modes.ecb"))
+        || all_args_lower.contains("ciphermode.ecb")
         || (raw_lower == "crypto.createcipheriv"
             && (first_upper.contains("DES")
                 || first_upper.contains("RC4")
+                || first_upper.contains("RC2")
+                || first_upper.contains("BF-")
+                || first_upper.contains("BLOWFISH")
                 || first_upper.contains("ECB")))
-        || (mlower == "openssl_encrypt"
-            && arg_const_strs
-                .get(1)
-                .and_then(|o| o.as_deref())
-                .is_some_and(|a| {
-                    let au = a.to_ascii_uppercase();
-                    au.contains("DES") || au.contains("RC4") || au.contains("ECB")
-                }))
+        || is_ruby_weak_cipher
+        || is_rust_weak_cipher
+        || is_c_weak_cipher
+        || is_bc_weak_cipher
+        || is_php_weak_cipher
+        || is_phpseclib_weak
+        || is_swift_cccrypt_weak
     {
         return Some(DirectMatch {
             rule_id: 16,
@@ -3331,7 +4394,10 @@ pub fn check_direct_call(
     // Rule 17: Weak Cryptographic Hash (CWE-328)
     if (raw_lower.contains("messagedigest.getinstance")
         || raw_lower.contains("crypto.createhash")
-        || raw_lower == "hashlib.new")
+        || raw_lower.ends_with("subtle.digest")
+        || raw_lower == "hashlib.new"
+        || raw_lower == "openssl::digest.new"
+        || matches!(mlower.as_str(), "hash" | "hash_init" | "hash_file"))
         && matches!(
             first_upper.as_str(),
             "MD2" | "MD4" | "MD5" | "SHA-1" | "SHA1"
@@ -3342,29 +4408,71 @@ pub fn check_direct_call(
             message: format!("Weak cryptographic hash `{first_str}` in `{callee_raw}`"),
         });
     }
+    let is_rust_weak_hash = raw_lower.starts_with("md5::md5")
+        || raw_lower == "md5::compute"
+        || raw_lower.starts_with("md5::new")
+        || raw_lower.starts_with("md5::digest")
+        || raw_lower.starts_with("sha1::sha1")
+        || raw_lower.starts_with("sha1::new")
+        || raw_lower.starts_with("sha1::digest")
+        || raw_lower.starts_with("md4::md4")
+        || raw_lower.starts_with("md4::new")
+        || raw_lower.starts_with("md4::digest");
+    let is_ruby_weak_hash = raw_lower.starts_with("digest::sha1.")
+        || raw_lower.starts_with("digest::md5.")
+        || raw_lower.starts_with("digest::md4.")
+        || raw_lower.starts_with("openssl::digest::md5")
+        || raw_lower.starts_with("openssl::digest::sha1")
+        || raw_lower.starts_with("openssl::digest::md4");
+    let is_digestutils_weak = raw_lower.contains("digestutils.")
+        && matches!(
+            mlower.as_str(),
+            "md2" | "md2hex" | "md5" | "md5hex" | "sha1" | "sha1hex" | "sha" | "shahex"
+        );
+    let is_bc_or_dotnet_weak_hash = matches!(
+        mlower.as_str(),
+        "md2digest"
+            | "md4digest"
+            | "md5digest"
+            | "sha1digest"
+            | "md5cryptoserviceprovider"
+            | "sha1cryptoserviceprovider"
+            | "sha1managed"
+            | "ripemd160managed"
+    );
     if matches!(
         raw_lower.as_str(),
         "hashlib.md5"
             | "hashlib.sha1"
+            | "md4.new"
             | "md5.new"
             | "md5.sum"
             | "sha1.new"
             | "sha1.sum"
             | "md5.create"
             | "sha1.create"
-            | "digest::md5.hexdigest"
-            | "digest::sha1.hexdigest"
-            | "digest::md5.new"
-            | "digest::sha1.new"
+            | "ripemd160.create"
+            | "evp_md2"
+            | "evp_md4"
             | "evp_md5"
             | "evp_sha1"
             | "cc_md5"
             | "cc_sha1"
             | "insecure.md5.hash"
             | "insecure.sha1.hash"
+            | "md4"
             | "md5"
             | "sha1"
-    ) {
+            | "md4_init"
+            | "md5_init"
+            | "sha1_init"
+            | "md5_file"
+            | "sha1_file"
+    ) || is_rust_weak_hash
+        || is_ruby_weak_hash
+        || is_digestutils_weak
+        || is_bc_or_dotnet_weak_hash
+    {
         return Some(DirectMatch {
             rule_id: 17,
             message: format!("Weak cryptographic hash function `{callee_raw}`"),
@@ -3372,11 +4480,48 @@ pub fn check_direct_call(
     }
 
     // Rule 18: Weak PRNG (CWE-338)
-    // NOTE: `arc4random*` is cryptographically secure on Apple/BSD platforms and is never flagged.
+    // NOTE: `arc4random*`, `OsRng`, `getrandom`, `SecureRandom`, and `crypto/rand` are never flagged.
+    let is_rust_weak_rng = raw_lower.starts_with("fastrand::")
+        || raw_lower.contains("smallrng")
+        || raw_lower.contains("stdrng::seed_from_u64")
+        || raw_lower.contains("stdrng::from_seed")
+        || (raw_lower.contains("chacha") && raw_lower.ends_with("::seed_from_u64"))
+        || raw_lower.contains("rand_xoshiro")
+        || raw_lower.contains("rand_pcg")
+        || raw_lower.contains("xoshiro")
+        || raw_lower.contains("pcg32")
+        || raw_lower.contains("pcg64");
+    let is_php_weak_rng = matches!(
+        mlower.as_str(),
+        "lcg_value" | "array_rand" | "mt19937" | "pcgoneseq128xslrr64" | "xoshiro256starstar"
+    );
+    let is_cpp_weak_rng = matches!(
+        raw_lower.as_str(),
+        "std::rand"
+            | "std::srand"
+            | "lrand48"
+            | "srand48"
+            | "random"
+            | "std::mt19937"
+            | "std::mt19937_64"
+            | "std::minstd_rand"
+            | "std::minstd_rand0"
+            | "std::default_random_engine"
+            | "mt19937"
+            | "mt19937_64"
+            | "minstd_rand"
+            | "minstd_rand0"
+            | "default_random_engine"
+    );
     if matches!(
         raw_lower.as_str(),
         "java.util.random"
+            | "system.random"
             | "math.random"
+            | "random.new"
+            | "kernel.rand"
+            | "lodash.random"
+            | "_.random"
             | "random.random"
             | "random.randint"
             | "random.randrange"
@@ -3392,7 +4537,17 @@ pub fn check_direct_call(
             | "srand"
             | "rand"
             | "drand48"
-    ) || (method == "Random" && (raw_lower == "random" || raw_lower == "java.util.random"))
+    ) || raw_lower.ends_with(".math.random")
+        || raw_lower.contains("threadlocalrandom")
+        || mlower == "splittablerandom"
+        || (method == "Random"
+            && matches!(
+                raw_lower.as_str(),
+                "random" | "java.util.random" | "system.random"
+            ))
+        || is_rust_weak_rng
+        || is_php_weak_rng
+        || is_cpp_weak_rng
     {
         return Some(DirectMatch {
             rule_id: 18,
@@ -3401,17 +4556,21 @@ pub fn check_direct_call(
     }
 
     // Rule 19: TLS Certificate Verification Disabled (CWE-295)
-    if all_args_lower.replace(' ', "").contains("verify=false")
-        || all_args_lower
-            .replace(' ', "")
-            .contains("rejectunauthorized:false")
-        || all_args_lower
-            .replace(' ', "")
-            .contains("insecureskipverify:true")
+    if compact_args.contains("verify=false")
+        || compact_args.contains("rejectunauthorized:false")
+        || compact_args.contains("insecureskipverify:true")
         || (mlower == "danger_accept_invalid_certs" && all_args_lower.contains("true"))
-        || (mlower == "curl_setopt"
+        || (matches!(mlower.as_str(), "curl_setopt" | "curl_easy_setopt")
             && all_args_lower.contains("curlopt_ssl_verifypeer")
-            && (all_args_lower.contains("false") || all_args_lower.ends_with('0')))
+            && (all_args_lower.contains("false") || all_args_lower.trim_end().ends_with('0')))
+        || (mlower == "proceed"
+            && arg_texts.is_empty()
+            && (raw_lower.contains("ssl")
+                || raw_lower == "handler.proceed"
+                || raw_lower.ends_with(".handler.proceed")))
+        || (mlower == "urlcredential" && all_args_lower.contains("trust:"))
+        || (all_args_lower.contains(".usecredential")
+            && (all_args_lower.contains("urlcredential") || mlower == "completionhandler"))
     {
         return Some(DirectMatch {
             rule_id: 19,
@@ -3420,48 +4579,128 @@ pub fn check_direct_call(
     }
 
     // Rule 20: Insecure Cookie (CWE-614)
-    if (mlower == "setsecure" || mlower == "sethttponly")
-        && arg_texts
-            .first()
-            .is_some_and(|a| a.trim().eq_ignore_ascii_case("false"))
+    if matches!(
+        mlower.as_str(),
+        "setsecure" | "set_secure" | "sethttponly" | "set_http_only"
+    ) && arg_texts
+        .first()
+        .is_some_and(|a| a.trim().eq_ignore_ascii_case("false"))
     {
         return Some(DirectMatch {
             rule_id: 20,
             message: format!("Cookie security flag explicitly disabled in `{callee_raw}`"),
         });
     }
+    if mlower == "secure"
+        && raw_lower.contains("cookie")
+        && arg_texts
+            .first()
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case("false"))
+    {
+        return Some(DirectMatch {
+            rule_id: 20,
+            message: format!("Cookie Secure flag explicitly disabled in `{callee_raw}`"),
+        });
+    }
     if matches!(mlower.as_str(), "set_cookie" | "cookie" | "setcookie")
-        && (all_args_lower.replace(' ', "").contains("secure=false")
-            || all_args_lower.replace(' ', "").contains("secure:false")
-            || all_args_lower.replace(' ', "").contains("httponly=false")
-            || all_args_lower.replace(' ', "").contains("httponly:false"))
+        && (compact_args.contains("secure=false")
+            || compact_args.contains("secure:false")
+            || compact_args.contains("httponly=false")
+            || compact_args.contains("httponly:false"))
     {
         return Some(DirectMatch {
             rule_id: 20,
             message: format!("Insecure cookie configuration in `{callee_raw}`"),
         });
     }
-    if mlower == "set_cookie_header!" || raw_lower.contains("set_cookie_header") {
-        let compact = all_args_lower.replace(' ', "");
-        if !compact.contains("secure:true") && !compact.contains("secure=>true") {
-            return Some(DirectMatch {
-                rule_id: 20,
-                message: format!(
-                    "Cookie set via `{callee_raw}` without explicit `secure: true` flag"
-                ),
-            });
-        }
+    // Pass lowercase `"cookie("` hint only when method is lowercase `cookie` (PHP) — never Java `new Cookie(...)`
+    let synthetic_call_hint = if method == "cookie" && raw_lower == "cookie" {
+        "cookie("
+    } else {
+        ""
+    };
+    if check_cookie_options_missing_secure("", synthetic_call_hint, &raw_lower, arg_texts) {
+        return Some(DirectMatch {
+            rule_id: 20,
+            message: format!("Cookie set via `{callee_raw}` without explicit `Secure` flag"),
+        });
+    }
+
+    // Rule 21: Hardcoded Secret in C# `NetworkCredential("user", "hardcoded_pw")`
+    if (mlower == "networkcredential" || raw_lower.ends_with(".networkcredential"))
+        && arg_const_strs
+            .get(1)
+            .and_then(|o| o.as_deref())
+            .is_some_and(|pw| pw.len() >= 4 && !is_placeholder_secret(pw))
+    {
+        return Some(DirectMatch {
+            rule_id: 21,
+            message: format!("Hardcoded password passed to `{callee_raw}`"),
+        });
+    }
+
+    // Rule 35: Cleartext Storage of Sensitive Information (CWE-312)
+    if all_args_lower.contains("ksecattraccessiblealways")
+        || all_args_lower.contains(".nofileprotection")
+        || all_args_lower.contains("fileprotectiontype.none")
+        || all_args_lower.contains("mode_world_readable")
+        || all_args_lower.contains("mode_world_writeable")
+        || mlower == "getexternalstoragedirectory"
+        || raw_lower.contains("getexternalstoragedirectory")
+        || (raw_lower.contains("userdefaults")
+            && mlower == "set"
+            && is_sensitive_storage_context(&all_args_lower))
+    {
+        return Some(DirectMatch {
+            rule_id: 35,
+            message: format!("Insecure cleartext storage configuration in `{callee_raw}`"),
+        });
+    }
+
+    // Rule 36: Cleartext Transmission of Sensitive Information (CWE-319)
+    if is_non_local_http_url(&all_args_lower)
+        && (has_credential_or_auth_context(&all_args_lower)
+            || has_credential_or_auth_context(&raw_lower))
+    {
+        return Some(DirectMatch {
+            rule_id: 36,
+            message: format!(
+                "Cleartext `http://` transmission paired with credentials in `{callee_raw}`"
+            ),
+        });
     }
 
     None
 }
 
 /// Checks a variable/field assignment (`lhs = "literal"`) for hardcoded secrets (CWE-798),
-/// TLS bypass settings (CWE-295), or insecure cookie flags (CWE-614).
+/// TLS bypass settings (CWE-295), insecure cookie flags (CWE-614), weak cipher modes (CWE-327),
+/// XXE entity replacement (CWE-611), or cleartext storage/transport (CWE-312/CWE-319).
 pub fn check_direct_assignment(lhs_name: &str, rhs_literal: &str) -> Option<DirectMatch> {
     let lhs_lower = lhs_name.trim().to_ascii_lowercase();
     let rhs_trim = rhs_literal.trim();
+    let rhs_lower = rhs_trim.to_ascii_lowercase();
 
+    // Rule 7: Ruby Nokogiri `replace_entities = true`
+    if (lhs_lower == "replace_entities" || lhs_lower.ends_with(".replace_entities"))
+        && rhs_trim.eq_ignore_ascii_case("true")
+    {
+        return Some(DirectMatch {
+            rule_id: 7,
+            message: format!("XML external entity replacement enabled via `{lhs_name} = true`"),
+        });
+    }
+
+    // Rule 16: C# `CipherMode.ECB`
+    if rhs_lower == "ciphermode.ecb" || (lhs_lower.ends_with(".mode") && rhs_lower.contains(".ecb"))
+    {
+        return Some(DirectMatch {
+            rule_id: 16,
+            message: format!("Weak ECB cipher mode assigned via `{lhs_name} = {rhs_trim}`"),
+        });
+    }
+
+    // Rule 19: TLS verification disabled
     if lhs_lower.contains("insecureskipverify") && rhs_trim.eq_ignore_ascii_case("true") {
         return Some(DirectMatch {
             rule_id: 19,
@@ -3489,12 +4728,64 @@ pub fn check_direct_assignment(lhs_name: &str, rhs_literal: &str) -> Option<Dire
         });
     }
 
-    // Hardcoded secret by known high-confidence token prefix
+    // Rule 20: Insecure Cookie assignments (Kotlin `cookie.secure = false`, Ruby `cookies[...] = ...`)
+    if (lhs_lower.ends_with(".secure")
+        || lhs_lower.ends_with("->secure")
+        || lhs_lower.ends_with(".issecure")
+        || lhs_lower.ends_with(".httponly")
+        || lhs_lower.ends_with(".ishttponly"))
+        && rhs_trim.eq_ignore_ascii_case("false")
+    {
+        return Some(DirectMatch {
+            rule_id: 20,
+            message: format!("Cookie security flag disabled via `{lhs_name} = {rhs_trim}`"),
+        });
+    }
+    if lhs_lower.starts_with("cookies[")
+        && !rhs_trim.is_empty()
+        && !matches!(rhs_lower.as_str(), "nil" | "null" | "none")
+    {
+        let compact_rhs = rhs_lower.replace([' ', '\t', '\n', '\r'], "");
+        if !compact_rhs.contains("secure:true")
+            && !compact_rhs.contains("secure=>true")
+            && !compact_rhs.contains("\"secure\"=>true")
+            && !compact_rhs.contains("'secure'=>true")
+        {
+            return Some(DirectMatch {
+                rule_id: 20,
+                message: format!("Cookie assigned to `{lhs_name}` without `secure: true` flag"),
+            });
+        }
+    }
+
+    // Rule 35: Cleartext storage constants
+    if rhs_lower.contains("ksecattraccessiblealways")
+        || rhs_lower.contains(".nofileprotection")
+        || rhs_lower.contains("fileprotectiontype.none")
+    {
+        return Some(DirectMatch {
+            rule_id: 35,
+            message: format!("Insecure cleartext storage setting `{lhs_name} = {rhs_trim}`"),
+        });
+    }
+
+    // Rule 36: Cleartext `http://` transport paired with credentials
+    if is_non_local_http_url(&rhs_lower)
+        && (has_credential_or_auth_context(&rhs_lower)
+            || has_credential_or_auth_context(&lhs_lower))
+    {
+        return Some(DirectMatch {
+            rule_id: 36,
+            message: format!("Cleartext `http://` URL with credential context in `{lhs_name}`"),
+        });
+    }
+
+    // Rule 21: Hardcoded secret by known high-confidence token prefix
     if let Some(m) = check_secret_literal_value(rhs_trim) {
         return Some(m);
     }
 
-    // Hardcoded secret by sensitive identifier + non-placeholder literal string
+    // Rule 21: Hardcoded secret by sensitive identifier + non-placeholder literal string
     let leaf = lhs_lower
         .rsplit(['.', ':', '>', '$'])
         .next()
@@ -3509,24 +4800,42 @@ pub fn check_direct_assignment(lhs_name: &str, rhs_literal: &str) -> Option<Dire
             | "secretkey"
             | "api_key"
             | "apikey"
+            | "api_secret"
+            | "apisecret"
             | "private_key"
             | "privatekey"
             | "access_token"
             | "accesstoken"
             | "auth_token"
             | "authtoken"
+            | "auth_secret"
+            | "authsecret"
             | "db_password"
+            | "dbpassword"
             | "db_pass"
             | "jwt_secret"
+            | "jwtsecret"
             | "client_secret"
+            | "clientsecret"
             | "signing_key"
+            | "signingkey"
             | "encryption_key"
             | "master_key"
     ) || leaf.ends_with("_secret")
         || leaf.ends_with("_api_key")
         || leaf.ends_with("_password")
         || leaf.ends_with("_private_key")
-        || leaf.ends_with("_token");
+        || leaf.ends_with("_token")
+        || leaf.ends_with("apikey")
+        || leaf.ends_with("apisecret")
+        || leaf.ends_with("secretkey")
+        || leaf.ends_with("privatekey")
+        || leaf.ends_with("dbpassword")
+        || leaf.ends_with("password")
+        || leaf.ends_with("signingkey")
+        || leaf.ends_with("jwtsecret")
+        || leaf.ends_with("clientsecret")
+        || leaf.ends_with("authsecret");
 
     if is_secret_name && rhs_trim.len() >= 8 && !is_placeholder_secret(rhs_trim) {
         return Some(DirectMatch {
@@ -3538,26 +4847,62 @@ pub fn check_direct_assignment(lhs_name: &str, rhs_literal: &str) -> Option<Dire
     None
 }
 
+fn contains_prefixed_secret(
+    haystack: &str,
+    prefix: &str,
+    min_len: usize,
+    exact_len: Option<usize>,
+    alnum_only: bool,
+) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(prefix) {
+        let idx = start + rel;
+        let boundary_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        if boundary_ok {
+            let tok_len = haystack[idx..]
+                .bytes()
+                .take_while(|&b| {
+                    if alnum_only {
+                        b.is_ascii_alphanumeric()
+                    } else {
+                        b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+                    }
+                })
+                .count();
+            let len_ok = match exact_len {
+                Some(exact) => tok_len == exact,
+                None => tok_len >= min_len,
+            };
+            if len_ok {
+                return true;
+            }
+        }
+        start = idx + prefix.len();
+    }
+    false
+}
+
 /// Checks any standalone string literal for high-confidence embedded credentials / private keys.
 pub fn check_secret_literal_value(value: &str) -> Option<DirectMatch> {
     let v = value.trim();
     if v.len() < 12 {
         return None;
     }
-    if v.starts_with("-----BEGIN ") && v.contains("PRIVATE KEY-----") {
+    if v.contains("-----BEGIN ") && v.contains("PRIVATE KEY-----") {
         return Some(DirectMatch {
             rule_id: 21,
             message: "Hardcoded private key material found in source".to_string(),
         });
     }
-    if (v.starts_with("AKIA") && v.len() == 20 && v.bytes().all(|b| b.is_ascii_alphanumeric()))
-        || (v.starts_with("ghp_") && v.len() >= 36)
-        || (v.starts_with("gho_") && v.len() >= 36)
-        || (v.starts_with("sk_live_") && v.len() >= 24)
-        || (v.starts_with("sk-proj-") && v.len() >= 24)
-        || (v.starts_with("xoxb-") && v.len() >= 24)
-        || (v.starts_with("xoxp-") && v.len() >= 24)
-        || (v.starts_with("AIzaSy") && v.len() >= 35)
+    if contains_prefixed_secret(v, "AKIA", 20, Some(20), true)
+        || contains_prefixed_secret(v, "ghp_", 24, None, false)
+        || contains_prefixed_secret(v, "gho_", 24, None, false)
+        || contains_prefixed_secret(v, "sk_live_", 24, None, false)
+        || contains_prefixed_secret(v, "sk-proj-", 24, None, false)
+        || contains_prefixed_secret(v, "xoxb-", 24, None, false)
+        || contains_prefixed_secret(v, "xoxp-", 24, None, false)
+        || contains_prefixed_secret(v, "AIzaSy", 35, None, false)
     {
         return Some(DirectMatch {
             rule_id: 21,
@@ -3607,7 +4952,7 @@ mod tests {
 
     #[test]
     fn systems_memory_safety_rules_23_to_28_registered() {
-        assert_eq!(SAST_RULES.len(), 28);
+        assert_eq!(SAST_RULES.len(), 38);
         let expected = [
             (23, "maple/use-after-free", "CWE-416", "critical", TS_FREED),
             (24, "maple/double-free", "CWE-415", "critical", TS_FREED),
@@ -3627,6 +4972,34 @@ mod tests {
             ),
             (27, "maple/oob-read", "CWE-125", "high", ALL_INJECTION_HAZ),
             (28, "maple/div-by-zero", "CWE-369", "medium", 0),
+            (29, "maple/memory-leak", "CWE-401", "medium", TS_ALLOCATED),
+            (
+                30,
+                "maple/invalid-free-offset",
+                "CWE-761",
+                "high",
+                TS_PTR_OFFSET,
+            ),
+            (31, "maple/int-overflow", "CWE-190", "high", HAZ_MEM_OOB),
+            (32, "maple/infinite-loop", "CWE-835", "medium", 0),
+            (33, "maple/uncontrolled-recursion", "CWE-674", "medium", 0),
+            (34, "maple/wrong-return-check", "CWE-253", "medium", 0),
+            (
+                35,
+                "maple/cleartext-storage",
+                "CWE-312",
+                "high",
+                HAZ_SECRET_LEAK,
+            ),
+            (
+                36,
+                "maple/cleartext-transport",
+                "CWE-319",
+                "high",
+                HAZ_TLS_BYPASS,
+            ),
+            (37, "maple/redos", "CWE-1333", "medium", 0),
+            (38, "maple/uninitialized-var", "CWE-457", "medium", 0),
         ];
         for (id, slug, cwe, sev, mask) in expected {
             let r = rule_by_id(id).expect("rule exists");
@@ -4441,6 +5814,1170 @@ mod tests {
         assert_eq!(
             classify_guard_predicate("validator.is_valid?", "is_valid?"),
             Some(ALL_INJECTION_HAZ)
+        );
+    }
+
+    #[test]
+    fn polyglot_secure_cookie_detection_and_zero_fp_on_hardened() {
+        // Raw Set-Cookie header setters: missing Secure -> true, with Secure -> false, opaque var -> false
+        assert!(check_cookie_options_missing_secure(
+            "java",
+            "",
+            "response.setheader",
+            &[s("\"Set-Cookie\""), s("\"session=abc; HttpOnly\"")],
+        ));
+        assert!(!check_cookie_options_missing_secure(
+            "java",
+            "",
+            "response.setheader",
+            &[s("\"Set-Cookie\""), s("\"session=abc; Secure; HttpOnly\"")],
+        ));
+        assert!(!check_cookie_options_missing_secure(
+            "java",
+            "",
+            "response.setheader",
+            &[s("\"Set-Cookie\""), s("cookieVal")],
+        ));
+        assert!(check_cookie_options_missing_secure(
+            "go",
+            "",
+            "w.header().add",
+            &[s("\"Set-Cookie\""), s("\"sid=\" + tok")],
+        ));
+        assert!(check_cookie_options_missing_secure(
+            "c",
+            "",
+            "printf",
+            &[s("\"Set-Cookie: sid=%s\\r\\n\""), s("tok")],
+        ));
+        assert!(!check_cookie_options_missing_secure(
+            "c",
+            "",
+            "printf",
+            &[s("\"Set-Cookie: sid=%s; Secure\\r\\n\""), s("tok")],
+        ));
+
+        // JS/TS
+        assert!(check_cookie_options_missing_secure(
+            "typescript",
+            "",
+            "res.cookie",
+            &[s("\"sid\""), s("tok"), s("{ httpOnly: true }")],
+        ));
+        assert!(!check_cookie_options_missing_secure(
+            "typescript",
+            "",
+            "res.cookie",
+            &[
+                s("\"sid\""),
+                s("tok"),
+                s("{ httpOnly: true, secure: true }")
+            ],
+        ));
+        assert!(check_cookie_options_missing_secure(
+            "javascript",
+            "",
+            "ctx.cookies.set",
+            &[s("\"sid\""), s("tok")],
+        ));
+        assert!(check_cookie_options_missing_secure(
+            "typescript",
+            "",
+            "stringifysetcookie",
+            &[s("{ name: 'sid', value: tok }")],
+        ));
+        assert!(!check_cookie_options_missing_secure(
+            "typescript",
+            "",
+            "stringifysetcookie",
+            &[s("{ name: 'sid', value: tok, secure: true }")],
+        ));
+
+        // Python & Ruby
+        assert!(check_cookie_options_missing_secure(
+            "python",
+            "",
+            "response.set_cookie",
+            &[s("\"sid\""), s("tok"), s("httponly=True")],
+        ));
+        assert!(!check_cookie_options_missing_secure(
+            "python",
+            "",
+            "response.set_cookie",
+            &[s("\"sid\""), s("tok"), s("secure=True"), s("httponly=True")],
+        ));
+        assert!(check_cookie_options_missing_secure(
+            "ruby",
+            "",
+            "response.set_cookie",
+            &[s("\"sid\""), s("value: tok, httponly: true")],
+        ));
+        assert!(!check_cookie_options_missing_secure(
+            "ruby",
+            "",
+            "response.set_cookie",
+            &[s("\"sid\""), s("value: tok, secure: true")],
+        ));
+        assert_eq!(
+            check_direct_assignment("cookies[:session]", "{ value: tok, httponly: true }")
+                .map(|m| m.rule_id),
+            Some(20)
+        );
+        assert_eq!(
+            check_direct_assignment("cookies[:session]", "{ value: tok, secure: true }"),
+            None
+        );
+
+        // PHP
+        assert!(check_cookie_options_missing_secure(
+            "php",
+            "",
+            "setcookie",
+            &[s("\"sid\""), s("$tok")],
+        ));
+        assert!(!check_cookie_options_missing_secure(
+            "php",
+            "",
+            "setcookie",
+            &[
+                s("\"sid\""),
+                s("$tok"),
+                s("0"),
+                s("\"/\""),
+                s("\"\""),
+                s("true"),
+                s("true"),
+            ],
+        ));
+        assert!(!check_cookie_options_missing_secure(
+            "php",
+            "",
+            "setrawcookie",
+            &[s("\"sid\""), s("$tok"), s("['secure' => true]")],
+        ));
+        assert!(check_cookie_options_missing_secure(
+            "php",
+            "cookie('sid', $tok)",
+            "cookie",
+            &[s("'sid'"), s("$tok")],
+        ));
+        assert!(check_cookie_options_missing_secure(
+            "php",
+            "",
+            "cookie::create",
+            &[s("'sid'"), s("$tok")],
+        ));
+
+        // Java/Kotlin ResponseCookie + Kotlin property assignment + Java `new Cookie` no-FP
+        assert!(check_cookie_options_missing_secure(
+            "java",
+            "ResponseCookie.from(\"sid\", v).httpOnly(true).build()",
+            "responsecookie.from(\"sid\", v).httponly(true).build",
+            &[],
+        ));
+        assert!(!check_cookie_options_missing_secure(
+            "java",
+            "ResponseCookie.from(\"sid\", v).secure(true).build()",
+            "responsecookie.from(\"sid\", v).secure(true).build",
+            &[],
+        ));
+        assert_eq!(
+            check_direct_call(
+                "Cookie",
+                "Cookie",
+                &[s("\"a\""), s("\"1\"")],
+                &[Some(s("a")), Some(s("1"))]
+            ),
+            None
+        );
+        assert_eq!(
+            check_direct_assignment("cookie.secure", "false").map(|m| m.rule_id),
+            Some(20)
+        );
+
+        // Swift HTTPCookies.Value
+        assert!(check_cookie_options_missing_secure(
+            "swift",
+            "",
+            "httpcookies.value",
+            &[s("string: tok"), s("isHTTPOnly: true")],
+        ));
+        assert!(!check_cookie_options_missing_secure(
+            "swift",
+            "",
+            "httpcookies.value",
+            &[s("string: tok"), s("isSecure: true")],
+        ));
+
+        // Rust Cookie::build / Cookie::new
+        assert!(check_cookie_options_missing_secure(
+            "rust",
+            "Cookie::build(\"sid\", tok).path(\"/\").finish()",
+            "cookie::build(\"sid\", tok).path(\"/\").finish",
+            &[],
+        ));
+        assert!(!check_cookie_options_missing_secure(
+            "rust",
+            "Cookie::build(\"sid\", tok).secure(true).finish()",
+            "cookie::build(\"sid\", tok).secure(true).finish",
+            &[],
+        ));
+        assert!(check_cookie_options_missing_secure(
+            "rust",
+            "jar.add(Cookie::new(\"sid\", tok))",
+            "jar.add",
+            &[s("Cookie::new(\"sid\", tok)")],
+        ));
+    }
+
+    #[test]
+    fn polyglot_crypto_prng_secrets_tls_cleartext_direct_checks() {
+        // Weak ciphers (rule 16)
+        for (callee, method, args, cstrs) in [
+            ("blowfish::Blowfish::new", "new", vec![], vec![]),
+            ("des::TdesEde3::new", "new", vec![], vec![]),
+            ("rc4::Rc4::new", "new", vec![], vec![]),
+            (
+                "aes::Aes128::encrypt_block",
+                "encrypt_block",
+                vec![],
+                vec![],
+            ),
+            (
+                "OpenSSL::Cipher.new",
+                "new",
+                vec![s("\"DES-CBC\"")],
+                vec![Some(s("DES-CBC"))],
+            ),
+            (
+                "algorithms.TripleDES",
+                "TripleDES",
+                vec![s("key")],
+                vec![None],
+            ),
+            ("modes.ECB", "ECB", vec![], vec![]),
+            ("RC4Engine", "RC4Engine", vec![], vec![]),
+            (
+                "PaddedBufferedBlockCipher",
+                "PaddedBufferedBlockCipher",
+                vec![s("new AESEngine()")],
+                vec![None],
+            ),
+            (
+                "openssl_decrypt",
+                "openssl_decrypt",
+                vec![s("$ct"), s("\"bf-cbc\"")],
+                vec![None, Some(s("bf-cbc"))],
+            ),
+            ("EVP_des_ede3_cbc", "EVP_des_ede3_cbc", vec![], vec![]),
+            ("EVP_aes_192_ecb", "EVP_aes_192_ecb", vec![], vec![]),
+            ("DES_ecb_encrypt", "DES_ecb_encrypt", vec![], vec![]),
+            (
+                "des.NewTripleDESCipher",
+                "NewTripleDESCipher",
+                vec![],
+                vec![],
+            ),
+            ("blowfish.NewCipher", "NewCipher", vec![], vec![]),
+            (
+                "TripleDESCryptoServiceProvider",
+                "TripleDESCryptoServiceProvider",
+                vec![],
+                vec![],
+            ),
+            (
+                "CCCrypt",
+                "CCCrypt",
+                vec![s("kCCEncrypt"), s("kCCAlgorithmDES")],
+                vec![None, None],
+            ),
+        ] {
+            assert_eq!(
+                check_direct_call(callee, method, &args, &cstrs).map(|m| m.rule_id),
+                Some(16),
+                "expected rule 16 on `{callee}`"
+            );
+        }
+        assert_eq!(
+            check_direct_assignment("aes.Mode", "CipherMode.ECB").map(|m| m.rule_id),
+            Some(16)
+        );
+        // PaddedBufferedBlockCipher with CBC is NOT weak ECB
+        assert_eq!(
+            check_direct_call(
+                "PaddedBufferedBlockCipher",
+                "PaddedBufferedBlockCipher",
+                &[s("new CBCBlockCipher(new AESEngine())")],
+                &[None],
+            ),
+            None
+        );
+
+        // Weak hashes (rule 17)
+        for (callee, method, args, cstrs) in [
+            ("md5::compute", "compute", vec![s("data")], vec![None]),
+            ("sha1::Sha1::digest", "digest", vec![s("data")], vec![None]),
+            ("md4::Md4::new", "new", vec![], vec![]),
+            (
+                "OpenSSL::Digest.new",
+                "new",
+                vec![s("\"MD5\"")],
+                vec![Some(s("MD5"))],
+            ),
+            (
+                "Digest::SHA1.hexdigest",
+                "hexdigest",
+                vec![s("s")],
+                vec![None],
+            ),
+            ("MD4.new", "new", vec![], vec![]),
+            ("DigestUtils.sha1Hex", "sha1Hex", vec![s("s")], vec![None]),
+            ("MD4Digest", "MD4Digest", vec![], vec![]),
+            (
+                "hash_init",
+                "hash_init",
+                vec![s("'sha1'")],
+                vec![Some(s("sha1"))],
+            ),
+            (
+                "hash",
+                "hash",
+                vec![s("'md5'"), s("$x")],
+                vec![Some(s("md5")), None],
+            ),
+            (
+                "crypto.subtle.digest",
+                "digest",
+                vec![s("\"SHA-1\""), s("buf")],
+                vec![Some(s("SHA-1")), None],
+            ),
+            ("EVP_md4", "EVP_md4", vec![], vec![]),
+            ("md4.New", "New", vec![], vec![]),
+            (
+                "MD5CryptoServiceProvider",
+                "MD5CryptoServiceProvider",
+                vec![],
+                vec![],
+            ),
+            ("RIPEMD160Managed", "RIPEMD160Managed", vec![], vec![]),
+        ] {
+            assert_eq!(
+                check_direct_call(callee, method, &args, &cstrs).map(|m| m.rule_id),
+                Some(17),
+                "expected rule 17 on `{callee}`"
+            );
+        }
+
+        // Weak PRNG (rule 18) + Go math/rand helper + 0% FP on CSPRNGs
+        for (callee, method) in [
+            ("java.lang.Math.random", "random"),
+            ("ThreadLocalRandom.current", "current"),
+            ("SplittableRandom", "SplittableRandom"),
+            ("std::rand", "rand"),
+            ("std::mt19937", "mt19937"),
+            ("std::default_random_engine", "default_random_engine"),
+            ("lrand48", "lrand48"),
+            ("fastrand::u64", "u64"),
+            ("SmallRng::from_entropy", "from_entropy"),
+            ("StdRng::seed_from_u64", "seed_from_u64"),
+            ("ChaCha20Rng::seed_from_u64", "seed_from_u64"),
+            ("rand_xoshiro::Xoshiro256Plus", "Xoshiro256Plus"),
+            ("rand_pcg::Pcg64", "Pcg64"),
+            ("lcg_value", "lcg_value"),
+            ("array_rand", "array_rand"),
+            ("Mt19937", "Mt19937"),
+            ("Random.new", "new"),
+            ("Kernel.rand", "rand"),
+            ("lodash.random", "random"),
+            ("_.random", "random"),
+            ("System.Random", "Random"),
+        ] {
+            assert_eq!(
+                check_direct_call(callee, method, &[], &[]).map(|m| m.rule_id),
+                Some(18),
+                "expected rule 18 on `{callee}`"
+            );
+        }
+        assert!(is_go_math_rand_call("rand.intn"));
+        assert!(is_go_math_rand_call("rand.int63"));
+        assert!(is_go_math_rand_call("rand.float64"));
+        assert!(!is_go_math_rand_call("rand.read"));
+        for safe_rng in [
+            "OsRng::default",
+            "getrandom::getrandom",
+            "SecureRandom",
+            "arc4random_uniform",
+        ] {
+            assert_eq!(check_direct_call(safe_rng, safe_rng, &[], &[]), None);
+        }
+
+        // Embedded secrets + camelCase vars + C# NetworkCredential (rule 21)
+        assert_eq!(
+            check_secret_literal_value(
+                "Authorization: token ghp_1234567890abcdef1234567890abcdef1234"
+            )
+            .map(|m| m.rule_id),
+            Some(21)
+        );
+        assert_eq!(
+            check_secret_literal_value("AWS key AKIA1234567890ABCDEF here").map(|m| m.rule_id),
+            Some(21)
+        );
+        assert_eq!(
+            check_secret_literal_value("key=sk_live_1234567890abcdef123456").map(|m| m.rule_id),
+            Some(21)
+        );
+        assert_eq!(
+            check_direct_assignment("stripeClientSecret", "prod_9f8e7d6c5b4a3210")
+                .map(|m| m.rule_id),
+            Some(21)
+        );
+        assert_eq!(
+            check_direct_call(
+                "NetworkCredential",
+                "NetworkCredential",
+                &[s("\"svc\""), s("\"Sup3rS3cret!\"")],
+                &[Some(s("svc")), Some(s("Sup3rS3cret!"))],
+            )
+            .map(|m| m.rule_id),
+            Some(21)
+        );
+
+        // TLS bypass (rule 19): Android SslErrorHandler.proceed & Swift URLCredential(trust:)
+        assert_eq!(
+            check_direct_call("handler.proceed", "proceed", &[], &[]).map(|m| m.rule_id),
+            Some(19)
+        );
+        assert_eq!(
+            check_direct_call(
+                "URLCredential",
+                "URLCredential",
+                &[s("trust: serverTrust")],
+                &[None]
+            )
+            .map(|m| m.rule_id),
+            Some(19)
+        );
+
+        // Cleartext storage (rule 35)
+        assert_eq!(
+            check_direct_call(
+                "SecItemAdd",
+                "SecItemAdd",
+                &[s("kSecAttrAccessibleAlways")],
+                &[None],
+            )
+            .map(|m| m.rule_id),
+            Some(35)
+        );
+        assert_eq!(
+            check_direct_call(
+                "UserDefaults.standard.set",
+                "set",
+                &[s("apiToken"), s("forKey: \"auth_token\"")],
+                &[None, Some(s("auth_token"))],
+            )
+            .map(|m| m.rule_id),
+            Some(35)
+        );
+        assert_eq!(
+            check_direct_call(
+                "Environment.getExternalStorageDirectory",
+                "getExternalStorageDirectory",
+                &[],
+                &[]
+            )
+            .map(|m| m.rule_id),
+            Some(35)
+        );
+        assert_eq!(
+            check_direct_call(
+                "openFileOutput",
+                "openFileOutput",
+                &[s("\"f\""), s("MODE_WORLD_READABLE")],
+                &[Some(s("f")), None]
+            )
+            .map(|m| m.rule_id),
+            Some(35)
+        );
+
+        // Cleartext transport (rule 36) — non-local http:// + auth vs safe localhost
+        assert_eq!(
+            check_direct_call(
+                "requests.get",
+                "get",
+                &[
+                    s("\"http://api.corp.internal/v1\""),
+                    s("headers={'Authorization': tok}")
+                ],
+                &[Some(s("http://api.corp.internal/v1")), None],
+            )
+            .map(|m| m.rule_id),
+            Some(36)
+        );
+        assert_eq!(
+            check_direct_call(
+                "requests.get",
+                "get",
+                &[
+                    s("\"http://127.0.0.1:8080/v1\""),
+                    s("headers={'Authorization': tok}")
+                ],
+                &[Some(s("http://127.0.0.1:8080/v1")), None],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn polyglot_php_csharp_go_rust_cpp_py_java_ruby_js_swift_catalog_upgrades() {
+        // PHP `$request->...` & `$_SESSION` & sanitizers/guards & sinks
+        assert!(classify_source_expr("php_only", "$_SESSION['user']").is_some());
+        assert!(classify_source_expr("php", "$request->query").is_some());
+        assert!(
+            classify_source_call("php", "$request->input", Some("$request"), "input").is_some()
+        );
+        assert!(
+            classify_source_call("php_only", "$request->header", Some("$request"), "header")
+                .is_some()
+        );
+        assert!(
+            classify_source_call(
+                "php",
+                "$request->getContent",
+                Some("$request"),
+                "getContent"
+            )
+            .is_some()
+        );
+        assert!(
+            classify_source_call(
+                "php",
+                "$request->query->get",
+                Some("$request->query"),
+                "get"
+            )
+            .is_some()
+        );
+        assert!(
+            classify_source_call(
+                "php",
+                "$request->cookies->get",
+                Some("$request->cookies"),
+                "get"
+            )
+            .is_some()
+        );
+        assert_eq!(
+            classify_sink(
+                "php",
+                "DB::unprepared",
+                Some("DB"),
+                "unprepared",
+                &[s("$sql")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(1)
+        );
+        assert_eq!(
+            classify_sink(
+                "php",
+                "ldap_list",
+                None,
+                "ldap_list",
+                &[s("$ds"), s("$dn"), s("$f")],
+                &[None, None, None]
+            )
+            .map(|x| x.rule_id),
+            Some(8)
+        );
+        assert_eq!(
+            classify_sink(
+                "php",
+                "session",
+                None,
+                "session",
+                &[s("['role' => $r]")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(15)
+        );
+        assert_eq!(
+            classify_sink(
+                "php",
+                "RedirectResponse",
+                None,
+                "RedirectResponse",
+                &[s("$url")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(11)
+        );
+        assert_eq!(
+            classify_sink(
+                "php",
+                "Yaml::parse",
+                Some("Yaml"),
+                "parse",
+                &[s("$raw"), s("Yaml::PARSE_OBJECT")],
+                &[None, None]
+            )
+            .map(|x| x.rule_id),
+            Some(6)
+        );
+        assert!(is_safe_xml_or_deser_call(
+            "php",
+            "domdocument::loadxml",
+            &[s("$xml"), s("LIBXML_NONET")]
+        ));
+        assert!(!is_safe_xml_or_deser_call(
+            "php",
+            "domdocument::loadxml",
+            &[s("$xml"), s("LIBXML_NOENT")]
+        ));
+        assert_eq!(
+            classify_sanitizer(
+                "php",
+                "filter_var",
+                "filter_var",
+                &[s("$x"), s("FILTER_VALIDATE_INT")]
+            ),
+            Some(ALL_INJECTION_HAZ)
+        );
+        assert_eq!(
+            classify_sanitizer(
+                "php",
+                "filter_var",
+                "filter_var",
+                &[s("$x"), s("FILTER_VALIDATE_EMAIL")]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sanitizer("php", "addslashes", "addslashes", &[s("$x")]),
+            Some(HAZ_SQLI | HAZ_XPATHI)
+        );
+        assert!(classify_guard_predicate("preg_match", "preg_match").is_some());
+        assert!(classify_guard_predicate("in_array", "in_array").is_some());
+        assert!(
+            classify_out_param_call_with_args("php", "exec", "exec", &[s("'uname -a'"), s("$out")])
+                .is_some()
+        );
+        assert_eq!(
+            classify_out_param_call_with_args("php", "exec", "exec", &[s("$cmd"), s("$out")]),
+            None
+        );
+
+        // C# sources & sinks
+        assert!(classify_source_call("csharp", "sr.ReadLine", Some("sr"), "ReadLine").is_some());
+        assert!(
+            classify_source_call_with_type(
+                "csharp",
+                "rdr.GetString",
+                Some("rdr"),
+                Some("SqlDataReader"),
+                "GetString"
+            )
+            .is_some()
+        );
+        assert_eq!(
+            classify_sink(
+                "csharp",
+                "cmd.ExecuteReader",
+                Some("cmd"),
+                "ExecuteReader",
+                &[],
+                &[]
+            )
+            .map(|x| (x.rule_id, x.primary_arg)),
+            Some((1, None))
+        );
+        assert_eq!(
+            classify_sink_with_type(
+                "csharp",
+                "ds.FindAll",
+                Some("ds"),
+                Some("DirectorySearcher"),
+                "FindAll",
+                &[],
+                &[]
+            )
+            .map(|x| (x.rule_id, x.primary_arg)),
+            Some((8, None))
+        );
+        assert_eq!(
+            classify_sink_with_type(
+                "csharp",
+                "nav.Evaluate",
+                Some("nav"),
+                Some("XPathNavigator"),
+                "Evaluate",
+                &[s("expr")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(9)
+        );
+        assert_eq!(
+            classify_sink(
+                "csharp",
+                "provider.CompileAssemblyFromSource",
+                Some("provider"),
+                "CompileAssemblyFromSource",
+                &[s("cp"), s("src")],
+                &[None, None]
+            )
+            .map(|x| x.rule_id),
+            Some(10)
+        );
+
+        // Go safe exec.Command vs shell + sources & sinks
+        assert_eq!(
+            classify_sink(
+                "go",
+                "exec.Command",
+                Some("exec"),
+                "Command",
+                &[s("\"ls\""), s("userArg")],
+                &[Some(s("ls")), None]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "go",
+                "exec.CommandContext",
+                Some("exec"),
+                "CommandContext",
+                &[s("ctx"), s("\"git\""), s("arg")],
+                &[None, Some(s("git")), None]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "go",
+                "exec.Command",
+                Some("exec"),
+                "Command",
+                &[s("\"sh\""), s("\"-c\""), s("userCmd")],
+                &[Some(s("sh")), Some(s("-c")), None]
+            )
+            .map(|x| x.rule_id),
+            Some(2)
+        );
+        assert!(classify_source_expr("go", "r.Host").is_some());
+        assert!(classify_source_call("go", "c.FormFile", Some("c"), "FormFile").is_some());
+        assert_eq!(
+            classify_sink(
+                "go",
+                "xmlquery.Find",
+                Some("xmlquery"),
+                "Find",
+                &[s("doc"), s("expr")],
+                &[None, None]
+            )
+            .map(|x| (x.rule_id, x.primary_arg)),
+            Some((9, Some(1)))
+        );
+        assert_eq!(
+            classify_sink(
+                "go",
+                "net.Dial",
+                Some("net"),
+                "Dial",
+                &[s("\"tcp\""), s("addr")],
+                &[Some(s("tcp")), None]
+            )
+            .map(|x| (x.rule_id, x.primary_arg)),
+            Some((5, Some(1)))
+        );
+        assert_eq!(
+            classify_sink(
+                "go",
+                "template.HTML",
+                Some("template"),
+                "HTML",
+                &[s("raw")],
+                &[None]
+            )
+            .map(|x| (x.rule_id, x.primary_arg)),
+            Some((3, Some(0)))
+        );
+        assert_eq!(
+            classify_sink(
+                "go",
+                "redisClient.HSet",
+                Some("redisClient"),
+                "HSet",
+                &[s("ctx"), s("\"k\""), s("v")],
+                &[None, Some(s("k")), None]
+            )
+            .map(|x| x.rule_id),
+            Some(15)
+        );
+
+        // Rust transformers & sinks
+        assert!(is_taint_preserving_transformer("s.as_ptr", "as_ptr"));
+        assert!(is_taint_preserving_transformer(
+            "s.as_mut_ptr",
+            "as_mut_ptr"
+        ));
+        assert!(is_taint_preserving_transformer("c.as_c_str", "as_c_str"));
+        assert_eq!(
+            classify_sink(
+                "rust",
+                "tokio::fs::write",
+                Some("tokio::fs"),
+                "write",
+                &[s("p"), s("b")],
+                &[None, None]
+            )
+            .map(|x| x.rule_id),
+            Some(4)
+        );
+        assert_eq!(
+            classify_sink(
+                "rust",
+                "Redirect::to",
+                Some("Redirect"),
+                "to",
+                &[s("&target")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(11)
+        );
+        assert_eq!(
+            classify_sink(
+                "rust",
+                "sxd_xpath::evaluate_xpath",
+                Some("sxd_xpath"),
+                "evaluate_xpath",
+                &[s("&f"), s("&d"), s("&q")],
+                &[None, None, None]
+            )
+            .map(|x| x.rule_id),
+            Some(9)
+        );
+        assert_eq!(
+            classify_sink(
+                "rust",
+                "SESSION_STORE.insert",
+                Some("SESSION_STORE"),
+                "insert",
+                &[s("k"), s("v")],
+                &[None, None]
+            )
+            .map(|x| x.rule_id),
+            Some(15)
+        );
+
+        // C/C++ fixes
+        assert!(is_entrypoint_signature("c", "main", &[], &[]));
+        assert!(classify_source_expr("cpp", "std::cin").is_some());
+        assert!(classify_source_expr("cpp", "req.path_params").is_some());
+        assert_eq!(
+            classify_sink(
+                "c",
+                "mysql_query",
+                None,
+                "mysql_query",
+                &[s("conn"), s("sql")],
+                &[None, None]
+            )
+            .map(|x| (x.rule_id, x.primary_arg)),
+            Some((1, Some(1)))
+        );
+        assert_eq!(
+            classify_sink(
+                "c",
+                "ReadFile",
+                None,
+                "ReadFile",
+                &[s("h"), s("buf")],
+                &[None, None]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "cpp",
+                "std::remove",
+                Some("std"),
+                "remove",
+                &[s("path")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(4)
+        );
+        assert_eq!(
+            classify_sink(
+                "cpp",
+                "std::remove",
+                Some("std"),
+                "remove",
+                &[s("v.begin()"), s("v.end()"), s("x")],
+                &[None, None, None]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "c",
+                "curl_easy_setopt",
+                None,
+                "curl_easy_setopt",
+                &[s("ch"), s("CURLOPT_URL"), s("url")],
+                &[None, None, None]
+            )
+            .map(|x| (x.rule_id, x.primary_arg)),
+            Some((5, Some(2)))
+        );
+        assert_eq!(
+            classify_sink(
+                "c",
+                "xmlXPathEvalExpression",
+                None,
+                "xmlXPathEvalExpression",
+                &[s("expr"), s("ctx")],
+                &[None, None]
+            )
+            .map(|x| x.rule_id),
+            Some(9)
+        );
+
+        // Python fixes
+        assert_eq!(
+            classify_sink(
+                "python",
+                "elementpath.select",
+                Some("elementpath"),
+                "select",
+                &[s("root"), s("expr")],
+                &[None, None]
+            )
+            .map(|x| (x.rule_id, x.primary_arg)),
+            Some((9, Some(1)))
+        );
+        assert_eq!(
+            classify_sink(
+                "python",
+                "lxml.etree.XPath",
+                Some("lxml.etree"),
+                "XPath",
+                &[s("expr")],
+                &[None]
+            )
+            .map(|x| (x.rule_id, x.primary_arg)),
+            Some((9, Some(0)))
+        );
+        assert_eq!(
+            classify_sink(
+                "python",
+                "tree.xpath",
+                Some("tree"),
+                "xpath",
+                &[s("expr")],
+                &[None]
+            )
+            .map(|x| (x.rule_id, x.primary_arg)),
+            Some((9, Some(0)))
+        );
+        assert!(is_safe_xml_or_deser_call(
+            "python",
+            "xml.dom.minidom.parsestring",
+            &[s("data"), s("xml.sax.make_parser()")],
+        ));
+        assert!(is_safe_xml_or_deser_call(
+            "python",
+            "response.set_cookie",
+            &[s("\"sid\""), s("val")],
+        ));
+        assert_eq!(
+            classify_sink(
+                "python",
+                "make_response",
+                None,
+                "make_response",
+                &[s("\"ok\""), s("200"), s("hdrs")],
+                &[Some(s("ok")), None, None]
+            )
+            .map(|x| (x.rule_id, x.primary_arg)),
+            Some((3, Some(0)))
+        );
+
+        // Java empty bind array not treated as parameterized
+        assert_eq!(
+            classify_sink(
+                "java",
+                "jdbc.queryForObject",
+                Some("jdbc"),
+                "queryForObject",
+                &[s("sql"), s("new Object[] {}"), s("String.class")],
+                &[Some(s("SELECT 1")), None, None],
+            )
+            .map(|x| x.rule_id),
+            Some(1)
+        );
+
+        // Ruby fixes
+        assert!(classify_source_expr("ruby", "request.referer").is_some());
+        assert!(classify_source_expr("ruby", "request.user_agent").is_some());
+        assert_eq!(
+            classify_sink(
+                "ruby",
+                "REXML::XPath.first",
+                Some("REXML::XPath"),
+                "first",
+                &[s("doc"), s("expr")],
+                &[None, None]
+            )
+            .map(|x| (x.rule_id, x.primary_arg)),
+            Some((9, Some(1)))
+        );
+        assert_eq!(
+            classify_sink(
+                "ruby",
+                "Open3.capture2e",
+                Some("Open3"),
+                "capture2e",
+                &[s("cmd")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(2)
+        );
+        assert_eq!(
+            classify_sink(
+                "ruby",
+                "send_data",
+                None,
+                "send_data",
+                &[s("body"), s("type: \"text/html\"")],
+                &[None, None]
+            )
+            .map(|x| (x.rule_id, x.primary_arg)),
+            Some((3, Some(0)))
+        );
+        assert_eq!(
+            classify_sink(
+                "ruby",
+                "RubyVM::InstructionSequence.compile",
+                Some("RubyVM::InstructionSequence"),
+                "compile",
+                &[s("code")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(10)
+        );
+        assert_eq!(
+            check_direct_assignment("parser.replace_entities", "true").map(|m| m.rule_id),
+            Some(7)
+        );
+
+        // JS/TS guards & Object.assign
+        assert_eq!(
+            classify_guard_predicate("/^[a-z0-9]+$/.test", "test"),
+            Some(ALL_INJECTION_HAZ)
+        );
+        assert!(classify_guard_predicate("allowedSet.has", "has").is_some());
+        assert_eq!(
+            classify_sink(
+                "javascript",
+                "Object.assign",
+                Some("Object"),
+                "assign",
+                &[s("req.session"), s("req.body")],
+                &[None, None]
+            )
+            .map(|x| x.rule_id),
+            Some(15)
+        );
+
+        // Kotlin & Swift fixes
+        assert!(is_safe_xml_or_deser_call(
+            "swift",
+            "nskeyedunarchiver.unarchivedobject",
+            &[s("ofClass: MyModel.self"), s("from: data")],
+        ));
+        assert_eq!(
+            classify_sink(
+                "swift",
+                "FileManager.default.createFile",
+                Some("FileManager.default"),
+                "createFile",
+                &[s("atPath: safePath"), s("contents: userData")],
+                &[Some(s("/tmp/out")), None],
+            )
+            .map(|x| (x.rule_id, x.primary_arg)),
+            Some((4, Some(0)))
+        );
+        assert_eq!(
+            classify_sink(
+                "kotlin",
+                "Request.Builder().url",
+                Some("Request.Builder()"),
+                "url",
+                &[s("target")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(5)
+        );
+        assert_eq!(
+            classify_sink(
+                "kotlin",
+                "Class.forName",
+                Some("Class"),
+                "forName",
+                &[s("cls")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(10)
+        );
+        assert_eq!(
+            classify_sink(
+                "swift",
+                "UIApplication.shared.open",
+                Some("UIApplication.shared"),
+                "open",
+                &[s("target")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(11)
+        );
+        assert_eq!(
+            classify_sink(
+                "swift",
+                "String",
+                None,
+                "String",
+                &[s("format: userFmt"), s("val")],
+                &[None, None]
+            )
+            .map(|x| (x.rule_id, x.primary_arg)),
+            Some((25, Some(0)))
+        );
+        assert_eq!(
+            classify_sink_with_type(
+                "kotlin",
+                "tpl.process",
+                Some("tpl"),
+                Some("Template"),
+                "process",
+                &[s("model"), s("out")],
+                &[None, None]
+            )
+            .map(|x| x.rule_id),
+            Some(14)
         );
     }
 }

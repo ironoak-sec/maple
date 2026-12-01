@@ -1360,6 +1360,8 @@ mod tests {
                                     }
                                 }
                             }
+                        } else if dst < num_vars {
+                            st.out_states[base + dst].val = CONST_TOP_VAL;
                         }
                         arg_slots = [MapleSlot::default(); MAPLE_MAX_PARAMS];
                         arg_origins = [MAPLE_NO_ORIGIN; MAPLE_MAX_PARAMS];
@@ -1542,7 +1544,7 @@ mod tests {
                             return Err(MAPLE_ERR_BAD_CFG);
                         }
                         match inst.aux {
-                            INT_CHECK_NONZERO => {}
+                            INT_CHECK_NONZERO | INT_CHECK_I32_RANGE => {}
                             INT_CHECK_IN_BOUNDS | INT_CHECK_SIZE_LE => {
                                 if src2 >= num_vars {
                                     return Err(MAPLE_ERR_BAD_CFG);
@@ -1555,6 +1557,14 @@ mod tests {
                             let should_fire = match inst.aux {
                                 INT_CHECK_NONZERO => {
                                     const_tag(s1.val) == CONST_INT && unpack_const_int(s1.val) == 0
+                                }
+                                INT_CHECK_I32_RANGE => {
+                                    if const_tag(s1.val) == CONST_INT {
+                                        let v1 = unpack_const_int(s1.val);
+                                        (v1 as i32 as i64) != v1
+                                    } else {
+                                        false
+                                    }
                                 }
                                 INT_CHECK_IN_BOUNDS | INT_CHECK_SIZE_LE => {
                                     let s2 = st.out_states[base + src2];
@@ -2800,13 +2810,22 @@ mod tests {
                             }
                         }
                         OP_KILL => {
-                            let imm = match rng.gen_range(4) {
+                            let imm = match rng.gen_range(5) {
                                 0 => {
                                     let v = (rng.next_u64() as i64 % 31) - 15;
                                     pack_const_int(v) as u64
                                 }
                                 1 => pack_const_str(key_pool[rng.gen_range(key_pool.len())]) as u64,
                                 2 => CONST_TOP_VAL as u64,
+                                3 => {
+                                    let v = match rng.gen_range(4) {
+                                        0 => i32::MAX as i64,
+                                        1 => (i32::MAX as i64) + 1,
+                                        2 => i32::MIN as i64,
+                                        _ => (i32::MIN as i64) - 1,
+                                    };
+                                    pack_const_int(v) as u64
+                                }
                                 _ => 0,
                             };
                             MapleInst {
@@ -2966,7 +2985,7 @@ mod tests {
                         },
                         OP_TYPESTATE => {
                             let aux = rng.gen_range(3) as u8;
-                            let ts_mask = 1u64 << (36 + rng.gen_range(12));
+                            let ts_mask = 1u64 << (36 + rng.gen_range(13));
                             let ts_dst = if aux == TS_OP_CHECK {
                                 1 + rng.gen_range(200) as u16
                             } else {
@@ -2982,7 +3001,7 @@ mod tests {
                             }
                         }
                         OP_INT_CHECK => {
-                            let aux = rng.gen_range(3) as u8;
+                            let aux = rng.gen_range(4) as u8;
                             let rule_id = 1 + rng.gen_range(200) as u16;
                             let guard_mask = match rng.gen_range(3) {
                                 0 => 0,
@@ -4691,11 +4710,11 @@ mod tests {
         assert_eq!(oracle.rc, MAPLE_OK);
         assert_eq!(scratch.hits(), oracle.hits.as_slice());
 
-        // Validation: invalid aux == 3, OOB src1, OOB src2 for IN_BOUNDS / SIZE_LE
+        // Validation: invalid aux == 4, OOB src1, OOB src2 for IN_BOUNDS / SIZE_LE
         for bad_inst in [
             MapleInst {
                 op: OP_INT_CHECK,
-                aux: 3,
+                aux: 4,
                 dst: 1,
                 src1: 0,
                 src2: 0,
@@ -5571,5 +5590,431 @@ mod tests {
         assert_eq!(oracle.rc, MAPLE_OK);
         assert_eq!(scratch.hits(), oracle.hits.as_slice());
         assert_eq!(scratch.out_states(), oracle.out_states.as_slice());
+    }
+
+    #[test]
+    fn test_op_int_check_i32_range_and_ts_ptr_offset() {
+        assert_eq!(TS_PTR_OFFSET, 1u64 << 48);
+        assert_eq!(TS_PTR_OFFSET & ALL_TYPESTATE_BITS, TS_PTR_OFFSET);
+
+        // Variables:
+        // v0 = i32::MIN (-2147483648) -> safe
+        // v1 = i32::MAX (2147483647)  -> safe
+        // v2 = i32::MAX + 1           -> FIRE (190)
+        // v3 = i32::MIN - 1           -> FIRE (191)
+        // v4 = CONST_TOP              -> safe
+        // v5 = CONST_STR              -> safe
+        // v6 = CONST_UNINIT           -> safe
+        // v7 = 1                      -> safe
+        // v8 = v1 + v7 (folded i32::MAX + 1) -> FIRE (192)
+        // v9 = ptr with TS_PTR_OFFSET -> TS_OP_CHECK catches CWE-761 (761)
+        let insts = [
+            MapleInst {
+                op: OP_KILL,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: pack_const_int(i32::MIN as i64) as u64,
+            },
+            MapleInst {
+                op: OP_KILL,
+                aux: 0,
+                dst: 1,
+                src1: 0,
+                src2: 0,
+                imm: pack_const_int(i32::MAX as i64) as u64,
+            },
+            MapleInst {
+                op: OP_KILL,
+                aux: 0,
+                dst: 2,
+                src1: 0,
+                src2: 0,
+                imm: pack_const_int((i32::MAX as i64) + 1) as u64,
+            },
+            MapleInst {
+                op: OP_KILL,
+                aux: 0,
+                dst: 3,
+                src1: 0,
+                src2: 0,
+                imm: pack_const_int((i32::MIN as i64) - 1) as u64,
+            },
+            MapleInst {
+                op: OP_KILL,
+                aux: 0,
+                dst: 4,
+                src1: 0,
+                src2: 0,
+                imm: CONST_TOP_VAL as u64,
+            },
+            MapleInst {
+                op: OP_KILL,
+                aux: 0,
+                dst: 5,
+                src1: 0,
+                src2: 0,
+                imm: pack_const_str(fnv1a_56(b"big")) as u64,
+            },
+            MapleInst {
+                op: OP_KILL,
+                aux: 0,
+                dst: 7,
+                src1: 0,
+                src2: 0,
+                imm: pack_const_int(1) as u64,
+            },
+            MapleInst {
+                op: OP_CONST_BINOP,
+                aux: BIN_ADD,
+                dst: 8,
+                src1: 1,
+                src2: 7,
+                imm: 0,
+            },
+            // Range checks (src2 = u16::MAX must be ignored!)
+            MapleInst {
+                op: OP_INT_CHECK,
+                aux: INT_CHECK_I32_RANGE,
+                dst: 180,
+                src1: 0,
+                src2: u16::MAX,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_INT_CHECK,
+                aux: INT_CHECK_I32_RANGE,
+                dst: 181,
+                src1: 1,
+                src2: u16::MAX,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_INT_CHECK,
+                aux: INT_CHECK_I32_RANGE,
+                dst: 190,
+                src1: 2,
+                src2: u16::MAX,
+                imm: 0x1234,
+            },
+            MapleInst {
+                op: OP_INT_CHECK,
+                aux: INT_CHECK_I32_RANGE,
+                dst: 191,
+                src1: 3,
+                src2: u16::MAX,
+                imm: 0x5678,
+            },
+            MapleInst {
+                op: OP_INT_CHECK,
+                aux: INT_CHECK_I32_RANGE,
+                dst: 182,
+                src1: 4,
+                src2: u16::MAX,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_INT_CHECK,
+                aux: INT_CHECK_I32_RANGE,
+                dst: 183,
+                src1: 5,
+                src2: u16::MAX,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_INT_CHECK,
+                aux: INT_CHECK_I32_RANGE,
+                dst: 184,
+                src1: 6,
+                src2: u16::MAX,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_INT_CHECK,
+                aux: INT_CHECK_I32_RANGE,
+                dst: 192,
+                src1: 8,
+                src2: u16::MAX,
+                imm: 0,
+            },
+            // TS_PTR_OFFSET typestate check
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_SET,
+                dst: 9,
+                src1: 0,
+                src2: 0,
+                imm: TS_ALLOCATED | TS_PTR_OFFSET,
+            },
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_CHECK,
+                dst: 761,
+                src1: 9,
+                src2: 0,
+                imm: TS_PTR_OFFSET,
+            },
+        ];
+        let blocks = [MapleBlock {
+            inst_start: 0,
+            inst_len: insts.len() as u32,
+            succ_true: MAPLE_NO_BLOCK,
+            succ_false: MAPLE_NO_BLOCK,
+        }];
+
+        let mut scratch = SolverScratch::new();
+        let res = solve_cfg(&blocks, &insts, 10, &[], 0, &mut scratch, None).expect("i32 range ok");
+        let rules: Vec<u32> = scratch.hits().iter().map(|h| h.rule_id).collect();
+        assert_eq!(rules, vec![190, 191, 192, 761]);
+        assert_eq!(res.hit_count, 4);
+        assert_eq!(scratch.hits()[0].sink_mask, 0x1234);
+        assert_eq!(scratch.hits()[1].sink_mask, 0x5678);
+
+        let oracle = oracle_solve_cfg(
+            &blocks,
+            &insts,
+            10,
+            &[],
+            &[],
+            0,
+            256,
+            1024,
+            MapleFuncSummary::default(),
+            false,
+        );
+        assert_eq!(oracle.rc, MAPLE_OK);
+        assert_eq!(scratch.hits(), oracle.hits.as_slice());
+
+        // Guard-sentinel hit_cap overflow test on INT_CHECK_I32_RANGE
+        let sentinel = MapleHit {
+            rule_id: 0xCAFE_BABE,
+            inst_idx: 0x1111_2222,
+            var_id: 0x3333_4444,
+            origin_inst: 0x5555_6666,
+            taint_mask: 0xAAAA_BBBB_CCCC_DDDD,
+            sink_mask: 0x1234_5678_9ABC_DEF0,
+            charset_lo: 0xF0E1_D2C3_B4A5_9687,
+            charset_hi: 0x7869_5A4B_3C2D_1E0F,
+        };
+        let mut hits = vec![sentinel; 4];
+        let mut in_states = vec![MapleSlot::default(); 10];
+        let mut out_states = vec![MapleSlot::default(); 10];
+        let mut origins = vec![MAPLE_NO_ORIGIN; 10];
+        let mut reach = vec![0u8; 1];
+        let mut ctx = MapleSolveCtx {
+            abi_version: MAPLE_ABI_VERSION,
+            num_blocks: 1,
+            num_vars: 10,
+            num_insts: insts.len() as u32,
+            blocks: blocks.as_ptr(),
+            insts: insts.as_ptr(),
+            summaries: ptr::null(),
+            num_summaries: 0,
+            max_iters: 0,
+            in_states: in_states.as_mut_ptr(),
+            out_states: out_states.as_mut_ptr(),
+            origins: origins.as_mut_ptr(),
+            block_reach: reach.as_mut_ptr(),
+            key_table: ptr::null_mut(),
+            key_cap: 0,
+            hit_cap: 1,
+            hits: hits.as_mut_ptr(),
+            hit_count: 0,
+            iters_run: 0,
+            out_summary: ptr::null_mut(),
+            charset_masks: ptr::null(),
+            num_charset_masks: 0,
+            pad_v2: 0,
+            reserved: 0,
+        };
+        assert_eq!(unsafe { maple_solve_cfg(&mut ctx) }, MAPLE_ERR_HIT_CAP);
+        assert_eq!(ctx.hit_count, 1);
+        assert_eq!(hits[0].rule_id, 190);
+        for (i, h) in hits[1..].iter().enumerate() {
+            assert_eq!(
+                *h, sentinel,
+                "OOB write at hit_cap+{i} in INT_CHECK_I32_RANGE"
+            );
+        }
+    }
+
+    #[test]
+    fn test_unresolved_call_summary_sets_const_top_and_preserves_taint() {
+        // Pattern:
+        //   int idx = -1;
+        //   if (unknown_cond) { idx = external_call(); } // unresolved OP_CALL_SUMMARY
+        //   if (idx == -1) return;
+        //   sink(tainted); // MUST remain reachable (idx joined as CONST_TOP, not -1!)
+        //
+        // Also verify unresolved OP_CALL_SUMMARY on v4 preserves v4's taint/charset/origin
+        // while overwriting only v4.val = CONST_TOP_VAL.
+        let insts = [
+            // B0 (0..5): v0 = -1, v1 = TOP (unknown cond), v3 = SOURCE(SQLI), v4 = SOURCE(XSS), v5 = -1
+            MapleInst {
+                op: OP_KILL,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: pack_const_int(-1) as u64,
+            },
+            MapleInst {
+                op: OP_KILL,
+                aux: 0,
+                dst: 1,
+                src1: 0,
+                src2: 0,
+                imm: CONST_TOP_VAL as u64,
+            },
+            MapleInst {
+                op: OP_SOURCE,
+                aux: 0,
+                dst: 3,
+                src1: 0,
+                src2: 0,
+                imm: BIT_HTTP_PARAM | HAZ_SQLI,
+            },
+            MapleInst {
+                op: OP_SOURCE,
+                aux: 0,
+                dst: 4,
+                src1: 0,
+                src2: 0,
+                imm: BIT_HTTP_HEADER | HAZ_XSS,
+            },
+            MapleInst {
+                op: OP_KILL,
+                aux: 0,
+                dst: 5,
+                src1: 0,
+                src2: 0,
+                imm: pack_const_int(-1) as u64,
+            },
+            // B1 (5..7): unresolved calls on v0 and v4
+            MapleInst {
+                op: OP_CALL_SUMMARY,
+                aux: 0,
+                dst: 0,
+                src1: u16::MAX,
+                src2: 0,
+                imm: u32::MAX as u64,
+            },
+            MapleInst {
+                op: OP_CALL_SUMMARY,
+                aux: 0,
+                dst: 4,
+                src1: u16::MAX,
+                src2: 0,
+                imm: u32::MAX as u64,
+            },
+            // B2 (7..9): v2 = (v0 == -1); BRANCH_CONST(v2) -> B3 (true: return) / B4 (false: sink)
+            MapleInst {
+                op: OP_CONST_BINOP,
+                aux: BIN_EQ,
+                dst: 2,
+                src1: 0,
+                src2: 5,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_BRANCH_CONST,
+                aux: 0,
+                dst: 0,
+                src1: 2,
+                src2: 0,
+                imm: 0,
+            },
+            // B3 (9..10): early return
+            MapleInst {
+                op: OP_NOP,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: 0,
+            },
+            // B4 (10..11): sink(v3, HAZ_SQLI)
+            MapleInst {
+                op: OP_SINK,
+                aux: 0,
+                dst: 89,
+                src1: 3,
+                src2: 0,
+                imm: HAZ_SQLI,
+            },
+        ];
+        let blocks = [
+            MapleBlock {
+                inst_start: 0,
+                inst_len: 5,
+                succ_true: 1,
+                succ_false: 2,
+            },
+            MapleBlock {
+                inst_start: 5,
+                inst_len: 2,
+                succ_true: 2,
+                succ_false: MAPLE_NO_BLOCK,
+            },
+            MapleBlock {
+                inst_start: 7,
+                inst_len: 2,
+                succ_true: 3,
+                succ_false: 4,
+            },
+            MapleBlock {
+                inst_start: 9,
+                inst_len: 1,
+                succ_true: MAPLE_NO_BLOCK,
+                succ_false: MAPLE_NO_BLOCK,
+            },
+            MapleBlock {
+                inst_start: 10,
+                inst_len: 1,
+                succ_true: MAPLE_NO_BLOCK,
+                succ_false: MAPLE_NO_BLOCK,
+            },
+        ];
+
+        // Test BOTH summaries == NULL (&[]) AND non-empty summaries with sid >= num_summaries!
+        let dummy_sum = [MapleFuncSummary::default()];
+        for summaries in [&[][..], &dummy_sum[..]] {
+            let mut scratch = SolverScratch::new();
+            let res = solve_cfg(&blocks, &insts, 6, summaries, 0, &mut scratch, None)
+                .expect("unresolved call solve ok");
+
+            // B2 in_states[v0] must be CONST_TOP_VAL (join of -1 and CONST_TOP_VAL)
+            assert_eq!(scratch.in_states()[2 * 6].val, CONST_TOP_VAL);
+            // B4 must be reachable and sink 89 must fire!
+            assert_eq!(scratch.block_reach()[4], 1);
+            assert_eq!(res.hit_count, 1);
+            assert_eq!(scratch.hits()[0].rule_id, 89);
+
+            // v4 in B1 must preserve taint, charset, and origin while having val == CONST_TOP_VAL
+            let v4_b1 = scratch.out_states()[6 + 4];
+            assert_eq!(v4_b1.val, CONST_TOP_VAL);
+            assert_eq!(v4_b1.taint, BIT_HTTP_HEADER | HAZ_XSS);
+            assert_eq!(v4_b1.charset, MapleCharSet128::ALL);
+            assert_eq!(scratch.origins()[4], 3);
+
+            let oracle = oracle_solve_cfg(
+                &blocks,
+                &insts,
+                6,
+                summaries,
+                &[],
+                0,
+                256,
+                1024,
+                MapleFuncSummary::default(),
+                false,
+            );
+            assert_eq!(oracle.rc, MAPLE_OK);
+            assert_eq!(scratch.hits(), oracle.hits.as_slice());
+            assert_eq!(scratch.in_states(), oracle.in_states.as_slice());
+            assert_eq!(scratch.out_states(), oracle.out_states.as_slice());
+            assert_eq!(scratch.block_reach(), oracle.block_reach.as_slice());
+        }
     }
 }

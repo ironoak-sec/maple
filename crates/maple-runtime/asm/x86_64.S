@@ -1632,10 +1632,10 @@ ENTRY(maple_solve_cfg):
 .Lop_call_summary:
     mov r9, [rbx + CTX_SUMMARIES]
     test r9, r9
-    jz .Lcall_clear_args
+    jz .Lcall_unresolved
     mov ecx, r10d                   /* sid = imm as u32 */
     cmp ecx, [rbx + CTX_NUM_SUMMARIES]
-    jae .Lcall_clear_args
+    jae .Lcall_unresolved
 
     /* rsi = &summaries[sid] (384B = 3*128) */
     lea rsi, [rcx + rcx*2]
@@ -1845,6 +1845,16 @@ ENTRY(maple_solve_cfg):
     inc rcx
     cmp rcx, 8
     jb .Lcall_ts_loop
+    jmp .Lcall_clear_args
+
+.Lcall_unresolved:
+    /* Unresolved external call: mark out[dst].val = CONST_TOP_VAL (leave taint/charset/origin intact) */
+    cmp rdi, r14
+    jae .Lcall_clear_args
+    mov rcx, rdi
+    shl rcx, 5
+    mov rax, 0x0300000000000000     /* CONST_TOP_VAL */
+    mov [r12 + rcx + 8], rax
 
 .Lcall_clear_args:
     pxor xmm0, xmm0
@@ -2191,13 +2201,14 @@ ENTRY(maple_solve_cfg):
     mov [rbx + CTX_HIT_COUNT], ecx
     jmp .Lcfg_inst_next
 
-/* --- OP_INT_CHECK (20): aux(esi) 0=NONZERO, 1=IN_BOUNDS, 2=SIZE_LE --- */
+/* --- OP_INT_CHECK (20): aux(esi) 0=NONZERO, 1=IN_BOUNDS, 2=SIZE_LE, 3=I32_RANGE --- */
 .Lop_int_check:
     cmp r8, r14
     jae .Lcfg_bad_cfg
     test esi, esi
     jz .Lic_check_final
-    cmp esi, 2
+    cmp esi, 3
+    je .Lic_check_final
     ja .Lcfg_bad_cfg
     cmp r9, r14
     jae .Lcfg_bad_cfg
@@ -2208,6 +2219,8 @@ ENTRY(maple_solve_cfg):
 
     mov r11, r8
     shl r11, 5                      /* offset of out[src1] in r12 */
+    cmp esi, 3
+    je .Lic_i32_range
     test esi, esi
     jnz .Lic_bounds
 
@@ -2221,6 +2234,20 @@ ENTRY(maple_solve_cfg):
     sar rcx, 8                      /* v1 (signed 56-bit) */
     test rcx, rcx
     jnz .Lcfg_inst_next
+    jmp .Lic_emit_hit
+
+.Lic_i32_range:
+    /* aux == INT_CHECK_I32_RANGE (3): fire if tag1 == CONST_INT && (v1 as i32 as i64) != v1 */
+    mov rcx, [r12 + r11 + 8]        /* out[src1].val */
+    mov rdx, rcx
+    shr rdx, 56                     /* tag1 */
+    cmp rdx, CONST_INT
+    jne .Lcfg_inst_next
+    shl rcx, 8
+    sar rcx, 8                      /* v1 (signed 56-bit) */
+    movsxd rdx, ecx
+    cmp rdx, rcx
+    je .Lcfg_inst_next
     jmp .Lic_emit_hit
 
 .Lic_bounds:

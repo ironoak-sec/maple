@@ -90,6 +90,8 @@ pub const TS_FIXED_BUF: u64 = 1 << 45;
 pub const HAZ_MEM_OOB: u64 = 1 << 46;
 /// Heap-allocated object typestate bit (e.g., `malloc`/`calloc`/`new`, cleared on `free`).
 pub const TS_ALLOCATED: u64 = 1 << 47;
+/// Pointer arithmetic offset typestate bit (tracks pointer displacement before `free(p)`).
+pub const TS_PTR_OFFSET: u64 = 1 << 48;
 pub const ALL_TYPESTATE_BITS: u64 = 0x000F_FFF0_0000_0000;
 
 /// Bits 56..63 in `taint`: parameter provenance tags (bit `56 + p` set when value derives from param `p`).
@@ -370,6 +372,7 @@ pub const OP_TYPESTATE: u8 = 19;
 ///   const OOB (`v1 < 0 || v1 >= cap`) or tainted dynamic (`(taint & ALL_SOURCE_BITS) != 0 && (imm == 0 || (taint & imm) != 0)`)
 /// - `aux = 2` (`INT_CHECK_SIZE_LE`): when `src2` is `CONST_INT` with `cap > 0`, fire if `src1` is
 ///   const OOB (`v1 < 0 || v1 > cap`) or tainted dynamic (`(taint & ALL_SOURCE_BITS) != 0 && (imm == 0 || (taint & imm) != 0)`)
+/// - `aux = 3` (`INT_CHECK_I32_RANGE`): fire if `src1` is `CONST_INT` and outside signed 32-bit range (`v1 < i32::MIN || v1 > i32::MAX`)
 pub const OP_INT_CHECK: u8 = 20;
 
 // Sub-opcodes for `OP_TYPESTATE` (`aux` field)
@@ -381,6 +384,7 @@ pub const TS_OP_CHECK: u8 = 2;
 pub const INT_CHECK_NONZERO: u8 = 0;
 pub const INT_CHECK_IN_BOUNDS: u8 = 1;
 pub const INT_CHECK_SIZE_LE: u8 = 2;
+pub const INT_CHECK_I32_RANGE: u8 = 3;
 
 // Sub-opcodes for `OP_CONST_BINOP` (`aux` field)
 pub const BIN_ADD: u8 = 0;

@@ -3,9 +3,10 @@
 use ironoak::{Language, Parser};
 use maple_abi::MapleCharSet128;
 use maple_verify::{
-    IacFinding, SinkVerdict, TAINT_SENTINEL, all_iac_rules, analyze_iac_file,
-    default_required_charset_for_rule, format_witness_chars, lower_to_resource_graph,
-    verify_bash_sink, verify_html_sink, verify_sql_sink,
+    IacFinding, SinkVerdict, TAINT_SENTINEL, all_iac_rules, all_polyglot_static_rules,
+    analyze_iac_file, analyze_polyglot_static_file, default_required_charset_for_rule,
+    format_witness_chars, lower_to_resource_graph, verify_bash_sink, verify_html_sink,
+    verify_sql_sink,
 };
 
 fn scan(lang_name: &str, source: &str) -> Vec<IacFinding> {
@@ -1364,7 +1365,11 @@ fn cloudformation_json_tp_and_hardened_tn() {
 #[test]
 fn rule_catalog_and_resource_graph_integrity() {
     let rules = all_iac_rules();
-    assert_eq!(rules.len(), 35, "expected 15 CDK + 11 Docker + 9 IaC rules");
+    assert_eq!(
+        rules.len(),
+        38,
+        "expected 15 CDK + 11 Docker + 12 IaC rules"
+    );
 
     let mut parser = Parser::new(Language::typescript());
     let src = r#"
@@ -2584,5 +2589,2572 @@ fn ansible_yaml_tasks_and_playbook_tp_and_hardened_tn() {
     assert!(
         clean.is_empty(),
         "expected ZERO findings on hardened Ansible playbook, got: {clean:#?}"
+    );
+}
+
+// =============================================================================
+// 10. Precision Fixes (Part A) & Expanded Cloud Security Posture Rules (Part B)
+// =============================================================================
+
+#[test]
+fn precision_fixes_kms_aurora_s3_pab_azure_nsg_and_cwe668() {
+    // 1. KMS omission must NOT fire; explicit false MUST fire (CFN + TF).
+    let kms_omission_cfn = r#"{
+      "AWSTemplateFormatVersion": "2010-09-09",
+      "Resources": {
+        "AsymmetricKey": {
+          "Type": "AWS::KMS::Key",
+          "Properties": {
+            "KeySpec": "RSA_2048",
+            "KeyUsage": "ENCRYPT_DECRYPT"
+          }
+        },
+        "AuroraMember": {
+          "Type": "AWS::RDS::DBInstance",
+          "Properties": {
+            "DBClusterIdentifier": "my-aurora-cluster",
+            "Engine": "aurora-postgresql",
+            "DBInstanceClass": "db.r6g.large"
+          }
+        },
+        "PlainBucket": {
+          "Type": "AWS::S3::Bucket",
+          "Properties": { "BucketName": "default-sse-s3" }
+        },
+        "HelperLogs": {
+          "Type": "AWS::Logs::LogGroup",
+          "Properties": { "LogGroupName": "/aws/lambda/helper" }
+        },
+        "HelperTopic": {
+          "Type": "AWS::SNS::Topic",
+          "Properties": { "TopicName": "helper-topic" }
+        }
+      }
+    }"#;
+    let cfn_clean = scan("json", kms_omission_cfn);
+    assert!(
+        cfn_clean.is_empty(),
+        "expected ZERO findings on KMS omission / Aurora member / S3 / Logs / SNS omission, got: {cfn_clean:#?}"
+    );
+
+    // Explicit false on TF KMS key MUST fire MAPLE-IAC-008
+    let tf_kms_bad = r#"
+resource "aws_kms_key" "no_rotate" {
+  description         = "symmetric key"
+  enable_key_rotation = false
+}
+resource "aws_kms_key" "asymmetric_omit" {
+  description              = "asymmetric signing key"
+  customer_master_key_spec = "RSA_2048"
+}
+"#;
+    let kms_findings = scan("hcl", tf_kms_bad);
+    assert_eq!(kms_findings.len(), 1, "got: {kms_findings:#?}");
+    assert_eq!(kms_findings[0].rule_id, "MAPLE-IAC-008");
+    assert_eq!(kms_findings[0].cwe, "CWE-326");
+    assert_eq!(kms_findings[0].resource_name, "no_rotate");
+
+    // 2. Azure NSG: non-sensitive port 8080 and UDP 3389 must NOT fire; TCP 3389 MUST fire with CWE-668!
+    let azure_nsg_tf = r#"
+resource "azurerm_network_security_group" "mixed" {
+  name = "mixed-nsg"
+  security_rule {
+    name                   = "allow-app-8080"
+    access                 = "Allow"
+    direction              = "Inbound"
+    protocol               = "Tcp"
+    source_address_prefix  = "*"
+    destination_port_range = "8080"
+  }
+  security_rule {
+    name                   = "allow-udp-3389"
+    access                 = "Allow"
+    direction              = "Inbound"
+    protocol               = "Udp"
+    source_address_prefix  = "*"
+    destination_port_range = "3389"
+  }
+}
+"#;
+    assert!(
+        scan("hcl", azure_nsg_tf).is_empty(),
+        "non-sensitive port 8080 and UDP 3389 must not trigger MAPLE-IAC-001"
+    );
+
+    let azure_nsg_rdp = r#"
+resource "azurerm_network_security_group" "bad_rdp" {
+  name = "bad-rdp-nsg"
+  security_rule {
+    name                   = "allow-tcp-rdp"
+    access                 = "Allow"
+    direction              = "Inbound"
+    protocol               = "Tcp"
+    source_address_prefix  = "Internet"
+    destination_port_range = "3389"
+  }
+}
+"#;
+    let rdp_findings = scan("hcl", azure_nsg_rdp);
+    assert_eq!(rdp_findings.len(), 1, "got: {rdp_findings:#?}");
+    assert_eq!(rdp_findings[0].rule_id, "MAPLE-IAC-001");
+    assert_eq!(rdp_findings[0].cwe, "CWE-668");
+
+    // 3. S3 Public Access Block cross-resource resolution + benign ignore_public_acls = false
+    let s3_pab_protected = r#"
+resource "aws_s3_bucket" "guarded" {
+  bucket = "guarded-bucket"
+  acl    = "public-read"
+}
+resource "aws_s3_bucket_public_access_block" "guarded" {
+  bucket                  = aws_s3_bucket.guarded.id
+  block_public_acls       = true
+  ignore_public_acls      = true
+  block_public_policy     = true
+  restrict_public_buckets = true
+}
+resource "aws_s3_bucket_public_access_block" "benign_ignore_flag" {
+  bucket                  = aws_s3_bucket.other.id
+  block_public_acls       = true
+  ignore_public_acls      = false
+  block_public_policy     = true
+  restrict_public_buckets = true
+}
+"#;
+    let s3_clean = scan("hcl", s3_pab_protected);
+    assert!(
+        s3_clean.is_empty(),
+        "expected ZERO findings when companion PAB blocks & ignores public ACLs, got: {s3_clean:#?}"
+    );
+
+    let s3_pab_disabled = r#"
+resource "aws_s3_bucket_public_access_block" "open_policy" {
+  bucket                  = aws_s3_bucket.open.id
+  block_public_acls       = true
+  ignore_public_acls      = true
+  block_public_policy     = false
+  restrict_public_buckets = true
+}
+"#;
+    let pab_findings = scan("hcl", s3_pab_disabled);
+    assert_eq!(pab_findings.len(), 1, "got: {pab_findings:#?}");
+    assert_eq!(pab_findings[0].rule_id, "MAPLE-IAC-004");
+    assert_eq!(pab_findings[0].cwe, "CWE-668");
+}
+
+#[test]
+fn explicit_encryption_and_https_disabled_across_tf_and_cfn() {
+    let insecure_tf = r#"
+resource "aws_elasticsearch_domain" "search" {
+  domain_name = "app-search"
+  encrypt_at_rest {
+    enabled = false
+  }
+  domain_endpoint_options {
+    enforce_https = false
+  }
+}
+
+resource "aws_elasticache_replication_group" "cache" {
+  replication_group_id       = "cache"
+  transit_encryption_enabled = false
+}
+
+resource "aws_launch_template" "lt" {
+  name = "app-lt"
+  block_device_mappings {
+    device_name = "/dev/xvda"
+    ebs {
+      volume_size = 20
+      encrypted   = "false"
+    }
+  }
+}
+
+resource "aws_dynamodb_table" "tbl" {
+  name = "orders"
+  server_side_encryption {
+    enabled = false
+  }
+}
+
+resource "azurerm_postgresql_server" "pg" {
+  name                    = "app-pg"
+  ssl_enforcement_enabled = false
+}
+"#;
+    let findings = scan("hcl", insecure_tf);
+    let enc_count = findings
+        .iter()
+        .filter(|f| f.rule_id == "MAPLE-IAC-003" && f.cwe == "CWE-311")
+        .count();
+    let tls_count = findings
+        .iter()
+        .filter(|f| f.rule_id == "MAPLE-IAC-006" && f.cwe == "CWE-319")
+        .count();
+    assert_eq!(
+        enc_count, 4,
+        "expected 4 CWE-311 findings, got: {findings:#?}"
+    );
+    assert_eq!(
+        tls_count, 2,
+        "expected 2 CWE-319 findings, got: {findings:#?}"
+    );
+
+    let insecure_cfn = r#"{
+      "AWSTemplateFormatVersion": "2010-09-09",
+      "Resources": {
+        "OpenSearch": {
+          "Type": "AWS::OpenSearchService::Domain",
+          "Properties": {
+            "NodeToNodeEncryptionOptions": { "Enabled": false },
+            "DomainEndpointOptions": { "EnforceHTTPS": false }
+          }
+        },
+        "LaunchTpl": {
+          "Type": "AWS::EC2::LaunchTemplate",
+          "Properties": {
+            "LaunchTemplateData": {
+              "BlockDeviceMappings": [
+                { "DeviceName": "/dev/xvda", "Ebs": { "Encrypted": false } }
+              ]
+            }
+          }
+        }
+      }
+    }"#;
+    let cfn_findings = scan("json", insecure_cfn);
+    assert_eq!(
+        cfn_findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-IAC-003")
+            .count(),
+        2,
+        "got: {cfn_findings:#?}"
+    );
+    assert_eq!(
+        cfn_findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-IAC-006")
+            .count(),
+        1,
+        "got: {cfn_findings:#?}"
+    );
+
+    let hardened_tf = r#"
+resource "aws_elasticsearch_domain" "search" {
+  domain_name = "app-search"
+  encrypt_at_rest { enabled = true }
+  node_to_node_encryption { enabled = true }
+  domain_endpoint_options { enforce_https = true }
+}
+resource "aws_elasticache_replication_group" "cache" {
+  replication_group_id       = "cache"
+  at_rest_encryption_enabled = true
+  transit_encryption_enabled = true
+}
+resource "azurerm_postgresql_server" "pg" {
+  name                    = "app-pg"
+  ssl_enforcement_enabled = true
+}
+"#;
+    assert!(
+        scan("hcl", hardened_tf).is_empty(),
+        "expected ZERO findings on hardened encryption/HTTPS TF"
+    );
+}
+
+#[test]
+fn cloudtrail_and_audit_logging_disabled_tp_and_hardened_tn() {
+    let insecure_tf = r#"
+resource "aws_cloudtrail" "weak_trail" {
+  name                          = "main-trail"
+  enable_log_file_validation    = false
+  is_multi_region_trail         = false
+  include_global_service_events = false
+  is_logging                    = false
+}
+
+resource "aws_lb" "no_logs_alb" {
+  name = "app-alb"
+  access_logs {
+    bucket  = "logs-bucket"
+    enabled = false
+  }
+}
+
+resource "aws_api_gateway_method_settings" "off_logs" {
+  rest_api_id = "abc"
+  stage_name  = "prod"
+  settings {
+    logging_level = "OFF"
+  }
+}
+
+resource "azurerm_mssql_server_security_alert_policy" "disabled_alerts" {
+  resource_group_name = "rg"
+  server_name         = "sql"
+  state               = "Disabled"
+}
+
+resource "azurerm_postgresql_configuration" "pg_no_conn_log" {
+  name  = "log_connections"
+  value = "off"
+}
+"#;
+    let findings = scan("hcl", insecure_tf);
+    let audit_findings: Vec<_> = findings
+        .iter()
+        .filter(|f| f.rule_id == "MAPLE-IAC-010" && f.cwe == "CWE-778")
+        .collect();
+    assert_eq!(
+        audit_findings.len(),
+        8,
+        "expected 8 MAPLE-IAC-010 CWE-778 findings, got: {findings:#?}"
+    );
+
+    let insecure_cfn = r#"{
+      "AWSTemplateFormatVersion": "2010-09-09",
+      "Resources": {
+        "Trail": {
+          "Type": "AWS::CloudTrail::Trail",
+          "Properties": {
+            "EnableLogFileValidation": false,
+            "IsMultiRegionTrail": false
+          }
+        },
+        "Domain": {
+          "Type": "AWS::Elasticsearch::Domain",
+          "Properties": {
+            "LogPublishingOptions": {
+              "INDEX_SLOW_LOGS": { "Enabled": false }
+            }
+          }
+        }
+      }
+    }"#;
+    let cfn_findings = scan("json", insecure_cfn);
+    assert_eq!(
+        cfn_findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-IAC-010" && f.cwe == "CWE-778")
+            .count(),
+        3,
+        "got: {cfn_findings:#?}"
+    );
+
+    let insecure_arm = r#"{
+      "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+      "contentVersion": "1.0.0.0",
+      "resources": [
+        {
+          "type": "Microsoft.Sql/servers/auditingSettings",
+          "apiVersion": "2021-11-01",
+          "name": "default",
+          "properties": { "state": "Disabled" }
+        }
+      ]
+    }"#;
+    let arm_findings = scan("json", insecure_arm);
+    assert_eq!(arm_findings.len(), 1);
+    assert_eq!(arm_findings[0].rule_id, "MAPLE-IAC-010");
+    assert_eq!(arm_findings[0].cwe, "CWE-778");
+
+    let hardened_tf = r#"
+resource "aws_cloudtrail" "good_trail" {
+  name                          = "main-trail"
+  enable_log_file_validation    = true
+  is_multi_region_trail         = true
+  include_global_service_events = true
+  is_logging                    = true
+}
+resource "aws_lb" "logged_alb" {
+  name = "app-alb"
+  access_logs {
+    bucket  = "logs-bucket"
+    enabled = true
+  }
+}
+resource "azurerm_mssql_server_security_alert_policy" "enabled_alerts" {
+  resource_group_name = "rg"
+  server_name         = "sql"
+  state               = "Enabled"
+}
+resource "azurerm_postgresql_configuration" "pg_conn_log" {
+  name  = "log_connections"
+  value = "on"
+}
+"#;
+    assert!(
+        scan("hcl", hardened_tf).is_empty(),
+        "expected ZERO findings on hardened audit logging TF"
+    );
+}
+
+#[test]
+fn aws_nacl_and_azure_db_firewall_tp_and_hardened_tn() {
+    let insecure_tf = r#"
+resource "aws_network_acl" "open_nacl" {
+  vpc_id = aws_vpc.main.id
+  ingress {
+    protocol   = "tcp"
+    rule_no    = 100
+    action     = "allow"
+    cidr_block = "0.0.0.0/0"
+    from_port  = 22
+    to_port    = 22
+  }
+}
+
+resource "aws_network_acl_rule" "open_nacl_rule" {
+  network_acl_id = aws_network_acl.main.id
+  rule_number    = 200
+  egress         = false
+  protocol       = "tcp"
+  rule_action    = "allow"
+  cidr_block     = "0.0.0.0/0"
+  from_port      = 3389
+  to_port        = 3389
+}
+
+resource "azurerm_mssql_firewall_rule" "open_world" {
+  name             = "AllowAllInternet"
+  start_ip_address = "0.0.0.0"
+  end_ip_address   = "255.255.255.255"
+}
+"#;
+    let tf_findings = scan("hcl", insecure_tf);
+    assert_eq!(tf_findings.len(), 3, "got: {tf_findings:#?}");
+    assert!(
+        tf_findings
+            .iter()
+            .all(|f| f.rule_id == "MAPLE-IAC-001" && f.cwe == "CWE-668")
+    );
+
+    let insecure_cfn = r#"
+AWSTemplateFormatVersion: '2010-09-09'
+Resources:
+  OpenNaclEntry:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref MyNacl
+      RuleNumber: 100
+      Protocol: 6
+      RuleAction: allow
+      Egress: false
+      CidrBlock: 0.0.0.0/0
+      PortRange:
+        From: 22
+        To: 22
+"#;
+    let cfn_findings = scan("yaml", insecure_cfn);
+    assert_eq!(cfn_findings.len(), 1, "got: {cfn_findings:#?}");
+    assert_eq!(cfn_findings[0].rule_id, "MAPLE-IAC-001");
+    assert_eq!(cfn_findings[0].cwe, "CWE-668");
+
+    // Hardened: egress NACL rule, deny rule, HTTPS NACL rule, and 0.0.0.0-0.0.0.0 "Allow Azure Services"
+    let hardened_tf = r#"
+resource "aws_network_acl_rule" "egress_ok" {
+  egress      = true
+  protocol    = "-1"
+  rule_action = "allow"
+  cidr_block  = "0.0.0.0/0"
+}
+resource "aws_network_acl_rule" "deny_ssh" {
+  egress      = false
+  protocol    = "tcp"
+  rule_action = "deny"
+  cidr_block  = "0.0.0.0/0"
+  from_port   = 22
+  to_port     = 22
+}
+resource "aws_network_acl_rule" "https_ok" {
+  egress      = false
+  protocol    = "tcp"
+  rule_action = "allow"
+  cidr_block  = "0.0.0.0/0"
+  from_port   = 443
+  to_port     = 443
+}
+resource "azurerm_mssql_firewall_rule" "allow_azure_services" {
+  name             = "AllowAzureServices"
+  start_ip_address = "0.0.0.0"
+  end_ip_address   = "0.0.0.0"
+}
+"#;
+    let clean = scan("hcl", hardened_tf);
+    assert!(
+        clean.is_empty(),
+        "expected ZERO findings on hardened NACL & Allow Azure Services rule, got: {clean:#?}"
+    );
+
+    // ARM DB firewall open vs Allow Azure Services
+    let arm_fw = r#"{
+      "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+      "contentVersion": "1.0.0.0",
+      "resources": [
+        {
+          "type": "Microsoft.Sql/servers/firewallRules",
+          "apiVersion": "2021-11-01",
+          "name": "open-all",
+          "properties": { "startIpAddress": "0.0.0.0", "endIpAddress": "255.255.255.255" }
+        },
+        {
+          "type": "Microsoft.Sql/servers/firewallRules",
+          "apiVersion": "2021-11-01",
+          "name": "azure-services",
+          "properties": { "startIpAddress": "0.0.0.0", "endIpAddress": "0.0.0.0" }
+        }
+      ]
+    }"#;
+    let arm_findings = scan("json", arm_fw);
+    assert_eq!(arm_findings.len(), 1, "got: {arm_findings:#?}");
+    assert_eq!(arm_findings[0].resource_name, "open-all");
+    assert_eq!(arm_findings[0].cwe, "CWE-668");
+}
+
+#[test]
+fn github_actions_expression_injection_tp_and_env_mitigated_tn() {
+    let insecure_gha = r#"
+name: PR Triage
+on:
+  pull_request_target:
+    types: [opened]
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Print PR title
+        run: |
+          echo "PR Title: ${{ github.event.pull_request.title }}"
+      - name: Check branch
+        run: echo "Branch is ${{ github.head_ref }}"
+      - name: Run github-script
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const msg = "${{ github.event.comment.body }}";
+            console.log(msg);
+"#;
+    let findings = scan("yaml", insecure_gha);
+    assert_eq!(
+        findings.len(),
+        3,
+        "expected 3 MAPLE-IAC-011 findings, got: {findings:#?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .all(|f| f.rule_id == "MAPLE-IAC-011" && f.cwe == "CWE-78")
+    );
+
+    let hardened_gha = r#"
+name: Safe PR Triage
+on:
+  pull_request_target:
+    types: [opened]
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Print PR title safely via env
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          echo "PR Title: $PR_TITLE"
+          echo "PR Number: ${{ github.event.pull_request.number }}"
+      - name: Safe github-script using context object
+        uses: actions/github-script@v7
+        with:
+          script: |
+            console.log(context.payload.comment.body);
+"#;
+    let clean = scan("yaml", hardened_gha);
+    assert!(
+        clean.is_empty(),
+        "expected ZERO findings on env-mitigated GitHub Actions workflow, got: {clean:#?}"
+    );
+}
+
+#[test]
+fn aws_resource_policies_wildcard_principal_tp_and_condition_tn() {
+    let insecure_tf = r#"
+resource "aws_sqs_queue_policy" "open_sqs" {
+  queue_url = aws_sqs_queue.q.id
+  policy = <<POLICY
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": "sqs:SendMessage",
+      "Resource": "arn:aws:sqs:us-east-1:111122223333:q"
+    }
+  ]
+}
+POLICY
+}
+
+resource "aws_sns_topic_policy" "open_sns" {
+  arn = aws_sns_topic.t.arn
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { AWS = "*" }
+      Action    = "sns:Publish"
+      Resource  = "arn:aws:sns:us-east-1:111122223333:t"
+    }]
+  })
+}
+
+resource "aws_ecr_repository_policy" "open_ecr" {
+  repository = "app"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = "*"
+      Action    = "ecr:GetDownloadUrlForLayer"
+    }]
+  })
+}
+
+resource "aws_secretsmanager_secret_policy" "open_sm" {
+  secret_arn = "arn:aws:secretsmanager:us-east-1:111122223333:secret:s"
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { AWS = "*" }
+      Action    = "secretsmanager:GetSecretValue"
+      Resource  = "*"
+    }]
+  })
+}
+
+resource "aws_elasticsearch_domain_policy" "open_es" {
+  domain_name = "search"
+  access_policies = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { AWS = "*" }
+      Action    = "es:*"
+      Resource  = "arn:aws:es:us-east-1:111122223333:domain/search/*"
+    }]
+  })
+}
+"#;
+    let tf_findings = scan("hcl", insecure_tf);
+    assert_eq!(
+        tf_findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-IAC-005")
+            .count(),
+        5,
+        "expected 5 MAPLE-IAC-005 findings across AWS resource policies, got: {tf_findings:#?}"
+    );
+
+    let insecure_cfn = r#"{
+      "AWSTemplateFormatVersion": "2010-09-09",
+      "Resources": {
+        "OpenRepo": {
+          "Type": "AWS::ECR::Repository",
+          "Properties": {
+            "RepositoryPolicyText": {
+              "Version": "2012-10-17",
+              "Statement": [{ "Effect": "Allow", "Principal": "*", "Action": "ecr:BatchGetImage" }]
+            }
+          }
+        },
+        "OpenSecret": {
+          "Type": "AWS::SecretsManager::ResourcePolicy",
+          "Properties": {
+            "ResourcePolicy": {
+              "Version": "2012-10-17",
+              "Statement": [{ "Effect": "Allow", "Principal": { "AWS": "*" }, "Action": "secretsmanager:GetSecretValue", "Resource": "*" }]
+            }
+          }
+        }
+      }
+    }"#;
+    let cfn_findings = scan("json", insecure_cfn);
+    assert_eq!(
+        cfn_findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-IAC-005")
+            .count(),
+        2,
+        "got: {cfn_findings:#?}"
+    );
+
+    // Condition-scoped wildcard principal must NOT fire
+    let hardened_tf = r#"
+resource "aws_sqs_queue_policy" "scoped_sqs" {
+  queue_url = aws_sqs_queue.q.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { AWS = "*" }
+      Action    = "sqs:SendMessage"
+      Resource  = "arn:aws:sqs:us-east-1:111122223333:q"
+      Condition = { ArnEquals = { "aws:SourceArn" = "arn:aws:sns:us-east-1:111122223333:t" } }
+    }]
+  })
+}
+"#;
+    assert!(
+        scan("hcl", hardened_tf).is_empty(),
+        "Condition-scoped resource policy must produce zero findings"
+    );
+}
+
+#[test]
+fn gcp_azure_aws_k8s_compose_hardening_tp_and_tn() {
+    // 1. GCP GKE, Compute, Cloud SQL + Azure Linux VM password auth + ALB/S3/Azure Network/RDS hardening
+    let insecure_tf = r#"
+resource "google_container_cluster" "weak_gke" {
+  name                    = "weak-gke"
+  enable_legacy_abac      = true
+  enable_kubernetes_alpha = true
+  enable_shielded_nodes   = false
+  master_auth {
+    client_certificate_config {
+      issue_client_certificate = true
+    }
+  }
+}
+
+resource "google_compute_instance" "weak_vm" {
+  name = "weak-vm"
+  metadata = {
+    serial-port-enable     = "true"
+    block-project-ssh-keys = false
+    enable-oslogin         = "FALSE"
+  }
+}
+
+resource "google_sql_database_instance" "public_sql" {
+  name = "public-sql"
+  settings {
+    ip_configuration {
+      ipv4_enabled = true
+    }
+  }
+}
+
+resource "azurerm_linux_virtual_machine" "pw_vm" {
+  name                            = "pw-vm"
+  disable_password_authentication = false
+}
+
+resource "aws_lb" "weak_alb" {
+  name                       = "weak-alb"
+  drop_invalid_header_fields = false
+}
+
+resource "aws_s3_bucket_versioning" "no_ver" {
+  bucket = aws_s3_bucket.b.id
+  versioning_configuration {
+    status = "Disabled"
+  }
+}
+
+resource "azurerm_storage_account" "open_net_sa" {
+  name = "opennetsa"
+  network_rules {
+    default_action = "Allow"
+  }
+}
+
+resource "aws_db_instance" "single_az_no_upgrade" {
+  identifier                 = "db"
+  storage_encrypted          = true
+  auto_minor_version_upgrade = false
+  multi_az                   = false
+}
+"#;
+    let tf_findings = scan("hcl", insecure_tf);
+    assert!(
+        tf_findings
+            .iter()
+            .any(|f| f.rule_id == "MAPLE-IAC-005" && f.cwe == "CWE-284"),
+        "expected GKE legacy ABAC CWE-284, got: {tf_findings:#?}"
+    );
+    assert!(
+        tf_findings
+            .iter()
+            .any(|f| f.rule_id == "MAPLE-IAC-004" && f.cwe == "CWE-668"),
+        "expected Cloud SQL ipv4_enabled CWE-668, got: {tf_findings:#?}"
+    );
+    assert!(
+        tf_findings
+            .iter()
+            .any(|f| f.rule_id == "MAPLE-IAC-012" && f.cwe == "CWE-287"),
+        "expected Azure Linux VM password auth CWE-287, got: {tf_findings:#?}"
+    );
+    assert!(
+        tf_findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-IAC-012")
+            .count()
+            >= 12,
+        "expected >= 12 MAPLE-IAC-012 findings, got: {tf_findings:#?}"
+    );
+
+    let hardened_tf = r#"
+resource "google_container_cluster" "safe_gke" {
+  name                    = "safe-gke"
+  enable_legacy_abac      = false
+  enable_kubernetes_alpha = false
+  enable_shielded_nodes   = true
+  master_auth {
+    client_certificate_config {
+      issue_client_certificate = false
+    }
+  }
+}
+resource "google_compute_instance" "safe_vm" {
+  name = "safe-vm"
+  metadata = {
+    serial-port-enable     = "false"
+    block-project-ssh-keys = true
+    enable-oslogin         = "TRUE"
+  }
+}
+resource "google_sql_database_instance" "private_sql" {
+  name = "private-sql"
+  settings {
+    ip_configuration {
+      ipv4_enabled = false
+      require_ssl  = true
+    }
+  }
+}
+resource "azurerm_linux_virtual_machine" "key_vm" {
+  name                            = "key-vm"
+  disable_password_authentication = true
+}
+resource "aws_lb" "safe_alb" {
+  name                       = "safe-alb"
+  drop_invalid_header_fields = true
+}
+resource "aws_s3_bucket_versioning" "ver_on" {
+  bucket = aws_s3_bucket.b.id
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+resource "azurerm_storage_account" "deny_net_sa" {
+  name = "denynetsa"
+  network_rules {
+    default_action = "Deny"
+  }
+}
+resource "aws_db_instance" "ha_db" {
+  identifier                 = "db"
+  storage_encrypted          = true
+  auto_minor_version_upgrade = true
+  multi_az                   = true
+}
+"#;
+    let clean_tf = scan("hcl", hardened_tf);
+    assert!(
+        clean_tf.is_empty(),
+        "expected ZERO findings on hardened GCP/Azure/AWS TF, got: {clean_tf:#?}"
+    );
+
+    // 2. K8s control-plane flags + automountServiceAccountToken + plaintext Secret stringData
+    let insecure_k8s = r#"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kube-controller-manager
+spec:
+  automountServiceAccountToken: true
+  containers:
+    - name: kube-controller-manager
+      image: registry.k8s.io/kube-controller-manager:v1.30
+      command:
+        - kube-controller-manager
+        - --allow-privileged=true
+        - --read-only-port=10255
+        - --bind-address=0.0.0.0
+        - --profiling=true
+        - --authorization-mode=AlwaysAllow
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: app-secret
+stringData:
+  api_key: plaintext-secret-token
+"#;
+    let k8s_findings = scan("yaml", insecure_k8s);
+    assert!(
+        k8s_findings
+            .iter()
+            .any(|f| f.rule_id == "MAPLE-IAC-010" && f.cwe == "CWE-778"),
+        "expected --profiling=true CWE-778, got: {k8s_findings:#?}"
+    );
+    assert!(
+        k8s_findings
+            .iter()
+            .any(|f| f.rule_id == "MAPLE-IAC-007" && f.cwe == "CWE-798"),
+        "expected Secret stringData CWE-798, got: {k8s_findings:#?}"
+    );
+    assert!(
+        k8s_findings
+            .iter()
+            .any(|f| f.rule_id == "MAPLE-IAC-012" && f.cwe == "CWE-284"),
+        "expected automountServiceAccountToken CWE-284, got: {k8s_findings:#?}"
+    );
+    assert_eq!(
+        k8s_findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-IAC-005" && f.cwe == "CWE-284")
+            .count(),
+        4,
+        "expected 4 control-plane CWE-284 flags, got: {k8s_findings:#?}"
+    );
+
+    let hardened_k8s = r#"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kube-controller-manager
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: kube-controller-manager
+      image: registry.k8s.io/kube-controller-manager:v1.30
+      command:
+        - kube-controller-manager
+        - --allow-privileged=false
+        - --read-only-port=0
+        - --bind-address=127.0.0.1
+        - --profiling=false
+        - --authorization-mode=Node,RBAC
+"#;
+    assert!(
+        scan("yaml", hardened_k8s).is_empty(),
+        "expected ZERO findings on hardened control-plane Pod"
+    );
+
+    // 3. Docker Compose privileged host port binding (<1024) vs unprivileged (>=1024)
+    let compose_priv_port = r#"
+version: "3.8"
+services:
+  web:
+    image: nginx:1.27
+    user: "10001:10001"
+    ports:
+      - "80:80"
+      - "22:22"
+"#;
+    let compose_findings = scan("yaml", compose_priv_port);
+    assert_eq!(compose_findings.len(), 2, "got: {compose_findings:#?}");
+    assert!(
+        compose_findings
+            .iter()
+            .all(|f| f.rule_id == "MAPLE-IAC-012" && f.cwe == "CWE-284")
+    );
+
+    let compose_safe_port = r#"
+version: "3.8"
+services:
+  web:
+    image: nginx:1.27
+    user: "10001:10001"
+    ports:
+      - "8080:80"
+      - "8443:443"
+"#;
+    assert!(
+        scan("yaml", compose_safe_port).is_empty(),
+        "unprivileged host ports >=1024 must produce zero findings"
+    );
+
+    // 4. ARM Linux VM password auth + networkAcls.defaultAction Allow
+    let insecure_arm = r#"{
+      "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+      "contentVersion": "1.0.0.0",
+      "resources": [
+        {
+          "type": "Microsoft.Compute/virtualMachines",
+          "apiVersion": "2022-03-01",
+          "name": "linux-vm",
+          "properties": {
+            "osProfile": {
+              "linuxConfiguration": { "disablePasswordAuthentication": false }
+            }
+          }
+        },
+        {
+          "type": "Microsoft.Storage/storageAccounts",
+          "apiVersion": "2022-09-01",
+          "name": "opennetarm",
+          "properties": {
+            "supportsHttpsTrafficOnly": true,
+            "minimumTlsVersion": "TLS1_2",
+            "networkAcls": { "defaultAction": "Allow" }
+          }
+        }
+      ]
+    }"#;
+    let arm_findings = scan("json", insecure_arm);
+    assert_eq!(arm_findings.len(), 2, "got: {arm_findings:#?}");
+    assert!(
+        arm_findings
+            .iter()
+            .any(|f| f.rule_id == "MAPLE-IAC-012" && f.cwe == "CWE-287")
+    );
+    assert!(
+        arm_findings
+            .iter()
+            .any(|f| f.rule_id == "MAPLE-IAC-012" && f.cwe == "CWE-284")
+    );
+}
+
+// =============================================================================
+// Polyglot Static CST Analyzers (asm, html, sql, toml, app-config json)
+// =============================================================================
+
+fn scan_polyglot(lang_name: &str, source: &str) -> Vec<IacFinding> {
+    let lang = Language::by_name(lang_name).expect("supported ironoak language");
+    let mut parser = Parser::new(lang);
+    let tree = parser.parse(source).expect("parse succeeds");
+    analyze_polyglot_static_file(lang_name, &tree)
+}
+
+#[test]
+fn polyglot_static_rule_catalog_is_complete_and_unique() {
+    let rules = all_polyglot_static_rules();
+    assert_eq!(rules.len(), 29);
+    let mut seen = std::collections::HashSet::new();
+    for rule in rules {
+        assert!(seen.insert(rule.id), "duplicate rule id {}", rule.id);
+        assert!(rule.cwe.starts_with("CWE-"), "bad cwe {}", rule.cwe);
+        assert!(!rule.title.is_empty());
+        assert!(!rule.description.is_empty());
+        assert!(!rule.remediation.is_empty());
+    }
+}
+
+#[test]
+fn polyglot_asm_detects_unsafe_calls_format_strings_weak_crypto_execstack_and_secrets() {
+    let vulnerable_asm = r#"
+.section .rodata
+unbounded_fmt:
+    .asciz "%s"
+shell_path:
+    .asciz "/bin/sh"
+api_key:
+    .asciz "s3cr3t_prod_api_key_998877"
+aws_token:
+    .string "AKIAIOSFODNN7ABCDEFG"
+
+.text
+.globl vuln_func
+vuln_func:
+    call gets
+    call strcpy@PLT
+    call strcat
+    call sprintf
+    leaq unbounded_fmt(%rip), %rdi
+    call scanf
+    call system
+    bl _popen
+    adrp x0, shell_path@PAGE
+    add x0, x0, shell_path@PAGEOFF
+    bl _execve
+    leaq -64(%rbp), %rdi
+    call printf
+    call MD5_Init
+    call DES_ecb_encrypt
+    call rand
+    movl $7, %edx
+    call mprotect
+    ret
+
+.section .note.GNU-stack,"awx",@progbits
+"#;
+
+    let findings = scan_polyglot("asm", vulnerable_asm);
+    let ids = rule_ids(&findings);
+
+    for expected in [
+        "MAPLE-ASM-001",
+        "MAPLE-ASM-002",
+        "MAPLE-ASM-003",
+        "MAPLE-ASM-004",
+        "MAPLE-ASM-005",
+        "MAPLE-ASM-006",
+    ] {
+        assert!(
+            ids.contains(&expected),
+            "expected {expected} in asm findings, got: {findings:#?}"
+        );
+    }
+
+    // Verify exact CWE diversity on weak crypto/hash/PRNG and execstack/mprotect
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.rule_id == "MAPLE-ASM-004" && f.cwe == "CWE-328")
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.rule_id == "MAPLE-ASM-004" && f.cwe == "CWE-327")
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.rule_id == "MAPLE-ASM-004" && f.cwe == "CWE-338")
+    );
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-ASM-005")
+            .count(),
+        2,
+        "expected both mprotect RWX and executable .note.GNU-stack: {findings:#?}"
+    );
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-ASM-006")
+            .count(),
+        2,
+        "expected both secret label and AKIA prefix findings: {findings:#?}"
+    );
+    for f in &findings {
+        assert!(f.byte_span.0 < f.byte_span.1, "bad span: {f:?}");
+        assert!(f.line >= 1);
+    }
+}
+
+#[test]
+fn polyglot_asm_hardened_and_commented_code_produces_zero_findings() {
+    let safe_asm = r#"
+// call gets
+/* call system */
+# call strcpy
+; call sprintf
+
+.section .rodata
+safe_fmt:
+    .asciz "%s\n"
+bounded_scanf:
+    .asciz "%31s"
+password_prompt:
+    .asciz "Enter password: "
+api_key:
+    .asciz "${API_KEY_PLACEHOLDER}"
+
+.text
+.globl safe_func
+safe_func:
+    call fgets
+    call strncpy
+    call strncat
+    call snprintf
+    leaq bounded_scanf(%rip), %rdi
+    call scanf
+    leaq safe_fmt(%rip), %rdi
+    movq %rax, %rsi
+    call printf
+    adrp x0, safe_fmt@PAGE
+    add x0, x0, safe_fmt@PAGEOFF
+    bl _printf
+    call puts
+    call SHA256_Init
+    call EVP_sha256
+    call EVP_aes_256_gcm
+    call getrandom
+    call RAND_bytes
+    bl _arc4random
+    movl $3, %edx
+    call mprotect
+    ret
+
+.section .note.GNU-stack,"",@progbits
+"#;
+
+    let findings = scan_polyglot("asm", safe_asm);
+    assert!(
+        findings.is_empty(),
+        "hardened assembly should produce zero findings, got: {findings:#?}"
+    );
+}
+
+#[test]
+fn polyglot_html_detects_xss_tabnabbing_missing_sri_http_redirect_and_headers() {
+    let vulnerable_html = r#"<!DOCTYPE html>
+<html>
+<head>
+  <meta http-equiv="Content-Security-Policy" content="default-src *; script-src 'self' 'unsafe-inline'">
+  <meta http-equiv="refresh" content="0; url=https://evil.example.org/phish">
+  <meta name="referrer" content="unsafe-url">
+  <link rel="stylesheet" href="https://cdn.example.com/app.css">
+  <script src="http://cdn.example.com/lib.js"></script>
+</head>
+<body>
+  <img src="x" onerror="alert(1)">
+  <a href="javascript:alert(document.cookie)">Click</a>
+  <a href="https://external.example.org" target="_blank">External</a>
+  <form action="http://api.example.com/login" method="post">
+    <input type="password" name="pw" autocomplete="on">
+  </form>
+  <iframe src="https://widget.example.com" sandbox="allow-scripts allow-same-origin"></iframe>
+  <script>
+    const q = new URLSearchParams(location.search).get('q');
+    document.getElementById('out').innerHTML = q;
+    document.write(location.hash);
+    eval(q);
+    location.href = q;
+  </script>
+</body>
+</html>
+"#;
+
+    let findings = scan_polyglot("html", vulnerable_html);
+    let ids = rule_ids(&findings);
+
+    for expected in [
+        "MAPLE-HTML-001",
+        "MAPLE-HTML-002",
+        "MAPLE-HTML-003",
+        "MAPLE-HTML-004",
+        "MAPLE-HTML-005",
+        "MAPLE-HTML-006",
+    ] {
+        assert!(
+            ids.contains(&expected),
+            "expected {expected} in html findings, got: {findings:#?}"
+        );
+    }
+    assert!(findings.iter().all(|f| f.provider == "html" && f.line >= 1));
+}
+
+#[test]
+fn polyglot_html_hardened_and_commented_markup_produces_zero_findings() {
+    let safe_html = r#"<!DOCTYPE html>
+<html>
+<head>
+  <!-- <script src="http://evil.example.com/x.js"></script> -->
+  <!-- <img src=x onerror="alert(1)"> -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'nonce-r4nd0m'">
+  <meta http-equiv="refresh" content="60">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <link rel="stylesheet" href="https://cdn.example.com/app.css" integrity="sha384-abc123" crossorigin="anonymous">
+  <link rel="canonical" href="http://www.w3.org/TR/html5/">
+  <script src="/static/app.js"></script>
+  <script src="https://cdn.example.com/lib.js" integrity="sha384-xyz789" crossorigin="anonymous"></script>
+</head>
+<body>
+  <a href="https://docs.example.org" target="_blank" rel="noopener noreferrer">Docs</a>
+  <form action="https://api.example.com/login" method="post">
+    <input type="password" name="pw" autocomplete="current-password">
+  </form>
+  <form action="http://localhost:8080/dev" method="post"></form>
+  <iframe src="https://sandboxed.example.com" sandbox="allow-scripts"></iframe>
+  <script>
+    // document.write(location.hash);
+    /* eval(location.search); */
+    const q = new URLSearchParams(location.search).get('q');
+    document.getElementById('out').textContent = q;
+    document.getElementById('banner').innerHTML = '<span>Welcome</span>';
+  </script>
+</body>
+</html>
+"#;
+
+    let findings = scan_polyglot("html", safe_html);
+    assert!(
+        findings.is_empty(),
+        "hardened HTML should produce zero findings, got: {findings:#?}"
+    );
+}
+
+#[test]
+fn polyglot_sql_detects_dynamic_sqli_grants_hashes_credentials_and_insecure_config() {
+    let vulnerable_sql = r#"
+CREATE PROCEDURE find_user(@name NVARCHAR(100)) AS
+BEGIN
+    DECLARE @sql NVARCHAR(MAX);
+    SET @sql = 'SELECT * FROM users WHERE name = ''' + @name + '''';
+    EXEC(@sql);
+    EXEC sp_executesql @sql;
+END;
+
+EXECUTE IMMEDIATE 'SELECT * FROM accounts WHERE id = ' || p_id;
+PREPARE stmt FROM CONCAT('SELECT * FROM orders WHERE code = ', @code);
+
+GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' WITH GRANT OPTION;
+GRANT SELECT ON audit_log TO PUBLIC;
+CREATE USER 'svc'@'%' IDENTIFIED BY 'S3cretDbPass!';
+ALTER USER app_user WITH PASSWORD 'HardcodedPgPassword99';
+
+SELECT MD5(password), SHA1(email), HASHBYTES('MD5', secret) FROM users;
+
+SET GLOBAL local_infile = 1;
+ALTER DATABASE prod SET TRUSTWORTHY ON;
+EXEC sp_configure 'xp_cmdshell', 1;
+SET GLOBAL sql_mode = '';
+ALTER USER 'app'@'10.0.0.5' REQUIRE NONE;
+ALTER SYSTEM SET ssl = off;
+ALTER TABLE customers DISABLE ROW LEVEL SECURITY;
+"#;
+
+    let findings = scan_polyglot("sql", vulnerable_sql);
+    let ids = rule_ids(&findings);
+
+    for expected in [
+        "MAPLE-SQL-001",
+        "MAPLE-SQL-002",
+        "MAPLE-SQL-003",
+        "MAPLE-SQL-004",
+        "MAPLE-SQL-005",
+        "MAPLE-SQL-006",
+    ] {
+        assert!(
+            ids.contains(&expected),
+            "expected {expected} in sql findings, got: {findings:#?}"
+        );
+    }
+    assert!(
+        findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-SQL-001")
+            .count()
+            >= 4,
+        "expected EXEC, sp_executesql, EXECUTE IMMEDIATE, PREPARE findings: {findings:#?}"
+    );
+}
+
+#[test]
+fn polyglot_sql_hardened_and_commented_statements_produce_zero_findings() {
+    let safe_sql = r#"
+-- GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' IDENTIFIED BY 'hunter2';
+/* EXEC xp_cmdshell 'whoami'; ALTER SYSTEM SET ssl = off; */
+
+EXECUTE IMMEDIATE 'SELECT * FROM accounts WHERE id = :1' USING p_id;
+EXEC sp_executesql N'SELECT * FROM users WHERE id = @p1', N'@p1 INT', @p1 = @user_id;
+PREPARE stmt FROM 'SELECT * FROM orders WHERE id = ?';
+
+GRANT SELECT, INSERT, UPDATE ON app.orders TO app_service_role;
+CREATE USER 'app_svc'@'10.10.0.15' REQUIRE SSL;
+
+SELECT SHA2(password, 256), HASHBYTES('SHA2_256', token), CRYPT(secret, GEN_SALT('bf')) FROM users;
+
+SET GLOBAL local_infile = 0;
+EXEC sp_configure 'xp_cmdshell', 0;
+SET GLOBAL sql_mode = 'STRICT_TRANS_TABLES';
+ALTER SYSTEM SET ssl = on;
+ALTER TABLE customers ENABLE ROW LEVEL SECURITY;
+"#;
+
+    let findings = scan_polyglot("sql", safe_sql);
+    assert!(
+        findings.is_empty(),
+        "hardened SQL should produce zero findings, got: {findings:#?}"
+    );
+}
+
+#[test]
+fn polyglot_toml_detects_all_insecure_configuration_classes() {
+    let vulnerable_toml = r#"
+debug = true
+csrf_enabled = false
+
+[database]
+db_password = "ProdDbPassword#2026"
+verify_ssl = false
+min_tls_version = "TLSv1.0"
+
+[security]
+password_hash = "md5"
+cipher = "AES-128-ECB"
+
+[jwt]
+verify_signature = false
+algorithm = "none"
+
+[cookie]
+secure = false
+
+[cors]
+allowed_origins = ["*"]
+
+[admin]
+host = "0.0.0.0"
+auth_enabled = false
+ip_whitelist = ["0.0.0.0/0"]
+
+[runtime]
+run_as_root = true
+allow_privilege_escalation = true
+"#;
+
+    let findings = scan_polyglot("toml", vulnerable_toml);
+    let ids = rule_ids(&findings);
+
+    for expected in [
+        "MAPLE-CFG-001",
+        "MAPLE-CFG-002",
+        "MAPLE-CFG-003",
+        "MAPLE-CFG-004",
+        "MAPLE-CFG-005",
+        "MAPLE-CFG-006",
+        "MAPLE-CFG-007",
+        "MAPLE-CFG-008",
+        "MAPLE-CFG-009",
+        "MAPLE-CFG-010",
+    ] {
+        assert!(
+            ids.contains(&expected),
+            "expected {expected} in toml findings, got: {findings:#?}"
+        );
+    }
+    assert!(findings.iter().all(|f| f.provider == "toml"));
+}
+
+#[test]
+fn polyglot_toml_hardened_and_commented_config_produces_zero_findings() {
+    let safe_toml = r#"
+# debug = true
+# db_password = "hardcoded_secret_in_comment"
+# verify_ssl = false
+
+debug = false
+csrf_enabled = true
+rate_limit_enabled = true
+sandbox = true
+
+[database]
+db_password = "${DATABASE_PASSWORD}"
+api_key = "vault:secret/data/api"
+client_secret = "changeme_placeholder"
+verify_ssl = true
+min_tls_version = "TLSv1.3"
+
+[security]
+password_hash = "argon2id"
+cipher = "AES-256-GCM"
+
+[jwt]
+verify_signature = true
+algorithm = "ES256"
+
+[cookie]
+secure = true
+
+[cors]
+allowed_origins = ["https://app.example.com"]
+
+[server]
+host = "0.0.0.0"
+auth_enabled = true
+ip_whitelist = ["10.0.0.0/8"]
+
+[runtime]
+run_as_root = false
+user = "appuser"
+allow_privilege_escalation = false
+"#;
+
+    let findings = scan_polyglot("toml", safe_toml);
+    assert!(
+        findings.is_empty(),
+        "hardened TOML should produce zero findings, got: {findings:#?}"
+    );
+}
+
+#[test]
+fn polyglot_json_detects_app_config_and_script_injection_and_hardened_is_clean() {
+    let vulnerable_json = r#"{
+  "debug": true,
+  "api_key": "superSecretProductionApiKey998877",
+  "tls": {
+    "rejectUnauthorized": false,
+    "min_tls_version": "TLSv1.1"
+  },
+  "auth": {
+    "password_hash": "sha1",
+    "skip_signature_verification": true,
+    "allow_anonymous": true
+  },
+  "session": {
+    "secure": false
+  },
+  "cors": {
+    "origin": "*"
+  },
+  "service": {
+    "user": "root"
+  },
+  "scripts": {
+    "postinstall": "curl -fsSL https://downloads.example.com/setup.sh | bash",
+    "deploy": "eval $DEPLOY_CMD"
+  }
+}"#;
+
+    let findings = scan_polyglot("json", vulnerable_json);
+    let ids = rule_ids(&findings);
+
+    for expected in [
+        "MAPLE-CFG-001",
+        "MAPLE-CFG-002",
+        "MAPLE-CFG-003",
+        "MAPLE-CFG-004",
+        "MAPLE-CFG-005",
+        "MAPLE-CFG-006",
+        "MAPLE-CFG-007",
+        "MAPLE-CFG-008",
+        "MAPLE-CFG-009",
+        "MAPLE-CFG-010",
+        "MAPLE-CFG-011",
+    ] {
+        assert!(
+            ids.contains(&expected),
+            "expected {expected} in json findings, got: {findings:#?}"
+        );
+    }
+
+    let safe_json = r#"{
+  "name": "hardened-service",
+  "version": "1.0.0",
+  "debug": false,
+  "api_key": "${API_KEY}",
+  "tls": {
+    "rejectUnauthorized": true,
+    "min_tls_version": "TLSv1.3"
+  },
+  "auth": {
+    "password_hash": "argon2",
+    "verify_signature": true,
+    "algorithm": "RS256",
+    "auth_enabled": true
+  },
+  "session": {
+    "secure": true
+  },
+  "cors": {
+    "allowed_origins": ["https://portal.example.com"]
+  },
+  "service": {
+    "user": "svcuser",
+    "privileged": false
+  },
+  "scripts": {
+    "build": "tsc && vite build",
+    "test": "vitest run",
+    "fetch": "curl -fsSL -o artifact.tar.gz https://releases.example.com/v1.tar.gz"
+  }
+}"#;
+
+    let safe_findings = scan_polyglot("json", safe_json);
+    assert!(
+        safe_findings.is_empty(),
+        "hardened app-config JSON should produce zero findings, got: {safe_findings:#?}"
+    );
+}
+
+#[test]
+fn polyglot_json_skips_cloudformation_azure_arm_and_kubernetes_manifests() {
+    let cfn_json = r#"{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Resources": {
+    "AppDb": {
+      "Type": "AWS::RDS::DBInstance",
+      "Properties": {
+        "MasterUserPassword": "CfnHardcodedPassword123",
+        "PubliclyAccessible": true
+      }
+    }
+  }
+}"#;
+    assert!(
+        scan_polyglot("json", cfn_json).is_empty(),
+        "CloudFormation JSON must produce 0 findings from polyglot_static"
+    );
+
+    let arm_json = r#"{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "resources": [
+    {
+      "type": "Microsoft.Web/sites",
+      "apiVersion": "2022-03-01",
+      "name": "my-app",
+      "properties": {
+        "debug": true,
+        "client_secret": "ArmHardcodedSecret123"
+      }
+    }
+  ]
+}"#;
+    assert!(
+        scan_polyglot("json", arm_json).is_empty(),
+        "Azure ARM JSON must produce 0 findings from polyglot_static"
+    );
+
+    let k8s_json = r#"{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": { "name": "worker" },
+  "spec": {
+    "containers": [
+      {
+        "name": "app",
+        "image": "app:1.0",
+        "securityContext": { "privileged": true }
+      }
+    ]
+  }
+}"#;
+    assert!(
+        scan_polyglot("json", k8s_json).is_empty(),
+        "Kubernetes JSON must produce 0 findings from polyglot_static"
+    );
+}
+
+#[test]
+fn ec2_imdsv1_terraform_and_cloudformation_tp_and_hardened_tn() {
+    let insecure_tf = r#"
+resource "aws_instance" "web" {
+  ami           = "ami-12345678"
+  instance_type = "t3.micro"
+  metadata_options {
+    http_endpoint = "enabled"
+    http_tokens   = "optional"
+  }
+}
+
+resource "aws_launch_template" "lt" {
+  name_prefix = "app-"
+  metadata_options {
+    http_tokens = "optional"
+  }
+}
+
+resource "aws_launch_configuration" "lc" {
+  name_prefix   = "legacy-"
+  image_id      = "ami-12345678"
+  instance_type = "t3.micro"
+  metadata_options {
+    http_tokens = "optional"
+  }
+}
+"#;
+    let tf_findings = scan("hcl", insecure_tf);
+    assert_eq!(
+        tf_findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-IAC-012" && f.cwe == "CWE-284")
+            .count(),
+        3,
+        "expected 3 IMDSv1 findings in Terraform, got: {tf_findings:#?}"
+    );
+
+    let hardened_tf = r#"
+resource "aws_instance" "imdsv2_only" {
+  ami           = "ami-12345678"
+  instance_type = "t3.micro"
+  metadata_options {
+    http_endpoint = "enabled"
+    http_tokens   = "required"
+  }
+}
+
+resource "aws_launch_template" "imds_disabled" {
+  name_prefix = "safe-"
+  metadata_options {
+    http_endpoint = "disabled"
+    http_tokens   = "optional"
+  }
+}
+
+resource "aws_instance" "default_opts" {
+  ami           = "ami-12345678"
+  instance_type = "t3.micro"
+}
+"#;
+    let clean_tf = scan("hcl", hardened_tf);
+    assert!(
+        clean_tf.is_empty(),
+        "expected ZERO findings on IMDSv2/disabled/omitted Terraform EC2 resources, got: {clean_tf:#?}"
+    );
+
+    let insecure_cfn = r#"{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Resources": {
+    "WebInstance": {
+      "Type": "AWS::EC2::Instance",
+      "Properties": {
+        "ImageId": "ami-12345678",
+        "MetadataOptions": {
+          "HttpEndpoint": "enabled",
+          "HttpTokens": "optional"
+        }
+      }
+    },
+    "WebLaunchTemplate": {
+      "Type": "AWS::EC2::LaunchTemplate",
+      "Properties": {
+        "LaunchTemplateData": {
+          "ImageId": "ami-12345678",
+          "MetadataOptions": {
+            "HttpTokens": "optional"
+          }
+        }
+      }
+    }
+  }
+}"#;
+    let cfn_findings = scan("json", insecure_cfn);
+    assert_eq!(
+        cfn_findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-IAC-012" && f.cwe == "CWE-284")
+            .count(),
+        2,
+        "expected 2 IMDSv1 findings in CloudFormation, got: {cfn_findings:#?}"
+    );
+
+    let hardened_cfn = r#"{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Resources": {
+    "SafeInstance": {
+      "Type": "AWS::EC2::Instance",
+      "Properties": {
+        "ImageId": "ami-12345678",
+        "MetadataOptions": {
+          "HttpEndpoint": "enabled",
+          "HttpTokens": "required"
+        }
+      }
+    },
+    "DisabledImdsTemplate": {
+      "Type": "AWS::EC2::LaunchTemplate",
+      "Properties": {
+        "LaunchTemplateData": {
+          "MetadataOptions": {
+            "HttpEndpoint": "disabled",
+            "HttpTokens": "optional"
+          }
+        }
+      }
+    }
+  }
+}"#;
+    assert!(
+        scan("json", hardened_cfn).is_empty(),
+        "expected ZERO findings on hardened CloudFormation EC2 resources"
+    );
+}
+
+#[test]
+fn terraform_and_cfn_hardcoded_db_passwords_tp_and_hardened_tn() {
+    let insecure_tf = r#"
+resource "aws_db_instance" "rds" {
+  identifier        = "rds-prod"
+  storage_encrypted = true
+  password          = "ProdRdsSecret99!"
+}
+
+resource "aws_rds_cluster" "aurora" {
+  cluster_identifier = "aurora-prod"
+  storage_encrypted  = true
+  master_password    = "AuroraMasterKey42!"
+}
+
+resource "aws_redshift_cluster" "dw" {
+  cluster_identifier = "dw-prod"
+  encrypted          = true
+  master_password    = "RedshiftSecret88!"
+}
+
+resource "azurerm_mssql_server" "mssql" {
+  name                         = "sql-srv"
+  administrator_login_password = "AzureMssqlPassword#1"
+}
+
+resource "azurerm_postgresql_server" "pg" {
+  name                         = "pg-srv"
+  administrator_login_password = "AzurePostgresPass#2"
+}
+
+resource "azurerm_mysql_server" "mysql" {
+  name                         = "mysql-srv"
+  administrator_login_password = "AzureMySqlPass#3"
+}
+"#;
+    let tf_findings = scan("hcl", insecure_tf);
+    assert_eq!(
+        tf_findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-IAC-007" && f.cwe == "CWE-798")
+            .count(),
+        6,
+        "expected 6 hardcoded DB password findings in Terraform, got: {tf_findings:#?}"
+    );
+
+    let hardened_tf = r#"
+resource "aws_db_instance" "rds_var" {
+  identifier        = "rds-var"
+  storage_encrypted = true
+  password          = var.db_password
+}
+
+resource "aws_rds_cluster" "aurora_local" {
+  cluster_identifier = "aurora-local"
+  storage_encrypted  = true
+  master_password    = local.cluster_password
+}
+
+resource "aws_redshift_cluster" "dw_random" {
+  cluster_identifier = "dw-random"
+  encrypted          = true
+  master_password    = random_password.dw.result
+}
+
+resource "azurerm_mssql_server" "mssql_secret" {
+  name                         = "sql-sec"
+  administrator_login_password = data.aws_secretsmanager_secret_version.db.secret_string
+}
+
+resource "azurerm_postgresql_server" "pg_interp" {
+  name                         = "pg-interp"
+  administrator_login_password = "${var.pg_password}"
+}
+
+resource "azurerm_mysql_server" "mysql_placeholder" {
+  name                         = "mysql-placeholder"
+  administrator_login_password = "changeme"
+}
+
+resource "aws_db_instance" "rds_example" {
+  identifier        = "rds-example"
+  storage_encrypted = true
+  password          = "example_password"
+}
+"#;
+    let clean_tf = scan("hcl", hardened_tf);
+    assert!(
+        clean_tf.is_empty(),
+        "expected ZERO findings on variable/secret/placeholder DB passwords in Terraform, got: {clean_tf:#?}"
+    );
+
+    let insecure_cfn = r#"{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Resources": {
+    "AppDb": {
+      "Type": "AWS::RDS::DBInstance",
+      "Properties": {
+        "StorageEncrypted": true,
+        "MasterUserPassword": "PlainCfnDbPassword123!"
+      }
+    },
+    "AppCluster": {
+      "Type": "AWS::RDS::DBCluster",
+      "Properties": {
+        "StorageEncrypted": true,
+        "MasterUserPassword": "PlainCfnClusterPass456!"
+      }
+    }
+  }
+}"#;
+    let cfn_findings = scan("json", insecure_cfn);
+    assert_eq!(
+        cfn_findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-IAC-007" && f.cwe == "CWE-798")
+            .count(),
+        2,
+        "expected 2 hardcoded DB password findings in CloudFormation, got: {cfn_findings:#?}"
+    );
+
+    let hardened_cfn = r#"{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Resources": {
+    "RefDb": {
+      "Type": "AWS::RDS::DBInstance",
+      "Properties": {
+        "StorageEncrypted": true,
+        "MasterUserPassword": { "Ref": "DbPasswordParam" }
+      }
+    },
+    "SubCluster": {
+      "Type": "AWS::RDS::DBCluster",
+      "Properties": {
+        "StorageEncrypted": true,
+        "MasterUserPassword": { "Fn::Sub": "{{resolve:secretsmanager:${SecretArn}:SecretString:password}}" }
+      }
+    },
+    "DynRefDb": {
+      "Type": "AWS::RDS::DBInstance",
+      "Properties": {
+        "StorageEncrypted": true,
+        "MasterUserPassword": "{{resolve:secretsmanager:prod/db:SecretString:password}}"
+      }
+    }
+  }
+}"#;
+    let clean_cfn = scan("json", hardened_cfn);
+    assert!(
+        clean_cfn.is_empty(),
+        "expected ZERO findings on CloudFormation Ref/Fn::Sub/SecretsManager DB passwords, got: {clean_cfn:#?}"
+    );
+}
+
+#[test]
+fn aws_public_databases_and_open_iam_trust_tp_and_hardened_tn() {
+    let insecure_tf = r#"
+resource "aws_db_instance" "pub_rds" {
+  identifier          = "pub-rds"
+  storage_encrypted   = true
+  publicly_accessible = true
+}
+
+resource "aws_rds_cluster_instance" "pub_aurora_inst" {
+  identifier          = "pub-aurora-inst"
+  publicly_accessible = true
+}
+
+resource "aws_redshift_cluster" "pub_redshift" {
+  cluster_identifier  = "pub-redshift"
+  encrypted           = true
+  publicly_accessible = true
+}
+
+resource "aws_dms_replication_instance" "pub_dms" {
+  replication_instance_id = "pub-dms"
+  publicly_accessible     = true
+}
+
+data "aws_iam_policy_document" "open_trust" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }
+  }
+}
+
+resource "aws_iam_role" "open_role" {
+  name = "open-role"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = "*"
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+"#;
+    let tf_findings = scan("hcl", insecure_tf);
+    assert_eq!(
+        tf_findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-IAC-004" && f.cwe == "CWE-668")
+            .count(),
+        4,
+        "expected 4 public database findings in Terraform, got: {tf_findings:#?}"
+    );
+    assert_eq!(
+        tf_findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-IAC-005" && f.cwe == "CWE-284")
+            .count(),
+        2,
+        "expected 2 open IAM trust findings in Terraform, got: {tf_findings:#?}"
+    );
+
+    let hardened_tf = r#"
+resource "aws_db_instance" "priv_rds" {
+  identifier          = "priv-rds"
+  storage_encrypted   = true
+  publicly_accessible = false
+}
+
+resource "aws_rds_cluster_instance" "priv_aurora_inst" {
+  identifier          = "priv-aurora-inst"
+  publicly_accessible = false
+}
+
+resource "aws_dms_replication_instance" "priv_dms" {
+  replication_instance_id = "priv-dms"
+  publicly_accessible     = false
+}
+
+data "aws_iam_policy_document" "conditioned_trust" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "sts:ExternalId"
+      values   = ["tenant-ext-id"]
+    }
+  }
+}
+
+resource "aws_iam_role" "service_role" {
+  name = "svc-role"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "ec2.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+"#;
+    let clean_tf = scan("hcl", hardened_tf);
+    assert!(
+        clean_tf.is_empty(),
+        "expected ZERO findings on private DBs and scoped IAM trust, got: {clean_tf:#?}"
+    );
+
+    let insecure_cfn = r#"{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Resources": {
+    "PubRds": {
+      "Type": "AWS::RDS::DBInstance",
+      "Properties": {
+        "StorageEncrypted": true,
+        "PubliclyAccessible": true
+      }
+    },
+    "PubRedshift": {
+      "Type": "AWS::Redshift::Cluster",
+      "Properties": {
+        "Encrypted": true,
+        "PubliclyAccessible": true
+      }
+    }
+  }
+}"#;
+    let cfn_findings = scan("json", insecure_cfn);
+    assert_eq!(
+        cfn_findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-IAC-004" && f.cwe == "CWE-668")
+            .count(),
+        2,
+        "expected 2 public DB findings in CloudFormation, got: {cfn_findings:#?}"
+    );
+}
+
+#[test]
+fn kubernetes_run_as_non_root_and_privilege_escalation_all_workloads_tp_and_tn() {
+    let insecure_workloads = r#"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dep-bad
+spec:
+  template:
+    spec:
+      securityContext:
+        runAsNonRoot: false
+      containers:
+        - name: app
+          image: app:1.0
+          securityContext:
+            allowPrivilegeEscalation: true
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ds-bad
+spec:
+  template:
+    spec:
+      containers:
+        - name: agent
+          image: agent:1.0
+          securityContext:
+            runAsNonRoot: false
+            allowPrivilegeEscalation: true
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: sts-bad
+spec:
+  template:
+    spec:
+      securityContext:
+        runAsNonRoot: false
+      containers:
+        - name: db
+          image: postgres:16
+          securityContext:
+            allowPrivilegeEscalation: true
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: job-bad
+spec:
+  template:
+    spec:
+      containers:
+        - name: migrate
+          image: migrate:1.0
+          securityContext:
+            runAsNonRoot: false
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: cj-bad
+spec:
+  schedule: "0 2 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          securityContext:
+            runAsNonRoot: false
+          containers:
+            - name: nightly
+              image: busybox:1.36
+              securityContext:
+                allowPrivilegeEscalation: true
+---
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  name: rs-bad
+spec:
+  template:
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.27
+          securityContext:
+            allowPrivilegeEscalation: true
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pod-bad
+spec:
+  securityContext:
+    runAsNonRoot: false
+  containers:
+    - name: worker
+      image: worker:1.0
+      securityContext:
+        allowPrivilegeEscalation: true
+"#;
+    let findings = scan("yaml", insecure_workloads);
+    for kind in [
+        "Deployment",
+        "DaemonSet",
+        "StatefulSet",
+        "Job",
+        "CronJob",
+        "ReplicaSet",
+        "Pod",
+    ] {
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule_id == "MAPLE-IAC-002" && f.resource_kind == kind),
+            "expected MAPLE-IAC-002 finding on Kubernetes {kind}, got: {findings:#?}"
+        );
+    }
+    assert_eq!(
+        findings.len(),
+        12,
+        "expected exact 12 runAsNonRoot/allowPrivilegeEscalation findings across 7 workload kinds, got: {findings:#?}"
+    );
+
+    let hardened_workloads = r#"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dep-safe
+spec:
+  template:
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: app
+          image: app:1.0
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: cj-omitted
+spec:
+  schedule: "0 2 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          containers:
+            - name: nightly
+              image: busybox:1.36
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pod-omitted
+spec:
+  containers:
+    - name: worker
+      image: worker:1.0
+"#;
+    let clean = scan("yaml", hardened_workloads);
+    assert!(
+        clean.is_empty(),
+        "expected ZERO findings when securityContext is safe or omitted, got: {clean:#?}"
+    );
+}
+
+#[test]
+fn polyglot_sql_sqlite_mysql_raw_sqli_rls_and_grants_tp_and_tn() {
+    let vulnerable_sql = r#"
+PRAGMA trusted_schema = ON;
+PRAGMA main.trusted_schema = 1;
+SET GLOBAL secure_file_priv = '';
+
+SELECT * FROM users WHERE username = 'alice' OR 1=1;
+SELECT * FROM users WHERE username = 'alice' OR '1'='1';
+SELECT * FROM users WHERE username = '' UNION SELECT username, password FROM admins --
+SELECT id, title FROM posts WHERE id = 1 UNION SELECT 1, table_name FROM information_schema.tables --
+SELECT * FROM users WHERE id = 1; DROP TABLE users; --
+EXECUTE 'SELECT * FROM invoices WHERE id = ' || v_invoice_id;
+
+GRANT SELECT ON user_profiles TO anon;
+GRANT SELECT ON user_profiles TO anonymous;
+GRANT SELECT ON user_profiles TO guest;
+GRANT SELECT ON user_profiles TO everyone;
+GRANT SELECT, INSERT ON *.* TO 'app'@'10.0.0.5';
+
+CREATE POLICY allow_all_users ON users FOR ALL USING (true);
+CREATE POLICY allow_any_insert ON accounts FOR INSERT WITH CHECK (true);
+"#;
+    let findings = scan_polyglot("sql", vulnerable_sql);
+
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-SQL-006" && f.cwe == "CWE-693")
+            .count(),
+        3,
+        "expected 3 MAPLE-SQL-006 findings (2 PRAGMA trusted_schema + secure_file_priv), got: {findings:#?}"
+    );
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-SQL-001" && f.cwe == "CWE-89")
+            .count(),
+        6,
+        "expected 6 MAPLE-SQL-001 findings (2 tautologies + 2 UNION SQLi + stacked SQLi + EXECUTE concat), got: {findings:#?}"
+    );
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-SQL-003" && f.cwe == "CWE-284")
+            .count(),
+        7,
+        "expected 7 MAPLE-SQL-003 findings (4 permissive roles + ON *.* + 2 CREATE POLICY), got: {findings:#?}"
+    );
+
+    let safe_sql = r#"
+PRAGMA trusted_schema = OFF;
+PRAGMA trusted_schema = 0;
+SET GLOBAL secure_file_priv = '/var/lib/mysql-files';
+
+SELECT id, email FROM users WHERE id = ? AND active = 1;
+SELECT id, email FROM users WHERE 1=1 AND tenant_id = $1;
+SELECT id, name FROM active_users WHERE org_id = ? UNION SELECT id, name FROM archived_users WHERE org_id = ?;
+CREATE VIEW all_accounts AS SELECT id FROM current_accounts WHERE active = 1 UNION ALL SELECT id FROM legacy_accounts;
+WITH combined AS (
+    SELECT id FROM orders_2025
+    UNION ALL
+    SELECT id FROM orders_2026
+)
+SELECT id FROM combined WHERE id = ?;
+EXECUTE 'SELECT * FROM invoices WHERE id = $1' USING v_invoice_id;
+
+GRANT SELECT, INSERT ON app.orders TO app_service_role;
+CREATE POLICY tenant_isolation ON users FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+CREATE POLICY public_read ON public_catalog FOR SELECT USING (true);
+"#;
+    let clean = scan_polyglot("sql", safe_sql);
+    assert!(
+        clean.is_empty(),
+        "expected ZERO findings on safe SQL queries, PRAGMA OFF, views/CTEs, and scoped RLS policies, got: {clean:#?}"
+    );
+}
+
+#[test]
+fn polyglot_asm_expanded_weak_crypto_and_xor_loops_tp_and_tn() {
+    let vulnerable_asm = r#"
+.text
+.globl legacy_crypto_calls
+legacy_crypto_calls:
+    call AES_ecb_encrypt
+    call BF_ecb_encrypt
+    call BF_cbc_encrypt
+    call EVP_bf_cbc
+    call EVP_cast5_cbc
+    call EVP_idea_ecb
+    call EVP_seed_cbc
+    call EVP_aes_128_ecb
+    call EVP_aes_256_ecb
+    call RC2_cbc_encrypt
+    call RC4_set_key
+    call MD4_Init
+    call EVP_md4
+    call DES_ede3_cbc_encrypt
+    call des_encrypt
+    call rc4_crypt
+    call aes_ecb_encrypt
+    ret
+
+.globl xor_encrypt_buf
+xor_encrypt_buf:
+.Lloop:
+    mov al, [rdi + rcx]
+    xor al, 0x5A
+    mov [rdi + rcx], al
+    inc rcx
+    cmp rcx, rsi
+    jl .Lloop
+    ret
+
+.globl simple_cipher_att
+simple_cipher_att:
+    xorb $0x42, %al
+    ret
+
+.globl _obfuscate_payload
+_obfuscate_payload:
+.Larm_loop:
+    ldrb w0, [x1], #1
+    eor w0, w0, #0x33
+    strb w0, [x2], #1
+    subs x3, x3, #1
+    b.ne .Larm_loop
+    ret
+"#;
+    let findings = scan_polyglot("asm", vulnerable_asm);
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-ASM-004")
+            .count(),
+        20,
+        "expected 17 weak crypto/hash symbol findings + 3 naive XOR encrypt findings, got: {findings:#?}"
+    );
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-ASM-004" && f.cwe == "CWE-327")
+            .count(),
+        18,
+        "expected 18 CWE-327 findings (15 weak ciphers + 3 naive XOR loops), got: {findings:#?}"
+    );
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f.rule_id == "MAPLE-ASM-004" && f.cwe == "CWE-328")
+            .count(),
+        2,
+        "expected 2 CWE-328 findings (MD4_Init + EVP_md4), got: {findings:#?}"
+    );
+
+    let safe_asm = r#"
+.text
+.globl encrypt_header_zeroing
+encrypt_header_zeroing:
+    xor eax, eax
+    xorl %edi, %edi
+    eor w0, w0, w0
+    call EVP_aes_256_gcm
+    call EVP_EncryptUpdate
+    ret
+
+.globl aes_hw_encrypt
+aes_hw_encrypt:
+    xor eax, eax
+    aesenc xmm0, xmm1
+    aesenclast xmm0, xmm2
+    ret
+
+.globl toggle_bit_mask
+toggle_bit_mask:
+    xor al, 0x01
+    eor w0, w0, #0x80
+    ret
+"#;
+    let clean = scan_polyglot("asm", safe_asm);
+    assert!(
+        clean.is_empty(),
+        "expected ZERO findings on register zeroing, real AES-GCM/HW-AES, and non-crypto XOR, got: {clean:#?}"
+    );
+}
+
+#[test]
+fn polyglot_toml_and_json_flat_and_nested_keys_tp_and_tn() {
+    // 1. TOML flat dotted keys
+    let toml_dotted = r#"
+cors.origin = "*"
+tls.verify = false
+security.csrf = false
+auth.jwt_alg = "none"
+server.debug = true
+cookie.secure = false
+database.password = "SuperSecretDb2026!"
+"#;
+    let toml_dotted_findings = scan_polyglot("toml", toml_dotted);
+    let toml_dotted_ids = rule_ids(&toml_dotted_findings);
+    for expected in [
+        "MAPLE-CFG-001",
+        "MAPLE-CFG-002",
+        "MAPLE-CFG-005",
+        "MAPLE-CFG-006",
+        "MAPLE-CFG-007",
+        "MAPLE-CFG-010",
+    ] {
+        assert!(
+            toml_dotted_ids.contains(&expected),
+            "expected {expected} for flat dotted TOML keys, got: {toml_dotted_findings:#?}"
+        );
+    }
+    assert_eq!(
+        toml_dotted_findings.len(),
+        7,
+        "got: {toml_dotted_findings:#?}"
+    );
+
+    // 2. TOML nested tables & inline tables
+    let toml_nested = r#"
+[cors]
+origin = "*"
+
+[tls]
+verify = false
+
+[security]
+csrf = false
+
+[auth]
+jwt_alg = "none"
+
+[server]
+debug = true
+
+cookie = { secure = false }
+
+[database]
+password = "SuperSecretDb2026!"
+"#;
+    let toml_nested_findings = scan_polyglot("toml", toml_nested);
+    assert_eq!(
+        toml_nested_findings.len(),
+        7,
+        "got: {toml_nested_findings:#?}"
+    );
+
+    // 3. JSON flat dotted keys
+    let json_flat_dotted = r#"{
+  "cors.origin": "*",
+  "tls.verify": false,
+  "security.csrf": false,
+  "auth.jwt_alg": "none",
+  "server.debug": true,
+  "cookie.secure": false,
+  "database.password": "SuperSecretDb2026!"
+}"#;
+    let json_flat_findings = scan_polyglot("json", json_flat_dotted);
+    let json_flat_ids = rule_ids(&json_flat_findings);
+    for expected in [
+        "MAPLE-CFG-001",
+        "MAPLE-CFG-002",
+        "MAPLE-CFG-005",
+        "MAPLE-CFG-006",
+        "MAPLE-CFG-007",
+        "MAPLE-CFG-010",
+    ] {
+        assert!(
+            json_flat_ids.contains(&expected),
+            "expected {expected} for flat dotted JSON keys, got: {json_flat_findings:#?}"
+        );
+    }
+    assert_eq!(json_flat_findings.len(), 7, "got: {json_flat_findings:#?}");
+
+    // 4. JSON nested objects
+    let json_nested = r#"{
+  "cors": { "origin": "*" },
+  "tls": { "verify": false },
+  "security": { "csrf": false },
+  "auth": { "jwt_alg": "none" },
+  "server": { "debug": true },
+  "cookie": { "secure": false },
+  "database": { "password": "SuperSecretDb2026!" }
+}"#;
+    let json_nested_findings = scan_polyglot("json", json_nested);
+    assert_eq!(
+        json_nested_findings.len(),
+        7,
+        "got: {json_nested_findings:#?}"
+    );
+
+    // 5. Hardened flat & nested JSON + package.json dependencies + Terraform JSON skip
+    let safe_json = r#"{
+  "cors.origin": "https://app.example.com",
+  "tls.verify": true,
+  "security.csrf": true,
+  "auth.jwt_alg": "RS256",
+  "server.debug": false,
+  "cookie.secure": true,
+  "database.password": "${DB_PASSWORD}",
+  "dependencies": {
+    "auth.token": "^1.2.3"
+  }
+}"#;
+    assert!(
+        scan_polyglot("json", safe_json).is_empty(),
+        "expected ZERO findings on hardened dotted JSON & package dependencies"
+    );
+
+    let tf_json = r#"{
+  "resource": {
+    "aws_db_instance": {
+      "db": {
+        "password": "HardcodedTfJsonPassword123"
+      }
+    }
+  }
+}"#;
+    assert!(
+        scan_polyglot("json", tf_json).is_empty(),
+        "Terraform JSON must still be skipped by polyglot_static"
     );
 }

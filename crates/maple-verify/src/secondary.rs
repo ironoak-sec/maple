@@ -489,33 +489,14 @@ fn is_in_sql_comment(src: &str, byte_pos: usize) -> bool {
 }
 
 fn contains_sql_statement_keyword(template: &str) -> bool {
-    let upper = template.to_ascii_uppercase();
-    upper
+    const SQL_KEYWORDS: &[&str] = &[
+        "SELECT", "INSERT", "UPDATE", "DELETE", "EXEC", "EXECUTE", "CALL", "MERGE", "UNION",
+        "DROP", "ALTER", "CREATE", "GRANT", "REVOKE", "TRUNCATE", "WHERE", "ORDER", "GROUP",
+        "HAVING",
+    ];
+    template
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .any(|tok| {
-            matches!(
-                tok,
-                "SELECT"
-                    | "INSERT"
-                    | "UPDATE"
-                    | "DELETE"
-                    | "EXEC"
-                    | "EXECUTE"
-                    | "CALL"
-                    | "MERGE"
-                    | "UNION"
-                    | "DROP"
-                    | "ALTER"
-                    | "CREATE"
-                    | "GRANT"
-                    | "REVOKE"
-                    | "TRUNCATE"
-                    | "WHERE"
-                    | "ORDER"
-                    | "GROUP"
-                    | "HAVING"
-            )
-        })
+        .any(|tok| SQL_KEYWORDS.iter().any(|kw| tok.eq_ignore_ascii_case(kw)))
 }
 
 // =============================================================================
@@ -992,4 +973,51 @@ fn is_in_bash_comment(src: &str, byte_pos: usize) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_local_parsers_are_deterministic_under_concurrency() {
+        let sql_vuln = "SELECT * FROM users WHERE name = '__MAPLE_TAINT__'";
+        let sql_safe = "SELECT * FROM users -- __MAPLE_TAINT__";
+        let bash_vuln = "ls __MAPLE_TAINT__";
+        let bash_safe = "echo ok # __MAPLE_TAINT__";
+        let html_bypass = "<script>var u = '__MAPLE_TAINT__';</script>";
+        let html_safe = "<p>__MAPLE_TAINT__</p>";
+
+        let expected = (
+            verify_sql_sink(sql_vuln),
+            verify_sql_sink(sql_safe),
+            verify_bash_sink(bash_vuln),
+            verify_bash_sink(bash_safe),
+            verify_html_sink(html_bypass, true),
+            verify_html_sink(html_safe, true),
+        );
+
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        for _ in 0..16 {
+                            let got = (
+                                verify_sql_sink(sql_vuln),
+                                verify_sql_sink(sql_safe),
+                                verify_bash_sink(bash_vuln),
+                                verify_bash_sink(bash_safe),
+                                verify_html_sink(html_bypass, true),
+                                verify_html_sink(html_safe, true),
+                            );
+                            assert_eq!(got, expected);
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().expect("worker thread succeeded");
+            }
+        });
+    }
 }

@@ -322,7 +322,9 @@ fn resolve_call_site_targets(
         if index.func_has_body[direct_gid as usize] {
             return vec![direct_gid];
         }
-        // Interface / abstract method (no body): perform CHA dispatch to concrete subtypes!
+        // Interface / abstract / ambient / extern prototype (no body): perform CHA dispatch
+        // to concrete subtypes when available; otherwise leave unresolved so speculative
+        // secondary-parse sinks & MNET inference on bodiless external declarations are preserved.
         let base_type = recv_type_clean
             .map(str::to_string)
             .or_else(|| index.func_class_names[direct_gid as usize].clone());
@@ -333,7 +335,7 @@ fn resolve_call_site_targets(
                 return cha;
             }
         }
-        return vec![direct_gid];
+        return Vec::new();
     }
 
     // Unresolved method call with known base/interface receiver type: try CHA dispatch!

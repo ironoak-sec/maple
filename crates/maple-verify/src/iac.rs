@@ -186,7 +186,7 @@ pub struct ResourceGraph {
 }
 
 // =============================================================================
-// Rule Catalog (35 Rules: 15 CDK + 11 Dockerfile + 9 Declarative IaC)
+// Rule Catalog (38 Rules: 15 CDK + 11 Dockerfile + 12 Declarative IaC)
 // =============================================================================
 
 pub static IAC_RULES: &[IacRuleMeta] = &[
@@ -400,13 +400,13 @@ pub static IAC_RULES: &[IacRuleMeta] = &[
         description: "A RUN instruction installs packages via apt-get, apk, or pip without cleaning package caches or passing no-cache flags.",
         remediation: "Use --no-cache (apk), --no-cache-dir (pip), or remove /var/lib/apt/lists/* in the same RUN layer.",
     },
-    // --- Declarative IaC: Terraform HCL, Kubernetes YAML, CloudFormation, Azure ARM, Docker Compose, Ansible (9 rules) ---
+    // --- Declarative IaC: Terraform HCL, Kubernetes YAML, CloudFormation, Azure ARM, Docker Compose, Ansible, GitHub Actions (12 rules) ---
     IacRuleMeta {
         id: "MAPLE-IAC-001",
-        cwe: "CWE-284",
+        cwe: "CWE-668",
         severity: Severity::High,
         title: "Open CIDR 0.0.0.0/0 or ::/0 ingress on sensitive port",
-        description: "A security group, NSG, or firewall allows unrestricted internet ingress on SSH, RDP, database, or all ports.",
+        description: "A security group, NSG, NACL, or firewall allows unrestricted internet ingress on SSH, RDP, database, or all ports.",
         remediation: "Restrict source CIDR blocks to trusted internal subnets or bastion hosts.",
     },
     IacRuleMeta {
@@ -427,7 +427,7 @@ pub static IAC_RULES: &[IacRuleMeta] = &[
     },
     IacRuleMeta {
         id: "MAPLE-IAC-004",
-        cwe: "CWE-284",
+        cwe: "CWE-668",
         severity: Severity::Critical,
         title: "Publicly accessible storage bucket or database",
         description: "A storage bucket, container, or database is exposed to public internet access.",
@@ -462,8 +462,8 @@ pub static IAC_RULES: &[IacRuleMeta] = &[
         cwe: "CWE-326",
         severity: Severity::Medium,
         title: "KMS key automatic rotation is disabled",
-        description: "A cloud KMS key does not enable automatic key rotation.",
-        remediation: "Set EnableKeyRotation: true on the KMS key resource.",
+        description: "A cloud KMS key explicitly disables automatic key rotation.",
+        remediation: "Set EnableKeyRotation: true / enable_key_rotation = true on symmetric KMS key resources.",
     },
     IacRuleMeta {
         id: "MAPLE-IAC-009",
@@ -472,6 +472,30 @@ pub static IAC_RULES: &[IacRuleMeta] = &[
         title: "TLS certificate verification disabled in IaC automation task",
         description: "An automation task explicitly disables TLS certificate validation (e.g., validate_certs: false).",
         remediation: "Enable certificate validation (validate_certs: true) and configure trusted CA certificates.",
+    },
+    IacRuleMeta {
+        id: "MAPLE-IAC-010",
+        cwe: "CWE-778",
+        severity: Severity::Medium,
+        title: "Cloud audit logging or monitoring explicitly disabled",
+        description: "A CloudTrail trail, access log, audit policy, threat detection policy, or profiling control is explicitly disabled or misconfigured.",
+        remediation: "Enable audit logging, log file validation, multi-region trail capture, and security alerting policies.",
+    },
+    IacRuleMeta {
+        id: "MAPLE-IAC-011",
+        cwe: "CWE-78",
+        severity: Severity::High,
+        title: "GitHub Actions workflow expression injection in shell or script step",
+        description: "A GitHub Actions run or github-script step directly interpolates untrusted event metadata via ${{ ... }}.",
+        remediation: "Pass untrusted GitHub event fields through environment variables (env:) instead of inline ${{ ... }} interpolation.",
+    },
+    IacRuleMeta {
+        id: "MAPLE-IAC-012",
+        cwe: "CWE-287",
+        severity: Severity::High,
+        title: "Weak authentication or insecure cloud/container hardening setting",
+        description: "A cloud VM, Kubernetes cluster/workload, storage resource, or database weakens authentication or security hardening controls.",
+        remediation: "Disable password authentication on Linux VMs, enforce shielded nodes and RBAC, and harden workload/network defaults.",
     },
 ];
 
@@ -521,9 +545,28 @@ pub fn lower_to_resource_graph(lang_name: &str, tree: &Tree<'_>, source: &str) -
 pub fn evaluate_resource_graph(graph: &ResourceGraph) -> Vec<IacFinding> {
     let mut findings = Vec::new();
 
-    let has_tf_s3_sse_resource = graph.resources.iter().any(|r| {
-        r.provider == "terraform" && r.kind == "aws_s3_bucket_server_side_encryption_configuration"
-    });
+    // Collect Terraform S3 bucket identifiers protected by a companion
+    // `aws_s3_bucket_public_access_block` with both `block_public_acls = true`
+    // and `ignore_public_acls = true`.
+    let mut tf_s3_acl_blocked_buckets: HashSet<String> = HashSet::new();
+    for res in &graph.resources {
+        if res.provider == "terraform"
+            && res.kind == "aws_s3_bucket_public_access_block"
+            && get_prop(&res.properties, "block_public_acls").and_then(PropVal::as_bool)
+                == Some(true)
+            && get_prop(&res.properties, "ignore_public_acls").and_then(PropVal::as_bool)
+                == Some(true)
+            && let Some(bucket_ref) = get_prop(&res.properties, "bucket").and_then(PropVal::as_str)
+        {
+            let trimmed = bucket_ref.trim();
+            if !trimmed.is_empty() {
+                tf_s3_acl_blocked_buckets.insert(trimmed.to_string());
+            }
+            if let Some(res_name) = extract_tf_s3_bucket_ref(trimmed) {
+                tf_s3_acl_blocked_buckets.insert(res_name);
+            }
+        }
+    }
 
     // Track Dockerfile stages where ENV PIP_NO_CACHE_DIR is explicitly enabled.
     let mut pip_no_cache_stages: HashSet<i64> = HashSet::new();
@@ -551,8 +594,11 @@ pub fn evaluate_resource_graph(graph: &ResourceGraph) -> Vec<IacFinding> {
         match res.provider.as_str() {
             "aws-cdk" => eval_cdk_resource(res, &mut findings),
             "dockerfile" => eval_dockerfile_resource(res, &pip_no_cache_stages, &mut findings),
-            "terraform" => eval_terraform_resource(res, has_tf_s3_sse_resource, &mut findings),
-            "kubernetes" | "cloudformation" | "azure-arm" | "docker-compose" | "ansible" => {
+            "terraform" => {
+                eval_terraform_resource(res, &tf_s3_acl_blocked_buckets, &mut findings);
+            }
+            "kubernetes" | "cloudformation" | "azure-arm" | "docker-compose" | "ansible"
+            | "github-actions" => {
                 eval_declarative_iac_resource(res, &mut findings);
             }
             _ => {}
@@ -776,27 +822,73 @@ fn is_deprecated_tls_token(raw: &str) -> bool {
 }
 
 /// Returns `true` when `val` is a hardcoded plaintext string secret (not a
-/// Secrets Manager / SSM dynamic reference, CloudFormation intrinsic, or variable).
+/// Secrets Manager / SSM dynamic reference, CloudFormation intrinsic, Terraform
+/// reference, or placeholder).
 fn is_plaintext_secret_literal(val: &PropVal) -> bool {
     let Some(raw) = val.is_literal_str() else {
         return false;
     };
     let t = raw.trim();
-    if t.is_empty() {
+    if t.len() < 6 {
+        return false;
+    }
+    if (t.starts_with('<') && t.ends_with('>'))
+        || (t.starts_with('[') && t.ends_with(']'))
+        || (t.starts_with('{') && t.ends_with('}'))
+    {
+        return false;
+    }
+    if let Some(first) = t.chars().next()
+        && t.chars().all(|c| c == first)
+    {
         return false;
     }
     let lower = t.to_ascii_lowercase();
     if lower.contains("resolve:secretsmanager")
         || lower.contains("resolve:ssm")
+        || lower.contains("aws_secretsmanager")
         || lower.contains("secretsmanager")
+        || lower.contains("random_password")
+        || t.contains("${")
+        || t.contains("{{")
         || t.starts_with('$')
         || t.starts_with("!Ref")
         || t.starts_with("!Sub")
         || t.starts_with("!GetAtt")
         || t.starts_with("!FindInMap")
         || t.starts_with("!ImportValue")
-        || (t.starts_with("{{") && t.ends_with("}}"))
+        || t == "Ref"
+        || lower.starts_with("fn::")
+        || lower.starts_with("var.")
+        || lower.starts_with("local.")
+        || lower.starts_with("data.")
+        || lower.starts_with("module.")
+        || lower.starts_with("env:")
+        || lower.starts_with("vault:")
+        || lower.starts_with("arn:")
+        || lower.starts_with("ssm:")
+        || lower.starts_with("kms:")
+        || lower.starts_with("keyvault:")
     {
+        return false;
+    }
+    const PLACEHOLDERS: &[&str] = &[
+        "changeme",
+        "change_me",
+        "change-me",
+        "placeholder",
+        "example",
+        "your_",
+        "your-",
+        "replace_me",
+        "replace-me",
+        "dummy",
+        "redacted",
+        "todo",
+        "xxxx",
+        "****",
+    ];
+    if PLACEHOLDERS.iter().any(|p| lower.contains(p)) {
         return false;
     }
     true
@@ -2635,7 +2727,11 @@ fn eval_hcl_expr(node: NodeRef<'_, '_>) -> PropVal {
         return parsed;
     }
 
-    PropVal::Str(unquote(raw))
+    if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
+        return PropVal::Str(unquote(raw));
+    }
+
+    PropVal::Ident(raw.to_string())
 }
 
 fn parse_hcl_or_json_value(raw: &str) -> Option<PropVal> {
@@ -2871,6 +2967,7 @@ enum YamlLine {
         seq_indent: usize,
         key: String,
         val: Option<String>,
+        is_block_scalar: bool,
     },
     SeqScalar {
         indent: usize,
@@ -2879,7 +2976,7 @@ enum YamlLine {
 }
 
 fn lower_yaml(tree: &Tree<'_>, source: &str, graph: &mut ResourceGraph) {
-    let lines = collect_yaml_lines(tree.root());
+    let lines = collect_yaml_lines(tree.root(), source);
     // Split into multi-document chunks on `---`
     let mut docs: Vec<Vec<YamlLine>> = vec![Vec::new()];
     for item in lines {
@@ -2912,25 +3009,107 @@ fn lower_yaml(tree: &Tree<'_>, source: &str, graph: &mut ResourceGraph) {
     }
 }
 
-fn collect_yaml_lines(root: NodeRef<'_, '_>) -> Vec<YamlLine> {
+fn is_yaml_block_scalar_header(s: &str) -> bool {
+    let t = s.trim();
+    let Some(first) = t.as_bytes().first().copied() else {
+        return false;
+    };
+    if first != b'|' && first != b'>' {
+        return false;
+    }
+    t[1..]
+        .bytes()
+        .all(|b| matches!(b, b'-' | b'+' | b'0'..=b'9'))
+}
+
+fn extract_yaml_block_scalar(
+    source_lines: &[&str],
+    header_row: usize,
+    parent_indent: usize,
+) -> (String, usize) {
+    let mut collected: Vec<&str> = Vec::new();
+    let mut r = header_row + 1;
+    while r < source_lines.len() {
+        let line = source_lines[r];
+        if line.trim().is_empty() {
+            collected.push("");
+            r += 1;
+            continue;
+        }
+        let indent = line
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        if indent > parent_indent {
+            collected.push(line);
+            r += 1;
+        } else {
+            break;
+        }
+    }
+    while collected.last().is_some_and(|l| l.is_empty()) {
+        collected.pop();
+    }
+    let min_indent = collected
+        .iter()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.bytes().take_while(|&b| b == b' ' || b == b'\t').count())
+        .min()
+        .unwrap_or(0);
+    let body = collected
+        .into_iter()
+        .map(|l| {
+            if l.len() >= min_indent {
+                &l[min_indent..]
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (body, r)
+}
+
+fn collect_yaml_lines(root: NodeRef<'_, '_>, source: &str) -> Vec<YamlLine> {
+    let source_lines: Vec<&str> = source.lines().collect();
+    let mut skip_until_row: usize = 0;
     let mut out = Vec::new();
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {
         match cur.kind() {
             "document_start" => {
+                if cur.start_position().row < skip_until_row {
+                    continue;
+                }
                 out.push(YamlLine::DocSep);
                 continue;
             }
             "block_sequence_item" => {
+                if cur.start_position().row < skip_until_row {
+                    continue;
+                }
                 let seq_indent = cur.start_position().column;
                 if let Some(pair) = find_first_descendant(cur, "block_mapping_pair") {
                     if let Some((key, val)) = extract_yaml_pair(pair) {
+                        let (final_val, is_block_scalar) = match val {
+                            Some(ref v) if is_yaml_block_scalar_header(v) => {
+                                let (body, next_row) = extract_yaml_block_scalar(
+                                    &source_lines,
+                                    pair.start_position().row,
+                                    seq_indent,
+                                );
+                                skip_until_row = skip_until_row.max(next_row);
+                                (Some(body), true)
+                            }
+                            other => (other, false),
+                        };
                         out.push(YamlLine::Mapping {
                             indent: pair.start_position().column,
                             from_seq: true,
                             seq_indent,
                             key,
-                            val,
+                            val: final_val,
+                            is_block_scalar,
                         });
                     }
                 } else {
@@ -2946,13 +3125,30 @@ fn collect_yaml_lines(root: NodeRef<'_, '_>) -> Vec<YamlLine> {
                 continue;
             }
             "block_mapping_pair" => {
+                if cur.start_position().row < skip_until_row {
+                    continue;
+                }
                 if let Some((key, val)) = extract_yaml_pair(cur) {
+                    let pair_indent = cur.start_position().column;
+                    let (final_val, is_block_scalar) = match val {
+                        Some(ref v) if is_yaml_block_scalar_header(v) => {
+                            let (body, next_row) = extract_yaml_block_scalar(
+                                &source_lines,
+                                cur.start_position().row,
+                                pair_indent,
+                            );
+                            skip_until_row = skip_until_row.max(next_row);
+                            (Some(body), true)
+                        }
+                        other => (other, false),
+                    };
                     out.push(YamlLine::Mapping {
-                        indent: cur.start_position().column,
+                        indent: pair_indent,
                         from_seq: false,
-                        seq_indent: cur.start_position().column,
+                        seq_indent: pair_indent,
                         key,
-                        val,
+                        val: final_val,
+                        is_block_scalar,
                     });
                 }
                 continue;
@@ -3041,6 +3237,17 @@ fn parse_yaml_scalar(raw: &str) -> PropVal {
     }
 }
 
+fn parse_yaml_block_scalar_val(raw: &str) -> PropVal {
+    let t = raw.trim();
+    if t.starts_with('{')
+        && t.ends_with('}')
+        && let Some(parsed) = parse_embedded_json(t)
+    {
+        return parsed;
+    }
+    PropVal::Str(raw.to_string())
+}
+
 fn parse_yaml_mapping(lines: &[YamlLine], idx: &mut usize, min_indent: usize) -> PropVal {
     let mut entries = Vec::new();
     while *idx < lines.len() {
@@ -3050,6 +3257,7 @@ fn parse_yaml_mapping(lines: &[YamlLine], idx: &mut usize, min_indent: usize) ->
                 from_seq,
                 key,
                 val,
+                is_block_scalar,
                 ..
             } => {
                 if *from_seq || *indent < min_indent {
@@ -3058,8 +3266,10 @@ fn parse_yaml_mapping(lines: &[YamlLine], idx: &mut usize, min_indent: usize) ->
                 let my_indent = *indent;
                 let k = key.clone();
                 let v_opt = val.clone();
+                let block_scalar = *is_block_scalar;
                 *idx += 1;
                 let value = match v_opt {
+                    Some(v) if block_scalar => parse_yaml_block_scalar_val(&v),
                     Some(v) => parse_yaml_scalar(&v),
                     None => parse_yaml_nested(lines, idx, my_indent),
                 };
@@ -3111,6 +3321,7 @@ fn parse_yaml_sequence(lines: &[YamlLine], idx: &mut usize, seq_col: usize) -> P
                 indent,
                 key,
                 val,
+                is_block_scalar,
                 ..
             } => {
                 if *seq_indent != seq_col {
@@ -3119,8 +3330,10 @@ fn parse_yaml_sequence(lines: &[YamlLine], idx: &mut usize, seq_col: usize) -> P
                 let item_map_indent = *indent;
                 let k = key.clone();
                 let v_opt = val.clone();
+                let first_block_scalar = *is_block_scalar;
                 *idx += 1;
                 let first_val = match v_opt {
+                    Some(v) if first_block_scalar => parse_yaml_block_scalar_val(&v),
                     Some(v) => parse_yaml_scalar(&v),
                     None => parse_yaml_nested(lines, idx, item_map_indent),
                 };
@@ -3132,6 +3345,7 @@ fn parse_yaml_sequence(lines: &[YamlLine], idx: &mut usize, seq_col: usize) -> P
                         indent: sub_indent,
                         key: sk,
                         val: sv,
+                        is_block_scalar: sub_block_scalar,
                         ..
                     } = &lines[*idx]
                     {
@@ -3141,8 +3355,10 @@ fn parse_yaml_sequence(lines: &[YamlLine], idx: &mut usize, seq_col: usize) -> P
                         let cur_indent = *sub_indent;
                         let sk_owned = sk.clone();
                         let sv_owned = sv.clone();
+                        let sub_is_block = *sub_block_scalar;
                         *idx += 1;
                         let v = match sv_owned {
+                            Some(raw) if sub_is_block => parse_yaml_block_scalar_val(&raw),
                             Some(raw) => parse_yaml_scalar(&raw),
                             None => parse_yaml_nested(lines, idx, cur_indent),
                         };
@@ -3182,6 +3398,14 @@ fn lower_structured_document(
         get_prop(entries, "apiVersion").and_then(PropVal::as_str),
         get_prop(entries, "kind").and_then(PropVal::as_str),
     ) {
+        if k8s_kind == "List"
+            && let Some(items) = get_prop(entries, "items").and_then(PropVal::as_list)
+        {
+            for item in items {
+                lower_structured_document(item, source, root, graph);
+            }
+            return;
+        }
         let name = get_prop(entries, "metadata")
             .and_then(PropVal::as_map)
             .and_then(|m| get_prop(m, "name"))
@@ -3269,6 +3493,56 @@ fn lower_structured_document(
                 byte_span: (byte_start, byte_start + svc_name.len()),
                 line,
             });
+        }
+        return;
+    }
+
+    // 5. GitHub Actions workflow YAML detection (top-level `jobs:` + `on:` or job `steps:`)
+    if let Some(jobs_map) = get_prop(entries, "jobs").and_then(PropVal::as_map) {
+        let has_on = get_prop(entries, "on").is_some();
+        let has_steps = jobs_map.iter().any(|(_, jv)| {
+            jv.as_map()
+                .and_then(|jm| get_prop(jm, "steps"))
+                .and_then(PropVal::as_list)
+                .is_some()
+        });
+        if has_on || has_steps {
+            for (job_name, job_val) in jobs_map {
+                let Some(job_props) = job_val.as_map() else {
+                    continue;
+                };
+                let Some(steps) = get_prop(job_props, "steps").and_then(PropVal::as_list) else {
+                    continue;
+                };
+                for (step_idx, step_val) in steps.iter().enumerate() {
+                    let Some(step_props) = step_val.as_map() else {
+                        continue;
+                    };
+                    let step_name = get_prop(step_props, "name")
+                        .and_then(PropVal::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("{job_name}.step[{step_idx}]"));
+                    let locate_tok = get_prop(step_props, "run")
+                        .and_then(PropVal::as_str)
+                        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+                        .map(str::trim)
+                        .or_else(|| get_prop(step_props, "name").and_then(PropVal::as_str))
+                        .unwrap_or(job_name.as_str());
+                    let (byte_start, line) = find_token_offset_and_line(source, locate_tok)
+                        .or_else(|| find_token_offset_and_line(source, job_name))
+                        .unwrap_or((0, 1));
+                    graph.resources.push(ResourceNode {
+                        provider: "github-actions".to_string(),
+                        kind: "github-actions.step".to_string(),
+                        name: step_name,
+                        properties: step_props.to_vec(),
+                        mutations: Vec::new(),
+                        mutation_calls: Vec::new(),
+                        byte_span: (byte_start, byte_start + locate_tok.len()),
+                        line,
+                    });
+                }
+            }
         }
     }
 }
@@ -4458,18 +4732,22 @@ fn find_deprecated_tls_in_props(props: &[(String, PropVal)]) -> Option<String> {
         }
         if matches!(
             kc.as_str(),
-            "sslenforcementenabled"
+            "requiressl"
+                | "sslenforcementenabled"
+                | "enforcehttps"
                 | "httpsonly"
                 | "enablehttpstrafficonly"
                 | "httpstrafficonlyenabled"
                 | "supportshttpstrafficonly"
-        ) && v.as_bool() == Some(false)
+        ) && (v.as_bool() == Some(false)
+            || v.as_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("disabled")))
         {
-            return Some(format!("{k}=false"));
+            return Some(format!("{k}={}", v.to_summary_string()));
         }
         if kc == "sslenforcement"
             && v.as_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case("Disabled"))
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("disabled"))
         {
             return Some(format!("{k}=Disabled"));
         }
@@ -5389,38 +5667,62 @@ fn is_unpinned_docker_image(image: &str) -> bool {
 
 // =============================================================================
 // Rule Evaluator 3: Declarative IaC — Terraform HCL, Kubernetes YAML,
-// CloudFormation YAML/JSON, Azure ARM JSON, Docker Compose YAML, Ansible YAML
-// (MAPLE-IAC-001 .. MAPLE-IAC-009)
+// CloudFormation YAML/JSON, Azure ARM JSON, Docker Compose YAML, Ansible YAML,
+// GitHub Actions YAML (MAPLE-IAC-001 .. MAPLE-IAC-012)
 // =============================================================================
 
+const SENSITIVE_INGRESS_PORTS: &[i64] = &[
+    20, 21, 22, 23, 135, 137, 138, 139, 445, 1433, 1434, 1521, 2375, 2376, 3306, 3389, 5432, 5601,
+    5900, 5984, 6379, 6443, 9200, 9300, 11211, 27017,
+];
+
+const SENSITIVE_UDP_PORTS: &[i64] = &[137, 138, 1434, 11211];
+
+fn sensitive_ports_for_protocol(proto: &str) -> Option<&'static [i64]> {
+    let lower = proto.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "icmp" | "icmpv6" | "1" | "58") {
+        return None;
+    }
+    if matches!(lower.as_str(), "udp" | "17") {
+        return Some(SENSITIVE_UDP_PORTS);
+    }
+    Some(SENSITIVE_INGRESS_PORTS)
+}
+
+fn extract_tf_s3_bucket_ref(raw: &str) -> Option<String> {
+    let idx = raw.find("aws_s3_bucket.")?;
+    let after = &raw[idx + "aws_s3_bucket.".len()..];
+    let name: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if name.is_empty() { None } else { Some(name) }
+}
+
 fn eval_declarative_iac_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
+    let empty_set = HashSet::new();
     match res.provider.as_str() {
-        "terraform" => eval_terraform_resource(res, false, findings),
+        "terraform" => eval_terraform_resource(res, &empty_set, findings),
         "kubernetes" => eval_k8s_resource(res, findings),
         "cloudformation" => eval_cfn_resource(res, findings),
         "azure-arm" => eval_azure_arm_resource(res, findings),
         "docker-compose" => eval_docker_compose_resource(res, findings),
         "ansible" => eval_ansible_resource(res, findings),
+        "github-actions" => eval_github_actions_resource(res, findings),
         _ => {}
     }
 }
 
 fn eval_terraform_resource(
     res: &ResourceNode,
-    has_tf_s3_sse_resource: bool,
+    tf_s3_acl_blocked_buckets: &HashSet<String>,
     findings: &mut Vec<IacFinding>,
 ) {
     let kind = res.kind.as_str();
 
     // --- Terraform `module` blocks (explicit insecure inputs only) ---
     if kind == "module" {
-        let enc_false = get_prop(&res.properties, "encrypted").and_then(PropVal::as_bool)
-            == Some(false)
-            || get_prop(&res.properties, "storage_encrypted").and_then(PropVal::as_bool)
-                == Some(false)
-            || get_prop(&res.properties, "at_rest_encryption_enabled").and_then(PropVal::as_bool)
-                == Some(false);
-        if enc_false {
+        if let Some(reason) = find_explicit_encryption_disabled(&res.properties, false) {
             push_finding(
                 findings,
                 "MAPLE-IAC-003",
@@ -5428,7 +5730,7 @@ fn eval_terraform_resource(
                 res,
                 None,
                 format!(
-                    "Terraform module '{}' disables storage encryption",
+                    "Terraform module '{}' disables storage encryption ({reason})",
                     res.name
                 ),
             );
@@ -5444,7 +5746,6 @@ fn eval_terraform_resource(
         let block_disabled = [
             "block_public_acls",
             "block_public_policy",
-            "ignore_public_acls",
             "restrict_public_buckets",
         ]
         .iter()
@@ -5478,6 +5779,20 @@ fn eval_terraform_resource(
                 ),
             );
         }
+        if has_disable_password_auth_false(&res.properties) {
+            push_finding(
+                findings,
+                "MAPLE-IAC-012",
+                None,
+                res,
+                None,
+                format!(
+                    "Terraform module '{}' enables password authentication (disable_password_authentication = false)",
+                    res.name
+                ),
+            );
+        }
+        check_audit_logging_disabled(res, findings);
         return;
     }
 
@@ -5495,6 +5810,14 @@ fn eval_terraform_resource(
         }
     } else if kind == "aws_vpc_security_group_ingress_rule" {
         check_iac_ingress_rule(res, &res.properties, findings);
+    } else if kind == "aws_network_acl" {
+        for ingress in get_all_props(&res.properties, "ingress") {
+            if let Some(map) = ingress.as_map() {
+                check_nacl_ingress_rule(res, map, true, findings);
+            }
+        }
+    } else if kind == "aws_network_acl_rule" {
+        check_nacl_ingress_rule(res, &res.properties, false, findings);
     } else if kind == "aws_db_security_group" {
         for ingress in get_all_props(&res.properties, "ingress") {
             if let Some(map) = ingress.as_map()
@@ -5526,6 +5849,11 @@ fn eval_terraform_resource(
         check_gcp_firewall_rule(res, findings);
     }
 
+    // Azure SQL/Postgres/MySQL firewall open to entire internet (`0.0.0.0` - `255.255.255.255`)
+    if kind.starts_with("azurerm_") {
+        check_azure_db_firewall_open(res, &res.properties, findings);
+    }
+
     // --- MAPLE-IAC-002: Privileged ECS / Kubernetes Terraform workloads ---
     if kind == "aws_ecs_task_definition"
         && let Some(defs) = get_prop(&res.properties, "container_definitions")
@@ -5536,51 +5864,21 @@ fn eval_terraform_resource(
         eval_tf_k8s_resource(res, findings);
     }
 
-    // --- MAPLE-IAC-003: Unencrypted storage & logging ---
-    if kind == "aws_ebs_volume" {
-        let enc = get_prop(&res.properties, "encrypted").and_then(PropVal::as_bool);
-        let has_key = get_prop(&res.properties, "kms_key_id").is_some();
-        if enc == Some(false) || (enc.is_none() && !has_key) {
-            push_finding(
-                findings,
-                "MAPLE-IAC-003",
-                None,
-                res,
-                None,
-                format!(
-                    "Terraform EBS volume '{}' disables or omits encryption at rest",
-                    res.name
-                ),
-            );
-        }
-    } else if matches!(
-        kind,
-        "aws_efs_file_system"
-            | "aws_redshift_cluster"
-            | "aws_db_instance"
-            | "aws_rds_cluster"
-            | "aws_elasticache_replication_group"
-    ) {
-        let enc_false = get_prop(&res.properties, "encrypted").and_then(PropVal::as_bool)
-            == Some(false)
-            || get_prop(&res.properties, "storage_encrypted").and_then(PropVal::as_bool)
-                == Some(false)
-            || get_prop(&res.properties, "at_rest_encryption_enabled").and_then(PropVal::as_bool)
-                == Some(false);
-        if enc_false {
-            push_finding(
-                findings,
-                "MAPLE-IAC-003",
-                None,
-                res,
-                None,
-                format!(
-                    "Terraform resource '{}.{}' disables storage encryption",
-                    kind, res.name
-                ),
-            );
-        }
-    } else if kind == "aws_cloudwatch_log_group"
+    // --- MAPLE-IAC-003: Explicit encryption disabled across any resource (+ EBS omission) ---
+    if let Some(reason) = find_explicit_encryption_disabled(&res.properties, false) {
+        push_finding(
+            findings,
+            "MAPLE-IAC-003",
+            None,
+            res,
+            None,
+            format!(
+                "Terraform resource '{}.{}' explicitly disables encryption ({reason})",
+                kind, res.name
+            ),
+        );
+    } else if kind == "aws_ebs_volume"
+        && get_prop(&res.properties, "encrypted").is_none()
         && get_prop(&res.properties, "kms_key_id").is_none()
     {
         push_finding(
@@ -5590,7 +5888,7 @@ fn eval_terraform_resource(
             res,
             None,
             format!(
-                "CloudWatch log group '{}' is not encrypted with a KMS key (missing kms_key_id)",
+                "Terraform EBS volume '{}' omits encryption at rest",
                 res.name
             ),
         );
@@ -5606,7 +5904,13 @@ fn eval_terraform_resource(
                     "public-read" | "public-read-write" | "authenticated-read"
                 )
             });
-        if let Some(acl) = public_acl {
+        let blocked_by_companion = tf_s3_acl_blocked_buckets.contains(&res.name)
+            || get_prop(&res.properties, "bucket")
+                .and_then(PropVal::as_str)
+                .is_some_and(|b| tf_s3_acl_blocked_buckets.contains(b.trim()));
+        if let Some(acl) = public_acl
+            && !blocked_by_companion
+        {
             push_finding(
                 findings,
                 "MAPLE-IAC-004",
@@ -5616,22 +5920,18 @@ fn eval_terraform_resource(
                 format!("S3 bucket '{}' uses public ACL '{acl}'", res.name),
             );
         }
-        let has_inline_sse =
-            get_prop(&res.properties, "server_side_encryption_configuration").is_some();
-        let has_other_config = res
-            .properties
-            .iter()
-            .any(|(k, _)| !matches!(canon_key(k).as_str(), "bucket" | "bucketprefix" | "acl"));
-        if !has_inline_sse && !has_tf_s3_sse_resource && (public_acl.is_some() || has_other_config)
+        // S3 versioning explicitly disabled
+        if let Some(ver) = get_prop(&res.properties, "versioning").and_then(PropVal::as_map)
+            && get_prop(ver, "enabled").and_then(PropVal::as_bool) == Some(false)
         {
             push_finding(
                 findings,
-                "MAPLE-IAC-003",
-                None,
+                "MAPLE-IAC-012",
+                Some("CWE-284"),
                 res,
                 None,
                 format!(
-                    "S3 bucket '{}' is missing server_side_encryption_configuration",
+                    "S3 bucket '{}' explicitly disables object versioning",
                     res.name
                 ),
             );
@@ -5644,20 +5944,53 @@ fn eval_terraform_resource(
             "public-read" | "public-read-write" | "authenticated-read"
         )
     {
+        let blocked_by_companion = get_prop(&res.properties, "bucket")
+            .and_then(PropVal::as_str)
+            .is_some_and(|b| {
+                let t = b.trim();
+                tf_s3_acl_blocked_buckets.contains(t)
+                    || extract_tf_s3_bucket_ref(t)
+                        .is_some_and(|r| tf_s3_acl_blocked_buckets.contains(&r))
+            });
+        if !blocked_by_companion {
+            push_finding(
+                findings,
+                "MAPLE-IAC-004",
+                None,
+                res,
+                None,
+                format!("S3 bucket ACL '{}' uses public ACL '{acl}'", res.name),
+            );
+        }
+    }
+    if kind == "aws_s3_bucket_versioning"
+        && let Some(vc) =
+            get_prop(&res.properties, "versioning_configuration").and_then(PropVal::as_map)
+        && get_prop(vc, "status")
+            .and_then(PropVal::as_str)
+            .is_some_and(|s| {
+                matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "disabled" | "suspended"
+                )
+            })
+    {
         push_finding(
             findings,
-            "MAPLE-IAC-004",
-            None,
+            "MAPLE-IAC-012",
+            Some("CWE-284"),
             res,
             None,
-            format!("S3 bucket ACL '{}' uses public ACL '{acl}'", res.name),
+            format!(
+                "S3 bucket versioning '{}' explicitly disables or suspends versioning",
+                res.name
+            ),
         );
     }
     if kind == "aws_s3_bucket_public_access_block" {
         let any_false = [
             "block_public_acls",
             "block_public_policy",
-            "ignore_public_acls",
             "restrict_public_buckets",
         ]
         .iter()
@@ -5678,7 +6011,11 @@ fn eval_terraform_resource(
     }
     if matches!(
         kind,
-        "aws_db_instance" | "aws_rds_cluster" | "aws_redshift_cluster"
+        "aws_db_instance"
+            | "aws_rds_cluster"
+            | "aws_rds_cluster_instance"
+            | "aws_redshift_cluster"
+            | "aws_dms_replication_instance"
     ) && get_prop(&res.properties, "publicly_accessible").and_then(PropVal::as_bool)
         == Some(true)
     {
@@ -5752,19 +6089,11 @@ fn eval_terraform_resource(
         && let Some(settings) = get_prop(&res.properties, "settings").and_then(PropVal::as_map)
         && let Some(ip_cfg) = get_prop(settings, "ip_configuration").and_then(PropVal::as_map)
     {
-        if get_prop(ip_cfg, "require_ssl").and_then(PropVal::as_bool) == Some(false) {
-            push_finding(
-                findings,
-                "MAPLE-IAC-006",
-                None,
-                res,
-                None,
-                format!("GCP Cloud SQL instance '{}' disables require_ssl", res.name),
-            );
-        }
+        let mut saw_open_net = false;
         for net in get_all_props(ip_cfg, "authorized_networks") {
             let s = net.to_summary_string();
             if s.contains("0.0.0.0/0") || s.contains("::/0") {
+                saw_open_net = true;
                 push_finding(
                     findings,
                     "MAPLE-IAC-001",
@@ -5775,9 +6104,24 @@ fn eval_terraform_resource(
                 );
             }
         }
+        if get_prop(ip_cfg, "ipv4_enabled").and_then(PropVal::as_bool) == Some(true)
+            && !saw_open_net
+        {
+            push_finding(
+                findings,
+                "MAPLE-IAC-004",
+                None,
+                res,
+                None,
+                format!(
+                    "GCP Cloud SQL instance '{}' enables public IPv4 (ipv4_enabled = true)",
+                    res.name
+                ),
+            );
+        }
     }
 
-    // --- MAPLE-IAC-005: Wildcard IAM policy ---
+    // --- MAPLE-IAC-005: Wildcard IAM & AWS resource policies ---
     if matches!(
         kind,
         "aws_iam_policy"
@@ -5786,9 +6130,29 @@ fn eval_terraform_resource(
             | "aws_iam_group_policy"
             | "aws_s3_bucket_policy"
             | "aws_iam_role"
+            | "aws_sns_topic"
+            | "aws_sns_topic_policy"
+            | "aws_sqs_queue"
+            | "aws_sqs_queue_policy"
+            | "aws_ecr_repository_policy"
+            | "aws_kms_key"
+            | "aws_secretsmanager_secret_policy"
+            | "aws_elasticsearch_domain_policy"
+            | "aws_elasticsearch_domain"
+            | "aws_opensearch_domain"
+            | "aws_opensearch_domain_policy"
     ) {
-        for key in ["policy", "assume_role_policy"] {
+        for key in ["policy", "assume_role_policy", "access_policies"] {
             if let Some(pol) = get_prop(&res.properties, key) {
+                check_iam_policy_doc_propval(res, pol, findings);
+            }
+        }
+    }
+    if kind == "aws_iam_role" {
+        for inline in get_all_props(&res.properties, "inline_policy") {
+            if let Some(imap) = inline.as_map()
+                && let Some(pol) = get_prop(imap, "policy")
+            {
                 check_iam_policy_doc_propval(res, pol, findings);
             }
         }
@@ -5801,7 +6165,44 @@ fn eval_terraform_resource(
         }
     }
 
-    // --- MAPLE-IAC-006: Cleartext HTTP / weak TLS ---
+    // --- MAPLE-IAC-007: Hardcoded database passwords in Terraform ---
+    if matches!(
+        kind,
+        "aws_db_instance"
+            | "aws_rds_cluster"
+            | "aws_redshift_cluster"
+            | "azurerm_mssql_server"
+            | "azurerm_sql_server"
+            | "azurerm_postgresql_server"
+            | "azurerm_postgresql_flexible_server"
+            | "azurerm_mysql_server"
+            | "azurerm_mysql_flexible_server"
+    ) {
+        for key in [
+            "password",
+            "master_password",
+            "administrator_login_password",
+            "administrator_password",
+        ] {
+            if let Some(pw) = get_prop(&res.properties, key)
+                && is_plaintext_secret_literal(pw)
+            {
+                push_finding(
+                    findings,
+                    "MAPLE-IAC-007",
+                    None,
+                    res,
+                    None,
+                    format!(
+                        "Terraform database '{}.{}' embeds a hardcoded plaintext `{key}`",
+                        kind, res.name
+                    ),
+                );
+            }
+        }
+    }
+
+    // --- MAPLE-IAC-006: Cleartext HTTP / weak TLS / HTTPS disabled ---
     if matches!(kind, "aws_lb_listener" | "aws_alb_listener") {
         let proto = get_prop(&res.properties, "protocol")
             .and_then(PropVal::as_str)
@@ -5822,23 +6223,7 @@ fn eval_terraform_resource(
                 format!("Load balancer listener '{}' uses cleartext HTTP", res.name),
             );
         }
-        if let Some(ssl) = get_prop(&res.properties, "ssl_policy").and_then(PropVal::as_str)
-            && is_deprecated_tls_token(ssl)
-        {
-            push_finding(
-                findings,
-                "MAPLE-IAC-006",
-                None,
-                res,
-                None,
-                format!(
-                    "Load balancer listener '{}' uses weak TLS policy '{ssl}'",
-                    res.name
-                ),
-            );
-        }
     }
-
     if let Some(bad) = find_deprecated_tls_in_props(&res.properties) {
         push_finding(
             findings,
@@ -5852,23 +6237,177 @@ fn eval_terraform_resource(
             ),
         );
     }
-    if get_prop(&res.properties, "enforce_https").and_then(PropVal::as_bool) == Some(false) {
+
+    // --- MAPLE-IAC-008: KMS key rotation explicitly disabled ---
+    if kind == "aws_kms_key"
+        && get_prop(&res.properties, "enable_key_rotation").and_then(PropVal::as_bool)
+            == Some(false)
+    {
         push_finding(
             findings,
-            "MAPLE-IAC-006",
+            "MAPLE-IAC-008",
             None,
             res,
             None,
             format!(
-                "Terraform resource '{}.{}' permits cleartext HTTP",
+                "Terraform KMS key '{}' explicitly disables automatic key rotation",
+                res.name
+            ),
+        );
+    }
+
+    // --- MAPLE-IAC-010: CloudTrail & audit logging explicitly disabled ---
+    check_audit_logging_disabled(res, findings);
+
+    // --- MAPLE-IAC-012: EC2 IMDSv1 enabled (http_tokens = "optional") ---
+    if matches!(
+        kind,
+        "aws_instance" | "aws_launch_template" | "aws_launch_configuration"
+    ) {
+        check_ec2_imdsv1(res, &res.properties, findings);
+    }
+
+    // --- MAPLE-IAC-012: Auth, GCP GKE/Compute, ALB, Azure Network, RDS Hardening ---
+    if has_disable_password_auth_false(&res.properties) {
+        push_finding(
+            findings,
+            "MAPLE-IAC-012",
+            None,
+            res,
+            None,
+            format!(
+                "Azure Linux VM '{}.{}' enables password authentication (disable_password_authentication = false)",
                 kind, res.name
             ),
         );
+    }
+    if matches!(kind, "aws_lb" | "aws_alb")
+        && get_prop(&res.properties, "drop_invalid_header_fields").and_then(PropVal::as_bool)
+            == Some(false)
+    {
+        push_finding(
+            findings,
+            "MAPLE-IAC-012",
+            Some("CWE-284"),
+            res,
+            None,
+            format!("AWS ALB '{}' disables drop_invalid_header_fields", res.name),
+        );
+    }
+    if kind == "azurerm_storage_account_network_rules"
+        && get_prop(&res.properties, "default_action")
+            .and_then(PropVal::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("allow"))
+    {
+        push_finding(
+            findings,
+            "MAPLE-IAC-012",
+            Some("CWE-284"),
+            res,
+            None,
+            format!(
+                "Azure storage network rules '{}' sets default_action = Allow",
+                res.name
+            ),
+        );
+    }
+    if matches!(
+        kind,
+        "azurerm_storage_account"
+            | "azurerm_key_vault"
+            | "azurerm_container_registry"
+            | "azurerm_eventhub_namespace"
+            | "azurerm_servicebus_namespace"
+    ) {
+        for key in ["network_rules", "network_acls"] {
+            for blk in get_all_props(&res.properties, key) {
+                if let Some(map) = blk.as_map()
+                    && get_prop(map, "default_action")
+                        .and_then(PropVal::as_str)
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("allow"))
+                {
+                    push_finding(
+                        findings,
+                        "MAPLE-IAC-012",
+                        Some("CWE-284"),
+                        res,
+                        None,
+                        format!(
+                            "Azure resource '{}.{}' sets {key}.default_action = Allow",
+                            kind, res.name
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    if matches!(kind, "aws_db_instance" | "aws_rds_cluster_instance")
+        && get_prop(&res.properties, "auto_minor_version_upgrade").and_then(PropVal::as_bool)
+            == Some(false)
+    {
+        push_finding(
+            findings,
+            "MAPLE-IAC-012",
+            Some("CWE-284"),
+            res,
+            None,
+            format!(
+                "RDS instance '{}' explicitly disables auto_minor_version_upgrade",
+                res.name
+            ),
+        );
+    }
+    if kind == "aws_db_instance"
+        && get_prop(&res.properties, "multi_az").and_then(PropVal::as_bool) == Some(false)
+    {
+        push_finding(
+            findings,
+            "MAPLE-IAC-012",
+            Some("CWE-284"),
+            res,
+            None,
+            format!(
+                "RDS instance '{}' explicitly disables Multi-AZ deployment (multi_az = false)",
+                res.name
+            ),
+        );
+    }
+
+    // GCP GKE & Compute Engine hardening
+    if kind == "google_container_cluster" {
+        check_gcp_gke_cluster(res, findings);
+    }
+    if matches!(
+        kind,
+        "google_compute_instance"
+            | "google_compute_instance_template"
+            | "google_compute_project_metadata"
+            | "google_compute_project_metadata_item"
+    ) {
+        check_gcp_compute_hardening(res, findings);
     }
 }
 
 fn eval_tf_k8s_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
     let kind = res.kind.as_str();
+    if kind.starts_with("kubernetes_service_account") {
+        if get_prop(&res.properties, "automount_service_account_token").and_then(PropVal::as_bool)
+            == Some(true)
+        {
+            push_finding(
+                findings,
+                "MAPLE-IAC-012",
+                Some("CWE-284"),
+                res,
+                None,
+                format!(
+                    "Terraform Kubernetes ServiceAccount '{}' sets automount_service_account_token = true",
+                    res.name
+                ),
+            );
+        }
+        return;
+    }
     if kind.starts_with("kubernetes_cluster_role") || kind.starts_with("kubernetes_role") {
         for rule in get_all_props(&res.properties, "rule") {
             if let Some(rmap) = rule.as_map()
@@ -5998,6 +6537,13 @@ fn check_azure_nsg_rule(
         return;
     }
 
+    let proto = get_prop(rule, "protocol")
+        .and_then(PropVal::as_str)
+        .unwrap_or("*");
+    let Some(active_ports) = sensitive_ports_for_protocol(proto) else {
+        return;
+    };
+
     let is_open_src = |v: &PropVal| -> bool {
         let check_str = |s: &str| {
             let t = s.trim();
@@ -6030,10 +6576,11 @@ fn check_azure_nsg_rule(
         if let Some((a, b)) = t.split_once('-')
             && let (Ok(from), Ok(to)) = (a.trim().parse::<i64>(), b.trim().parse::<i64>())
         {
-            return !(from == 80 && to == 80) && !(from == 443 && to == 443);
+            return (from == 0 && to == 65535)
+                || active_ports.iter().any(|&p| from <= p && p <= to);
         }
         if let Ok(p) = t.parse::<i64>() {
-            return p != 80 && p != 443;
+            return active_ports.contains(&p);
         }
         false
     };
@@ -6050,7 +6597,7 @@ fn check_azure_nsg_rule(
                     }
                 }
                 PropVal::Int(n) => {
-                    if *n != 80 && *n != 443 {
+                    if active_ports.contains(n) {
                         sensitive_port = true;
                     }
                 }
@@ -6058,7 +6605,7 @@ fn check_azure_nsg_rule(
                     if items.is_empty()
                         || items.iter().any(|i| {
                             i.as_str().is_some_and(port_spec_is_sensitive)
-                                || i.as_i64().is_some_and(|n| n != 80 && n != 443)
+                                || i.as_i64().is_some_and(|n| active_ports.contains(&n))
                         }) =>
                 {
                     sensitive_port = true;
@@ -6076,7 +6623,7 @@ fn check_azure_nsg_rule(
             res,
             None,
             format!(
-                "Azure NSG '{}' allows unrestricted inbound internet access on non-80/443 ports",
+                "Azure NSG '{}' allows unrestricted inbound internet access on sensitive/all ports",
                 res.name
             ),
         );
@@ -6086,10 +6633,55 @@ fn check_azure_nsg_rule(
 fn eval_k8s_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
     let kind = res.kind.as_str();
 
-    // --- MAPLE-IAC-002 / 005 / 006 / 007: Pod/Workload checks ---
+    // --- MAPLE-IAC-012: ServiceAccount automountServiceAccountToken: true ---
+    if kind == "ServiceAccount"
+        && get_prop(&res.properties, "automountServiceAccountToken").and_then(PropVal::as_bool)
+            == Some(true)
+    {
+        push_finding(
+            findings,
+            "MAPLE-IAC-012",
+            Some("CWE-284"),
+            res,
+            None,
+            format!(
+                "Kubernetes ServiceAccount '{}' sets automountServiceAccountToken: true",
+                res.name
+            ),
+        );
+    }
+
+    // --- MAPLE-IAC-007: Secret with non-empty plaintext stringData ---
+    if kind == "Secret"
+        && let Some(sd) = get_prop(&res.properties, "stringData").and_then(PropVal::as_map)
+        && !sd.is_empty()
+        && sd.iter().any(|(_, v)| is_plaintext_secret_literal(v))
+    {
+        push_finding(
+            findings,
+            "MAPLE-IAC-007",
+            None,
+            res,
+            None,
+            format!(
+                "Kubernetes Secret '{}' contains plaintext credentials in stringData",
+                res.name
+            ),
+        );
+    }
+
+    // --- MAPLE-IAC-002 / 005 / 006 / 007 / 010 / 012: Pod/Workload checks ---
     if matches!(
         kind,
-        "Pod" | "Deployment" | "DaemonSet" | "StatefulSet" | "ReplicaSet" | "Job" | "CronJob"
+        "Pod"
+            | "StaticPod"
+            | "Deployment"
+            | "DaemonSet"
+            | "StatefulSet"
+            | "ReplicaSet"
+            | "ReplicationController"
+            | "Job"
+            | "CronJob"
     ) && let Some(pod_spec) = extract_k8s_pod_spec(&res.properties)
     {
         check_k8s_pod_spec_common(res, pod_spec, findings);
@@ -6193,6 +6785,19 @@ fn check_k8s_pod_spec_common(
             ),
         );
     }
+    if get_prop(pod_spec, "automountServiceAccountToken").and_then(PropVal::as_bool) == Some(true) {
+        push_finding(
+            findings,
+            "MAPLE-IAC-012",
+            Some("CWE-284"),
+            res,
+            None,
+            format!(
+                "Kubernetes {} '{}' explicitly enables automountServiceAccountToken: true",
+                res.kind, res.name
+            ),
+        );
+    }
     if let Some(pod_sc) = get_prop(pod_spec, "securityContext").and_then(PropVal::as_map) {
         check_k8s_security_context(res, "pod", pod_sc, findings);
     }
@@ -6229,6 +6834,9 @@ fn check_k8s_container_map(
     let cname = get_prop(cmap, "name")
         .and_then(PropVal::as_str)
         .unwrap_or("container");
+    let image = get_prop(cmap, "image")
+        .and_then(PropVal::as_str)
+        .unwrap_or("");
     if let Some(sc) = get_prop(cmap, "securityContext").and_then(PropVal::as_map) {
         check_k8s_security_context(res, cname, sc, findings);
     }
@@ -6264,11 +6872,40 @@ fn check_k8s_container_map(
         if let Some(list) = get_prop(cmap, field).and_then(PropVal::as_list) {
             for item in list {
                 if let Some(s) = item.as_str() {
-                    all_args.push(s.trim());
+                    for tok in s.split_whitespace() {
+                        all_args.push(tok);
+                    }
                 }
             }
         }
     }
+    let looks_like_k8s_cp = {
+        let joined_meta = format!(
+            "{} {} {} {}",
+            res.name.to_ascii_lowercase(),
+            cname.to_ascii_lowercase(),
+            image.to_ascii_lowercase(),
+            all_args.first().copied().unwrap_or("").to_ascii_lowercase()
+        );
+        joined_meta.contains("kube-")
+            || joined_meta.contains("apiserver")
+            || joined_meta.contains("controller-manager")
+            || joined_meta.contains("scheduler")
+            || joined_meta.contains("kubelet")
+            || joined_meta.contains("etcd")
+            || all_args.iter().any(|a| {
+                let l = a.to_ascii_lowercase();
+                l.starts_with("--anonymous-auth")
+                    || l.starts_with("--authorization-mode")
+                    || l.starts_with("--allow-privileged")
+                    || l.starts_with("--read-only-port")
+                    || l.starts_with("--insecure-port")
+                    || l.starts_with("--kubelet-https")
+                    || l.starts_with("--profiling")
+                    || l.starts_with("--secure-port")
+            })
+    };
+
     for (idx, arg) in all_args.iter().enumerate() {
         let lower = arg.to_ascii_lowercase();
         let next_val = all_args.get(idx + 1).copied().unwrap_or("");
@@ -6278,7 +6915,7 @@ fn check_k8s_container_map(
             push_finding(
                 findings,
                 "MAPLE-IAC-005",
-                Some("CWE-306"),
+                Some("CWE-284"),
                 res,
                 None,
                 format!(
@@ -6314,11 +6951,14 @@ fn check_k8s_container_map(
                 ),
             );
         }
-        if lower.contains("--authorization-mode") && lower.contains("alwaysallow") {
+        if (lower.contains("--authorization-mode") && lower.contains("alwaysallow"))
+            || (lower == "--authorization-mode"
+                && next_val.to_ascii_lowercase().contains("alwaysallow"))
+        {
             push_finding(
                 findings,
                 "MAPLE-IAC-005",
-                None,
+                Some("CWE-284"),
                 res,
                 None,
                 format!(
@@ -6327,7 +6967,84 @@ fn check_k8s_container_map(
                 ),
             );
         }
-        if lower == "--kubelet-https=false" {
+        if lower == "--allow-privileged=true"
+            || (lower == "--allow-privileged" && next_val.eq_ignore_ascii_case("true"))
+        {
+            push_finding(
+                findings,
+                "MAPLE-IAC-005",
+                Some("CWE-284"),
+                res,
+                None,
+                format!(
+                    "Kubernetes {} '{}' ({cname}) enables --allow-privileged=true",
+                    res.kind, res.name
+                ),
+            );
+        }
+        if let Some(port_val) = lower.strip_prefix("--read-only-port=") {
+            if port_val.trim() != "0" && !port_val.trim().is_empty() {
+                push_finding(
+                    findings,
+                    "MAPLE-IAC-005",
+                    Some("CWE-284"),
+                    res,
+                    None,
+                    format!(
+                        "Kubernetes {} '{}' ({cname}) enables non-zero --read-only-port={port_val}",
+                        res.kind, res.name
+                    ),
+                );
+            }
+        } else if lower == "--read-only-port" && !next_val.is_empty() && next_val != "0" {
+            push_finding(
+                findings,
+                "MAPLE-IAC-005",
+                Some("CWE-284"),
+                res,
+                None,
+                format!(
+                    "Kubernetes {} '{}' ({cname}) enables non-zero --read-only-port {next_val}",
+                    res.kind, res.name
+                ),
+            );
+        }
+        if looks_like_k8s_cp
+            && (lower == "--bind-address=0.0.0.0"
+                || (lower == "--bind-address" && next_val == "0.0.0.0")
+                || lower == "--insecure-bind-address=0.0.0.0"
+                || (lower == "--insecure-bind-address" && next_val == "0.0.0.0"))
+        {
+            push_finding(
+                findings,
+                "MAPLE-IAC-005",
+                Some("CWE-284"),
+                res,
+                None,
+                format!(
+                    "Kubernetes control-plane {} '{}' ({cname}) binds to all interfaces (0.0.0.0)",
+                    res.kind, res.name
+                ),
+            );
+        }
+        if lower == "--profiling=true"
+            || (lower == "--profiling" && next_val.eq_ignore_ascii_case("true"))
+        {
+            push_finding(
+                findings,
+                "MAPLE-IAC-010",
+                None,
+                res,
+                None,
+                format!(
+                    "Kubernetes {} '{}' ({cname}) enables --profiling=true",
+                    res.kind, res.name
+                ),
+            );
+        }
+        if lower == "--kubelet-https=false"
+            || (lower == "--kubelet-https" && next_val.eq_ignore_ascii_case("false"))
+        {
             push_finding(
                 findings,
                 "MAPLE-IAC-006",
@@ -6460,7 +7177,7 @@ fn check_k8s_security_context(
 fn eval_cfn_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
     let kind = res.kind.as_str();
 
-    // --- MAPLE-IAC-001: Security Group open CIDR ingress ---
+    // --- MAPLE-IAC-001: Security Group & Network ACL open CIDR ingress ---
     if kind == "AWS::EC2::SecurityGroup" {
         if let Some(rules) =
             get_prop(&res.properties, "SecurityGroupIngress").and_then(PropVal::as_list)
@@ -6473,6 +7190,8 @@ fn eval_cfn_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
         }
     } else if kind == "AWS::EC2::SecurityGroupIngress" {
         check_iac_ingress_rule(res, &res.properties, findings);
+    } else if kind == "AWS::EC2::NetworkAclEntry" {
+        check_nacl_ingress_rule(res, &res.properties, false, findings);
     }
 
     // --- MAPLE-IAC-002: Privileged ECS container ---
@@ -6482,11 +7201,33 @@ fn eval_cfn_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
         check_privileged_in_propval(res, defs, findings);
     }
 
-    // --- MAPLE-IAC-003 / 007: RDS DBInstance / DBCluster encryption & plaintext password ---
+    // --- MAPLE-IAC-003: Explicit encryption disabled across ANY CFN resource ---
+    let mut emitted_enc = false;
+    if let Some(reason) = find_explicit_encryption_disabled(&res.properties, false) {
+        emitted_enc = true;
+        push_finding(
+            findings,
+            "MAPLE-IAC-003",
+            None,
+            res,
+            None,
+            format!(
+                "CloudFormation resource '{}' ({kind}) explicitly disables encryption ({reason})",
+                res.name
+            ),
+        );
+    }
+
+    // --- MAPLE-IAC-003 / 007 / 012: RDS DBInstance / DBCluster ---
     if matches!(kind, "AWS::RDS::DBInstance" | "AWS::RDS::DBCluster") {
         let storage_enc = get_prop(&res.properties, "StorageEncrypted").and_then(PropVal::as_bool);
         let has_key = get_prop(&res.properties, "KmsKeyId").is_some();
-        if storage_enc == Some(false) || (storage_enc.is_none() && !has_key) {
+        let is_aurora_member = kind == "AWS::RDS::DBInstance"
+            && (get_prop(&res.properties, "DBClusterIdentifier").is_some()
+                || get_prop(&res.properties, "Engine")
+                    .and_then(PropVal::as_str)
+                    .is_some_and(|e| e.to_ascii_lowercase().contains("aurora")));
+        if !emitted_enc && !is_aurora_member && storage_enc.is_none() && !has_key {
             push_finding(
                 findings,
                 "MAPLE-IAC-003",
@@ -6494,7 +7235,7 @@ fn eval_cfn_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
                 res,
                 None,
                 format!(
-                    "CloudFormation database '{}' ({kind}) disables or omits StorageEncrypted",
+                    "CloudFormation database '{}' ({kind}) omits StorageEncrypted",
                     res.name
                 ),
             );
@@ -6514,48 +7255,39 @@ fn eval_cfn_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
                 ),
             );
         }
-    }
-
-    // --- MAPLE-IAC-003: Unencrypted storage / logs / queues / topics ---
-    if matches!(
-        kind,
-        "AWS::EC2::Volume"
-            | "AWS::EFS::FileSystem"
-            | "AWS::Redshift::Cluster"
-            | "AWS::ElastiCache::ReplicationGroup"
-    ) {
-        let enc_false = get_prop(&res.properties, "Encrypted").and_then(PropVal::as_bool)
-            == Some(false)
-            || get_prop(&res.properties, "AtRestEncryptionEnabled").and_then(PropVal::as_bool)
-                == Some(false);
-        if enc_false {
-            push_finding(
-                findings,
-                "MAPLE-IAC-003",
-                None,
-                res,
-                None,
-                format!(
-                    "CloudFormation resource '{}' ({kind}) disables storage encryption",
-                    res.name
-                ),
-            );
+        if kind == "AWS::RDS::DBInstance" {
+            if get_prop(&res.properties, "AutoMinorVersionUpgrade").and_then(PropVal::as_bool)
+                == Some(false)
+            {
+                push_finding(
+                    findings,
+                    "MAPLE-IAC-012",
+                    Some("CWE-284"),
+                    res,
+                    None,
+                    format!(
+                        "CloudFormation RDS instance '{}' explicitly disables AutoMinorVersionUpgrade",
+                        res.name
+                    ),
+                );
+            }
+            if get_prop(&res.properties, "MultiAZ").and_then(PropVal::as_bool) == Some(false) {
+                push_finding(
+                    findings,
+                    "MAPLE-IAC-012",
+                    Some("CWE-284"),
+                    res,
+                    None,
+                    format!(
+                        "CloudFormation RDS instance '{}' explicitly disables MultiAZ",
+                        res.name
+                    ),
+                );
+            }
         }
     }
-    if kind == "AWS::Logs::LogGroup" && get_prop(&res.properties, "KmsKeyId").is_none() {
-        push_finding(
-            findings,
-            "MAPLE-IAC-003",
-            None,
-            res,
-            None,
-            format!(
-                "CloudFormation LogGroup '{}' is missing KmsKeyId encryption",
-                res.name
-            ),
-        );
-    }
-    if kind == "AWS::SQS::Queue" {
+
+    if !emitted_enc && kind == "AWS::SQS::Queue" {
         let has_kms = get_prop(&res.properties, "KmsMasterKeyId").is_some();
         let sqs_sse = get_prop(&res.properties, "SqsManagedSseEnabled").and_then(PropVal::as_bool)
             == Some(true);
@@ -6573,23 +7305,10 @@ fn eval_cfn_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
             );
         }
     }
-    if kind == "AWS::SNS::Topic" && get_prop(&res.properties, "KmsMasterKeyId").is_none() {
-        push_finding(
-            findings,
-            "MAPLE-IAC-003",
-            None,
-            res,
-            None,
-            format!(
-                "CloudFormation SNS Topic '{}' is missing KmsMasterKeyId encryption",
-                res.name
-            ),
-        );
-    }
 
-    // --- MAPLE-IAC-008: KMS Key rotation disabled ---
+    // --- MAPLE-IAC-008: KMS Key rotation explicitly disabled ---
     if kind == "AWS::KMS::Key"
-        && get_prop(&res.properties, "EnableKeyRotation").and_then(PropVal::as_bool) != Some(true)
+        && get_prop(&res.properties, "EnableKeyRotation").and_then(PropVal::as_bool) == Some(false)
     {
         push_finding(
             findings,
@@ -6598,15 +7317,22 @@ fn eval_cfn_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
             res,
             None,
             format!(
-                "CloudFormation KMS Key '{}' does not enable automatic key rotation",
+                "CloudFormation KMS Key '{}' explicitly disables automatic key rotation",
                 res.name
             ),
         );
     }
 
-    // --- MAPLE-IAC-004 & 003: S3 Bucket public access / missing BucketEncryption ---
+    // --- MAPLE-IAC-004 & 012: S3 Bucket public access / versioning ---
     if kind == "AWS::S3::Bucket" {
-        if let Some(acl) = get_prop(&res.properties, "AccessControl").and_then(PropVal::as_str)
+        let pab_blocks_acls = get_prop(&res.properties, "PublicAccessBlockConfiguration")
+            .and_then(PropVal::as_map)
+            .is_some_and(|pab| {
+                get_prop(pab, "BlockPublicAcls").and_then(PropVal::as_bool) == Some(true)
+                    && get_prop(pab, "IgnorePublicAcls").and_then(PropVal::as_bool) == Some(true)
+            });
+        if !pab_blocks_acls
+            && let Some(acl) = get_prop(&res.properties, "AccessControl").and_then(PropVal::as_str)
             && matches!(
                 acl.to_ascii_lowercase().as_str(),
                 "publicread"
@@ -6634,7 +7360,6 @@ fn eval_cfn_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
             let any_false = [
                 "BlockPublicAcls",
                 "BlockPublicPolicy",
-                "IgnorePublicAcls",
                 "RestrictPublicBuckets",
             ]
             .iter()
@@ -6653,15 +7378,25 @@ fn eval_cfn_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
                 );
             }
         }
-        if get_prop(&res.properties, "BucketEncryption").is_none() {
+        if let Some(vc) =
+            get_prop(&res.properties, "VersioningConfiguration").and_then(PropVal::as_map)
+            && get_prop(vc, "Status")
+                .and_then(PropVal::as_str)
+                .is_some_and(|s| {
+                    matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "suspended" | "disabled"
+                    )
+                })
+        {
             push_finding(
                 findings,
-                "MAPLE-IAC-003",
-                None,
+                "MAPLE-IAC-012",
+                Some("CWE-284"),
                 res,
                 None,
                 format!(
-                    "CloudFormation S3 bucket '{}' is missing BucketEncryption configuration",
+                    "CloudFormation S3 bucket '{}' explicitly disables or suspends versioning",
                     res.name
                 ),
             );
@@ -6669,7 +7404,10 @@ fn eval_cfn_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
     }
     if matches!(
         kind,
-        "AWS::RDS::DBInstance" | "AWS::RDS::DBCluster" | "AWS::Redshift::Cluster"
+        "AWS::RDS::DBInstance"
+            | "AWS::RDS::DBCluster"
+            | "AWS::Redshift::Cluster"
+            | "AWS::DMS::ReplicationInstance"
     ) && get_prop(&res.properties, "PubliclyAccessible").and_then(PropVal::as_bool) == Some(true)
     {
         push_finding(
@@ -6685,8 +7423,46 @@ fn eval_cfn_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
         );
     }
 
-    // --- MAPLE-IAC-005: Wildcard IAM policy ---
-    for key in ["PolicyDocument", "AssumeRolePolicyDocument", "KeyPolicy"] {
+    if kind == "AWS::Redshift::Cluster"
+        && let Some(pw) = get_prop(&res.properties, "MasterUserPassword")
+        && is_plaintext_secret_literal(pw)
+    {
+        push_finding(
+            findings,
+            "MAPLE-IAC-007",
+            None,
+            res,
+            None,
+            format!(
+                "CloudFormation Redshift cluster '{}' embeds plaintext MasterUserPassword",
+                res.name
+            ),
+        );
+    }
+
+    // --- MAPLE-IAC-012: EC2 IMDSv1 enabled (MetadataOptions.HttpTokens == "optional") ---
+    if matches!(
+        kind,
+        "AWS::EC2::Instance" | "AWS::EC2::LaunchTemplate" | "AWS::AutoScaling::LaunchConfiguration"
+    ) {
+        check_ec2_imdsv1(res, &res.properties, findings);
+        if kind == "AWS::EC2::LaunchTemplate"
+            && let Some(ltd) =
+                get_prop(&res.properties, "LaunchTemplateData").and_then(PropVal::as_map)
+        {
+            check_ec2_imdsv1(res, ltd, findings);
+        }
+    }
+
+    // --- MAPLE-IAC-005: Wildcard IAM & AWS resource policies ---
+    for key in [
+        "PolicyDocument",
+        "AssumeRolePolicyDocument",
+        "KeyPolicy",
+        "RepositoryPolicyText",
+        "ResourcePolicy",
+        "AccessPolicies",
+    ] {
         if let Some(pol) = get_prop(&res.properties, key) {
             check_iam_policy_doc_propval(res, pol, findings);
         }
@@ -6739,25 +7515,60 @@ fn eval_cfn_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
             ),
         );
     }
-    if get_prop(&res.properties, "EnforceHTTPS").and_then(PropVal::as_bool) == Some(false) {
-        push_finding(
-            findings,
-            "MAPLE-IAC-006",
-            None,
-            res,
-            None,
-            format!(
-                "CloudFormation resource '{}' disables EnforceHTTPS",
-                res.name
-            ),
-        );
+
+    // --- MAPLE-IAC-012: ALB drop_invalid_header_fields disabled ---
+    if kind == "AWS::ElasticLoadBalancingV2::LoadBalancer"
+        && let Some(attrs) =
+            get_prop(&res.properties, "LoadBalancerAttributes").and_then(PropVal::as_list)
+    {
+        for attr in attrs {
+            if let Some(amap) = attr.as_map() {
+                let k = get_prop(amap, "Key")
+                    .and_then(PropVal::as_str)
+                    .unwrap_or("");
+                let v = get_prop(amap, "Value");
+                if k.eq_ignore_ascii_case("routing.http.drop_invalid_header_fields.enabled")
+                    && v.and_then(PropVal::as_bool) == Some(false)
+                {
+                    push_finding(
+                        findings,
+                        "MAPLE-IAC-012",
+                        Some("CWE-284"),
+                        res,
+                        None,
+                        format!(
+                            "CloudFormation ALB '{}' disables routing.http.drop_invalid_header_fields.enabled",
+                            res.name
+                        ),
+                    );
+                }
+                if k.eq_ignore_ascii_case("access_logs.s3.enabled")
+                    && v.and_then(PropVal::as_bool) == Some(false)
+                {
+                    push_finding(
+                        findings,
+                        "MAPLE-IAC-010",
+                        None,
+                        res,
+                        None,
+                        format!(
+                            "CloudFormation ALB '{}' explicitly disables access_logs.s3.enabled",
+                            res.name
+                        ),
+                    );
+                }
+            }
+        }
     }
+
+    // --- MAPLE-IAC-010: CloudTrail & audit logging explicitly disabled ---
+    check_audit_logging_disabled(res, findings);
 }
 
 fn eval_azure_arm_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
     let kind_lower = res.kind.to_ascii_lowercase();
 
-    // --- MAPLE-IAC-001: Open NSG rules ---
+    // --- MAPLE-IAC-001: Open NSG rules & SQL/DB firewall open to 0.0.0.0-255.255.255.255 ---
     if kind_lower.ends_with("/networksecuritygroups") {
         if let Some(rules) = get_prop(&res.properties, "securityRules").and_then(PropVal::as_list) {
             for rule in rules {
@@ -6772,6 +7583,7 @@ fn eval_azure_arm_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
     } else if kind_lower.ends_with("/securityrules") {
         check_azure_nsg_rule(res, &res.properties, findings);
     }
+    check_azure_db_firewall_open(res, &res.properties, findings);
 
     // --- MAPLE-IAC-006: Weak TLS / cleartext HTTP ---
     if let Some(bad) = find_deprecated_tls_in_props(&res.properties) {
@@ -6816,7 +7628,7 @@ fn eval_azure_arm_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
         && get_prop(&res.properties, "status")
             .and_then(PropVal::as_str)
             .is_some_and(|s| s.eq_ignore_ascii_case("disabled"));
-    if tde_disabled || has_disabled_arm_encryption(&res.properties) {
+    if tde_disabled || find_explicit_encryption_disabled(&res.properties, true).is_some() {
         push_finding(
             findings,
             "MAPLE-IAC-003",
@@ -6829,36 +7641,117 @@ fn eval_azure_arm_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
             ),
         );
     }
+
+    // --- MAPLE-IAC-010: Auditing / security alert / threat detection disabled ---
+    check_audit_logging_disabled(res, findings);
+
+    // --- MAPLE-IAC-012: Linux VM password auth enabled & networkAcls defaultAction Allow ---
+    if has_disable_password_auth_false(&res.properties) {
+        push_finding(
+            findings,
+            "MAPLE-IAC-012",
+            None,
+            res,
+            None,
+            format!(
+                "Azure ARM resource '{}' ({}) enables password authentication (disablePasswordAuthentication: false)",
+                res.name, res.kind
+            ),
+        );
+    }
+    for key in ["networkAcls", "networkRuleSet"] {
+        if let Some(acls) = get_prop(&res.properties, key).and_then(PropVal::as_map)
+            && get_prop(acls, "defaultAction")
+                .and_then(PropVal::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("allow"))
+        {
+            push_finding(
+                findings,
+                "MAPLE-IAC-012",
+                Some("CWE-284"),
+                res,
+                None,
+                format!(
+                    "Azure ARM resource '{}' ({}) sets {key}.defaultAction = Allow",
+                    res.name, res.kind
+                ),
+            );
+        }
+    }
 }
 
-fn has_disabled_arm_encryption(props: &[(String, PropVal)]) -> bool {
+fn find_explicit_encryption_disabled(
+    props: &[(String, PropVal)],
+    include_arm_infra: bool,
+) -> Option<String> {
     for (k, v) in props {
         let kc = canon_key(k);
-        if matches!(
+        if (matches!(
             kc.as_str(),
             "encrypted"
                 | "storageencrypted"
-                | "diskencryptionenabled"
-                | "infrastructureencryptionenabled"
                 | "atrestencryptionenabled"
-        ) && v.as_bool() == Some(false)
+                | "transitencryptionenabled"
+                | "sseenabled"
+                | "sqsmanagedsseenabled"
+                | "diskencryptionenabled"
+                | "encryptionenabled"
+                | "enableencryption"
+        ) || (include_arm_infra && kc == "infrastructureencryptionenabled"))
+            && v.as_bool() == Some(false)
         {
-            return true;
+            return Some(format!("{k}=false"));
+        }
+        if kc == "encryptiontype"
+            && v.as_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("none"))
+        {
+            return Some(format!("{k}=NONE"));
         }
         if kc == "tdestatus"
             && v.as_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case("disabled"))
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("disabled"))
         {
-            return true;
+            return Some(format!("{k}=Disabled"));
         }
-        if kc.contains("encryption")
-            && let Some(sub) = v.as_map()
+        if matches!(
+            kc.as_str(),
+            "nodetonodeencryption"
+                | "nodetonodeencryptionoptions"
+                | "encryptatrest"
+                | "encryptionatrestoptions"
+                | "encryptionatrest"
+                | "serversideencryption"
+                | "ssespecification"
+                | "encryption"
+                | "encryptionsettings"
+                | "encryptionconfiguration"
+                | "encryptionoptions"
+        ) && let Some(sub) = v.as_map()
             && map_contains_enabled_false(sub)
         {
-            return true;
+            return Some(format!("{k}.enabled=false"));
+        }
+        match v {
+            PropVal::Map(sub) => {
+                if let Some(found) = find_explicit_encryption_disabled(sub, include_arm_infra) {
+                    return Some(found);
+                }
+            }
+            PropVal::List(items) => {
+                for item in items {
+                    if let Some(sub) = item.as_map()
+                        && let Some(found) =
+                            find_explicit_encryption_disabled(sub, include_arm_infra)
+                    {
+                        return Some(found);
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    false
+    None
 }
 
 fn map_contains_enabled_false(map: &[(String, PropVal)]) -> bool {
@@ -6873,6 +7766,625 @@ fn map_contains_enabled_false(map: &[(String, PropVal)]) -> bool {
         }
     }
     false
+}
+
+fn check_audit_logging_disabled(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
+    let kind = res.kind.as_str();
+    let kind_lower = kind.to_ascii_lowercase();
+
+    // 1. AWS CloudTrail explicitly disabled controls (Terraform & CloudFormation)
+    if kind == "aws_cloudtrail" || kind == "AWS::CloudTrail::Trail" {
+        for (prop_key, label) in [
+            ("enable_log_file_validation", "log file validation"),
+            ("is_multi_region_trail", "multi-region trail capture"),
+            ("include_global_service_events", "global service events"),
+            ("is_logging", "trail logging"),
+        ] {
+            if get_prop(&res.properties, prop_key).and_then(PropVal::as_bool) == Some(false) {
+                push_finding(
+                    findings,
+                    "MAPLE-IAC-010",
+                    None,
+                    res,
+                    None,
+                    format!(
+                        "CloudTrail '{}' ({kind}) explicitly disables {label} ({prop_key} = false)",
+                        res.name
+                    ),
+                );
+            }
+        }
+    }
+
+    // 2. Azure auditing / security alert / threat detection resources with state = "Disabled"
+    if kind_lower.contains("auditing_policy")
+        || kind_lower.contains("auditingsettings")
+        || kind_lower.contains("security_alert_policy")
+        || kind_lower.contains("securityalertpolicies")
+        || kind_lower.contains("threat_detection_policy")
+        || kind_lower.contains("threatdetectionpolicies")
+    {
+        let disabled_state = get_prop(&res.properties, "state")
+            .and_then(PropVal::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("disabled"));
+        let disabled_bool =
+            get_prop(&res.properties, "enabled").and_then(PropVal::as_bool) == Some(false);
+        if disabled_state || disabled_bool {
+            push_finding(
+                findings,
+                "MAPLE-IAC-010",
+                None,
+                res,
+                None,
+                format!(
+                    "Audit/security alert policy '{}' ({kind}) is explicitly disabled",
+                    res.name
+                ),
+            );
+        }
+    }
+
+    // 3. Postgres configuration resource explicitly setting `log_connections = "off"`
+    if (kind_lower.contains("postgresql") && kind_lower.contains("configuration"))
+        && get_prop(&res.properties, "name")
+            .and_then(PropVal::as_str)
+            .is_some_and(|n| n.trim().eq_ignore_ascii_case("log_connections"))
+        && get_prop(&res.properties, "value").is_some_and(is_falsy_or_off_val)
+    {
+        push_finding(
+            findings,
+            "MAPLE-IAC-010",
+            None,
+            res,
+            None,
+            format!(
+                "PostgreSQL configuration '{}' explicitly disables log_connections",
+                res.name
+            ),
+        );
+    }
+
+    // 4. General explicit logging / auditing disabled properties (recursive)
+    let mut reasons = Vec::new();
+    collect_disabled_logging_reasons(&res.properties, &mut reasons);
+    for reason in reasons {
+        push_finding(
+            findings,
+            "MAPLE-IAC-010",
+            None,
+            res,
+            None,
+            format!(
+                "Resource '{}' ({kind}) explicitly disables logging/auditing ({reason})",
+                res.name
+            ),
+        );
+    }
+}
+
+fn is_falsy_or_off_val(v: &PropVal) -> bool {
+    v.as_bool() == Some(false)
+        || v.as_i64() == Some(0)
+        || v.as_str().is_some_and(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "off" | "false" | "0" | "disabled" | "no"
+            )
+        })
+}
+
+fn is_truthy_str_or_bool(v: &PropVal) -> bool {
+    v.as_bool() == Some(true)
+        || v.as_i64() == Some(1)
+        || v.as_str()
+            .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+}
+
+fn collect_disabled_logging_reasons(props: &[(String, PropVal)], out: &mut Vec<String>) {
+    for (k, v) in props {
+        let kc = canon_key(k);
+        if matches!(kc.as_str(), "loggingenabled" | "enablelogging") && v.as_bool() == Some(false) {
+            out.push(format!("{k}=false"));
+            continue;
+        }
+        if kc == "logginglevel"
+            && v.as_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("off"))
+        {
+            out.push(format!("{k}=OFF"));
+            continue;
+        }
+        if kc == "logconnections" && is_falsy_or_off_val(v) {
+            out.push(format!("{k}=off"));
+            continue;
+        }
+        if kc == "accesslogs"
+            && let Some(sub) = v.as_map()
+            && get_prop(sub, "enabled").and_then(PropVal::as_bool) == Some(false)
+        {
+            out.push("access_logs.enabled=false".to_string());
+            continue;
+        }
+        if kc == "logging"
+            && let Some(sub) = v.as_map()
+            && (get_prop(sub, "enable").and_then(PropVal::as_bool) == Some(false)
+                || get_prop(sub, "enabled").and_then(PropVal::as_bool) == Some(false))
+        {
+            out.push("logging.enabled=false".to_string());
+            continue;
+        }
+        if kc == "logpublishingoptions" {
+            if let Some(sub) = v.as_map() {
+                if get_prop(sub, "enabled").and_then(PropVal::as_bool) == Some(false) {
+                    out.push("log_publishing_options.enabled=false".to_string());
+                } else {
+                    for (sub_k, sub_v) in sub {
+                        if let Some(opt_map) = sub_v.as_map()
+                            && get_prop(opt_map, "enabled").and_then(PropVal::as_bool)
+                                == Some(false)
+                        {
+                            out.push(format!("LogPublishingOptions.{sub_k}.Enabled=false"));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if matches!(
+            kc.as_str(),
+            "threatdetectionpolicy" | "auditingsettings" | "securityalertpolicies"
+        ) && let Some(sub) = v.as_map()
+            && get_prop(sub, "state")
+                .and_then(PropVal::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("disabled"))
+        {
+            out.push(format!("{k}.state=Disabled"));
+            continue;
+        }
+        if matches!(kc.as_str(), "parameter" | "databaseflags")
+            && let Some(sub) = v.as_map()
+            && get_prop(sub, "name")
+                .and_then(PropVal::as_str)
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case("log_connections"))
+            && get_prop(sub, "value").is_some_and(is_falsy_or_off_val)
+        {
+            out.push("log_connections=off".to_string());
+            continue;
+        }
+        match v {
+            PropVal::Map(sub) => collect_disabled_logging_reasons(sub, out),
+            PropVal::List(items) => {
+                for item in items {
+                    if let Some(sub) = item.as_map() {
+                        if matches!(kc.as_str(), "parameters" | "databaseflags")
+                            && get_prop(sub, "name")
+                                .and_then(PropVal::as_str)
+                                .is_some_and(|n| n.trim().eq_ignore_ascii_case("log_connections"))
+                            && get_prop(sub, "value").is_some_and(is_falsy_or_off_val)
+                        {
+                            out.push("log_connections=off".to_string());
+                        } else {
+                            collect_disabled_logging_reasons(sub, out);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_nacl_ingress_rule(
+    res: &ResourceNode,
+    rule: &[(String, PropVal)],
+    is_inline_ingress: bool,
+    findings: &mut Vec<IacFinding>,
+) {
+    if !is_inline_ingress && get_prop(rule, "egress").and_then(PropVal::as_bool) == Some(true) {
+        return;
+    }
+    let action_allow = get_prop(rule, "rule_action")
+        .or_else(|| get_prop(rule, "action"))
+        .and_then(PropVal::as_str)
+        .is_some_and(|a| a.trim().eq_ignore_ascii_case("allow"));
+    if !action_allow {
+        return;
+    }
+    let has_open_cidr = [
+        "cidr_block",
+        "ipv6_cidr_block",
+        "CidrBlock",
+        "Ipv6CidrBlock",
+    ]
+    .iter()
+    .any(|k| {
+        get_prop(rule, k).is_some_and(|v| {
+            let s = v.to_summary_string();
+            s.contains("0.0.0.0/0") || s.contains("::/0")
+        })
+    });
+    if !has_open_cidr {
+        return;
+    }
+
+    let proto_owned = get_prop(rule, "protocol")
+        .map(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let proto = proto_owned.trim();
+    let Some(active_ports) = sensitive_ports_for_protocol(proto) else {
+        return;
+    };
+
+    let (from_port, to_port) =
+        if let Some(pr) = get_prop(rule, "PortRange").and_then(PropVal::as_map) {
+            (
+                get_prop(pr, "From").and_then(PropVal::as_i64),
+                get_prop(pr, "To").and_then(PropVal::as_i64),
+            )
+        } else {
+            (
+                get_prop(rule, "from_port").and_then(PropVal::as_i64),
+                get_prop(rule, "to_port").and_then(PropVal::as_i64),
+            )
+        };
+
+    let all_ports = proto == "-1"
+        || proto.eq_ignore_ascii_case("all")
+        || from_port == Some(-1)
+        || to_port == Some(-1)
+        || (from_port.is_none() && to_port.is_none())
+        || (from_port == Some(0) && (to_port == Some(0) || to_port == Some(65535)));
+
+    let covers_sensitive = match (from_port, to_port) {
+        (Some(f), Some(t)) => active_ports.iter().any(|&p| f <= p && p <= t),
+        (Some(f), None) => active_ports.contains(&f),
+        _ => false,
+    };
+
+    if all_ports || covers_sensitive {
+        push_finding(
+            findings,
+            "MAPLE-IAC-001",
+            None,
+            res,
+            None,
+            format!(
+                "Network ACL '{}' allows 0.0.0.0/0 or ::/0 ingress on sensitive/all ports",
+                res.name
+            ),
+        );
+    }
+}
+
+fn check_azure_db_firewall_open(
+    res: &ResourceNode,
+    props: &[(String, PropVal)],
+    findings: &mut Vec<IacFinding>,
+) {
+    let start_ip = get_prop(props, "start_ip_address")
+        .and_then(PropVal::as_str)
+        .map(str::trim);
+    let end_ip = get_prop(props, "end_ip_address")
+        .and_then(PropVal::as_str)
+        .map(str::trim);
+    // Explicitly requires 0.0.0.0 .. 255.255.255.255 (excludes 0.0.0.0 .. 0.0.0.0 "Allow Azure Services").
+    if start_ip == Some("0.0.0.0") && end_ip == Some("255.255.255.255") {
+        push_finding(
+            findings,
+            "MAPLE-IAC-001",
+            None,
+            res,
+            None,
+            format!(
+                "Azure database firewall rule '{}' opens entire internet range (0.0.0.0-255.255.255.255)",
+                res.name
+            ),
+        );
+    }
+}
+
+fn has_disable_password_auth_false(props: &[(String, PropVal)]) -> bool {
+    for (k, v) in props {
+        if canon_key(k) == "disablepasswordauthentication" && v.as_bool() == Some(false) {
+            return true;
+        }
+        match v {
+            PropVal::Map(sub) if has_disable_password_auth_false(sub) => return true,
+            PropVal::List(items)
+                if items
+                    .iter()
+                    .any(|i| i.as_map().is_some_and(has_disable_password_auth_false)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn check_gcp_gke_cluster(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
+    if get_prop(&res.properties, "enable_legacy_abac").and_then(PropVal::as_bool) == Some(true) {
+        push_finding(
+            findings,
+            "MAPLE-IAC-005",
+            Some("CWE-284"),
+            res,
+            None,
+            format!(
+                "GCP GKE cluster '{}' enables legacy ABAC (enable_legacy_abac = true)",
+                res.name
+            ),
+        );
+    }
+    if get_prop(&res.properties, "enable_kubernetes_alpha").and_then(PropVal::as_bool) == Some(true)
+    {
+        push_finding(
+            findings,
+            "MAPLE-IAC-012",
+            Some("CWE-284"),
+            res,
+            None,
+            format!(
+                "GCP GKE cluster '{}' enables alpha Kubernetes features (enable_kubernetes_alpha = true)",
+                res.name
+            ),
+        );
+    }
+    if get_prop(&res.properties, "enable_shielded_nodes").and_then(PropVal::as_bool) == Some(false)
+    {
+        push_finding(
+            findings,
+            "MAPLE-IAC-012",
+            Some("CWE-284"),
+            res,
+            None,
+            format!(
+                "GCP GKE cluster '{}' disables Shielded GKE Nodes (enable_shielded_nodes = false)",
+                res.name
+            ),
+        );
+    }
+    let issue_client_cert = get_prop(&res.properties, "issue_client_certificate")
+        .and_then(PropVal::as_bool)
+        == Some(true)
+        || get_prop(&res.properties, "master_auth")
+            .and_then(PropVal::as_map)
+            .and_then(|ma| {
+                get_prop(ma, "client_certificate_config")
+                    .and_then(PropVal::as_map)
+                    .and_then(|cc| get_prop(cc, "issue_client_certificate"))
+                    .or_else(|| get_prop(ma, "issue_client_certificate"))
+            })
+            .and_then(PropVal::as_bool)
+            == Some(true);
+    if issue_client_cert {
+        push_finding(
+            findings,
+            "MAPLE-IAC-012",
+            Some("CWE-284"),
+            res,
+            None,
+            format!(
+                "GCP GKE cluster '{}' enables client certificate authentication (issue_client_certificate = true)",
+                res.name
+            ),
+        );
+    }
+}
+
+fn check_gcp_compute_hardening(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
+    let mut check_kv = |k: &str, v: &PropVal| {
+        let kc = canon_key(k);
+        if kc == "serialportenable" && is_truthy_str_or_bool(v) {
+            push_finding(
+                findings,
+                "MAPLE-IAC-012",
+                Some("CWE-284"),
+                res,
+                None,
+                format!(
+                    "GCP Compute resource '{}' enables serial port access (serial-port-enable)",
+                    res.name
+                ),
+            );
+        } else if kc == "blockprojectsshkeys" && is_falsy_or_off_val(v) {
+            push_finding(
+                findings,
+                "MAPLE-IAC-012",
+                Some("CWE-284"),
+                res,
+                None,
+                format!(
+                    "GCP Compute resource '{}' disables block-project-ssh-keys",
+                    res.name
+                ),
+            );
+        } else if kc == "enableoslogin" && is_falsy_or_off_val(v) {
+            push_finding(
+                findings,
+                "MAPLE-IAC-012",
+                Some("CWE-284"),
+                res,
+                None,
+                format!(
+                    "GCP Compute resource '{}' explicitly disables OS Login (enable-oslogin = false)",
+                    res.name
+                ),
+            );
+        }
+    };
+
+    for (k, v) in &res.properties {
+        check_kv(k, v);
+    }
+    if let Some(meta) = get_prop(&res.properties, "metadata").and_then(PropVal::as_map) {
+        for (k, v) in meta {
+            check_kv(k, v);
+        }
+    }
+    if res.kind == "google_compute_project_metadata_item"
+        && let Some(k) = get_prop(&res.properties, "key").and_then(PropVal::as_str)
+        && let Some(v) = get_prop(&res.properties, "value")
+    {
+        check_kv(k, v);
+    }
+}
+
+fn eval_github_actions_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
+    if let Some(run_script) = get_prop(&res.properties, "run").and_then(PropVal::as_str)
+        && let Some(expr) = find_gha_untrusted_expression(run_script)
+    {
+        push_finding(
+            findings,
+            "MAPLE-IAC-011",
+            None,
+            res,
+            None,
+            format!(
+                "GitHub Actions step '{}' directly interpolates untrusted expression '${{{{ {expr} }}}}' inside run:",
+                res.name
+            ),
+        );
+    }
+    let uses_github_script = get_prop(&res.properties, "uses")
+        .and_then(PropVal::as_str)
+        .is_some_and(|u| u.to_ascii_lowercase().contains("github-script"));
+    if uses_github_script
+        && let Some(with_map) = get_prop(&res.properties, "with").and_then(PropVal::as_map)
+        && let Some(script) = get_prop(with_map, "script").and_then(PropVal::as_str)
+        && let Some(expr) = find_gha_untrusted_expression(script)
+    {
+        push_finding(
+            findings,
+            "MAPLE-IAC-011",
+            None,
+            res,
+            None,
+            format!(
+                "GitHub Actions github-script step '{}' directly interpolates untrusted expression '${{{{ {expr} }}}}'",
+                res.name
+            ),
+        );
+    }
+}
+
+fn find_gha_untrusted_expression(script: &str) -> Option<String> {
+    let mut offset = 0;
+    while let Some(start_rel) = script[offset..].find("${{") {
+        let start = offset + start_rel + 3;
+        let Some(end_rel) = script[start..].find("}}") else {
+            break;
+        };
+        let expr = script[start..start + end_rel].trim();
+        let lower = expr.to_ascii_lowercase();
+        if is_untrusted_gha_expr(&lower) {
+            return Some(expr.to_string());
+        }
+        offset = start + end_rel + 2;
+    }
+    None
+}
+
+fn is_untrusted_gha_expr(expr_lower: &str) -> bool {
+    // Tokenize expression into dotted identifier paths (stripping spaces/operators/parens).
+    for token in expr_lower.split(|c: char| {
+        !(c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' || c == '[' || c == ']')
+    }) {
+        let t = token.trim_matches('.');
+        if t.is_empty() {
+            continue;
+        }
+        if t == "github.head_ref" {
+            return true;
+        }
+        for prefix in [
+            "github.event.issue.",
+            "github.event.pull_request.",
+            "github.event.comment.",
+            "github.event.review.",
+            "github.event.discussion.",
+            "github.event.head_commit.",
+            "github.event.commits",
+            "github.event.pages",
+        ] {
+            if t.starts_with(prefix) {
+                // Exclude inherently safe numeric/boolean/hex-hash leaf properties.
+                let last_seg = t.rsplit('.').next().unwrap_or("");
+                let is_safe_leaf = matches!(
+                    last_seg,
+                    "number"
+                        | "id"
+                        | "node_id"
+                        | "state"
+                        | "draft"
+                        | "merged"
+                        | "locked"
+                        | "sha"
+                        | "merge_commit_sha"
+                        | "commit_id"
+                        | "tree_id"
+                        | "distinct"
+                        | "comments"
+                        | "commits"
+                        | "additions"
+                        | "deletions"
+                        | "changed_files"
+                        | "created_at"
+                        | "updated_at"
+                        | "closed_at"
+                        | "merged_at"
+                        | "submitted_at"
+                        | "timestamp"
+                        | "action"
+                );
+                if !is_safe_leaf {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn compose_host_port_is_privileged(spec: &PropVal) -> Option<u16> {
+    match spec {
+        PropVal::Str(s) | PropVal::Ident(s) => {
+            // Strip trailing `/tcp` or `/udp`
+            let no_proto = s.trim().split('/').next().unwrap_or("").trim();
+            // Only explicit host:container mappings bind a fixed host port.
+            let parts: Vec<&str> = no_proto.split(':').collect();
+            let host_port_part = match parts.len() {
+                2 => parts[0].trim(),
+                3 => parts[1].trim(),
+                _ => return None,
+            };
+            if host_port_part.is_empty() {
+                return None;
+            }
+            let first = host_port_part.split('-').next().unwrap_or("").trim();
+            let p = first.parse::<u16>().ok()?;
+            if (1..1024).contains(&p) {
+                Some(p)
+            } else {
+                None
+            }
+        }
+        PropVal::Map(m) => {
+            let p = get_prop(m, "published").and_then(PropVal::as_i64)?;
+            if (1..1024).contains(&p) {
+                Some(p as u16)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 fn eval_docker_compose_resource(res: &ResourceNode, findings: &mut Vec<IacFinding>) {
@@ -6945,6 +8457,23 @@ fn eval_docker_compose_resource(res: &ResourceNode, findings: &mut Vec<IacFindin
                     None,
                     format!(
                         "Docker Compose service '{}' mounts sensitive host path '{host_src}'",
+                        res.name
+                    ),
+                );
+            }
+        }
+    }
+    if let Some(ports) = get_prop(&res.properties, "ports").and_then(PropVal::as_list) {
+        for port_spec in ports {
+            if let Some(host_port) = compose_host_port_is_privileged(port_spec) {
+                push_finding(
+                    findings,
+                    "MAPLE-IAC-012",
+                    Some("CWE-284"),
+                    res,
+                    None,
+                    format!(
+                        "Docker Compose service '{}' binds privileged host port {host_port} (< 1024)",
                         res.name
                     ),
                 );
@@ -7216,19 +8745,19 @@ fn check_iac_ingress_rule(
         .and_then(PropVal::as_str)
         .unwrap_or("");
 
+    let Some(active_ports) = sensitive_ports_for_protocol(proto) else {
+        return;
+    };
+
     let all_ports = proto == "-1"
         || proto.eq_ignore_ascii_case("all")
         || from_port == Some(-1)
         || to_port == Some(-1)
         || (from_port == Some(0) && (to_port == Some(0) || to_port == Some(65535)));
 
-    let sensitive_ports: &[i64] = &[
-        20, 21, 22, 23, 135, 137, 138, 139, 445, 1433, 1434, 1521, 2375, 2376, 3306, 3389, 5432,
-        5601, 5900, 5984, 6379, 6443, 9200, 9300, 11211, 27017,
-    ];
     let covers_sensitive = match (from_port, to_port) {
-        (Some(f), Some(t)) => sensitive_ports.iter().any(|&p| f <= p && p <= t),
-        (Some(f), None) => sensitive_ports.contains(&f),
+        (Some(f), Some(t)) => active_ports.iter().any(|&p| f <= p && p <= t),
+        (Some(f), None) => active_ports.contains(&f),
         _ => false,
     };
 
@@ -7338,7 +8867,7 @@ fn check_iam_statement_map(
         push_finding(
             findings,
             "MAPLE-IAC-005",
-            None,
+            Some("CWE-284"),
             res,
             None,
             format!(
@@ -7361,6 +8890,51 @@ fn check_iam_statement_map(
     }
 }
 
+fn check_ec2_imdsv1(
+    res: &ResourceNode,
+    props: &[(String, PropVal)],
+    findings: &mut Vec<IacFinding>,
+) {
+    let mut check_meta_map = |m: &[(String, PropVal)]| {
+        if get_prop(m, "http_endpoint")
+            .and_then(PropVal::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("disabled"))
+        {
+            return;
+        }
+        if get_prop(m, "http_tokens")
+            .and_then(PropVal::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("optional"))
+        {
+            push_finding(
+                findings,
+                "MAPLE-IAC-012",
+                Some("CWE-284"),
+                res,
+                None,
+                format!(
+                    "EC2 resource '{}' ({}) allows IMDSv1 (http_tokens = optional)",
+                    res.name, res.kind
+                ),
+            );
+        }
+    };
+
+    for mo in get_all_props(props, "metadata_options") {
+        match mo {
+            PropVal::Map(m) => check_meta_map(m),
+            PropVal::List(items) => {
+                for item in items {
+                    if let Some(m) = item.as_map() {
+                        check_meta_map(m);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn is_wildcard_principal(val: Option<&PropVal>) -> bool {
     let Some(v) = val else {
         return false;
@@ -7378,8 +8952,10 @@ fn is_wildcard_principal(val: Option<&PropVal>) -> bool {
             }
             entries.iter().any(|(k, sub)| {
                 let kc = canon_key(k);
-                (kc == "aws" || kc == "identifiers" || kc == "principal")
-                    && is_wildcard_principal(Some(sub))
+                matches!(
+                    kc.as_str(),
+                    "aws" | "identifiers" | "principal" | "federated" | "canonicaluser"
+                ) && is_wildcard_principal(Some(sub))
             })
         }
         _ => false,

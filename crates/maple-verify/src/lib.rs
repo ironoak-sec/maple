@@ -4,12 +4,14 @@
 #![forbid(unsafe_code)]
 
 pub mod iac;
+pub mod polyglot_static;
 pub mod secondary;
 
 pub use iac::{
     IacFinding, IacRuleMeta, MutationCall, PropVal, ResourceGraph, ResourceNode, Severity,
     all_iac_rules, analyze_iac_file, evaluate_resource_graph, lower_to_resource_graph,
 };
+pub use polyglot_static::{all_polyglot_static_rules, analyze_polyglot_static_file};
 pub use secondary::{
     SinkVerdict, TAINT_SENTINEL, default_required_charset_for_rule, format_witness_chars,
     verify_bash_sink, verify_html_sink, verify_sql_sink,
