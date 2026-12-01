@@ -7,11 +7,33 @@
 //! concrete syntax tree to classify the exact syntactic injection context.
 
 use std::cell::RefCell;
+use std::fmt::Write as _;
 
 use ironoak::{Language, NodeRef, Parser, Tree};
+use maple_abi::MapleCharSet128;
 
 /// Sentinel token substituted into reconstructed sink templates at tainted positions.
 pub const TAINT_SENTINEL: &str = "__MAPLE_TAINT__";
+
+// Exact grammar-slot metacharacter masks derived from Ironoak CST contexts.
+const SQL_SINGLE_QUOTED_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"'\\");
+const SQL_DOUBLE_QUOTED_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"\"\\");
+const SQL_UNQUOTED_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b" \t\n\r;'\"()-/*=");
+
+const HTML_PLAIN_TEXT_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"<");
+const HTML_DOUBLE_QUOTED_ATTR_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"\"");
+const HTML_SINGLE_QUOTED_ATTR_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"'");
+const HTML_UNQUOTED_ATTR_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b" \t\n\r>/");
+const HTML_TAG_HEADER_CHARSET: MapleCharSet128 =
+    MapleCharSet128::alpha().union(MapleCharSet128::from_bytes(b" \t\n\r>/="));
+const HTML_SCRIPT_STYLE_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"'\"\\<\n\r;()=");
+const HTML_EVENT_ATTR_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"();='\"\\");
+const HTML_URL_ATTR_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b":'\"<>");
+
+const BASH_SINGLE_QUOTED_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"'");
+const BASH_DOUBLE_QUOTED_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"\"$`\\");
+const BASH_UNQUOTED_CHARSET: MapleCharSet128 =
+    MapleCharSet128::from_bytes(b";|&$()`<> \t\n\r'\"\\");
 
 /// Syntactic verdict returned by secondary sink verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +46,9 @@ pub enum SinkVerdict {
         /// does NOT neutralize injection in this context (e.g., `<script>`/`<style>`
         /// bodies, `on*` event handlers, or `href`/`src`/`action` URL attributes).
         bypasses_html_escape: bool,
+        /// Exact 128-bit ASCII metacharacter set required to break out of or
+        /// inject into this syntactic grammar slot.
+        required_charset: MapleCharSet128,
     },
     /// Tainted data is absent or confined to a syntactically inert position.
     Safe {
@@ -32,6 +57,91 @@ pub enum SinkVerdict {
     },
     /// The template could not be classified with confidence.
     Unknown,
+}
+
+impl SinkVerdict {
+    /// Returns the required breakout/injection metacharacter set if the verdict is [`SinkVerdict::Injectable`].
+    #[inline]
+    pub const fn required_charset(&self) -> Option<MapleCharSet128> {
+        match self {
+            Self::Injectable {
+                required_charset, ..
+            } => Some(*required_charset),
+            Self::Safe { .. } | Self::Unknown => None,
+        }
+    }
+}
+
+/// Formats up to 8 witness metacharacters from `cs` in deterministic ascending
+/// ASCII order (e.g., `['\'', '\\']` or `[' ', '>']`), escaping control and
+/// quote characters (`\0`, `\t`, `\n`, `\r`, `'`, `\`).
+pub fn format_witness_chars(cs: MapleCharSet128) -> String {
+    let mut out = String::from("[");
+    let mut count = 0usize;
+    for b in 0u8..128u8 {
+        if !cs.contains_byte(b) {
+            continue;
+        }
+        if count > 0 {
+            out.push_str(", ");
+        }
+        match b {
+            b'\0' => out.push_str(r"'\0'"),
+            b'\t' => out.push_str(r"'\t'"),
+            b'\n' => out.push_str(r"'\n'"),
+            b'\r' => out.push_str(r"'\r'"),
+            b'\'' => out.push_str(r"'\''"),
+            b'\\' => out.push_str(r"'\\'"),
+            0x20..=0x7E => {
+                out.push('\'');
+                out.push(b as char);
+                out.push('\'');
+            }
+            _ => {
+                let _ = write!(out, r"'\x{b:02x}'");
+            }
+        }
+        count += 1;
+        if count == 8 {
+            break;
+        }
+    }
+    out.push(']');
+    out
+}
+
+/// Returns the default required metacharacter set for a built-in SAST `rule_id`
+/// when no secondary sink template was captured for CST grammar-slot refinement.
+///
+/// Returns `None` for rules whose exploitability is not purely metacharacter-gated
+/// (e.g., SSRF internal hostnames, binary deserialization, dynamic code eval,
+/// trust-boundary violations, or direct cryptographic/configuration checks).
+pub const fn default_required_charset_for_rule(rule_id: u32) -> Option<MapleCharSet128> {
+    match rule_id {
+        // 1: SQL Injection (covers quoted and unquoted slots)
+        1 => Some(SQL_UNQUOTED_CHARSET.with_byte(b'\\')),
+        // 2: OS Command Injection
+        2 => Some(BASH_UNQUOTED_CHARSET),
+        // 3: Cross-Site Scripting (default HTML text/attribute metacharacters)
+        3 => Some(MapleCharSet128::from_bytes(b"<>\"'")),
+        // 4: Path Traversal
+        4 => Some(MapleCharSet128::from_bytes(b"/\\.")),
+        // 7: XML External Entity (XXE) Injection
+        7 => Some(MapleCharSet128::from_bytes(b"<>\"'&")),
+        // 8: LDAP Injection
+        8 => Some(MapleCharSet128::from_bytes(b"*()\\\0")),
+        // 9: XPath Injection
+        9 => Some(MapleCharSet128::from_bytes(b"'\"[]/")),
+        // 11: Open Redirect
+        11 => Some(MapleCharSet128::from_bytes(b":/\\@")),
+        // 12: HTTP Header / CRLF Injection
+        12 => Some(MapleCharSet128::from_bytes(b"\r\n")),
+        // 13: Log Injection
+        13 => Some(MapleCharSet128::from_bytes(b"\r\n")),
+        // 14: Server-Side Template Injection (SSTI)
+        14 => Some(MapleCharSet128::from_bytes(b"{}$%<")),
+        _ => None,
+    }
 }
 
 thread_local! {
@@ -135,36 +245,43 @@ pub fn verify_sql_sink(template: &str) -> SinkVerdict {
     };
     let root = tree.root();
 
-    let mut saw_comment = false;
-    let mut saw_unknown = false;
+    let mut best_verdict: Option<SinkVerdict> = None;
 
     for (start, _end) in ranges {
-        if let Some(leaf) = find_leaf_at_byte(root, start) {
-            let verdict = classify_sql_leaf(leaf, template);
-            match verdict {
-                SinkVerdict::Injectable { .. } => return verdict,
-                SinkVerdict::Safe { .. } => saw_comment = true,
-                SinkVerdict::Unknown => saw_unknown = true,
-            }
+        let verdict = if let Some(leaf) = find_leaf_at_byte(root, start) {
+            classify_sql_leaf(leaf, template)
         } else if is_in_sql_comment(template, start) {
-            saw_comment = true;
+            SinkVerdict::Safe {
+                reason: "tainted value appears only inside SQL comment".to_string(),
+            }
         } else if contains_sql_statement_keyword(template) {
-            return SinkVerdict::Injectable {
-                context: "SQL statement fragment".to_string(),
-                bypasses_html_escape: false,
+            let (context, required_charset) = match sql_quote_context_at(template, start) {
+                Some(b'\'') => (
+                    "unparameterized SQL string literal",
+                    SQL_SINGLE_QUOTED_CHARSET,
+                ),
+                Some(b'"') => (
+                    "unparameterized SQL double-quoted literal/identifier",
+                    SQL_DOUBLE_QUOTED_CHARSET,
+                ),
+                _ => ("SQL statement fragment", SQL_UNQUOTED_CHARSET),
             };
+            SinkVerdict::Injectable {
+                context: context.to_string(),
+                bypasses_html_escape: false,
+                required_charset,
+            }
         } else {
-            saw_unknown = true;
-        }
+            SinkVerdict::Unknown
+        };
+
+        best_verdict = Some(match best_verdict {
+            None => verdict,
+            Some(prev) => merge_verdicts(prev, verdict),
+        });
     }
 
-    if saw_comment && !saw_unknown {
-        SinkVerdict::Safe {
-            reason: "tainted value appears only inside SQL comment".to_string(),
-        }
-    } else {
-        SinkVerdict::Unknown
-    }
+    best_verdict.unwrap_or(SinkVerdict::Unknown)
 }
 
 fn classify_sql_leaf(leaf: NodeRef<'_, '_>, template: &str) -> SinkVerdict {
@@ -181,16 +298,25 @@ fn classify_sql_leaf(leaf: NodeRef<'_, '_>, template: &str) -> SinkVerdict {
         };
     }
 
-    // Detect unparameterized SQL string literal (e.g., `'__MAPLE_TAINT__'` or `'%__MAPLE_TAINT__%'`)
-    let in_string = leaf_kind.contains("string")
-        || ancestors.iter().any(|k| k.contains("string"))
-        || ((leaf_text.starts_with('\'') && leaf_text.ends_with('\''))
-            || (leaf_text.starts_with('"') && leaf_text.ends_with('"')));
+    // Detect double-quoted SQL literal or quoted identifier (`"...__MAPLE_TAINT__..."`).
+    if leaf_text.starts_with('"') && leaf_text.ends_with('"') && leaf_text.len() >= 2 {
+        return SinkVerdict::Injectable {
+            context: "unparameterized SQL double-quoted literal/identifier".to_string(),
+            bypasses_html_escape: false,
+            required_charset: SQL_DOUBLE_QUOTED_CHARSET,
+        };
+    }
 
-    if in_string {
+    // Detect single-quoted SQL string literal (e.g., `'__MAPLE_TAINT__'` or `'%__MAPLE_TAINT__%'`).
+    let in_single_string = leaf_kind.contains("string")
+        || ancestors.iter().any(|k| k.contains("string"))
+        || (leaf_text.starts_with('\'') && leaf_text.ends_with('\'') && leaf_text.len() >= 2);
+
+    if in_single_string {
         return SinkVerdict::Injectable {
             context: "unparameterized SQL string literal".to_string(),
             bypasses_html_escape: false,
+            required_charset: SQL_SINGLE_QUOTED_CHARSET,
         };
     }
 
@@ -229,6 +355,7 @@ fn classify_sql_leaf(leaf: NodeRef<'_, '_>, template: &str) -> SinkVerdict {
             return SinkVerdict::Injectable {
                 context: ctx.to_string(),
                 bypasses_html_escape: false,
+                required_charset: SQL_UNQUOTED_CHARSET,
             };
         }
     }
@@ -241,10 +368,57 @@ fn classify_sql_leaf(leaf: NodeRef<'_, '_>, template: &str) -> SinkVerdict {
         return SinkVerdict::Injectable {
             context: format!("SQL expression ({leaf_kind})"),
             bypasses_html_escape: false,
+            required_charset: SQL_UNQUOTED_CHARSET,
         };
     }
 
     SinkVerdict::Unknown
+}
+
+/// Returns `Some(b'\'')` or `Some(b'"')` when `byte_pos` sits inside an active
+/// SQL single- or double-quoted literal, ignoring comments.
+fn sql_quote_context_at(src: &str, byte_pos: usize) -> Option<u8> {
+    let b = src.as_bytes();
+    let len = b.len();
+    let mut i = 0;
+    while i < len && i <= byte_pos {
+        match b[i] {
+            b'\'' | b'"' => {
+                let q = b[i];
+                let start = i;
+                i += 1;
+                while i < len {
+                    if b[i] == q {
+                        if i + 1 < len && b[i + 1] == q {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                if byte_pos > start && byte_pos < i {
+                    return Some(q);
+                }
+            }
+            b'-' if i + 1 < len && b[i + 1] == b'-' => {
+                i += 2;
+                while i < len && b[i] != b'\n' && b[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && b[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < len && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = if i + 1 < len { i + 2 } else { len };
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// Checks whether `byte_pos` lies inside a SQL `--` line comment or `/* ... */`
@@ -407,7 +581,42 @@ fn merge_verdicts(a: SinkVerdict, b: SinkVerdict) -> SinkVerdict {
             SinkVerdict::Safe { .. } => 0,
         }
     }
-    if rank(&b) > rank(&a) { b } else { a }
+    match (a, b) {
+        (
+            SinkVerdict::Injectable {
+                context: ctx_a,
+                bypasses_html_escape: bypass_a,
+                required_charset: cs_a,
+            },
+            SinkVerdict::Injectable {
+                context: ctx_b,
+                bypasses_html_escape: bypass_b,
+                required_charset: cs_b,
+            },
+        ) => {
+            let combined_cs = cs_a.union(cs_b);
+            if bypass_b && !bypass_a {
+                SinkVerdict::Injectable {
+                    context: ctx_b,
+                    bypasses_html_escape: true,
+                    required_charset: combined_cs,
+                }
+            } else {
+                SinkVerdict::Injectable {
+                    context: ctx_a,
+                    bypasses_html_escape: bypass_a || bypass_b,
+                    required_charset: combined_cs,
+                }
+            }
+        }
+        (a, b) => {
+            if rank(&b) > rank(&a) {
+                b
+            } else {
+                a
+            }
+        }
+    }
 }
 
 fn classify_html_leaf(node: NodeRef<'_, '_>, html_escaped: bool) -> SinkVerdict {
@@ -437,19 +646,28 @@ fn classify_html_leaf(node: NodeRef<'_, '_>, html_escaped: bool) -> SinkVerdict 
             return SinkVerdict::Injectable {
                 context: "HTML attribute name".to_string(),
                 bypasses_html_escape: true,
+                required_charset: HTML_TAG_HEADER_CHARSET,
             };
         }
 
-        if is_dangerous_html_attribute(&attr_name) {
+        let is_double_quoted =
+            attr_val.starts_with('"') && attr_val.ends_with('"') && attr_val.len() >= 2;
+        let is_single_quoted =
+            attr_val.starts_with('\'') && attr_val.ends_with('\'') && attr_val.len() >= 2;
+        let is_quoted = is_double_quoted || is_single_quoted;
+
+        if let Some(base_charset) = dangerous_html_attribute_charset(&attr_name) {
+            let required_charset = if is_quoted {
+                base_charset
+            } else {
+                base_charset.union(HTML_UNQUOTED_ATTR_CHARSET)
+            };
             return SinkVerdict::Injectable {
                 context: format!("dangerous attribute ({attr_name})"),
                 bypasses_html_escape: true,
+                required_charset,
             };
         }
-
-        let is_quoted =
-            (attr_val.starts_with('"') && attr_val.ends_with('"') && attr_val.len() >= 2)
-                || (attr_val.starts_with('\'') && attr_val.ends_with('\'') && attr_val.len() >= 2);
 
         // Unquoted HTML attribute values allow whitespace-separated attribute injection
         // (e.g., `x onmouseover=alert(1)`), which HTML entity escaping does NOT block.
@@ -457,6 +675,7 @@ fn classify_html_leaf(node: NodeRef<'_, '_>, html_escaped: bool) -> SinkVerdict 
             return SinkVerdict::Injectable {
                 context: format!("unquoted HTML attribute ({attr_name})"),
                 bypasses_html_escape: true,
+                required_charset: HTML_UNQUOTED_ATTR_CHARSET,
             };
         }
 
@@ -466,9 +685,16 @@ fn classify_html_leaf(node: NodeRef<'_, '_>, html_escaped: bool) -> SinkVerdict 
             };
         }
 
+        let required_charset = if is_double_quoted {
+            HTML_DOUBLE_QUOTED_ATTR_CHARSET
+        } else {
+            HTML_SINGLE_QUOTED_ATTR_CHARSET
+        };
+
         return SinkVerdict::Injectable {
             context: format!("quoted HTML attribute ({attr_name})"),
             bypasses_html_escape: false,
+            required_charset,
         };
     }
 
@@ -495,6 +721,7 @@ fn classify_html_leaf(node: NodeRef<'_, '_>, html_escaped: bool) -> SinkVerdict 
         return SinkVerdict::Injectable {
             context: "script/style body".to_string(),
             bypasses_html_escape: true,
+            required_charset: HTML_SCRIPT_STYLE_CHARSET,
         };
     }
 
@@ -508,6 +735,7 @@ fn classify_html_leaf(node: NodeRef<'_, '_>, html_escaped: bool) -> SinkVerdict 
             SinkVerdict::Injectable {
                 context: "HTML comment".to_string(),
                 bypasses_html_escape: false,
+                required_charset: HTML_PLAIN_TEXT_CHARSET,
             }
         };
     }
@@ -525,6 +753,7 @@ fn classify_html_leaf(node: NodeRef<'_, '_>, html_escaped: bool) -> SinkVerdict 
                 "HTML tag header markup".to_string()
             },
             bypasses_html_escape: true,
+            required_charset: HTML_TAG_HEADER_CHARSET,
         };
     }
 
@@ -538,6 +767,7 @@ fn classify_html_leaf(node: NodeRef<'_, '_>, html_escaped: bool) -> SinkVerdict 
             SinkVerdict::Injectable {
                 context: "HTML plain text node".to_string(),
                 bypasses_html_escape: false,
+                required_charset: HTML_PLAIN_TEXT_CHARSET,
             }
         };
     }
@@ -550,6 +780,7 @@ fn classify_html_leaf(node: NodeRef<'_, '_>, html_escaped: bool) -> SinkVerdict 
         SinkVerdict::Injectable {
             context: "raw HTML markup".to_string(),
             bypasses_html_escape: false,
+            required_charset: HTML_PLAIN_TEXT_CHARSET,
         }
     }
 }
@@ -571,27 +802,19 @@ fn contains_node_range(outer: NodeRef<'_, '_>, inner: NodeRef<'_, '_>) -> bool {
     o.start <= i.start && i.end <= o.end
 }
 
-fn is_dangerous_html_attribute(attr_name: &str) -> bool {
+fn dangerous_html_attribute_charset(attr_name: &str) -> Option<MapleCharSet128> {
     if attr_name.len() >= 3
         && attr_name.starts_with("on")
         && attr_name[2..].bytes().all(|b| b.is_ascii_alphabetic())
     {
-        return true;
+        return Some(HTML_EVENT_ATTR_CHARSET);
     }
-    matches!(
-        attr_name,
-        "href"
-            | "src"
-            | "action"
-            | "formaction"
-            | "xlink:href"
-            | "srcdoc"
-            | "data"
-            | "style"
-            | "background"
-            | "poster"
-            | "codebase"
-    )
+    match attr_name {
+        "href" | "src" | "action" | "formaction" | "xlink:href" | "srcdoc" | "data"
+        | "background" | "poster" | "codebase" => Some(HTML_URL_ATTR_CHARSET),
+        "style" => Some(HTML_SCRIPT_STYLE_CHARSET),
+        _ => None,
+    }
 }
 
 // =============================================================================
@@ -613,88 +836,81 @@ pub fn verify_bash_sink(template: &str) -> SinkVerdict {
     };
     let root = tree.root();
 
-    let mut saw_safe_reason: Option<String> = None;
+    let mut best_verdict: Option<SinkVerdict> = None;
 
     for (start, _end) in ranges {
-        if let Some(leaf) = find_leaf_at_byte(root, start) {
-            let verdict = classify_bash_leaf(leaf);
-            match verdict {
-                SinkVerdict::Injectable { .. } => return verdict,
-                SinkVerdict::Safe { reason } => {
-                    saw_safe_reason.get_or_insert(reason);
-                }
-                SinkVerdict::Unknown => {
-                    return SinkVerdict::Injectable {
-                        context: "Bash command word".to_string(),
-                        bypasses_html_escape: false,
-                    };
-                }
+        let verdict = if let Some(leaf) = find_leaf_at_byte(root, start) {
+            match classify_bash_leaf(leaf) {
+                SinkVerdict::Unknown => SinkVerdict::Injectable {
+                    context: "Bash command word".to_string(),
+                    bypasses_html_escape: false,
+                    required_charset: BASH_UNQUOTED_CHARSET,
+                },
+                other => other,
             }
         } else if is_in_bash_comment(template, start) {
-            saw_safe_reason.get_or_insert_with(|| {
-                "tainted value appears only inside Bash comment".to_string()
-            });
+            SinkVerdict::Safe {
+                reason: "tainted value appears only inside Bash comment".to_string(),
+            }
         } else {
-            return SinkVerdict::Injectable {
+            SinkVerdict::Injectable {
                 context: "Bash unquoted shell text".to_string(),
                 bypasses_html_escape: false,
-            };
-        }
+                required_charset: BASH_UNQUOTED_CHARSET,
+            }
+        };
+
+        best_verdict = Some(match best_verdict {
+            None => verdict,
+            Some(prev) => merge_verdicts(prev, verdict),
+        });
     }
 
-    match saw_safe_reason {
-        Some(reason) => SinkVerdict::Safe { reason },
-        None => SinkVerdict::Unknown,
-    }
+    best_verdict.unwrap_or(SinkVerdict::Unknown)
 }
 
 fn classify_bash_leaf(leaf: NodeRef<'_, '_>) -> SinkVerdict {
     let ancestors = ancestor_kinds(leaf);
 
-    let in_cmd_subst = ancestors.iter().any(|k| {
-        matches!(
-            *k,
+    // Inspect innermost quoting vs command-substitution boundary first so
+    // `echo "$(__MAPLE_TAINT__)"` is classified as unquoted command substitution
+    // while `echo $('__MAPLE_TAINT__')` preserves its inner single-quote mask.
+    for &k in &ancestors {
+        match k {
             "command_substitution"
-                | "heredoc_command_substitution"
-                | "process_substitution"
-                | "backtick_command_substitution"
-        )
-    });
-    let in_subshell = ancestors.contains(&"subshell");
-    let in_single_quote = ancestors.contains(&"single_quoted_string");
-    let in_double_quote = ancestors.contains(&"double_quoted_string");
-    let in_pipeline = ancestors.contains(&"pipeline");
-
-    // Command substitution / backticks / process substitution are always injectable.
-    if in_cmd_subst {
-        return SinkVerdict::Injectable {
-            context: "Bash command substitution / backticks".to_string(),
-            bypasses_html_escape: false,
-        };
+            | "heredoc_command_substitution"
+            | "process_substitution"
+            | "backtick_command_substitution" => {
+                return SinkVerdict::Injectable {
+                    context: "Bash command substitution / backticks".to_string(),
+                    bypasses_html_escape: false,
+                    required_charset: BASH_UNQUOTED_CHARSET,
+                };
+            }
+            "single_quoted_string" => {
+                return SinkVerdict::Injectable {
+                    context: "single-quoted shell string (quote-breakout injectable)".to_string(),
+                    bypasses_html_escape: false,
+                    required_charset: BASH_SINGLE_QUOTED_CHARSET,
+                };
+            }
+            "double_quoted_string" => {
+                return SinkVerdict::Injectable {
+                    context: "Bash double-quoted string".to_string(),
+                    bypasses_html_escape: false,
+                    required_charset: BASH_DOUBLE_QUOTED_CHARSET,
+                };
+            }
+            _ => {}
+        }
     }
 
     // Subshell `( ... )` is injectable.
-    if in_subshell {
+    if ancestors.contains(&"subshell") {
         return SinkVerdict::Injectable {
             context: "Bash subshell".to_string(),
             bypasses_html_escape: false,
-        };
-    }
-
-    // Single-quoted shell interpolation `'...'` is still vulnerable to single-quote
-    // breakout (e.g., attacker input `'; id; #'` closes the quote and injects commands).
-    if in_single_quote && !in_double_quote {
-        return SinkVerdict::Injectable {
-            context: "single-quoted shell string (quote-breakout injectable)".to_string(),
-            bypasses_html_escape: false,
-        };
-    }
-
-    // Double-quoted string allows `$()`, backticks, and `$VAR` expansion.
-    if in_double_quote {
-        return SinkVerdict::Injectable {
-            context: "Bash double-quoted string".to_string(),
-            bypasses_html_escape: false,
+            required_charset: BASH_UNQUOTED_CHARSET,
         };
     }
 
@@ -708,19 +924,22 @@ fn classify_bash_leaf(leaf: NodeRef<'_, '_>) -> SinkVerdict {
         return SinkVerdict::Injectable {
             context: "Bash command-name position".to_string(),
             bypasses_html_escape: false,
+            required_charset: BASH_UNQUOTED_CHARSET,
         };
     }
 
-    if in_pipeline {
+    if ancestors.contains(&"pipeline") {
         return SinkVerdict::Injectable {
             context: "Bash pipeline word".to_string(),
             bypasses_html_escape: false,
+            required_charset: BASH_UNQUOTED_CHARSET,
         };
     }
 
     SinkVerdict::Injectable {
         context: "Bash unquoted word".to_string(),
         bypasses_html_escape: false,
+        required_charset: BASH_UNQUOTED_CHARSET,
     }
 }
 

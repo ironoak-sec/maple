@@ -480,6 +480,9 @@ pub const fn sast_remediation(rule_id: u32) -> &'static str {
         21 => {
             "Remove hardcoded credentials from source code and load secrets from a dedicated secrets manager."
         }
+        22 => {
+            "Check nullable or optional values for None/null before dereferencing or calling methods on them."
+        }
         _ => {
             "Validate and sanitize untrusted input before passing it to security-sensitive operations."
         }

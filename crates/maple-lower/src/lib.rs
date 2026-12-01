@@ -4,10 +4,14 @@
 #![forbid(unsafe_code)]
 
 pub mod catalog;
+pub mod charset;
 pub mod linker;
 pub mod lower;
 
 pub use catalog::{RuleInfo, SinkSpec, all_sast_rules, rule_by_id};
+pub use charset::{
+    charset_for_builtin_sanitizer, charset_for_removed_substring, compile_regex_charset,
+};
 pub use linker::{LinkedWorkspace, link_workspace};
 pub use lower::{
     DirectFinding, FileImport, LoweredFile, LoweredFunction, PendingCallSite, SinkTemplate,
@@ -18,11 +22,14 @@ pub use lower::{
 mod tests {
     use ironoak::{Language, Parser};
     use maple_abi::{
-        ALL_INJECTION_HAZ, ALL_SOURCE_BITS, BIN_GT, BIN_MUL, BIN_SUB, BIT_HTTP_BODY,
-        BIT_HTTP_PARAM, HAZ_CMDI, HAZ_LDAPI, HAZ_PATH, HAZ_SQLI, HAZ_SSRF, HAZ_TRUSTBOUND,
-        HAZ_XPATHI, HAZ_XSS, MAPLE_NO_BLOCK, OP_BRANCH_CONST, OP_CALL_SUMMARY, OP_CONST_BINOP,
-        OP_COPY, OP_GUARD_SANITIZE, OP_LOAD_KEY, OP_MERGE, OP_RETURN, OP_SANITIZE, OP_SINK,
-        OP_SOURCE, OP_STORE_FIELD_SUMMARY, OP_STORE_KEY, fnv1a_56, pack_const_int, param_tag_bit,
+        ALL_INJECTION_HAZ, ALL_SOURCE_BITS, BIN_EQ, BIN_GT, BIN_MUL, BIN_SUB, BIT_HTTP_BODY,
+        BIT_HTTP_PARAM, HAZ_CMDI, HAZ_DESER, HAZ_LDAPI, HAZ_PATH, HAZ_SQLI, HAZ_SSRF,
+        HAZ_TRUSTBOUND, HAZ_XPATHI, HAZ_XSS, MAPLE_NO_BLOCK, MapleCharSet128, OP_BRANCH_CONST,
+        OP_CALL_SUMMARY, OP_CHARSET_GUARD, OP_CHARSET_INTERSECT, OP_CONST_BINOP, OP_COPY,
+        OP_GUARD_SANITIZE, OP_KILL, OP_LOAD_KEY, OP_MERGE, OP_RETURN, OP_SANITIZE, OP_SINK,
+        OP_SOURCE, OP_STORE_FIELD_SUMMARY, OP_STORE_KEY, OP_TYPESTATE, TS_COOKIE_NO_SECURE,
+        TS_DESER_SAFE, TS_MAYBE_NULL, TS_OP_CHECK, TS_OP_CLEAR, TS_OP_SET, TS_XML_UNSAFE, fnv1a_56,
+        pack_const_int, pack_const_str, param_tag_bit,
     };
 
     use super::*;
@@ -651,8 +658,8 @@ class Other:
     #[test]
     fn catalog_rules_complete_and_indexed() {
         let rules = all_sast_rules();
-        assert_eq!(rules.len(), 21);
-        for id in 1..=21 {
+        assert_eq!(rules.len(), 22);
+        for id in 1..=22 {
             let r = rule_by_id(id).expect("rule exists");
             assert_eq!(r.rule_id, id);
             assert!(!r.cwe.is_empty());
@@ -1965,6 +1972,960 @@ def safe_local_helper(sql_text):
         assert_eq!(
             files[0].functions[0].sink_templates[0].secondary_lang,
             "sql"
+        );
+    }
+
+    #[test]
+    fn maple3d_regex_and_sanitizer_charset_compiler() {
+        // 1. Strict alphanumeric + underscore/dash whitelist
+        let cs1 = compile_regex_charset(r"^[a-zA-Z0-9_-]+$").expect("alnum_- charset");
+        assert!(cs1.contains_byte(b'a'));
+        assert!(cs1.contains_byte(b'Z'));
+        assert!(cs1.contains_byte(b'9'));
+        assert!(cs1.contains_byte(b'_'));
+        assert!(cs1.contains_byte(b'-'));
+        for &meta in b"'\"<>;|&`$/\\\r\n " {
+            assert!(
+                !cs1.contains_byte(meta),
+                "metacharacter {:?} must NOT be in ^[a-zA-Z0-9_-]+$",
+                meta as char
+            );
+        }
+
+        // 2. Finite literal alternation
+        let cs2 = compile_regex_charset(r"^(status|info)$").expect("status|info charset");
+        assert!(cs2.contains_byte(b's'));
+        assert!(cs2.contains_byte(b't'));
+        assert!(cs2.contains_byte(b'f'));
+        assert!(cs2.contains_byte(b'o'));
+        assert!(!cs2.contains_byte(b'z'));
+        assert!(!cs2.contains_byte(b'0'));
+        assert!(!cs2.contains_byte(b'\''));
+
+        // 3. Negated character class `[^'<>]+`
+        let cs3 = compile_regex_charset(r"[^'<>]+").expect("negated class charset");
+        assert!(!cs3.contains_byte(b'\''));
+        assert!(!cs3.contains_byte(b'<'));
+        assert!(!cs3.contains_byte(b'>'));
+        assert!(cs3.contains_byte(b'a'));
+        assert!(cs3.contains_byte(b'"'));
+
+        // 4. Case-insensitive flag `(?i)` and rich punctuation whitelist
+        let cs4 = compile_regex_charset(r"(?i)^[a-f0-9]+$").expect("case-insensitive hex");
+        assert_eq!(cs4, MapleCharSet128::hex());
+
+        let cs5 = compile_regex_charset(r"^[a-zA-Z0-9 _.#%\-]+$").expect("safe label charset");
+        assert!(cs5.contains_byte(b' '));
+        assert!(cs5.contains_byte(b'.'));
+        assert!(cs5.contains_byte(b'%'));
+        for &bad in b"'\"<>;|/\\\r\n" {
+            assert!(!cs5.contains_byte(bad));
+        }
+
+        // 5. Wildcard `.` must conservatively return None
+        assert!(compile_regex_charset(".*").is_none());
+        assert!(compile_regex_charset("^.*$").is_none());
+        assert!(compile_regex_charset("^a.b$").is_none());
+
+        // 6. Removed substring & builtin sanitizer alphabets
+        let no_quote = charset_for_removed_substring("'").expect("remove single quote");
+        assert!(!no_quote.contains_byte(b'\''));
+        assert!(no_quote.contains_byte(b'a'));
+
+        let no_path = charset_for_removed_substring("../").expect("remove traversal");
+        assert!(!no_path.contains_byte(b'/'));
+        assert!(!no_path.contains_byte(b'\\'));
+
+        assert_eq!(
+            charset_for_builtin_sanitizer("html.escape"),
+            Some(MapleCharSet128::after_html_escape())
+        );
+        assert_eq!(
+            charset_for_builtin_sanitizer("html.escapestring"),
+            Some(MapleCharSet128::after_html_escape())
+        );
+        assert_eq!(
+            charset_for_builtin_sanitizer("encodeuricomponent"),
+            Some(MapleCharSet128::urlencoded_alphabet())
+        );
+        assert_eq!(
+            charset_for_builtin_sanitizer("base64.b64encode"),
+            Some(MapleCharSet128::base64_alphabet())
+        );
+        assert_eq!(
+            charset_for_builtin_sanitizer("uuid.fromstring"),
+            Some(MapleCharSet128::hex().with_byte(b'-'))
+        );
+    }
+
+    #[test]
+    fn maple3d_concrete_strings_java_switch_cast_braceless_if_and_ternary() {
+        let java_src = r#"
+import java.util.HashMap;
+public class ControlFlowDemo {
+    public String run(HttpServletRequest req, String param) {
+        HashMap<String, Object> map = new HashMap<>();
+        map.put("keyA", param);
+        map.put("keyB", "safe");
+        String picked = (String) map.get("keyB");
+
+        String possible = "ABC";
+        char guess = possible.charAt(1);
+        String bar = "init";
+        switch (guess) {
+            case 'A':
+                bar = param;
+                break;
+            case 'B':
+                bar = "safe_branch";
+                break;
+            default:
+                bar = "other";
+                break;
+        }
+
+        int loc = -1;
+        if (param != null) loc = 5;
+        String chosen = (10 > 5) ? "const_yes" : param;
+        String dyn = (loc > 0) ? param : "fallback";
+        return bar;
+    }
+}
+"#;
+        let lf = parse_and_lower(0, "ControlFlowDemo.java", "java", java_src);
+        let func = lf
+            .functions
+            .iter()
+            .find(|f| f.name == "run")
+            .expect("run lowered");
+
+        // 1. Cast `(String) map.get("keyB")` must emit OP_LOAD_KEY with hash("keyB")
+        let key_b_hash = fnv1a_56(b"keyB");
+        assert!(
+            func.insts
+                .iter()
+                .any(|i| i.op == OP_LOAD_KEY && i.aux == 1 && i.imm == key_b_hash),
+            "cast `(String) map.get(\"keyB\")` must emit OP_LOAD_KEY; insts = {:?}",
+            func.insts
+        );
+
+        // 2. Concrete `possible.charAt(1)` must evaluate to `OP_KILL(pack_const_str(fnv1a_56(b"B")))`
+        let b_packed = pack_const_str(fnv1a_56(b"B")) as u64;
+        assert!(
+            func.insts
+                .iter()
+                .filter(|i| i.op == OP_KILL && i.imm == b_packed)
+                .count()
+                >= 2,
+            "expected concrete charAt(1) AND case 'B' to both pack hash(\"B\"); insts = {:?}",
+            func.insts
+        );
+
+        // 3. Java `switch_expression` must emit BIN_EQ + OP_BRANCH_CONST and lower `s_assign`
+        assert!(
+            func.insts
+                .iter()
+                .filter(|i| i.op == OP_CONST_BINOP && i.aux == BIN_EQ)
+                .count()
+                >= 2,
+            "Java switch_expression must emit BIN_EQ per case"
+        );
+        assert!(
+            func.insts
+                .iter()
+                .filter(|i| i.op == OP_BRANCH_CONST)
+                .count()
+                >= 4,
+            "expected OP_BRANCH_CONST for switch cases, braceless if, and dynamic ternary"
+        );
+
+        // 4. Braceless `if (param != null) loc = 5;` must emit packed constant `5` and assign it
+        let five_packed = pack_const_int(5) as u64;
+        assert!(
+            func.insts
+                .iter()
+                .any(|i| i.op == OP_KILL && i.imm == five_packed),
+            "braceless `if` assignment `loc = 5` must execute; insts = {:?}",
+            func.insts
+        );
+
+        // 5. Constant ternary `(10 > 5) ? "const_yes" : param` folds to `"const_yes"`
+        let yes_packed = pack_const_str(fnv1a_56(b"const_yes")) as u64;
+        assert!(
+            func.insts
+                .iter()
+                .any(|i| i.op == OP_KILL && i.imm == yes_packed),
+            "constant ternary must evaluate true arm"
+        );
+
+        // Python concrete string indexing `possible = "ABC"; guess = possible[1]`
+        let py_src = r#"
+def pick():
+    possible = "ABC"
+    guess = possible[1]
+    return guess
+"#;
+        let py_lf = parse_and_lower(1, "pick.py", "python", py_src);
+        let py_fn = py_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "pick")
+            .expect("pick");
+        assert!(
+            py_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_KILL && i.imm == b_packed),
+            "Python possible[1] must concretely fold to \"B\"; insts = {:?}",
+            py_fn.insts
+        );
+    }
+
+    #[test]
+    fn maple3d_ordered_mutable_list_add_remove_get() {
+        let java_src = r#"
+import java.util.ArrayList;
+import java.util.List;
+public class ListFlow {
+    public String taintedAtZero(String param) {
+        List<String> list = new ArrayList<>();
+        list.add("safe");
+        list.add(param);
+        list.remove(0);
+        String bar = list.get(0);
+        return bar;
+    }
+    public String safeAtZero(String param) {
+        List<String> list = new ArrayList<>();
+        list.add(param);
+        list.add("safe");
+        list.remove(0);
+        String bar = list.get(0);
+        return bar;
+    }
+}
+"#;
+        let lf = parse_and_lower(0, "ListFlow.java", "java", java_src);
+
+        // Case 1: `remove(0)` shifts `param` down to index 0 -> `list.get(0)` copies from `param`!
+        let fn_tainted = lf
+            .functions
+            .iter()
+            .find(|f| f.name == "taintedAtZero")
+            .expect("taintedAtZero");
+        let param_var = fn_tainted
+            .insts
+            .iter()
+            .find(|i| i.op == OP_SOURCE)
+            .expect("param source")
+            .dst;
+        assert!(
+            fn_tainted
+                .insts
+                .iter()
+                .any(|i| i.op == OP_COPY && i.src1 == param_var),
+            "after remove(0), list.get(0) must emit OP_COPY directly from param ({param_var}); insts = {:?}",
+            fn_tainted.insts
+        );
+        assert!(
+            !fn_tainted.insts.iter().any(|i| i.op == OP_LOAD_KEY),
+            "tracked ordered list.get(0) should bypass conservative OP_LOAD_KEY"
+        );
+
+        // Case 2: `remove(0)` shifts `"safe"` down to index 0 -> `list.get(0)` copies from `"safe"`, NOT `param`!
+        let fn_safe = lf
+            .functions
+            .iter()
+            .find(|f| f.name == "safeAtZero")
+            .expect("safeAtZero");
+        let safe_lit_var = fn_safe
+            .insts
+            .iter()
+            .find(|i| i.op == OP_KILL && i.imm == pack_const_str(fnv1a_56(b"safe")) as u64)
+            .expect("safe literal")
+            .dst;
+        assert!(
+            fn_safe
+                .insts
+                .iter()
+                .any(|i| i.op == OP_COPY && i.src1 == safe_lit_var),
+            "after removing param at 0, list.get(0) must copy from clean literal ({safe_lit_var}); insts = {:?}",
+            fn_safe.insts
+        );
+    }
+
+    #[test]
+    fn maple3d_derived_relational_projection_and_dominating_guards() {
+        let py_src = r#"
+from urllib.parse import urlparse
+
+@app.get("/go")
+def go_redirect(bar):
+    u = urlparse(bar)
+    if u.netloc not in ['google.com']:
+        return "blocked"
+    return redirect(bar)
+"#;
+        let lf = parse_and_lower(0, "redir.py", "python", py_src);
+        let func = lf
+            .functions
+            .iter()
+            .find(|f| f.name == "go_redirect")
+            .expect("go_redirect");
+
+        let bar_var = func
+            .insts
+            .iter()
+            .find(|i| i.op == OP_SOURCE)
+            .expect("bar param source")
+            .dst;
+
+        // Must emit OP_CHARSET_GUARD with aux=1 (relational back-propagation to parent `bar_var`!)
+        let cg = func
+            .insts
+            .iter()
+            .find(|i| i.op == OP_CHARSET_GUARD && i.aux == 1 && i.dst == bar_var)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected OP_CHARSET_GUARD(aux=1, dst=bar_var={bar_var}); insts = {:?}",
+                    func.insts
+                )
+            });
+        let mask = func.charset_masks[cg.imm as usize];
+        assert!(mask.contains_byte(b'g'));
+        assert!(mask.contains_byte(b'.'));
+        assert!(!mask.contains_byte(b'\''));
+        assert!(!mask.contains_byte(b'<'));
+
+        // Must also emit OP_GUARD_SANITIZE on `bar_var`
+        assert!(
+            func.insts
+                .iter()
+                .any(|i| i.op == OP_GUARD_SANITIZE && i.dst == bar_var),
+            "expected relational OP_GUARD_SANITIZE on parent bar_var={bar_var}; insts = {:?}",
+            func.insts
+        );
+
+        // Python two-token `not in` with `raise` terminating rejecting branch
+        let py_not_in = r#"
+@app.get("/run")
+def run_cmd(action):
+    if action not in ("status", "info"):
+        raise ValueError("invalid")
+    os.system(action)
+"#;
+        let lf2 = parse_and_lower(1, "cmd.py", "python", py_not_in);
+        let fn2 = lf2
+            .functions
+            .iter()
+            .find(|f| f.name == "run_cmd")
+            .expect("run_cmd");
+        assert!(
+            fn2.insts.iter().any(|i| i.op == OP_CHARSET_GUARD),
+            "Python `not in` must emit OP_CHARSET_GUARD; insts = {:?}",
+            fn2.insts
+        );
+        // The `then` block (which executes `raise ValueError`) must NOT connect to merge_blk!
+        let b0 = fn2.blocks[0];
+        let then_blk = fn2.blocks[b0.succ_true as usize];
+        assert_eq!(
+            then_blk.succ_true, MAPLE_NO_BLOCK,
+            "rejecting `raise` block must terminate and NOT fall through to merge"
+        );
+    }
+
+    #[test]
+    fn maple3d_typestate_xxe_yaml_cookie_sysprop_and_nullability() {
+        // 1. Java XXE unsafe vs setFeature-hardened + SafeConstructor YAML + Cookie typestate + safe System.getProperty
+        let java_src = r#"
+import javax.xml.parsers.DocumentBuilderFactory;
+import javax.servlet.http.Cookie;
+import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.constructor.SafeConstructor;
+public class TypestateDemo {
+    public void unsafeXml(String xml) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        var db = dbf.newDocumentBuilder();
+        db.parse(xml);
+    }
+    public void safeXml(String xml) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        var db = dbf.newDocumentBuilder();
+        db.parse(xml);
+    }
+    public void safeYaml(String data) {
+        Yaml y = new Yaml(new SafeConstructor());
+        y.load(data);
+    }
+    public void cookies(HttpServletResponse response) {
+        Cookie good = new Cookie("a", "1");
+        good.setSecure(true);
+        response.addCookie(good);
+        Cookie bad = new Cookie("b", "2");
+        response.addCookie(bad);
+    }
+    public void safeSysPropAndArgv(String param) throws Exception {
+        String cwd = System.getProperty("user.dir");
+        Runtime.getRuntime().exec(new String[]{"echo", param});
+        Runtime.getRuntime().exec("ls", null, new java.io.File(cwd));
+    }
+}
+"#;
+        let lf = parse_and_lower(0, "TypestateDemo.java", "java", java_src);
+
+        let unsafe_xml = lf.functions.iter().find(|f| f.name == "unsafeXml").unwrap();
+        assert!(
+            unsafe_xml
+                .insts
+                .iter()
+                .any(|i| i.op == OP_TYPESTATE && i.aux == TS_OP_SET && i.imm == TS_XML_UNSAFE)
+        );
+        assert!(unsafe_xml.insts.iter().any(|i| {
+            i.op == OP_TYPESTATE && i.aux == TS_OP_CHECK && i.dst == 7 && i.imm == TS_XML_UNSAFE
+        }));
+        assert!(
+            !unsafe_xml
+                .insts
+                .iter()
+                .any(|i| i.op == OP_TYPESTATE && i.aux == TS_OP_CLEAR && i.imm == TS_XML_UNSAFE)
+        );
+
+        let safe_xml = lf.functions.iter().find(|f| f.name == "safeXml").unwrap();
+        assert!(
+            safe_xml
+                .insts
+                .iter()
+                .any(|i| i.op == OP_TYPESTATE && i.aux == TS_OP_CLEAR && i.imm == TS_XML_UNSAFE),
+            "setFeature(disallow-doctype-decl, true) must emit OP_TYPESTATE(CLEAR, TS_XML_UNSAFE)"
+        );
+        assert!(
+            !safe_xml.insts.iter().any(|i| i.op == OP_SINK && i.dst == 7),
+            "hardened DocumentBuilder.parse must NOT emit unconditional XXE OP_SINK"
+        );
+
+        let safe_yaml = lf.functions.iter().find(|f| f.name == "safeYaml").unwrap();
+        assert!(
+            safe_yaml
+                .insts
+                .iter()
+                .any(|i| i.op == OP_TYPESTATE && i.aux == TS_OP_SET && i.imm == TS_DESER_SAFE)
+        );
+        assert!(
+            !safe_yaml
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SINK && i.dst == 6 && i.imm == HAZ_DESER),
+            "SafeConstructor YAML must emit ZERO Deser OP_SINK"
+        );
+
+        let cookies = lf.functions.iter().find(|f| f.name == "cookies").unwrap();
+        assert_eq!(
+            cookies
+                .insts
+                .iter()
+                .filter(|i| {
+                    i.op == OP_TYPESTATE && i.aux == TS_OP_SET && i.imm == TS_COOKIE_NO_SECURE
+                })
+                .count(),
+            2
+        );
+        assert_eq!(
+            cookies
+                .insts
+                .iter()
+                .filter(|i| {
+                    i.op == OP_TYPESTATE && i.aux == TS_OP_CLEAR && i.imm == TS_COOKIE_NO_SECURE
+                })
+                .count(),
+            1
+        );
+        assert_eq!(
+            cookies
+                .insts
+                .iter()
+                .filter(|i| {
+                    i.op == OP_TYPESTATE
+                        && i.aux == TS_OP_CHECK
+                        && i.dst == 20
+                        && i.imm == TS_COOKIE_NO_SECURE
+                })
+                .count(),
+            2
+        );
+
+        let safe_sys = lf
+            .functions
+            .iter()
+            .find(|f| f.name == "safeSysPropAndArgv")
+            .unwrap();
+        assert!(
+            !safe_sys
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SOURCE && (i.imm & ALL_SOURCE_BITS) != 0),
+            "System.getProperty(\"user.dir\") must NOT emit an attacker OP_SOURCE; insts = {:?}",
+            safe_sys.insts
+        );
+        // Only the second `exec("ls", null, dir)` emits a sink on literal `"ls"` (arg 0), NOT on `new String[]{"echo", param}`!
+        let cmdi_sinks: Vec<_> = safe_sys
+            .insts
+            .iter()
+            .filter(|i| i.op == OP_SINK && i.dst == 2)
+            .collect();
+        assert_eq!(
+            cmdi_sinks.len(),
+            1,
+            "non-shell argv array must NOT emit CMDi and Runtime.exec must only check arg 0; got {cmdi_sinks:?}"
+        );
+
+        // 2. Python nullability typestate (`dict.get(k)` -> `TS_MAYBE_NULL`, cleared by `if x is not None:`)
+        let py_null = r#"
+def fetch(d):
+    x = d.get("k")
+    if x is not None:
+        return x.upper()
+    return ""
+"#;
+        let py_lf = parse_and_lower(1, "null.py", "python", py_null);
+        let py_fn = py_lf.functions.iter().find(|f| f.name == "fetch").unwrap();
+        assert!(
+            py_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_TYPESTATE && i.aux == TS_OP_SET && i.imm == TS_MAYBE_NULL)
+        );
+        assert!(
+            py_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_TYPESTATE && i.aux == TS_OP_CLEAR && i.imm == TS_MAYBE_NULL)
+        );
+        assert!(py_fn.insts.iter().any(|i| {
+            i.op == OP_TYPESTATE && i.aux == TS_OP_CHECK && i.dst == 22 && i.imm == TS_MAYBE_NULL
+        }));
+    }
+
+    #[test]
+    fn maple3d_polyglot_go_bash_python_ruby_rust_php_fixes() {
+        // 1. Go: `r.URL.Query().Get("host")` source + `html.EscapeString` OP_CHARSET_INTERSECT
+        let go_src = r#"
+package main
+import (
+    "html"
+    "net/http"
+)
+func handler(w http.ResponseWriter, r *http.Request) {
+    host := r.URL.Query().Get("host")
+    safe := html.EscapeString(host)
+    w.Write([]byte(safe))
+}
+"#;
+        let go_lf = parse_and_lower(0, "main.go", "go", go_src);
+        let go_fn = go_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "handler")
+            .expect("Go handler");
+        assert!(
+            go_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SOURCE && (i.imm & BIT_HTTP_PARAM) != 0),
+            "r.URL.Query().Get(\"host\") must emit BIT_HTTP_PARAM OP_SOURCE; insts = {:?}",
+            go_fn.insts
+        );
+        assert!(
+            go_fn.insts.iter().any(|i| i.op == OP_CHARSET_INTERSECT),
+            "html.EscapeString must emit OP_CHARSET_INTERSECT; insts = {:?}",
+            go_fn.insts
+        );
+        assert!(
+            go_fn
+                .charset_masks
+                .contains(&MapleCharSet128::after_html_escape())
+        );
+
+        // 2. Bash: `local user_hook="$1"` + `eval "$user_hook"`
+        let sh_src = "run_hook() {\n    local user_hook=\"$1\"\n    eval \"$user_hook\"\n}\n";
+        let sh_lf = parse_and_lower(1, "hook.sh", "bash", sh_src);
+        let sh_fn = sh_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "run_hook")
+            .expect("Bash run_hook");
+        let sh_src_var = sh_fn
+            .insts
+            .iter()
+            .find(|i| i.op == OP_SOURCE)
+            .expect("Bash $1 OP_SOURCE")
+            .dst;
+        let sh_sink_var = sh_fn
+            .insts
+            .iter()
+            .find(|i| i.op == OP_SINK && i.dst == 2)
+            .expect("Bash eval CMDi sink")
+            .src1;
+        assert!(
+            sh_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_COPY && i.dst == sh_sink_var && i.src1 == sh_src_var),
+            "Bash local user_hook=\"$1\" -> eval \"$user_hook\" must connect source {sh_src_var} to sink {sh_sink_var}; insts = {:?}",
+            sh_fn.insts
+        );
+
+        // 3. Python: `Path(base) / bar`, `flask.session['k'] = bar`, `RESPONSE += ...; return RESPONSE`,
+        //    `for k in request.form.keys():`, `io.StringIO`, and closure factory!
+        let py_src = r#"
+@app.route("/ops")
+def ops(bar):
+    p = Path("/srv/data") / bar
+    p.read_text()
+    flask.session["user"] = bar
+    buf = io.StringIO()
+    buf.write(bar)
+    out = buf.getvalue()
+    for k in request.form.keys():
+        os.system(k)
+    RESPONSE = ""
+    RESPONSE += out
+    return RESPONSE
+
+def make_reader(raw):
+    def read():
+        return raw.strip()
+    return read
+"#;
+        let py_lf = parse_and_lower(2, "ops.py", "python", py_src);
+        let ops_fn = py_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "ops")
+            .expect("ops");
+        assert!(
+            ops_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SINK && i.dst == 4 && i.imm == HAZ_PATH),
+            "Path(base) / bar -> p.read_text() must emit Path Traversal sink"
+        );
+        assert!(
+            ops_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SINK && i.dst == 15 && i.imm == HAZ_TRUSTBOUND),
+            "flask.session['user'] = bar must emit Trust Boundary sink"
+        );
+        assert!(
+            ops_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SINK && i.dst == 3 && i.imm == HAZ_XSS),
+            "Flask RESPONSE += ...; return RESPONSE must emit XSS sink"
+        );
+        assert!(
+            ops_fn
+                .insts
+                .iter()
+                .filter(|i| i.op == OP_SOURCE && (i.imm & BIT_HTTP_PARAM) != 0)
+                .count()
+                >= 2,
+            "for k in request.form.keys() must emit OP_SOURCE"
+        );
+        let reader_factory = py_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "make_reader")
+            .expect("make_reader");
+        assert!(
+            reader_factory.insts.iter().any(|i| i.op == OP_MERGE),
+            "closure factory must merge captured `raw` into returned `read` closure var"
+        );
+
+        // 4. Ruby: `unless %w[ls cat].include?(x); halt 400; end`, `.each { |tok| ... }`,
+        //    safe `Nokogiri::XML { |c| c.nonet.nodtdload }`, `JSON.parse(..., create_additions: true)`,
+        //    and `Rack::Utils.set_cookie_header!`
+        let rb_src = r#"
+def ruby_checks(x, items, xml_data, json_data, headers)
+    unless %w[ls cat].include?(x)
+        halt 400
+    end
+    Kernel.system(x)
+    items.each { |tok| Kernel.system(tok) }
+    Nokogiri::XML(xml_data) { |c| c.nonet.nodtdload }
+    JSON.parse(json_data, create_additions: true)
+    Rack::Utils.set_cookie_header!(headers, "sid", value: "1")
+end
+"#;
+        let rb_lf = parse_and_lower(3, "checks.rb", "ruby", rb_src);
+        let rb_fn = rb_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "ruby_checks")
+            .expect("ruby_checks");
+        assert!(
+            rb_fn.insts.iter().any(|i| i.op == OP_CHARSET_GUARD),
+            "Ruby `unless %w[ls cat].include?(x)` must emit OP_CHARSET_GUARD; insts = {:?}",
+            rb_fn.insts
+        );
+        assert!(
+            !rb_fn.insts.iter().any(|i| i.op == OP_SINK && i.dst == 7),
+            "Nokogiri::XML with nonet/nodtdload must NOT emit XXE sink"
+        );
+        assert!(
+            rb_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SINK && i.dst == 6 && i.imm == HAZ_DESER),
+            "Ruby JSON.parse(..., create_additions: true) must emit Deser sink"
+        );
+        assert!(
+            rb_lf.direct_findings.iter().any(|f| f.rule_id == 20),
+            "Rack::Utils.set_cookie_header! without secure: true must emit rule 20"
+        );
+
+        // 5. Rust: tuple destructuring `let (a, b) = pair` + `if let Ok(v) = res`
+        let rs_src = r#"
+fn unpack(pair: (String, String), res: Result<String, ()>) {
+    let (a, b) = pair;
+    std::process::Command::new(b);
+    if let Ok(v) = res {
+        std::process::Command::new(v);
+    }
+}
+"#;
+        let rs_lf = parse_and_lower(4, "unpack.rs", "rust", rs_src);
+        let rs_fn = rs_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "unpack")
+            .expect("unpack");
+        let cmd_sinks: Vec<_> = rs_fn
+            .insts
+            .iter()
+            .filter(|i| i.op == OP_SINK && i.dst == 2)
+            .collect();
+        assert_eq!(cmd_sinks.len(), 2);
+        // Both `b` and `v` must receive `OP_COPY` from `pair` / `res`!
+        let b_var = cmd_sinks[0].src1;
+        let v_var = cmd_sinks[1].src1;
+        assert!(
+            rs_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_COPY && i.dst == b_var),
+            "Rust tuple destructuring must bind second var `b`"
+        );
+        assert!(
+            rs_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_COPY && i.dst == v_var),
+            "Rust `if let Ok(v)` must bind `v` inside then branch"
+        );
+
+        // 6. PHP: `foreach (explode(",", $raw) as $t)`
+        let php_src = r#"<?php
+$raw = $_GET["list"];
+foreach (explode(",", $raw) as $t) {
+    system($t);
+}
+?>"#;
+        let php_lf = parse_and_lower(5, "loop.php", "php", php_src);
+        let php_fn = php_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "<top_level>")
+            .expect("PHP <top_level>");
+        let t_var = php_fn
+            .insts
+            .iter()
+            .find(|i| i.op == OP_SINK && i.dst == 2)
+            .expect("PHP system($t) CMDi sink")
+            .src1;
+        assert!(
+            php_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_COPY && i.dst == t_var),
+            "PHP foreach (explode(...) as $t) must propagate taint into $t; insts = {:?}",
+            php_fn.insts
+        );
+    }
+
+    #[test]
+    fn maple3d_java_ctor_field_try_validator_neg_guard_and_js_xxe() {
+        // 1. Java constructor field storage `this.request = request` + anonymous/helper `new Worker().process(request, param)`
+        let java_src = r#"
+class ReqHolder {
+    private HttpServletRequest request;
+    public ReqHolder(HttpServletRequest request) {
+        this.request = request;
+    }
+    public String getVal() {
+        return this.request.getParameter("k");
+    }
+}
+
+class Worker {
+    public String process(HttpServletRequest req, String param) {
+        String encoded = Base64.getEncoder().encodeToString("hello".getBytes());
+        String decoded = new String(Base64.getDecoder().decode(encoded));
+        String out = decoded.equals("hello") ? param : "safe";
+        return out;
+    }
+}
+
+class Controller {
+    public void doGet(HttpServletRequest request, HttpServletResponse response) throws Exception {
+        ReqHolder h = new ReqHolder(request);
+        String p = h.getVal();
+        String bar = new Worker().process(request, p);
+        stmt.executeQuery("SELECT * FROM t WHERE a='" + bar + "'");
+    }
+}
+"#;
+        let mut files = vec![parse_and_lower(0, "Controller.java", "java", java_src)];
+        let linked = link_workspace(&mut files);
+        let do_get_id = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "doGet")
+            .expect("doGet")
+            .func_id;
+        let ctor_id = files[0]
+            .functions
+            .iter()
+            .find(|f| f.qualified_name == "ReqHolder.ReqHolder")
+            .expect("ReqHolder ctor")
+            .func_id;
+        let get_val_id = files[0]
+            .functions
+            .iter()
+            .find(|f| f.qualified_name == "ReqHolder.getVal")
+            .expect("ReqHolder.getVal")
+            .func_id;
+        let process_id = files[0]
+            .functions
+            .iter()
+            .find(|f| f.qualified_name == "Worker.process")
+            .expect("Worker.process")
+            .func_id;
+        assert!(
+            linked
+                .summary_edges
+                .iter()
+                .any(|e| e.caller_idx == do_get_id && e.callee_idx == ctor_id),
+            "Expected doGet -> ReqHolder.ReqHolder edge; edges = {:?}",
+            linked.summary_edges
+        );
+        assert!(
+            linked
+                .summary_edges
+                .iter()
+                .any(|e| e.caller_idx == do_get_id && e.callee_idx == get_val_id),
+            "Expected doGet -> ReqHolder.getVal edge; edges = {:?}",
+            linked.summary_edges
+        );
+        assert!(
+            linked
+                .summary_edges
+                .iter()
+                .any(|e| e.caller_idx == do_get_id && e.callee_idx == process_id),
+            "Expected doGet -> Worker.process edge; edges = {:?}",
+            linked.summary_edges
+        );
+        let ctor = files[0]
+            .functions
+            .iter()
+            .find(|f| f.qualified_name == "ReqHolder.ReqHolder")
+            .expect("ReqHolder ctor");
+        assert!(
+            ctor.insts.iter().any(|i| i.op == OP_RETURN),
+            "Constructor must implicitly return `this` with merged field taint; insts = {:?}",
+            ctor.insts
+        );
+
+        // 2. Python negative substring guard (`if '../' in bar: return`) & exception-dominating
+        //    Pydantic `try ... except ValidationError: return`
+        let py_src = r#"
+class ItemSchema(BaseModel):
+    slug: str = Field(pattern=r"^[a-z0-9_-]+$")
+
+@app.route("/item")
+def get_item():
+    bar = request.args.get("file")
+    if "../" in bar:
+        return "bad"
+    open(bar)
+    slug = request.args.get("slug")
+    try:
+        ItemSchema(slug=slug)
+    except ValidationError:
+        return "invalid"
+    os.system("echo " + slug)
+"#;
+        let py_lf = parse_and_lower(1, "item.py", "python", py_src);
+        let py_fn = py_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "get_item")
+            .expect("get_item");
+        let guard_count = py_fn
+            .insts
+            .iter()
+            .filter(|i| i.op == OP_CHARSET_GUARD)
+            .count();
+        assert!(
+            guard_count >= 2,
+            "Expected OP_CHARSET_GUARD for both `if '../' in bar: return` and Pydantic try/except; got {guard_count}, insts = {:?}",
+            py_fn.insts
+        );
+
+        // 3. Go `strings.ContainsAny(x, "\\ \t\r\n")` negative guard
+        let go_src = r#"
+package main
+import "strings"
+func check(x string) string {
+    if strings.ContainsAny(x, "\\ \t\r\n") {
+        return ""
+    }
+    return x
+}
+"#;
+        let go_lf = parse_and_lower(2, "check.go", "go", go_src);
+        let go_fn = go_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "check")
+            .expect("check");
+        assert!(
+            go_fn.insts.iter().any(|i| i.op == OP_CHARSET_GUARD),
+            "Go strings.ContainsAny negative guard must emit OP_CHARSET_GUARD; insts = {:?}",
+            go_fn.insts
+        );
+
+        // 4. JS `parseXmlString(data, { noent: true })` XXE sink
+        let js_src = r#"
+function parseBody(req) {
+    const xml = req.body.xml;
+    return libxmljs.parseXmlString(xml, { noent: true });
+}
+"#;
+        let js_lf = parse_and_lower(3, "xml.js", "javascript", js_src);
+        let js_fn = js_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "parseBody")
+            .expect("parseBody");
+        assert!(
+            js_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SINK && i.dst == 7 && i.imm == maple_abi::HAZ_XXE),
+            "JS parseXmlString(xml, {{ noent: true }}) must emit XXE sink; insts = {:?}",
+            js_fn.insts
         );
     }
 }

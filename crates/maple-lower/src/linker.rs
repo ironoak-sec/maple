@@ -261,6 +261,14 @@ fn resolve_call_site(
         if cands.len() == 1 {
             return Some(cands[0]);
         }
+        // Prefer same-file constructor `Class.Class` for `new Class(...)`
+        if let Some(&gid) =
+            index
+                .by_file_class_method
+                .get(&(file_idx, method.to_string(), method.to_string()))
+        {
+            return Some(gid);
+        }
         // Prefer same-class method if overloaded
         if let Some(cls) = caller_class
             && let Some(&gid) =
@@ -409,6 +417,24 @@ fn resolve_call_site(
             }
         }
         return None;
+    }
+
+    // Constructor call across workspace (`new Foo(arg)` -> `Foo.Foo`)
+    if let Some(cands) = index
+        .by_class_method
+        .get(&(method.to_string(), method.to_string()))
+    {
+        let same_lang: Vec<u32> = cands
+            .iter()
+            .copied()
+            .filter(|&g| {
+                g != caller_gid
+                    && same_language_family(caller_lang, index.func_languages[g as usize])
+            })
+            .collect();
+        if same_lang.len() == 1 {
+            return Some(same_lang[0]);
+        }
     }
 
     if !is_generic_method_name(method)

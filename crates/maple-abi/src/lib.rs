@@ -1,12 +1,13 @@
-//! `#![no_std]` C-ABI descriptors, opcodes, 64-bit capability bitmasks, and 128-bit
-//! dual-lane abstract state encoding shared between Rust and Maple's hand-written
-//! AArch64 (`aarch64.S`) and x86_64 (`x86_64.S`) assembly kernels.
+//! `#![no_std]` C-ABI descriptors, opcodes, 64-bit capability + typestate bitmasks,
+//! 128-bit hardware-register ASCII character-set lattice (`MapleCharSet128`), and
+//! 256-bit dual-SIMD abstract state (`MapleSlot`) shared between Rust and Maple's
+//! hand-written AArch64 (`aarch64.S`) and x86_64 (`x86_64.S`) assembly kernels.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
-/// Current Maple assembly runtime ABI version.
-pub const MAPLE_ABI_VERSION: u32 = 1;
+/// Current Maple assembly runtime ABI version (v2: 256-bit CharSet128 + Typestate VM).
+pub const MAPLE_ABI_VERSION: u32 = 2;
 
 /// Sentinel indicating no outgoing CFG edge or no origin instruction.
 pub const MAPLE_NO_BLOCK: u32 = u32::MAX;
@@ -31,7 +32,7 @@ pub const MAPLE_ERR_BAD_CFG: i32 = -5;
 pub const MAPLE_ERR_KEY_CAP: i32 = -6;
 
 // -----------------------------------------------------------------------------
-// 64-bit Taint & Capability Lattice Bitmasks
+// 64-bit Taint, Capability & Typestate Lattice Bitmasks
 // -----------------------------------------------------------------------------
 
 // Bits 0..16: Source provenance channels
@@ -73,6 +74,18 @@ pub const HAZ_IAC_MISCONFIG: u64 = 1 << 35;
 /// All classic injection hazards (bits 16..=30).
 pub const ALL_INJECTION_HAZ: u64 = 0x7FFF_0000;
 
+// Bits 36..52: Unified Typestate & Object-Safety Machine Bits
+pub const TS_XML_UNSAFE: u64 = 1 << 36;
+pub const TS_DESER_SAFE: u64 = 1 << 37;
+pub const TS_COOKIE_NO_SECURE: u64 = 1 << 38;
+pub const TS_COOKIE_NO_HTTPONLY: u64 = 1 << 39;
+pub const TS_MAYBE_NULL: u64 = 1 << 40;
+pub const TS_FREED: u64 = 1 << 41;
+pub const TS_TLS_INSECURE: u64 = 1 << 42;
+pub const TS_URL_VALIDATED: u64 = 1 << 43;
+pub const TS_DESER_UNSAFE: u64 = 1 << 44;
+pub const ALL_TYPESTATE_BITS: u64 = 0x000F_FFF0_0000_0000;
+
 /// Bits 56..63 in `taint`: parameter provenance tags (bit `56 + p` set when value derives from param `p`).
 pub const PARAM_TAG_SHIFT: u32 = 56;
 pub const PARAM_TAG_MASK: u64 = 0xFF00_0000_0000_0000;
@@ -87,7 +100,171 @@ pub const fn param_tag_bit(param_idx: u8) -> u64 {
 }
 
 // -----------------------------------------------------------------------------
-// 128-bit Dual-Lane Variable State (`MapleSlot`) — Lane 1 Constant Tag Encoding
+// 128-bit Hardware-Register ASCII Character-Set Lattice (`MapleCharSet128`)
+// -----------------------------------------------------------------------------
+
+/// Exact 128-bit ASCII character set (`0x00..=0x7F`), 1 bit per ASCII byte.
+/// Fits natively in a single AArch64 NEON `q` register or x86_64 SSE2 `xmm` register.
+///
+/// - `lo`: ASCII bytes `0..=63` (`0x00..=0x3F`, incl. `\0`, `\t`, `\n`, `\r`, space, `"'&();<>=?/$%#`)
+/// - `hi`: ASCII bytes `64..=127` (`0x40..=0x7F`, incl. `@`, `A-Z`, `[\]^_`, `` ` ``, `a-z`, `{|}~`)
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MapleCharSet128 {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+impl MapleCharSet128 {
+    pub const EMPTY: Self = Self { lo: 0, hi: 0 };
+    pub const ALL: Self = Self {
+        lo: u64::MAX,
+        hi: u64::MAX,
+    };
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        (self.lo | self.hi) == 0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            lo: self.lo | other.lo,
+            hi: self.hi | other.hi,
+        }
+    }
+
+    #[inline]
+    pub const fn intersect(self, other: Self) -> Self {
+        Self {
+            lo: self.lo & other.lo,
+            hi: self.hi & other.hi,
+        }
+    }
+
+    #[inline]
+    pub const fn difference(self, remove: Self) -> Self {
+        Self {
+            lo: self.lo & !remove.lo,
+            hi: self.hi & !remove.hi,
+        }
+    }
+
+    #[inline]
+    pub const fn complement(self) -> Self {
+        Self {
+            lo: !self.lo,
+            hi: !self.hi,
+        }
+    }
+
+    #[inline]
+    pub const fn contains_byte(self, b: u8) -> bool {
+        if b < 64 {
+            (self.lo & (1u64 << b)) != 0
+        } else if b < 128 {
+            (self.hi & (1u64 << (b - 64))) != 0
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub const fn with_byte(self, b: u8) -> Self {
+        if b < 64 {
+            Self {
+                lo: self.lo | (1u64 << b),
+                hi: self.hi,
+            }
+        } else if b < 128 {
+            Self {
+                lo: self.lo,
+                hi: self.hi | (1u64 << (b - 64)),
+            }
+        } else {
+            self
+        }
+    }
+
+    #[inline]
+    pub const fn from_bytes(bytes: &[u8]) -> Self {
+        let mut s = Self::EMPTY;
+        let mut i = 0;
+        while i < bytes.len() {
+            s = s.with_byte(bytes[i]);
+            i += 1;
+        }
+        s
+    }
+
+    #[inline]
+    pub const fn from_range(start: u8, end_inclusive: u8) -> Self {
+        let mut s = Self::EMPTY;
+        let mut b = start;
+        while b <= end_inclusive && b < 128 {
+            s = s.with_byte(b);
+            if b == 127 {
+                break;
+            }
+            b += 1;
+        }
+        s
+    }
+
+    #[inline]
+    pub const fn digits() -> Self {
+        Self::from_range(b'0', b'9')
+    }
+
+    #[inline]
+    pub const fn alpha() -> Self {
+        Self::from_range(b'A', b'Z').union(Self::from_range(b'a', b'z'))
+    }
+
+    #[inline]
+    pub const fn alnum() -> Self {
+        Self::alpha().union(Self::digits())
+    }
+
+    #[inline]
+    pub const fn word() -> Self {
+        Self::alnum().with_byte(b'_')
+    }
+
+    #[inline]
+    pub const fn hex() -> Self {
+        Self::digits()
+            .union(Self::from_range(b'a', b'f'))
+            .union(Self::from_range(b'A', b'F'))
+    }
+
+    #[inline]
+    pub const fn whitespace() -> Self {
+        Self::from_bytes(b" \t\n\r\x0b\x0c")
+    }
+
+    /// Characters produced by standard Base64 encoding (`A-Z`, `a-z`, `0-9`, `+`, `/`, `=`, `-`, `_`).
+    #[inline]
+    pub const fn base64_alphabet() -> Self {
+        Self::alnum().union(Self::from_bytes(b"+/=-_"))
+    }
+
+    /// Characters produced by RFC 3986 percent/URL encoding (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`, `%`, `+`).
+    #[inline]
+    pub const fn urlencoded_alphabet() -> Self {
+        Self::alnum().union(Self::from_bytes(b"-_.~%+"))
+    }
+
+    /// Characters remaining after standard HTML entity escaping (`<`, `>`, `&`, `"`, `'` removed).
+    #[inline]
+    pub const fn after_html_escape() -> Self {
+        Self::ALL.difference(Self::from_bytes(b"<>&\"'"))
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Lane 1 Constant Tag Encoding (`MapleSlot.val`)
 // -----------------------------------------------------------------------------
 
 pub const CONST_TAG_SHIFT: u32 = 56;
@@ -166,6 +343,26 @@ pub const OP_CALL_SUMMARY: u8 = 12;
 pub const OP_ARG: u8 = 13;
 pub const OP_RETURN: u8 = 14;
 pub const OP_STORE_FIELD_SUMMARY: u8 = 15;
+/// `out[dst].taint = out[src1].taint; out[dst].charset = out[src1].charset & charset_masks[imm]`.
+/// If `out[dst].charset` becomes empty, clears `ALL_INJECTION_HAZ` from `out[dst].taint`.
+pub const OP_CHARSET_INTERSECT: u8 = 16;
+/// Path/relational guard: `out[src1].charset &= charset_masks[imm]`.
+/// When `aux == 1` and `dst < num_vars`, also applies `out[dst].charset &= charset_masks[imm]`
+/// (relational projection back-propagation to parent variable `dst`).
+pub const OP_CHARSET_GUARD: u8 = 17;
+/// Metacharacter-exact sink check: fires if `(out[src1].charset & charset_masks[imm]) != 0`
+/// (in final pass), emitting `MapleHit` with `rule_id = dst`.
+pub const OP_CHARSET_SINK: u8 = 18;
+/// Unified Typestate machine instruction:
+/// - `aux = 0` (`TS_OP_SET`): `out[dst].taint |= imm`
+/// - `aux = 1` (`TS_OP_CLEAR`): `out[dst].taint &= !imm`
+/// - `aux = 2` (`TS_OP_CHECK`): in final pass, if `(out[src1].taint & imm) != 0` emit `MapleHit` (`rule_id = dst`)
+pub const OP_TYPESTATE: u8 = 19;
+
+// Sub-opcodes for `OP_TYPESTATE` (`aux` field)
+pub const TS_OP_SET: u8 = 0;
+pub const TS_OP_CLEAR: u8 = 1;
+pub const TS_OP_CHECK: u8 = 2;
 
 // Sub-opcodes for `OP_CONST_BINOP` (`aux` field)
 pub const BIN_ADD: u8 = 0;
@@ -191,16 +388,18 @@ pub const SUMMARY_RETURNS_CONST: u32 = 1 << 1;
 pub const NEEDLE_CASE_INSENSITIVE: u16 = 1 << 0;
 
 // -----------------------------------------------------------------------------
-// Exact C-ABI Struct Definitions
+// Exact C-ABI Struct Definitions (v2)
 // -----------------------------------------------------------------------------
 
-/// 128-bit dual-lane abstract state for one SSA/local variable.
-/// Fits in a single AArch64 NEON `q` register or x86_64 SSE2 `xmm` register.
+/// 256-bit dual-SIMD abstract state for one SSA/local variable:
+/// - Bytes `0..16`: `(taint: u64, val: i64)` (Plane 2 + Plane 3)
+/// - Bytes `16..32`: `MapleCharSet128` (Plane 1: exact 128-bit ASCII metacharacter set)
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MapleSlot {
     pub taint: u64,
     pub val: i64,
+    pub charset: MapleCharSet128,
 }
 
 /// Fixed 16-byte Maple Micro-IR instruction (4 instructions per 64-byte cache line).
@@ -236,7 +435,7 @@ impl Default for MapleBlock {
     }
 }
 
-/// Direct-mapped / open-addressed key-sensitive container/field slot entry.
+/// Direct-mapped / open-addressed key-sensitive container/field slot entry (40 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MapleKeyEntry {
@@ -244,9 +443,11 @@ pub struct MapleKeyEntry {
     pub occupied: u32,
     pub key_hash: u64,
     pub taint: u64,
+    pub charset_lo: u64,
+    pub charset_hi: u64,
 }
 
-/// Security finding emitted by `maple_solve_cfg` into caller-supplied hit buffer.
+/// Security finding emitted by `maple_solve_cfg` into caller-supplied hit buffer (48 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MapleHit {
@@ -256,9 +457,11 @@ pub struct MapleHit {
     pub origin_inst: u32,
     pub taint_mask: u64,
     pub sink_mask: u64,
+    pub charset_lo: u64,
+    pub charset_hi: u64,
 }
 
-/// Compact 192-byte algebraic Kleene bit-matrix summary for one function.
+/// Compact 320-byte algebraic Kleene bit-matrix + CharSet128 summary for one function.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapleFuncSummary {
@@ -270,6 +473,7 @@ pub struct MapleFuncSummary {
     pub param_to_receiver: u64,
     pub flags: u32,
     pub num_params: u32,
+    pub param_charset_out: [MapleCharSet128; MAPLE_MAX_PARAMS],
 }
 
 impl Default for MapleFuncSummary {
@@ -283,11 +487,12 @@ impl Default for MapleFuncSummary {
             param_to_receiver: 0,
             flags: 0,
             num_params: 0,
+            param_charset_out: [MapleCharSet128::EMPTY; MAPLE_MAX_PARAMS],
         }
     }
 }
 
-/// Inter-procedural call edge descriptor used by `maple_compose_summaries`.
+/// Inter-procedural call edge descriptor used by `maple_compose_summaries` (32 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapleSummaryEdge {
@@ -312,7 +517,7 @@ impl Default for MapleSummaryEdge {
     }
 }
 
-/// Caller-supplied execution context for `maple_solve_cfg` (exact 128-byte C-ABI).
+/// Caller-supplied execution context for `maple_solve_cfg` (exact 144-byte C-ABI v2).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct MapleSolveCtx {
@@ -336,10 +541,13 @@ pub struct MapleSolveCtx {
     pub hit_count: u32,
     pub iters_run: u32,
     pub out_summary: *mut MapleFuncSummary,
+    pub charset_masks: *const MapleCharSet128,
+    pub num_charset_masks: u32,
+    pub pad_v2: u32,
     pub reserved: u64,
 }
 
-/// Signature needle for `maple_scan_bytes` (SIMD byte prefilter).
+/// Signature needle for `maple_scan_bytes` (SIMD byte prefilter, 16 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MapleNeedle {

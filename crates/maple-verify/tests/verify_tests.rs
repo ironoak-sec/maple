@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
 use ironoak::{Language, Parser};
+use maple_abi::MapleCharSet128;
 use maple_verify::{
     IacFinding, SinkVerdict, TAINT_SENTINEL, all_iac_rules, analyze_iac_file,
-    lower_to_resource_graph, verify_bash_sink, verify_html_sink, verify_sql_sink,
+    default_required_charset_for_rule, format_witness_chars, lower_to_resource_graph,
+    verify_bash_sink, verify_html_sink, verify_sql_sink,
 };
 
 fn scan(lang_name: &str, source: &str) -> Vec<IacFinding> {
@@ -267,6 +269,7 @@ fn secondary_bash_quote_breakout_comments_and_injectable_positions() {
         SinkVerdict::Injectable {
             context: "single-quoted shell string (quote-breakout injectable)".to_string(),
             bypasses_html_escape: false,
+            required_charset: MapleCharSet128::from_bytes(b"'"),
         }
     );
 
@@ -317,6 +320,306 @@ fn secondary_bash_quote_breakout_comments_and_injectable_positions() {
         verify_bash_sink(&backticks),
         SinkVerdict::Injectable { .. }
     ));
+}
+
+#[test]
+fn grammar_slot_exact_required_charsets_sql_html_bash() {
+    // --- SQL ---
+    let sql_sq = verify_sql_sink(&format!(
+        "SELECT * FROM users WHERE name = '{TAINT_SENTINEL}'"
+    ));
+    assert_eq!(
+        sql_sq.required_charset(),
+        Some(MapleCharSet128::from_bytes(b"'\\"))
+    );
+
+    let sql_dq = verify_sql_sink(&format!(
+        "SELECT * FROM users WHERE \"{TAINT_SENTINEL}\" = 1"
+    ));
+    assert_eq!(
+        sql_dq.required_charset(),
+        Some(MapleCharSet128::from_bytes(b"\"\\"))
+    );
+
+    for tpl in [
+        format!("SELECT * FROM users WHERE id = {TAINT_SENTINEL}"),
+        format!("SELECT id FROM orders ORDER BY {TAINT_SENTINEL} DESC"),
+        format!("SELECT * FROM {TAINT_SENTINEL} WHERE active = 1"),
+    ] {
+        assert_eq!(
+            verify_sql_sink(&tpl).required_charset(),
+            Some(MapleCharSet128::from_bytes(b" \t\n\r;'\"()-/*=")),
+            "SQL unquoted charset mismatch for `{tpl}`"
+        );
+    }
+
+    // --- HTML ---
+    assert_eq!(
+        verify_html_sink(&format!("<p>{TAINT_SENTINEL}</p>"), false).required_charset(),
+        Some(MapleCharSet128::from_bytes(b"<"))
+    );
+    assert_eq!(
+        verify_html_sink(&format!("<div class=\"{TAINT_SENTINEL}\">x</div>"), false)
+            .required_charset(),
+        Some(MapleCharSet128::from_bytes(b"\""))
+    );
+    assert_eq!(
+        verify_html_sink(&format!("<div class='{TAINT_SENTINEL}'>x</div>"), false)
+            .required_charset(),
+        Some(MapleCharSet128::from_bytes(b"'"))
+    );
+    assert_eq!(
+        verify_html_sink(&format!("<div class={TAINT_SENTINEL}>x</div>"), false),
+        SinkVerdict::Injectable {
+            context: "unquoted HTML attribute (class)".to_string(),
+            bypasses_html_escape: true,
+            required_charset: MapleCharSet128::from_bytes(b" \t\n\r>/"),
+        }
+    );
+    let expected_tag_hdr =
+        MapleCharSet128::alpha().union(MapleCharSet128::from_bytes(b" \t\n\r>/="));
+    for tpl in [
+        format!("<{TAINT_SENTINEL}>"),
+        format!("<div {TAINT_SENTINEL}>"),
+        format!("<div {TAINT_SENTINEL}=\"1\">x</div>"),
+    ] {
+        let v = verify_html_sink(&tpl, false);
+        assert!(
+            matches!(
+                v,
+                SinkVerdict::Injectable {
+                    bypasses_html_escape: true,
+                    required_charset,
+                    ..
+                } if required_charset == expected_tag_hdr
+            ),
+            "tag/header charset mismatch for `{tpl}`, got {v:?}"
+        );
+    }
+    for tpl in [
+        format!("<script>const u = '{TAINT_SENTINEL}';</script>"),
+        format!("<style>body {{ content: '{TAINT_SENTINEL}'; }}</style>"),
+    ] {
+        assert_eq!(
+            verify_html_sink(&tpl, true).required_charset(),
+            Some(MapleCharSet128::from_bytes(b"'\"\\<\n\r;()=")),
+            "script/style body charset mismatch for `{tpl}`"
+        );
+    }
+    assert_eq!(
+        verify_html_sink(
+            &format!("<button onclick=\"run('{TAINT_SENTINEL}')\">Go</button>"),
+            true
+        )
+        .required_charset(),
+        Some(MapleCharSet128::from_bytes(b"();='\"\\"))
+    );
+    for attr in ["href", "src", "action", "formaction"] {
+        let tpl = format!("<a {attr}=\"{TAINT_SENTINEL}\">link</a>");
+        assert_eq!(
+            verify_html_sink(&tpl, true).required_charset(),
+            Some(MapleCharSet128::from_bytes(b":'\"<>")),
+            "URL attr charset mismatch for `{tpl}`"
+        );
+    }
+
+    // --- Bash ---
+    assert_eq!(
+        verify_bash_sink(&format!("grep '{TAINT_SENTINEL}' /var/log/app.log")).required_charset(),
+        Some(MapleCharSet128::from_bytes(b"'"))
+    );
+    assert_eq!(
+        verify_bash_sink(&format!("grep \"{TAINT_SENTINEL}\" /var/log/app.log")).required_charset(),
+        Some(MapleCharSet128::from_bytes(b"\"$`\\"))
+    );
+    let expected_bash_unquoted = MapleCharSet128::from_bytes(b";|&$()`<> \t\n\r'\"\\");
+    for tpl in [
+        format!("grep {TAINT_SENTINEL} /var/log/app.log"),
+        format!("{TAINT_SENTINEL} /var/log/app.log"),
+        format!("cat /etc/hosts | grep {TAINT_SENTINEL}"),
+        format!("echo $({TAINT_SENTINEL})"),
+        format!("echo \"$({TAINT_SENTINEL})\""),
+    ] {
+        assert_eq!(
+            verify_bash_sink(&tpl).required_charset(),
+            Some(expected_bash_unquoted),
+            "Bash unquoted charset mismatch for `{tpl}`"
+        );
+    }
+}
+
+#[test]
+fn html_escape_algebra_proves_safe_text_and_detects_unquoted_and_url_bypasses() {
+    let after_esc = MapleCharSet128::after_html_escape();
+
+    // Plain HTML text `<p>__MAPLE_TAINT__</p>`: after HTML escape, intersection is EMPTY.
+    let text_req = verify_html_sink(&format!("<p>{TAINT_SENTINEL}</p>"), false)
+        .required_charset()
+        .expect("plain text is injectable when unescaped");
+    assert!(
+        after_esc.intersect(text_req).is_empty(),
+        "expected HTML escape to neutralize plain text; surviving: {}",
+        format_witness_chars(after_esc.intersect(text_req))
+    );
+
+    // Double-quoted and single-quoted safe attributes: after HTML escape, intersection is EMPTY.
+    for tpl in [
+        format!("<div class=\"{TAINT_SENTINEL}\">box</div>"),
+        format!("<div class='{TAINT_SENTINEL}'>box</div>"),
+    ] {
+        let req = verify_html_sink(&tpl, false)
+            .required_charset()
+            .expect("quoted attr is injectable when unescaped");
+        assert!(after_esc.intersect(req).is_empty());
+    }
+
+    // Unquoted attribute `<div class=__MAPLE_TAINT__>`: required includes `' '` and `'>'`,
+    // and `after_html_escape().intersect(required)` is NON-EMPTY (`' '` survives!).
+    let unquoted_req = verify_html_sink(&format!("<div class={TAINT_SENTINEL}>"), false)
+        .required_charset()
+        .expect("unquoted attr is injectable");
+    assert!(unquoted_req.contains_byte(b' '));
+    assert!(unquoted_req.contains_byte(b'>'));
+    let unquoted_surviving = after_esc.intersect(unquoted_req);
+    assert!(!unquoted_surviving.is_empty());
+    assert!(unquoted_surviving.contains_byte(b' '));
+
+    // URL attribute `href="__MAPLE_TAINT__"`: `after_html_escape().intersect(required)` is
+    // NON-EMPTY and contains `':'` (proving `javascript:` bypasses HTML entity escaping!).
+    let href_req = verify_html_sink(&format!("<a href=\"{TAINT_SENTINEL}\">go</a>"), true)
+        .required_charset()
+        .expect("href attr is injectable even when HTML-escaped");
+    let href_surviving = after_esc.intersect(href_req);
+    assert!(!href_surviving.is_empty());
+    assert_eq!(href_surviving, MapleCharSet128::from_bytes(b":"));
+    assert_eq!(format_witness_chars(href_surviving), "[':']");
+}
+
+#[test]
+fn alnum_slug_charset_disjoint_from_injection_grammar_slots_and_rule_defaults() {
+    let slug = MapleCharSet128::alnum().with_byte(b'_').with_byte(b'-');
+    let word = MapleCharSet128::word();
+
+    // SQL single-quoted & double-quoted slots are completely disjoint from `[A-Za-z0-9_-]`.
+    for tpl in [
+        format!("SELECT * FROM users WHERE slug = '{TAINT_SENTINEL}'"),
+        format!("SELECT * FROM users WHERE \"{TAINT_SENTINEL}\" = 1"),
+    ] {
+        let req = verify_sql_sink(&tpl).required_charset().unwrap();
+        assert!(
+            slug.intersect(req).is_empty(),
+            "unexpected overlap for `{tpl}`: {}",
+            format_witness_chars(slug.intersect(req))
+        );
+    }
+
+    // SQL unquoted slots are disjoint from `[A-Za-z0-9_]` (`word()`) and `[0-9]`, while
+    // `'-'` is flagged in unquoted SQL because `--` starts a SQL comment / `-` is an operator.
+    let sql_unquoted = verify_sql_sink(&format!("SELECT * FROM users WHERE id = {TAINT_SENTINEL}"))
+        .required_charset()
+        .unwrap();
+    assert!(word.intersect(sql_unquoted).is_empty());
+    assert!(MapleCharSet128::digits().intersect(sql_unquoted).is_empty());
+    assert_eq!(
+        slug.intersect(sql_unquoted),
+        MapleCharSet128::from_bytes(b"-")
+    );
+
+    // HTML text, double-quoted attr, single-quoted attr, unquoted attr, script body,
+    // event handler, and URL attr are all disjoint from `[A-Za-z0-9_-]`.
+    for tpl in [
+        format!("<p>{TAINT_SENTINEL}</p>"),
+        format!("<div class=\"{TAINT_SENTINEL}\">x</div>"),
+        format!("<div class='{TAINT_SENTINEL}'>x</div>"),
+        format!("<div class={TAINT_SENTINEL}>x</div>"),
+        format!("<script>const x = '{TAINT_SENTINEL}';</script>"),
+        format!("<button onclick=\"fn('{TAINT_SENTINEL}')\">x</button>"),
+        format!("<a href=\"{TAINT_SENTINEL}\">x</a>"),
+    ] {
+        let req = verify_html_sink(&tpl, false).required_charset().unwrap();
+        assert!(
+            slug.intersect(req).is_empty(),
+            "unexpected overlap for HTML `{tpl}`: {}",
+            format_witness_chars(slug.intersect(req))
+        );
+    }
+
+    // Bash single-quoted, double-quoted, and unquoted slots are all disjoint from `[A-Za-z0-9_-]`.
+    for tpl in [
+        format!("grep '{TAINT_SENTINEL}' /var/log/app.log"),
+        format!("grep \"{TAINT_SENTINEL}\" /var/log/app.log"),
+        format!("grep {TAINT_SENTINEL} /var/log/app.log"),
+        format!("cat /etc/hosts | grep {TAINT_SENTINEL}"),
+    ] {
+        let req = verify_bash_sink(&tpl).required_charset().unwrap();
+        assert!(
+            slug.intersect(req).is_empty(),
+            "unexpected overlap for Bash `{tpl}`: {}",
+            format_witness_chars(slug.intersect(req))
+        );
+    }
+
+    // Default required charsets for rules without captured templates:
+    // Path (4), LDAPi (8), XPathi (9), Open Redirect (11), Header/CRLF (12), Logi (13), SSTI (14),
+    // plus CMDi (2), XSS (3), XXE (7).
+    let expected_defaults: &[(u32, &[u8])] = &[
+        (4, b"/\\."),
+        (8, b"*()\\\0"),
+        (9, b"'\"[]/"),
+        (11, b":/\\@"),
+        (12, b"\r\n"),
+        (13, b"\r\n"),
+        (14, b"{}$%<"),
+    ];
+    for &(rule_id, bytes) in expected_defaults {
+        let req = default_required_charset_for_rule(rule_id)
+            .expect("rule should define default required charset");
+        assert_eq!(req, MapleCharSet128::from_bytes(bytes));
+        assert!(
+            slug.intersect(req).is_empty(),
+            "unexpected overlap for rule {rule_id}: {}",
+            format_witness_chars(slug.intersect(req))
+        );
+    }
+
+    // CMDi (2), XSS (3), XXE (7) defaults are also disjoint from `[A-Za-z0-9_-]`,
+    // and SQLi (1) default is disjoint from `[A-Za-z0-9_]`.
+    for rule_id in [2u32, 3, 7] {
+        let req = default_required_charset_for_rule(rule_id).unwrap();
+        assert!(slug.intersect(req).is_empty());
+    }
+    assert!(
+        word.intersect(default_required_charset_for_rule(1).unwrap())
+            .is_empty()
+    );
+
+    // Non-metacharacter-gated rules return None.
+    for rule_id in [5u32, 6, 10, 15, 16, 17, 18, 19, 20, 21, 999] {
+        assert_eq!(default_required_charset_for_rule(rule_id), None);
+    }
+}
+
+#[test]
+fn format_witness_chars_formats_clean_deterministic_witnesses() {
+    assert_eq!(format_witness_chars(MapleCharSet128::EMPTY), "[]");
+    assert_eq!(
+        format_witness_chars(MapleCharSet128::from_bytes(b"'\\")),
+        r"['\'', '\\']"
+    );
+    assert_eq!(
+        format_witness_chars(MapleCharSet128::from_bytes(b"> ")),
+        "[' ', '>']"
+    );
+    assert_eq!(
+        format_witness_chars(MapleCharSet128::from_bytes(b"\r\n\t\0")),
+        r"['\0', '\t', '\n', '\r']"
+    );
+    // Caps at 8 witnesses in deterministic ascending ASCII order.
+    let ten = MapleCharSet128::from_bytes(b"abcdefghij");
+    assert_eq!(
+        format_witness_chars(ten),
+        "['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']"
+    );
 }
 
 // =============================================================================

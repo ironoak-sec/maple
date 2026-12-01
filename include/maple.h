@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define MAPLE_ABI_VERSION 1u
+#define MAPLE_ABI_VERSION 2u
 #define MAPLE_NO_BLOCK    0xFFFFFFFFu
 #define MAPLE_NO_ORIGIN   0xFFFFFFFFu
 #define MAPLE_MAX_PARAMS  8u
@@ -46,6 +46,14 @@ extern "C" {
 #define MAPLE_OP_ARG                 13u
 #define MAPLE_OP_RETURN              14u
 #define MAPLE_OP_STORE_FIELD_SUMMARY 15u
+#define MAPLE_OP_CHARSET_INTERSECT   16u
+#define MAPLE_OP_CHARSET_GUARD       17u
+#define MAPLE_OP_CHARSET_SINK        18u
+#define MAPLE_OP_TYPESTATE           19u
+
+#define MAPLE_TS_OP_SET   0u
+#define MAPLE_TS_OP_CLEAR 1u
+#define MAPLE_TS_OP_CHECK 2u
 
 #if defined(_MSC_VER)
 #define MAPLE_ALIGN16 __declspec(align(16))
@@ -55,10 +63,16 @@ extern "C" {
 #define MAPLE_ALIGN16 __attribute__((aligned(16)))
 #endif
 
+typedef struct MAPLE_ALIGN16 MapleCharSet128 {
+    uint64_t lo; /* offset 0: ASCII 0x00..=0x3F */
+    uint64_t hi; /* offset 8: ASCII 0x40..=0x7F */
+} MapleCharSet128; /* size 16 */
+
 typedef struct MAPLE_ALIGN16 MapleSlot {
-    uint64_t taint; /* offset 0  */
-    int64_t  val;   /* offset 8  */
-} MapleSlot;        /* size 16   */
+    uint64_t        taint;   /* offset 0  */
+    int64_t         val;     /* offset 8  */
+    MapleCharSet128 charset; /* offset 16 */
+} MapleSlot;                 /* size 32   */
 
 typedef struct MapleInst {
     uint8_t  op;    /* offset 0  */
@@ -77,11 +91,13 @@ typedef struct MapleBlock {
 } MapleBlock;            /* size 16   */
 
 typedef struct MapleKeyEntry {
-    uint32_t obj_id;   /* offset 0  */
-    uint32_t occupied; /* offset 4  */
-    uint64_t key_hash; /* offset 8  */
-    uint64_t taint;    /* offset 16 */
-} MapleKeyEntry;       /* size 24   */
+    uint32_t obj_id;     /* offset 0  */
+    uint32_t occupied;   /* offset 4  */
+    uint64_t key_hash;   /* offset 8  */
+    uint64_t taint;      /* offset 16 */
+    uint64_t charset_lo; /* offset 24 */
+    uint64_t charset_hi; /* offset 32 */
+} MapleKeyEntry;         /* size 40   */
 
 typedef struct MapleHit {
     uint32_t rule_id;     /* offset 0  */
@@ -90,18 +106,21 @@ typedef struct MapleHit {
     uint32_t origin_inst; /* offset 12 */
     uint64_t taint_mask;  /* offset 16 */
     uint64_t sink_mask;   /* offset 24 */
-} MapleHit;               /* size 32   */
+    uint64_t charset_lo;  /* offset 32 */
+    uint64_t charset_hi;  /* offset 40 */
+} MapleHit;               /* size 48   */
 
 typedef struct MapleFuncSummary {
-    uint64_t param_to_ret[8];  /* offset 0   */
-    uint64_t param_to_sink[8]; /* offset 64  */
-    uint32_t sink_rule_id[8];  /* offset 128 */
-    uint64_t ret_sources;      /* offset 160 */
-    uint64_t guard_clear_mask; /* offset 168 */
-    uint64_t param_to_receiver;/* offset 176 */
-    uint32_t flags;            /* offset 184 */
-    uint32_t num_params;       /* offset 188 */
-} MapleFuncSummary;            /* size 192   */
+    uint64_t        param_to_ret[8];      /* offset 0   */
+    uint64_t        param_to_sink[8];     /* offset 64  */
+    uint32_t        sink_rule_id[8];      /* offset 128 */
+    uint64_t        ret_sources;          /* offset 160 */
+    uint64_t        guard_clear_mask;     /* offset 168 */
+    uint64_t        param_to_receiver;    /* offset 176 */
+    uint32_t        flags;                /* offset 184 */
+    uint32_t        num_params;           /* offset 188 */
+    MapleCharSet128 param_charset_out[8]; /* offset 192 */
+} MapleFuncSummary;                       /* size 320   */
 
 typedef struct MapleSummaryEdge {
     uint32_t caller_idx;             /* offset 0  */
@@ -113,28 +132,31 @@ typedef struct MapleSummaryEdge {
 } MapleSummaryEdge;                  /* size 32   */
 
 typedef struct MapleSolveCtx {
-    uint32_t                abi_version;   /* offset 0   */
-    uint32_t                num_blocks;    /* offset 4   */
-    uint32_t                num_vars;      /* offset 8   */
-    uint32_t                num_insts;     /* offset 12  */
-    const MapleBlock*       blocks;        /* offset 16  */
-    const MapleInst*        insts;         /* offset 24  */
-    const MapleFuncSummary* summaries;     /* offset 32  */
-    uint32_t                num_summaries; /* offset 40  */
-    uint32_t                max_iters;     /* offset 44  */
-    MapleSlot*              in_states;     /* offset 48  */
-    MapleSlot*              out_states;    /* offset 56  */
-    uint32_t*               origins;       /* offset 64  */
-    uint8_t*                block_reach;   /* offset 72  */
-    MapleKeyEntry*          key_table;     /* offset 80  */
-    uint32_t                key_cap;       /* offset 88  */
-    uint32_t                hit_cap;       /* offset 92  */
-    MapleHit*               hits;          /* offset 96  */
-    uint32_t                hit_count;     /* offset 104 */
-    uint32_t                iters_run;     /* offset 108 */
-    MapleFuncSummary*       out_summary;   /* offset 112 */
-    uint64_t                reserved;      /* offset 120 */
-} MapleSolveCtx;                           /* size 128   */
+    uint32_t                abi_version;       /* offset 0   */
+    uint32_t                num_blocks;        /* offset 4   */
+    uint32_t                num_vars;          /* offset 8   */
+    uint32_t                num_insts;         /* offset 12  */
+    const MapleBlock*       blocks;            /* offset 16  */
+    const MapleInst*        insts;             /* offset 24  */
+    const MapleFuncSummary* summaries;         /* offset 32  */
+    uint32_t                num_summaries;     /* offset 40  */
+    uint32_t                max_iters;         /* offset 44  */
+    MapleSlot*              in_states;         /* offset 48  */
+    MapleSlot*              out_states;        /* offset 56  */
+    uint32_t*               origins;           /* offset 64  */
+    uint8_t*                block_reach;       /* offset 72  */
+    MapleKeyEntry*          key_table;         /* offset 80  */
+    uint32_t                key_cap;           /* offset 88  */
+    uint32_t                hit_cap;           /* offset 92  */
+    MapleHit*               hits;              /* offset 96  */
+    uint32_t                hit_count;         /* offset 104 */
+    uint32_t                iters_run;         /* offset 108 */
+    MapleFuncSummary*       out_summary;       /* offset 112 */
+    const MapleCharSet128*  charset_masks;     /* offset 120 */
+    uint32_t                num_charset_masks; /* offset 128 */
+    uint32_t                pad_v2;            /* offset 132 */
+    uint64_t                reserved;          /* offset 136 */
+} MapleSolveCtx;                               /* size 144   */
 
 typedef struct MapleNeedle {
     uint8_t  bytes[8];  /* offset 0  */

@@ -26,16 +26,18 @@ use std::time::Instant;
 use ironoak::{Language, Limits, ParallelConfig, parse_polyglot_map};
 use ironoak_ir::{FileId, FileIr, WorkspaceIr, lower_tree};
 use maple_abi::{
-    ALL_SOURCE_BITS, MAPLE_ERR_HIT_CAP, MAPLE_ERR_KEY_CAP, MAPLE_MAX_PARAMS, MAPLE_NO_ORIGIN,
-    MapleBlock, MapleFuncSummary, MapleInst, MapleNeedle, OP_CALL_SUMMARY, OP_SINK,
+    ALL_SOURCE_BITS, ALL_TYPESTATE_BITS, MAPLE_ERR_HIT_CAP, MAPLE_ERR_KEY_CAP, MAPLE_MAX_PARAMS,
+    MAPLE_NO_ORIGIN, MapleBlock, MapleCharSet128, MapleFuncSummary, MapleInst, MapleNeedle,
+    OP_CALL_SUMMARY, OP_SINK,
 };
 use maple_lower::{LoweredFile, LoweredFunction, link_workspace, lower_file, rule_by_id};
 use maple_runtime::{
-    SolverScratch, compose_summaries, index_lines, scan_bytes, solve_cfg, solve_cfg_summary_only,
+    SolverScratch, compose_summaries, index_lines, scan_bytes, solve_cfg_summary_only_with_masks,
+    solve_cfg_with_masks,
 };
 use maple_verify::{
-    IacFinding, SinkVerdict, all_iac_rules, analyze_iac_file, verify_bash_sink, verify_html_sink,
-    verify_sql_sink,
+    IacFinding, SinkVerdict, all_iac_rules, analyze_iac_file, default_required_charset_for_rule,
+    format_witness_chars, verify_bash_sink, verify_html_sink, verify_sql_sink,
 };
 
 use crate::ioq::evaluate_ioq_rules;
@@ -369,11 +371,12 @@ fn run_pipeline(
                 ..MapleFuncSummary::default()
             };
 
-            let _ = solve_cfg_summary_only(
+            let _ = solve_cfg_summary_only_with_masks(
                 &func.blocks,
                 &func.insts,
                 func.num_vars as usize,
                 &summaries,
+                &func.charset_masks,
                 0,
                 &mut scratch,
                 Some(&mut summary),
@@ -432,6 +435,7 @@ fn run_pipeline(
                 func_insts,
                 func.num_vars as usize,
                 &summaries,
+                &func.charset_masks,
                 &mut scratch,
                 None,
             ) else {
@@ -441,10 +445,12 @@ fn run_pipeline(
             let mut hit_inst_indices: HashSet<u32> = HashSet::new();
 
             for &hit in scratch.hits() {
-                // Report hits backed by explicit attacker sources (`ALL_SOURCE_BITS`), OR
-                // parameter-derived injection hits on uncalled public library root APIs.
+                // Report hits backed by explicit attacker sources (`ALL_SOURCE_BITS`),
+                // unified typestate violations (`ALL_TYPESTATE_BITS`), OR parameter-derived
+                // injection hits on uncalled public library root APIs.
                 let has_explicit_source = (hit.taint_mask & ALL_SOURCE_BITS) != 0;
-                if !has_explicit_source && !allow_library_root_param_hits {
+                let is_typestate_hit = (hit.sink_mask & ALL_TYPESTATE_BITS) != 0;
+                if !has_explicit_source && !is_typestate_hit && !allow_library_root_param_hits {
                     continue;
                 }
                 hit_inst_indices.insert(hit.inst_idx);
@@ -452,10 +458,14 @@ fn run_pipeline(
                     continue;
                 };
 
+                let hit_charset = MapleCharSet128 {
+                    lo: hit.charset_lo,
+                    hi: hit.charset_hi,
+                };
                 let mut verified_ctx: Option<(&'static str, String)> = None;
                 let mut suppressed = false;
 
-                // Secondary Ironoak AST verification if this sink has a captured template.
+                // Secondary Ironoak AST + CharSet128 grammar-slot exploitability proof.
                 if let Some(tpl) = func
                     .sink_templates
                     .iter()
@@ -472,12 +482,43 @@ fn run_pipeline(
                             stats.secondary_suppressed += 1;
                             suppressed = true;
                         }
-                        SinkVerdict::Injectable { context, .. } => {
-                            stats.secondary_verified += 1;
-                            verified_ctx = Some((tpl.secondary_lang, context));
+                        SinkVerdict::Injectable {
+                            context,
+                            required_charset,
+                            ..
+                        } => {
+                            let witness = hit_charset.intersect(required_charset);
+                            if !is_typestate_hit
+                                && !hit_charset.is_empty()
+                                && !required_charset.is_empty()
+                                && witness.is_empty()
+                            {
+                                // Attacker cannot supply ANY metacharacter required by this AST slot.
+                                stats.secondary_suppressed += 1;
+                                suppressed = true;
+                            } else {
+                                stats.secondary_verified += 1;
+                                let detail = if !witness.is_empty() {
+                                    format!(
+                                        "{context}; witness chars {}",
+                                        format_witness_chars(witness)
+                                    )
+                                } else {
+                                    context
+                                };
+                                verified_ctx = Some((tpl.secondary_lang, detail));
+                            }
                         }
                         SinkVerdict::Unknown => {}
                     }
+                } else if !is_typestate_hit
+                    && !hit_charset.is_empty()
+                    && let Some(req_cs) = default_required_charset_for_rule(hit.rule_id)
+                    && hit_charset.intersect(req_cs).is_empty()
+                {
+                    // CharSet128 proves no required metacharacter for this sink class can arrive.
+                    stats.secondary_suppressed += 1;
+                    suppressed = true;
                 }
 
                 if suppressed {
@@ -619,6 +660,7 @@ fn run_pipeline(
                 let SinkVerdict::Injectable {
                     context,
                     bypasses_html_escape: true,
+                    required_charset,
                 } = verify_html_sink(&tpl.template, true)
                 else {
                     continue;
@@ -639,12 +681,21 @@ fn run_pipeline(
                 let src_var = inst.src1 as usize;
                 let num_vars = func.num_vars as usize;
                 let state_idx = blk_idx * num_vars + src_var;
-                let reached_taint = scratch
+                let reached_slot = scratch
                     .out_states()
                     .get(state_idx)
-                    .map(|s| s.taint)
-                    .unwrap_or(0);
-                if (reached_taint & ALL_SOURCE_BITS) == 0 {
+                    .copied()
+                    .unwrap_or_default();
+                if (reached_slot.taint & ALL_SOURCE_BITS) == 0 {
+                    continue;
+                }
+                // If CharSet128 survived (e.g. via OP_CHARSET_INTERSECT) and has zero overlap
+                // with the grammar slot's required metacharacters, suppress as proven safe!
+                if !reached_slot.charset.is_empty()
+                    && !required_charset.is_empty()
+                    && reached_slot.charset.intersect(required_charset).is_empty()
+                {
+                    stats.secondary_suppressed += 1;
                     continue;
                 }
 
@@ -679,7 +730,7 @@ fn run_pipeline(
                         message: format!(
                             "Untrusted input enters `{}` ({})",
                             func.name,
-                            describe_source_bits(reached_taint)
+                            describe_source_bits(reached_slot.taint)
                         ),
                         snippet: if orig_snip.is_empty() {
                             None
@@ -822,6 +873,7 @@ fn solve_cfg_with_growth(
     insts: &[MapleInst],
     num_vars: usize,
     summaries: &[MapleFuncSummary],
+    charset_masks: &[MapleCharSet128],
     scratch: &mut SolverScratch,
     mut out_summary: Option<&mut MapleFuncSummary>,
 ) -> Result<maple_runtime::SolveResult, i32> {
@@ -829,11 +881,12 @@ fn solve_cfg_with_growth(
     let mut key_cap = scratch.key_table().len().max(256);
 
     for _ in 0..5 {
-        let res = solve_cfg(
+        let res = solve_cfg_with_masks(
             blocks,
             insts,
             num_vars,
             summaries,
+            charset_masks,
             0,
             scratch,
             out_summary.as_deref_mut(),

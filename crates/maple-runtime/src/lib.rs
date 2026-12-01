@@ -15,11 +15,18 @@ pub use maple_abi::*;
 // -----------------------------------------------------------------------------
 
 const _: () = {
+    // MapleCharSet128
+    assert!(size_of::<MapleCharSet128>() == 16);
+    assert!(align_of::<MapleCharSet128>() == 16);
+    assert!(offset_of!(MapleCharSet128, lo) == 0);
+    assert!(offset_of!(MapleCharSet128, hi) == 8);
+
     // MapleSlot
-    assert!(size_of::<MapleSlot>() == 16);
+    assert!(size_of::<MapleSlot>() == 32);
     assert!(align_of::<MapleSlot>() == 16);
     assert!(offset_of!(MapleSlot, taint) == 0);
     assert!(offset_of!(MapleSlot, val) == 8);
+    assert!(offset_of!(MapleSlot, charset) == 16);
 
     // MapleInst
     assert!(size_of::<MapleInst>() == 16);
@@ -40,15 +47,17 @@ const _: () = {
     assert!(offset_of!(MapleBlock, succ_false) == 12);
 
     // MapleKeyEntry
-    assert!(size_of::<MapleKeyEntry>() == 24);
+    assert!(size_of::<MapleKeyEntry>() == 40);
     assert!(align_of::<MapleKeyEntry>() == 8);
     assert!(offset_of!(MapleKeyEntry, obj_id) == 0);
     assert!(offset_of!(MapleKeyEntry, occupied) == 4);
     assert!(offset_of!(MapleKeyEntry, key_hash) == 8);
     assert!(offset_of!(MapleKeyEntry, taint) == 16);
+    assert!(offset_of!(MapleKeyEntry, charset_lo) == 24);
+    assert!(offset_of!(MapleKeyEntry, charset_hi) == 32);
 
     // MapleHit
-    assert!(size_of::<MapleHit>() == 32);
+    assert!(size_of::<MapleHit>() == 48);
     assert!(align_of::<MapleHit>() == 8);
     assert!(offset_of!(MapleHit, rule_id) == 0);
     assert!(offset_of!(MapleHit, inst_idx) == 4);
@@ -56,10 +65,12 @@ const _: () = {
     assert!(offset_of!(MapleHit, origin_inst) == 12);
     assert!(offset_of!(MapleHit, taint_mask) == 16);
     assert!(offset_of!(MapleHit, sink_mask) == 24);
+    assert!(offset_of!(MapleHit, charset_lo) == 32);
+    assert!(offset_of!(MapleHit, charset_hi) == 40);
 
     // MapleFuncSummary
-    assert!(size_of::<MapleFuncSummary>() == 192);
-    assert!(align_of::<MapleFuncSummary>() == 8);
+    assert!(size_of::<MapleFuncSummary>() == 320);
+    assert!(align_of::<MapleFuncSummary>() == 16);
     assert!(offset_of!(MapleFuncSummary, param_to_ret) == 0);
     assert!(offset_of!(MapleFuncSummary, param_to_sink) == 64);
     assert!(offset_of!(MapleFuncSummary, sink_rule_id) == 128);
@@ -68,6 +79,7 @@ const _: () = {
     assert!(offset_of!(MapleFuncSummary, param_to_receiver) == 176);
     assert!(offset_of!(MapleFuncSummary, flags) == 184);
     assert!(offset_of!(MapleFuncSummary, num_params) == 188);
+    assert!(offset_of!(MapleFuncSummary, param_charset_out) == 192);
 
     // MapleSummaryEdge
     assert!(size_of::<MapleSummaryEdge>() == 32);
@@ -80,7 +92,7 @@ const _: () = {
     assert!(offset_of!(MapleSummaryEdge, arg_sanitize_mask) == 24);
 
     // MapleSolveCtx
-    assert!(size_of::<MapleSolveCtx>() == 128);
+    assert!(size_of::<MapleSolveCtx>() == 144);
     assert!(align_of::<MapleSolveCtx>() == 8);
     assert!(offset_of!(MapleSolveCtx, abi_version) == 0);
     assert!(offset_of!(MapleSolveCtx, num_blocks) == 4);
@@ -102,7 +114,10 @@ const _: () = {
     assert!(offset_of!(MapleSolveCtx, hit_count) == 104);
     assert!(offset_of!(MapleSolveCtx, iters_run) == 108);
     assert!(offset_of!(MapleSolveCtx, out_summary) == 112);
-    assert!(offset_of!(MapleSolveCtx, reserved) == 120);
+    assert!(offset_of!(MapleSolveCtx, charset_masks) == 120);
+    assert!(offset_of!(MapleSolveCtx, num_charset_masks) == 128);
+    assert!(offset_of!(MapleSolveCtx, pad_v2) == 132);
+    assert!(offset_of!(MapleSolveCtx, reserved) == 136);
 
     // MapleNeedle
     assert!(size_of::<MapleNeedle>() == 16);
@@ -362,12 +377,14 @@ pub struct SolveResult {
     pub reachable_blocks: usize,
 }
 
-/// Solves a function CFG using Maple's hand-written assembly 128-bit dual-lane
+/// Solves a function CFG using Maple's hand-written assembly 256-bit 3-plane
 /// fixed-point solver (`maple_solve_cfg`), collecting security hits into `scratch`.
 ///
 /// If `scratch` has `hit_cap == 0`, any firing sink returns `Err(MAPLE_ERR_HIT_CAP)`
 /// rather than silently dropping hits; use [`solve_cfg_summary_only`] when only
 /// extracting function summaries without hit collection.
+///
+/// For CFGs using ABI v2 `OP_CHARSET_*` opcodes, call [`solve_cfg_with_masks`].
 ///
 /// On success, emitted hits are available via `scratch.hits()` and converged
 /// states via `scratch.in_states()` / `scratch.out_states()` / `scratch.block_reach()`.
@@ -380,11 +397,37 @@ pub fn solve_cfg(
     scratch: &mut SolverScratch,
     out_summary: Option<&mut MapleFuncSummary>,
 ) -> Result<SolveResult, i32> {
+    solve_cfg_with_masks(
+        blocks,
+        insts,
+        num_vars,
+        summaries,
+        &[],
+        max_iters,
+        scratch,
+        out_summary,
+    )
+}
+
+/// Solves a function CFG with an explicit ABI v2 `charset_masks` table for
+/// `OP_CHARSET_INTERSECT`, `OP_CHARSET_GUARD`, and `OP_CHARSET_SINK`.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_cfg_with_masks(
+    blocks: &[MapleBlock],
+    insts: &[MapleInst],
+    num_vars: usize,
+    summaries: &[MapleFuncSummary],
+    charset_masks: &[MapleCharSet128],
+    max_iters: u32,
+    scratch: &mut SolverScratch,
+    out_summary: Option<&mut MapleFuncSummary>,
+) -> Result<SolveResult, i32> {
     solve_cfg_inner(
         blocks,
         insts,
         num_vars,
         summaries,
+        charset_masks,
         max_iters,
         scratch,
         out_summary,
@@ -403,11 +446,37 @@ pub fn solve_cfg_summary_only(
     scratch: &mut SolverScratch,
     out_summary: Option<&mut MapleFuncSummary>,
 ) -> Result<SolveResult, i32> {
+    solve_cfg_summary_only_with_masks(
+        blocks,
+        insts,
+        num_vars,
+        summaries,
+        &[],
+        max_iters,
+        scratch,
+        out_summary,
+    )
+}
+
+/// Solves a function CFG strictly for summary extraction with an explicit ABI v2
+/// `charset_masks` table (`hits = null`).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_cfg_summary_only_with_masks(
+    blocks: &[MapleBlock],
+    insts: &[MapleInst],
+    num_vars: usize,
+    summaries: &[MapleFuncSummary],
+    charset_masks: &[MapleCharSet128],
+    max_iters: u32,
+    scratch: &mut SolverScratch,
+    out_summary: Option<&mut MapleFuncSummary>,
+) -> Result<SolveResult, i32> {
     solve_cfg_inner(
         blocks,
         insts,
         num_vars,
         summaries,
+        charset_masks,
         max_iters,
         scratch,
         out_summary,
@@ -421,6 +490,7 @@ fn solve_cfg_inner(
     insts: &[MapleInst],
     num_vars: usize,
     summaries: &[MapleFuncSummary],
+    charset_masks: &[MapleCharSet128],
     max_iters: u32,
     scratch: &mut SolverScratch,
     out_summary: Option<&mut MapleFuncSummary>,
@@ -430,6 +500,7 @@ fn solve_cfg_inner(
     let num_vars_u32 = u32::try_from(num_vars).map_err(|_| MAPLE_ERR_BAD_CFG)?;
     let num_insts = u32::try_from(insts.len()).map_err(|_| MAPLE_ERR_BAD_CFG)?;
     let num_summaries = u32::try_from(summaries.len()).map_err(|_| MAPLE_ERR_BAD_CFG)?;
+    let num_charset_masks = u32::try_from(charset_masks.len()).map_err(|_| MAPLE_ERR_BAD_CFG)?;
     let key_cap = u32::try_from(scratch.key_table.len()).map_err(|_| MAPLE_ERR_KEY_CAP)?;
     let hit_cap = if collect_hits {
         u32::try_from(scratch.hits.len()).map_err(|_| MAPLE_ERR_HIT_CAP)?
@@ -492,6 +563,13 @@ fn solve_cfg_inner(
             Some(s) => s as *mut MapleFuncSummary,
             None => ptr::null_mut(),
         },
+        charset_masks: if charset_masks.is_empty() {
+            ptr::null()
+        } else {
+            charset_masks.as_ptr()
+        },
+        num_charset_masks,
+        pad_v2: 0,
         reserved: 0,
     };
 
@@ -651,6 +729,13 @@ mod tests {
                                 summaries[caller_idx].param_to_ret[p] = old | add;
                                 changed = true;
                             }
+                            let callee_cs = summaries[callee_idx].param_charset_out[j];
+                            let caller_cs = summaries[caller_idx].param_charset_out[p];
+                            let new_cs = caller_cs.union(callee_cs);
+                            if new_cs != caller_cs {
+                                summaries[caller_idx].param_charset_out[p] = new_cs;
+                                changed = true;
+                            }
                         }
                         let prop_sink = summaries[callee_idx].param_to_sink[j] & san;
                         if prop_sink != 0 {
@@ -693,6 +778,7 @@ mod tests {
         insts: &[MapleInst],
         num_vars: usize,
         summaries: &[MapleFuncSummary],
+        charset_masks: &[MapleCharSet128],
         max_iters_in: u32,
         key_cap: usize,
         hit_cap: usize,
@@ -765,6 +851,9 @@ mod tests {
                         }
                         st.out_states[base + dst].taint |= inst.imm;
                         st.out_states[base + dst].val = CONST_TOP_VAL;
+                        if (inst.imm & (ALL_SOURCE_BITS | ALL_INJECTION_HAZ)) != 0 {
+                            st.out_states[base + dst].charset = MapleCharSet128::ALL;
+                        }
                         if st.origins[dst] == MAPLE_NO_ORIGIN {
                             st.origins[dst] = inst_idx as u32;
                         }
@@ -782,10 +871,13 @@ mod tests {
                         }
                         let t1 = st.out_states[base + src1].taint;
                         let t2 = st.out_states[base + src2].taint;
+                        let c1 = st.out_states[base + src1].charset;
+                        let c2 = st.out_states[base + src2].charset;
                         let o1 = st.origins[src1];
                         let o2 = st.origins[src2];
                         st.out_states[base + dst].taint = t1 | t2;
                         st.out_states[base + dst].val = CONST_TOP_VAL;
+                        st.out_states[base + dst].charset = c1.union(c2);
                         st.origins[dst] = if t1 != 0 { o1 } else { o2 };
                     }
                     OP_SANITIZE => {
@@ -793,9 +885,15 @@ mod tests {
                             return Err(MAPLE_ERR_BAD_CFG);
                         }
                         let t = st.out_states[base + src1].taint & !inst.imm;
+                        let cs = if (t & ALL_INJECTION_HAZ) == 0 {
+                            MapleCharSet128::EMPTY
+                        } else {
+                            st.out_states[base + src1].charset
+                        };
                         let o = st.origins[src1];
                         st.out_states[base + dst].taint = t;
                         st.out_states[base + dst].val = CONST_TOP_VAL;
+                        st.out_states[base + dst].charset = cs;
                         st.origins[dst] = if t != 0 { o } else { MAPLE_NO_ORIGIN };
                     }
                     OP_KILL => {
@@ -804,6 +902,7 @@ mod tests {
                         }
                         st.out_states[base + dst].taint = 0;
                         st.out_states[base + dst].val = inst.imm as i64;
+                        st.out_states[base + dst].charset = MapleCharSet128::EMPTY;
                         st.origins[dst] = MAPLE_NO_ORIGIN;
                     }
                     OP_CONST_BINOP => {
@@ -815,6 +914,7 @@ mod tests {
                         let o1 = st.origins[src1];
                         let o2 = st.origins[src2];
                         st.out_states[base + dst].taint = s1.taint | s2.taint;
+                        st.out_states[base + dst].charset = s1.charset.union(s2.charset);
                         st.origins[dst] = if s1.taint != 0 { o1 } else { o2 };
                         let tag1 = const_tag(s1.val);
                         let tag2 = const_tag(s2.val);
@@ -883,12 +983,16 @@ mod tests {
                             return Err(MAPLE_ERR_BAD_CFG);
                         }
                         st.out_states[base + src1].taint &= !inst.imm;
+                        if (st.out_states[base + src1].taint & ALL_INJECTION_HAZ) == 0 {
+                            st.out_states[base + src1].charset = MapleCharSet128::EMPTY;
+                        }
                     }
                     OP_STORE_KEY => {
                         if dst >= num_vars || src2 >= num_vars {
                             return Err(MAPLE_ERR_BAD_CFG);
                         }
                         let val_taint = st.out_states[base + src2].taint;
+                        let val_cs = st.out_states[base + src2].charset;
                         st.out_states[base + dst].val = CONST_TOP_VAL;
                         let key_hash = if inst.aux == 1 {
                             Some(inst.imm)
@@ -916,15 +1020,24 @@ mod tests {
                                     e.occupied = 1;
                                     e.key_hash = kh;
                                     e.taint = val_taint;
-                                    if val_taint != 0 {
+                                    e.charset_lo = val_cs.lo;
+                                    e.charset_hi = val_cs.hi;
+                                    if (val_taint | val_cs.lo | val_cs.hi) != 0 {
                                         key_changed = true;
                                     }
                                     stored = true;
                                     break;
                                 } else if e.obj_id == dst as u32 && e.key_hash == kh {
                                     let new_taint = e.taint | val_taint;
-                                    if new_taint != e.taint {
+                                    let new_lo = e.charset_lo | val_cs.lo;
+                                    let new_hi = e.charset_hi | val_cs.hi;
+                                    if new_taint != e.taint
+                                        || new_lo != e.charset_lo
+                                        || new_hi != e.charset_hi
+                                    {
                                         e.taint = new_taint;
+                                        e.charset_lo = new_lo;
+                                        e.charset_hi = new_hi;
                                         key_changed = true;
                                     }
                                     stored = true;
@@ -938,6 +1051,8 @@ mod tests {
                         }
                         if !stored {
                             st.out_states[base + dst].taint |= val_taint;
+                            st.out_states[base + dst].charset =
+                                st.out_states[base + dst].charset.union(val_cs);
                         }
                     }
                     OP_LOAD_KEY => {
@@ -958,7 +1073,7 @@ mod tests {
                         } else {
                             None
                         };
-                        let mut found_taint = None;
+                        let mut found = None;
                         if let Some(kh) = key_hash
                             && !st.key_table.is_empty()
                         {
@@ -970,7 +1085,13 @@ mod tests {
                                     break;
                                 }
                                 if e.obj_id == src1 as u32 && e.key_hash == kh {
-                                    found_taint = Some(e.taint);
+                                    found = Some((
+                                        e.taint,
+                                        MapleCharSet128 {
+                                            lo: e.charset_lo,
+                                            hi: e.charset_hi,
+                                        },
+                                    ));
                                     break;
                                 }
                                 idx += 1;
@@ -979,8 +1100,12 @@ mod tests {
                                 }
                             }
                         }
-                        let loaded_taint = found_taint.unwrap_or(st.out_states[base + src1].taint);
+                        let (loaded_taint, loaded_cs) = found.unwrap_or((
+                            st.out_states[base + src1].taint,
+                            st.out_states[base + src1].charset,
+                        ));
                         st.out_states[base + dst].taint = loaded_taint;
+                        st.out_states[base + dst].charset = loaded_cs;
                         st.origins[dst] = if loaded_taint != 0 {
                             let obj_orig = st.origins[src1];
                             if obj_orig != MAPLE_NO_ORIGIN {
@@ -998,6 +1123,7 @@ mod tests {
                         }
                         if final_pass {
                             let cur_taint = st.out_states[base + src1].taint;
+                            let cur_cs = st.out_states[base + src1].charset;
                             let hit_bits = cur_taint & inst.imm;
                             if hit_bits != 0 {
                                 if use_out_summary {
@@ -1022,6 +1148,8 @@ mod tests {
                                         origin_inst: st.origins[src1],
                                         taint_mask: cur_taint,
                                         sink_mask: inst.imm,
+                                        charset_lo: cur_cs.lo,
+                                        charset_hi: cur_cs.hi,
                                     });
                                 }
                             }
@@ -1041,6 +1169,7 @@ mod tests {
                             if final_pass {
                                 for p in 0..MAPLE_MAX_PARAMS {
                                     let at = arg_slots[p].taint;
+                                    let acs = arg_slots[p].charset;
                                     let sm = s.param_to_sink[p];
                                     let hit_bits = at & sm;
                                     if hit_bits != 0 {
@@ -1067,6 +1196,8 @@ mod tests {
                                                 origin_inst: arg_origins[p],
                                                 taint_mask: at,
                                                 sink_mask: sm,
+                                                charset_lo: acs.lo,
+                                                charset_hi: acs.hi,
                                             });
                                         }
                                     }
@@ -1079,6 +1210,11 @@ mod tests {
                             } else {
                                 MAPLE_NO_ORIGIN
                             };
+                            let mut ret_charset = if s.ret_sources != 0 {
+                                MapleCharSet128::ALL
+                            } else {
+                                MapleCharSet128::EMPTY
+                            };
                             for p in 0..MAPLE_MAX_PARAMS {
                                 let at = arg_slots[p].taint;
                                 let contrib = at & s.param_to_ret[p];
@@ -1087,11 +1223,19 @@ mod tests {
                                     if ret_orig == MAPLE_NO_ORIGIN {
                                         ret_orig = arg_origins[p];
                                     }
+                                    let mask = s.param_charset_out[p];
+                                    if !mask.is_empty() {
+                                        ret_charset =
+                                            ret_charset.union(arg_slots[p].charset.intersect(mask));
+                                    } else {
+                                        ret_charset = ret_charset.union(arg_slots[p].charset);
+                                    }
                                 }
                             }
                             if dst < num_vars {
                                 st.out_states[base + dst].taint = ret_taint;
                                 st.out_states[base + dst].val = CONST_TOP_VAL;
+                                st.out_states[base + dst].charset = ret_charset;
                                 st.origins[dst] = ret_orig;
                             }
                             if s.param_to_receiver != 0 && src1 < num_vars {
@@ -1110,6 +1254,7 @@ mod tests {
                         }
                         if final_pass && use_out_summary {
                             let t = st.out_states[base + src1].taint;
+                            let cs = st.out_states[base + src1].charset;
                             let pbits = t >> PARAM_TAG_SHIFT;
                             let payload = t & !PARAM_TAG_MASK;
                             if pbits == 0 || (t & ALL_SOURCE_BITS) != 0 {
@@ -1119,6 +1264,8 @@ mod tests {
                                 for p in 0..MAPLE_MAX_PARAMS {
                                     if (pbits & (1u64 << p)) != 0 {
                                         st.out_summary.param_to_ret[p] |= payload;
+                                        st.out_summary.param_charset_out[p] =
+                                            st.out_summary.param_charset_out[p].union(cs);
                                     }
                                 }
                             }
@@ -1133,6 +1280,135 @@ mod tests {
                                 st.out_states[base + src2].taint & !PARAM_TAG_MASK;
                         }
                     }
+                    OP_CHARSET_INTERSECT => {
+                        if dst >= num_vars || src1 >= num_vars {
+                            return Err(MAPLE_ERR_BAD_CFG);
+                        }
+                        if inst.imm >= charset_masks.len() as u64 {
+                            return Err(MAPLE_ERR_BAD_CFG);
+                        }
+                        let mask = charset_masks[inst.imm as usize];
+                        let mut t = st.out_states[base + src1].taint;
+                        let new_cs = st.out_states[base + src1].charset.intersect(mask);
+                        let o = st.origins[src1];
+                        if new_cs.is_empty() {
+                            t &= !ALL_INJECTION_HAZ;
+                        }
+                        st.out_states[base + dst].taint = t;
+                        st.out_states[base + dst].val = CONST_TOP_VAL;
+                        st.out_states[base + dst].charset = new_cs;
+                        st.origins[dst] = if t != 0 { o } else { MAPLE_NO_ORIGIN };
+                    }
+                    OP_CHARSET_GUARD => {
+                        if src1 >= num_vars {
+                            return Err(MAPLE_ERR_BAD_CFG);
+                        }
+                        if inst.imm >= charset_masks.len() as u64 {
+                            return Err(MAPLE_ERR_BAD_CFG);
+                        }
+                        let mask = charset_masks[inst.imm as usize];
+                        let cs1 = st.out_states[base + src1].charset.intersect(mask);
+                        st.out_states[base + src1].charset = cs1;
+                        if cs1.is_empty() {
+                            st.out_states[base + src1].taint &= !ALL_INJECTION_HAZ;
+                        }
+                        if inst.aux == 1 && dst < num_vars {
+                            let cs2 = st.out_states[base + dst].charset.intersect(mask);
+                            st.out_states[base + dst].charset = cs2;
+                            if cs2.is_empty() {
+                                st.out_states[base + dst].taint &= !ALL_INJECTION_HAZ;
+                            }
+                        }
+                    }
+                    OP_CHARSET_SINK => {
+                        if src1 >= num_vars {
+                            return Err(MAPLE_ERR_BAD_CFG);
+                        }
+                        if inst.imm >= charset_masks.len() as u64 {
+                            return Err(MAPLE_ERR_BAD_CFG);
+                        }
+                        if final_pass {
+                            let mask = charset_masks[inst.imm as usize];
+                            let overlap = st.out_states[base + src1].charset.intersect(mask);
+                            let overlap_or = overlap.lo | overlap.hi;
+                            if overlap_or != 0 {
+                                let cur_taint = st.out_states[base + src1].taint;
+                                if use_out_summary {
+                                    let pbits = cur_taint >> PARAM_TAG_SHIFT;
+                                    if pbits != 0 {
+                                        let haz = cur_taint & ALL_INJECTION_HAZ;
+                                        let sink_bits =
+                                            if haz != 0 { haz } else { ALL_INJECTION_HAZ };
+                                        for p in 0..MAPLE_MAX_PARAMS {
+                                            if (pbits & (1u64 << p)) != 0 {
+                                                st.out_summary.param_to_sink[p] |= sink_bits;
+                                                if st.out_summary.sink_rule_id[p] == 0 {
+                                                    st.out_summary.sink_rule_id[p] = dst as u32;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if hit_cap > 0 {
+                                    if st.hits.len() >= hit_cap {
+                                        return Err(MAPLE_ERR_HIT_CAP);
+                                    }
+                                    st.hits.push(MapleHit {
+                                        rule_id: dst as u32,
+                                        inst_idx: inst_idx as u32,
+                                        var_id: src1 as u32,
+                                        origin_inst: st.origins[src1],
+                                        taint_mask: cur_taint,
+                                        sink_mask: overlap_or,
+                                        charset_lo: overlap.lo,
+                                        charset_hi: overlap.hi,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    OP_TYPESTATE => match inst.aux {
+                        TS_OP_SET => {
+                            if dst >= num_vars {
+                                return Err(MAPLE_ERR_BAD_CFG);
+                            }
+                            st.out_states[base + dst].taint |= inst.imm;
+                            if st.origins[dst] == MAPLE_NO_ORIGIN {
+                                st.origins[dst] = inst_idx as u32;
+                            }
+                        }
+                        TS_OP_CLEAR => {
+                            if dst >= num_vars {
+                                return Err(MAPLE_ERR_BAD_CFG);
+                            }
+                            st.out_states[base + dst].taint &= !inst.imm;
+                        }
+                        TS_OP_CHECK => {
+                            if src1 >= num_vars {
+                                return Err(MAPLE_ERR_BAD_CFG);
+                            }
+                            if final_pass {
+                                let cur_taint = st.out_states[base + src1].taint;
+                                if (cur_taint & inst.imm) != 0 && hit_cap > 0 {
+                                    if st.hits.len() >= hit_cap {
+                                        return Err(MAPLE_ERR_HIT_CAP);
+                                    }
+                                    let cur_cs = st.out_states[base + src1].charset;
+                                    st.hits.push(MapleHit {
+                                        rule_id: dst as u32,
+                                        inst_idx: inst_idx as u32,
+                                        var_id: src1 as u32,
+                                        origin_inst: st.origins[src1],
+                                        taint_mask: cur_taint,
+                                        sink_mask: inst.imm,
+                                        charset_lo: cur_cs.lo,
+                                        charset_hi: cur_cs.hi,
+                                    });
+                                }
+                            }
+                        }
+                        _ => return Err(MAPLE_ERR_BAD_CFG),
+                    },
                     _ => return Err(MAPLE_ERR_BAD_CFG),
                 }
             }
@@ -1162,10 +1438,12 @@ mod tests {
                 } else {
                     CONST_TOP_VAL
                 };
-                if new_taint != in_s.taint || new_val != in_s.val {
+                let new_cs = in_s.charset.union(out_s.charset);
+                if new_taint != in_s.taint || new_val != in_s.val || new_cs != in_s.charset {
                     st.in_states[dst_base + v] = MapleSlot {
                         taint: new_taint,
                         val: new_val,
+                        charset: new_cs,
                     };
                     changed = true;
                 }
@@ -1618,6 +1896,7 @@ mod tests {
             &insts,
             10,
             &[],
+            &[],
             0,
             scratch.key_table().len(),
             scratch.hits.len(),
@@ -1669,6 +1948,8 @@ mod tests {
             origin_inst: 0x8765_4321,
             taint_mask: 0xAA55_AA55_AA55_AA55,
             sink_mask: 0x55AA_55AA_55AA_55AA,
+            charset_lo: 0x1122_3344_5566_7788,
+            charset_hi: 0x8877_6655_4433_2211,
         };
 
         for hit_cap in 0..5usize {
@@ -1699,6 +1980,9 @@ mod tests {
                 hit_count: 0,
                 iters_run: 0,
                 out_summary: ptr::null_mut(),
+                charset_masks: ptr::null(),
+                num_charset_masks: 0,
+                pad_v2: 0,
                 reserved: 0,
             };
 
@@ -1745,6 +2029,9 @@ mod tests {
             hit_count: 0,
             iters_run: 0,
             out_summary: ptr::null_mut(),
+            charset_masks: ptr::null(),
+            num_charset_masks: 0,
+            pad_v2: 0,
             reserved: 0,
         };
         assert_eq!(unsafe { maple_solve_cfg(&mut ctx) }, MAPLE_ERR_BAD_ABI);
@@ -2042,6 +2329,8 @@ mod tests {
             origin_inst: 0x5555_6666,
             taint_mask: 0xAAAA_BBBB_CCCC_DDDD,
             sink_mask: 0x1234_5678_9ABC_DEF0,
+            charset_lo: 0xF0E1_D2C3_B4A5_9687,
+            charset_hi: 0x7869_5A4B_3C2D_1E0F,
         };
         let mut hits = vec![sentinel; 5];
         let mut in_states = vec![MapleSlot::default(); 4];
@@ -2069,6 +2358,9 @@ mod tests {
             hit_count: 0,
             iters_run: 0,
             out_summary: ptr::null_mut(),
+            charset_masks: ptr::null(),
+            num_charset_masks: 0,
+            pad_v2: 0,
             reserved: 0,
         };
         assert_eq!(unsafe { maple_solve_cfg(&mut ctx) }, MAPLE_ERR_HIT_CAP);
@@ -2148,6 +2440,12 @@ mod tests {
                         s.param_to_sink[j] = rng.next_u64() & 0x0000_000F_FFFF_0000;
                         s.sink_rule_id[j] = 1 + rng.gen_u32(1000);
                     }
+                    if rng.gen_range(3) == 0 {
+                        s.param_charset_out[j] = MapleCharSet128 {
+                            lo: rng.next_u64(),
+                            hi: rng.next_u64(),
+                        };
+                    }
                 }
             }
             let num_edges = rng.gen_range(24);
@@ -2197,6 +2495,22 @@ mod tests {
             let num_blocks = 1 + rng.gen_range(10);
             let num_vars = 2 + rng.gen_range(12);
             let num_summaries = rng.gen_range(4);
+            let num_masks = 1 + rng.gen_range(8);
+
+            let mut charset_masks = Vec::with_capacity(num_masks);
+            for m_idx in 0..num_masks {
+                let m = match m_idx % 5 {
+                    0 => MapleCharSet128::digits(),
+                    1 => MapleCharSet128::after_html_escape(),
+                    2 => MapleCharSet128::from_bytes(b"'\"<>;&|"),
+                    3 => MapleCharSet128::EMPTY,
+                    _ => MapleCharSet128 {
+                        lo: rng.next_u64(),
+                        hi: rng.next_u64(),
+                    },
+                };
+                charset_masks.push(m);
+            }
 
             let mut summaries = vec![MapleFuncSummary::default(); num_summaries];
             for s in &mut summaries {
@@ -2214,6 +2528,9 @@ mod tests {
                         s.param_to_sink[p] = rng.next_u64() & 0x0000_0000_00FF_0000;
                         s.sink_rule_id[p] = 1 + rng.gen_u32(500);
                     }
+                    if rng.gen_range(3) == 0 {
+                        s.param_charset_out[p] = charset_masks[rng.gen_range(num_masks)];
+                    }
                 }
             }
 
@@ -2222,9 +2539,9 @@ mod tests {
 
             for b in 0..num_blocks {
                 let start = insts.len() as u32;
-                let len = rng.gen_range(12);
+                let len = rng.gen_range(14);
                 for _ in 0..len {
-                    let op = rng.gen_range(16) as u8;
+                    let op = rng.gen_range(20) as u8;
                     let dst = rng.gen_range(num_vars) as u16;
                     let src1 = rng.gen_range(num_vars) as u16;
                     let src2 = rng.gen_range(num_vars) as u16;
@@ -2238,8 +2555,12 @@ mod tests {
                             imm: 0,
                         },
                         OP_SOURCE => {
-                            let mut mask =
-                                (1u64 << (16 + rng.gen_range(8))) | (1u64 << rng.gen_range(8));
+                            let mut mask = if rng.gen_range(5) == 0 {
+                                // Typestate / param-only source (tests non-src/haz charset preservation!)
+                                TS_XML_UNSAFE | param_tag_bit(rng.gen_range(8) as u8)
+                            } else {
+                                (1u64 << (16 + rng.gen_range(8))) | (1u64 << rng.gen_range(8))
+                            };
                             if rng.gen_bool() {
                                 mask |= param_tag_bit(rng.gen_range(8) as u8);
                             }
@@ -2269,7 +2590,11 @@ mod tests {
                             imm: 0,
                         },
                         OP_SANITIZE => {
-                            let mask = 1u64 << (16 + rng.gen_range(8));
+                            let mask = if rng.gen_range(3) == 0 {
+                                ALL_INJECTION_HAZ
+                            } else {
+                                1u64 << (16 + rng.gen_range(8))
+                            };
                             MapleInst {
                                 op,
                                 aux: 0,
@@ -2318,7 +2643,11 @@ mod tests {
                             imm: 0,
                         },
                         OP_GUARD_SANITIZE => {
-                            let mask = 1u64 << (16 + rng.gen_range(8));
+                            let mask = if rng.gen_range(3) == 0 {
+                                ALL_INJECTION_HAZ
+                            } else {
+                                1u64 << (16 + rng.gen_range(8))
+                            };
                             MapleInst {
                                 op,
                                 aux: 0,
@@ -2408,6 +2737,55 @@ mod tests {
                             src2,
                             imm: 0,
                         },
+                        OP_CHARSET_INTERSECT => MapleInst {
+                            op,
+                            aux: 0,
+                            dst,
+                            src1,
+                            src2: 0,
+                            imm: rng.gen_range(num_masks) as u64,
+                        },
+                        OP_CHARSET_GUARD => {
+                            let aux = rng.gen_range(2) as u8;
+                            let parent = if aux == 1 && rng.gen_range(5) == 0 {
+                                u16::MAX
+                            } else {
+                                dst
+                            };
+                            MapleInst {
+                                op,
+                                aux,
+                                dst: parent,
+                                src1,
+                                src2: 0,
+                                imm: rng.gen_range(num_masks) as u64,
+                            }
+                        }
+                        OP_CHARSET_SINK => MapleInst {
+                            op,
+                            aux: 0,
+                            dst: 1 + rng.gen_range(200) as u16,
+                            src1,
+                            src2: 0,
+                            imm: rng.gen_range(num_masks) as u64,
+                        },
+                        OP_TYPESTATE => {
+                            let aux = rng.gen_range(3) as u8;
+                            let ts_mask = 1u64 << (36 + rng.gen_range(9));
+                            let ts_dst = if aux == TS_OP_CHECK {
+                                1 + rng.gen_range(200) as u16
+                            } else {
+                                dst
+                            };
+                            MapleInst {
+                                op,
+                                aux,
+                                dst: ts_dst,
+                                src1,
+                                src2: 0,
+                                imm: ts_mask,
+                            }
+                        }
                         _ => unreachable!(),
                     };
                     insts.push(inst);
@@ -2451,11 +2829,12 @@ mod tests {
             };
 
             let mut asm_sum = MapleFuncSummary::default();
-            let asm_res = solve_cfg(
+            let asm_res = solve_cfg_with_masks(
                 &blocks,
                 &insts,
                 num_vars,
                 &summaries,
+                &charset_masks,
                 max_iters,
                 &mut scratch,
                 Some(&mut asm_sum),
@@ -2465,6 +2844,7 @@ mod tests {
                 &insts,
                 num_vars,
                 &summaries,
+                &charset_masks,
                 max_iters,
                 key_cap,
                 256,
@@ -2739,5 +3119,655 @@ mod tests {
         .expect("summary_only with hit_cap=0 ok");
         assert_eq!(res3.hit_count, 0);
         assert!(scratch.hits().is_empty());
+    }
+
+    #[test]
+    fn test_v2_charset_intersect_guard_relational_and_sink() {
+        // Masks:
+        // 0: digits [0-9]
+        // 1: after_html_escape (removes < > & " ')
+        // 2: html_sink_meta (< > " ')
+        // 3: sql_sink_meta (' ; --)
+        // 4: empty mask (forces empty intersection)
+        let masks = [
+            MapleCharSet128::digits(),
+            MapleCharSet128::after_html_escape(),
+            MapleCharSet128::from_bytes(b"<>\"'"),
+            MapleCharSet128::from_bytes(b"';-"),
+            MapleCharSet128::EMPTY,
+        ];
+
+        // Program:
+        // v0 = SOURCE(BIT_HTTP_PARAM | HAZ_XSS | HAZ_SQLI | param_tag(0)) -> charset = ALL
+        // v1 = CHARSET_INTERSECT(v0, mask 1 = after_html_escape)
+        // CHARSET_SINK(v1, mask 2 = <>"') -> overlap == EMPTY -> NO HIT!
+        // CHARSET_SINK(v1, mask 3 = ';-) -> overlap == {';', '-'} (since ' was removed!) -> HIT (rule 301)!
+        // v2 = COPY(v0) (parent var), v3 = COPY(v0) (derived projection)
+        // CHARSET_GUARD(aux=1, dst=v2, src1=v3, mask 0 = digits) -> back-propagates digits to BOTH v3 AND v2!
+        // CHARSET_SINK(v2, mask 3 = ';-) -> overlap == EMPTY -> NO HIT!
+        // CHARSET_SINK(v3, mask 2 = <>"') -> overlap == EMPTY -> NO HIT!
+        // v4 = CHARSET_INTERSECT(v0, mask 4 = EMPTY) -> clears ALL_INJECTION_HAZ from v4.taint!
+        // SINK(v4, HAZ_SQLI) -> NO HIT because ALL_INJECTION_HAZ was cleared!
+        let insts = [
+            MapleInst {
+                op: OP_SOURCE,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: BIT_HTTP_PARAM | HAZ_XSS | HAZ_SQLI | param_tag_bit(0),
+            },
+            MapleInst {
+                op: OP_CHARSET_INTERSECT,
+                aux: 0,
+                dst: 1,
+                src1: 0,
+                src2: 0,
+                imm: 1,
+            },
+            MapleInst {
+                op: OP_CHARSET_SINK,
+                aux: 0,
+                dst: 300,
+                src1: 1,
+                src2: 0,
+                imm: 2,
+            },
+            MapleInst {
+                op: OP_CHARSET_SINK,
+                aux: 0,
+                dst: 301,
+                src1: 1,
+                src2: 0,
+                imm: 3,
+            },
+            MapleInst {
+                op: OP_COPY,
+                aux: 0,
+                dst: 2,
+                src1: 0,
+                src2: 0,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_COPY,
+                aux: 0,
+                dst: 3,
+                src1: 0,
+                src2: 0,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_CHARSET_GUARD,
+                aux: 1,
+                dst: 2,
+                src1: 3,
+                src2: 0,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_CHARSET_SINK,
+                aux: 0,
+                dst: 302,
+                src1: 2,
+                src2: 0,
+                imm: 3,
+            },
+            MapleInst {
+                op: OP_CHARSET_SINK,
+                aux: 0,
+                dst: 303,
+                src1: 3,
+                src2: 0,
+                imm: 2,
+            },
+            MapleInst {
+                op: OP_CHARSET_INTERSECT,
+                aux: 0,
+                dst: 4,
+                src1: 0,
+                src2: 0,
+                imm: 4,
+            },
+            MapleInst {
+                op: OP_SINK,
+                aux: 0,
+                dst: 304,
+                src1: 4,
+                src2: 0,
+                imm: HAZ_SQLI,
+            },
+        ];
+        let blocks = [MapleBlock {
+            inst_start: 0,
+            inst_len: insts.len() as u32,
+            succ_true: MAPLE_NO_BLOCK,
+            succ_false: MAPLE_NO_BLOCK,
+        }];
+
+        let mut scratch = SolverScratch::new();
+        let mut out_sum = MapleFuncSummary::default();
+        let res = solve_cfg_with_masks(
+            &blocks,
+            &insts,
+            5,
+            &[],
+            &masks,
+            0,
+            &mut scratch,
+            Some(&mut out_sum),
+        )
+        .expect("v2 charset solve ok");
+
+        assert_eq!(res.hit_count, 1);
+        let hit = scratch.hits()[0];
+        let expected_overlap = MapleCharSet128::from_bytes(b";-");
+        assert_eq!(hit.rule_id, 301);
+        assert_eq!(hit.inst_idx, 3);
+        assert_eq!(hit.var_id, 1);
+        assert_eq!(hit.origin_inst, 0);
+        assert_eq!(hit.charset_lo, expected_overlap.lo);
+        assert_eq!(hit.charset_hi, expected_overlap.hi);
+        assert_eq!(hit.sink_mask, expected_overlap.lo | expected_overlap.hi);
+
+        // Relational parent back-propagation narrowed both v2 and v3 to digits
+        assert_eq!(scratch.out_states()[2].charset, MapleCharSet128::digits());
+        assert_eq!(scratch.out_states()[3].charset, MapleCharSet128::digits());
+        // Empty intersection cleared ALL_INJECTION_HAZ while preserving provenance
+        assert_eq!(scratch.out_states()[4].taint & ALL_INJECTION_HAZ, 0);
+        assert_ne!(scratch.out_states()[4].taint & BIT_HTTP_PARAM, 0);
+        // Summary recorded param 0 sink from OP_CHARSET_SINK
+        assert_eq!(out_sum.param_to_sink[0], HAZ_XSS | HAZ_SQLI);
+        assert_eq!(out_sum.sink_rule_id[0], 301);
+
+        // Exact oracle parity
+        let oracle = oracle_solve_cfg(
+            &blocks,
+            &insts,
+            5,
+            &[],
+            &masks,
+            0,
+            scratch.key_table().len(),
+            scratch.hits.len(),
+            MapleFuncSummary::default(),
+            true,
+        );
+        assert_eq!(oracle.rc, MAPLE_OK);
+        assert_eq!(scratch.hits(), oracle.hits.as_slice());
+        assert_eq!(scratch.out_states(), oracle.out_states.as_slice());
+        assert_eq!(out_sum, oracle.out_summary);
+
+        // Out-of-bounds mask index (including > u32::MAX) must fail with MAPLE_ERR_BAD_CFG
+        let bad_mask_inst = [MapleInst {
+            op: OP_CHARSET_INTERSECT,
+            aux: 0,
+            dst: 0,
+            src1: 0,
+            src2: 0,
+            imm: (1u64 << 32), // low 32 bits == 0, full 64-bit >= num_charset_masks!
+        }];
+        let one_blk = [MapleBlock {
+            inst_start: 0,
+            inst_len: 1,
+            succ_true: MAPLE_NO_BLOCK,
+            succ_false: MAPLE_NO_BLOCK,
+        }];
+        assert_eq!(
+            solve_cfg_with_masks(
+                &one_blk,
+                &bad_mask_inst,
+                1,
+                &[],
+                &masks,
+                0,
+                &mut scratch,
+                None
+            ),
+            Err(MAPLE_ERR_BAD_CFG)
+        );
+        assert_eq!(
+            solve_cfg(&one_blk, &bad_mask_inst, 1, &[], 0, &mut scratch, None),
+            Err(MAPLE_ERR_BAD_CFG)
+        );
+
+        // Guard-sentinel OOB test on OP_CHARSET_SINK with hit_cap == 0 and hit_cap == 1
+        let sentinel = MapleHit {
+            rule_id: 0xDEAD_C0DE,
+            inst_idx: 0x1357_2468,
+            var_id: 0x2468_1357,
+            origin_inst: 0xFACE_B00C,
+            taint_mask: 0x1111_2222_3333_4444,
+            sink_mask: 0x5555_6666_7777_8888,
+            charset_lo: 0x9999_AAAA_BBBB_CCCC,
+            charset_hi: 0xDDDD_EEEE_FFFF_0000,
+        };
+        let cs_oob_insts = [
+            MapleInst {
+                op: OP_SOURCE,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: BIT_HTTP_PARAM | param_tag_bit(2), // no HAZ_* bits -> fallback to ALL_INJECTION_HAZ
+            },
+            MapleInst {
+                op: OP_CHARSET_SINK,
+                aux: 0,
+                dst: 701,
+                src1: 0,
+                src2: 0,
+                imm: 2,
+            },
+            MapleInst {
+                op: OP_CHARSET_SINK,
+                aux: 0,
+                dst: 702,
+                src1: 0,
+                src2: 0,
+                imm: 3,
+            },
+        ];
+        let cs_oob_blk = [MapleBlock {
+            inst_start: 0,
+            inst_len: 3,
+            succ_true: MAPLE_NO_BLOCK,
+            succ_false: MAPLE_NO_BLOCK,
+        }];
+        let mut out_sum_no_haz = MapleFuncSummary::default();
+        let mut hits = vec![sentinel; 5];
+        let mut in_states = vec![MapleSlot::default(); 2];
+        let mut out_states = vec![MapleSlot::default(); 2];
+        let mut origins = vec![MAPLE_NO_ORIGIN; 2];
+        let mut reach = vec![0u8; 1];
+        let mut ctx = MapleSolveCtx {
+            abi_version: MAPLE_ABI_VERSION,
+            num_blocks: 1,
+            num_vars: 2,
+            num_insts: 3,
+            blocks: cs_oob_blk.as_ptr(),
+            insts: cs_oob_insts.as_ptr(),
+            summaries: ptr::null(),
+            num_summaries: 0,
+            max_iters: 0,
+            in_states: in_states.as_mut_ptr(),
+            out_states: out_states.as_mut_ptr(),
+            origins: origins.as_mut_ptr(),
+            block_reach: reach.as_mut_ptr(),
+            key_table: ptr::null_mut(),
+            key_cap: 0,
+            hit_cap: 1,
+            hits: hits.as_mut_ptr(),
+            hit_count: 0,
+            iters_run: 0,
+            out_summary: &mut out_sum_no_haz,
+            charset_masks: masks.as_ptr(),
+            num_charset_masks: masks.len() as u32,
+            pad_v2: 0,
+            reserved: 0,
+        };
+        assert_eq!(unsafe { maple_solve_cfg(&mut ctx) }, MAPLE_ERR_HIT_CAP);
+        assert_eq!(ctx.hit_count, 1);
+        assert_eq!(hits[0].rule_id, 701);
+        assert_eq!(out_sum_no_haz.param_to_sink[2], ALL_INJECTION_HAZ);
+        assert_eq!(out_sum_no_haz.sink_rule_id[2], 701);
+        for (i, h) in hits[1..].iter().enumerate() {
+            assert_eq!(*h, sentinel, "OOB write at hit_cap+{i} in OP_CHARSET_SINK");
+        }
+    }
+
+    #[test]
+    fn test_v2_typestate_machine_and_hit_cap() {
+        // B0: v0 = KILL(42), TS_SET(v0, TS_XML_UNSAFE | TS_COOKIE_NO_SECURE), branch -> B1 & B2
+        // B1: TS_CLEAR(v0, TS_XML_UNSAFE), TS_CHECK(v0, TS_XML_UNSAFE, rule 401) -> NO HIT
+        //     TS_CHECK(v0, TS_COOKIE_NO_SECURE, rule 402) -> HIT!
+        // B2: TS_CHECK(v0, TS_XML_UNSAFE, rule 403) -> HIT!
+        let insts = [
+            // B0: 0..2
+            MapleInst {
+                op: OP_KILL,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: pack_const_int(42) as u64,
+            },
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_SET,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: TS_XML_UNSAFE | TS_COOKIE_NO_SECURE,
+            },
+            // B1: 2..5
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_CLEAR,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: TS_XML_UNSAFE,
+            },
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_CHECK,
+                dst: 401,
+                src1: 0,
+                src2: 0,
+                imm: TS_XML_UNSAFE,
+            },
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_CHECK,
+                dst: 402,
+                src1: 0,
+                src2: 0,
+                imm: TS_COOKIE_NO_SECURE,
+            },
+            // B2: 5..6
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_CHECK,
+                dst: 403,
+                src1: 0,
+                src2: 0,
+                imm: TS_XML_UNSAFE,
+            },
+        ];
+        let blocks = [
+            MapleBlock {
+                inst_start: 0,
+                inst_len: 2,
+                succ_true: 1,
+                succ_false: 2,
+            },
+            MapleBlock {
+                inst_start: 2,
+                inst_len: 3,
+                succ_true: MAPLE_NO_BLOCK,
+                succ_false: MAPLE_NO_BLOCK,
+            },
+            MapleBlock {
+                inst_start: 5,
+                inst_len: 1,
+                succ_true: MAPLE_NO_BLOCK,
+                succ_false: MAPLE_NO_BLOCK,
+            },
+        ];
+
+        let mut scratch = SolverScratch::new();
+        let res = solve_cfg(&blocks, &insts, 1, &[], 0, &mut scratch, None).expect("ts solve ok");
+        assert_eq!(res.hit_count, 2);
+        assert_eq!(scratch.hits()[0].rule_id, 402);
+        assert_eq!(scratch.hits()[0].origin_inst, 1);
+        assert_eq!(scratch.hits()[1].rule_id, 403);
+        // Constant lane preserved across TS_SET and TS_CLEAR!
+        assert_eq!(unpack_const_int(scratch.out_states()[0].val), 42);
+        assert_eq!(unpack_const_int(scratch.out_states()[1].val), 42);
+
+        // Invalid aux = 3 -> MAPLE_ERR_BAD_CFG
+        let bad_ts = [MapleInst {
+            op: OP_TYPESTATE,
+            aux: 3,
+            dst: 0,
+            src1: 0,
+            src2: 0,
+            imm: TS_FREED,
+        }];
+        let one_blk = [MapleBlock {
+            inst_start: 0,
+            inst_len: 1,
+            succ_true: MAPLE_NO_BLOCK,
+            succ_false: MAPLE_NO_BLOCK,
+        }];
+        assert_eq!(
+            solve_cfg(&one_blk, &bad_ts, 1, &[], 0, &mut scratch, None),
+            Err(MAPLE_ERR_BAD_CFG)
+        );
+
+        // hit_cap = 1 must abort on 2nd TS_CHECK hit without OOB writes
+        scratch.set_hit_cap(1);
+        assert_eq!(
+            solve_cfg(&blocks, &insts, 1, &[], 0, &mut scratch, None),
+            Err(MAPLE_ERR_HIT_CAP)
+        );
+    }
+
+    #[test]
+    fn test_v2_cross_function_param_charset_summary_composition() {
+        // Func 0 (escape_html): takes param 0, intersects with after_html_escape, returns it.
+        // Func 1 (wrapper): calls Func 0(param 0) and returns result.
+        // Compose edge (1 -> 0), then verify Func 2 (caller) calling Func 1(tainted):
+        //   - HTML sink (< > " ') does NOT fire!
+        //   - Shell sink (; | `) DOES fire with exact remaining overlap!
+        let masks = [
+            MapleCharSet128::after_html_escape(),
+            MapleCharSet128::from_bytes(b"<>\"'"),
+            MapleCharSet128::from_bytes(b";|`"),
+        ];
+
+        // Extract summary for Func 0
+        let f0_insts = [
+            MapleInst {
+                op: OP_SOURCE,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: param_tag_bit(0) | HAZ_XSS | HAZ_CMDI,
+            },
+            MapleInst {
+                op: OP_CHARSET_INTERSECT,
+                aux: 0,
+                dst: 1,
+                src1: 0,
+                src2: 0,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_RETURN,
+                aux: 0,
+                dst: 0,
+                src1: 1,
+                src2: 0,
+                imm: 0,
+            },
+        ];
+        let f0_blks = [MapleBlock {
+            inst_start: 0,
+            inst_len: 3,
+            succ_true: MAPLE_NO_BLOCK,
+            succ_false: MAPLE_NO_BLOCK,
+        }];
+        let mut scratch = SolverScratch::new();
+        let mut sums = vec![MapleFuncSummary::default(); 2];
+        solve_cfg_summary_only_with_masks(
+            &f0_blks,
+            &f0_insts,
+            2,
+            &[],
+            &masks,
+            0,
+            &mut scratch,
+            Some(&mut sums[0]),
+        )
+        .expect("f0 summary ok");
+        assert_eq!(
+            sums[0].param_charset_out[0],
+            MapleCharSet128::after_html_escape()
+        );
+
+        // Compose Func 1 -> Func 0 (param 1 of Func 1 passed to param 0 of Func 0)
+        let mut arg_map = [MAPLE_ARG_NONE; MAPLE_MAX_PARAMS];
+        arg_map[0] = 1;
+        let edges = [MapleSummaryEdge {
+            caller_idx: 1,
+            callee_idx: 0,
+            arg_param_map: arg_map,
+            ret_reaches_caller_ret: 1,
+            pad: 0,
+            arg_sanitize_mask: 0,
+        }];
+        compose_summaries(&edges, &mut sums).expect("compose v2 ok");
+        assert_eq!(
+            sums[1].param_charset_out[1],
+            MapleCharSet128::after_html_escape()
+        );
+        assert_eq!(sums[1].param_to_ret[1], HAZ_XSS | HAZ_CMDI);
+
+        // Caller Func 2 calls Func 1(dummy, tainted) -> checks HTML sink (safe) & Shell sink (fires!)
+        let f2_insts = [
+            MapleInst {
+                op: OP_SOURCE,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: BIT_HTTP_PARAM | HAZ_XSS | HAZ_CMDI,
+            },
+            MapleInst {
+                op: OP_ARG,
+                aux: 1,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_CALL_SUMMARY,
+                aux: 0,
+                dst: 1,
+                src1: u16::MAX,
+                src2: 0,
+                imm: 1, // summary of Func 1
+            },
+            MapleInst {
+                op: OP_CHARSET_SINK,
+                aux: 0,
+                dst: 500,
+                src1: 1,
+                src2: 0,
+                imm: 1, // HTML meta -> safe!
+            },
+            MapleInst {
+                op: OP_CHARSET_SINK,
+                aux: 0,
+                dst: 501,
+                src1: 1,
+                src2: 0,
+                imm: 2, // Shell meta -> fires!
+            },
+        ];
+        let f2_blks = [MapleBlock {
+            inst_start: 0,
+            inst_len: 5,
+            succ_true: MAPLE_NO_BLOCK,
+            succ_false: MAPLE_NO_BLOCK,
+        }];
+        let res =
+            solve_cfg_with_masks(&f2_blks, &f2_insts, 2, &sums, &masks, 0, &mut scratch, None)
+                .expect("f2 solve ok");
+        assert_eq!(res.hit_count, 1);
+        assert_eq!(scratch.hits()[0].rule_id, 501);
+        let shell_meta = MapleCharSet128::from_bytes(b";|`");
+        assert_eq!(scratch.hits()[0].charset_lo, shell_meta.lo);
+        assert_eq!(scratch.hits()[0].charset_hi, shell_meta.hi);
+    }
+
+    #[test]
+    fn test_v2_key_table_charset_loop_and_sanitize_clear() {
+        // Test monotonic key_table join triggering loop re-iteration purely on charset change,
+        // and OP_SANITIZE / OP_GUARD_SANITIZE clearing charset when ALL_INJECTION_HAZ == 0.
+        let masks = [
+            MapleCharSet128::from_bytes(b"'"),
+            MapleCharSet128::from_bytes(b"\"'"),
+        ];
+        let kh = fnv1a_56(b"payload");
+        let insts = [
+            // B0 (0..2): load v2 = map["payload"]; CHARSET_SINK(v2, mask 1)
+            MapleInst {
+                op: OP_LOAD_KEY,
+                aux: 1,
+                dst: 2,
+                src1: 1,
+                src2: 0,
+                imm: kh,
+            },
+            MapleInst {
+                op: OP_CHARSET_SINK,
+                aux: 0,
+                dst: 600,
+                src1: 2,
+                src2: 0,
+                imm: 1,
+            },
+            // B1 (2..6): v0 = SOURCE(HAZ_SQLI), v3 = INTERSECT(v0, mask 0), map["payload"] = v3,
+            //            v4 = SANITIZE(v0, HAZ_SQLI) -> clears charset!
+            MapleInst {
+                op: OP_SOURCE,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: HAZ_SQLI,
+            },
+            MapleInst {
+                op: OP_CHARSET_INTERSECT,
+                aux: 0,
+                dst: 3,
+                src1: 0,
+                src2: 0,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_STORE_KEY,
+                aux: 1,
+                dst: 1,
+                src1: 0,
+                src2: 3,
+                imm: kh,
+            },
+            MapleInst {
+                op: OP_SANITIZE,
+                aux: 0,
+                dst: 4,
+                src1: 0,
+                src2: 0,
+                imm: HAZ_SQLI,
+            },
+            MapleInst {
+                op: OP_GUARD_SANITIZE,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: HAZ_SQLI,
+            },
+        ];
+        let blocks = [
+            MapleBlock {
+                inst_start: 0,
+                inst_len: 2,
+                succ_true: 1,
+                succ_false: MAPLE_NO_BLOCK,
+            },
+            MapleBlock {
+                inst_start: 2,
+                inst_len: 5,
+                succ_true: 0,
+                succ_false: MAPLE_NO_BLOCK,
+            },
+        ];
+        let mut scratch = SolverScratch::new();
+        let res = solve_cfg_with_masks(&blocks, &insts, 5, &[], &masks, 0, &mut scratch, None)
+            .expect("key loop v2 ok");
+        assert_eq!(res.hit_count, 1);
+        assert_eq!(scratch.hits()[0].rule_id, 600);
+        assert_eq!(scratch.hits()[0].charset_lo, masks[0].lo);
+        assert_eq!(scratch.hits()[0].charset_hi, masks[0].hi);
+        // Both OP_SANITIZE (v4) and OP_GUARD_SANITIZE (v0) cleared charset when ALL_INJECTION_HAZ == 0
+        assert_eq!(scratch.out_states()[5 + 4].charset, MapleCharSet128::EMPTY);
+        assert_eq!(scratch.out_states()[5].charset, MapleCharSet128::EMPTY);
     }
 }

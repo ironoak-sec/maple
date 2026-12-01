@@ -15,7 +15,7 @@ use maple_abi::{
     BIT_HTTP_HEADER, BIT_HTTP_PARAM, BIT_IPC_NET, HAZ_CMDI, HAZ_CODEI, HAZ_COOKIE_INSEC,
     HAZ_CRYPTO_WEAK, HAZ_DESER, HAZ_HEADER, HAZ_LDAPI, HAZ_LOGI, HAZ_PATH, HAZ_REDIRECT,
     HAZ_SECRET_LEAK, HAZ_SQLI, HAZ_SSRF, HAZ_SSTI, HAZ_TLS_BYPASS, HAZ_TRUSTBOUND, HAZ_XPATHI,
-    HAZ_XSS, HAZ_XXE,
+    HAZ_XSS, HAZ_XXE, TS_MAYBE_NULL,
 };
 
 // -----------------------------------------------------------------------------
@@ -48,7 +48,7 @@ pub struct SinkSpec {
     pub primary_arg: Option<usize>,
 }
 
-/// Complete built-in Maple SAST rule catalog (`rule_id = 1..=21`).
+/// Complete built-in Maple SAST rule catalog (`rule_id = 1..=22`).
 pub const SAST_RULES: &[RuleInfo] = &[
     RuleInfo {
         rule_id: 1,
@@ -259,6 +259,16 @@ pub const SAST_RULES: &[RuleInfo] = &[
         hazard_mask: HAZ_SECRET_LEAK,
         secondary_lang: None,
         description: "Sensitive credential, API key, or private key material is embedded directly in source code.",
+    },
+    RuleInfo {
+        rule_id: 22,
+        id: "maple/null-deref",
+        name: "Null / None Dereference",
+        cwe: "CWE-476",
+        severity: "medium",
+        hazard_mask: TS_MAYBE_NULL,
+        secondary_lang: None,
+        description: "A value that may be null or None (such as a single-argument dictionary lookup) is dereferenced without a null check.",
     },
 ];
 
@@ -761,6 +771,68 @@ pub fn classify_source_call(
     classify_source_call_with_type(language, callee_raw, receiver, None, method)
 }
 
+/// Returns true if a JVM `System.getProperty(...)` key refers to a standard trusted platform
+/// or runtime property rather than untrusted external input.
+pub fn is_safe_system_property(key: &str) -> bool {
+    matches!(
+        key.trim(),
+        "user.dir"
+            | "user.home"
+            | "user.name"
+            | "os.name"
+            | "os.arch"
+            | "os.version"
+            | "java.io.tmpdir"
+            | "java.home"
+            | "java.version"
+            | "java.class.path"
+            | "file.separator"
+            | "path.separator"
+            | "line.separator"
+    )
+}
+
+/// Returns true if a command executable name refers to a shell or script interpreter where
+/// passing untrusted arguments can execute arbitrary commands.
+pub fn is_shell_binary(bin: &str) -> bool {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let leaf = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    matches!(
+        leaf.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "ash"
+            | "csh"
+            | "tcsh"
+            | "ksh"
+            | "fish"
+            | "cmd"
+            | "cmd.exe"
+            | "command.com"
+            | "powershell"
+            | "powershell.exe"
+            | "pwsh"
+            | "pwsh.exe"
+            | "env"
+            | "python"
+            | "python3"
+            | "perl"
+            | "ruby"
+            | "node"
+            | "php"
+            | "awk"
+            | "xargs"
+    )
+}
+
 /// Type-aware variant of [`classify_source_call`] that also inspects the inferred receiver type.
 pub fn classify_source_call_with_type(
     language: &str,
@@ -770,7 +842,11 @@ pub fn classify_source_call_with_type(
     method: &str,
 ) -> Option<u64> {
     let raw_lower = callee_raw.to_ascii_lowercase();
-    let recv_lower = receiver.unwrap_or("").to_ascii_lowercase();
+    // Strip trailing/embedded `()` on chained method receivers (e.g. Go `r.URL.Query().Get("host")`).
+    let recv_lower = receiver
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .replace("()", "");
     let recv_type_lower = receiver_type.unwrap_or("").to_ascii_lowercase();
     let is_req_recv = is_http_request_receiver(&recv_lower)
         || recv_type_lower.contains("httpservletrequest")
@@ -790,12 +866,26 @@ pub fn classify_source_call_with_type(
         return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
     }
 
-    // First check if the receiver itself is a known source container (e.g., `request.args.get("id")`)
+    // First check if the receiver itself is a known source container (e.g., `request.args.get("id")`,
+    // `request.form.keys()`, `request.headers.items()`)
     if let Some(recv) = receiver
         && let Some(mask) = classify_source_expr(language, recv)
         && matches!(
             method,
-            "get" | "getlist" | "getFirst" | "getValue" | "getOrDefault" | "fetch" | "value" | "at"
+            "get"
+                | "getlist"
+                | "getFirst"
+                | "getValue"
+                | "getOrDefault"
+                | "fetch"
+                | "value"
+                | "at"
+                | "keys"
+                | "values"
+                | "items"
+                | "lists"
+                | "to_dict"
+                | "copy"
         )
     {
         return Some(mask);
@@ -1012,6 +1102,7 @@ pub fn classify_sanitizer(
     if matches!(
         raw_lower.as_str(),
         "html.escape"
+            | "html.escapestring"
             | "cgi.escape"
             | "cgi.escapehtml"
             | "escapehtml"
@@ -1048,7 +1139,7 @@ pub fn classify_sanitizer(
             | "escapehtml4"
             | "htmlspecialchars"
             | "htmlentities"
-    ) || (method == "escape" && raw_lower.contains("html"))
+    ) || ((method == "escape" || method_lower == "escapestring") && raw_lower.contains("html"))
     {
         return Some(HAZ_XSS);
     }
@@ -1286,6 +1377,10 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
             | "b64encode"
             | "decodebase64"
             | "encodebase64"
+            | "encodetostring"
+            | "atob"
+            | "btoa"
+            | "charat"
             | "substring"
             | "substr"
             | "slice"
@@ -1327,6 +1422,7 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
             | "getbytes"
             | "asbytes"
             | "tobytearray"
+            | "getvalue"
             | "chars"
             | "explode"
             | "implode"
@@ -1341,9 +1437,11 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
             | "stringbuilder"
             | "stringbuffer"
             | "newdecoder"
-            // Path builders
+            // Path / URL builders
             | "appendingpathcomponent"
             | "resolve"
+            | "urlparse"
+            | "urlsplit"
             // Option / Result / Iterator unwrappers
             | "unwrap"
             | "unwrap_or"
@@ -1721,7 +1819,21 @@ pub fn classify_sink_with_type(
         {
             return None;
         }
-        return Some(sink_spec(2, None));
+        // Java `ProcessBuilder("echo", data)` / `pb.command("echo", data)` with non-shell literal binary is safe.
+        if (method == "ProcessBuilder" || is_java_process_builder)
+            && arg_const_strs.len() >= 2
+            && let Some(Some(bin)) = arg_const_strs.first()
+            && !is_shell_binary(bin)
+        {
+            return None;
+        }
+        // Java `Runtime.exec(cmd, envp, workingDir)`: check ONLY `arg 0` (`cmd`), never `workingDir`!
+        let primary = if method == "exec" && recv_or_type("runtime") {
+            Some(0)
+        } else {
+            None
+        };
+        return Some(sink_spec(2, primary));
     }
 
     // 3. SSTI (rule_id = 14) — check before generic XSS
@@ -1778,7 +1890,10 @@ pub fn classify_sink_with_type(
             || recv_lower == "out"
             || recv_lower == "w"
             || recv_lower == "c"
-            || recv_or_type("outputstream")))
+            || recv_or_type("outputstream"))
+            && !recv_or_type("stringwriter")
+            && !recv_or_type("stringio")
+            && !recv_or_type("bytesio"))
         || (matches!(language, "php" | "php_only") && matches!(method, "echo" | "print"))
     {
         let primary = if matches!(raw_lower.as_str(), "fmt.fprintf" | "io.writestring")
@@ -1811,6 +1926,22 @@ pub fn classify_sink_with_type(
                 method,
                 "contents" | "contentsOfDirectory" | "removeItem" | "createFile"
             ) && recv_or_type("filemanager")));
+    let is_py_pathlib_method = language == "python"
+        && matches!(
+            method,
+            "read_text"
+                | "read_bytes"
+                | "write_text"
+                | "write_bytes"
+                | "open"
+                | "exists"
+                | "is_file"
+                | "unlink"
+                | "mkdir"
+                | "iterdir"
+                | "glob"
+        )
+        && (recv_or_type("path") || recv_lower.contains("path("));
     if matches!(
         raw_lower.as_str(),
         "open"
@@ -1889,11 +2020,12 @@ pub fn classify_sink_with_type(
             | "OpenRead"
     ) || (method == "File" && (recv_lower.is_empty() || recv_lower == "java.io"))
         || (language == "python" && method == "Path" && recv_lower.is_empty())
+        || is_py_pathlib_method
         || is_swift_path_sink
     {
         let primary = if raw_lower == "http.servefile" {
             Some(2)
-        } else if is_swift_path_sink {
+        } else if is_swift_path_sink || is_py_pathlib_method {
             None
         } else {
             Some(0)
@@ -1955,6 +2087,16 @@ pub fn classify_sink_with_type(
     }
 
     // 7. Unsafe Deserialization (rule_id = 6)
+    let args_joined_nospace = arg_texts.join(",").to_ascii_lowercase().replace(' ', "");
+    let is_ruby_json_unsafe = (raw_lower == "json.parse"
+        && (args_joined_nospace.contains("create_additions:true")
+            || args_joined_nospace.contains("create_additions=>true")))
+        || (language == "ruby" && raw_lower == "json.load");
+    let is_yaml_unsafe_load = (raw_lower == "yaml.load"
+        || (method == "load" && recv_or_type("yaml")))
+        && !arg_texts
+            .iter()
+            .any(|a| a.contains("SafeLoader") || a.contains("SafeConstructor"));
     if matches!(
         raw_lower.as_str(),
         "pickle.loads"
@@ -1968,26 +2110,40 @@ pub fn classify_sink_with_type(
             | "binaryformatter.deserialize"
             | "soapformatter.deserialize"
             | "netdatacontractserializer.deserialize"
-    ) || (raw_lower == "yaml.load" && !arg_texts.iter().any(|a| a.contains("SafeLoader")))
+    ) || is_yaml_unsafe_load
+        || is_ruby_json_unsafe
         || matches!(
             method,
             "readObject" | "readUnshared" | "XMLDecoder" | "fromXML"
         )
     {
-        return Some(sink_spec(6, None));
+        let primary = if is_ruby_json_unsafe || is_yaml_unsafe_load {
+            Some(0)
+        } else {
+            None
+        };
+        return Some(sink_spec(6, primary));
     }
 
     // 8. XXE (rule_id = 7)
-    if matches!(
-        raw_lower.as_str(),
-        "xml.etree.elementtree.fromstring"
-            | "xml.dom.minidom.parsestring"
-            | "lxml.etree.fromstring"
-            | "lxml.etree.xml"
-            | "simplexml_load_string"
-            | "domdocument::loadxml"
-            | "nokogiri::xml"
-    ) || matches!(method, "loadXML" | "LoadXml")
+    let is_nokogiri_safe = raw_lower == "nokogiri::xml"
+        && (args_joined_nospace.contains("nonet") || args_joined_nospace.contains("nodtdload"))
+        && !args_joined_nospace.contains("noent");
+    let is_libxml_noent = matches!(method, "parseXmlString" | "parseXml")
+        && args_joined_nospace.contains("noent:true");
+    if (!is_nokogiri_safe
+        && matches!(
+            raw_lower.as_str(),
+            "xml.etree.elementtree.fromstring"
+                | "xml.dom.minidom.parsestring"
+                | "lxml.etree.fromstring"
+                | "lxml.etree.xml"
+                | "simplexml_load_string"
+                | "domdocument::loadxml"
+                | "nokogiri::xml"
+        ))
+        || is_libxml_noent
+        || matches!(method, "loadXML" | "LoadXml")
         || (method == "parse"
             && (recv_or_type("builder")
                 || recv_or_type("sax")
@@ -2090,7 +2246,7 @@ pub fn classify_sink_with_type(
     }
 
     // 15. Trust Boundary Violation (rule_id = 15) — check BOTH key and value args (`None`)
-    if matches!(method, "setAttribute" | "putValue") && recv_or_type("session") {
+    if matches!(method, "setAttribute" | "putValue" | "update") && recv_or_type("session") {
         return Some(sink_spec(15, None));
     }
 
@@ -2289,6 +2445,17 @@ pub fn check_direct_call(
             rule_id: 20,
             message: format!("Insecure cookie configuration in `{callee_raw}`"),
         });
+    }
+    if mlower == "set_cookie_header!" || raw_lower.contains("set_cookie_header") {
+        let compact = all_args_lower.replace(' ', "");
+        if !compact.contains("secure:true") && !compact.contains("secure=>true") {
+            return Some(DirectMatch {
+                rule_id: 20,
+                message: format!(
+                    "Cookie set via `{callee_raw}` without explicit `secure: true` flag"
+                ),
+            });
+        }
     }
 
     None

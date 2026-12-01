@@ -11,5 +11,6 @@ pub use iac::{
     all_iac_rules, analyze_iac_file, evaluate_resource_graph, lower_to_resource_graph,
 };
 pub use secondary::{
-    SinkVerdict, TAINT_SENTINEL, verify_bash_sink, verify_html_sink, verify_sql_sink,
+    SinkVerdict, TAINT_SENTINEL, default_required_charset_for_rule, format_witness_chars,
+    verify_bash_sink, verify_html_sink, verify_sql_sink,
 };
