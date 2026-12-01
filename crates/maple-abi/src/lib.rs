@@ -548,15 +548,15 @@ pub struct MapleSolveCtx {
 }
 
 // -----------------------------------------------------------------------------
-// Zero-Dependency Assembly INT8 Micro-Classifier ABI (`MapleMnetView`)
+// Zero-Dependency Assembly INT8 Micro-Classifier ABI (`MapleMnetView`, MNET0002)
 // -----------------------------------------------------------------------------
 
-pub const MAPLE_MNET_MAGIC: [u8; 8] = *b"MNET0001";
+pub const MAPLE_MNET_MAGIC: [u8; 8] = *b"MNET0002";
 pub const MAPLE_MNET_INPUT_DIM: u32 = 512;
 pub const MAPLE_MNET_HIDDEN_DIM: u32 = 32;
-pub const MAPLE_MNET_NUM_CLASSES: u32 = 16;
+pub const MAPLE_MNET_NUM_CLASSES: u32 = 24;
 
-// Class indices returned in `out_logits[0..16]` by `maple_infer_int8`
+// Class indices returned in `out_logits[0..24]` by `maple_infer_int8`
 pub const MNET_CLS_NONE: usize = 0;
 pub const MNET_CLS_SOURCE_HTTP: usize = 1;
 pub const MNET_CLS_SOURCE_ENV_FILE: usize = 2;
@@ -573,6 +573,14 @@ pub const MNET_CLS_SINK_CODEI: usize = 12;
 pub const MNET_CLS_SINK_REDIRECT: usize = 13;
 pub const MNET_CLS_SINK_HEADER_LOG: usize = 14;
 pub const MNET_CLS_PROPAGATOR: usize = 15;
+pub const MNET_CLS_SAN_HTML: usize = 16;
+pub const MNET_CLS_SAN_SQL: usize = 17;
+pub const MNET_CLS_SAN_SHELL: usize = 18;
+pub const MNET_CLS_SAN_PATH: usize = 19;
+pub const MNET_CLS_SAN_URL: usize = 20;
+pub const MNET_CLS_SAN_STRICT: usize = 21;
+pub const MNET_CLS_GUARD_PRED: usize = 22;
+pub const MNET_CLS_SAFE_DESER_XML: usize = 23;
 
 /// Read-only view of a quantized 2-layer INT8 sparse-feature MLP (48 bytes).
 /// Total weight footprint is ~16.7 KiB (fits inside L1 data cache).

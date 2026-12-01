@@ -718,7 +718,7 @@ pub fn charset_for_builtin_sanitizer(callee_lower: &str) -> Option<MapleCharSet1
         .next()
         .unwrap_or(callee_lower);
 
-    // HTML entity escaping
+    // HTML entity escaping & HTML framework sanitizers
     if matches!(
         callee_lower,
         "html.escape"
@@ -731,6 +731,12 @@ pub fn charset_for_builtin_sanitizer(callee_lower: &str) -> Option<MapleCharSet1
             | "stringescapeutils.escapehtml"
             | "markupsafe.escape"
             | "erb::util.html_escape"
+            | "bleach.clean"
+            | "dompurify.sanitize"
+            | "ammonia::clean"
+            | "nh3::clean"
+            | "strip_tags"
+            | "xss_clean"
     ) || matches!(
         leaf,
         "escapehtml"
@@ -743,12 +749,19 @@ pub fn charset_for_builtin_sanitizer(callee_lower: &str) -> Option<MapleCharSet1
             | "escapehtml4"
             | "encodeforhtml"
             | "encodeforhtmlattribute"
+            | "sanitizehtml"
+            | "sanitize_html"
     ) {
         // Guard against generic `escapestring` unless it's `html.escapestring`
         if leaf == "escapestring" && !callee_lower.contains("html") {
             return None;
         }
         return Some(MapleCharSet128::after_html_escape());
+    }
+
+    // Path / filename sanitizers
+    if callee_lower == "secure_filename" || leaf == "secure_filename" {
+        return Some(MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(b"_-")));
     }
 
     // RFC 3986 percent/URL encoding

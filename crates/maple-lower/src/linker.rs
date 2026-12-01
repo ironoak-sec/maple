@@ -231,6 +231,7 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                     for &sink_idx in &cs.speculative_sink_insts {
                         if let Some(sinst) = func.insts.get_mut(sink_idx as usize) {
                             sinst.op = OP_NOP;
+                            sinst.aux = 0;
                             sinst.dst = 0;
                             sinst.src1 = 0;
                             sinst.src2 = 0;

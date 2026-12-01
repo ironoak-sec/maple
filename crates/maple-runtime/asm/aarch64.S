@@ -1951,7 +1951,7 @@ ENTRY(maple_solve_cfg):
  *        int32_t*             out_logits  // x3
  *    );
  *
- * Quantized 2-layer INT8 sparse-feature MLP (hidden_dim = 32, num_classes = 16).
+ * Quantized 2-layer INT8 sparse-feature MLP (hidden_dim = 32, num_classes in 1..=64).
  * Uses only caller-saved GPRs x0..x15 and NEON v0..v6 (no callee-saved spills).
  * Stack buffer: [sp, #0..127] = h[32] (int32_t, 16-byte aligned).
  * ============================================================================ */
@@ -1972,12 +1972,13 @@ ENTRY(maple_infer_int8):
     cbz x7, .Lmi_null_early
 
     ldp w8, w9, [x0, #MNET_INPUT_DIM]     /* w8 = input_dim, w9 = hidden_dim */
-    ldp w10, w11, [x0, #MNET_NUM_CLASSES] /* w10 = num_classes, w11 = shift1 */
+    ldp w10, w11, [x0, #MNET_NUM_CLASSES] /* x10 = num_classes (zero-ext), w11 = shift1 */
     cbz w8, .Lmi_bad_cfg_early
     cmp w9, #32
     b.ne .Lmi_bad_cfg_early
-    cmp w10, #16
-    b.ne .Lmi_bad_cfg_early
+    cbz w10, .Lmi_bad_cfg_early
+    cmp w10, #64
+    b.hi .Lmi_bad_cfg_early
     cmp w11, #31
     b.hi .Lmi_bad_cfg_early
 
@@ -2099,7 +2100,7 @@ ENTRY(maple_infer_int8):
     sqxtn  v1.8b, v1.8h
     sqxtn2 v1.16b, v3.8h
 
-    /* Layer 2: Dense 16 x 32 INT8 x INT8 -> INT32 dot product + b2[c].
+    /* Layer 2: Dense num_classes x 32 INT8 x INT8 -> INT32 dot product + b2[c].
      * Max pairwise product sum in i16 is 2 * 127 * 127 = 32258 <= 32767,
      * min is 2 * 127 * (-128) = -32512 >= -32768 (zero i16 overflow). */
     mov x12, #0                     /* c = 0 */
@@ -2119,7 +2120,7 @@ ENTRY(maple_infer_int8):
     str    w14, [x3, x12, lsl #2]
 
     add x12, x12, #1
-    cmp x12, #16
+    cmp x12, x10
     b.lo .Lmi_cls_loop
 
     add sp, sp, #128

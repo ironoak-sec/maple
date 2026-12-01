@@ -160,7 +160,7 @@ typedef struct MapleSolveCtx {
 
 #define MAPLE_MNET_INPUT_DIM   512u
 #define MAPLE_MNET_HIDDEN_DIM  32u
-#define MAPLE_MNET_NUM_CLASSES 16u
+#define MAPLE_MNET_NUM_CLASSES 24u
 
 typedef struct MapleMnetView {
     const int8_t*  w1;          /* offset 0  */

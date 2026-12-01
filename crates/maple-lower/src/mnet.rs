@@ -1,23 +1,25 @@
-//! Zero-dependency assembly INT8 unseen-API micro-classifier (`MNET0001`).
+//! Zero-dependency assembly INT8 unseen-API micro-classifier (`MNET0002`).
 //!
-//! Embeds the pre-trained 17,112-byte `api_role_v1.mnet` sparse-feature 2-layer INT8
-//! MLP (`512 -> 32 ReLU -> 16`), hashes callsite lexical/structural features bit-for-bit
+//! Embeds the pre-trained 17,400-byte `api_role_v2.mnet` sparse-feature 2-layer INT8
+//! MLP (`512 -> 32 ReLU -> 24`), hashes callsite lexical/structural features bit-for-bit
 //! identically to `tools/train_mnet.py`, and executes inference via Maple's hand-written
 //! AArch64 NEON / x86_64 SSE2 `maple_runtime::infer_int8` assembly kernel.
 
 use std::sync::OnceLock;
 
 use maple_abi::{
-    HAZ_CMDI, HAZ_CODEI, HAZ_DESER, HAZ_HEADER, HAZ_LDAPI, HAZ_PATH, HAZ_REDIRECT, HAZ_SQLI,
-    HAZ_SSRF, HAZ_XPATHI, HAZ_XSS, HAZ_XXE, MAPLE_MNET_HIDDEN_DIM, MAPLE_MNET_INPUT_DIM,
-    MAPLE_MNET_MAGIC, MAPLE_MNET_NUM_CLASSES, MNET_CLS_NONE, MNET_CLS_PROPAGATOR,
+    ALL_INJECTION_HAZ, HAZ_CMDI, HAZ_CODEI, HAZ_DESER, HAZ_HEADER, HAZ_LDAPI, HAZ_PATH,
+    HAZ_REDIRECT, HAZ_SQLI, HAZ_SSRF, HAZ_XPATHI, HAZ_XSS, HAZ_XXE, MAPLE_MNET_HIDDEN_DIM,
+    MAPLE_MNET_INPUT_DIM, MAPLE_MNET_MAGIC, MAPLE_MNET_NUM_CLASSES, MNET_CLS_GUARD_PRED,
+    MNET_CLS_NONE, MNET_CLS_PROPAGATOR, MNET_CLS_SAFE_DESER_XML, MNET_CLS_SAN_HTML,
+    MNET_CLS_SAN_PATH, MNET_CLS_SAN_SHELL, MNET_CLS_SAN_SQL, MNET_CLS_SAN_STRICT, MNET_CLS_SAN_URL,
     MNET_CLS_SINK_CMDI, MNET_CLS_SINK_CODEI, MNET_CLS_SINK_DESER, MNET_CLS_SINK_HEADER_LOG,
     MNET_CLS_SINK_LDAPI, MNET_CLS_SINK_PATH, MNET_CLS_SINK_REDIRECT, MNET_CLS_SINK_SQLI,
     MNET_CLS_SINK_SSRF, MNET_CLS_SINK_XPATHI, MNET_CLS_SINK_XSS, MNET_CLS_SINK_XXE,
-    MNET_CLS_SOURCE_ENV_FILE, MNET_CLS_SOURCE_HTTP,
+    MNET_CLS_SOURCE_ENV_FILE, MNET_CLS_SOURCE_HTTP, MapleCharSet128,
 };
 
-const EMBEDDED_MNET_BYTES: &[u8] = include_bytes!("../models/api_role_v1.mnet");
+const EMBEDDED_MNET_BYTES: &[u8] = include_bytes!("../models/api_role_v2.mnet");
 
 const EXPECTED_MNET_LEN: usize = 24
     + (MAPLE_MNET_INPUT_DIM as usize) * (MAPLE_MNET_HIDDEN_DIM as usize)
@@ -25,16 +27,23 @@ const EXPECTED_MNET_LEN: usize = 24
     + (MAPLE_MNET_NUM_CLASSES as usize) * (MAPLE_MNET_HIDDEN_DIM as usize)
     + (MAPLE_MNET_NUM_CLASSES as usize) * 4;
 
-/// High-precision logit floor required for any non-NONE classification.
-pub const MNET_MIN_LOGIT: i32 = 1800;
-/// High-precision margin (`top1 - top2`) required for any non-NONE classification.
-pub const MNET_MIN_MARGIN: i32 = 900;
-/// Stricter logit floor for `MNET_CLS_SINK_HEADER_LOG` to avoid noisy logging FPs.
-pub const MNET_HEADER_LOG_MIN_LOGIT: i32 = 2400;
-/// Stricter margin for `MNET_CLS_SINK_HEADER_LOG`.
-pub const MNET_HEADER_LOG_MIN_MARGIN: i32 = 1200;
+const _: () = assert!(EXPECTED_MNET_LEN == 17_400);
 
-/// Parsed read-only `MNET0001` INT8 weights ready for `maple_runtime::infer_int8`.
+/// High-precision logit floor required for protective (`SAN_*`, `GUARD_PRED`, `SAFE_DESER_XML`)
+/// and `PROPAGATOR` classifications.
+pub const MNET_MIN_LOGIT: i32 = 1800;
+/// High-precision margin (`top1 - top2`) required for protective and `PROPAGATOR` classifications.
+pub const MNET_MIN_MARGIN: i32 = 1000;
+/// Strict logit floor required for speculative `SOURCE_*` and `SINK_*` classifications.
+pub const MNET_SINK_SOURCE_MIN_LOGIT: i32 = 2400;
+/// Strict margin (`top1 - top2`) required for speculative `SOURCE_*` and `SINK_*` classifications.
+pub const MNET_SINK_SOURCE_MIN_MARGIN: i32 = 1400;
+/// Stricter logit floor for `MNET_CLS_SINK_HEADER_LOG` to avoid noisy logging FPs.
+pub const MNET_HEADER_LOG_MIN_LOGIT: i32 = 3000;
+/// Stricter margin for `MNET_CLS_SINK_HEADER_LOG`.
+pub const MNET_HEADER_LOG_MIN_MARGIN: i32 = 1800;
+
+/// Parsed read-only `MNET0002` INT8 weights ready for `maple_runtime::infer_int8`.
 #[derive(Clone, Debug)]
 pub struct LoadedMnet {
     pub w1: Vec<i8>,
@@ -72,11 +81,17 @@ pub enum InferredApiRole {
         secondary_lang: Option<&'static str>,
     },
     Propagator,
+    Sanitize {
+        clear_hazards: u64,
+        charset: MapleCharSet128,
+    },
+    GuardPredicate,
+    SafeDeserXml,
 }
 
 static LOADED_MODEL: OnceLock<Option<LoadedMnet>> = OnceLock::new();
 
-/// Parses an exact 17,112-byte `MNET0001` binary image using 100% safe Rust.
+/// Parses an exact 17,400-byte `MNET0002` binary image using 100% safe Rust.
 pub fn parse_mnet_bytes(blob: &[u8]) -> Option<LoadedMnet> {
     if blob.len() != EXPECTED_MNET_LEN || blob.get(..8) != Some(&MAPLE_MNET_MAGIC[..]) {
         return None;
@@ -143,7 +158,7 @@ pub fn parse_mnet_bytes(blob: &[u8]) -> Option<LoadedMnet> {
     })
 }
 
-/// Returns the lazily parsed singleton embedded `api_role_v1.mnet` model.
+/// Returns the lazily parsed singleton embedded `api_role_v2.mnet` model.
 pub fn loaded_model() -> Option<&'static LoadedMnet> {
     LOADED_MODEL
         .get_or_init(|| parse_mnet_bytes(EMBEDDED_MNET_BYTES))
@@ -296,7 +311,7 @@ pub fn extract_callsite_features(ctx: &CallFeatureInput<'_>) -> Vec<u16> {
 }
 
 /// Runs the embedded INT8 model via Maple's assembly `maple_runtime::infer_int8` kernel
-/// and returns the raw 16 class logits.
+/// and returns the raw 24 class logits.
 pub fn infer_raw_logits(
     ctx: &CallFeatureInput<'_>,
 ) -> Option<[i32; MAPLE_MNET_NUM_CLASSES as usize]> {
@@ -317,9 +332,11 @@ pub fn infer_raw_logits(
 /// Classifies an unseen external API callsite using Maple's hand-written NEON / SSE2
 /// `maple_runtime::infer_int8` assembly kernel with strict high-precision confidence margins.
 ///
-/// Returns `None` if the top class is `MNET_CLS_NONE`, if `top1_logit < 1800`, or if
-/// `top1_logit - top2_logit < 900` (and requires `>= 2400` / margin `>= 1200` for
-/// `MNET_CLS_SINK_HEADER_LOG`).
+/// Thresholds:
+/// - `MNET_CLS_NONE` -> always `None`.
+/// - `MNET_CLS_SINK_HEADER_LOG` -> requires `top1_logit >= 3000 && margin >= 1800`.
+/// - All other `SOURCE_*` / `SINK_*` -> requires `top1_logit >= 2400 && margin >= 1400`.
+/// - `SAN_*`, `GUARD_PRED`, `SAFE_DESER_XML`, `PROPAGATOR` -> requires `top1_logit >= 1800 && margin >= 1000`.
 pub fn infer_unseen_api(ctx: &CallFeatureInput<'_>) -> Option<InferredApiRole> {
     if ctx.callee_name.trim().is_empty() {
         return None;
@@ -339,8 +356,39 @@ pub fn infer_unseen_api(ctx: &CallFeatureInput<'_>) -> Option<InferredApiRole> {
         }
     }
 
+    if top1_cls == MNET_CLS_NONE {
+        return None;
+    }
+
+    let (min_logit, min_margin) = match top1_cls {
+        MNET_CLS_SINK_HEADER_LOG => (MNET_HEADER_LOG_MIN_LOGIT, MNET_HEADER_LOG_MIN_MARGIN),
+        MNET_CLS_SOURCE_HTTP
+        | MNET_CLS_SOURCE_ENV_FILE
+        | MNET_CLS_SINK_SQLI
+        | MNET_CLS_SINK_CMDI
+        | MNET_CLS_SINK_XSS
+        | MNET_CLS_SINK_PATH
+        | MNET_CLS_SINK_SSRF
+        | MNET_CLS_SINK_DESER
+        | MNET_CLS_SINK_XXE
+        | MNET_CLS_SINK_LDAPI
+        | MNET_CLS_SINK_XPATHI
+        | MNET_CLS_SINK_CODEI
+        | MNET_CLS_SINK_REDIRECT => (MNET_SINK_SOURCE_MIN_LOGIT, MNET_SINK_SOURCE_MIN_MARGIN),
+        MNET_CLS_PROPAGATOR
+        | MNET_CLS_SAN_HTML
+        | MNET_CLS_SAN_SQL
+        | MNET_CLS_SAN_SHELL
+        | MNET_CLS_SAN_PATH
+        | MNET_CLS_SAN_URL
+        | MNET_CLS_SAN_STRICT
+        | MNET_CLS_GUARD_PRED
+        | MNET_CLS_SAFE_DESER_XML => (MNET_MIN_LOGIT, MNET_MIN_MARGIN),
+        _ => return None,
+    };
+
     let margin = top1_logit.saturating_sub(top2_logit);
-    if top1_cls == MNET_CLS_NONE || top1_logit < MNET_MIN_LOGIT || margin < MNET_MIN_MARGIN {
+    if top1_logit < min_logit || margin < min_margin {
         return None;
     }
 
@@ -402,18 +450,38 @@ pub fn infer_unseen_api(ctx: &CallFeatureInput<'_>) -> Option<InferredApiRole> {
             hazard_mask: HAZ_REDIRECT,
             secondary_lang: None,
         }),
-        MNET_CLS_SINK_HEADER_LOG => {
-            if top1_logit >= MNET_HEADER_LOG_MIN_LOGIT && margin >= MNET_HEADER_LOG_MIN_MARGIN {
-                Some(InferredApiRole::Sink {
-                    rule_id: 12,
-                    hazard_mask: HAZ_HEADER,
-                    secondary_lang: None,
-                })
-            } else {
-                None
-            }
-        }
+        MNET_CLS_SINK_HEADER_LOG => Some(InferredApiRole::Sink {
+            rule_id: 12,
+            hazard_mask: HAZ_HEADER,
+            secondary_lang: None,
+        }),
         MNET_CLS_PROPAGATOR => Some(InferredApiRole::Propagator),
+        MNET_CLS_SAN_HTML => Some(InferredApiRole::Sanitize {
+            clear_hazards: HAZ_XSS,
+            charset: MapleCharSet128::after_html_escape(),
+        }),
+        MNET_CLS_SAN_SQL => Some(InferredApiRole::Sanitize {
+            clear_hazards: HAZ_SQLI,
+            charset: MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"'\\")),
+        }),
+        MNET_CLS_SAN_SHELL => Some(InferredApiRole::Sanitize {
+            clear_hazards: HAZ_CMDI,
+            charset: MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(b"_.-/")),
+        }),
+        MNET_CLS_SAN_PATH => Some(InferredApiRole::Sanitize {
+            clear_hazards: HAZ_PATH,
+            charset: MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(b"_-")),
+        }),
+        MNET_CLS_SAN_URL => Some(InferredApiRole::Sanitize {
+            clear_hazards: HAZ_SSRF | HAZ_REDIRECT | HAZ_XSS,
+            charset: MapleCharSet128::urlencoded_alphabet(),
+        }),
+        MNET_CLS_SAN_STRICT => Some(InferredApiRole::Sanitize {
+            clear_hazards: ALL_INJECTION_HAZ,
+            charset: MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(b"_-")),
+        }),
+        MNET_CLS_GUARD_PRED => Some(InferredApiRole::GuardPredicate),
+        MNET_CLS_SAFE_DESER_XML => Some(InferredApiRole::SafeDeserXml),
         _ => None,
     }
 }

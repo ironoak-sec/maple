@@ -14,7 +14,7 @@ ironoak (assembly CST engine, 23 languages, zero-alloc arenas)
    ▼
 crates/maple-abi       — #![no_std], #![forbid(unsafe_code)] C-ABI v2 structs, 64-bit capability
                          + typestate bitmasks, 128-bit ASCII MapleCharSet128 lattice, 256-bit
-                         dual-SIMD MapleSlot, 20-opcode Micro-IR, and MapleMnetView (MNET0001)
+                         dual-SIMD MapleSlot, 20-opcode Micro-IR, and MapleMnetView (MNET0002)
    │
    ├──► crates/maple-runtime  — Hand-written AArch64 NEON & x86_64 SSE2 (+ Win64 COFF) assembly
    │                            runtime (maple_solve_cfg, maple_compose_summaries,
@@ -22,7 +22,7 @@ crates/maple-abi       — #![no_std], #![forbid(unsafe_code)] C-ABI v2 structs,
    ├──► crates/maple-lower    — #![forbid(unsafe_code)] direct polyglot CST -> Micro-IR CFG
    │                            lowerer, Regex-to-CharSet128 compiler, concrete string/list
    │                            micro-VM, relational guards, unified typestate, heap/closure/CHA
-   │                            linker, and embedded 16.7 KiB INT8 unseen-API classifier (.mnet)
+   │                            linker, and embedded 17.0 KiB 24-class INT8 classifier (.mnet)
    ├──► crates/maple-verify   — #![forbid(unsafe_code)] secondary Ironoak SQL/HTML/Bash AST
    │                            required-CharSet128 verifier + unified imperative (AWS CDK v2)
    │                            & declarative (Dockerfile, Terraform, K8s, CFN, ARM, Compose,
@@ -40,7 +40,7 @@ crates/maple-abi       — #![no_std], #![forbid(unsafe_code)] C-ABI v2 structs,
   - `maple_scan_bytes`: 16-byte vectorized SIMD multi-needle prefilter for fast file tagging.
   - `maple_solve_cfg`: 256-bit dual-SIMD 3-plane fixed-point solver (`MapleCharSet128` 128-bit ASCII metacharacter lattice + 64-bit micro-symbolic constant/key lane + 64-bit source/hazard/typestate lane) with constant folding, dead-branch pruning (`OP_BRANCH_CONST`), key-sensitive container slots, relational projection guards (`OP_CHARSET_GUARD`), and unified typestate (`OP_TYPESTATE`).
   - `maple_compose_summaries`: Transitive Kleene bit-matrix + `param_charset_out` summary composition across arbitrary cross-file call depths and mutual recursion.
-  - `maple_infer_int8`: L1-cache-resident (`16.7 KiB`) INT8 sparse-feature MLP (`512 → 32 → 16`) executing in NEON (`smull`/`smlal2`) / SSE2 (`pmaddwd`) to infer roles (`SOURCE`/`SINK`/`PROPAGATOR`) for unseen external APIs at sub-microsecond latency. Offline trainer in [tools/train_mnet.py](tools/train_mnet.py) and Google Colab GPU distillation kit in [tools/colab_distill.ipynb](tools/colab_distill.ipynb).
+  - `maple_infer_int8`: L1-cache-resident (`17.0 KiB`) 24-class INT8 sparse-feature MLP (`512 → 32 → 24`, `MNET0002`) executing in NEON (`smull`/`smlal2`) / SSE2 (`pmaddwd`) to infer unseen external API roles (`SOURCE`, `SINK`, `PROPAGATOR`, `GUARD_PRED`, `SAFE_DESER_XML`, plus 6 `CharSet128` sanitizer classes) trained on Ironoak-compiled multi-framework corpora (`tools/framework_corpus/`, `examples/mine_calls.rs`) and 679k real OSS callsites (`0.07%` unseen real-OSS FPR). Offline trainer in [tools/train_mnet.py](tools/train_mnet.py) and Google Colab GPU distillation kit in [tools/colab_distill.ipynb](tools/colab_distill.ipynb).
 - **Zero-build cross-file Heap, Closure & Interface CHA Graph:** Tracks constructor field storage (`this.field = req`), `implements`/`extends`/`impl Trait` CHA dispatch, factory return types, closure factories, higher-order callbacks, and `snprintf`/`fmt.Fprintf` pointer out-params without requiring a compiler build.
 - **Secondary Ironoak Grammar-Slot Metacharacter Proofs (`maple-verify`):** Re-parses reconstructed SQL, HTML, and Bash sink templates with Ironoak's assembly parsers to compute the exact 128-bit required exploit metacharacter set `R` for that AST slot, mathematically proving non-exploitability when `(CharSet128(arg) & R) == 0` or emitting concrete witness metacharacters when exploitable.
 - **Unified IaC property graph:** Analyzes imperative AWS CDK v2 (TypeScript, JavaScript, Python with variable resolution, nested kwargs, and post-construction mutators) alongside declarative Dockerfile, multi-cloud Terraform HCL (AWS/Azure/GCP/K8s/`module`), Kubernetes YAML, CloudFormation YAML/JSON, Azure ARM JSON, Docker Compose YAML, and Ansible YAML.

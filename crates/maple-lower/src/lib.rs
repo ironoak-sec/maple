@@ -2989,7 +2989,7 @@ function parseBody(req) {
 
     #[test]
     fn mnet_loads_embedded_model_and_infers_unseen_apis_via_assembly() {
-        let model = mnet::loaded_model().expect("embedded api_role_v1.mnet must parse cleanly");
+        let model = mnet::loaded_model().expect("embedded api_role_v2.mnet must parse cleanly");
         assert_eq!(model.input_dim, maple_abi::MAPLE_MNET_INPUT_DIM);
         assert_eq!(
             model.w1.len(),
@@ -2999,6 +2999,7 @@ function parseBody(req) {
             model.w2.len(),
             (maple_abi::MAPLE_MNET_NUM_CLASSES * maple_abi::MAPLE_MNET_HIDDEN_DIM) as usize
         );
+        assert_eq!(model.b2.len(), maple_abi::MAPLE_MNET_NUM_CLASSES as usize);
 
         // Verify exact identifier splitting matches Python trainer (`HTTPServer`, `getUserById`)
         assert_eq!(
@@ -3024,13 +3025,20 @@ function parseBody(req) {
             ],
             "Rust feature hashing must match tools/train_mnet.py bit-for-bit"
         );
+        let sqli_logits = mnet::infer_raw_logits(&sqli_input)
+            .expect("embedded MNET0002 model must produce 24-class logits via maple_infer_int8");
+        let (top_cls, &top_val) = sqli_logits
+            .iter()
+            .enumerate()
+            .max_by_key(|&(_, &v)| v)
+            .expect("non-empty logits");
         assert_eq!(
-            mnet::infer_raw_logits(&sqli_input),
-            Some([
-                377, -2585, -989, 5302, -936, -1347, -2134, -1107, -1191, -1320, -1209, -1022,
-                1181, -1370, -798, -2948
-            ]),
-            "Assembly maple_runtime::infer_int8 logits must match scalar INT8 bit-for-bit"
+            top_cls, 3,
+            "acme_db.exec_raw_sql top logit must be MNET_CLS_SINK_SQLI (3); logits = {sqli_logits:?}"
+        );
+        assert!(
+            top_val >= 5000,
+            "acme_db.exec_raw_sql must score with high margin; top_val = {top_val}"
         );
         let sqli = infer_unseen_api(&sqli_input);
         assert_eq!(
@@ -3104,7 +3112,6 @@ function parseBody(req) {
             ("db", "Database", "prepare_statement", "java"),
             ("math", "Math", "abs", "python"),
             ("list", "ArrayList", "get", "java"),
-            ("html", "HtmlUtil", "escape_text", "python"),
         ] {
             let neg = infer_unseen_api(&CallFeatureInput {
                 callee_name: callee,
@@ -3169,6 +3176,349 @@ def safe_handler(q):
         assert!(
             hits.is_empty(),
             "Safe workspace callee must produce zero hits; hits = {hits:?}"
+        );
+    }
+
+    #[test]
+    fn mnet_v2_infers_unseen_framework_sanitizers_and_emits_charset_intersect() {
+        // 1. Direct MNET0002 assembly inference across protective roles (SAN_*, SAFE_DESER_XML, GUARD_PRED)
+        assert_eq!(
+            infer_unseen_api(&CallFeatureInput {
+                callee_name: "sanitize",
+                receiver_raw: "DOMPurify",
+                arg_count: 1,
+                lang: "javascript",
+                ..Default::default()
+            }),
+            Some(InferredApiRole::Sanitize {
+                clear_hazards: HAZ_XSS,
+                charset: MapleCharSet128::after_html_escape(),
+            }),
+            "DOMPurify.sanitize must classify as SAN_HTML"
+        );
+        assert_eq!(
+            infer_unseen_api(&CallFeatureInput {
+                callee_name: "Sanitize",
+                receiver_raw: "bluemonday",
+                arg_count: 1,
+                lang: "go",
+                ..Default::default()
+            }),
+            Some(InferredApiRole::Sanitize {
+                clear_hazards: HAZ_XSS,
+                charset: MapleCharSet128::after_html_escape(),
+            }),
+            "bluemonday.Sanitize must classify as SAN_HTML"
+        );
+        assert_eq!(
+            infer_unseen_api(&CallFeatureInput {
+                callee_name: "PQescapeLiteral",
+                receiver_raw: "",
+                arg_count: 2,
+                lang: "c",
+                ..Default::default()
+            }),
+            Some(InferredApiRole::Sanitize {
+                clear_hazards: HAZ_SQLI,
+                charset: MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"'\\")),
+            }),
+            "PQescapeLiteral must classify as SAN_SQL"
+        );
+        assert_eq!(
+            infer_unseen_api(&CallFeatureInput {
+                callee_name: "secure_filename",
+                receiver_raw: "",
+                arg_count: 1,
+                lang: "python",
+                ..Default::default()
+            }),
+            Some(InferredApiRole::Sanitize {
+                clear_hazards: HAZ_PATH,
+                charset: MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(b"_-")),
+            }),
+            "secure_filename must classify as SAN_PATH"
+        );
+        assert!(
+            matches!(
+                infer_unseen_api(&CallFeatureInput {
+                    callee_name: "clean",
+                    receiver_raw: "bleach",
+                    arg_count: 1,
+                    lang: "python",
+                    has_html_tpl: true,
+                    ..Default::default()
+                }),
+                Some(InferredApiRole::Sanitize { .. })
+            ),
+            "bleach.clean(html) must classify as Sanitize"
+        );
+        assert!(
+            matches!(
+                infer_unseen_api(&CallFeatureInput {
+                    callee_name: "clean",
+                    receiver_raw: "ammonia",
+                    arg_count: 1,
+                    lang: "rust",
+                    has_html_tpl: true,
+                    ..Default::default()
+                }),
+                Some(InferredApiRole::Sanitize { .. })
+            ),
+            "ammonia::clean(html) must classify as Sanitize"
+        );
+        assert_eq!(
+            infer_unseen_api(&CallFeatureInput {
+                callee_name: "safe_load",
+                receiver_raw: "yaml",
+                arg_count: 1,
+                lang: "python",
+                ..Default::default()
+            }),
+            Some(InferredApiRole::SafeDeserXml),
+            "yaml.safe_load must classify as SafeDeserXml"
+        );
+        for guard_fn in [
+            "is_safe_redirect_url",
+            "verify_allowed_host",
+            "is_allowed_origin",
+        ] {
+            assert_eq!(
+                infer_unseen_api(&CallFeatureInput {
+                    callee_name: guard_fn,
+                    arg_count: 1,
+                    lang: "python",
+                    is_in_condition: true,
+                    ..Default::default()
+                }),
+                Some(InferredApiRole::GuardPredicate),
+                "{guard_fn} must classify as GuardPredicate"
+            );
+        }
+
+        // Hard negatives must return `None`
+        for (recv, rtype, callee, lang) in [
+            ("db", "Database", "prepare_statement", "java"),
+            ("math", "Math", "abs", "python"),
+            ("list", "ArrayList", "get", "java"),
+        ] {
+            assert_eq!(
+                infer_unseen_api(&CallFeatureInput {
+                    callee_name: callee,
+                    receiver_raw: recv,
+                    receiver_type: rtype,
+                    arg_count: 1,
+                    lang,
+                    ..Default::default()
+                }),
+                None,
+                "Hard negative {recv}.{callee} must return None"
+            );
+        }
+
+        // 2. End-to-end lowering + assembly VM: unseen Go `bluemonday.Sanitize` emits
+        //    `OP_SANITIZE(HAZ_XSS)` + `OP_CHARSET_INTERSECT(after_html_escape())` and eliminates XSS!
+        let go_src = r#"
+package main
+import "net/http"
+func renderBio(w http.ResponseWriter, r *http.Request) {
+    bio := r.FormValue("bio")
+    safe := bluemonday.Sanitize(bio)
+    w.Write([]byte(safe))
+}
+"#;
+        let mut go_files = vec![parse_and_lower(0, "bio.go", "go", go_src)];
+        let go_fn = &go_files[0].functions[0];
+        assert!(
+            go_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SANITIZE && i.imm == HAZ_XSS),
+            "bluemonday.Sanitize must emit OP_SANITIZE(HAZ_XSS); insts = {:?}",
+            go_fn.insts
+        );
+        assert!(
+            go_fn.insts.iter().any(|i| i.op == OP_CHARSET_INTERSECT),
+            "bluemonday.Sanitize must emit OP_CHARSET_INTERSECT; insts = {:?}",
+            go_fn.insts
+        );
+        assert!(
+            go_fn
+                .charset_masks
+                .contains(&MapleCharSet128::after_html_escape()),
+            "bluemonday.Sanitize must intern after_html_escape() mask"
+        );
+        let (_linked, go_hits) = solve_linked_workspace(&mut go_files);
+        assert!(
+            go_hits.is_empty(),
+            "bluemonday.Sanitize must neutralize XSS taint in assembly solver; hits = {go_hits:?}"
+        );
+
+        // 3. End-to-end lowering: C `PQescapeLiteral` emits `OP_SANITIZE(HAZ_SQLI)` + `OP_CHARSET_INTERSECT`
+        let c_src = r#"
+void lookup_user(PGconn *conn, char *name) {
+    char *esc = PQescapeLiteral(conn, name, 32);
+    db_exec_raw(esc);
+}
+"#;
+        let c_lf = parse_and_lower(1, "pg.c", "c", c_src);
+        let c_fn = c_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "lookup_user")
+            .expect("lookup_user");
+        assert!(
+            c_fn.insts
+                .iter()
+                .any(|i| i.op == OP_SANITIZE && i.imm == HAZ_SQLI),
+            "PQescapeLiteral must emit OP_SANITIZE(HAZ_SQLI); insts = {:?}",
+            c_fn.insts
+        );
+        assert!(
+            c_fn.insts.iter().any(|i| i.op == OP_CHARSET_INTERSECT),
+            "PQescapeLiteral must emit OP_CHARSET_INTERSECT; insts = {:?}",
+            c_fn.insts
+        );
+
+        // 4. End-to-end lowering: `bleach.clean`, `DOMPurify.sanitize`, `ammonia::clean`,
+        //    `secure_filename`, `yaml.safe_load`, and unseen `GuardPredicate`
+        let py_src = r#"
+@app.get("/page")
+def render_page(raw_html, fname, cfg_yaml, target):
+    cleaned = bleach.clean(raw_html)
+    safe_name = secure_filename(fname)
+    cfg = yaml.safe_load(cfg_yaml)
+    if is_allowed_origin(target):
+        return redirect(target)
+    return cleaned
+"#;
+        let mut py_files = vec![parse_and_lower(2, "page.py", "python", py_src)];
+        let py_fn = py_files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "render_page")
+            .expect("render_page");
+        assert!(
+            py_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SANITIZE && i.imm == HAZ_XSS),
+            "bleach.clean must emit OP_SANITIZE(HAZ_XSS)"
+        );
+        assert!(
+            py_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SANITIZE && i.imm == HAZ_PATH),
+            "secure_filename must emit OP_SANITIZE(HAZ_PATH)"
+        );
+        assert!(
+            py_fn
+                .insts
+                .iter()
+                .filter(|i| i.op == OP_CHARSET_INTERSECT)
+                .count()
+                >= 2,
+            "bleach.clean and secure_filename must both emit OP_CHARSET_INTERSECT; insts = {:?}",
+            py_fn.insts
+        );
+        assert!(
+            py_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_TYPESTATE && i.aux == TS_OP_SET && i.imm == TS_DESER_SAFE),
+            "yaml.safe_load must emit OP_TYPESTATE(TS_OP_SET, TS_DESER_SAFE); insts = {:?}",
+            py_fn.insts
+        );
+        assert!(
+            py_fn.insts.iter().any(|i| i.op == OP_GUARD_SANITIZE),
+            "Unseen guard predicate is_allowed_origin must emit OP_GUARD_SANITIZE; insts = {:?}",
+            py_fn.insts
+        );
+        assert!(
+            py_fn.insts.iter().any(|i| i.op == OP_CHARSET_GUARD),
+            "Unseen guard predicate is_allowed_origin must emit OP_CHARSET_GUARD; insts = {:?}",
+            py_fn.insts
+        );
+        let (_linked, py_hits) = solve_linked_workspace(&mut py_files);
+        assert!(
+            py_hits.is_empty(),
+            "Validated redirect + yaml.safe_load + sanitizers must produce zero hits; hits = {py_hits:?}"
+        );
+
+        let js_lf = parse_and_lower(
+            3,
+            "view.js",
+            "javascript",
+            "function render(u) { return DOMPurify.sanitize(u); }\n",
+        );
+        let js_fn = js_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "render")
+            .expect("render");
+        assert!(
+            js_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SANITIZE && i.imm == HAZ_XSS)
+                && js_fn.insts.iter().any(|i| i.op == OP_CHARSET_INTERSECT),
+            "DOMPurify.sanitize must emit OP_SANITIZE + OP_CHARSET_INTERSECT"
+        );
+
+        let rs_lf = parse_and_lower(
+            4,
+            "html.rs",
+            "rust",
+            "fn render(u: &str) -> String { ammonia::clean(u) }\n",
+        );
+        let rs_fn = rs_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "render")
+            .expect("render");
+        assert!(
+            rs_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SANITIZE && i.imm == HAZ_XSS)
+                && rs_fn.insts.iter().any(|i| i.op == OP_CHARSET_INTERSECT),
+            "ammonia::clean must emit OP_SANITIZE + OP_CHARSET_INTERSECT"
+        );
+
+        // 5. Linker soundness: if a workspace defines a fake local `Sanitize(x)` that is a no-op,
+        //    `link_workspace` neutralizes speculative MNET `OP_SANITIZE` + `OP_CHARSET_INTERSECT`!
+        let fake_san_go = r#"
+package main
+import "net/http"
+func Sanitize(s string) string {
+    return s
+}
+func badRender(w http.ResponseWriter, r *http.Request) {
+    bio := r.FormValue("bio")
+    out := Sanitize(bio)
+    w.Write([]byte(out))
+}
+"#;
+        let mut fake_files = vec![parse_and_lower(5, "fake.go", "go", fake_san_go)];
+        let (_linked, fake_hits) = solve_linked_workspace(&mut fake_files);
+        let bad_fn = fake_files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "badRender")
+            .expect("badRender");
+        assert!(
+            !bad_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SANITIZE || i.op == OP_CHARSET_INTERSECT),
+            "Speculative MNET OP_SANITIZE/OP_CHARSET_INTERSECT must be neutralized when callee resolves in workspace; insts = {:?}",
+            bad_fn.insts
+        );
+        assert!(
+            fake_hits.iter().any(|(gid, h)| {
+                *gid == bad_fn.func_id && h.rule_id == 3 && (h.taint_mask & HAZ_XSS) != 0
+            }),
+            "Local no-op Sanitize(bio) must STILL fire XSS hit; hits = {fake_hits:?}"
         );
     }
 

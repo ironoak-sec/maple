@@ -278,8 +278,9 @@ pub fn compose_summaries(
 }
 
 /// Evaluates a quantized 2-layer INT8 sparse-feature MLP (`hidden_dim = 32`,
-/// `num_classes = 16`) using Maple's hand-written AArch64 NEON / x86_64 SSE2
-/// assembly kernel (`maple_infer_int8`), returning the 16 exact `i32` class logits.
+/// `num_classes = MAPLE_MNET_NUM_CLASSES = 24`) using Maple's hand-written
+/// AArch64 NEON / x86_64 SSE2 assembly kernel (`maple_infer_int8`), returning
+/// the 24 exact `i32` class logits.
 pub fn infer_int8(
     w1: &[i8],
     b1: &[i32; MAPLE_MNET_HIDDEN_DIM as usize],
@@ -319,8 +320,8 @@ pub fn infer_int8(
 
     let mut out_logits = [0i32; MAPLE_MNET_NUM_CLASSES as usize];
     // SAFETY: `model` points to valid `w1` (`input_dim * 32` i8), `b1` (32 i32),
-    // `w2` (`16 * 32` i8), and `b2` (16 i32); `features_ptr` is valid for `num_feats`
-    // elements (or null when `num_feats == 0`); `out_logits` is valid for 16 i32 writes;
+    // `w2` (`24 * 32` i8), and `b2` (24 i32); `features_ptr` is valid for `num_feats`
+    // elements (or null when `num_feats == 0`); `out_logits` is valid for 24 i32 writes;
     // and `maple_infer_int8` strictly bounds-checks every feature index against `input_dim`.
     let rc = unsafe { maple_infer_int8(&model, features_ptr, num_feats, out_logits.as_mut_ptr()) };
     if rc == MAPLE_OK {
@@ -3856,13 +3857,14 @@ mod tests {
         shift1: u32,
         features: &[u16],
     ) -> Result<[i32; MAPLE_MNET_NUM_CLASSES as usize], i32> {
+        const C: usize = MAPLE_MNET_NUM_CLASSES as usize;
         if input_dim == 0 || shift1 > 31 {
             return Err(MAPLE_ERR_BAD_CFG);
         }
         let expected_w1 = (input_dim as usize)
             .checked_mul(MAPLE_MNET_HIDDEN_DIM as usize)
             .ok_or(MAPLE_ERR_BAD_CFG)?;
-        if w1.len() != expected_w1 || w2.len() != (16 * 32) {
+        if w1.len() != expected_w1 || w2.len() != (C * 32) {
             return Err(MAPLE_ERR_BAD_CFG);
         }
 
@@ -3888,8 +3890,8 @@ mod tests {
             };
         }
 
-        let mut out = [0i32; 16];
-        for c in 0..16 {
+        let mut out = [0i32; C];
+        for c in 0..C {
             let mut acc = b2[c];
             let base = c * 32;
             for j in 0..32 {
@@ -3902,12 +3904,13 @@ mod tests {
 
     #[test]
     fn test_infer_int8_validation_and_null_ptrs() {
+        const C: usize = MAPLE_MNET_NUM_CLASSES as usize;
         let w1 = vec![1i8; (MAPLE_MNET_INPUT_DIM as usize) * 32];
         let b1 = [0i32; 32];
-        let w2 = vec![1i8; 16 * 32];
-        let b2 = [7i32; 16];
+        let w2 = vec![1i8; C * 32];
+        let b2 = [7i32; C];
         let feats = [0u16, 1, 511];
-        let mut out = [0x5A5A_5A5Ai32; 16];
+        let mut out = [0x5A5A_5A5Ai32; C];
 
         let valid_view = MapleMnetView {
             w1: w1.as_ptr(),
@@ -3969,7 +3972,8 @@ mod tests {
             }
         }
 
-        // Invalid dimensions and shift1 > 31
+        // Invalid dimensions (`num_classes == 0` or `num_classes > 64`) and `shift1 > 31`
+        let sentinel_bad = [0x2468_ACE0i32; C];
         for bad_view in [
             MapleMnetView {
                 input_dim: 0,
@@ -3992,11 +3996,11 @@ mod tests {
                 ..valid_view
             },
             MapleMnetView {
-                num_classes: 15,
+                num_classes: 65,
                 ..valid_view
             },
             MapleMnetView {
-                num_classes: 17,
+                num_classes: u32::MAX,
                 ..valid_view
             },
             MapleMnetView {
@@ -4008,16 +4012,18 @@ mod tests {
                 ..valid_view
             },
         ] {
+            let mut out_check = sentinel_bad;
             unsafe {
                 assert_eq!(
-                    maple_infer_int8(&bad_view, feats.as_ptr(), 3, out.as_mut_ptr()),
+                    maple_infer_int8(&bad_view, feats.as_ptr(), 3, out_check.as_mut_ptr()),
                     MAPLE_ERR_BAD_CFG
                 );
             }
+            assert_eq!(out_check, sentinel_bad);
         }
 
         // OOB feature index must abort immediately without touching out_logits
-        let sentinel = [0x1357_9BDFi32; 16];
+        let sentinel = [0x1357_9BDFi32; C];
         let mut out_untouched = sentinel;
         let oob_feats = [0u16, 512, 1];
         unsafe {
@@ -4043,6 +4049,10 @@ mod tests {
             Err(MAPLE_ERR_BAD_CFG)
         );
         assert_eq!(
+            infer_int8(&w1, &b1, &w2[..16 * 32], &b2, 512, 0, &[]),
+            Err(MAPLE_ERR_BAD_CFG)
+        );
+        assert_eq!(
             infer_int8(&[], &b1, &w2, &b2, 0, 0, &[]),
             Err(MAPLE_ERR_BAD_CFG)
         );
@@ -4061,17 +4071,99 @@ mod tests {
     }
 
     #[test]
+    fn test_infer_int8_dynamic_num_classes_ffi() {
+        // Verify assembly kernel dynamically supports num_classes in 1..=64
+        // without overrunning out_logits, and rejects 0 and 65 with MAPLE_ERR_BAD_CFG.
+        const GUARD: i32 = 0x5EED_CAFEu32 as i32;
+        let w1 = [3i8; 4 * 32];
+        let b1 = [4i32; 32];
+        let mut w2_max = [0i8; 64 * 32];
+        let mut b2_max = [0i32; 64];
+        for c in 0..64usize {
+            b2_max[c] = (c as i32) * 100 - 3000;
+            for j in 0..32usize {
+                w2_max[c * 32 + j] = (((c * 17 + j * 13) % 256) as i32 - 128) as i8;
+            }
+        }
+        let feats = [0u16, 2];
+
+        for num_classes in [1u32, 15, 16, 24, 33, 64] {
+            let n = num_classes as usize;
+            let view = MapleMnetView {
+                w1: w1.as_ptr(),
+                b1: b1.as_ptr(),
+                w2: w2_max.as_ptr(),
+                b2: b2_max.as_ptr(),
+                input_dim: 4,
+                hidden_dim: 32,
+                num_classes,
+                shift1: 1,
+            };
+            let mut guarded = vec![GUARD; n + 8];
+            let rc = unsafe {
+                maple_infer_int8(
+                    &view,
+                    feats.as_ptr(),
+                    feats.len() as u32,
+                    guarded[4..4 + n].as_mut_ptr(),
+                )
+            };
+            assert_eq!(rc, MAPLE_OK, "num_classes={num_classes} failed");
+            assert_eq!(&guarded[..4], &[GUARD; 4], "leading guard clobbered");
+            assert_eq!(
+                &guarded[4 + n..],
+                &[GUARD; 4],
+                "trailing guard clobbered for num_classes={num_classes}"
+            );
+
+            // h[j] = 4 + 3 + 3 = 10; h_q[j] = 10 >> 1 = 5
+            for c in 0..n {
+                let mut expected = b2_max[c];
+                for j in 0..32 {
+                    expected = expected.wrapping_add(5i32 * (w2_max[c * 32 + j] as i32));
+                }
+                assert_eq!(
+                    guarded[4 + c],
+                    expected,
+                    "mismatch at class {c} for num_classes={num_classes}"
+                );
+            }
+        }
+
+        // Explicitly check num_classes == 0 and num_classes == 65 return MAPLE_ERR_BAD_CFG
+        for bad_classes in [0u32, 65] {
+            let view = MapleMnetView {
+                w1: w1.as_ptr(),
+                b1: b1.as_ptr(),
+                w2: w2_max.as_ptr(),
+                b2: b2_max.as_ptr(),
+                input_dim: 4,
+                hidden_dim: 32,
+                num_classes: bad_classes,
+                shift1: 0,
+            };
+            let mut out = [GUARD; 64];
+            let rc = unsafe {
+                maple_infer_int8(&view, feats.as_ptr(), feats.len() as u32, out.as_mut_ptr())
+            };
+            assert_eq!(rc, MAPLE_ERR_BAD_CFG);
+            assert_eq!(out, [GUARD; 64]);
+        }
+    }
+
+    #[test]
     fn test_infer_int8_edge_cases_unaligned_and_guard_sentinels() {
         // Test extreme wrapping, ReLU/clamp boundaries, all shift1 in 0..=31,
         // extreme INT8 products (127 * -128 = -16256, 127 * 127 = 16129),
         // non-16B-aligned input/output buffers, and guard sentinels around out_logits.
         const GUARD: i32 = 0x5EED_CAFEu32 as i32;
+        const C: usize = MAPLE_MNET_NUM_CLASSES as usize;
 
         // Allocate with +1 offset to force 1-byte / 4-byte (non-16-byte) alignment!
         let mut w1_backing = [0i8; 4 * 32 + 3];
         let mut b1_backing = [0i32; 32 + 2];
-        let mut w2_backing = [0i8; 16 * 32 + 3];
-        let mut b2_backing = [0i32; 16 + 2];
+        let mut w2_backing = [0i8; C * 32 + 3];
+        let mut b2_backing = [0i32; C + 2];
 
         let w1 = &mut w1_backing[1..1 + 4 * 32];
         // Row 0: all +127, Row 1: all -128, Row 2: alternating +127/-128, Row 3: all +1
@@ -4119,8 +4211,8 @@ mod tests {
         b1_backing[1..33].copy_from_slice(&b1_edge);
         let b1_slice: &[i32; 32] = b1_backing[1..33].try_into().unwrap();
 
-        let w2 = &mut w2_backing[1..1 + 16 * 32];
-        for c in 0..16 {
+        let w2 = &mut w2_backing[1..1 + C * 32];
+        for c in 0..C {
             for j in 0..32 {
                 w2[c * 32 + j] = match c {
                     0 => -128,
@@ -4144,7 +4236,7 @@ mod tests {
             }
         }
 
-        let b2_edge: [i32; 16] = [
+        let b2_edge: [i32; C] = [
             i32::MIN,
             i32::MAX,
             i32::MAX - 10,
@@ -4161,9 +4253,17 @@ mod tests {
             32767,
             -32768,
             999_999,
+            -999_999,
+            1 << 24,
+            -(1 << 24),
+            i32::MAX - 1,
+            i32::MIN + 1,
+            127,
+            -128,
+            777_777,
         ];
-        b2_backing[1..17].copy_from_slice(&b2_edge);
-        let b2_slice: &[i32; 16] = b2_backing[1..17].try_into().unwrap();
+        b2_backing[1..1 + C].copy_from_slice(&b2_edge);
+        let b2_slice: &[i32; C] = b2_backing[1..1 + C].try_into().unwrap();
 
         let feat_sets: &[&[u16]] = &[&[], &[0], &[1], &[2], &[3], &[0, 0, 1, 2, 3, 3]];
 
@@ -4181,7 +4281,7 @@ mod tests {
                 );
 
                 // Raw FFI check with guard sentinels & non-16B-aligned out_logits
-                let mut guarded = [GUARD; 24];
+                let mut guarded = [GUARD; C + 8];
                 let view = MapleMnetView {
                     w1: w1.as_ptr(),
                     b1: b1_slice.as_ptr(),
@@ -4189,7 +4289,7 @@ mod tests {
                     b2: b2_slice.as_ptr(),
                     input_dim: 4,
                     hidden_dim: 32,
-                    num_classes: 16,
+                    num_classes: MAPLE_MNET_NUM_CLASSES,
                     shift1,
                 };
                 let fptr = if feats.is_empty() {
@@ -4199,18 +4299,24 @@ mod tests {
                 };
                 // Offset 5 (4-byte aligned, NOT 16-byte aligned) with 5 guard words before & 3 after
                 let rc = unsafe {
-                    maple_infer_int8(&view, fptr, feats.len() as u32, guarded[5..21].as_mut_ptr())
+                    maple_infer_int8(
+                        &view,
+                        fptr,
+                        feats.len() as u32,
+                        guarded[5..5 + C].as_mut_ptr(),
+                    )
                 };
                 assert_eq!(rc, MAPLE_OK);
                 assert_eq!(&guarded[0..5], &[GUARD; 5], "leading guard clobbered!");
-                assert_eq!(&guarded[21..24], &[GUARD; 3], "trailing guard clobbered!");
-                assert_eq!(&guarded[5..21], &expected);
+                assert_eq!(&guarded[5 + C..], &[GUARD; 3], "trailing guard clobbered!");
+                assert_eq!(&guarded[5..5 + C], &expected);
             }
         }
     }
 
     #[test]
     fn test_infer_int8_differential_fuzz_500() {
+        const C: usize = MAPLE_MNET_NUM_CLASSES as usize;
         let mut rng = Rng::new(0xA1B2_C3D4_E5F6_0718);
 
         for case in 0..500usize {
@@ -4238,12 +4344,12 @@ mod tests {
                 };
             }
 
-            let mut w2 = vec![0i8; 16 * 32];
+            let mut w2 = vec![0i8; C * 32];
             for w in &mut w2 {
                 *w = (rng.next_u64() & 0xFF) as u8 as i8;
             }
 
-            let mut b2 = [0i32; 16];
+            let mut b2 = [0i32; C];
             for b in &mut b2 {
                 *b = if rng.gen_bool() {
                     (rng.next_u64() as u32) as i32

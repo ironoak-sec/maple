@@ -2246,12 +2246,13 @@ ENTRY(maple_solve_cfg):
  *        int32_t*             out_logits  // rcx (Win64: r9)
  *    );
  *
- * Quantized 2-layer INT8 sparse-feature MLP (hidden_dim = 32, num_classes = 16).
+ * Quantized 2-layer INT8 sparse-feature MLP (hidden_dim = 32, num_classes in 1..=64).
  * Baseline x86-64 SSE2 only; uses only volatile xmm0..xmm5 (preserving Win64
  * callee-saved xmm6..xmm15).
  * Stack layout (16B aligned):
- *   [rsp +   0..127] = h[32]   (int32_t)
- *   [rsp + 128..159] = h_q[32] (int8_t)
+ *   [rsp +   0..127] = h[32]       (int32_t)
+ *   [rsp + 128..159] = h_q[32]     (int8_t)
+ *   [rsp + 160..163] = num_classes (uint32_t, 1..=64)
  * ============================================================================ */
 .p2align 4
 .globl ENTRY(maple_infer_int8)
@@ -2299,13 +2300,15 @@ ENTRY(maple_infer_int8):
     jz .Lmi_bad_cfg_early
     cmp dword ptr [rdi + MNET_HIDDEN_DIM], 32
     jne .Lmi_bad_cfg_early
-    cmp dword ptr [rdi + MNET_NUM_CLASSES], 16
-    jne .Lmi_bad_cfg_early
+    cmp dword ptr [rdi + MNET_NUM_CLASSES], 0
+    je .Lmi_bad_cfg_early
+    cmp dword ptr [rdi + MNET_NUM_CLASSES], 64
+    ja .Lmi_bad_cfg_early
     cmp dword ptr [rdi + MNET_SHIFT1], 31
     ja .Lmi_bad_cfg_early
 
     push rbx                        /* rsp % 16 == 0 */
-    sub rsp, 160                    /* [rsp+0..127]=h[32], [rsp+128..159]=h_q[32] */
+    sub rsp, 176                    /* [rsp+0..127]=h[32], [rsp+128..159]=h_q[32], [rsp+160]=num_classes */
 
     mov ebx, dword ptr [rdi + MNET_SHIFT1]
 
@@ -2326,6 +2329,9 @@ ENTRY(maple_infer_int8):
     movdqa [rsp + 80],  xmm1
     movdqa [rsp + 96],  xmm2
     movdqa [rsp + 112], xmm3
+
+    mov r9d, dword ptr [rdi + MNET_NUM_CLASSES]
+    mov dword ptr [rsp + 160], r9d
 
     pxor xmm5, xmm5                 /* xmm5 = 0 (kept zero for entire kernel) */
     test rdx, rdx
@@ -2402,6 +2408,7 @@ ENTRY(maple_infer_int8):
 .Lmi_relu:
     /* ReLU + arithmetic right shift by shift1 + saturate [0, 127] -> h_q[0..31] */
     movd xmm4, ebx                  /* xmm4 = shift1 (64-bit count in 0..31) */
+    mov ebx, dword ptr [rsp + 160]  /* ebx = num_classes (1..=64) */
 
     /* First 16 hidden units: h[0..15] -> h_q[0..15] */
     movdqa xmm0, [rsp + 0]
@@ -2463,7 +2470,7 @@ ENTRY(maple_infer_int8):
     packsswb xmm0, xmm2             /* h_q[16..31] saturated to i8 in [0, 127] */
     movdqa [rsp + 144], xmm0
 
-    /* Layer 2: Dense 16 x 32 INT8 x INT8 -> INT32 dot product + b2[c] */
+    /* Layer 2: Dense num_classes x 32 INT8 x INT8 -> INT32 dot product + b2[c] */
     xor edx, edx                    /* c = 0 */
 
 .Lmi_cls_loop:
@@ -2515,16 +2522,16 @@ ENTRY(maple_infer_int8):
 
     add r10, 32
     inc edx
-    cmp edx, 16
+    cmp edx, ebx
     jb .Lmi_cls_loop
 
     xor eax, eax
-    add rsp, 160
+    add rsp, 176
     pop rbx
     ret
 
 .Lmi_bad_cfg:
-    add rsp, 160
+    add rsp, 176
     pop rbx
 .Lmi_bad_cfg_early:
     mov eax, MAPLE_ERR_BAD_CFG

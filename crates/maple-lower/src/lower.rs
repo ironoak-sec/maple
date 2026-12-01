@@ -6772,12 +6772,14 @@ fn lower_call_expr(
 
     let norm_callee = normalize_var_name(fb.language, &callee_raw);
     let is_local_closure_var = receiver_opt.is_none() && fb.var_ids.contains_key(&norm_callee);
+    let allows_bare_upper_ctor = matches!(fb.language, "python" | "cpp" | "kotlin" | "swift");
     let is_ctor_call = (receiver_opt.is_none()
         && (node_text(node).trim_start().starts_with("new ")
-            || method_name
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_uppercase())))
+            || (allows_bare_upper_ctor
+                && method_name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase()))))
         || (method_name == "new"
             && recv_str.is_some_and(|r| r.chars().next().is_some_and(|c| c.is_ascii_uppercase())));
 
@@ -7985,24 +7987,37 @@ fn extract_guard_sanitizers_rec(
         // 1e. General catalog guard predicates (`isValid(x)`, `p.startswith(base)`, `is_relative_to(base)`, etc.)
         if let Some(clear_mask) = catalog::classify_guard_predicate(&callee_raw, &method) {
             let mut targets: Vec<(u16, Option<u16>, bool)> = Vec::new();
+            let mut has_url_arg = false;
             if let Some(rn) = parts.receiver_node
                 && let Some(t) = resolve_guarded_target(fb, rn)
             {
+                has_url_arg |= t.2;
                 targets.push(t);
             } else if let Some(ref recv) = recv_opt
                 && is_simple_ident(recv.trim_start_matches('$'))
                 && !recv.chars().all(|c| c.is_uppercase() || c == '_')
             {
                 let v = fb.get_or_alloc_var(recv);
-                targets.push((v, fb.root_parent_var(v), fb.url_derived_vars.contains(&v)));
+                let is_url = fb.url_derived_vars.contains(&v);
+                has_url_arg |= is_url;
+                targets.push((v, fb.root_parent_var(v), is_url));
             }
             for arg in args {
-                if let Some(t) = resolve_guarded_target(fb, arg)
-                    && !targets.iter().any(|(vid, _, _)| *vid == t.0)
-                {
-                    targets.push(t);
+                if let Some(t) = resolve_guarded_target(fb, arg) {
+                    has_url_arg |= t.2;
+                    if !targets.iter().any(|(vid, _, _)| *vid == t.0) {
+                        targets.push(t);
+                    }
                 }
             }
+            let is_named_validator = method_lower.starts_with("is_safe")
+                || method_lower.starts_with("issafe")
+                || method_lower.starts_with("verify_")
+                || method_lower.starts_with("validate")
+                || method_lower.starts_with("is_valid")
+                || method_lower.starts_with("isvalid");
+            let guard_cs = is_named_validator
+                .then(|| mnet_guard_mask_and_charset(&callee_lower, has_url_arg).1);
             for (v, pvar, is_url) in targets {
                 let mut mask = clear_mask;
                 if is_url {
@@ -8012,10 +8027,79 @@ fn extract_guard_sanitizers_rec(
                     var_id: v,
                     parent_var: pvar,
                     clear_mask: mask,
-                    charset_mask: None,
+                    charset_mask: guard_cs,
                     clear_typestate: 0,
                     on_true: !negated,
                 });
+            }
+            return;
+        }
+
+        // 1f. MNET0002 unseen boolean guard predicates (`is_allowed_origin(target)`,
+        //     `host_in_allowlist(host)`, `validator.is_allowed_redirect(target)`, etc.)
+        let recv_type_opt = fb.lookup_var_type(recv_opt.as_deref());
+        let lang = if fb.language == "php_only" {
+            "php"
+        } else {
+            fb.language
+        };
+        let mut has_url_arg = false;
+        let mut targets: Vec<(u16, Option<u16>, bool)> = Vec::new();
+        if let Some(rn) = parts.receiver_node
+            && let Some(t) = resolve_guarded_target(fb, rn)
+        {
+            has_url_arg |= t.2;
+            targets.push(t);
+        } else if let Some(ref recv) = recv_opt
+            && is_simple_ident(recv.trim_start_matches('$'))
+            && !recv.chars().all(|c| c.is_uppercase() || c == '_')
+            && !is_static_namespace_receiver(recv)
+        {
+            let v = fb.get_or_alloc_var(recv);
+            let is_url = fb.url_derived_vars.contains(&v);
+            has_url_arg |= is_url;
+            targets.push((v, fb.root_parent_var(v), is_url));
+        }
+        let arg_count = args.len();
+        for arg in args {
+            if let Some(t) = resolve_guarded_target(fb, arg) {
+                has_url_arg |= t.2;
+                if !targets.iter().any(|(vid, _, _)| *vid == t.0) {
+                    targets.push(t);
+                }
+            }
+        }
+        if !targets.is_empty() {
+            let feat_input = mnet::CallFeatureInput {
+                callee_name: &method,
+                receiver_raw: recv_opt.as_deref().unwrap_or(""),
+                receiver_type: recv_type_opt.as_deref().unwrap_or(""),
+                arg_count,
+                lang,
+                has_url_arg,
+                is_in_condition: true,
+                ..Default::default()
+            };
+            if matches!(
+                mnet::infer_unseen_api(&feat_input),
+                Some(mnet::InferredApiRole::GuardPredicate)
+            ) {
+                let (clear_mask, guard_cs) =
+                    mnet_guard_mask_and_charset(&callee_lower, has_url_arg);
+                for (v, pvar, is_url) in targets {
+                    let mut mask = clear_mask;
+                    if is_url {
+                        mask |= HAZ_SSRF | HAZ_REDIRECT;
+                    }
+                    guards.push(GuardSpec {
+                        var_id: v,
+                        parent_var: pvar,
+                        clear_mask: mask,
+                        charset_mask: Some(guard_cs),
+                        clear_typestate: 0,
+                        on_true: !negated,
+                    });
+                }
             }
         }
         return;
@@ -8774,7 +8858,10 @@ fn lower_flat_one_stmt(
         // Split inner into condition (first line), primary branch, optional `else` branch
         let cond_end = find_flat_stmt_end(&inner, 0);
         let cond_slice = &inner[..cond_end];
+        let prev_cond = fb.in_condition;
+        fb.in_condition = true;
         let cond_var = lower_flat_expr(fb, cond_slice, lang, span, depth + 1);
+        fb.in_condition = prev_cond;
         let guards = extract_flat_guard_sanitizers(fb, cond_slice, lang);
         let else_pos = inner[cond_end..]
             .iter()
@@ -9894,6 +9981,77 @@ fn extract_flat_guard_sanitizers(
         }
     }
 
+    // 3. Flat-grammar boolean guard predicate call (`is_safe_redirect_url(target)`,
+    //    `verify_allowed_host(host)`, `is_whitelisted_host(host)`) via catalog or MNET0002
+    if slice.len() >= 2
+        && let Some(arg_paren) = slice.last()
+        && arg_paren.kind() == "parenthesized"
+    {
+        let callee_raw: String = slice[..slice.len() - 1]
+            .iter()
+            .map(|n| node_text(*n))
+            .collect();
+        let callee_raw = callee_raw.trim();
+        let (recv_opt, method) = split_callee(callee_raw);
+        if !method.is_empty() {
+            let arg_inner = flat_block_inner(*arg_paren, lang);
+            let mut targets: Vec<(u16, Option<u16>, bool)> = Vec::new();
+            let mut has_url_arg = false;
+            let mut arg_count = 0usize;
+            for seg in split_flat_args(&arg_inner) {
+                arg_count += 1;
+                if seg.len() == 1 && is_ident_node(seg[0]) {
+                    let tname = node_text(seg[0]).trim();
+                    let v = fb.get_or_alloc_var(tname);
+                    let is_url = fb.url_derived_vars.contains(&v);
+                    has_url_arg |= is_url;
+                    if !targets.iter().any(|(vid, _, _)| *vid == v) {
+                        targets.push((v, fb.root_parent_var(v), is_url));
+                    }
+                }
+            }
+            if !targets.is_empty() {
+                let callee_lower = callee_raw.to_ascii_lowercase();
+                let recv_type_opt = fb.lookup_var_type(recv_opt.as_deref());
+                let matched_clear =
+                    catalog::classify_guard_predicate(callee_raw, &method).or_else(|| {
+                        let feat_input = mnet::CallFeatureInput {
+                            callee_name: &method,
+                            receiver_raw: recv_opt.as_deref().unwrap_or(""),
+                            receiver_type: recv_type_opt.as_deref().unwrap_or(""),
+                            arg_count,
+                            lang: fb.language,
+                            has_url_arg,
+                            is_in_condition: true,
+                            ..Default::default()
+                        };
+                        matches!(
+                            mnet::infer_unseen_api(&feat_input),
+                            Some(mnet::InferredApiRole::GuardPredicate)
+                        )
+                        .then(|| mnet_guard_mask_and_charset(&callee_lower, has_url_arg).0)
+                    });
+                if let Some(clear_mask) = matched_clear {
+                    let guard_cs = mnet_guard_mask_and_charset(&callee_lower, has_url_arg).1;
+                    for (v, pvar, is_url) in targets {
+                        let mut mask = clear_mask;
+                        if is_url {
+                            mask |= HAZ_SSRF | HAZ_REDIRECT;
+                        }
+                        guards.push(GuardSpec {
+                            var_id: v,
+                            parent_var: pvar,
+                            clear_mask: mask,
+                            charset_mask: Some(guard_cs),
+                            clear_typestate: 0,
+                            on_true: !negated,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     let _ = full_trim;
     guards
 }
@@ -10170,6 +10328,7 @@ fn lower_flat_call(
         }
     }
     let is_ctor_call = (recv_opt.is_none()
+        && lang != FlatLang::Ruby
         && method
             .chars()
             .next()
@@ -12890,10 +13049,107 @@ fn looks_like_bash_text(s: &str) -> bool {
         || lower.contains("wget ")
 }
 
+/// Derives domain-specific hazard clear mask and conservative `MapleCharSet128` for a
+/// guard predicate classified by `MNET0002` (`MNET_CLS_GUARD_PRED`) or named validator.
+fn mnet_guard_mask_and_charset(callee_lower: &str, has_url_arg: bool) -> (u64, MapleCharSet128) {
+    if has_url_arg
+        || callee_lower.contains("url")
+        || callee_lower.contains("uri")
+        || callee_lower.contains("redirect")
+        || callee_lower.contains("host")
+        || callee_lower.contains("domain")
+        || callee_lower.contains("origin")
+        || callee_lower.contains("scheme")
+        || callee_lower.contains("ssrf")
+    {
+        return (
+            HAZ_SSRF | HAZ_REDIRECT,
+            MapleCharSet128::urlencoded_alphabet().union(MapleCharSet128::from_bytes(b":/?#=&@")),
+        );
+    }
+    if callee_lower.contains("path")
+        || callee_lower.contains("file")
+        || callee_lower.contains("dir")
+    {
+        return (
+            HAZ_PATH,
+            MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(b"_.-")),
+        );
+    }
+    if callee_lower.contains("html")
+        || callee_lower.contains("xss")
+        || callee_lower.contains("markup")
+    {
+        return (HAZ_XSS, MapleCharSet128::after_html_escape());
+    }
+    if callee_lower.contains("sql")
+        || callee_lower.contains("column")
+        || callee_lower.contains("table")
+    {
+        return (
+            HAZ_SQLI,
+            MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(b"_-")),
+        );
+    }
+    if callee_lower.contains("cmd") || callee_lower.contains("shell") {
+        return (
+            HAZ_CMDI,
+            MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(b"_.-/")),
+        );
+    }
+    (
+        ALL_INJECTION_HAZ,
+        MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(b"_.-")),
+    )
+}
+
+/// Selects the primary data input variable for a sanitizer call, skipping leading DB/context
+/// handles in C/PHP-style `(conn, input, ...)` APIs such as `PQescapeLiteral(conn, str, len)`.
+fn select_sanitizer_input_var(
+    arg_vars: &[u16],
+    arg_texts: &[String],
+    receiver_var: Option<u16>,
+    recv_str: Option<&str>,
+) -> Option<u16> {
+    if arg_vars.len() >= 2
+        && let Some(first_txt) = arg_texts.first()
+    {
+        let norm = first_txt
+            .trim()
+            .trim_start_matches(['&', '*', '$'])
+            .to_ascii_lowercase();
+        let leaf = norm.rsplit(['.', ':', '>']).next().unwrap_or(&norm);
+        if matches!(
+            leaf,
+            "conn"
+                | "connection"
+                | "db"
+                | "dbh"
+                | "pg"
+                | "pgconn"
+                | "mysql"
+                | "mysqli"
+                | "pdo"
+                | "link"
+                | "ctx"
+                | "context"
+                | "handle"
+                | "session"
+                | "client"
+        ) {
+            return Some(arg_vars[1]);
+        }
+    }
+    arg_vars.first().copied().or_else(|| {
+        receiver_var.filter(|_| recv_str.is_none_or(|r| !is_static_namespace_receiver(r)))
+    })
+}
+
 /// Invokes the embedded INT8 assembly micro-classifier (`mnet::infer_unseen_api`) on calls
 /// that did NOT match `catalog.rs`'s deterministic tables, tagging every emitted speculative
-/// `OP_SOURCE`/`OP_SINK`/`OP_MERGE` in `fb.speculative_sink_locs` so `linker.rs` neutralizes
-/// them to `OP_NOP` if the call resolves to a defined workspace function!
+/// `OP_SOURCE`/`OP_SINK`/`OP_MERGE`/`OP_SANITIZE`/`OP_CHARSET_INTERSECT`/`OP_TYPESTATE` in
+/// `fb.speculative_sink_locs` so `linker.rs` neutralizes them to `OP_NOP` if the call resolves
+/// to a defined workspace function!
 #[allow(clippy::too_many_arguments)]
 fn apply_mnet_speculative_inference(
     fb: &mut FnBuilder<'_>,
@@ -13066,6 +13322,80 @@ fn apply_mnet_speculative_inference(
                 );
                 fb.speculative_sink_locs.push((cs_idx, sblk, slocal));
                 fb.emit_merge_metadata(ret_var, ret_var, av);
+            }
+        }
+        mnet::InferredApiRole::Sanitize {
+            clear_hazards,
+            charset,
+        } => {
+            if let Some(input_var) =
+                select_sanitizer_input_var(arg_vars, arg_texts, receiver_var, recv_str)
+            {
+                let tmp = fb.alloc_tmp();
+                let (sblk1, slocal1) = fb.emit(
+                    MapleInst {
+                        op: OP_SANITIZE,
+                        aux: 0,
+                        dst: tmp,
+                        src1: input_var,
+                        src2: 0,
+                        imm: clear_hazards,
+                    },
+                    span,
+                );
+                fb.speculative_sink_locs.push((cs_idx, sblk1, slocal1));
+
+                let mask_idx = fb.intern_charset_mask(charset);
+                let (sblk2, slocal2) = fb.emit(
+                    MapleInst {
+                        op: OP_CHARSET_INTERSECT,
+                        aux: 0,
+                        dst: ret_var,
+                        src1: tmp,
+                        src2: 0,
+                        imm: mask_idx,
+                    },
+                    span,
+                );
+                fb.speculative_sink_locs.push((cs_idx, sblk2, slocal2));
+                if let Some(&p) = fb.var_param_origin.get(&input_var) {
+                    fb.var_param_origin.insert(ret_var, p);
+                }
+            }
+        }
+        mnet::InferredApiRole::GuardPredicate => {
+            // Guard predicates return a clean boolean validation result; path-sensitive
+            // `OP_GUARD_SANITIZE` + `OP_CHARSET_GUARD` are emitted on the validated branch
+            // inside `extract_guard_sanitizers` / `extract_flat_guard_sanitizers`.
+        }
+        mnet::InferredApiRole::SafeDeserXml => {
+            let (sblk1, slocal1) = fb.emit(
+                MapleInst {
+                    op: OP_TYPESTATE,
+                    aux: TS_OP_SET,
+                    dst: ret_var,
+                    src1: 0,
+                    src2: 0,
+                    imm: TS_DESER_SAFE,
+                },
+                span,
+            );
+            fb.speculative_sink_locs.push((cs_idx, sblk1, slocal1));
+            fb.safe_deser_vars.insert(ret_var);
+
+            if let Some(rv) = receiver_var {
+                let (sblk2, slocal2) = fb.emit(
+                    MapleInst {
+                        op: OP_TYPESTATE,
+                        aux: TS_OP_CLEAR,
+                        dst: rv,
+                        src1: 0,
+                        src2: 0,
+                        imm: TS_XML_UNSAFE,
+                    },
+                    span,
+                );
+                fb.speculative_sink_locs.push((cs_idx, sblk2, slocal2));
             }
         }
     }
