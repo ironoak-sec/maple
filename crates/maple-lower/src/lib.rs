@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod charset;
 pub mod linker;
 pub mod lower;
+pub mod mnet;
 
 pub use catalog::{RuleInfo, SinkSpec, all_sast_rules, rule_by_id};
 pub use charset::{
@@ -14,8 +15,11 @@ pub use charset::{
 };
 pub use linker::{LinkedWorkspace, link_workspace};
 pub use lower::{
-    DirectFinding, FileImport, LoweredFile, LoweredFunction, PendingCallSite, SinkTemplate,
-    TAINT_SENTINEL, lower_file,
+    DirectFinding, FieldFlow, FileImport, LoweredFile, LoweredFunction, PendingCallSite,
+    SinkTemplate, TAINT_SENTINEL, TypeHierarchy, lower_file,
+};
+pub use mnet::{
+    CallFeatureInput, InferredApiRole, LoadedMnet, extract_callsite_features, infer_unseen_api,
 };
 
 #[cfg(test)]
@@ -2926,6 +2930,580 @@ function parseBody(req) {
                 .any(|i| i.op == OP_SINK && i.dst == 7 && i.imm == maple_abi::HAZ_XXE),
             "JS parseXmlString(xml, {{ noent: true }}) must emit XXE sink; insts = {:?}",
             js_fn.insts
+        );
+    }
+
+    fn solve_linked_workspace(
+        files: &mut [LoweredFile],
+    ) -> (LinkedWorkspace, Vec<(u32, maple_abi::MapleHit)>) {
+        let linked = link_workspace(files);
+        let mut summaries = vec![maple_abi::MapleFuncSummary::default(); linked.total_functions];
+        let mut scratch = maple_runtime::SolverScratch::new();
+
+        // Pass 1: bottom-up summary extraction
+        for &gid in &linked.topo_order {
+            let (fidx, lidx) = linked.func_locations[gid];
+            let func = &files[fidx].functions[lidx];
+            let mut sum = maple_abi::MapleFuncSummary {
+                num_params: func.num_params,
+                ..Default::default()
+            };
+            let _ = maple_runtime::solve_cfg_summary_only_with_masks(
+                &func.blocks,
+                &func.insts,
+                func.num_vars as usize,
+                &summaries,
+                &func.charset_masks,
+                0,
+                &mut scratch,
+                Some(&mut sum),
+            );
+            summaries[gid] = sum;
+        }
+
+        // Pass 2: Kleene inter-procedural summary composition
+        maple_runtime::compose_summaries(&linked.summary_edges, &mut summaries)
+            .expect("compose_summaries succeeded");
+
+        // Pass 3: full hit collection
+        let mut hits = Vec::new();
+        for &gid in &linked.topo_order {
+            let (fidx, lidx) = linked.func_locations[gid];
+            let func = &files[fidx].functions[lidx];
+            let _ = maple_runtime::solve_cfg_with_masks(
+                &func.blocks,
+                &func.insts,
+                func.num_vars as usize,
+                &summaries,
+                &func.charset_masks,
+                0,
+                &mut scratch,
+                None,
+            );
+            for &h in scratch.hits() {
+                hits.push((gid as u32, h));
+            }
+        }
+        (linked, hits)
+    }
+
+    #[test]
+    fn mnet_loads_embedded_model_and_infers_unseen_apis_via_assembly() {
+        let model = mnet::loaded_model().expect("embedded api_role_v1.mnet must parse cleanly");
+        assert_eq!(model.input_dim, maple_abi::MAPLE_MNET_INPUT_DIM);
+        assert_eq!(
+            model.w1.len(),
+            (maple_abi::MAPLE_MNET_INPUT_DIM * maple_abi::MAPLE_MNET_HIDDEN_DIM) as usize
+        );
+        assert_eq!(
+            model.w2.len(),
+            (maple_abi::MAPLE_MNET_NUM_CLASSES * maple_abi::MAPLE_MNET_HIDDEN_DIM) as usize
+        );
+
+        // Verify exact identifier splitting matches Python trainer (`HTTPServer`, `getUserById`)
+        assert_eq!(
+            mnet::split_ident("getUserById"),
+            vec!["get", "user", "by", "id"]
+        );
+        assert_eq!(mnet::split_ident("HTTPServer"), vec!["http", "server"]);
+
+        // Positive unseen synthetic APIs via real NEON/SSE2 `maple_runtime::infer_int8`
+        let sqli_input = CallFeatureInput {
+            callee_name: "exec_raw_sql",
+            receiver_raw: "acme_db",
+            receiver_type: "AcmeDatabase",
+            arg_count: 1,
+            lang: "python",
+            has_sql_tpl: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_callsite_features(&sqli_input),
+            vec![
+                62, 116, 124, 129, 164, 186, 206, 251, 264, 297, 309, 325, 365, 380, 429, 508
+            ],
+            "Rust feature hashing must match tools/train_mnet.py bit-for-bit"
+        );
+        assert_eq!(
+            mnet::infer_raw_logits(&sqli_input),
+            Some([
+                377, -2585, -989, 5302, -936, -1347, -2134, -1107, -1191, -1320, -1209, -1022,
+                1181, -1370, -798, -2948
+            ]),
+            "Assembly maple_runtime::infer_int8 logits must match scalar INT8 bit-for-bit"
+        );
+        let sqli = infer_unseen_api(&sqli_input);
+        assert_eq!(
+            sqli,
+            Some(InferredApiRole::Sink {
+                rule_id: 1,
+                hazard_mask: HAZ_SQLI,
+                secondary_lang: Some("sql"),
+            }),
+            "acme_db.exec_raw_sql must classify as SINK_SQLI; got {sqli:?}"
+        );
+
+        let cmdi = infer_unseen_api(&CallFeatureInput {
+            callee_name: "spawn_shell_cmd",
+            receiver_raw: "org_proc",
+            receiver_type: "OrgProcess",
+            arg_count: 1,
+            lang: "python",
+            has_bash_tpl: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            cmdi,
+            Some(InferredApiRole::Sink {
+                rule_id: 2,
+                hazard_mask: HAZ_CMDI,
+                secondary_lang: Some("bash"),
+            }),
+            "org_proc.spawn_shell_cmd must classify as SINK_CMDI; got {cmdi:?}"
+        );
+
+        let path = infer_unseen_api(&CallFeatureInput {
+            callee_name: "read_local_file",
+            receiver_raw: "corp_fs",
+            receiver_type: "CorpFileSystem",
+            arg_count: 1,
+            lang: "python",
+            ..Default::default()
+        });
+        assert_eq!(
+            path,
+            Some(InferredApiRole::Sink {
+                rule_id: 4,
+                hazard_mask: HAZ_PATH,
+                secondary_lang: None,
+            }),
+            "corp_fs.read_local_file must classify as SINK_PATH; got {path:?}"
+        );
+
+        let ssrf = infer_unseen_api(&CallFeatureInput {
+            callee_name: "fetch_remote_url",
+            receiver_raw: "ext_http",
+            receiver_type: "OutboundHttpClient",
+            arg_count: 1,
+            lang: "python",
+            has_url_arg: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            ssrf,
+            Some(InferredApiRole::Sink {
+                rule_id: 5,
+                hazard_mask: HAZ_SSRF,
+                secondary_lang: None,
+            }),
+            "ext_http.fetch_remote_url must classify as SINK_SSRF; got {ssrf:?}"
+        );
+
+        // Hard negatives must return `None` (no hallucinated sinks/sources!)
+        for (recv, rtype, callee, lang) in [
+            ("db", "Database", "prepare_statement", "java"),
+            ("math", "Math", "abs", "python"),
+            ("list", "ArrayList", "get", "java"),
+            ("html", "HtmlUtil", "escape_text", "python"),
+        ] {
+            let neg = infer_unseen_api(&CallFeatureInput {
+                callee_name: callee,
+                receiver_raw: recv,
+                receiver_type: rtype,
+                arg_count: 1,
+                lang,
+                ..Default::default()
+            });
+            assert_eq!(
+                neg, None,
+                "Hard negative {recv}.{callee} must return None; got {neg:?}"
+            );
+        }
+
+        // End-to-end lowering: unseen external API gets speculative `OP_SINK` + `SinkTemplate`,
+        // AND if a workspace function defines it, `link_workspace` neutralizes the speculative sink!
+        let ext_src = r#"
+@app.get("/search")
+def search(q):
+    acme_db.exec_raw_sql("SELECT * FROM items WHERE name = '" + q + "'")
+"#;
+        let lf = parse_and_lower(0, "search.py", "python", ext_src);
+        let f = lf
+            .functions
+            .iter()
+            .find(|f| f.name == "search")
+            .expect("search");
+        assert!(
+            f.insts
+                .iter()
+                .any(|i| i.op == OP_SINK && i.dst == 1 && i.imm == HAZ_SQLI),
+            "Unseen acme_db.exec_raw_sql must emit speculative SQLi sink; insts = {:?}",
+            f.insts
+        );
+        assert!(
+            f.sink_templates.iter().any(|t| t.secondary_lang == "sql"),
+            "Unseen SQLi sink must capture secondary SQL template"
+        );
+
+        // If `exec_raw_sql` IS defined locally in the workspace, linker neutralizes speculative MNET sink!
+        let internal_src = r#"
+def exec_raw_sql(s):
+    return len(s)
+
+@app.get("/safe")
+def safe_handler(q):
+    exec_raw_sql(q)
+"#;
+        let mut files = vec![parse_and_lower(1, "internal.py", "python", internal_src)];
+        let (_linked, hits) = solve_linked_workspace(&mut files);
+        let safe_fn = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "safe_handler")
+            .expect("safe_handler");
+        assert!(
+            !safe_fn.insts.iter().any(|i| i.op == OP_SINK),
+            "Speculative MNET OP_SINK must be neutralized to OP_NOP when callee resolves in workspace; insts = {:?}",
+            safe_fn.insts
+        );
+        assert!(
+            hits.is_empty(),
+            "Safe workspace callee must produce zero hits; hits = {hits:?}"
+        );
+    }
+
+    #[test]
+    fn heap_constructor_field_wrapper_propagates_taint_across_files() {
+        let wrapper_src = r#"
+package com.example.web;
+import javax.servlet.http.HttpServletRequest;
+
+public class Wrapper {
+    private HttpServletRequest req;
+    public Wrapper(HttpServletRequest req) {
+        this.req = req;
+    }
+    public String getParam(String k) {
+        return this.req.getParameter(k);
+    }
+}
+"#;
+        let handler_src = r#"
+package com.example.web;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+import java.sql.Statement;
+
+public class Handler {
+    public void doGet(HttpServletRequest request, HttpServletResponse response) throws Exception {
+        var w = new Wrapper(request);
+        String val = w.getParam("k");
+        Statement stmt = conn.createStatement();
+        stmt.executeQuery("SELECT * FROM accounts WHERE id = '" + val + "'");
+    }
+}
+"#;
+        let mut files = vec![
+            parse_and_lower(0, "com/example/web/Wrapper.java", "java", wrapper_src),
+            parse_and_lower(1, "com/example/web/Handler.java", "java", handler_src),
+        ];
+
+        assert!(
+            files[0]
+                .class_fields
+                .get(&("Wrapper".to_string(), "req".to_string()))
+                .is_some_and(|ff| ff.from_ctor_param == Some(0)),
+            "Wrapper constructor must record class_fields[('Wrapper', 'req')]; got {:?}",
+            files[0].class_fields
+        );
+
+        let (linked, hits) = solve_linked_workspace(&mut files);
+        let do_get = files[1]
+            .functions
+            .iter()
+            .find(|f| f.name == "doGet")
+            .expect("doGet");
+        let get_param = files[0]
+            .functions
+            .iter()
+            .find(|f| f.qualified_name == "Wrapper.getParam")
+            .expect("Wrapper.getParam");
+
+        assert!(
+            linked
+                .summary_edges
+                .iter()
+                .any(|e| e.caller_idx == do_get.func_id && e.callee_idx == get_param.func_id),
+            "w.getParam(\"k\") must link across files to Wrapper.getParam; edges = {:?}",
+            linked.summary_edges
+        );
+        assert!(
+            hits.iter().any(|(gid, h)| {
+                *gid == do_get.func_id
+                    && h.rule_id == 1
+                    && (h.taint_mask & BIT_HTTP_PARAM) != 0
+                    && (h.taint_mask & HAZ_SQLI) != 0
+            }),
+            "Cross-file Wrapper(request) + w.getParam(\"k\") must propagate HTTP taint into SQLi hit; hits = {hits:?}"
+        );
+    }
+
+    #[test]
+    fn interface_cha_dispatch_and_factory_linking() {
+        let iface_src = r#"
+package com.example.svc;
+
+public interface Service {
+    void process(String x);
+}
+"#;
+        let impl_src = r#"
+package com.example.svc;
+
+public class Impl implements Service {
+    public void process(String x) {
+        stmt.executeQuery("SELECT * FROM items WHERE name = '" + x + "'");
+    }
+}
+"#;
+        let factory_src = r#"
+package com.example.svc;
+
+public class Factory {
+    public static Service create() {
+        return new Impl();
+    }
+}
+"#;
+        let caller_src = r#"
+package com.example.svc;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+
+public class Controller {
+    class InnerRunner {
+        public String wrap(String s) {
+            return s;
+        }
+    }
+
+    public void doGet(HttpServletRequest request, HttpServletResponse response) {
+        String x = request.getParameter("q");
+        String y = new InnerRunner().wrap(x);
+        Service svc = Factory.create();
+        svc.process(y);
+    }
+}
+"#;
+        let mut files = vec![
+            parse_and_lower(0, "com/example/svc/Service.java", "java", iface_src),
+            parse_and_lower(1, "com/example/svc/Impl.java", "java", impl_src),
+            parse_and_lower(2, "com/example/svc/Factory.java", "java", factory_src),
+            parse_and_lower(3, "com/example/svc/Controller.java", "java", caller_src),
+        ];
+
+        assert!(
+            files[1].hierarchies.contains(&TypeHierarchy {
+                child: "Impl".to_string(),
+                parent: "Service".to_string(),
+            }),
+            "Impl implements Service hierarchy must be extracted; got {:?}",
+            files[1].hierarchies
+        );
+        let create_fn = files[2]
+            .functions
+            .iter()
+            .find(|f| f.name == "create")
+            .expect("Factory.create");
+        assert!(
+            create_fn.factory_returns.contains(&"Impl".to_string()),
+            "Factory.create must record factory_returns=['Impl']; got {:?}",
+            create_fn.factory_returns
+        );
+
+        let (linked, hits) = solve_linked_workspace(&mut files);
+        let do_get = files[3]
+            .functions
+            .iter()
+            .find(|f| f.name == "doGet")
+            .expect("doGet");
+        let impl_process = files[1]
+            .functions
+            .iter()
+            .find(|f| f.qualified_name == "Impl.process")
+            .expect("Impl.process");
+        let inner_wrap = files[3]
+            .functions
+            .iter()
+            .find(|f| f.qualified_name == "InnerRunner.wrap")
+            .expect("InnerRunner.wrap");
+
+        assert!(
+            linked
+                .summary_edges
+                .iter()
+                .any(|e| e.caller_idx == do_get.func_id && e.callee_idx == inner_wrap.func_id),
+            "new InnerRunner().wrap(x) must resolve to InnerRunner.wrap; edges = {:?}",
+            linked.summary_edges
+        );
+        assert!(
+            linked
+                .summary_edges
+                .iter()
+                .any(|e| e.caller_idx == do_get.func_id && e.callee_idx == impl_process.func_id),
+            "svc.process(y) must CHA-dispatch via Factory.create() to Impl.process; edges = {:?}",
+            linked.summary_edges
+        );
+        assert!(
+            hits.iter().any(|(gid, h)| {
+                *gid == do_get.func_id && h.rule_id == 1 && (h.taint_mask & HAZ_SQLI) != 0
+            }),
+            "CHA-dispatched svc.process(y) must fire SQLi hit in assembly solver; hits = {hits:?}"
+        );
+    }
+
+    #[test]
+    fn closure_factory_and_higher_order_callback_taint() {
+        let py_src = r#"
+import json
+import os
+
+def make_reader(raw):
+    def read():
+        return raw
+    return read
+
+def revive(obj):
+    os.system(obj)
+    return obj
+
+@app.get("/closure")
+def handle_closure(x):
+    direct = make_reader(x)()
+    cursor.execute("SELECT * FROM t WHERE k='" + direct + "'")
+
+@app.get("/callback")
+def handle_callback(payload):
+    json.JSONDecoder(object_hook=revive).decode(payload)
+"#;
+        let mut files = vec![parse_and_lower(0, "closures.py", "python", py_src)];
+        let (linked, hits) = solve_linked_workspace(&mut files);
+
+        let closure_fn = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "handle_closure")
+            .expect("handle_closure");
+        let callback_fn = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "handle_callback")
+            .expect("handle_callback");
+        let revive_fn = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "revive")
+            .expect("revive");
+
+        assert!(
+            hits.iter().any(|(gid, h)| {
+                *gid == closure_fn.func_id && h.rule_id == 1 && (h.taint_mask & HAZ_SQLI) != 0
+            }),
+            "make_reader(x)() closure factory must propagate taint into SQLi; hits = {hits:?}"
+        );
+        assert!(
+            linked
+                .summary_edges
+                .iter()
+                .any(|e| e.caller_idx == callback_fn.func_id && e.callee_idx == revive_fn.func_id),
+            "JSONDecoder(object_hook=revive).decode(payload) must wire callback edge to revive; edges = {:?}",
+            linked.summary_edges
+        );
+        assert!(
+            hits.iter().any(|(gid, h)| {
+                *gid == callback_fn.func_id
+                    && h.rule_id == 2
+                    && (h.taint_mask & BIT_HTTP_PARAM) != 0
+                    && (h.taint_mask & HAZ_CMDI) != 0
+            }),
+            "JSONDecoder(object_hook=revive).decode(payload) must propagate taint into revive's CMDi sink; hits = {hits:?}"
+        );
+    }
+
+    #[test]
+    fn c_snprintf_and_go_fprintf_outparam_taint_and_template() {
+        // 1. C `snprintf(buf, sizeof(buf), "SELECT * FROM t WHERE k='%s'", key)` -> unknown C wrapper
+        let c_src = r#"
+void run_lookup(char *key) {
+    char buf[256];
+    snprintf(buf, sizeof(buf), "SELECT * FROM t WHERE k='%s'", key);
+    acme_sql_exec(buf);
+}
+"#;
+        let c_lf = parse_and_lower(0, "lookup.c", "c", c_src);
+        let c_fn = c_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "run_lookup")
+            .expect("run_lookup");
+
+        assert!(
+            c_fn.insts.iter().any(|i| i.op == OP_MERGE),
+            "C snprintf must propagate format/value arg taint into buf via OP_MERGE; insts = {:?}",
+            c_fn.insts
+        );
+        assert!(
+            c_fn.sink_templates.iter().any(|t| {
+                t.secondary_lang == "sql"
+                    && t.template.contains("SELECT * FROM t WHERE k='")
+                    && t.template.contains(TAINT_SENTINEL)
+            }),
+            "C snprintf must reconstruct SQL template in buf for downstream sink; templates = {:?}",
+            c_fn.sink_templates
+        );
+
+        // 2. Go `fmt.Fprintf(&buf, "SELECT * FROM users WHERE name='%s'", name)` + `db.Query(buf.String())`
+        let go_src = r#"
+package main
+
+import (
+    "bytes"
+    "fmt"
+    "net/http"
+)
+
+func searchHandler(w http.ResponseWriter, r *http.Request) {
+    name := r.URL.Query().Get("name")
+    var buf bytes.Buffer
+    fmt.Fprintf(&buf, "SELECT * FROM users WHERE name='%s'", name)
+    db.Query(buf.String())
+}
+"#;
+        let mut go_files = vec![parse_and_lower(1, "handler.go", "go", go_src)];
+        let (_linked, go_hits) = solve_linked_workspace(&mut go_files);
+        let go_fn = go_files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "searchHandler")
+            .expect("searchHandler");
+
+        assert!(
+            go_fn.sink_templates.iter().any(|t| {
+                t.secondary_lang == "sql"
+                    && t.template.contains("SELECT * FROM users WHERE name='")
+                    && t.template.contains(TAINT_SENTINEL)
+            }),
+            "Go fmt.Fprintf(&buf, ...) must reconstruct SQL template through buf.String(); templates = {:?}",
+            go_fn.sink_templates
+        );
+        assert!(
+            go_hits.iter().any(|(gid, h)| {
+                *gid == go_fn.func_id
+                    && h.rule_id == 1
+                    && (h.taint_mask & BIT_HTTP_PARAM) != 0
+                    && (h.taint_mask & HAZ_SQLI) != 0
+            }),
+            "Go fmt.Fprintf(&buf, ...) must propagate HTTP taint through buf.String() into SQLi hit; hits = {go_hits:?}"
         );
     }
 }

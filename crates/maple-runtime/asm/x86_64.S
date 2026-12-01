@@ -1,6 +1,6 @@
 /* Maple hand-written x86_64 SSE2 assembly runtime (macOS Mach-O, Linux ELF, Windows COFF).
  * Zero heap allocations, zero libc calls, strict bounds checking on all buffers.
- * Baseline x86-64 SSE2 only; uses only xmm0..xmm4 (volatile on SysV and Win64,
+ * Baseline x86-64 SSE2 only; uses only xmm0..xmm5 (volatile on SysV and Win64,
  * automatically preserving Win64 callee-saved xmm6..xmm15). */
 
 .intel_syntax noprefix
@@ -50,6 +50,16 @@
 #define CTX_OUT_SUMMARY        112
 #define CTX_CHARSET_MASKS      120
 #define CTX_NUM_CHARSET_MASKS  128
+
+/* MapleMnetView offsets (48 bytes) */
+#define MNET_W1                0
+#define MNET_B1                8
+#define MNET_W2                16
+#define MNET_B2                24
+#define MNET_INPUT_DIM         32
+#define MNET_HIDDEN_DIM        36
+#define MNET_NUM_CLASSES       40
+#define MNET_SHIFT1            44
 
 /* Stack frame offsets for maple_solve_cfg (relative to rbp, 16-byte aligned) */
 #define F_MAX_ITERS        -48
@@ -2226,6 +2236,302 @@ ENTRY(maple_solve_cfg):
 
 .Lcfg_bad_abi_early:
     mov eax, MAPLE_ERR_BAD_ABI
+    ret
+
+/* ============================================================================
+ * 5. int32_t maple_infer_int8(
+ *        const MapleMnetView* model,      // rdi (Win64: rcx)
+ *        const uint16_t*      features,   // rsi (Win64: rdx)
+ *        uint32_t             num_feats,  // edx (Win64: r8d)
+ *        int32_t*             out_logits  // rcx (Win64: r9)
+ *    );
+ *
+ * Quantized 2-layer INT8 sparse-feature MLP (hidden_dim = 32, num_classes = 16).
+ * Baseline x86-64 SSE2 only; uses only volatile xmm0..xmm5 (preserving Win64
+ * callee-saved xmm6..xmm15).
+ * Stack layout (16B aligned):
+ *   [rsp +   0..127] = h[32]   (int32_t)
+ *   [rsp + 128..159] = h_q[32] (int8_t)
+ * ============================================================================ */
+.p2align 4
+.globl ENTRY(maple_infer_int8)
+ENTRY(maple_infer_int8):
+#ifdef _WIN32
+    push rdi
+    push rsi
+    sub rsp, 8
+    mov rdi, rcx
+    mov rsi, rdx
+    mov edx, r8d
+    mov rcx, r9
+    call .Lsysv_infer_int8
+    add rsp, 8
+    pop rsi
+    pop rdi
+    ret
+.Lsysv_infer_int8:
+#endif
+    test rdi, rdi
+    jz .Lmi_null_early
+    test rcx, rcx
+    jz .Lmi_null_early
+    mov edx, edx                    /* zero-extend num_feats into rdx */
+    test edx, edx
+    jz .Lmi_feats_ok
+    test rsi, rsi
+    jz .Lmi_null_early
+.Lmi_feats_ok:
+    mov r8,  [rdi + MNET_W1]
+    mov r9,  [rdi + MNET_B1]
+    mov r10, [rdi + MNET_W2]
+    mov r11, [rdi + MNET_B2]
+    test r8, r8
+    jz .Lmi_null_early
+    test r9, r9
+    jz .Lmi_null_early
+    test r10, r10
+    jz .Lmi_null_early
+    test r11, r11
+    jz .Lmi_null_early
+
+    mov eax, dword ptr [rdi + MNET_INPUT_DIM]
+    test eax, eax
+    jz .Lmi_bad_cfg_early
+    cmp dword ptr [rdi + MNET_HIDDEN_DIM], 32
+    jne .Lmi_bad_cfg_early
+    cmp dword ptr [rdi + MNET_NUM_CLASSES], 16
+    jne .Lmi_bad_cfg_early
+    cmp dword ptr [rdi + MNET_SHIFT1], 31
+    ja .Lmi_bad_cfg_early
+
+    push rbx                        /* rsp % 16 == 0 */
+    sub rsp, 160                    /* [rsp+0..127]=h[32], [rsp+128..159]=h_q[32] */
+
+    mov ebx, dword ptr [rdi + MNET_SHIFT1]
+
+    /* Layer 1: initialize h[0..31] from b1[0..31] (unaligned loads, aligned stores) */
+    movdqu xmm0, [r9 + 0]
+    movdqu xmm1, [r9 + 16]
+    movdqu xmm2, [r9 + 32]
+    movdqu xmm3, [r9 + 48]
+    movdqa [rsp + 0],  xmm0
+    movdqa [rsp + 16], xmm1
+    movdqa [rsp + 32], xmm2
+    movdqa [rsp + 48], xmm3
+    movdqu xmm0, [r9 + 64]
+    movdqu xmm1, [r9 + 80]
+    movdqu xmm2, [r9 + 96]
+    movdqu xmm3, [r9 + 112]
+    movdqa [rsp + 64],  xmm0
+    movdqa [rsp + 80],  xmm1
+    movdqa [rsp + 96],  xmm2
+    movdqa [rsp + 112], xmm3
+
+    pxor xmm5, xmm5                 /* xmm5 = 0 (kept zero for entire kernel) */
+    test rdx, rdx
+    jz .Lmi_relu
+    xor r9d, r9d                    /* i = 0 */
+
+.Lmi_feat_loop:
+    movzx edi, word ptr [rsi + r9*2] /* f = features[i] (zero-extended) */
+    cmp edi, eax                    /* f >= input_dim? */
+    jae .Lmi_bad_cfg
+    shl rdi, 5                      /* f * 32 */
+    add rdi, r8                     /* row = w1 + (f << 5) */
+
+    /* Accumulate row[0..15] (i8 -> i32) into h[0..15] */
+    movdqu xmm0, [rdi + 0]
+    movdqa xmm1, xmm5
+    pcmpgtb xmm1, xmm0              /* sign bytes of row[0..15] */
+
+    movdqa xmm2, xmm0
+    punpcklbw xmm2, xmm1            /* row[0..7] as 8 x i16 */
+    movdqa xmm3, xmm5
+    pcmpgtw xmm3, xmm2              /* sign words of row[0..7] */
+    movdqa xmm4, xmm2
+    punpcklwd xmm4, xmm3            /* row[0..3] as 4 x i32 */
+    paddd xmm4, [rsp + 0]
+    movdqa [rsp + 0], xmm4
+    punpckhwd xmm2, xmm3            /* row[4..7] as 4 x i32 */
+    paddd xmm2, [rsp + 16]
+    movdqa [rsp + 16], xmm2
+
+    punpckhbw xmm0, xmm1            /* row[8..15] as 8 x i16 */
+    movdqa xmm3, xmm5
+    pcmpgtw xmm3, xmm0              /* sign words of row[8..15] */
+    movdqa xmm4, xmm0
+    punpcklwd xmm4, xmm3            /* row[8..11] as 4 x i32 */
+    paddd xmm4, [rsp + 32]
+    movdqa [rsp + 32], xmm4
+    punpckhwd xmm0, xmm3            /* row[12..15] as 4 x i32 */
+    paddd xmm0, [rsp + 48]
+    movdqa [rsp + 48], xmm0
+
+    /* Accumulate row[16..31] (i8 -> i32) into h[16..31] */
+    movdqu xmm0, [rdi + 16]
+    movdqa xmm1, xmm5
+    pcmpgtb xmm1, xmm0              /* sign bytes of row[16..31] */
+
+    movdqa xmm2, xmm0
+    punpcklbw xmm2, xmm1            /* row[16..23] as 8 x i16 */
+    movdqa xmm3, xmm5
+    pcmpgtw xmm3, xmm2              /* sign words of row[16..23] */
+    movdqa xmm4, xmm2
+    punpcklwd xmm4, xmm3            /* row[16..19] as 4 x i32 */
+    paddd xmm4, [rsp + 64]
+    movdqa [rsp + 64], xmm4
+    punpckhwd xmm2, xmm3            /* row[20..23] as 4 x i32 */
+    paddd xmm2, [rsp + 80]
+    movdqa [rsp + 80], xmm2
+
+    punpckhbw xmm0, xmm1            /* row[24..31] as 8 x i16 */
+    movdqa xmm3, xmm5
+    pcmpgtw xmm3, xmm0              /* sign words of row[24..31] */
+    movdqa xmm4, xmm0
+    punpcklwd xmm4, xmm3            /* row[24..27] as 4 x i32 */
+    paddd xmm4, [rsp + 96]
+    movdqa [rsp + 96], xmm4
+    punpckhwd xmm0, xmm3            /* row[28..31] as 4 x i32 */
+    paddd xmm0, [rsp + 112]
+    movdqa [rsp + 112], xmm0
+
+    inc r9
+    cmp r9, rdx
+    jb .Lmi_feat_loop
+
+.Lmi_relu:
+    /* ReLU + arithmetic right shift by shift1 + saturate [0, 127] -> h_q[0..31] */
+    movd xmm4, ebx                  /* xmm4 = shift1 (64-bit count in 0..31) */
+
+    /* First 16 hidden units: h[0..15] -> h_q[0..15] */
+    movdqa xmm0, [rsp + 0]
+    movdqa xmm1, xmm0
+    pcmpgtd xmm1, xmm5
+    pand xmm0, xmm1
+    psrad xmm0, xmm4
+
+    movdqa xmm1, [rsp + 16]
+    movdqa xmm2, xmm1
+    pcmpgtd xmm2, xmm5
+    pand xmm1, xmm2
+    psrad xmm1, xmm4
+    packssdw xmm0, xmm1             /* h[0..7] saturated to i16 in [0, 32767] */
+
+    movdqa xmm2, [rsp + 32]
+    movdqa xmm1, xmm2
+    pcmpgtd xmm1, xmm5
+    pand xmm2, xmm1
+    psrad xmm2, xmm4
+
+    movdqa xmm3, [rsp + 48]
+    movdqa xmm1, xmm3
+    pcmpgtd xmm1, xmm5
+    pand xmm3, xmm1
+    psrad xmm3, xmm4
+    packssdw xmm2, xmm3             /* h[8..15] saturated to i16 in [0, 32767] */
+
+    packsswb xmm0, xmm2             /* h_q[0..15] saturated to i8 in [0, 127] */
+    movdqa [rsp + 128], xmm0
+
+    /* Second 16 hidden units: h[16..31] -> h_q[16..31] */
+    movdqa xmm0, [rsp + 64]
+    movdqa xmm1, xmm0
+    pcmpgtd xmm1, xmm5
+    pand xmm0, xmm1
+    psrad xmm0, xmm4
+
+    movdqa xmm1, [rsp + 80]
+    movdqa xmm2, xmm1
+    pcmpgtd xmm2, xmm5
+    pand xmm1, xmm2
+    psrad xmm1, xmm4
+    packssdw xmm0, xmm1             /* h[16..23] saturated to i16 in [0, 32767] */
+
+    movdqa xmm2, [rsp + 96]
+    movdqa xmm1, xmm2
+    pcmpgtd xmm1, xmm5
+    pand xmm2, xmm1
+    psrad xmm2, xmm4
+
+    movdqa xmm3, [rsp + 112]
+    movdqa xmm1, xmm3
+    pcmpgtd xmm1, xmm5
+    pand xmm3, xmm1
+    psrad xmm3, xmm4
+    packssdw xmm2, xmm3             /* h[24..31] saturated to i16 in [0, 32767] */
+
+    packsswb xmm0, xmm2             /* h_q[16..31] saturated to i8 in [0, 127] */
+    movdqa [rsp + 144], xmm0
+
+    /* Layer 2: Dense 16 x 32 INT8 x INT8 -> INT32 dot product + b2[c] */
+    xor edx, edx                    /* c = 0 */
+
+.Lmi_cls_loop:
+    /* First 16 bytes: w2_row[0..15] dot h_q[0..15] */
+    movdqu xmm1, [r10 + 0]
+    movdqa xmm2, xmm5
+    pcmpgtb xmm2, xmm1              /* sign bytes of w2_row[0..15] */
+
+    movdqa xmm3, xmm1
+    punpcklbw xmm3, xmm2            /* w2_row[0..7] as 8 x i16 */
+    movdqa xmm4, [rsp + 128]
+    punpcklbw xmm4, xmm5            /* h_q[0..7] as 8 x i16 (non-negative) */
+    pmaddwd xmm3, xmm4              /* 4 x i32 partial sums */
+    movdqa xmm0, xmm3
+
+    punpckhbw xmm1, xmm2            /* w2_row[8..15] as 8 x i16 */
+    movdqa xmm4, [rsp + 128]
+    punpckhbw xmm4, xmm5            /* h_q[8..15] as 8 x i16 */
+    pmaddwd xmm1, xmm4
+    paddd xmm0, xmm1
+
+    /* Second 16 bytes: w2_row[16..31] dot h_q[16..31] */
+    movdqu xmm1, [r10 + 16]
+    movdqa xmm2, xmm5
+    pcmpgtb xmm2, xmm1              /* sign bytes of w2_row[16..31] */
+
+    movdqa xmm3, xmm1
+    punpcklbw xmm3, xmm2            /* w2_row[16..23] as 8 x i16 */
+    movdqa xmm4, [rsp + 144]
+    punpcklbw xmm4, xmm5            /* h_q[16..23] as 8 x i16 */
+    pmaddwd xmm3, xmm4
+    paddd xmm0, xmm3
+
+    punpckhbw xmm1, xmm2            /* w2_row[24..31] as 8 x i16 */
+    movdqa xmm4, [rsp + 144]
+    punpckhbw xmm4, xmm5            /* h_q[24..31] as 8 x i16 */
+    pmaddwd xmm1, xmm4
+    paddd xmm0, xmm1
+
+    /* Horizontal sum of 4 x i32 in xmm0 */
+    pshufd xmm1, xmm0, 0xEE
+    paddd xmm0, xmm1
+    pshufd xmm1, xmm0, 0x55
+    paddd xmm0, xmm1
+    movd eax, xmm0
+
+    add eax, dword ptr [r11 + rdx*4]
+    mov dword ptr [rcx + rdx*4], eax
+
+    add r10, 32
+    inc edx
+    cmp edx, 16
+    jb .Lmi_cls_loop
+
+    xor eax, eax
+    add rsp, 160
+    pop rbx
+    ret
+
+.Lmi_bad_cfg:
+    add rsp, 160
+    pop rbx
+.Lmi_bad_cfg_early:
+    mov eax, MAPLE_ERR_BAD_CFG
+    ret
+
+.Lmi_null_early:
+    mov eax, MAPLE_ERR_NULL_PTR
     ret
 
 #if defined(__linux__) && defined(__ELF__)

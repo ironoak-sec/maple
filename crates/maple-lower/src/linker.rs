@@ -50,12 +50,26 @@ struct WorkspaceIndex {
     file_languages: Vec<&'static str>,
     /// Source language of each global function (`func_id -> language`)
     func_languages: Vec<&'static str>,
+    /// File index of each global function (`func_id -> file_idx`)
+    func_files: Vec<usize>,
+    /// Whether each global function has a concrete body (`false` for abstract/interface decls)
+    func_has_body: Vec<bool>,
+    /// Enclosing class/struct name of each global function
+    func_class_names: Vec<Option<String>>,
+    /// Concrete factory return types for each global function
+    func_factory_returns: Vec<Vec<String>>,
     /// `(package_or_dir, func_name) -> global func_ids`
     by_pkg_name: HashMap<(String, String), Vec<u32>>,
+    /// `(package_or_dir, class_name, method_name) -> global func_ids`
+    by_pkg_class_method: HashMap<(String, String, String), Vec<u32>>,
     /// `(class_name, method_name) -> global func_ids`
     by_class_method: HashMap<(String, String), Vec<u32>>,
     /// `func_name -> global func_ids` (excluding `<top_level>`)
     by_global_name: HashMap<String, Vec<u32>>,
+    /// Class hierarchy graph (`parent -> [children...]`) for CHA dispatch
+    parent_to_children: HashMap<String, Vec<String>>,
+    /// Set of concrete classes instantiated & returned by factory functions across the workspace
+    workspace_factory_types: HashSet<String>,
 }
 
 /// Links all functions and call sites across `files`, patching `OP_CALL_SUMMARY.imm`,
@@ -70,9 +84,16 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
     let mut file_packages = Vec::with_capacity(files.len());
     let mut file_languages = Vec::with_capacity(files.len());
     let mut func_languages = Vec::new();
+    let mut func_files = Vec::new();
+    let mut func_has_body = Vec::new();
+    let mut func_class_names = Vec::new();
+    let mut func_factory_returns = Vec::new();
     let mut by_pkg_name: HashMap<(String, String), Vec<u32>> = HashMap::new();
+    let mut by_pkg_class_method: HashMap<(String, String, String), Vec<u32>> = HashMap::new();
     let mut by_class_method: HashMap<(String, String), Vec<u32>> = HashMap::new();
     let mut by_global_name: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut parent_to_children: HashMap<String, Vec<String>> = HashMap::new();
+    let mut workspace_factory_types: HashSet<String> = HashSet::new();
 
     for (file_idx, file) in files.iter_mut().enumerate() {
         let dir = file_directory(&file.path);
@@ -83,6 +104,13 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
         file_dirs.push(dir.clone());
         file_packages.push(file.package_or_module.clone());
         file_languages.push(file.language);
+
+        for h in &file.hierarchies {
+            let entry = parent_to_children.entry(h.parent.clone()).or_default();
+            if !entry.contains(&h.child) {
+                entry.push(h.child.clone());
+            }
+        }
 
         for mkey in module_keys_for_path(&file.path, file.package_or_module.as_deref()) {
             let entry = module_to_files.entry(mkey).or_default();
@@ -96,6 +124,13 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
             func.func_id = gid;
             func_locations.push((file_idx, local_idx));
             func_languages.push(file.language);
+            func_files.push(file_idx);
+            func_has_body.push(func.has_body);
+            func_class_names.push(func.class_name.clone());
+            for ft in &func.factory_returns {
+                workspace_factory_types.insert(ft.clone());
+            }
+            func_factory_returns.push(func.factory_returns.clone());
 
             if func.name == "<top_level>" {
                 continue;
@@ -108,6 +143,10 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
 
             if let Some(ref cls) = func.class_name {
                 by_file_class_method.insert((file_idx, cls.clone(), func.name.clone()), gid);
+                by_pkg_class_method
+                    .entry((pkg_key.clone(), cls.clone(), func.name.clone()))
+                    .or_default()
+                    .push(gid);
                 by_class_method
                     .entry((cls.clone(), func.name.clone()))
                     .or_default()
@@ -134,9 +173,16 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
         file_packages,
         file_languages,
         func_languages,
+        func_files,
+        func_has_body,
+        func_class_names,
+        func_factory_returns,
         by_pkg_name,
+        by_pkg_class_method,
         by_class_method,
         by_global_name,
+        parent_to_children,
+        workspace_factory_types,
     };
 
     let total_functions = func_locations.len();
@@ -154,18 +200,34 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
             let caller_class = func.class_name.as_deref();
 
             let mut nop_sink_insts: HashSet<u32> = HashSet::new();
-            for cs in &func.call_sites {
-                if let Some(target_gid) =
-                    resolve_call_site(&index, file_idx, caller_gid, caller_class, &imports, cs)
-                {
+            let mut resolved_cs_targets: Vec<Option<u32>> = vec![None; func.call_sites.len()];
+            for (cs_idx, cs) in func.call_sites.iter().enumerate() {
+                let factory_ret_types: &[String] = cs
+                    .receiver_source_call
+                    .and_then(|src_cs| resolved_cs_targets.get(src_cs).copied().flatten())
+                    .and_then(|fgid| index.func_factory_returns.get(fgid as usize))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+
+                let targets = resolve_call_site_targets(
+                    &index,
+                    file_idx,
+                    caller_gid,
+                    caller_class,
+                    &imports,
+                    cs,
+                    factory_ret_types,
+                );
+                if let Some(&primary_gid) = targets.first() {
                     resolved_calls += 1;
+                    resolved_cs_targets[cs_idx] = Some(primary_gid);
                     if let Some(inst) = func.insts.get_mut(cs.inst_idx as usize)
                         && inst.op == OP_CALL_SUMMARY
                     {
-                        inst.imm = target_gid as u64;
+                        inst.imm = primary_gid as u64;
                     }
                     // Resolved workspace calls rely on true inter-procedural summaries rather than
-                    // speculative external secondary-sink templates.
+                    // speculative external secondary-sink / MNET instructions.
                     for &sink_idx in &cs.speculative_sink_insts {
                         if let Some(sinst) = func.insts.get_mut(sink_idx as usize) {
                             sinst.op = OP_NOP;
@@ -176,16 +238,18 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                             nop_sink_insts.insert(sink_idx);
                         }
                     }
-                    summary_edges.push(MapleSummaryEdge {
-                        caller_idx: caller_gid,
-                        callee_idx: target_gid,
-                        arg_param_map: cs.arg_param_map,
-                        ret_reaches_caller_ret: u32::from(cs.ret_reaches_caller_ret),
-                        pad: 0,
-                        arg_sanitize_mask: cs.arg_sanitize_mask,
-                    });
-                    if seen_edges.insert((caller_gid, target_gid)) {
-                        adj[caller_gid as usize].push(target_gid as usize);
+                    for target_gid in targets {
+                        summary_edges.push(MapleSummaryEdge {
+                            caller_idx: caller_gid,
+                            callee_idx: target_gid,
+                            arg_param_map: cs.arg_param_map,
+                            ret_reaches_caller_ret: u32::from(cs.ret_reaches_caller_ret),
+                            pad: 0,
+                            arg_sanitize_mask: cs.arg_sanitize_mask,
+                        });
+                        if seen_edges.insert((caller_gid, target_gid)) {
+                            adj[caller_gid as usize].push(target_gid as usize);
+                        }
                     }
                 } else {
                     unresolved_calls += 1;
@@ -209,6 +273,238 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
         resolved_calls,
         unresolved_calls,
     }
+}
+
+fn resolve_call_site_targets(
+    index: &WorkspaceIndex,
+    file_idx: usize,
+    caller_gid: u32,
+    caller_class: Option<&str>,
+    imports: &[FileImport],
+    cs: &PendingCallSite,
+    factory_ret_types: &[String],
+) -> Vec<u32> {
+    let caller_lang = index.file_languages[file_idx];
+    let method = cs.method_name.as_str();
+    let recv_type_clean = cs.receiver_type.as_deref().map(|t| {
+        let base = t.split('<').next().unwrap_or(t).trim();
+        base.rsplit(['.', ':', '>']).next().unwrap_or(base).trim()
+    });
+
+    // If the receiver came directly from a factory returning a concrete subtype (e.g. `Factory.create()`
+    // returning `new Impl()`), try concrete `FactoryType.method` FIRST before interface dispatch!
+    if cs.receiver_name.is_some() && !factory_ret_types.is_empty() {
+        let mut concrete_factory_targets = Vec::new();
+        for fty in factory_ret_types {
+            if let Some(cands) = index
+                .by_class_method
+                .get(&(fty.clone(), method.to_string()))
+            {
+                for &gid in cands {
+                    if index.func_has_body[gid as usize]
+                        && same_language_family(caller_lang, index.func_languages[gid as usize])
+                        && !concrete_factory_targets.contains(&gid)
+                    {
+                        concrete_factory_targets.push(gid);
+                    }
+                }
+            }
+        }
+        if !concrete_factory_targets.is_empty() {
+            return concrete_factory_targets;
+        }
+    }
+
+    if let Some(direct_gid) =
+        resolve_call_site(index, file_idx, caller_gid, caller_class, imports, cs)
+    {
+        if index.func_has_body[direct_gid as usize] {
+            return vec![direct_gid];
+        }
+        // Interface / abstract method (no body): perform CHA dispatch to concrete subtypes!
+        let base_type = recv_type_clean
+            .map(str::to_string)
+            .or_else(|| index.func_class_names[direct_gid as usize].clone());
+        if let Some(ref bt) = base_type {
+            let cha =
+                resolve_cha_targets(index, caller_lang, file_idx, bt, method, factory_ret_types);
+            if !cha.is_empty() {
+                return cha;
+            }
+        }
+        return vec![direct_gid];
+    }
+
+    // Unresolved method call with known base/interface receiver type: try CHA dispatch!
+    if cs.receiver_name.is_some() {
+        if let Some(rt) = recv_type_clean
+            && !rt.is_empty()
+        {
+            let cha =
+                resolve_cha_targets(index, caller_lang, file_idx, rt, method, factory_ret_types);
+            if !cha.is_empty() {
+                return cha;
+            }
+        }
+        for fty in factory_ret_types {
+            let cha =
+                resolve_cha_targets(index, caller_lang, file_idx, fty, method, factory_ret_types);
+            if !cha.is_empty() {
+                return cha;
+            }
+        }
+    }
+
+    Vec::new()
+}
+
+fn resolve_cha_targets(
+    index: &WorkspaceIndex,
+    caller_lang: &str,
+    caller_file: usize,
+    base_type: &str,
+    method: &str,
+    preferred_factory_types: &[String],
+) -> Vec<u32> {
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: Vec<String> = vec![base_type.to_string()];
+    let mut descendants: Vec<String> = Vec::new();
+    visited.insert(base_type.to_string());
+
+    while let Some(cur) = queue.pop() {
+        if let Some(children) = index.parent_to_children.get(&cur) {
+            for child in children {
+                if visited.insert(child.clone()) {
+                    descendants.push(child.clone());
+                    queue.push(child.clone());
+                }
+            }
+        }
+    }
+
+    if descendants.is_empty() {
+        return Vec::new();
+    }
+
+    let mut all_concrete: Vec<u32> = Vec::new();
+    for desc in &descendants {
+        if let Some(cands) = index
+            .by_class_method
+            .get(&(desc.clone(), method.to_string()))
+        {
+            for &gid in cands {
+                if index.func_has_body[gid as usize]
+                    && same_language_family(caller_lang, index.func_languages[gid as usize])
+                    && !all_concrete.contains(&gid)
+                {
+                    all_concrete.push(gid);
+                }
+            }
+        }
+    }
+
+    if all_concrete.is_empty() {
+        return Vec::new();
+    }
+
+    // 1. Prefer subtypes explicitly returned by the receiver's factory call
+    if !preferred_factory_types.is_empty() {
+        let matched: Vec<u32> = all_concrete
+            .iter()
+            .copied()
+            .filter(|&gid| {
+                index.func_class_names[gid as usize]
+                    .as_deref()
+                    .is_some_and(|c| preferred_factory_types.iter().any(|p| p == c))
+            })
+            .collect();
+        if !matched.is_empty() {
+            return matched;
+        }
+    }
+
+    // 2. Next prefer concrete subtypes returned by any factory method in the workspace
+    let ws_factory_matched: Vec<u32> = all_concrete
+        .iter()
+        .copied()
+        .filter(|&gid| {
+            index.func_class_names[gid as usize]
+                .as_deref()
+                .is_some_and(|c| index.workspace_factory_types.contains(c))
+        })
+        .collect();
+    let mut chosen = if !ws_factory_matched.is_empty() {
+        ws_factory_matched
+    } else {
+        all_concrete
+    };
+
+    // Order same-file implementations first for deterministic primary `OP_CALL_SUMMARY` target
+    chosen.sort_by_key(|&gid| {
+        (
+            usize::from(index.func_files[gid as usize] != caller_file),
+            gid,
+        )
+    });
+    chosen
+}
+
+fn resolve_constructor_in_file(
+    index: &WorkspaceIndex,
+    file_idx: usize,
+    class_name: &str,
+) -> Option<u32> {
+    for ctor_name in [
+        class_name,
+        "__init__",
+        "constructor",
+        "__construct",
+        "initialize",
+        "init",
+    ] {
+        if let Some(&gid) = index.by_file_class_method.get(&(
+            file_idx,
+            class_name.to_string(),
+            ctor_name.to_string(),
+        )) {
+            return Some(gid);
+        }
+    }
+    None
+}
+
+fn resolve_constructor_global(
+    index: &WorkspaceIndex,
+    caller_lang: &str,
+    caller_gid: u32,
+    class_name: &str,
+) -> Option<u32> {
+    for ctor_name in [
+        class_name,
+        "__init__",
+        "constructor",
+        "__construct",
+        "initialize",
+        "init",
+    ] {
+        if let Some(cands) = index
+            .by_class_method
+            .get(&(class_name.to_string(), ctor_name.to_string()))
+        {
+            let same_lang: Vec<u32> = cands
+                .iter()
+                .copied()
+                .filter(|&g| {
+                    g != caller_gid
+                        && same_language_family(caller_lang, index.func_languages[g as usize])
+                })
+                .collect();
+            if same_lang.len() == 1 {
+                return Some(same_lang[0]);
+            }
+        }
+    }
+    None
 }
 
 fn resolve_call_site(
@@ -247,6 +543,12 @@ fn resolve_call_site(
         {
             return Some(gid);
         }
+        // Ruby / Rust `Class.new(...)` constructor call in same file
+        if method == "new"
+            && let Some(gid) = resolve_constructor_in_file(index, file_idx, r)
+        {
+            return Some(gid);
+        }
         // Typed variable / field call in same file (`svc.helper()` where `svc: MyClass`)
         if let Some(rt) = recv_type
             && !rt.is_empty()
@@ -257,29 +559,27 @@ fn resolve_call_site(
         {
             return Some(gid);
         }
-    } else if let Some(cands) = index.by_file_name.get(&(file_idx, method.to_string())) {
-        if cands.len() == 1 {
-            return Some(cands[0]);
-        }
-        // Prefer same-file constructor `Class.Class` for `new Class(...)`
-        if let Some(&gid) =
-            index
-                .by_file_class_method
-                .get(&(file_idx, method.to_string(), method.to_string()))
-        {
+    } else {
+        // Prefer same-file constructor `Class.Class` / `Class.__init__` / `Class.constructor` for `new Class(...)`
+        if let Some(gid) = resolve_constructor_in_file(index, file_idx, method) {
             return Some(gid);
         }
-        // Prefer same-class method if overloaded
-        if let Some(cls) = caller_class
-            && let Some(&gid) =
-                index
-                    .by_file_class_method
-                    .get(&(file_idx, cls.to_string(), method.to_string()))
-        {
-            return Some(gid);
-        }
-        if let Some(&first) = cands.first() {
-            return Some(first);
+        if let Some(cands) = index.by_file_name.get(&(file_idx, method.to_string())) {
+            if cands.len() == 1 {
+                return Some(cands[0]);
+            }
+            // Prefer same-class method if overloaded
+            if let Some(cls) = caller_class
+                && let Some(&gid) =
+                    index
+                        .by_file_class_method
+                        .get(&(file_idx, cls.to_string(), method.to_string()))
+            {
+                return Some(gid);
+            }
+            if let Some(&first) = cands.first() {
+                return Some(first);
+            }
         }
     }
 
@@ -368,6 +668,47 @@ fn resolve_call_site(
     let pkg_key = index.file_packages[file_idx]
         .clone()
         .unwrap_or_else(|| caller_dir.clone());
+    // 3a. Same-package `Class.method` (Java/Go/Kotlin/C# same-package & inner-class instantiation)
+    if let Some(r) = recv {
+        if let Some(rt) = recv_type
+            && !rt.is_empty()
+            && let Some(cands) = index.by_pkg_class_method.get(&(
+                pkg_key.clone(),
+                rt.to_string(),
+                method.to_string(),
+            ))
+        {
+            let filtered: Vec<u32> = cands
+                .iter()
+                .copied()
+                .filter(|&g| {
+                    g != caller_gid
+                        && same_language_family(caller_lang, index.func_languages[g as usize])
+                })
+                .collect();
+            if filtered.len() == 1 {
+                return Some(filtered[0]);
+            }
+        }
+        let class_leaf = r.rsplit(['.', ':', '>']).next().unwrap_or(r);
+        if let Some(cands) = index.by_pkg_class_method.get(&(
+            pkg_key.clone(),
+            class_leaf.to_string(),
+            method.to_string(),
+        )) {
+            let filtered: Vec<u32> = cands
+                .iter()
+                .copied()
+                .filter(|&g| {
+                    g != caller_gid
+                        && same_language_family(caller_lang, index.func_languages[g as usize])
+                })
+                .collect();
+            if filtered.len() == 1 {
+                return Some(filtered[0]);
+            }
+        }
+    }
     if let Some(cands) = index.by_pkg_name.get(&(pkg_key, method.to_string())) {
         let filtered: Vec<u32> = cands
             .iter()
@@ -387,6 +728,11 @@ fn resolve_call_site(
     // (strictly guarded by language family and `recv.is_none()` for bare fallback)
     // -------------------------------------------------------------------------
     if let Some(r) = recv {
+        if method == "new"
+            && let Some(gid) = resolve_constructor_global(index, caller_lang, caller_gid, r)
+        {
+            return Some(gid);
+        }
         if let Some(rt) = recv_type
             && !rt.is_empty()
             && let Some(cands) = index
@@ -419,22 +765,9 @@ fn resolve_call_site(
         return None;
     }
 
-    // Constructor call across workspace (`new Foo(arg)` -> `Foo.Foo`)
-    if let Some(cands) = index
-        .by_class_method
-        .get(&(method.to_string(), method.to_string()))
-    {
-        let same_lang: Vec<u32> = cands
-            .iter()
-            .copied()
-            .filter(|&g| {
-                g != caller_gid
-                    && same_language_family(caller_lang, index.func_languages[g as usize])
-            })
-            .collect();
-        if same_lang.len() == 1 {
-            return Some(same_lang[0]);
-        }
+    // Constructor call across workspace (`new Foo(arg)` / `Foo(arg)` -> `Foo.Foo`/`Foo.__init__`/etc.)
+    if let Some(gid) = resolve_constructor_global(index, caller_lang, caller_gid, method) {
+        return Some(gid);
     }
 
     if !is_generic_method_name(method)

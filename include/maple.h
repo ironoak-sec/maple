@@ -158,6 +158,21 @@ typedef struct MapleSolveCtx {
     uint64_t                reserved;          /* offset 136 */
 } MapleSolveCtx;                               /* size 144   */
 
+#define MAPLE_MNET_INPUT_DIM   512u
+#define MAPLE_MNET_HIDDEN_DIM  32u
+#define MAPLE_MNET_NUM_CLASSES 16u
+
+typedef struct MapleMnetView {
+    const int8_t*  w1;          /* offset 0  */
+    const int32_t* b1;          /* offset 8  */
+    const int8_t*  w2;          /* offset 16 */
+    const int32_t* b2;          /* offset 24 */
+    uint32_t       input_dim;   /* offset 32 */
+    uint32_t       hidden_dim;  /* offset 36 */
+    uint32_t       num_classes; /* offset 40 */
+    uint32_t       shift1;      /* offset 44 */
+} MapleMnetView;                /* size 48   */
+
 typedef struct MapleNeedle {
     uint8_t  bytes[8];  /* offset 0  */
     uint8_t  len;       /* offset 8  */
@@ -187,6 +202,12 @@ int32_t maple_scan_bytes(
     const MapleNeedle* needles,
     size_t num_needles,
     uint64_t* out_mask
+);
+int32_t maple_infer_int8(
+    const MapleMnetView* model,
+    const uint16_t* features,
+    uint32_t num_features,
+    int32_t* out_logits
 );
 
 #ifdef __cplusplus

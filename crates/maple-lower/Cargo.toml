@@ -9,3 +9,4 @@ description = "Direct Ironoak CST to Maple Micro-IR lowerer and zero-build polyg
 [dependencies]
 ironoak.workspace = true
 maple-abi.workspace = true
+maple-runtime.workspace = true

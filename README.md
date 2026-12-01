@@ -12,33 +12,38 @@ Maple is structured as a zero-dependency 5-crate workspace:
 ironoak (assembly CST engine, 23 languages, zero-alloc arenas)
    │
    ▼
-crates/maple-abi       — #![no_std], #![forbid(unsafe_code)] C-ABI structs, 64-bit capability
-                         lattice bitmasks, 128-bit dual-lane state encoding, 16-byte Micro-IR
+crates/maple-abi       — #![no_std], #![forbid(unsafe_code)] C-ABI v2 structs, 64-bit capability
+                         + typestate bitmasks, 128-bit ASCII MapleCharSet128 lattice, 256-bit
+                         dual-SIMD MapleSlot, 20-opcode Micro-IR, and MapleMnetView (MNET0001)
    │
-   ├──► crates/maple-runtime  — Hand-written AArch64 NEON & x86_64 SSE2 assembly runtime
-   │                            (maple_solve_cfg, maple_compose_summaries, maple_index_lines,
-   │                             maple_scan_bytes) + safe Rust host & reusable SolverScratch
+   ├──► crates/maple-runtime  — Hand-written AArch64 NEON & x86_64 SSE2 (+ Win64 COFF) assembly
+   │                            runtime (maple_solve_cfg, maple_compose_summaries,
+   │                            maple_index_lines, maple_scan_bytes, maple_infer_int8)
    ├──► crates/maple-lower    — #![forbid(unsafe_code)] direct polyglot CST -> Micro-IR CFG
-   │                            lowerer, 21-rule SAST catalog, 4-layer cross-file call-graph
-   │                            linker & iterative Tarjan SCC topological sorter
-   ├──► crates/maple-verify   — #![forbid(unsafe_code)] secondary Ironoak SQL/HTML/Bash sink
-   │                            AST verifier + unified imperative (AWS CDK v2) & declarative
-   │                            (Dockerfile, Terraform HCL, Kubernetes, CloudFormation) IaC graph
+   │                            lowerer, Regex-to-CharSet128 compiler, concrete string/list
+   │                            micro-VM, relational guards, unified typestate, heap/closure/CHA
+   │                            linker, and embedded 16.7 KiB INT8 unseen-API classifier (.mnet)
+   ├──► crates/maple-verify   — #![forbid(unsafe_code)] secondary Ironoak SQL/HTML/Bash AST
+   │                            required-CharSet128 verifier + unified imperative (AWS CDK v2)
+   │                            & declarative (Dockerfile, Terraform, K8s, CFN, ARM, Compose,
+   │                            Ansible) IaC property graph
    └──► crates/maple          — #![forbid(unsafe_code)] parallel scanner orchestrator, 3-pass
-                                inter-procedural solver, .ioq rule bridge, SARIF 2.1.0, & CLI
+                                inter-procedural solver, CharSet128 exploit witness engine,
+                                .ioq rule bridge, SARIF 2.1.0, & CLI
 ```
 
 ## Highlights
 
-- **Zero third-party dependencies:** Depends strictly on `ironoak`, `ironoak-ir`, workspace crates, and Rust `std`.
-- **Hand-written assembly hot paths (`maple-runtime`):**
+- **Zero third-party dependencies:** Depends strictly on `ironoak`, `ironoak-ir`, workspace crates, and Rust `std`. `#![forbid(unsafe_code)]` is enforced on 4 of 5 crates; only `maple-runtime`'s 5 audited `extern "C"` assembly FFI calls use `unsafe`.
+- **Hand-written assembly hot paths (`maple-runtime`, ABI v2):**
   - `maple_index_lines`: 16-byte vectorized NEON/SSE2 newline offset indexer paired with O(log L) binary-search `(line, col)` resolution.
   - `maple_scan_bytes`: 16-byte vectorized SIMD multi-needle prefilter for fast file tagging.
-  - `maple_solve_cfg`: 128-bit dual-lane (taint bitmask + tagged 56-bit constant) CFG fixed-point solver with constant folding, infeasible-branch pruning (`OP_BRANCH_CONST`), key-sensitive container slots (`OP_STORE_KEY` / `OP_LOAD_KEY`), and hazard-specific bitmask sanitizers.
-  - `maple_compose_summaries`: Transitive Kleene bit-matrix composition across arbitrary cross-file call depths and mutual recursion.
-- **3-pass inter-procedural engine:** Bottom-up Tarjan SCC summary extraction -> fixed-point Kleene summary closure -> caller/callee hit collection with cross-file `codeFlows`.
-- **Secondary Ironoak sink AST verification (`maple-verify`):** Re-parses reconstructed SQL, HTML, and Bash sink templates with Ironoak's assembly parsers to suppress inert false positives (e.g., SQL comments, single-quoted Bash arguments) and catch HTML escape bypasses in `<script>`, `<style>`, `on*`, and `href`/`src` contexts.
-- **Unified IaC property graph:** Analyzes imperative AWS CDK v2 (TypeScript, JavaScript, Python with local variable resolution and post-construction mutator tracking) alongside declarative Dockerfile, Terraform HCL, Kubernetes YAML, and CloudFormation YAML/JSON.
+  - `maple_solve_cfg`: 256-bit dual-SIMD 3-plane fixed-point solver (`MapleCharSet128` 128-bit ASCII metacharacter lattice + 64-bit micro-symbolic constant/key lane + 64-bit source/hazard/typestate lane) with constant folding, dead-branch pruning (`OP_BRANCH_CONST`), key-sensitive container slots, relational projection guards (`OP_CHARSET_GUARD`), and unified typestate (`OP_TYPESTATE`).
+  - `maple_compose_summaries`: Transitive Kleene bit-matrix + `param_charset_out` summary composition across arbitrary cross-file call depths and mutual recursion.
+  - `maple_infer_int8`: L1-cache-resident (`16.7 KiB`) INT8 sparse-feature MLP (`512 → 32 → 16`) executing in NEON (`smull`/`smlal2`) / SSE2 (`pmaddwd`) to infer roles (`SOURCE`/`SINK`/`PROPAGATOR`) for unseen external APIs at sub-microsecond latency. Offline trainer in [tools/train_mnet.py](tools/train_mnet.py) and Google Colab GPU distillation kit in [tools/colab_distill.ipynb](tools/colab_distill.ipynb).
+- **Zero-build cross-file Heap, Closure & Interface CHA Graph:** Tracks constructor field storage (`this.field = req`), `implements`/`extends`/`impl Trait` CHA dispatch, factory return types, closure factories, higher-order callbacks, and `snprintf`/`fmt.Fprintf` pointer out-params without requiring a compiler build.
+- **Secondary Ironoak Grammar-Slot Metacharacter Proofs (`maple-verify`):** Re-parses reconstructed SQL, HTML, and Bash sink templates with Ironoak's assembly parsers to compute the exact 128-bit required exploit metacharacter set `R` for that AST slot, mathematically proving non-exploitability when `(CharSet128(arg) & R) == 0` or emitting concrete witness metacharacters when exploitable.
+- **Unified IaC property graph:** Analyzes imperative AWS CDK v2 (TypeScript, JavaScript, Python with variable resolution, nested kwargs, and post-construction mutators) alongside declarative Dockerfile, multi-cloud Terraform HCL (AWS/Azure/GCP/K8s/`module`), Kubernetes YAML, CloudFormation YAML/JSON, Azure ARM JSON, Docker Compose YAML, and Ansible YAML.
 - **Custom `.ioq` rules:** Evaluate declarative Ironoak IR query/taint rule packs at runtime via `--rules`.
 - **23 built-in languages:** Systems (`asm`, `c`, `cpp`, `rust`, `go`, `swift`), Application (`python`, `typescript`, `javascript`, `java`, `kotlin`, `csharp`, `php`, `php_only`, `ruby`), Shell/Query/Markup/IaC (`bash`, `sql`, `html`, `json`, `toml`, `hcl`, `yaml`, `dockerfile`).
 

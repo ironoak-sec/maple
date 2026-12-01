@@ -27,6 +27,7 @@ Maple ABI v2 implements the **256-bit 3-Plane Abstract Virtual Machine** in hand
 | `MapleSummaryEdge` | 32 B | 8 B | `caller_idx @ 0`, `callee_idx @ 4`, `arg_param_map @ 8`, `ret_reaches_caller_ret @ 16`, `arg_sanitize_mask @ 24` |
 | `MapleSolveCtx` | 144 B | 8 B | `abi_version @ 0`, `num_blocks @ 4`, `num_vars @ 8`, `num_insts @ 12`, `blocks @ 16`, `insts @ 24`, `summaries @ 32`, `num_summaries @ 40`, `max_iters @ 44`, `in_states @ 48`, `out_states @ 56`, `origins @ 64`, `block_reach @ 72`, `key_table @ 80`, `key_cap @ 88`, `hit_cap @ 92`, `hits @ 96`, `hit_count @ 104`, `iters_run @ 108`, `out_summary @ 112`, `charset_masks @ 120`, `num_charset_masks @ 128`, `pad_v2 @ 132`, `reserved @ 136` |
 | `MapleNeedle` | 16 B | 4 B | `bytes @ 0`, `len @ 8`, `bit_index @ 9`, `flags @ 10` |
+| `MapleMnetView` | 48 B | 8 B | `w1 @ 0`, `b1 @ 8`, `w2 @ 16`, `b2 @ 24`, `input_dim @ 32`, `hidden_dim @ 36`, `num_classes @ 40`, `shift1 @ 44` |
 
 ## Canonical `MapleInst` Operand Layouts (20 Opcodes)
 

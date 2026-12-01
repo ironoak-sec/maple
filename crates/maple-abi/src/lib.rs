@@ -547,6 +547,48 @@ pub struct MapleSolveCtx {
     pub reserved: u64,
 }
 
+// -----------------------------------------------------------------------------
+// Zero-Dependency Assembly INT8 Micro-Classifier ABI (`MapleMnetView`)
+// -----------------------------------------------------------------------------
+
+pub const MAPLE_MNET_MAGIC: [u8; 8] = *b"MNET0001";
+pub const MAPLE_MNET_INPUT_DIM: u32 = 512;
+pub const MAPLE_MNET_HIDDEN_DIM: u32 = 32;
+pub const MAPLE_MNET_NUM_CLASSES: u32 = 16;
+
+// Class indices returned in `out_logits[0..16]` by `maple_infer_int8`
+pub const MNET_CLS_NONE: usize = 0;
+pub const MNET_CLS_SOURCE_HTTP: usize = 1;
+pub const MNET_CLS_SOURCE_ENV_FILE: usize = 2;
+pub const MNET_CLS_SINK_SQLI: usize = 3;
+pub const MNET_CLS_SINK_CMDI: usize = 4;
+pub const MNET_CLS_SINK_XSS: usize = 5;
+pub const MNET_CLS_SINK_PATH: usize = 6;
+pub const MNET_CLS_SINK_SSRF: usize = 7;
+pub const MNET_CLS_SINK_DESER: usize = 8;
+pub const MNET_CLS_SINK_XXE: usize = 9;
+pub const MNET_CLS_SINK_LDAPI: usize = 10;
+pub const MNET_CLS_SINK_XPATHI: usize = 11;
+pub const MNET_CLS_SINK_CODEI: usize = 12;
+pub const MNET_CLS_SINK_REDIRECT: usize = 13;
+pub const MNET_CLS_SINK_HEADER_LOG: usize = 14;
+pub const MNET_CLS_PROPAGATOR: usize = 15;
+
+/// Read-only view of a quantized 2-layer INT8 sparse-feature MLP (48 bytes).
+/// Total weight footprint is ~16.7 KiB (fits inside L1 data cache).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct MapleMnetView {
+    pub w1: *const i8,
+    pub b1: *const i32,
+    pub w2: *const i8,
+    pub b2: *const i32,
+    pub input_dim: u32,
+    pub hidden_dim: u32,
+    pub num_classes: u32,
+    pub shift1: u32,
+}
+
 /// Signature needle for `maple_scan_bytes` (SIMD byte prefilter, 16 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

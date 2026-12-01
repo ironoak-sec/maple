@@ -1,6 +1,6 @@
 /* Maple hand-written AArch64 NEON assembly runtime (macOS Mach-O & Linux ELF).
  * Zero heap allocations, zero libc calls, strict bounds checking on all buffers.
- * Uses only caller-saved NEON registers v0..v4 (preserving callee-saved d8..d15). */
+ * Uses only caller-saved NEON registers v0..v6 (preserving callee-saved d8..d15). */
 
 #ifdef __APPLE__
 #define ENTRY(name) _##name
@@ -47,6 +47,16 @@
 #define CTX_OUT_SUMMARY        112
 #define CTX_CHARSET_MASKS      120
 #define CTX_NUM_CHARSET_MASKS  128
+
+/* MapleMnetView offsets (48 bytes) */
+#define MNET_W1                0
+#define MNET_B1                8
+#define MNET_W2                16
+#define MNET_B2                24
+#define MNET_INPUT_DIM         32
+#define MNET_HIDDEN_DIM        36
+#define MNET_NUM_CLASSES       40
+#define MNET_SHIFT1            44
 
 /* Stack frame offsets for maple_solve_cfg (relative to x29, 16-byte aligned) */
 #define F_ARG_SLOTS        96   /* 8 * 32 = 256B [96..351]  */
@@ -1931,6 +1941,199 @@ ENTRY(maple_solve_cfg):
 
 .Lcfg_bad_abi_early:
     mov w0, #MAPLE_ERR_BAD_ABI
+    ret
+
+/* ============================================================================
+ * 5. int32_t maple_infer_int8(
+ *        const MapleMnetView* model,      // x0
+ *        const uint16_t*      features,   // x1
+ *        uint32_t             num_feats,  // w2
+ *        int32_t*             out_logits  // x3
+ *    );
+ *
+ * Quantized 2-layer INT8 sparse-feature MLP (hidden_dim = 32, num_classes = 16).
+ * Uses only caller-saved GPRs x0..x15 and NEON v0..v6 (no callee-saved spills).
+ * Stack buffer: [sp, #0..127] = h[32] (int32_t, 16-byte aligned).
+ * ============================================================================ */
+.p2align 2
+.globl ENTRY(maple_infer_int8)
+ENTRY(maple_infer_int8):
+    cbz x0, .Lmi_null_early
+    cbz x3, .Lmi_null_early
+    mov w2, w2                      /* zero-extend num_feats into x2 */
+    cbz w2, .Lmi_feats_ok
+    cbz x1, .Lmi_null_early
+.Lmi_feats_ok:
+    ldp x4, x5, [x0, #MNET_W1]      /* x4 = w1, x5 = b1 */
+    ldp x6, x7, [x0, #MNET_W2]      /* x6 = w2, x7 = b2 */
+    cbz x4, .Lmi_null_early
+    cbz x5, .Lmi_null_early
+    cbz x6, .Lmi_null_early
+    cbz x7, .Lmi_null_early
+
+    ldp w8, w9, [x0, #MNET_INPUT_DIM]     /* w8 = input_dim, w9 = hidden_dim */
+    ldp w10, w11, [x0, #MNET_NUM_CLASSES] /* w10 = num_classes, w11 = shift1 */
+    cbz w8, .Lmi_bad_cfg_early
+    cmp w9, #32
+    b.ne .Lmi_bad_cfg_early
+    cmp w10, #16
+    b.ne .Lmi_bad_cfg_early
+    cmp w11, #31
+    b.hi .Lmi_bad_cfg_early
+
+    sub sp, sp, #128
+
+    /* Layer 1: initialize h[0..31] from b1[0..31] (128 bytes = 8 x 16B) */
+    ldp q0, q1, [x5, #0]
+    ldp q2, q3, [x5, #32]
+    stp q0, q1, [sp, #0]
+    stp q2, q3, [sp, #32]
+    ldp q0, q1, [x5, #64]
+    ldp q2, q3, [x5, #96]
+    stp q0, q1, [sp, #64]
+    stp q2, q3, [sp, #96]
+
+    cbz w2, .Lmi_relu
+    mov x12, #0                     /* i = 0 */
+
+.Lmi_feat_loop:
+    ldrh w13, [x1, x12, lsl #1]     /* f = features[i] (zero-extended) */
+    cmp w13, w8                     /* f >= input_dim? */
+    b.hs .Lmi_bad_cfg
+    add x13, x4, x13, lsl #5        /* row = w1 + (f << 5) */
+
+    /* Accumulate row[0..15] (i8 -> i32) into h[0..15] */
+    ldr q0, [x13, #0]
+    sxtl  v1.8h, v0.8b
+    sxtl2 v2.8h, v0.16b
+
+    sxtl  v3.4s, v1.4h
+    ldr   q4, [sp, #0]
+    add   v4.4s, v4.4s, v3.4s
+    str   q4, [sp, #0]
+
+    sxtl2 v3.4s, v1.8h
+    ldr   q4, [sp, #16]
+    add   v4.4s, v4.4s, v3.4s
+    str   q4, [sp, #16]
+
+    sxtl  v3.4s, v2.4h
+    ldr   q4, [sp, #32]
+    add   v4.4s, v4.4s, v3.4s
+    str   q4, [sp, #32]
+
+    sxtl2 v3.4s, v2.8h
+    ldr   q4, [sp, #48]
+    add   v4.4s, v4.4s, v3.4s
+    str   q4, [sp, #48]
+
+    /* Accumulate row[16..31] (i8 -> i32) into h[16..31] */
+    ldr q0, [x13, #16]
+    sxtl  v1.8h, v0.8b
+    sxtl2 v2.8h, v0.16b
+
+    sxtl  v3.4s, v1.4h
+    ldr   q4, [sp, #64]
+    add   v4.4s, v4.4s, v3.4s
+    str   q4, [sp, #64]
+
+    sxtl2 v3.4s, v1.8h
+    ldr   q4, [sp, #80]
+    add   v4.4s, v4.4s, v3.4s
+    str   q4, [sp, #80]
+
+    sxtl  v3.4s, v2.4h
+    ldr   q4, [sp, #96]
+    add   v4.4s, v4.4s, v3.4s
+    str   q4, [sp, #96]
+
+    sxtl2 v3.4s, v2.8h
+    ldr   q4, [sp, #112]
+    add   v4.4s, v4.4s, v3.4s
+    str   q4, [sp, #112]
+
+    add x12, x12, #1
+    cmp x12, x2
+    b.lo .Lmi_feat_loop
+
+.Lmi_relu:
+    /* ReLU + arithmetic right shift by shift1 + saturate [0, 127] -> h_q[0..31]
+     * Result kept directly in v0.16b (h_q[0..15]) and v1.16b (h_q[16..31]). */
+    movi v4.4s, #0
+    neg  w14, w11                   /* -shift1 in -31..0 for SSHL right shift */
+    dup  v5.4s, w14
+
+    /* First 16 hidden units -> v0.16b */
+    ldp  q0, q1, [sp, #0]
+    ldp  q2, q3, [sp, #32]
+    smax v0.4s, v0.4s, v4.4s
+    smax v1.4s, v1.4s, v4.4s
+    smax v2.4s, v2.4s, v4.4s
+    smax v3.4s, v3.4s, v4.4s
+    sshl v0.4s, v0.4s, v5.4s
+    sshl v1.4s, v1.4s, v5.4s
+    sshl v2.4s, v2.4s, v5.4s
+    sshl v3.4s, v3.4s, v5.4s
+    sqxtn  v0.4h, v0.4s
+    sqxtn2 v0.8h, v1.4s
+    sqxtn  v2.4h, v2.4s
+    sqxtn2 v2.8h, v3.4s
+    sqxtn  v0.8b, v0.8h
+    sqxtn2 v0.16b, v2.8h
+
+    /* Second 16 hidden units -> v1.16b (preserving v0.16b) */
+    ldp  q1, q2, [sp, #64]
+    ldp  q3, q6, [sp, #96]
+    smax v1.4s, v1.4s, v4.4s
+    smax v2.4s, v2.4s, v4.4s
+    smax v3.4s, v3.4s, v4.4s
+    smax v6.4s, v6.4s, v4.4s
+    sshl v1.4s, v1.4s, v5.4s
+    sshl v2.4s, v2.4s, v5.4s
+    sshl v3.4s, v3.4s, v5.4s
+    sshl v6.4s, v6.4s, v5.4s
+    sqxtn  v1.4h, v1.4s
+    sqxtn2 v1.8h, v2.4s
+    sqxtn  v3.4h, v3.4s
+    sqxtn2 v3.8h, v6.4s
+    sqxtn  v1.8b, v1.8h
+    sqxtn2 v1.16b, v3.8h
+
+    /* Layer 2: Dense 16 x 32 INT8 x INT8 -> INT32 dot product + b2[c].
+     * Max pairwise product sum in i16 is 2 * 127 * 127 = 32258 <= 32767,
+     * min is 2 * 127 * (-128) = -32512 >= -32768 (zero i16 overflow). */
+    mov x12, #0                     /* c = 0 */
+
+.Lmi_cls_loop:
+    ldp    q2, q3, [x6], #32        /* v2 = w2_row[0..15], v3 = w2_row[16..31] */
+    smull  v4.8h, v0.8b, v2.8b
+    smlal2 v4.8h, v0.16b, v2.16b
+    saddlp v4.4s, v4.8h
+    smull  v5.8h, v1.8b, v3.8b
+    smlal2 v5.8h, v1.16b, v3.16b
+    sadalp v4.4s, v5.8h
+    addv   s4, v4.4s
+    fmov   w14, s4
+    ldr    w15, [x7, x12, lsl #2]
+    add    w14, w14, w15
+    str    w14, [x3, x12, lsl #2]
+
+    add x12, x12, #1
+    cmp x12, #16
+    b.lo .Lmi_cls_loop
+
+    add sp, sp, #128
+    mov w0, #MAPLE_OK
+    ret
+
+.Lmi_bad_cfg:
+    add sp, sp, #128
+.Lmi_bad_cfg_early:
+    mov w0, #MAPLE_ERR_BAD_CFG
+    ret
+
+.Lmi_null_early:
+    mov w0, #MAPLE_ERR_NULL_PTR
     ret
 
 #if defined(__linux__) && defined(__ELF__)
