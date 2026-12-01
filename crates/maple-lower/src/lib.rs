@@ -18,9 +18,10 @@ pub use lower::{
 mod tests {
     use ironoak::{Language, Parser};
     use maple_abi::{
-        ALL_INJECTION_HAZ, ALL_SOURCE_BITS, BIN_GT, BIN_MUL, BIN_SUB, BIT_HTTP_PARAM, HAZ_CMDI,
-        HAZ_PATH, HAZ_SQLI, HAZ_SSRF, HAZ_XSS, MAPLE_NO_BLOCK, OP_BRANCH_CONST, OP_CALL_SUMMARY,
-        OP_CONST_BINOP, OP_COPY, OP_GUARD_SANITIZE, OP_LOAD_KEY, OP_RETURN, OP_SANITIZE, OP_SINK,
+        ALL_INJECTION_HAZ, ALL_SOURCE_BITS, BIN_GT, BIN_MUL, BIN_SUB, BIT_HTTP_BODY,
+        BIT_HTTP_PARAM, HAZ_CMDI, HAZ_LDAPI, HAZ_PATH, HAZ_SQLI, HAZ_SSRF, HAZ_TRUSTBOUND,
+        HAZ_XPATHI, HAZ_XSS, MAPLE_NO_BLOCK, OP_BRANCH_CONST, OP_CALL_SUMMARY, OP_CONST_BINOP,
+        OP_COPY, OP_GUARD_SANITIZE, OP_LOAD_KEY, OP_MERGE, OP_RETURN, OP_SANITIZE, OP_SINK,
         OP_SOURCE, OP_STORE_FIELD_SUMMARY, OP_STORE_KEY, fnv1a_56, pack_const_int, param_tag_bit,
     };
 
@@ -1055,6 +1056,915 @@ public class Foreign {
         assert_eq!(
             linked.resolved_calls, 0,
             "cross-language bare call and receiver-qualified call to bare function must NOT link"
+        );
+    }
+
+    #[test]
+    fn fix1_hardcoded_secret_zero_fp_on_non_literal_rhs() {
+        // Non-literal `new` / call RHS assigned to `secret` or `api_key` must NEVER trigger rule 21
+        let ts_src = r#"
+export function provision(scope: any) {
+    const secret = new secretsmanager.Secret(scope, "DbSecret");
+    const api_key = vault.fetchSecret("prod");
+    const tlsCfg = { rejectUnauthorized: false };
+    return secret;
+}
+"#;
+        let ts_lf = parse_and_lower(0, "stack.ts", "typescript", ts_src);
+        assert!(
+            !ts_lf.direct_findings.iter().any(|f| f.rule_id == 21),
+            "non-literal RHS must not trigger hardcoded-secret (21); got {:?}",
+            ts_lf.direct_findings
+        );
+        assert!(
+            ts_lf.direct_findings.iter().any(|f| f.rule_id == 19),
+            "boolean literal rejectUnauthorized: false must still trigger TLS bypass (19); got {:?}",
+            ts_lf.direct_findings
+        );
+
+        // Boolean literal `verify = False` and real string literal secret still fire
+        let py_src = r#"
+def configure(session):
+    session.verify = False
+    password = get_env_password()
+    db_password = "real_hardcoded_prod_pass"
+"#;
+        let py_lf = parse_and_lower(1, "cfg.py", "python", py_src);
+        assert!(
+            py_lf.direct_findings.iter().any(|f| f.rule_id == 19),
+            "session.verify = False must trigger TLS bypass (19); got {:?}",
+            py_lf.direct_findings
+        );
+        let secret_hits: Vec<_> = py_lf
+            .direct_findings
+            .iter()
+            .filter(|f| f.rule_id == 21)
+            .collect();
+        assert_eq!(
+            secret_hits.len(),
+            1,
+            "only the literal string db_password should trigger rule 21, not get_env_password(); got {secret_hits:?}"
+        );
+    }
+
+    #[test]
+    fn fix2_chained_call_receivers_polyglot() {
+        // Python: cur.execute(sql).fetchall()
+        let py_src = r#"
+@app.get("/search")
+def search(uid):
+    sql = "SELECT * FROM users WHERE id = '" + uid + "'"
+    return cur.execute(sql).fetchall()
+"#;
+        let py_lf = parse_and_lower(0, "search.py", "python", py_src);
+        let py_fn = py_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "search")
+            .expect("search");
+        assert!(
+            py_fn.insts.iter().any(|i| i.op == OP_SINK && i.dst == 1),
+            "cur.execute(sql).fetchall() must lower inner execute() SQLi sink; insts = {:?}",
+            py_fn.insts
+        );
+
+        // Java: new Random().nextFloat() and new ProcessBuilder("sh", "-c", cmd).start()
+        let java_src = r#"
+import java.util.Random;
+public class Chains {
+    public void run(String cmd) throws Exception {
+        float r = new Random().nextFloat();
+        new ProcessBuilder("sh", "-c", cmd).start();
+    }
+}
+"#;
+        let java_lf = parse_and_lower(1, "Chains.java", "java", java_src);
+        assert!(
+            java_lf.direct_findings.iter().any(|f| f.rule_id == 18),
+            "new Random().nextFloat() must trigger Weak PRNG (18); got {:?}",
+            java_lf.direct_findings
+        );
+        let java_fn = java_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "run")
+            .expect("run");
+        assert!(
+            java_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SINK && i.dst == 2 && i.imm == HAZ_CMDI),
+            "new ProcessBuilder(...).start() must emit CMDi sink; insts = {:?}",
+            java_fn.insts
+        );
+
+        // TypeScript: execSync(cmd).toString()
+        let ts_src = r#"
+export function runCmd(req: any, res: any) {
+    const cmd = req.query.cmd;
+    return execSync(cmd).toString();
+}
+"#;
+        let ts_lf = parse_and_lower(2, "cmd.ts", "typescript", ts_src);
+        let ts_fn = ts_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "runCmd")
+            .expect("runCmd");
+        assert!(
+            ts_fn.insts.iter().any(|i| i.op == OP_SINK && i.dst == 2),
+            "execSync(cmd).toString() must emit CMDi sink; insts = {:?}",
+            ts_fn.insts
+        );
+
+        // Rust: Command::new("sh").arg("-c").arg(cmd).output() and load_report(&x).unwrap_or_default()
+        let rs_src = r#"
+fn exec_and_load(cmd: &str, id: &str) -> String {
+    Command::new("sh").arg("-c").arg(cmd).output();
+    load_report(&id).unwrap_or_default()
+}
+"#;
+        let rs_lf = parse_and_lower(3, "exec.rs", "rust", rs_src);
+        let rs_fn = rs_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "exec_and_load")
+            .expect("exec_and_load");
+        assert!(
+            rs_fn.insts.iter().any(|i| i.op == OP_SINK && i.dst == 2),
+            "Command::new().arg().arg(cmd).output() must emit CMDi sink; insts = {:?}",
+            rs_fn.insts
+        );
+        assert!(
+            rs_fn
+                .call_sites
+                .iter()
+                .any(|cs| cs.method_name == "load_report" && cs.ret_reaches_caller_ret),
+            "load_report(&id).unwrap_or_default() must record inner call & propagate ret_reaches_caller_ret; cs = {:?}",
+            rs_fn.call_sites
+        );
+    }
+
+    #[test]
+    fn fix3_taint_preserving_transformers_and_sink_ordering() {
+        let java_src = r#"
+import java.net.URLDecoder;
+import java.io.File;
+import java.io.FileInputStream;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+public class TransformDemo {
+    public void handle(HttpServletRequest req, HttpServletResponse response) throws Exception {
+        String raw = req.getParameter("q");
+        String decoded = URLDecoder.decode(raw, "UTF-8");
+        response.getWriter().format("Result: %s", decoded);
+        new FileInputStream(new File(decoded));
+        Files.delete(Paths.get(decoded));
+        StringBuilder sb = new StringBuilder();
+        sb.append("SELECT * FROM items WHERE name = '").append(decoded).append("'");
+        stmt.executeQuery(sb.toString());
+    }
+}
+"#;
+        let lf = parse_and_lower(0, "TransformDemo.java", "java", java_src);
+        let func = lf
+            .functions
+            .iter()
+            .find(|f| f.name == "handle")
+            .expect("handle");
+
+        // URLDecoder.decode must be lowered as a taint-preserving transformer, NOT an unresolved call
+        assert!(
+            !func.call_sites.iter().any(|cs| cs.method_name == "decode"),
+            "URLDecoder.decode should be handled as a taint-preserving transformer; cs = {:?}",
+            func.call_sites
+        );
+        // response.getWriter().format(...) MUST hit XSS sink (classify_sink BEFORE .format transformer!)
+        assert!(
+            func.insts
+                .iter()
+                .any(|i| i.op == OP_SINK && i.dst == 3 && i.imm == HAZ_XSS),
+            "response.getWriter().format(...) must emit XSS OP_SINK; insts = {:?}",
+            func.insts
+        );
+        // new File(decoded) -> new FileInputStream(...) and Paths.get(decoded) -> Files.delete(...)
+        let path_sinks: Vec<_> = func
+            .insts
+            .iter()
+            .filter(|i| i.op == OP_SINK && i.dst == 4 && i.imm == HAZ_PATH)
+            .collect();
+        assert!(
+            path_sinks.len() >= 4,
+            "expected Path Traversal sinks on new File, FileInputStream, Paths.get, and Files.delete; got {path_sinks:?}"
+        );
+        // StringBuilder chained append + toString -> SQLi sink
+        assert!(
+            func.insts
+                .iter()
+                .any(|i| i.op == OP_SINK && i.dst == 1 && i.imm == HAZ_SQLI),
+            "StringBuilder.append().toString() -> stmt.executeQuery must emit SQLi OP_SINK"
+        );
+    }
+
+    #[test]
+    fn fix4_nested_functions_closures_and_trailing_lambdas() {
+        // Nested Python Flask routes inside factory function: first route's `return` must NOT
+        // terminate `create_app` or swallow the second route!
+        let py_src = r#"
+def create_app():
+    app = Flask(__name__)
+    @app.route("/first")
+    def first_route():
+        q = request.args.get("q")
+        cursor.execute(f"SELECT * FROM items WHERE a = '{q}'")
+        return f"<div>{q}</div>"
+
+    @app.route("/second")
+    def second_route():
+        c = request.args.get("c")
+        os.system(c)
+        return "ok"
+
+    return app
+"#;
+        let py_lf = parse_and_lower(0, "factory.py", "python", py_src);
+        let first = py_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "first_route")
+            .expect("nested first_route lowered");
+        let second = py_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "second_route")
+            .expect("nested second_route lowered");
+        assert!(first.is_entrypoint, "nested @app.route must be entrypoint");
+        assert!(
+            second.is_entrypoint,
+            "second nested route must be entrypoint"
+        );
+        assert!(
+            first.insts.iter().any(|i| i.op == OP_SINK && i.dst == 1),
+            "first_route must emit SQLi sink"
+        );
+        assert!(
+            first.insts.iter().any(|i| i.op == OP_SINK && i.dst == 3),
+            "first_route returning HTML template must emit XSS sink"
+        );
+        assert!(
+            second.insts.iter().any(|i| i.op == OP_SINK && i.dst == 2),
+            "second_route must emit CMDi sink"
+        );
+
+        // JS/TS inline route arrow function
+        let ts_src = r#"
+app.get("/users", (req, res) => {
+    const id = req.query.id;
+    db.query("SELECT * FROM users WHERE id = " + id);
+});
+"#;
+        let ts_lf = parse_and_lower(1, "routes.ts", "typescript", ts_src);
+        let arrow_fn = ts_lf
+            .functions
+            .iter()
+            .find(|f| f.name.starts_with("__lambda_"))
+            .expect("inline route arrow lowered as separate function");
+        assert!(arrow_fn.is_entrypoint);
+        assert!(arrow_fn.insts.iter().any(|i| i.op == OP_SOURCE));
+        assert!(arrow_fn.insts.iter().any(|i| i.op == OP_SINK && i.dst == 1));
+
+        // Kotlin Ktor trailing lambdas `routing { get("/orders/search") { ... } }`
+        let kt_src = r#"
+fun configureRouting() {
+    routing {
+        get("/orders/search") {
+            val q = call.request.queryParameters["q"] ?: ""
+            call.respondText(q)
+        }
+    }
+}
+"#;
+        let kt_lf = parse_and_lower(2, "Routing.kt", "kotlin", kt_src);
+        let ktor_route = kt_lf
+            .functions
+            .iter()
+            .find(|f| f.name.starts_with("__route_get_"))
+            .expect("Ktor trailing get lambda lowered");
+        assert!(ktor_route.is_entrypoint);
+        assert!(ktor_route.insts.iter().any(|i| i.op == OP_SOURCE));
+        assert!(
+            ktor_route
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SINK && i.dst == 3 && i.imm == HAZ_XSS),
+            "Ktor respondText must emit XSS sink; insts = {:?}",
+            ktor_route.insts
+        );
+
+        // Java lambda assigned to Function<...> and invoked via `.apply(x)`
+        let java_lambda_src = r#"
+import java.util.function.Function;
+public class LambdaDemo {
+    public String run(String x) {
+        Function<String, String> f = (s) -> s.trim();
+        return f.apply(x);
+    }
+}
+"#;
+        let mut jfiles = vec![parse_and_lower(
+            3,
+            "LambdaDemo.java",
+            "java",
+            java_lambda_src,
+        )];
+        assert!(
+            jfiles[0]
+                .functions
+                .iter()
+                .any(|f| f.name.starts_with("__lambda_")),
+            "Java lambda must be lowered as a separate function"
+        );
+        let jlinked = link_workspace(&mut jfiles);
+        assert_eq!(
+            jlinked.resolved_calls, 1,
+            "f.apply(x) must link directly to the lowered Java lambda"
+        );
+    }
+
+    #[test]
+    fn fix5_ironoak_cst_mismatches_py_go_rust_and_interp() {
+        // Python f-string, augmented `+=`, `with`, and `match`
+        let py_src = r#"
+@app.get("/run")
+def run(user_id, path, mode):
+    q = f"SELECT * FROM accounts WHERE id = '{user_id}'"
+    cursor.execute(q)
+    RESPONSE = "prefix:"
+    RESPONSE += user_id
+    with open(path) as fh:
+        pass
+    match mode:
+        case "a":
+            return RESPONSE
+        case _:
+            return "default"
+"#;
+        let py_lf = parse_and_lower(0, "py_cst.py", "python", py_src);
+        let py_fn = py_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "run")
+            .expect("run");
+        assert!(
+            py_fn
+                .sink_templates
+                .iter()
+                .any(|t| t.secondary_lang == "sql"
+                    && t.template.contains("SELECT * FROM accounts")
+                    && t.template.contains(TAINT_SENTINEL)),
+            "Python f-string must build SQL template with TAINT_SENTINEL; tpls = {:?}",
+            py_fn.sink_templates
+        );
+        assert!(
+            py_fn.insts.iter().any(|i| i.op == OP_MERGE),
+            "Python f-string and `+=` must emit OP_MERGE"
+        );
+        assert!(
+            py_fn.insts.iter().any(|i| i.op == OP_SINK && i.dst == 4),
+            "Python `with open(path) as fh` must lower open(path) sink"
+        );
+        assert!(
+            py_fn.insts.iter().any(|i| i.op == OP_BRANCH_CONST),
+            "Python `match_statement` must emit OP_BRANCH_CONST"
+        );
+
+        // Go `if err := c.ShouldBindJSON(&req); err != nil { return }`
+        let go_src = r#"
+package main
+func create(c *gin.Context) {
+    var payload Input
+    if err := c.ShouldBindJSON(&payload); err != nil {
+        return
+    }
+    db.Exec("DELETE FROM items WHERE id = " + payload.ID)
+}
+"#;
+        let go_lf = parse_and_lower(1, "handler.go", "go", go_src);
+        let go_fn = go_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "create")
+            .expect("create");
+        assert!(
+            go_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SOURCE && (i.imm & BIT_HTTP_BODY) != 0),
+            "Go `if err := c.ShouldBindJSON(&payload); err != nil` must lower ShouldBindJSON out-param source; insts = {:?}",
+            go_fn.insts
+        );
+        assert!(
+            go_fn.insts.iter().any(|i| i.op == OP_BRANCH_CONST),
+            "Go `if init; cond` must still branch on `err != nil`"
+        );
+        assert!(
+            go_fn.insts.iter().any(|i| i.op == OP_SINK && i.dst == 1),
+            "SQLi sink after `if err := ...; err != nil` must be lowered"
+        );
+
+        // Rust `format!` macro + destructuring `Form(form): Form<Login>` + tail return
+        let rs_src = r#"
+async fn login(Form(form): Form<LoginForm>) -> String {
+    let sql = format!("SELECT * FROM users WHERE name = '{}'", form.user);
+    db.execute(sql);
+    form.user
+}
+"#;
+        let rs_lf = parse_and_lower(2, "auth.rs", "rust", rs_src);
+        let rs_fn = rs_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "login")
+            .expect("login");
+        assert!(
+            rs_fn.is_entrypoint,
+            "bare Rust Form<LoginForm> must infer entrypoint"
+        );
+        assert_eq!(
+            rs_fn.param_names,
+            vec!["form".to_string()],
+            "destructuring Form(form) must bind `form`, NOT `Form`"
+        );
+        assert!(
+            rs_fn
+                .sink_templates
+                .iter()
+                .any(|t| t.secondary_lang == "sql"
+                    && t.template.contains("SELECT * FROM users WHERE name = '")
+                    && t.template.contains(TAINT_SENTINEL)),
+            "Rust format! must construct SQL SinkTemplate; tpls = {:?}",
+            rs_fn.sink_templates
+        );
+        assert!(
+            rs_fn.insts.iter().any(|i| i.op == OP_RETURN),
+            "Rust tail expression `form.user` must emit implicit OP_RETURN"
+        );
+
+        // TypeScript template string lowers actual CST expression inside `${...}`
+        let ts_src = r#"
+export function find(req: any, res: any) {
+    const q = `SELECT * FROM t WHERE id = '${req.query.id}'`;
+    db.query(q);
+}
+"#;
+        let ts_lf = parse_and_lower(3, "interp.ts", "typescript", ts_src);
+        let ts_fn = ts_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "find")
+            .expect("find");
+        assert!(
+            ts_fn.insts.iter().any(|i| i.op == OP_SOURCE),
+            "template_substitution `${{req.query.id}}` must lower inner source expression"
+        );
+        assert!(
+            ts_fn
+                .sink_templates
+                .iter()
+                .any(|t| t.template.contains("SELECT * FROM t")
+                    && t.template.contains(TAINT_SENTINEL))
+        );
+    }
+
+    #[test]
+    fn fix6_kotlin_and_swift_flat_lowerer() {
+        // Kotlin: 3-token `@GetMapping`, `@RequestParam`, bare `$customerCode`, `?:`
+        let kt_src = r#"
+@GetMapping("/orders")
+fun search(@RequestParam customerCode: String): String {
+    val q = "SELECT * FROM orders WHERE code = '$customerCode'"
+    db.exec(q)
+    val fallback = call.parameters["x"] ?: "none"
+    fallback
+}
+"#;
+        let kt_lf = parse_and_lower(0, "Orders.kt", "kotlin", kt_src);
+        let kt_fn = kt_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "search")
+            .expect("Kotlin search");
+        assert!(
+            kt_fn.is_entrypoint,
+            "3-token @GetMapping(\"/orders\") must infer entrypoint; decs = {:?}",
+            kt_fn.decorators
+        );
+        assert!(
+            kt_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SOURCE && (i.imm & BIT_HTTP_PARAM) != 0),
+            "@RequestParam customerCode must be seeded with BIT_HTTP_PARAM"
+        );
+        assert!(
+            kt_fn
+                .sink_templates
+                .iter()
+                .any(|t| t.secondary_lang == "sql"
+                    && t.template.contains("SELECT * FROM orders WHERE code = '")
+                    && t.template.contains(TAINT_SENTINEL)),
+            "Kotlin bare `$customerCode` must build SQL SinkTemplate; tpls = {:?}",
+            kt_fn.sink_templates
+        );
+        assert!(
+            kt_fn.insts.iter().any(|i| i.op == OP_RETURN),
+            "Kotlin tail expression must emit implicit OP_RETURN"
+        );
+
+        // Swift: `try await sql.raw(...).all()`, `proc.arguments = [...]`, `try proc.run()`, `??`
+        let sw_src = r#"
+func handle(req: Request) async throws -> Response {
+    let q = req.query["q"] ?? ""
+    let rows = try await sql.raw("SELECT * FROM items WHERE name = '\(q)'").all()
+    let proc = Process()
+    proc.arguments = ["-c", q]
+    try proc.run()
+    return Response(body: q)
+}
+"#;
+        let sw_lf = parse_and_lower(1, "Routes.swift", "swift", sw_src);
+        let sw_fn = sw_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "handle")
+            .expect("Swift handle");
+        assert!(
+            sw_fn.is_entrypoint,
+            "Swift Vapor `req: Request` must infer entrypoint"
+        );
+        assert!(
+            sw_fn
+                .sink_templates
+                .iter()
+                .any(|t| t.secondary_lang == "sql"
+                    && t.template.contains("SELECT * FROM items")
+                    && t.template.contains(TAINT_SENTINEL)),
+            "Swift `try await sql.raw(...).all()` must emit SQLi sink + template; insts = {:?}, tpls = {:?}",
+            sw_fn.insts,
+            sw_fn.sink_templates
+        );
+        assert!(
+            sw_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SINK && i.dst == 2 && i.imm == HAZ_CMDI),
+            "Swift `proc.arguments = [...]` + `try proc.run()` must emit CMDi sink; insts = {:?}",
+            sw_fn.insts
+        );
+        assert!(
+            sw_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SINK && i.dst == 3 && i.imm == HAZ_XSS),
+            "Swift `Response(body: q)` must emit XSS sink"
+        );
+    }
+
+    #[test]
+    fn fix7_var_types_configparser_slices_and_typed_linking() {
+        // Java var_types: InitialDirContext idc & XPath xp + cross-file typed class field UserService svc
+        let ctrl_java = r#"
+public class DirectoryController {
+    private final UserService svc;
+    public void lookup(String user, String expr) throws Exception {
+        InitialDirContext idc = new InitialDirContext();
+        idc.search("ou=users", "(uid=" + user + ")", null);
+        XPath xp = XPathFactory.newInstance().newXPath();
+        xp.evaluate(expr, doc);
+        svc.findUser(user);
+    }
+}
+"#;
+        let svc_java = r#"
+public class UserService {
+    public String findUser(String u) {
+        return u;
+    }
+}
+"#;
+        let mut files = vec![
+            parse_and_lower(0, "DirectoryController.java", "java", ctrl_java),
+            parse_and_lower(1, "UserService.java", "java", svc_java),
+        ];
+        let linked = link_workspace(&mut files);
+        let lookup = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "lookup")
+            .expect("lookup");
+        assert!(
+            lookup
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SINK && i.dst == 8 && i.imm == HAZ_LDAPI),
+            "InitialDirContext idc.search(...) must match LDAP sink via var_types; insts = {:?}",
+            lookup.insts
+        );
+        assert!(
+            lookup
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SINK && i.dst == 9 && i.imm == HAZ_XPATHI),
+            "XPath xp.evaluate(...) must match XPath sink via var_types; insts = {:?}",
+            lookup.insts
+        );
+        assert!(
+            lookup
+                .call_sites
+                .iter()
+                .any(|cs| cs.method_name == "findUser"
+                    && cs.receiver_type.as_deref() == Some("UserService")),
+            "typed field call `svc.findUser` must carry receiver_type = UserService; cs = {:?}",
+            lookup.call_sites
+        );
+        assert!(
+            linked.resolved_calls >= 1,
+            "typed field call `svc.findUser` must resolve to UserService.findUser across files"
+        );
+
+        // Python 3-arg ConfigParser.set/get + slice propagation + list append
+        let py_src = r#"
+import configparser
+def config_and_slice(x):
+    cp = configparser.ConfigParser()
+    cp.set("main", "a", x)
+    clean_val = cp.get("main", "b")
+    sliced = x[1:5]
+    lst = []
+    lst.append(x)
+    first = lst[0]
+    return sliced
+"#;
+        let py_lf = parse_and_lower(2, "cfg_slice.py", "python", py_src);
+        let py_fn = py_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "config_and_slice")
+            .expect("config_and_slice");
+        let hash_a = fnv1a_56(b"a");
+        let hash_b = fnv1a_56(b"b");
+        assert!(
+            py_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_STORE_KEY && i.aux == 1 && i.imm == hash_a),
+            "3-arg ConfigParser.set(\"main\", \"a\", x) must store under key \"a\" (arg 1); insts = {:?}",
+            py_fn.insts
+        );
+        assert!(
+            py_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_LOAD_KEY && i.aux == 1 && i.imm == hash_b),
+            "2-arg ConfigParser.get(\"main\", \"b\") must load key \"b\" (arg 1); insts = {:?}",
+            py_fn.insts
+        );
+        // Slice `x[1:5]` must emit OP_COPY, NOT OP_LOAD_KEY with key `1:5`
+        let slice_hash = fnv1a_56(b"1:5");
+        assert!(
+            !py_fn
+                .insts
+                .iter()
+                .any(|i| i.op == OP_LOAD_KEY && i.imm == slice_hash),
+            "Python slice x[1:5] must not emit OP_LOAD_KEY"
+        );
+        assert!(
+            py_fn.insts.iter().any(|i| i.op == OP_MERGE),
+            "lst.append(x) must merge taint into lst"
+        );
+    }
+
+    #[test]
+    fn fix8_expanded_catalog_entrypoints_sinks_crypto_and_prng() {
+        // NestJS controller decorator + param decorator + HTML return XSS
+        let nest_ts = r#"
+class UsersController {
+    @Get('/profile')
+    profile(@Query('name') name: string) {
+        return `<section>${name}</section>`;
+    }
+}
+"#;
+        let nest_lf = parse_and_lower(0, "users.controller.ts", "typescript", nest_ts);
+        let prof = nest_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "profile")
+            .expect("NestJS method name must be `profile`, NOT `Get`");
+        assert_eq!(prof.param_names, vec!["name".to_string()]);
+        assert!(prof.is_entrypoint);
+        assert!(
+            prof.insts
+                .iter()
+                .any(|i| i.op == OP_SINK && i.dst == 3 && i.imm == HAZ_XSS),
+            "NestJS route returning HTML template must emit XSS sink"
+        );
+
+        // Java Trust Boundary: session.setAttribute checks BOTH key and value (primary_arg: None)
+        // + qualified java.io.File + Spring JdbcTemplate
+        let java_src = r#"
+public class Expanded {
+    public void run(HttpSession session, JdbcTemplate jdbc, String taintedKey, String path) {
+        session.setAttribute(taintedKey, "constant_val");
+        new java.io.File(path);
+        jdbc.queryForList("SELECT * FROM t WHERE id = " + taintedKey);
+    }
+}
+"#;
+        let java_lf = parse_and_lower(1, "Expanded.java", "java", java_src);
+        let jfn = java_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "run")
+            .expect("run");
+        let tb_sinks: Vec<_> = jfn
+            .insts
+            .iter()
+            .filter(|i| i.op == OP_SINK && i.dst == 15 && i.imm == HAZ_TRUSTBOUND)
+            .collect();
+        assert_eq!(
+            tb_sinks.len(),
+            2,
+            "session.setAttribute must emit Trust Boundary sinks for BOTH key and value; got {tb_sinks:?}"
+        );
+        assert!(
+            jfn.insts.iter().any(|i| i.op == OP_SINK && i.dst == 4),
+            "new java.io.File(path) must emit Path Traversal sink"
+        );
+        assert!(
+            jfn.insts.iter().any(|i| i.op == OP_SINK && i.dst == 1),
+            "JdbcTemplate.queryForList must emit SQLi sink"
+        );
+
+        // Python hashlib.new("md5"), random.choice, codecs.open, sqlalchemy.text
+        let py_src = r#"
+import hashlib, random, codecs, sqlalchemy
+def audit(x):
+    h = hashlib.new("md5")
+    r = random.choice(["a", "b"])
+    codecs.open(x)
+    sqlalchemy.text("SELECT * FROM t WHERE a = " + x)
+"#;
+        let py_lf = parse_and_lower(2, "audit.py", "python", py_src);
+        assert!(
+            py_lf.direct_findings.iter().any(|f| f.rule_id == 17),
+            "hashlib.new(\"md5\") must trigger Weak Hash (17)"
+        );
+        assert!(
+            py_lf.direct_findings.iter().any(|f| f.rule_id == 18),
+            "random.choice must trigger Weak PRNG (18)"
+        );
+        let pfn = py_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "audit")
+            .expect("audit");
+        assert!(pfn.insts.iter().any(|i| i.op == OP_SINK && i.dst == 4));
+        assert!(pfn.insts.iter().any(|i| i.op == OP_SINK && i.dst == 1));
+
+        // Swift: arc4random MUST NOT be flagged as weak PRNG; rand() MUST be flagged; Data(contentsOf:) is Path sink
+        let sw_src = r#"
+func cryptoAndFile(p: String) {
+    let good = arc4random()
+    let bad = rand()
+    let d = Data(contentsOf: p)
+}
+"#;
+        let sw_lf = parse_and_lower(3, "Crypto.swift", "swift", sw_src);
+        let prng_hits: Vec<_> = sw_lf
+            .direct_findings
+            .iter()
+            .filter(|f| f.rule_id == 18)
+            .collect();
+        assert_eq!(
+            prng_hits.len(),
+            1,
+            "arc4random must NOT be flagged; only rand() should trigger rule 18; got {prng_hits:?}"
+        );
+        let sfn = sw_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "cryptoAndFile")
+            .expect("cryptoAndFile");
+        assert!(
+            sfn.insts.iter().any(|i| i.op == OP_SINK && i.dst == 4),
+            "Swift Data(contentsOf:) must emit Path Traversal sink"
+        );
+
+        // Ruby params.require(:user).permit(:name) + Rust imported fs::read_to_string
+        let rb_src = r#"
+def update_user
+    name = params.require(:user).permit(:name)
+    Kernel.system(name)
+end
+"#;
+        let rb_lf = parse_and_lower(4, "users.rb", "ruby", rb_src);
+        let rbfn = rb_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "update_user")
+            .expect("update_user");
+        assert!(rbfn.insts.iter().any(|i| i.op == OP_SOURCE));
+        assert!(rbfn.insts.iter().any(|i| i.op == OP_SINK && i.dst == 2));
+
+        let rs_src = r#"
+use std::fs;
+fn read_cfg(p: &str) {
+    let _ = fs::read_to_string(p);
+}
+"#;
+        let rs_lf = parse_and_lower(5, "cfg.rs", "rust", rs_src);
+        let rsfn = rs_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "read_cfg")
+            .expect("read_cfg");
+        assert!(
+            rsfn.insts.iter().any(|i| i.op == OP_SINK && i.dst == 4),
+            "imported Rust fs::read_to_string must emit Path Traversal sink"
+        );
+    }
+
+    #[test]
+    fn fix9_and_fix10_tail_returns_and_secondary_sink_candidates() {
+        // Ruby & Swift implicit tail returns
+        let rb_src = r#"
+def pass_through(x)
+    x
+end
+"#;
+        let rb_lf = parse_and_lower(0, "helper.rb", "ruby", rb_src);
+        let rb_fn = rb_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "pass_through")
+            .expect("Ruby pass_through");
+        assert!(
+            rb_fn.insts.iter().any(|i| i.op == OP_RETURN),
+            "Ruby tail expression must emit implicit OP_RETURN"
+        );
+
+        let sw_src = r#"
+func echoVal(x: String) -> String {
+    x
+}
+"#;
+        let sw_lf = parse_and_lower(1, "helper.swift", "swift", sw_src);
+        let sw_fn = sw_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "echoVal")
+            .expect("Swift echoVal");
+        assert!(
+            sw_fn.insts.iter().any(|i| i.op == OP_RETURN),
+            "Swift tail expression must emit implicit OP_RETURN"
+        );
+
+        // Fix 10: Unresolved external call with embedded SQL template emits secondary-parser OP_SINK + SinkTemplate,
+        // while a resolved workspace call neutralizes the speculative sink so real summaries decide!
+        let caller_py = r#"
+@app.get("/report")
+def report(uid):
+    q = "SELECT * FROM invoices WHERE user_id = '" + uid + "'"
+    external_driver.run_custom(q)
+    safe_local_helper(q)
+"#;
+        let helper_py = r#"
+def safe_local_helper(sql_text):
+    return "ignored"
+"#;
+        let mut files = vec![
+            parse_and_lower(2, "caller.py", "python", caller_py),
+            parse_and_lower(3, "helper.py", "python", helper_py),
+        ];
+        // Before linking, both unknown calls have candidate secondary SQL templates
+        assert_eq!(
+            files[0].functions[0].sink_templates.len(),
+            2,
+            "expected 2 candidate templates before linking"
+        );
+        let linked = link_workspace(&mut files);
+        assert_eq!(linked.resolved_calls, 1);
+        // After linking, `safe_local_helper` is neutralized while unresolved `external_driver.run_custom` keeps its SQL sink!
+        assert_eq!(
+            files[0].functions[0].sink_templates.len(),
+            1,
+            "unresolved external call must keep its SQL SinkTemplate while resolved call is neutralized; tpls = {:?}",
+            files[0].functions[0].sink_templates
+        );
+        assert_eq!(
+            files[0].functions[0].sink_templates[0].secondary_lang,
+            "sql"
         );
     }
 }

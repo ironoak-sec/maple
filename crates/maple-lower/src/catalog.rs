@@ -396,6 +396,17 @@ pub fn is_entrypoint_signature(
             || tl.contains("web::path")
             || tl.contains("web::json")
             || tl.contains("web::form")
+            || (language == "rust"
+                && (tl.contains("form<")
+                    || tl.contains("query<")
+                    || tl.contains("path<")
+                    || tl.contains("json<")))
+            || (language == "swift"
+                && (tl == "request" || tl.ends_with(".request") || tl.contains("vapor.request")))
+            || tl.contains("@query")
+            || tl.contains("@body")
+            || tl.contains("@param")
+            || tl.contains("@headers")
         {
             return true;
         }
@@ -465,7 +476,9 @@ pub fn is_request_handle_param(name: &str, ty: &str) -> bool {
     matches!(
         nl.as_str(),
         "req" | "request" | "httpreq" | "httprequest" | "ctx" | "context" | "call"
-    ) || tl.contains("httpservletrequest")
+    ) || tl == "request"
+        || tl.contains("vapor.request")
+        || tl.contains("httpservletrequest")
         || tl.contains("http.request")
         || tl.contains("httprequest")
         || tl.contains("gin.context")
@@ -486,10 +499,19 @@ pub fn entrypoint_param_taint(
         return BIT_CLI_ARG | ALL_INJECTION_HAZ;
     }
     let tl = param_type.to_ascii_lowercase();
-    if tl.contains("requestheader") || tl.contains("fromheader") {
+    if tl.contains("requestheader")
+        || tl.contains("fromheader")
+        || tl.contains("@headers")
+        || tl.contains("@header")
+    {
         return BIT_HTTP_HEADER | ALL_INJECTION_HAZ;
     }
-    if tl.contains("requestbody") || tl.contains("frombody") || tl.contains("web::json") {
+    if tl.contains("requestbody")
+        || tl.contains("frombody")
+        || tl.contains("web::json")
+        || tl.contains("json<")
+        || tl.contains("@body")
+    {
         return BIT_HTTP_BODY | ALL_INJECTION_HAZ;
     }
     if tl.contains("cookievalue") {
@@ -502,6 +524,8 @@ pub fn entrypoint_param_taint(
         || tl.contains("query<")
         || tl.contains("path<")
         || tl.contains("form<")
+        || tl.contains("@query")
+        || tl.contains("@param")
     {
         return BIT_HTTP_PARAM | ALL_INJECTION_HAZ;
     }
@@ -684,15 +708,27 @@ pub fn classify_source_expr(language: &str, expr_text: &str) -> Option<u64> {
         || lower.starts_with("request.form")
         || lower.starts_with("request.params")
         || lower.starts_with("request.body")
+        || lower.starts_with("request.content")
         || lower.starts_with("request.routevalues")
         || lower.starts_with("call.parameters")
         || lower.starts_with("call.request.queryparameters")
         || lower.starts_with("req.query")
         || lower.starts_with("req.parameters")
+        || lower.starts_with("req.content")
+        || lower.starts_with("req.body")
+        || (language == "go"
+            && (lower == "r.body"
+                || lower.starts_with("r.form")
+                || lower.starts_with("r.postform")
+                || lower.starts_with("r.url.rawquery")
+                || lower.starts_with("req.url.rawquery")))
     {
         return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
     }
-    if lower.starts_with("request.headers") || lower.starts_with("req.headers") {
+    if lower.starts_with("request.headers")
+        || lower.starts_with("req.headers")
+        || (language == "go" && (lower.starts_with("r.header") || lower.starts_with("req.header")))
+    {
         return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
     }
     if lower.starts_with("request.cookies") || lower.starts_with("req.cookies") {
@@ -722,9 +758,37 @@ pub fn classify_source_call(
     receiver: Option<&str>,
     method: &str,
 ) -> Option<u64> {
+    classify_source_call_with_type(language, callee_raw, receiver, None, method)
+}
+
+/// Type-aware variant of [`classify_source_call`] that also inspects the inferred receiver type.
+pub fn classify_source_call_with_type(
+    language: &str,
+    callee_raw: &str,
+    receiver: Option<&str>,
+    receiver_type: Option<&str>,
+    method: &str,
+) -> Option<u64> {
     let raw_lower = callee_raw.to_ascii_lowercase();
     let recv_lower = receiver.unwrap_or("").to_ascii_lowercase();
-    let is_req_recv = is_http_request_receiver(&recv_lower);
+    let recv_type_lower = receiver_type.unwrap_or("").to_ascii_lowercase();
+    let is_req_recv = is_http_request_receiver(&recv_lower)
+        || recv_type_lower.contains("httpservletrequest")
+        || recv_type_lower.contains("http.request")
+        || recv_type_lower.contains("httprequest")
+        || recv_type_lower == "request"
+        || recv_type_lower.contains("gin.context")
+        || recv_type_lower.contains("echo.context")
+        || recv_type_lower.contains("fiber.ctx")
+        || recv_type_lower.contains("applicationcall");
+
+    // Ruby Rails strong parameters: `params.require(...).permit(...)`
+    if language == "ruby"
+        && matches!(method, "require" | "permit" | "fetch")
+        && (recv_lower == "params" || recv_lower.starts_with("params."))
+    {
+        return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
+    }
 
     // First check if the receiver itself is a known source container (e.g., `request.args.get("id")`)
     if let Some(recv) = receiver
@@ -750,7 +814,11 @@ pub fn classify_source_call(
             return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
         }
         "getCookies" | "Cookie" | "Cookies" => {
-            if is_req_recv || recv_lower.contains("ctx") || recv_lower.is_empty() {
+            if is_req_recv
+                || recv_lower.contains("req")
+                || recv_lower.contains("ctx")
+                || recv_lower.is_empty()
+            {
                 return Some(BIT_HTTP_COOKIE | ALL_INJECTION_HAZ);
             }
         }
@@ -758,11 +826,12 @@ pub fn classify_source_call(
             if recv_lower.contains("cookie")
                 || recv_lower.contains("param")
                 || recv_lower.contains("header")
+                || recv_type_lower.contains("cookie")
             {
                 return Some(BIT_HTTP_COOKIE | ALL_INJECTION_HAZ);
             }
         }
-        "getName" if recv_lower.contains("cookie") => {
+        "getName" if recv_lower.contains("cookie") || recv_type_lower.contains("cookie") => {
             return Some(BIT_HTTP_COOKIE | ALL_INJECTION_HAZ);
         }
         _ => {}
@@ -776,15 +845,17 @@ pub fn classify_source_call(
         || recv_lower.contains("searchparams")
         || recv_lower.ends_with(".query")
         || recv_lower.ends_with(".parameters")
+        || recv_lower.ends_with(".content")
         || recv_lower.ends_with(".header")
         || recv_lower.ends_with(".headers")
+        || recv_lower.ends_with(".url")
     {
         match method {
             "Query" | "Param" | "Params" | "Body" | "input" | "query" | "post" | "all"
-            | "receive" | "receiveText" | "decode" => {
+            | "receive" | "receiveText" | "decode" | "require" => {
                 return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
             }
-            "header" | "Header" | "Get" if recv_lower.contains("header") => {
+            "header" | "Header" | "Get" | "first" if recv_lower.contains("header") => {
                 return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
             }
             "Get"
@@ -1167,6 +1238,232 @@ pub fn classify_guard_predicate(callee_raw: &str, method: &str) -> Option<u64> {
 }
 
 // -----------------------------------------------------------------------------
+// Pure Taint-Preserving Transformers & Out-Param Sources
+// -----------------------------------------------------------------------------
+
+/// Returns true if a standard-library or runtime function/method is a pure
+/// string, bytes, encoding, path, collection, or option/result transformer
+/// that preserves input taint across its return value.
+pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -> bool {
+    if matches!(
+        callee_lower,
+        "os.path.join"
+            | "path.join"
+            | "path.resolve"
+            | "filepath.join"
+            | "path::new"
+            | "std::path::path::new"
+            | "pathbuf::from"
+            | "new file"
+            | "file"
+            | "json.parse"
+            | "json.loads"
+            | "format!"
+            | "fmt.sprintf"
+            | "string.format"
+            | "urldecoder.decode"
+            | "urllib.parse.unquote"
+            | "urllib.parse.unquote_plus"
+            | "base64.b64decode"
+            | "base64.b64encode"
+            | "json.newdecoder"
+    ) {
+        return true;
+    }
+
+    if matches!(
+        method_lower,
+        // String / encoding / bytes
+        "decode"
+            | "encode"
+            | "unquote"
+            | "unquote_plus"
+            | "urldecode"
+            | "rawurldecode"
+            | "decodeuricomponent"
+            | "decodeuri"
+            | "b64decode"
+            | "b64encode"
+            | "decodebase64"
+            | "encodebase64"
+            | "substring"
+            | "substr"
+            | "slice"
+            | "split"
+            | "join"
+            | "jointostring"
+            | "concat"
+            | "append"
+            | "replace"
+            | "replaceall"
+            | "gsub"
+            | "trim"
+            | "trimspace"
+            | "trimstart"
+            | "trimend"
+            | "trim_start"
+            | "trim_end"
+            | "strip"
+            | "lstrip"
+            | "rstrip"
+            | "lower"
+            | "upper"
+            | "tolowercase"
+            | "touppercase"
+            | "tolower"
+            | "toupper"
+            | "to_lowercase"
+            | "to_uppercase"
+            | "lowercase"
+            | "uppercase"
+            | "str"
+            | "string"
+            | "tostring"
+            | "to_string"
+            | "to_owned"
+            | "as_str"
+            | "as_bytes"
+            | "to_s"
+            | "getbytes"
+            | "asbytes"
+            | "tobytearray"
+            | "chars"
+            | "explode"
+            | "implode"
+            | "sprintf"
+            | "format"
+            | "fmt"
+            | "nextelement"
+            | "next"
+            | "valueof"
+            | "loads"
+            | "unmarshal"
+            | "stringbuilder"
+            | "stringbuffer"
+            | "newdecoder"
+            // Path builders
+            | "appendingpathcomponent"
+            | "resolve"
+            // Option / Result / Iterator unwrappers
+            | "unwrap"
+            | "unwrap_or"
+            | "unwrap_or_default"
+            | "expect"
+            | "cloned"
+            | "copied"
+            | "ok"
+            | "into_inner"
+            | "orelse"
+            | "orelseget"
+            | "getordefault"
+            | "collect"
+            | "as_ref"
+            | "clone"
+    ) {
+        return true;
+    }
+
+    // Non-numeric / non-XML `parse` (sanitizers and XXE sinks run before this check).
+    if method_lower == "parse"
+        && !callee_lower.contains("int")
+        && !callee_lower.contains("float")
+        && !callee_lower.contains("double")
+        && !callee_lower.contains("long")
+        && !callee_lower.contains("bool")
+        && !callee_lower.contains("uuid")
+        && !callee_lower.contains("guid")
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Classification for calls that populate a caller variable passed by reference/pointer (`&x`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutParamKind {
+    /// Framework binding directly populates `target_arg` with untrusted HTTP input.
+    DirectSource { target_arg: usize, mask: u64 },
+    /// Deserializer/decoder propagates taint from `src_arg` into `dst_arg`.
+    PropagateFromArg { src_arg: usize, dst_arg: usize },
+    /// Streaming decoder (`NewDecoder(r.Body).Decode(&x)`) propagates receiver taint into `dst_arg`.
+    PropagateFromReceiver { dst_arg: usize },
+}
+
+/// Classifies out-parameter binding/unmarshaling calls (such as Go `ShouldBindJSON(&x)`,
+/// `json.Unmarshal(b, &x)`, `Decode(&x)`).
+pub fn classify_out_param_call(callee_lower: &str, method_lower: &str) -> Option<OutParamKind> {
+    if matches!(
+        method_lower,
+        "shouldbindjson" | "bindjson" | "shouldbind" | "bind" | "shouldbindxml" | "shouldbindyaml"
+    ) {
+        return Some(OutParamKind::DirectSource {
+            target_arg: 0,
+            mask: BIT_HTTP_BODY | ALL_INJECTION_HAZ,
+        });
+    }
+    if matches!(
+        method_lower,
+        "shouldbindquery" | "bindquery" | "shouldbinduri" | "binduri" | "shouldbindheader"
+    ) {
+        return Some(OutParamKind::DirectSource {
+            target_arg: 0,
+            mask: BIT_HTTP_PARAM | ALL_INJECTION_HAZ,
+        });
+    }
+    if method_lower == "unmarshal"
+        || matches!(
+            callee_lower,
+            "json.unmarshal" | "xml.unmarshal" | "yaml.unmarshal"
+        )
+    {
+        return Some(OutParamKind::PropagateFromArg {
+            src_arg: 0,
+            dst_arg: 1,
+        });
+    }
+    if method_lower == "decode"
+        && (callee_lower.contains("decoder")
+            || callee_lower.contains("json")
+            || callee_lower.contains("body")
+            || callee_lower.contains("xml"))
+    {
+        return Some(OutParamKind::PropagateFromReceiver { dst_arg: 0 });
+    }
+    None
+}
+
+/// Returns true if a sink call is also a value-returning constructor/builder expression
+/// (such as `new File(x)`, `Paths.get(x)`, `Command::new(x)`, `ProcessBuilder(x)`) whose
+/// return value should continue propagating taint into enclosing calls.
+pub fn is_value_returning_sink(callee_lower: &str, method_lower: &str) -> bool {
+    matches!(
+        callee_lower,
+        "paths.get"
+            | "path.of"
+            | "pathlib.path"
+            | "java.io.file"
+            | "command::new"
+            | "std::process::command::new"
+            | "sqlalchemy.text"
+            | "sa.text"
+    ) || matches!(
+        method_lower,
+        "file"
+            | "path"
+            | "processbuilder"
+            | "arg"
+            | "args"
+            | "command"
+            | "fileinputstream"
+            | "filereader"
+            | "text"
+            | "raw"
+            | "prepare"
+    )
+}
+
+// -----------------------------------------------------------------------------
 // Polyglot Taint Sinks
 // -----------------------------------------------------------------------------
 
@@ -1187,7 +1484,10 @@ pub fn is_parameterized_sql_call(
             | "mysqli_query"
             | "pg_query"
             | "sqlite3_exec"
-    ) {
+    ) || (matches!(mlower.as_str(), "fetchall" | "fetchone" | "fetchcursor")
+        && arg_const_strs.first().is_some_and(Option::is_none)
+        && arg_const_strs.get(1).is_some_and(Option::is_some))
+    {
         1
     } else {
         0
@@ -1217,11 +1517,55 @@ pub fn classify_sink(
     arg_texts: &[String],
     arg_const_strs: &[Option<String>],
 ) -> Option<SinkSpec> {
+    classify_sink_with_type(
+        language,
+        callee_raw,
+        receiver,
+        None,
+        method,
+        arg_texts,
+        arg_const_strs,
+    )
+}
+
+/// Type-aware variant of [`classify_sink`] that also matches against the receiver's declared
+/// or inferred type name (e.g. `InitialDirContext`, `XPath`, `JdbcTemplate`, `ProcessBuilder`).
+pub fn classify_sink_with_type(
+    language: &str,
+    callee_raw: &str,
+    receiver: Option<&str>,
+    receiver_type: Option<&str>,
+    method: &str,
+    arg_texts: &[String],
+    arg_const_strs: &[Option<String>],
+) -> Option<SinkSpec> {
     let raw_lower = callee_raw.to_ascii_lowercase();
     let recv_lower = receiver.unwrap_or("").to_ascii_lowercase();
+    let recv_type_lower = receiver_type.unwrap_or("").to_ascii_lowercase();
     let mlower = method.to_ascii_lowercase();
+    let recv_or_type = |pat: &str| recv_lower.contains(pat) || recv_type_lower.contains(pat);
 
     // 1. SQL Injection (rule_id = 1)
+    let is_sqlalchemy_text = raw_lower == "sqlalchemy.text"
+        || raw_lower == "sa.text"
+        || (language == "python" && method == "text" && recv_lower.is_empty());
+    let is_swift_grdb =
+        language == "swift" && matches!(method, "fetchAll" | "fetchOne" | "fetchCursor");
+    let is_kotlin_exposed_exec = language == "kotlin"
+        && method == "exec"
+        && (recv_lower.is_empty()
+            || recv_or_type("tx")
+            || recv_or_type("transaction")
+            || recv_or_type("db")
+            || recv_or_type("conn")
+            || recv_or_type("sql"));
+    let is_sqlite_prepare = method == "prepare"
+        && (recv_or_type("db")
+            || recv_or_type("sqlite")
+            || recv_or_type("conn")
+            || recv_or_type("sql")
+            || recv_or_type("database"));
+
     if matches!(
         method,
         "executeQuery"
@@ -1250,32 +1594,48 @@ pub fn classify_sink(
             | "ExecuteSqlRaw"
             | "FromSqlRaw"
             | "ExecuteSqlCommand"
-    ) || (matches!(
-        method,
-        "execute" | "query" | "Query" | "Exec" | "raw" | "Raw"
-    ) && (recv_lower.contains("db")
-        || recv_lower.contains("conn")
-        || recv_lower.contains("cur")
-        || recv_lower.contains("cursor")
-        || recv_lower.contains("stmt")
-        || recv_lower.contains("statement")
-        || recv_lower.contains("pool")
-        || recv_lower.contains("sql")
-        || recv_lower.contains("tx")
-        || recv_lower.contains("session")
-        || recv_lower.contains("entity")
-        || recv_lower.contains("knex")
-        || recv_lower.contains("sequelize")
-        || recv_lower.contains("prisma")
-        || recv_lower.contains("client")
-        || recv_lower.contains("pdo")
-        || recv_lower.contains("repo")
-        || recv_lower.is_empty() && matches!(language, "php" | "php_only")))
+            | "queryForList"
+            | "queryForObject"
+            | "queryForMap"
+            | "queryForRowSet"
+            | "batchUpdate"
+            | "from_statement"
+            | "NSPredicate"
+    ) || is_sqlalchemy_text
+        || is_swift_grdb
+        || is_kotlin_exposed_exec
+        || is_sqlite_prepare
+        || (matches!(
+            method,
+            "execute" | "query" | "Query" | "Exec" | "raw" | "Raw" | "update"
+        ) && (recv_or_type("db")
+            || recv_or_type("conn")
+            || recv_or_type("cur")
+            || recv_or_type("cursor")
+            || recv_or_type("stmt")
+            || recv_or_type("statement")
+            || recv_or_type("pool")
+            || recv_or_type("sql")
+            || recv_or_type("tx")
+            || recv_or_type("session")
+            || recv_or_type("entity")
+            || recv_or_type("knex")
+            || recv_or_type("sequelize")
+            || recv_or_type("prisma")
+            || recv_or_type("client")
+            || recv_or_type("pdo")
+            || recv_or_type("repo")
+            || recv_or_type("jdbc")
+            || recv_or_type("jdbctemplate")
+            || recv_or_type("database")
+            || recv_lower.is_empty() && matches!(language, "php" | "php_only")))
     {
         if is_parameterized_sql_call(callee_raw, method, arg_const_strs) {
             return None;
         }
-        let primary = if matches!(
+        let primary = if is_swift_grdb {
+            None
+        } else if matches!(
             mlower.as_str(),
             "querycontext"
                 | "queryrowcontext"
@@ -1292,10 +1652,25 @@ pub fn classify_sink(
     }
 
     // 2. Command Injection (rule_id = 2)
+    let is_java_process_builder = matches!(method, "command" | "start")
+        && (recv_or_type("processbuilder")
+            || recv_lower == "pb"
+            || recv_lower.contains("procbuilder"));
+    let is_rust_command_method = language == "rust"
+        && matches!(method, "arg" | "args" | "output" | "status" | "spawn")
+        && (recv_or_type("command") || recv_lower.contains("cmd"));
+    let is_swift_process_run = language == "swift"
+        && matches!(method, "run" | "launch")
+        && (recv_type_lower == "process"
+            || recv_lower.contains("proc")
+            || recv_lower.contains("process")
+            || recv_lower.contains("task"));
+
     if matches!(
         raw_lower.as_str(),
         "os.system"
             | "os.popen"
+            | "os.startprocess"
             | "subprocess.run"
             | "subprocess.popen"
             | "subprocess.call"
@@ -1323,12 +1698,15 @@ pub fn classify_sink(
     ) || matches!(
         method,
         "execSync" | "spawnSync" | "shell_exec" | "passthru" | "proc_open" | "ProcessBuilder"
-    ) || (method == "exec"
-        && (recv_lower.contains("runtime")
-            || recv_lower.contains("child_process")
-            || recv_lower.contains("cp")
-            || recv_lower.is_empty()
-                && matches!(language, "php" | "php_only" | "c" | "cpp" | "ruby")))
+    ) || is_java_process_builder
+        || is_rust_command_method
+        || is_swift_process_run
+        || (method == "exec"
+            && (recv_or_type("runtime")
+                || recv_lower.contains("child_process")
+                || recv_lower.contains("cp")
+                || recv_lower.is_empty()
+                    && matches!(language, "php" | "php_only" | "c" | "cpp" | "ruby")))
         || (method == "Command" && recv_lower.contains("exec"))
         || (language == "bash" && matches!(method, "eval" | "sh" | "bash"))
     {
@@ -1365,6 +1743,8 @@ pub fn classify_sink(
     }
 
     // 4. Cross-Site Scripting (XSS) (rule_id = 3)
+    let is_swift_response_body =
+        language == "swift" && method == "Response" && !arg_texts.is_empty();
     if matches!(
         raw_lower.as_str(),
         "document.write"
@@ -1379,23 +1759,37 @@ pub fn classify_sink(
             | "markup"
             | "fmt.fprintf"
             | "io.writestring"
-    ) || matches!(method, "insertAdjacentHTML" | "html_safe" | "mark_safe")
+    ) || matches!(
+        method,
+        "insertAdjacentHTML"
+            | "html_safe"
+            | "mark_safe"
+            | "respondText"
+            | "respondHtml"
+            | "loadHTMLString"
+            | "evaluateJavaScript"
+    ) || is_swift_response_body
         || (matches!(
             method,
-            "write" | "print" | "println" | "printf" | "Write" | "HTML" | "String"
-        ) && (recv_lower.contains("writer")
-            || recv_lower.contains("response")
-            || recv_lower.contains("res")
+            "write" | "print" | "println" | "printf" | "format" | "Write" | "HTML" | "String"
+        ) && (recv_or_type("writer")
+            || recv_or_type("response")
+            || recv_or_type("res")
             || recv_lower == "out"
             || recv_lower == "w"
             || recv_lower == "c"
-            || recv_lower.contains("outputstream")))
+            || recv_or_type("outputstream")))
         || (matches!(language, "php" | "php_only") && matches!(method, "echo" | "print"))
     {
         let primary = if matches!(raw_lower.as_str(), "fmt.fprintf" | "io.writestring")
             || matches!(method, "HTML" | "String")
         {
             Some(1)
+        } else if matches!(
+            method,
+            "respondText" | "respondHtml" | "loadHTMLString" | "evaluateJavaScript"
+        ) {
+            Some(0)
         } else {
             None
         };
@@ -1403,10 +1797,26 @@ pub fn classify_sink(
     }
 
     // 5. Path Traversal (rule_id = 4)
+    let is_swift_path_sink = language == "swift"
+        && ((method == "Data"
+            && arg_texts
+                .iter()
+                .any(|a| a.trim_start().starts_with("contentsOf:")))
+            || (method == "String"
+                && arg_texts.iter().any(|a| {
+                    let t = a.trim_start();
+                    t.starts_with("contentsOfFile:") || t.starts_with("contentsOf:")
+                }))
+            || (matches!(
+                method,
+                "contents" | "contentsOfDirectory" | "removeItem" | "createFile"
+            ) && recv_or_type("filemanager")));
     if matches!(
         raw_lower.as_str(),
         "open"
             | "io.open"
+            | "codecs.open"
+            | "pathlib.path"
             | "os.open"
             | "os.openfile"
             | "os.readfile"
@@ -1420,8 +1830,17 @@ pub fn classify_sink(
             | "path.of"
             | "files.readallbytes"
             | "files.readstring"
+            | "files.readalllines"
+            | "files.lines"
             | "files.newinputstream"
+            | "files.newoutputstream"
+            | "files.newbufferedreader"
+            | "files.newbufferedwriter"
             | "files.write"
+            | "files.delete"
+            | "files.deleteifexists"
+            | "files.copy"
+            | "files.move"
             | "fs.readfile"
             | "fs.readfilesync"
             | "fs.writefile"
@@ -1434,8 +1853,17 @@ pub fn classify_sink(
             | "std::fs::read"
             | "std::fs::read_to_string"
             | "std::fs::write"
+            | "std::fs::remove_file"
+            | "std::fs::metadata"
             | "std::fs::file::open"
+            | "std::fs::file::create"
+            | "fs::read"
+            | "fs::read_to_string"
+            | "fs::write"
+            | "fs::remove_file"
+            | "fs::metadata"
             | "file::open"
+            | "file::create"
             | "file_get_contents"
             | "file_put_contents"
             | "fopen"
@@ -1459,10 +1887,14 @@ pub fn classify_sink(
             | "createReadStream"
             | "ReadAllText"
             | "OpenRead"
-    ) || (method == "File" && recv_lower.is_empty())
+    ) || (method == "File" && (recv_lower.is_empty() || recv_lower == "java.io"))
+        || (language == "python" && method == "Path" && recv_lower.is_empty())
+        || is_swift_path_sink
     {
         let primary = if raw_lower == "http.servefile" {
             Some(2)
+        } else if is_swift_path_sink {
+            None
         } else {
             Some(0)
         };
@@ -1505,11 +1937,12 @@ pub fn classify_sink(
             | "GetStringAsync"
             | "dataTask"
             | "newBuilder"
-    ) && (recv_lower.contains("url")
-        || recv_lower.contains("http")
-        || recv_lower.contains("rest")
-        || recv_lower.contains("client")
-        || recv_lower.contains("session"))
+    ) && (recv_or_type("url")
+        || recv_or_type("http")
+        || recv_or_type("rest")
+        || recv_or_type("client")
+        || recv_or_type("session")
+        || recv_or_type("webclient"))
     {
         let primary = if raw_lower == "http.newrequest" {
             Some(1)
@@ -1556,9 +1989,10 @@ pub fn classify_sink(
             | "nokogiri::xml"
     ) || matches!(method, "loadXML" | "LoadXml")
         || (method == "parse"
-            && (recv_lower.contains("builder")
-                || recv_lower.contains("sax")
-                || recv_lower.contains("xml")))
+            && (recv_or_type("builder")
+                || recv_or_type("sax")
+                || recv_or_type("xml")
+                || recv_or_type("unmarshaller")))
     {
         return Some(sink_spec(7, Some(0)));
     }
@@ -1568,9 +2002,10 @@ pub fn classify_sink(
         method,
         "search_s" | "search_ext" | "search_ext_s" | "ldap_search"
     ) || (method == "search"
-        && (recv_lower.contains("ldap")
-            || recv_lower.contains("dir")
-            || recv_lower.contains("ctx")))
+        && (recv_or_type("ldap")
+            || recv_or_type("dir")
+            || recv_or_type("dircontext")
+            || recv_or_type("ctx")))
     {
         return Some(sink_spec(8, None));
     }
@@ -1579,7 +2014,7 @@ pub fn classify_sink(
     if matches!(
         method,
         "SelectNodes" | "SelectSingleNode" | "selectNodes" | "selectSingleNode"
-    ) || (matches!(method, "evaluate" | "compile" | "query") && recv_lower.contains("xpath"))
+    ) || (matches!(method, "evaluate" | "compile" | "query") && recv_or_type("xpath"))
     {
         return Some(sink_spec(9, Some(0)));
     }
@@ -1599,9 +2034,7 @@ pub fn classify_sink(
         method,
         "instance_eval" | "class_eval" | "module_eval" | "parseExpression"
     ) || (method == "eval"
-        && (recv_lower.is_empty()
-            || recv_lower.contains("engine")
-            || recv_lower.contains("script")))
+        && (recv_lower.is_empty() || recv_or_type("engine") || recv_or_type("script")))
     {
         return Some(sink_spec(10, Some(0)));
     }
@@ -1630,14 +2063,14 @@ pub fn classify_sink(
     if matches!(
         method,
         "setHeader" | "addHeader" | "set_header" | "add_header"
-    ) || (matches!(method, "Set" | "Add") && recv_lower.contains("header"))
+    ) || (matches!(method, "Set" | "Add") && recv_or_type("header"))
         || (matches!(language, "php" | "php_only") && method == "header")
     {
         return Some(sink_spec(12, None));
     }
 
     // 14. Log Injection (rule_id = 13)
-    if (recv_lower.contains("log") || recv_lower == "console")
+    if (recv_or_type("log") || recv_lower == "console")
         && matches!(
             mlower.as_str(),
             "info"
@@ -1656,9 +2089,9 @@ pub fn classify_sink(
         return Some(sink_spec(13, None));
     }
 
-    // 15. Trust Boundary Violation (rule_id = 15)
-    if matches!(method, "setAttribute" | "putValue") && recv_lower.contains("session") {
-        return Some(sink_spec(15, Some(1)));
+    // 15. Trust Boundary Violation (rule_id = 15) — check BOTH key and value args (`None`)
+    if matches!(method, "setAttribute" | "putValue") && recv_or_type("session") {
+        return Some(sink_spec(15, None));
     }
 
     None
@@ -1745,7 +2178,9 @@ pub fn check_direct_call(
     }
 
     // Rule 17: Weak Cryptographic Hash (CWE-328)
-    if (raw_lower.contains("messagedigest.getinstance") || raw_lower.contains("crypto.createhash"))
+    if (raw_lower.contains("messagedigest.getinstance")
+        || raw_lower.contains("crypto.createhash")
+        || raw_lower == "hashlib.new")
         && matches!(
             first_upper.as_str(),
             "MD2" | "MD4" | "MD5" | "SHA-1" | "SHA1"
@@ -1786,10 +2221,28 @@ pub fn check_direct_call(
     }
 
     // Rule 18: Weak PRNG (CWE-338)
+    // NOTE: `arc4random*` is cryptographically secure on Apple/BSD platforms and is never flagged.
     if matches!(
         raw_lower.as_str(),
-        "java.util.random" | "math.random" | "random.random" | "random.randint" | "mt_rand"
-    ) {
+        "java.util.random"
+            | "math.random"
+            | "random.random"
+            | "random.randint"
+            | "random.randrange"
+            | "random.choice"
+            | "random.choices"
+            | "random.sample"
+            | "random.uniform"
+            | "random.gauss"
+            | "random.normalvariate"
+            | "random.getrandbits"
+            | "random.randbytes"
+            | "mt_rand"
+            | "srand"
+            | "rand"
+            | "drand48"
+    ) || (method == "Random" && (raw_lower == "random" || raw_lower == "java.util.random"))
+    {
         return Some(DirectMatch {
             rule_id: 18,
             message: format!("Non-cryptographic PRNG `{callee_raw}` used"),
@@ -1854,6 +2307,14 @@ pub fn check_direct_assignment(lhs_name: &str, rhs_literal: &str) -> Option<Dire
         });
     }
     if lhs_lower.contains("rejectunauthorized") && rhs_trim.eq_ignore_ascii_case("false") {
+        return Some(DirectMatch {
+            rule_id: 19,
+            message: format!("TLS verification disabled via `{lhs_name} = {rhs_trim}`"),
+        });
+    }
+    if (lhs_lower == "verify" || lhs_lower.ends_with(".verify") || lhs_lower.contains("ssl_verify"))
+        && rhs_trim.eq_ignore_ascii_case("false")
+    {
         return Some(DirectMatch {
             rule_id: 19,
             message: format!("TLS verification disabled via `{lhs_name} = {rhs_trim}`"),

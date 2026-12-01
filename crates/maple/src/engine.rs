@@ -16,6 +16,7 @@
 //! 5. Secondary Ironoak assembly AST sink verification (`maple_verify::secondary::{verify_sql_sink, verify_html_sink, verify_bash_sink}`)
 //!    for false-positive suppression and HTML escape-bypass detection.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -201,28 +202,48 @@ fn run_pipeline(
     let run_iac = config.pack_enabled(RulePack::Iac);
     let run_ioq = config.pack_enabled(RulePack::Ioq);
 
+    // Normalize leading tab indentation in Python sources (preserving 1:1 line count)
+    // so tab-indented Python files parse cleanly into full CST suites.
+    let parse_sources: Vec<Cow<'_, str>> = inputs
+        .iter()
+        .map(|(_, lang_name, src)| {
+            if *lang_name == "python" && has_leading_tab(src) {
+                Cow::Owned(expand_leading_tabs(src))
+            } else {
+                Cow::Borrowed(src.as_str())
+            }
+        })
+        .collect();
+    let parse_max_len = parse_sources
+        .iter()
+        .map(|s| s.len())
+        .max()
+        .unwrap_or(max_len);
+
     // -------------------------------------------------------------------------
     // Phase 1: Parallel CST Parsing + Assembly Line Indexing + SIMD Prefilter
     //          + Micro-IR Lowering + Unified IaC Property Graph + Optional IR
     // -------------------------------------------------------------------------
     let jobs: Vec<(Language<'static>, &str)> = inputs
         .iter()
-        .map(|(_, lang_name, src)| {
+        .enumerate()
+        .map(|(idx, (_, lang_name, _))| {
             (
                 Language::by_name(lang_name).expect("validated Ironoak language"),
-                src.as_str(),
+                parse_sources[idx].as_ref(),
             )
         })
         .collect();
 
     let parallel_cfg = ParallelConfig {
         max_workers: config.max_workers,
-        limits: limits_for_source(max_len),
+        limits: limits_for_source(parse_max_len),
         ..ParallelConfig::default()
     };
 
     let parsed_items: Vec<ParsedFileWork> = parse_polyglot_map(&jobs, parallel_cfg, |idx, res| {
-        let (ref path, lang_name, ref src) = inputs[idx];
+        let (ref path, lang_name, _) = inputs[idx];
+        let src = parse_sources[idx].as_ref();
 
         // Assembly NEON/SSE2 newline offset indexing (never manual `.lines()` scanning).
         let mut line_offsets = Vec::new();
@@ -304,7 +325,8 @@ fn run_pipeline(
         }
 
         // Map IaC / CDK / Dockerfile findings using assembly line table binary search.
-        let (ref path, lang_name, ref src) = inputs[idx];
+        let (ref path, lang_name, _) = inputs[idx];
+        let src = parse_sources[idx].as_ref();
         for iac_f in item.iac_findings {
             let pack = iac_rule_pack(iac_f.rule_id);
             if !config.pack_enabled(pack) {
@@ -365,9 +387,28 @@ fn run_pipeline(
             let _ = compose_summaries(&linked.summary_edges, &mut summaries);
         }
 
+        // Compute workspace call-graph in-degree and per-file explicit entrypoint presence
+        // so standalone public library APIs (files with no web route decorators and no
+        // callers in the workspace) are analyzed as root API entrypoints while called helpers
+        // remain strictly caller-context-sensitive.
+        let mut has_caller = vec![false; linked.total_functions];
+        for edge in &linked.summary_edges {
+            if (edge.callee_idx as usize) < linked.total_functions {
+                has_caller[edge.callee_idx as usize] = true;
+            }
+        }
+        let mut file_has_explicit_entrypoint = vec![false; inputs.len()];
+        for lf in &lowered_files {
+            if lf.functions.iter().any(|f| f.is_entrypoint)
+                && (lf.file_id as usize) < file_has_explicit_entrypoint.len()
+            {
+                file_has_explicit_entrypoint[lf.file_id as usize] = true;
+            }
+        }
+
         // Pass 3: Final hit collection across all functions using converged summaries
         // + secondary Ironoak SQL/HTML/Bash AST verification.
-        for gid in 0..linked.total_functions {
+        for (gid, &called) in has_caller.iter().enumerate().take(linked.total_functions) {
             let (lf_idx, fn_idx) = linked.func_locations[gid];
             let lf = &lowered_files[lf_idx];
             let func = &lf.functions[fn_idx];
@@ -377,8 +418,14 @@ fn run_pipeline(
             let func_insts = &func.insts;
 
             let file_idx = lf.file_id as usize;
-            let (ref path, lang_name, ref src) = inputs[file_idx];
+            let (ref path, lang_name, _) = inputs[file_idx];
+            let src = parse_sources[file_idx].as_ref();
             let line_offsets = &line_tables[file_idx];
+
+            let allow_library_root_param_hits = !file_has_explicit_entrypoint[file_idx]
+                && !called
+                && func.num_params > 0
+                && is_public_library_api_name(&func.name);
 
             let Ok(_) = solve_cfg_with_growth(
                 &func.blocks,
@@ -394,9 +441,10 @@ fn run_pipeline(
             let mut hit_inst_indices: HashSet<u32> = HashSet::new();
 
             for &hit in scratch.hits() {
-                // Only report hits backed by real attacker-controlled sources (`ALL_SOURCE_BITS`),
-                // suppressing symbolic-only parameter seeds inside uncalled library helpers.
-                if (hit.taint_mask & ALL_SOURCE_BITS) == 0 {
+                // Report hits backed by explicit attacker sources (`ALL_SOURCE_BITS`), OR
+                // parameter-derived injection hits on uncalled public library root APIs.
+                let has_explicit_source = (hit.taint_mask & ALL_SOURCE_BITS) != 0;
+                if !has_explicit_source && !allow_library_root_param_hits {
                     continue;
                 }
                 hit_inst_indices.insert(hit.inst_idx);
@@ -675,7 +723,8 @@ fn run_pipeline(
         // Convert direct semantic AST findings (weak cipher/hash/PRNG, TLS bypass, insecure cookie, hardcoded secret).
         for lf in &lowered_files {
             let file_idx = lf.file_id as usize;
-            let (ref path, lang_name, ref src) = inputs[file_idx];
+            let (ref path, lang_name, _) = inputs[file_idx];
+            let src = parse_sources[file_idx].as_ref();
             let line_offsets = &line_tables[file_idx];
             for df in &lf.direct_findings {
                 let Some(rule) = rule_by_id(df.rule_id) else {
@@ -1015,6 +1064,55 @@ fn describe_source_bits(taint: u64) -> &'static str {
     } else {
         "external input"
     }
+}
+
+fn has_leading_tab(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    let mut at_line_start = true;
+    for &b in bytes {
+        if at_line_start {
+            if b == b'\t' {
+                return true;
+            }
+            if b != b' ' {
+                at_line_start = false;
+            }
+        }
+        if b == b'\n' {
+            at_line_start = true;
+        }
+    }
+    false
+}
+
+fn expand_leading_tabs(src: &str) -> String {
+    let mut out = String::with_capacity(src.len() + src.len() / 8);
+    let mut at_line_start = true;
+    for ch in src.chars() {
+        if at_line_start {
+            if ch == '\t' {
+                out.push_str("    ");
+                continue;
+            }
+            if ch != ' ' {
+                at_line_start = false;
+            }
+        }
+        out.push(ch);
+        if ch == '\n' {
+            at_line_start = true;
+        }
+    }
+    out
+}
+
+fn is_public_library_api_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('_')
+        && !matches!(
+            name,
+            "<top_level>" | "init" | "constructor" | "new" | "main"
+        )
 }
 
 fn limits_for_source(len: usize) -> Limits {

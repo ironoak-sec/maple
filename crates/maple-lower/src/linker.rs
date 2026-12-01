@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use maple_abi::{MapleSummaryEdge, OP_CALL_SUMMARY};
+use maple_abi::{MapleSummaryEdge, OP_CALL_SUMMARY, OP_NOP};
 
 use crate::lower::{FileImport, LoweredFile, PendingCallSite};
 
@@ -153,6 +153,7 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
             let caller_gid = func.func_id;
             let caller_class = func.class_name.as_deref();
 
+            let mut nop_sink_insts: HashSet<u32> = HashSet::new();
             for cs in &func.call_sites {
                 if let Some(target_gid) =
                     resolve_call_site(&index, file_idx, caller_gid, caller_class, &imports, cs)
@@ -162,6 +163,18 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                         && inst.op == OP_CALL_SUMMARY
                     {
                         inst.imm = target_gid as u64;
+                    }
+                    // Resolved workspace calls rely on true inter-procedural summaries rather than
+                    // speculative external secondary-sink templates.
+                    for &sink_idx in &cs.speculative_sink_insts {
+                        if let Some(sinst) = func.insts.get_mut(sink_idx as usize) {
+                            sinst.op = OP_NOP;
+                            sinst.dst = 0;
+                            sinst.src1 = 0;
+                            sinst.src2 = 0;
+                            sinst.imm = 0;
+                            nop_sink_insts.insert(sink_idx);
+                        }
                     }
                     summary_edges.push(MapleSummaryEdge {
                         caller_idx: caller_gid,
@@ -177,6 +190,10 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                 } else {
                     unresolved_calls += 1;
                 }
+            }
+            if !nop_sink_insts.is_empty() {
+                func.sink_templates
+                    .retain(|t| !nop_sink_insts.contains(&t.inst_idx));
             }
         }
     }
@@ -204,6 +221,10 @@ fn resolve_call_site(
 ) -> Option<u32> {
     let method = cs.method_name.as_str();
     let recv = cs.receiver_name.as_deref();
+    let recv_type = cs.receiver_type.as_deref().map(|t| {
+        let base = t.split('<').next().unwrap_or(t).trim();
+        base.rsplit(['.', ':', '>']).next().unwrap_or(base).trim()
+    });
 
     // -------------------------------------------------------------------------
     // Layer 1: Same-file function or `self`/`this` method in same class
@@ -223,6 +244,16 @@ fn resolve_call_site(
             index
                 .by_file_class_method
                 .get(&(file_idx, r.to_string(), method.to_string()))
+        {
+            return Some(gid);
+        }
+        // Typed variable / field call in same file (`svc.helper()` where `svc: MyClass`)
+        if let Some(rt) = recv_type
+            && !rt.is_empty()
+            && let Some(&gid) =
+                index
+                    .by_file_class_method
+                    .get(&(file_idx, rt.to_string(), method.to_string()))
         {
             return Some(gid);
         }
@@ -261,19 +292,36 @@ fn resolve_call_site(
                 || imp.imported_names.iter().any(|(orig, alias)| {
                     alias.as_deref() == Some(r) || (alias.is_none() && orig == r)
                 });
-            if recv_matches_import {
+            let type_matches_import = recv_type.is_some_and(|rt| {
+                rt == mod_leaf
+                    || imp.imported_names.iter().any(|(orig, alias)| {
+                        alias.as_deref() == Some(rt) || (alias.is_none() && orig == rt)
+                    })
+            });
+            if recv_matches_import || type_matches_import {
                 for &tf in &target_files {
-                    if let Some(cands) = index.by_file_name.get(&(tf, method.to_string()))
-                        && let Some(&gid) = cands.first()
+                    if let Some(rt) = recv_type
+                        && let Some(&gid) = index.by_file_class_method.get(&(
+                            tf,
+                            rt.to_string(),
+                            method.to_string(),
+                        ))
                     {
                         return Some(gid);
                     }
-                    if let Some(&gid) =
-                        index
-                            .by_file_class_method
-                            .get(&(tf, r.to_string(), method.to_string()))
-                    {
-                        return Some(gid);
+                    if recv_matches_import {
+                        if let Some(cands) = index.by_file_name.get(&(tf, method.to_string()))
+                            && let Some(&gid) = cands.first()
+                        {
+                            return Some(gid);
+                        }
+                        if let Some(&gid) =
+                            index
+                                .by_file_class_method
+                                .get(&(tf, r.to_string(), method.to_string()))
+                        {
+                            return Some(gid);
+                        }
                     }
                 }
             }
@@ -331,6 +379,21 @@ fn resolve_call_site(
     // (strictly guarded by language family and `recv.is_none()` for bare fallback)
     // -------------------------------------------------------------------------
     if let Some(r) = recv {
+        if let Some(rt) = recv_type
+            && !rt.is_empty()
+            && let Some(cands) = index
+                .by_class_method
+                .get(&(rt.to_string(), method.to_string()))
+        {
+            let same_lang: Vec<u32> = cands
+                .iter()
+                .copied()
+                .filter(|&g| same_language_family(caller_lang, index.func_languages[g as usize]))
+                .collect();
+            if same_lang.len() == 1 {
+                return Some(same_lang[0]);
+            }
+        }
         let class_leaf = r.rsplit(['.', ':', '>']).next().unwrap_or(r);
         if let Some(cands) = index
             .by_class_method

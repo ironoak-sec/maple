@@ -1061,7 +1061,7 @@ fn cloudformation_json_tp_and_hardened_tn() {
 #[test]
 fn rule_catalog_and_resource_graph_integrity() {
     let rules = all_iac_rules();
-    assert_eq!(rules.len(), 28, "expected 15 CDK + 7 Docker + 6 IaC rules");
+    assert_eq!(rules.len(), 35, "expected 15 CDK + 11 Docker + 9 IaC rules");
 
     let mut parser = Parser::new(Language::typescript());
     let src = r#"
@@ -1285,5 +1285,1001 @@ USER 1000
     assert!(
         !rule_ids(&safe_or_findings).contains(&"MAPLE-DOCKER-002"),
         "unexpected MAPLE-DOCKER-002 on safe || / && commands: {safe_or_findings:#?}"
+    );
+}
+
+// =============================================================================
+// 7. Expanded AWS CDK v2 Tests (Python kwargs, L1 Cfn*, LogGroup, DynamoDB, EC2)
+// =============================================================================
+
+#[test]
+fn cdk_python_nested_helper_kwargs_and_l1_constructs() {
+    let insecure_py = r#"
+from aws_cdk import (
+    Stack,
+    aws_codebuild as codebuild,
+    aws_cognito as cognito,
+    aws_opensearchservice as opensearch,
+    aws_ec2 as ec2,
+    aws_redshift as redshift,
+    aws_logs as logs,
+    aws_dynamodb as dynamodb,
+)
+
+class InsecureExpandedPyStack(Stack):
+    def __init__(self, scope, id):
+        super().__init__(scope, id)
+
+        codebuild.Project(
+            self,
+            "PrivBuild",
+            environment=codebuild.BuildEnvironment(
+                build_image=codebuild.LinuxBuildImage.STANDARD_7_0,
+                privileged=True,
+            ),
+        )
+
+        cognito.UserPool(
+            self,
+            "WeakPool",
+            mfa=cognito.Mfa.REQUIRED,
+            password_policy=cognito.PasswordPolicy(
+                min_length=12,
+                require_symbols=False,
+            ),
+        )
+
+        opensearch.Domain(
+            self,
+            "UnencSearch",
+            encryption_at_rest=opensearch.EncryptionAtRestOptions(enabled=False),
+        )
+
+        ec2.CfnSecurityGroup(
+            self,
+            "L1OpenSG",
+            group_description="open ssh",
+            security_group_ingress=[
+                ec2.CfnSecurityGroup.IngressProperty(
+                    ip_protocol="tcp",
+                    from_port=22,
+                    to_port=22,
+                    cidr_ip="0.0.0.0/0",
+                )
+            ],
+        )
+
+        redshift.CfnCluster(
+            self,
+            "OpenRedshift",
+            cluster_type="single-node",
+            publicly_accessible=True,
+            encrypted=False,
+            master_user_password="HardcodedRedshiftPassword123!",
+        )
+
+        logs.LogGroup(self, "UnencLogs")
+
+        dynamodb.Table(
+            self,
+            "DefaultEncTable",
+            encryption=dynamodb.TableEncryption.DEFAULT,
+            point_in_time_recovery=False,
+        )
+
+        ec2.Instance(
+            self,
+            "UnencEbsBox",
+            require_imdsv2=False,
+            block_devices=[
+                ec2.BlockDevice(
+                    device_name="/dev/xvda",
+                    volume=ec2.BlockDeviceVolume.ebs(20, encrypted=False),
+                )
+            ],
+        )
+"#;
+    let findings = scan("python", insecure_py);
+    let ids = rule_ids(&findings);
+    for expected in [
+        "MAPLE-CDK-004",
+        "MAPLE-CDK-006",
+        "MAPLE-CDK-008",
+        "MAPLE-CDK-009",
+        "MAPLE-CDK-013",
+        "MAPLE-CDK-015",
+    ] {
+        assert!(
+            ids.contains(&expected),
+            "expected {expected} in expanded Python CDK findings, got: {findings:#?}"
+        );
+    }
+    // OpenSearch + Redshift CfnCluster + LogGroup + DynamoDB DEFAULT + EC2 blockDevices = 5 MAPLE-CDK-009
+    let enc_count = findings
+        .iter()
+        .filter(|f| f.rule_id == "MAPLE-CDK-009")
+        .count();
+    assert_eq!(
+        enc_count, 5,
+        "expected 5 MAPLE-CDK-009 findings, got {enc_count}: {findings:#?}"
+    );
+
+    let hardened_py = r#"
+from aws_cdk import (
+    Stack,
+    SecretValue,
+    aws_s3 as s3,
+    aws_codebuild as codebuild,
+    aws_cognito as cognito,
+    aws_opensearchservice as opensearch,
+    aws_ec2 as ec2,
+    aws_redshift as redshift,
+    aws_logs as logs,
+    aws_kms as kms,
+    aws_dynamodb as dynamodb,
+)
+
+class HardenedExpandedPyStack(Stack):
+    def __init__(self, scope, id):
+        super().__init__(scope, id)
+        key = kms.Key(self, "AppKey", enable_key_rotation=True)
+
+        s3.Bucket(
+            self,
+            "SafeBucket",
+            block_public_access=s3.BlockPublicAccess(
+                block_public_acls=True,
+                block_public_policy=True,
+                ignore_public_acls=True,
+                restrict_public_buckets=True,
+            ),
+            encryption=s3.BucketEncryption.KMS,
+            encryption_key=key,
+            enforce_ssl=True,
+        )
+
+        codebuild.Project(
+            self,
+            "SafeBuild",
+            environment=codebuild.BuildEnvironment(
+                build_image=codebuild.LinuxBuildImage.STANDARD_7_0,
+                privileged=False,
+            ),
+        )
+
+        cognito.UserPool(
+            self,
+            "StrongPool",
+            mfa=cognito.Mfa.REQUIRED,
+            password_policy=cognito.PasswordPolicy(
+                min_length=12,
+                require_lowercase=True,
+                require_uppercase=True,
+                require_digits=True,
+                require_symbols=True,
+            ),
+        )
+
+        opensearch.Domain(
+            self,
+            "EncSearch",
+            encryption_at_rest=opensearch.EncryptionAtRestOptions(enabled=True),
+            node_to_node_encryption=True,
+        )
+
+        ec2.CfnSecurityGroup(
+            self,
+            "L1HttpsSG",
+            group_description="https only",
+            security_group_ingress=[
+                ec2.CfnSecurityGroup.IngressProperty(
+                    ip_protocol="tcp",
+                    from_port=443,
+                    to_port=443,
+                    cidr_ip="0.0.0.0/0",
+                )
+            ],
+        )
+
+        redshift.CfnCluster(
+            self,
+            "SafeRedshift",
+            cluster_type="single-node",
+            publicly_accessible=False,
+            encrypted=True,
+            master_user_password=SecretValue.secrets_manager("redshift-creds").unsafe_unwrap(),
+        )
+
+        logs.LogGroup(self, "EncLogs", encryption_key=key)
+
+        dynamodb.Table(
+            self,
+            "PitrDefaultTable",
+            encryption=dynamodb.TableEncryption.DEFAULT,
+            point_in_time_recovery=True,
+        )
+
+        ec2.Instance(
+            self,
+            "EncEbsBox",
+            require_imdsv2=True,
+            block_devices=[
+                ec2.BlockDevice(
+                    device_name="/dev/xvda",
+                    volume=ec2.BlockDeviceVolume.ebs(20, encrypted=True),
+                )
+            ],
+        )
+"#;
+    let clean = scan("python", hardened_py);
+    assert!(
+        clean.is_empty(),
+        "expected ZERO findings on hardened expanded Python CDK stack, got: {clean:#?}"
+    );
+}
+
+#[test]
+fn cdk_typescript_l1_cfn_loggroup_dynamodb_and_ec2_blockdevices() {
+    let insecure_ts = r#"
+import * as cdk from 'aws-cdk-lib';
+import * as ec2 from 'aws-cdk-lib/aws-ec2';
+import * as redshift from 'aws-cdk-lib/aws-redshift';
+import * as logs from 'aws-cdk-lib/aws-logs';
+import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
+
+new ec2.CfnSecurityGroupIngress(this, 'OpenRdp', {
+  ipProtocol: 'tcp',
+  fromPort: 3389,
+  toPort: 3389,
+  cidrIp: '0.0.0.0/0',
+});
+
+new redshift.CfnCluster(this, 'BadRedshift', {
+  publiclyAccessible: true,
+  encrypted: false,
+  masterUserPassword: 'PlaintextPassword!99',
+});
+
+new logs.CfnLogGroup(this, 'PlainLogs', {
+  logGroupName: '/app/logs',
+});
+
+new dynamodb.Table(this, 'DefaultKeyTable', {
+  encryption: dynamodb.TableEncryption.DEFAULT,
+});
+
+new ec2.Instance(this, 'Box', {
+  requireImdsv2: false,
+  blockDevices: [
+    {
+      deviceName: '/dev/xvda',
+      volume: ec2.BlockDeviceVolume.ebs(30, { encrypted: false }),
+    },
+  ],
+});
+"#;
+    let findings = scan("typescript", insecure_ts);
+    let ids = rule_ids(&findings);
+    for expected in [
+        "MAPLE-CDK-004",
+        "MAPLE-CDK-006",
+        "MAPLE-CDK-008",
+        "MAPLE-CDK-009",
+        "MAPLE-CDK-013",
+    ] {
+        assert!(
+            ids.contains(&expected),
+            "expected {expected} in TS CDK L1 findings, got: {findings:#?}"
+        );
+    }
+
+    let hardened_ts = r#"
+import * as cdk from 'aws-cdk-lib';
+import * as ec2 from 'aws-cdk-lib/aws-ec2';
+import * as redshift from 'aws-cdk-lib/aws-redshift';
+import * as logs from 'aws-cdk-lib/aws-logs';
+import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
+
+new ec2.CfnSecurityGroupIngress(this, 'InternalRdp', {
+  ipProtocol: 'tcp',
+  fromPort: 3389,
+  toPort: 3389,
+  cidrIp: '10.0.0.0/8',
+});
+
+new redshift.CfnCluster(this, 'SafeRedshift', {
+  publiclyAccessible: false,
+  encrypted: true,
+  masterUserPassword: '{{resolve:secretsmanager:redshift-secret:SecretString:password}}',
+});
+
+new logs.CfnLogGroup(this, 'EncLogs', {
+  logGroupName: '/app/logs',
+  kmsKeyId: key.keyArn,
+});
+
+new dynamodb.Table(this, 'CmkTable', {
+  encryption: dynamodb.TableEncryption.CUSTOMER_MANAGED,
+  encryptionKey: key,
+});
+
+new ec2.Instance(this, 'SafeBox', {
+  requireImdsv2: true,
+  blockDevices: [
+    {
+      deviceName: '/dev/xvda',
+      volume: ec2.BlockDeviceVolume.ebs(30, { encrypted: true }),
+    },
+  ],
+});
+"#;
+    let clean = scan("typescript", hardened_ts);
+    assert!(
+        clean.is_empty(),
+        "expected ZERO findings on hardened TS CDK L1 stack, got: {clean:#?}"
+    );
+}
+
+// =============================================================================
+// 8. Expanded Dockerfile Precision & Coverage Tests
+// =============================================================================
+
+#[test]
+fn dockerfile_tokens_numeric_root_missing_user_and_hygiene_rules() {
+    let insecure_df = r#"
+FROM debian:bookworm-slim
+MAINTAINER ops@example.com
+WORKDIR app/src
+EXPOSE 22
+ADD https://example.com/release.tar.gz /tmp/release.tar.gz
+ADD ./config.yaml /app/config.yaml
+RUN git clone https://ciuser:supersecretpass99@git.example.com/org/repo.git
+RUN curl -H "Authorization: token ghp_1234567890abcdef123456" https://api.github.com/user
+RUN sudo apt-get update && apt-get install -y curl
+RUN apk add git
+RUN pip install flask
+USER 000
+"#;
+    let findings = scan("dockerfile", insecure_df);
+    let ids = rule_ids(&findings);
+    for expected in [
+        "MAPLE-DOCKER-001",
+        "MAPLE-DOCKER-004",
+        "MAPLE-DOCKER-006",
+        "MAPLE-DOCKER-008",
+        "MAPLE-DOCKER-009",
+        "MAPLE-DOCKER-010",
+        "MAPLE-DOCKER-011",
+    ] {
+        assert!(
+            ids.contains(&expected),
+            "expected {expected} in expanded Dockerfile findings, got: {findings:#?}"
+        );
+    }
+
+    // Verify CWE alignment on MAPLE-DOCKER-006: remote ADD -> CWE-829, local ADD -> CWE-610
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.rule_id == "MAPLE-DOCKER-006" && f.cwe == "CWE-829"),
+        "expected remote ADD to carry CWE-829, got: {findings:#?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.rule_id == "MAPLE-DOCKER-006" && f.cwe == "CWE-610"),
+        "expected local ADD to carry CWE-610, got: {findings:#?}"
+    );
+
+    // Verify USER 00:1000 is caught as numeric root UID 0
+    let zero_uid_group = "FROM debian:bookworm-slim\nUSER 00:1000\n";
+    let zero_findings = scan("dockerfile", zero_uid_group);
+    assert!(
+        rule_ids(&zero_findings).contains(&"MAPLE-DOCKER-004"),
+        "expected USER 00:1000 to trigger MAPLE-DOCKER-004, got: {zero_findings:#?}"
+    );
+
+    // Verify missing USER in final non-scratch stage triggers MAPLE-DOCKER-004
+    let missing_user = "FROM debian:bookworm-slim\nWORKDIR /app\nCOPY app /app/app\n";
+    let missing_findings = scan("dockerfile", missing_user);
+    assert!(
+        rule_ids(&missing_findings).contains(&"MAPLE-DOCKER-004"),
+        "expected missing USER to trigger MAPLE-DOCKER-004, got: {missing_findings:#?}"
+    );
+
+    // Verify `FROM scratch` without USER produces zero findings
+    let scratch_no_user = "FROM scratch\nCOPY app /app\n";
+    assert!(
+        scan("dockerfile", scratch_no_user).is_empty(),
+        "FROM scratch without USER must be clean"
+    );
+
+    // Verify hardened Dockerfile with cache cleanups, variable URL token, COPY, absolute WORKDIR,
+    // non-SSH EXPOSE, and non-root USER produces ZERO findings!
+    let hardened_df = r#"
+FROM debian:bookworm-slim
+WORKDIR /app
+EXPOSE 8080
+COPY ./config.yaml /app/config.yaml
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apk add --no-cache git
+RUN pip install --no-cache-dir flask
+RUN git clone https://${GIT_TOKEN}@git.example.com/org/repo.git
+RUN useradd -m -u 10001 appuser
+USER 10001:10001
+"#;
+    let clean = scan("dockerfile", hardened_df);
+    assert!(
+        clean.is_empty(),
+        "expected ZERO findings on hardened Dockerfile with cache cleanup, got: {clean:#?}"
+    );
+}
+
+// =============================================================================
+// 9. Multi-Cloud Declarative IaC Tests (Azure/GCP/K8s TF, ARM, Compose, Ansible)
+// =============================================================================
+
+#[test]
+fn terraform_multicloud_modules_and_iam_condition_tn() {
+    let insecure_tf = r#"
+module "unencrypted_store" {
+  source    = "./modules/storage"
+  encrypted = false
+}
+
+resource "azurerm_network_security_group" "open_nsg" {
+  name = "open-nsg"
+  security_rule {
+    name                   = "allow-ssh"
+    access                 = "Allow"
+    direction              = "Inbound"
+    source_address_prefix  = "*"
+    destination_port_range = "22"
+  }
+}
+
+resource "azurerm_storage_account" "weak_sa" {
+  name                      = "weaksa"
+  allow_blob_public_access  = true
+  enable_https_traffic_only = false
+  min_tls_version           = "TLS1_0"
+}
+
+resource "google_compute_firewall" "open_rdp" {
+  name          = "open-rdp"
+  source_ranges = ["0.0.0.0/0"]
+  allow {
+    protocol = "tcp"
+    ports    = ["3389"]
+  }
+}
+
+resource "google_storage_bucket_iam_member" "public_gcs" {
+  bucket = "my-gcs-bucket"
+  role   = "roles/storage.objectViewer"
+  member = "allUsers"
+}
+
+resource "aws_ebs_volume" "unenc_ebs" {
+  availability_zone = "us-east-1a"
+  size              = 40
+}
+
+resource "aws_cloudwatch_log_group" "unenc_lg" {
+  name = "/app/prod"
+}
+
+resource "aws_db_security_group" "open_db_sg" {
+  name = "open-db"
+  ingress {
+    cidr = "0.0.0.0/0"
+  }
+}
+"#;
+    let findings = scan("hcl", insecure_tf);
+    let ids = rule_ids(&findings);
+    for expected in [
+        "MAPLE-IAC-001",
+        "MAPLE-IAC-003",
+        "MAPLE-IAC-004",
+        "MAPLE-IAC-006",
+    ] {
+        assert!(
+            ids.contains(&expected),
+            "expected {expected} in multi-cloud Terraform findings, got: {findings:#?}"
+        );
+    }
+
+    // Hardened multi-cloud Terraform + IAM policy document with `condition` and `type = "Service"`
+    let hardened_tf = r#"
+module "secure_store" {
+  source    = "./modules/storage"
+  encrypted = true
+}
+
+resource "azurerm_network_security_group" "web_nsg" {
+  name = "web-nsg"
+  security_rule {
+    name                   = "allow-https"
+    access                 = "Allow"
+    direction              = "Inbound"
+    source_address_prefix  = "Internet"
+    destination_port_range = "443"
+  }
+}
+
+resource "azurerm_storage_account" "secure_sa" {
+  name                      = "securesa"
+  allow_blob_public_access  = false
+  enable_https_traffic_only = true
+  min_tls_version           = "TLS1_2"
+}
+
+resource "google_compute_firewall" "web_https" {
+  name          = "web-https"
+  source_ranges = ["0.0.0.0/0"]
+  allow {
+    protocol = "tcp"
+    ports    = ["443"]
+  }
+}
+
+resource "aws_ebs_volume" "enc_ebs" {
+  availability_zone = "us-east-1a"
+  size              = 40
+  encrypted         = true
+}
+
+resource "aws_cloudwatch_log_group" "enc_lg" {
+  name       = "/app/prod"
+  kms_key_id = aws_kms_key.main.arn
+}
+
+data "aws_iam_policy_document" "scoped_org_policy" {
+  statement {
+    effect    = "Allow"
+    actions   = ["s3:GetObject"]
+    resources = ["arn:aws:s3:::corp-bucket/*"]
+    principals {
+      type        = "AWS"
+      identifiers = ["*"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:PrincipalOrgID"
+      values   = ["o-1234567890"]
+    }
+  }
+  statement {
+    effect    = "Allow"
+    actions   = ["sts:AssumeRole"]
+    resources = ["*"]
+    principals {
+      type        = "Service"
+      identifiers = ["*"]
+    }
+  }
+}
+"#;
+    let clean = scan("hcl", hardened_tf);
+    assert!(
+        clean.is_empty(),
+        "expected ZERO findings on hardened multi-cloud Terraform & scoped IAM doc, got: {clean:#?}"
+    );
+}
+
+#[test]
+fn kubernetes_hostpath_capabilities_env_and_control_plane_flags() {
+    let insecure_k8s = r#"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kube-apiserver-risky
+spec:
+  hostIPC: true
+  shareProcessNamespace: true
+  volumes:
+    - name: dockersock
+      hostPath:
+        path: /var/run/docker.sock
+  containers:
+    - name: apiserver
+      image: k8s.gcr.io/kube-apiserver:v1.30
+      command:
+        - kube-apiserver
+        - --anonymous-auth=true
+        - --insecure-port=8080
+      env:
+        - name: DB_PASSWORD
+          value: SuperSecret12345
+      securityContext:
+        readOnlyRootFilesystem: false
+        runAsNonRoot: false
+        capabilities:
+          add:
+            - SYS_ADMIN
+            - NET_RAW
+"#;
+    let findings = scan("yaml", insecure_k8s);
+    let ids = rule_ids(&findings);
+    for expected in [
+        "MAPLE-IAC-002",
+        "MAPLE-IAC-005",
+        "MAPLE-IAC-006",
+        "MAPLE-IAC-007",
+    ] {
+        assert!(
+            ids.contains(&expected),
+            "expected {expected} in expanded K8s findings, got: {findings:#?}"
+        );
+    }
+
+    let hardened_k8s = r#"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kube-apiserver-safe
+spec:
+  hostIPC: false
+  shareProcessNamespace: false
+  volumes:
+    - name: app-logs
+      hostPath:
+        path: /var/log/app
+  containers:
+    - name: apiserver
+      image: k8s.gcr.io/kube-apiserver:v1.30
+      command:
+        - kube-apiserver
+        - --anonymous-auth=false
+        - --insecure-port=0
+      env:
+        - name: DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: db-creds
+              key: password
+      securityContext:
+        privileged: false
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        runAsNonRoot: true
+        runAsUser: 10001
+        capabilities:
+          drop:
+            - ALL
+"#;
+    let clean = scan("yaml", hardened_k8s);
+    assert!(
+        clean.is_empty(),
+        "expected ZERO findings on hardened K8s Pod, got: {clean:#?}"
+    );
+}
+
+#[test]
+fn cloudformation_rds_logs_kms_sqs_sns_and_s3_rules() {
+    let insecure_cfn = r#"{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Resources": {
+    "UnencDb": {
+      "Type": "AWS::RDS::DBInstance",
+      "Properties": {
+        "DBInstanceClass": "db.t3.medium",
+        "MasterUserPassword": "HardcodedDbPassword123!"
+      }
+    },
+    "PlainLogGroup": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": "/app/service"
+      }
+    },
+    "NoRotateKey": {
+      "Type": "AWS::KMS::Key",
+      "Properties": {
+        "EnableKeyRotation": false
+      }
+    },
+    "PlainQueue": {
+      "Type": "AWS::SQS::Queue",
+      "Properties": {
+        "QueueName": "jobs"
+      }
+    },
+    "PlainTopic": {
+      "Type": "AWS::SNS::Topic",
+      "Properties": {
+        "TopicName": "alerts"
+      }
+    },
+    "UnencBucket": {
+      "Type": "AWS::S3::Bucket",
+      "Properties": {
+        "BucketName": "raw-uploads"
+      }
+    }
+  }
+}"#;
+    let findings = scan("json", insecure_cfn);
+    let ids = rule_ids(&findings);
+    for expected in ["MAPLE-IAC-003", "MAPLE-IAC-007", "MAPLE-IAC-008"] {
+        assert!(
+            ids.contains(&expected),
+            "expected {expected} in expanded CloudFormation findings, got: {findings:#?}"
+        );
+    }
+
+    let hardened_cfn = r#"{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Resources": {
+    "EncDb": {
+      "Type": "AWS::RDS::DBInstance",
+      "Properties": {
+        "StorageEncrypted": true,
+        "PubliclyAccessible": false,
+        "MasterUserPassword": "{{resolve:secretsmanager:db-secret:SecretString:password}}"
+      }
+    },
+    "EncLogGroup": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": "/app/service",
+        "KmsKeyId": "arn:aws:kms:us-east-1:111122223333:key/abc"
+      }
+    },
+    "RotateKey": {
+      "Type": "AWS::KMS::Key",
+      "Properties": {
+        "EnableKeyRotation": true
+      }
+    },
+    "EncQueue": {
+      "Type": "AWS::SQS::Queue",
+      "Properties": {
+        "KmsMasterKeyId": "alias/aws/sqs"
+      }
+    },
+    "EncTopic": {
+      "Type": "AWS::SNS::Topic",
+      "Properties": {
+        "KmsMasterKeyId": "alias/aws/sns"
+      }
+    },
+    "EncBucket": {
+      "Type": "AWS::S3::Bucket",
+      "Properties": {
+        "BucketEncryption": {
+          "ServerSideEncryptionConfiguration": [
+            { "ServerSideEncryptionByDefault": { "SSEAlgorithm": "aws:kms" } }
+          ]
+        }
+      }
+    }
+  }
+}"#;
+    let clean = scan("json", hardened_cfn);
+    assert!(
+        clean.is_empty(),
+        "expected ZERO findings on hardened expanded CloudFormation JSON, got: {clean:#?}"
+    );
+}
+
+#[test]
+fn azure_arm_json_tp_and_hardened_tn() {
+    let insecure_arm = r#"{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "resources": [
+    {
+      "type": "Microsoft.Storage/storageAccounts",
+      "apiVersion": "2022-09-01",
+      "name": "insecurearmstorage",
+      "properties": {
+        "minimumTlsVersion": "TLS1_0",
+        "supportsHttpsTrafficOnly": false,
+        "allowBlobPublicAccess": true,
+        "publicNetworkAccess": "Enabled",
+        "encryption": {
+          "services": {
+            "blob": { "enabled": false }
+          }
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "apiVersion": "2022-07-01",
+      "name": "open-arm-nsg",
+      "properties": {
+        "securityRules": [
+          {
+            "name": "allow-ssh",
+            "properties": {
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "*",
+              "destinationPortRange": "22"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}"#;
+    let findings = scan("json", insecure_arm);
+    let ids = rule_ids(&findings);
+    for expected in [
+        "MAPLE-IAC-001",
+        "MAPLE-IAC-003",
+        "MAPLE-IAC-004",
+        "MAPLE-IAC-006",
+    ] {
+        assert!(
+            ids.contains(&expected),
+            "expected {expected} in Azure ARM JSON findings, got: {findings:#?}"
+        );
+    }
+
+    let hardened_arm = r#"{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "resources": [
+    {
+      "type": "Microsoft.Storage/storageAccounts",
+      "apiVersion": "2022-09-01",
+      "name": "securearmstorage",
+      "properties": {
+        "minimumTlsVersion": "TLS1_2",
+        "supportsHttpsTrafficOnly": true,
+        "allowBlobPublicAccess": false,
+        "publicNetworkAccess": "Disabled",
+        "encryption": {
+          "services": {
+            "blob": { "enabled": true }
+          }
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "apiVersion": "2022-07-01",
+      "name": "web-arm-nsg",
+      "properties": {
+        "securityRules": [
+          {
+            "name": "allow-https",
+            "properties": {
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "0.0.0.0/0",
+              "destinationPortRange": "443"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}"#;
+    let clean = scan("json", hardened_arm);
+    assert!(
+        clean.is_empty(),
+        "expected ZERO findings on hardened Azure ARM JSON, got: {clean:#?}"
+    );
+}
+
+#[test]
+fn docker_compose_yaml_tp_and_hardened_tn() {
+    let insecure_compose = r#"
+version: "3.8"
+services:
+  risky:
+    image: nginx:1.27
+    privileged: true
+    network_mode: host
+    pid: host
+    ipc: host
+    user: root
+    cap_add:
+      - SYS_ADMIN
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+"#;
+    let findings = scan("yaml", insecure_compose);
+    let iac_002_count = findings
+        .iter()
+        .filter(|f| f.rule_id == "MAPLE-IAC-002")
+        .count();
+    assert!(
+        iac_002_count >= 7,
+        "expected >= 7 MAPLE-IAC-002 findings for Docker Compose, got {iac_002_count}: {findings:#?}"
+    );
+
+    let hardened_compose = r#"
+version: "3.8"
+services:
+  web:
+    image: nginx:1.27
+    privileged: false
+    network_mode: bridge
+    user: "10001:10001"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+"#;
+    let clean = scan("yaml", hardened_compose);
+    assert!(
+        clean.is_empty(),
+        "expected ZERO findings on hardened Docker Compose YAML, got: {clean:#?}"
+    );
+}
+
+#[test]
+fn ansible_yaml_tasks_and_playbook_tp_and_hardened_tn() {
+    let insecure_tasks = r#"
+---
+- name: Download binary without TLS verification
+  ansible.builtin.get_url:
+    url: https://example.com/tool
+    dest: /tmp/tool
+    validate_certs: no
+
+- name: Create public S3 bucket
+  amazon.aws.s3_bucket:
+    name: public-assets
+    acl: public-read
+    public_access:
+      block_public_acls: false
+
+- name: Open SSH security group
+  amazon.aws.ec2_security_group:
+    name: open-ssh
+    rules:
+      - proto: tcp
+        from_port: 22
+        to_port: 22
+        cidr_ip: 0.0.0.0/0
+"#;
+    let findings = scan("yaml", insecure_tasks);
+    let ids = rule_ids(&findings);
+    for expected in ["MAPLE-IAC-001", "MAPLE-IAC-004", "MAPLE-IAC-009"] {
+        assert!(
+            ids.contains(&expected),
+            "expected {expected} in Ansible task findings, got: {findings:#?}"
+        );
+    }
+
+    let hardened_playbook = r#"
+---
+- name: Hardened infrastructure playbook
+  hosts: localhost
+  tasks:
+    - name: Download verified artifact
+      ansible.builtin.get_url:
+        url: https://example.com/tool
+        dest: /tmp/tool
+        validate_certs: yes
+
+    - name: Create private S3 bucket
+      amazon.aws.s3_bucket:
+        name: private-assets
+        acl: private
+        public_access:
+          block_public_acls: true
+          block_public_policy: true
+          ignore_public_acls: true
+          restrict_public_buckets: true
+
+    - name: Allow HTTPS web ingress
+      amazon.aws.ec2_security_group:
+        name: web-https
+        rules:
+          - proto: tcp
+            from_port: 443
+            to_port: 443
+            cidr_ip: 0.0.0.0/0
+"#;
+    let clean = scan("yaml", hardened_playbook);
+    assert!(
+        clean.is_empty(),
+        "expected ZERO findings on hardened Ansible playbook, got: {clean:#?}"
     );
 }
