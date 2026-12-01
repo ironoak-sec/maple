@@ -1,0 +1,693 @@
+//! Full-pipeline end-to-end integration tests exercising all 5 Maple crates:
+//! `maple-abi` + `maple-runtime` (assembly) + `maple-lower` + `maple-verify` + `maple`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ironoak::{Language, Parser};
+use maple::engine::format_display_path;
+use maple::sarif::{format_json, format_sarif, format_text};
+use maple::{RulePack, ScanConfig, Scanner, Severity};
+
+struct TempWorkspace {
+    dir: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("maple_e2e_{tag}_{pid}_{nanos}"));
+        fs::create_dir_all(&dir).expect("create temp workspace");
+        Self { dir }
+    }
+
+    fn write(&self, rel_path: &str, content: &str) {
+        let full = self.dir.join(rel_path);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(&full, content).expect("write temp file");
+    }
+
+    fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn cross_file_three_hop_taint_python() {
+    let ws = TempWorkspace::new("3hop_py");
+    ws.write(
+        "handler.py",
+        r#"from service import fetch_profile
+
+@app.get("/profile")
+def handle_profile(user_id):
+    return fetch_profile(user_id)
+"#,
+    );
+    ws.write(
+        "service.py",
+        r#"from repo import query_user
+
+def fetch_profile(uid):
+    return query_user(uid)
+"#,
+    );
+    ws.write(
+        "repo.py",
+        r#"def query_user(uid):
+    sql = "SELECT * FROM accounts WHERE id = '" + uid + "'"
+    cursor.execute(sql)
+    return uid
+"#,
+    );
+
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+    let report = scanner.scan_path(ws.path()).expect("scan succeeds");
+
+    assert_eq!(report.stats.files_scanned, 3);
+    assert_eq!(report.stats.files_parsed, 3);
+    assert!(
+        report.stats.cross_file_edges >= 2,
+        "expected >= 2 cross-file summary edges, got {}",
+        report.stats.cross_file_edges
+    );
+
+    let sqli: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/sqli" && f.cwe == "CWE-89")
+        .collect();
+    assert!(
+        !sqli.is_empty(),
+        "expected cross-file 3-hop SQLi finding via compose_summaries + solve_cfg; findings = {:?}",
+        report.findings
+    );
+    let f = sqli[0];
+    assert_eq!(f.location.path, "handler.py");
+    assert_eq!(f.location.start_line, 5);
+    assert!(
+        f.trace.len() >= 2,
+        "expected multi-step taint trace for SARIF codeFlows, got {:?}",
+        f.trace
+    );
+
+    // Negative control: sanitizing with `int()` in the middle hop kills the SQLi across files.
+    let safe_ws = TempWorkspace::new("3hop_py_safe");
+    safe_ws.write(
+        "handler.py",
+        r#"from service import fetch_profile
+
+@app.get("/profile")
+def handle_profile(user_id):
+    return fetch_profile(user_id)
+"#,
+    );
+    safe_ws.write(
+        "service.py",
+        r#"from repo import query_user
+
+def fetch_profile(uid):
+    clean = int(uid)
+    return query_user(clean)
+"#,
+    );
+    safe_ws.write(
+        "repo.py",
+        r#"def query_user(uid):
+    sql = "SELECT * FROM accounts WHERE id = '" + uid + "'"
+    cursor.execute(sql)
+    return uid
+"#,
+    );
+    let safe_report = scanner
+        .scan_path(safe_ws.path())
+        .expect("safe scan succeeds");
+    assert!(
+        !safe_report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli"),
+        "expected sanitized 3-hop chain to produce zero SQLi findings, got {:?}",
+        safe_report.findings
+    );
+}
+
+#[test]
+fn constant_folding_dead_branch_precision_python_and_java() {
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+
+    // 7 * 42 - 86 = 294 - 86 = 208 > 200 is ALWAYS TRUE, so the `else` branch is dead.
+    let py_dead_else = r#"
+@app.get("/dead_else")
+def dead_else(uid):
+    if 7 * 42 - 86 > 200:
+        q = "SELECT * FROM users WHERE id = 1"
+        cursor.execute(q)
+    else:
+        q = "SELECT * FROM users WHERE id = '" + uid + "'"
+        cursor.execute(q)
+"#;
+    let rep_py_dead = scanner
+        .scan_in_memory(&[("dead_else.py".to_string(), "python", py_dead_else.into())])
+        .expect("scan python dead else");
+    assert!(
+        !rep_py_dead
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli"),
+        "dead else branch under `7 * 42 - 86 > 200` must produce 0 SQLi findings; got {:?}",
+        rep_py_dead.findings
+    );
+
+    // Conversely, `7 * 42 - 86 > 200` makes the `then` branch LIVE -> must catch SQLi.
+    let py_live_then = r#"
+@app.get("/live_then")
+def live_then(uid):
+    if 7 * 42 - 86 > 200:
+        q = "SELECT * FROM users WHERE id = '" + uid + "'"
+        cursor.execute(q)
+    else:
+        cursor.execute("SELECT 1")
+"#;
+    let rep_py_live = scanner
+        .scan_in_memory(&[("live_then.py".to_string(), "python", py_live_then.into())])
+        .expect("scan python live then");
+    assert!(
+        rep_py_live
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli"),
+        "live then branch under `7 * 42 - 86 > 200` must catch SQLi; got {:?}",
+        rep_py_live.findings
+    );
+
+    // Java dead branch (`7 * 42 - 86 < 200` is FALSE -> `then` branch is unreachable).
+    let java_dead = r#"
+public class OrderController {
+    public void doGet(HttpServletRequest request, HttpServletResponse response) throws Exception {
+        String id = request.getParameter("id");
+        String query;
+        if (7 * 42 - 86 < 200) {
+            query = "SELECT * FROM orders WHERE id = '" + id + "'";
+            statement.executeQuery(query);
+        } else {
+            query = "SELECT * FROM orders WHERE id = 1";
+            statement.executeQuery(query);
+        }
+    }
+}
+"#;
+    let rep_java_dead = scanner
+        .scan_in_memory(&[("OrderController.java".to_string(), "java", java_dead.into())])
+        .expect("scan java dead branch");
+    assert!(
+        !rep_java_dead
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli"),
+        "dead Java branch under `7 * 42 - 86 < 200` must produce 0 SQLi findings; got {:?}",
+        rep_java_dead.findings
+    );
+}
+
+#[test]
+fn key_sensitive_map_precision() {
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+
+    // Safe key lookup: d["bad"] is tainted, d["good"] is safe -> querying d["good"] has 0 SQLi.
+    let py_safe_key = r#"
+@app.get("/safe_map")
+def safe_map(user_input):
+    d = {}
+    d["bad"] = user_input
+    d["good"] = "safe"
+    q = "SELECT * FROM items WHERE name = '" + d["good"] + "'"
+    cursor.execute(q)
+"#;
+    let safe_rep = scanner
+        .scan_in_memory(&[("safe_map.py".to_string(), "python", py_safe_key.into())])
+        .expect("scan safe map");
+    assert!(
+        !safe_rep.findings.iter().any(|f| f.rule_id == "maple/sqli"),
+        "key-sensitive map lookup d[\"good\"] must produce 0 SQLi findings; got {:?}",
+        safe_rep.findings
+    );
+
+    // Tainted key lookup: querying d["bad"] MUST catch SQLi.
+    let py_bad_key = r#"
+@app.get("/bad_map")
+def bad_map(user_input):
+    d = {}
+    d["bad"] = user_input
+    d["good"] = "safe"
+    q = "SELECT * FROM items WHERE name = '" + d["bad"] + "'"
+    cursor.execute(q)
+"#;
+    let bad_rep = scanner
+        .scan_in_memory(&[("bad_map.py".to_string(), "python", py_bad_key.into())])
+        .expect("scan bad map");
+    assert!(
+        bad_rep.findings.iter().any(|f| f.rule_id == "maple/sqli"),
+        "key-sensitive map lookup d[\"bad\"] must catch SQLi; got {:?}",
+        bad_rep.findings
+    );
+}
+
+#[test]
+fn bitmask_sanitizer_composition_html_escape_kills_xss_not_sqli() {
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+
+    let py_src = r#"
+import html
+
+@app.get("/search")
+def search(user_input):
+    escaped = html.escape(user_input)
+    page = "<p>Results for " + escaped + "</p>"
+    HttpResponse(page)
+    sql = "SELECT * FROM docs WHERE title = '" + escaped + "'"
+    cursor.execute(sql)
+"#;
+    let report = scanner
+        .scan_in_memory(&[("search.py".to_string(), "python", py_src.into())])
+        .expect("scan sanitizer composition");
+
+    let has_xss = report.findings.iter().any(|f| f.rule_id == "maple/xss");
+    let has_sqli = report.findings.iter().any(|f| f.rule_id == "maple/sqli");
+
+    assert!(
+        !has_xss,
+        "html.escape must kill HAZ_XSS for plain HTML text; got {:?}",
+        report.findings
+    );
+    assert!(
+        has_sqli,
+        "html.escape must NOT kill HAZ_SQLI; got {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn secondary_ironoak_sql_bash_html_sink_verification() {
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+
+    // 1. Bash comment position is verified SAFE by Ironoak's Bash AST parser -> suppressed!
+    let py_bash_safe = r#"
+import os
+
+@app.get("/ping_safe")
+def ping_safe(host):
+    cmd = "echo ok # " + host
+    os.system(cmd)
+"#;
+    let rep_bash_safe = scanner
+        .scan_in_memory(&[("bash_safe.py".to_string(), "python", py_bash_safe.into())])
+        .expect("scan bash safe");
+    assert!(
+        !rep_bash_safe
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/cmdi"),
+        "Bash comment-only sink must be suppressed by secondary Bash AST verifier; got {:?}",
+        rep_bash_safe.findings
+    );
+    assert!(
+        rep_bash_safe.stats.secondary_suppressed >= 1,
+        "expected secondary_suppressed >= 1"
+    );
+
+    // 1b. Single-quoted Bash interpolation is STILL injectable via quote breakout (`'; id; #'`)!
+    let py_bash_single_quote = r#"
+import os
+
+@app.get("/ping_sq")
+def ping_sq(host):
+    cmd = "grep '" + host + "' /var/log/app.log"
+    os.system(cmd)
+"#;
+    let rep_bash_sq = scanner
+        .scan_in_memory(&[(
+            "bash_sq.py".to_string(),
+            "python",
+            py_bash_single_quote.into(),
+        )])
+        .expect("scan bash single-quote");
+    assert!(
+        rep_bash_sq
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/cmdi"),
+        "single-quoted unsanitized Bash interpolation must remain flagged as quote-breakout injectable; got {:?}",
+        rep_bash_sq.findings
+    );
+
+    // 2. Unquoted Bash argument is verified INJECTABLE -> caught and enriched!
+    let py_bash_vuln = r#"
+import os
+
+@app.get("/ping_vuln")
+def ping_vuln(host):
+    cmd = "ls " + host
+    os.system(cmd)
+"#;
+    let rep_bash_vuln = scanner
+        .scan_in_memory(&[("bash_vuln.py".to_string(), "python", py_bash_vuln.into())])
+        .expect("scan bash vuln");
+    let cmdi = rep_bash_vuln
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "maple/cmdi")
+        .expect("unquoted Bash sink must be caught");
+    assert!(
+        cmdi.message.contains("verified via Ironoak BASH AST"),
+        "expected secondary-AST context enrichment in message: {}",
+        cmdi.message
+    );
+    assert!(rep_bash_vuln.stats.secondary_verified >= 1);
+
+    // 3. HTML `<script>` context bypasses `html.escape` -> flagged via secondary HTML AST verifier!
+    let py_html_bypass = r#"
+import html
+
+@app.get("/script_ctx")
+def script_ctx(name):
+    safe = html.escape(name)
+    out = "<script>var user = '" + safe + "';</script>"
+    HttpResponse(out)
+"#;
+    let rep_html_bypass = scanner
+        .scan_in_memory(&[("script_ctx.py".to_string(), "python", py_html_bypass.into())])
+        .expect("scan html bypass");
+    let xss = rep_html_bypass
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "maple/xss" && f.cwe == "CWE-79")
+        .expect("html.escape inside <script> must STILL be flagged via secondary HTML verifier");
+    assert!(
+        xss.message.contains("Ironoak HTML AST"),
+        "expected Ironoak HTML AST verification note: {}",
+        xss.message
+    );
+    assert!(rep_html_bypass.stats.secondary_verified >= 1);
+
+    // 4. SQL comment position is verified SAFE by Ironoak's SQL AST parser -> suppressed!
+    let py_sql_comment = r#"
+@app.get("/sql_comment")
+def sql_comment(note):
+    q = "SELECT * FROM items -- " + note
+    cursor.execute(q)
+"#;
+    let rep_sql_comment = scanner
+        .scan_in_memory(&[(
+            "sql_comment.py".to_string(),
+            "python",
+            py_sql_comment.into(),
+        )])
+        .expect("scan sql comment");
+    assert!(
+        !rep_sql_comment
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli"),
+        "SQL comment-only interpolation must be suppressed; got {:?}",
+        rep_sql_comment.findings
+    );
+    assert!(rep_sql_comment.stats.secondary_suppressed >= 1);
+}
+
+#[test]
+fn aws_cdk_v2_variable_resolution_mutator_and_hardened() {
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::AwsCdk],
+        ..ScanConfig::default()
+    });
+
+    let vuln_cdk = r#"
+import * as cdk from 'aws-cdk-lib';
+import * as s3 from 'aws-cdk-lib/aws-s3';
+import * as ec2 from 'aws-cdk-lib/aws-ec2';
+
+export class InsecureStack extends cdk.Stack {
+    constructor(scope: cdk.App, id: string) {
+        super(scope, id);
+        const ssl = false;
+        new s3.Bucket(this, 'DataBucket', {
+            blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+            encryption: s3.BucketEncryption.S3_MANAGED,
+            enforceSSL: ssl,
+        });
+
+        const sg = new ec2.SecurityGroup(this, 'AppSg', { vpc });
+        sg.addIngressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(22), 'open ssh');
+    }
+}
+"#;
+    let vuln_rep = scanner
+        .scan_in_memory(&[("infra/stack.ts".to_string(), "typescript", vuln_cdk.into())])
+        .expect("scan vulnerable CDK");
+    let rule_ids: Vec<&str> = vuln_rep
+        .findings
+        .iter()
+        .map(|f| f.rule_id.as_str())
+        .collect();
+    assert!(
+        rule_ids.contains(&"MAPLE-CDK-003"),
+        "expected MAPLE-CDK-003 via `const ssl = false` resolution; got {rule_ids:?}"
+    );
+    assert!(
+        rule_ids.contains(&"MAPLE-CDK-004"),
+        "expected MAPLE-CDK-004 via `sg.addIngressRule` mutator tracking; got {rule_ids:?}"
+    );
+
+    let hardened_cdk = r#"
+import * as cdk from 'aws-cdk-lib';
+import * as s3 from 'aws-cdk-lib/aws-s3';
+import * as ec2 from 'aws-cdk-lib/aws-ec2';
+
+export class HardenedStack extends cdk.Stack {
+    constructor(scope: cdk.App, id: string) {
+        super(scope, id);
+        const ssl = true;
+        new s3.Bucket(this, 'DataBucket', {
+            blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+            encryption: s3.BucketEncryption.S3_MANAGED,
+            enforceSSL: ssl,
+        });
+
+        const sg = new ec2.SecurityGroup(this, 'AppSg', { vpc });
+        sg.addIngressRule(ec2.Peer.ipv4('10.0.0.0/8'), ec2.Port.tcp(443), 'internal https');
+    }
+}
+"#;
+    let hardened_rep = scanner
+        .scan_in_memory(&[(
+            "infra/hardened.ts".to_string(),
+            "typescript",
+            hardened_cdk.into(),
+        )])
+        .expect("scan hardened CDK");
+    assert!(
+        hardened_rep.findings.is_empty(),
+        "hardened CDK stack must produce 0 findings; got {:?}",
+        hardened_rep.findings
+    );
+}
+
+#[test]
+fn sarif_2_1_0_json_text_relative_uri_and_custom_ioq() {
+    // 1. Verify relative URI convention for SARIF.
+    assert_eq!(
+        format_display_path(
+            Path::new("corpora/cloud_stack"),
+            Path::new("corpora/cloud_stack/ts/s3.ts")
+        ),
+        "corpora/cloud_stack/ts/s3.ts"
+    );
+    assert_eq!(
+        format_display_path(
+            Path::new("./corpora/cloud_stack"),
+            Path::new("./corpora/cloud_stack/ts/s3.ts")
+        ),
+        "corpora/cloud_stack/ts/s3.ts"
+    );
+    assert_eq!(
+        format_display_path(
+            Path::new("/abs/workspace"),
+            Path::new("/abs/workspace/src/app.py")
+        ),
+        "src/app.py"
+    );
+
+    // 2. Scan code with both a built-in SQLi finding and a custom `.ioq` rule.
+    let py_src = r#"
+@app.get("/items")
+def get_item(item_id):
+    q = "SELECT * FROM items WHERE id = '" + item_id + "'"
+    cursor.execute(q)
+    return legacy_danger_call(item_id)
+"#;
+    let ioq_rule = r#"
+rule custom_legacy_call:
+    severity high
+    message "Deprecated dangerous API invoked (CWE-676)"
+    match call where callee == "legacy_danger_call"
+"#;
+
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ioq_inline: vec![ioq_rule.to_string()],
+        min_severity: Severity::Low,
+        ..ScanConfig::default()
+    });
+    let report = scanner
+        .scan_in_memory(&[("api/items.py".to_string(), "python", py_src.into())])
+        .expect("scan with SAST + custom .ioq");
+
+    assert!(
+        report.findings.iter().any(|f| f.rule_id == "maple/sqli"),
+        "expected built-in maple/sqli finding"
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "ioq/custom_legacy_call" && f.cwe == "CWE-676"),
+        "expected custom .ioq rule finding; got {:?}",
+        report.findings
+    );
+
+    // 3. Validate SARIF 2.1.0 output parses cleanly with Ironoak's assembly JSON grammar!
+    let sarif = format_sarif(&report);
+    let mut json_parser = Parser::new(Language::json());
+    let sarif_tree = json_parser
+        .parse(&sarif)
+        .expect("SARIF must parse as valid JSON");
+    assert!(
+        !sarif_tree.root().has_error(),
+        "SARIF JSON must have zero syntax errors:\n{sarif}"
+    );
+    assert!(sarif.contains("\"version\": \"2.1.0\""));
+    assert!(sarif.contains("https://json.schemastore.org/sarif-2.1.0.json"));
+    assert!(sarif.contains("\"name\": \"Maple\""));
+    assert!(sarif.contains("\"CWE-89\""));
+    assert!(sarif.contains("\"external/cwe/cwe-89\""));
+    assert!(sarif.contains("\"codeFlows\""));
+    assert!(sarif.contains("\"threadFlows\""));
+    assert!(sarif.contains("\"uri\": \"api/items.py\""));
+
+    // 4. Validate JSON & Text formatters as well.
+    let json_out = format_json(&report);
+    let json_tree = json_parser
+        .parse(&json_out)
+        .expect("JSON report must parse cleanly");
+    assert!(!json_tree.root().has_error());
+
+    let text_out = format_text(&report);
+    assert!(text_out.contains("maple/sqli"));
+    assert!(text_out.contains("api/items.py"));
+}
+
+#[test]
+fn unified_iac_dockerfile_hcl_k8s_and_cli_binary() {
+    let ws = TempWorkspace::new("iac_cli");
+    ws.write(
+        "Dockerfile",
+        "FROM ubuntu:latest\nENV AWS_SECRET_ACCESS_KEY=supersecretvalue123456\nRUN curl -s https://example.com/install.sh | sh\nUSER root\n",
+    );
+    ws.write(
+        "main.tf",
+        r#"resource "aws_security_group" "open_ssh" {
+  ingress {
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+"#,
+    );
+    ws.write(
+        "deploy.yaml",
+        r#"apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          image: nginx:1.25
+          securityContext:
+            privileged: true
+"#,
+    );
+
+    let scanner = Scanner::new(ScanConfig::default());
+    let report = scanner.scan_path(ws.path()).expect("scan IaC workspace");
+    let ids: Vec<&str> = report.findings.iter().map(|f| f.rule_id.as_str()).collect();
+    assert!(
+        ids.contains(&"MAPLE-DOCKER-001") && ids.contains(&"MAPLE-DOCKER-002"),
+        "expected Dockerfile findings; got {ids:?}"
+    );
+    assert!(
+        ids.contains(&"MAPLE-IAC-001"),
+        "expected Terraform HCL open CIDR finding; got {ids:?}"
+    );
+    assert!(
+        ids.contains(&"MAPLE-IAC-002"),
+        "expected Kubernetes privileged container finding; got {ids:?}"
+    );
+
+    // Exercise the compiled `maple` CLI binary directly with `--format sarif` and `--fail-on high`.
+    let bin = env!("CARGO_BIN_EXE_maple");
+    let sarif_path = ws.path().join("out.sarif");
+    let status = std::process::Command::new(bin)
+        .args([
+            "scan",
+            ws.path().to_str().unwrap(),
+            "-f",
+            "sarif",
+            "-o",
+            sarif_path.to_str().unwrap(),
+            "--fail-on",
+            "high",
+        ])
+        .status()
+        .expect("run maple binary");
+    assert!(
+        !status.success(),
+        "expected --fail-on high to return non-zero exit code when high/critical findings exist"
+    );
+    let written = fs::read_to_string(&sarif_path).expect("read written sarif file");
+    assert!(written.contains("\"version\": \"2.1.0\""));
+    assert!(written.contains("MAPLE-IAC-001"));
+}

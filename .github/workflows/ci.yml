@@ -5,15 +5,23 @@ on:
     branches: [main]
     paths-ignore:
       - "**/*.md"
+      - "docs/**"
   pull_request:
     paths-ignore:
       - "**/*.md"
+      - "docs/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   fmt-and-clippy:
+    name: fmt & clippy
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -21,19 +29,52 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: lint
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
+      - run: clang --version
       - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --workspace --profile ci --all-targets -- -D warnings
 
   test:
+    name: test (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-14]
+        include:
+          - name: Linux x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - name: Linux arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - name: macOS arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+          - name: macOS x86_64 (Rosetta)
+            os: macos-14
+            target: x86_64-apple-darwin
+          - name: Windows x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --profile ci
-      - run: cargo run --profile ci -- version
-      - run: cargo run --profile ci -- rules
+        with:
+          key: test-${{ matrix.target }}
+      - name: Install Clang on Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
+      - name: Verify Clang assembler toolchain
+        run: clang --version
+      - name: Run full workspace test suite
+        run: cargo test --workspace --profile ci --target ${{ matrix.target }}
+      - name: Smoke-test Maple CLI
+        run: |
+          cargo run --profile ci --target ${{ matrix.target }} -- version
+          cargo run --profile ci --target ${{ matrix.target }} -- rules

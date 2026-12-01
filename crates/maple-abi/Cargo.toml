@@ -1,0 +1,7 @@
+[package]
+name = "maple-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency no_std C-ABI descriptors for Maple's hand-written assembly SAST runtime"

@@ -1,16 +1,28 @@
-[package]
-name = "maple"
-version = "0.1.0"
+[workspace]
+members = [
+    "crates/maple-abi",
+    "crates/maple-runtime",
+    "crates/maple-lower",
+    "crates/maple-verify",
+    "crates/maple",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.2.0"
 edition = "2024"
-description = "Zero-dependency polyglot SAST engine powered by Ironoak"
 license = "MIT"
 repository = "https://github.com/ironoak-sec/maple"
-keywords = ["sast", "security", "sarif", "static-analysis", "ironoak"]
+keywords = ["sast", "security", "assembly", "sarif", "ironoak"]
 categories = ["command-line-utilities", "development-tools"]
 
-[dependencies]
+[workspace.dependencies]
 ironoak = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "1f48825c5910594bfb12f7b75097f315e7a35ade" }
 ironoak-ir = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "1f48825c5910594bfb12f7b75097f315e7a35ade" }
+maple-abi = { version = "0.2.0", path = "crates/maple-abi" }
+maple-runtime = { version = "0.2.0", path = "crates/maple-runtime" }
+maple-lower = { version = "0.2.0", path = "crates/maple-lower" }
+maple-verify = { version = "0.2.0", path = "crates/maple-verify" }
 
 [profile.dev.build-override]
 opt-level = 3

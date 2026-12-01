@@ -1,0 +1,10 @@
+[package]
+name = "maple-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hand-written AArch64 and x86_64 assembly SAST kernels with safe Rust FFI and differential oracle verification"
+
+[dependencies]
+maple-abi.workspace = true

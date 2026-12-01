@@ -1,0 +1,1856 @@
+/* Maple hand-written x86_64 SSE2 assembly runtime (macOS Mach-O, Linux ELF, Windows COFF).
+ * Zero heap allocations, zero libc calls, strict bounds checking on all buffers.
+ * Baseline x86-64 SSE2 only; uses only xmm0..xmm4 (volatile on SysV and Win64,
+ * automatically preserving Win64 callee-saved xmm6..xmm15). */
+
+.intel_syntax noprefix
+
+#ifdef __APPLE__
+#define ENTRY(name) _##name
+#else
+#define ENTRY(name) name
+#endif
+
+/* Status codes */
+#define MAPLE_OK           0
+#define MAPLE_ERR_BAD_ABI -1
+#define MAPLE_ERR_NULL_PTR -2
+#define MAPLE_ERR_HIT_CAP -3
+#define MAPLE_ERR_LINE_CAP -4
+#define MAPLE_ERR_BAD_CFG -5
+
+#define MAPLE_ABI_VERSION  1
+#define MAPLE_NO_BLOCK     0xFFFFFFFF
+#define MAPLE_NO_ORIGIN    0xFFFFFFFF
+
+/* Const tags */
+#define CONST_INT          1
+#define CONST_STR          2
+
+/* MapleSolveCtx offsets */
+#define CTX_ABI_VERSION    0
+#define CTX_NUM_BLOCKS     4
+#define CTX_NUM_VARS       8
+#define CTX_NUM_INSTS      12
+#define CTX_BLOCKS         16
+#define CTX_INSTS          24
+#define CTX_SUMMARIES      32
+#define CTX_NUM_SUMMARIES  40
+#define CTX_MAX_ITERS      44
+#define CTX_IN_STATES      48
+#define CTX_OUT_STATES     56
+#define CTX_ORIGINS        64
+#define CTX_BLOCK_REACH    72
+#define CTX_KEY_TABLE      80
+#define CTX_KEY_CAP        88
+#define CTX_HIT_CAP        92
+#define CTX_HITS           96
+#define CTX_HIT_COUNT      104
+#define CTX_ITERS_RUN      108
+#define CTX_OUT_SUMMARY    112
+
+/* Stack frame offsets for maple_solve_cfg (relative to rbp) */
+#define F_MAX_ITERS        -48
+#define F_ITERS_RUN        -56
+#define F_BLOCK_STRIDE     -64
+#define F_CUR_BLOCK_PTR    -72
+#define F_CUR_OUT_B        -80
+#define F_NUM_BLOCKS       -88
+#define F_NUM_VARS         -96
+#define F_NUM_INSTS        -104
+#define F_CHANGED          -108
+#define F_FINAL_PASS       -112
+#define F_BLOCK_IDX        -116
+#define F_BRANCH_MODE      -120
+#define F_INST_END         -124
+#define F_INST_IDX         -128
+#define F_ARG_ORIGINS      -160     /* 8 * 4  = 32B  [-160..-129] */
+#define F_ARG_SLOTS        -288     /* 8 * 16 = 128B [-288..-161] (16B aligned) */
+#define F_FRAME_SUB        264      /* rbp - 40 - 264 = rbp - 304 (16B aligned) */
+
+.text
+
+/* ============================================================================
+ * 1. int32_t maple_index_lines(
+ *        const uint8_t* src,       // rdi
+ *        size_t         len,       // rsi
+ *        uint32_t*      out_off,   // rdx
+ *        size_t         cap,       // rcx
+ *        size_t*        out_count  // r8
+ *    );
+ * ============================================================================ */
+.p2align 4
+.globl ENTRY(maple_index_lines)
+ENTRY(maple_index_lines):
+#ifdef _WIN32
+    push rdi
+    push rsi
+    sub rsp, 8
+    mov rdi, rcx
+    mov rsi, rdx
+    mov rdx, r8
+    mov rcx, r9
+    mov r8, [rsp + 64]
+    call .Lsysv_index_lines
+    add rsp, 8
+    pop rsi
+    pop rdi
+    ret
+.Lsysv_index_lines:
+#endif
+    test r8, r8
+    jz .Lil_null
+    test rsi, rsi
+    jz .Lil_src_ok
+    test rdi, rdi
+    jz .Lil_null
+.Lil_src_ok:
+    test rcx, rcx
+    jz .Lil_cap_err
+    test rdx, rdx
+    jz .Lil_null
+
+    push rbx
+    push r12
+
+    /* Always emit line 1 offset 0 first */
+    mov dword ptr [rdx], 0
+    mov r9, 1                       /* count = 1 */
+    xor r10d, r10d                  /* pos = 0 */
+
+    cmp rsi, 16
+    jb .Lil_tail
+
+    /* SSE2 splat of 0x0A into xmm0 */
+    mov eax, 0x0A0A0A0A
+    movd xmm0, eax
+    pshufd xmm0, xmm0, 0
+    lea r11, [rsi - 16]             /* vec_last = len - 16 */
+
+.Lil_vec:
+    movdqu xmm1, [rdi + r10]
+    pcmpeqb xmm1, xmm0
+    pmovmskb eax, xmm1
+    test eax, eax
+    jz .Lil_vec_next
+
+.Lil_vec_bits:
+    cmp r9, rcx
+    jae .Lil_cap_err_pop
+    bsf ebx, eax
+    lea r12, [r10 + rbx + 1]
+    mov [rdx + r9*4], r12d
+    inc r9
+    lea ebx, [eax - 1]
+    and eax, ebx
+    jnz .Lil_vec_bits
+
+.Lil_vec_next:
+    add r10, 16
+    cmp r10, r11
+    jbe .Lil_vec
+
+.Lil_tail:
+    cmp r10, rsi
+    jae .Lil_done
+.Lil_tail_loop:
+    cmp byte ptr [rdi + r10], 0x0A
+    jne .Lil_tail_next
+    cmp r9, rcx
+    jae .Lil_cap_err_pop
+    lea r12, [r10 + 1]
+    mov [rdx + r9*4], r12d
+    inc r9
+.Lil_tail_next:
+    inc r10
+    cmp r10, rsi
+    jb .Lil_tail_loop
+
+.Lil_done:
+    mov [r8], r9
+    xor eax, eax
+    pop r12
+    pop rbx
+    ret
+
+.Lil_cap_err_pop:
+    pop r12
+    pop rbx
+.Lil_cap_err:
+    mov eax, MAPLE_ERR_LINE_CAP
+    ret
+
+.Lil_null:
+    mov eax, MAPLE_ERR_NULL_PTR
+    ret
+
+
+/* ============================================================================
+ * 2. int32_t maple_scan_bytes(
+ *        const uint8_t*     src,         // rdi
+ *        size_t             len,         // rsi
+ *        const MapleNeedle* needles,     // rdx
+ *        size_t             num_needles, // rcx
+ *        uint64_t*          out_mask     // r8
+ *    );
+ * ============================================================================ */
+.p2align 4
+.globl ENTRY(maple_scan_bytes)
+ENTRY(maple_scan_bytes):
+#ifdef _WIN32
+    push rdi
+    push rsi
+    sub rsp, 8
+    mov rdi, rcx
+    mov rsi, rdx
+    mov rdx, r8
+    mov rcx, r9
+    mov r8, [rsp + 64]
+    call .Lsysv_scan_bytes
+    add rsp, 8
+    pop rsi
+    pop rdi
+    ret
+.Lsysv_scan_bytes:
+#endif
+    test r8, r8
+    jz .Lsb_null
+    test rsi, rsi
+    jz .Lsb_src_ok
+    test rdi, rdi
+    jz .Lsb_null
+.Lsb_src_ok:
+    test rcx, rcx
+    jz .Lsb_zero_done
+    test rdx, rdx
+    jz .Lsb_null
+
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 56                     /* 40 + 56 = 96B (16B aligned) */
+
+    /* Locals:
+     * [rbp - 48]: needles
+     * [rbp - 56]: num_needles
+     * [rbp - 64]: needle_idx
+     * [rbp - 72]: out_mask_ptr
+     * [rbp - 80]: vec_last
+     * [rbp - 84]: b0_a (u32)
+     * [rbp - 88]: b0_b (u32)
+     */
+    mov [rbp - 48], rdx
+    mov [rbp - 56], rcx
+    mov qword ptr [rbp - 64], 0
+    mov [rbp - 72], r8
+
+    xor r12d, r12d                  /* out_mask accum */
+
+.Lsb_needle_loop:
+    mov rax, [rbp - 64]
+    cmp rax, [rbp - 56]
+    jae .Lsb_finish
+
+    shl rax, 4
+    add rax, [rbp - 48]
+    mov r13, rax                    /* needle_ptr */
+
+    movzx r14d, byte ptr [r13 + 8]  /* nlen */
+    test r14d, r14d
+    jz .Lsb_next_needle
+    cmp r14d, 8
+    ja .Lsb_next_needle
+
+    movzx ecx, byte ptr [r13 + 9]   /* bit_index */
+    cmp ecx, 64
+    jae .Lsb_next_needle
+
+    mov r9, 1
+    shl r9, cl                      /* bit_mask = 1u64 << bit_index */
+    test r12, r9
+    jnz .Lsb_next_needle
+
+    cmp rsi, r14                    /* len < nlen? */
+    jb .Lsb_next_needle
+
+    movzx r8d, word ptr [r13 + 10]  /* flags */
+    and r8d, 1                      /* ci = flags & 1 */
+
+    mov r15, rsi
+    sub r15, r14
+    inc r15                         /* limit = len - nlen + 1 */
+
+    movzx eax, byte ptr [r13]       /* b0 */
+    mov edx, eax                    /* b0_a */
+    mov ecx, eax                    /* b0_b */
+    test r8d, r8d
+    jz .Lsb_b0_ready
+    mov r10d, eax
+    or r10d, 0x20
+    lea r11d, [r10d - 0x61]
+    cmp r11d, 25
+    ja .Lsb_b0_ready
+    mov edx, r10d                   /* lowercase */
+    mov ecx, r10d
+    xor ecx, 0x20                   /* uppercase */
+
+.Lsb_b0_ready:
+    mov [rbp - 84], edx
+    mov [rbp - 88], ecx
+
+    /* Splat b0_a -> xmm0, b0_b -> xmm1 (baseline SSE2) */
+    imul edx, edx, 0x01010101
+    movd xmm0, edx
+    pshufd xmm0, xmm0, 0
+    imul ecx, ecx, 0x01010101
+    movd xmm1, ecx
+    pshufd xmm1, xmm1, 0
+
+    xor ebx, ebx                    /* pos = 0 */
+    cmp r15, 16
+    jb .Lsb_tail
+    lea rax, [r15 - 16]
+    mov [rbp - 80], rax             /* vec_last = limit - 16 */
+
+.Lsb_vec:
+    movdqu xmm2, [rdi + rbx]
+    movdqa xmm3, xmm2
+    pcmpeqb xmm2, xmm0
+    pcmpeqb xmm3, xmm1
+    por xmm2, xmm3
+    pmovmskb eax, xmm2
+    test eax, eax
+    jz .Lsb_vec_next
+
+.Lsb_vec_cand:
+    bsf ecx, eax
+    lea r10, [rbx + rcx]            /* cand = pos + k */
+    mov r11, 1                      /* j = 1 */
+    cmp r11, r14
+    jae .Lsb_matched
+    test r8d, r8d
+    jnz .Lsb_vec_ci_cmp
+
+.Lsb_vec_cs_cmp:
+    lea rdx, [r10 + r11]
+    movzx ecx, byte ptr [rdi + rdx]
+    cmp cl, byte ptr [r13 + r11]
+    jne .Lsb_vec_cand_next
+    inc r11
+    cmp r11, r14
+    jb .Lsb_vec_cs_cmp
+    jmp .Lsb_matched
+
+.Lsb_vec_ci_cmp:
+    lea rdx, [r10 + r11]
+    movzx ecx, byte ptr [rdi + rdx]
+    lea edx, [ecx - 0x41]
+    cmp edx, 25
+    ja .Lsb_vci_1
+    or ecx, 0x20
+.Lsb_vci_1:
+    movzx edx, byte ptr [r13 + r11]
+    push rax
+    lea eax, [edx - 0x41]
+    cmp eax, 25
+    ja .Lsb_vci_2
+    or edx, 0x20
+.Lsb_vci_2:
+    pop rax
+    cmp ecx, edx
+    jne .Lsb_vec_cand_next
+    inc r11
+    cmp r11, r14
+    jb .Lsb_vec_ci_cmp
+    jmp .Lsb_matched
+
+.Lsb_vec_cand_next:
+    lea ecx, [eax - 1]
+    and eax, ecx
+    jnz .Lsb_vec_cand
+
+.Lsb_vec_next:
+    add rbx, 16
+    cmp rbx, [rbp - 80]
+    jbe .Lsb_vec
+
+.Lsb_tail:
+    cmp rbx, r15
+    jae .Lsb_next_needle
+.Lsb_tail_loop:
+    movzx eax, byte ptr [rdi + rbx]
+    cmp eax, [rbp - 84]
+    je .Lsb_tail_check
+    cmp eax, [rbp - 88]
+    jne .Lsb_tail_next
+.Lsb_tail_check:
+    mov r11, 1
+    cmp r11, r14
+    jae .Lsb_matched
+    test r8d, r8d
+    jnz .Lsb_tail_ci_cmp
+.Lsb_tail_cs_cmp:
+    lea rdx, [rbx + r11]
+    movzx ecx, byte ptr [rdi + rdx]
+    cmp cl, byte ptr [r13 + r11]
+    jne .Lsb_tail_next
+    inc r11
+    cmp r11, r14
+    jb .Lsb_tail_cs_cmp
+    jmp .Lsb_matched
+.Lsb_tail_ci_cmp:
+    lea rdx, [rbx + r11]
+    movzx ecx, byte ptr [rdi + rdx]
+    lea eax, [ecx - 0x41]
+    cmp eax, 25
+    ja .Lsb_tci_1
+    or ecx, 0x20
+.Lsb_tci_1:
+    movzx edx, byte ptr [r13 + r11]
+    lea eax, [edx - 0x41]
+    cmp eax, 25
+    ja .Lsb_tci_2
+    or edx, 0x20
+.Lsb_tci_2:
+    cmp ecx, edx
+    jne .Lsb_tail_next
+    inc r11
+    cmp r11, r14
+    jb .Lsb_tail_ci_cmp
+    jmp .Lsb_matched
+
+.Lsb_tail_next:
+    inc rbx
+    cmp rbx, r15
+    jb .Lsb_tail_loop
+    jmp .Lsb_next_needle
+
+.Lsb_matched:
+    or r12, r9
+
+.Lsb_next_needle:
+    inc qword ptr [rbp - 64]
+    jmp .Lsb_needle_loop
+
+.Lsb_finish:
+    mov r8, [rbp - 72]
+    mov [r8], r12
+    xor eax, eax
+    add rsp, 56
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+.Lsb_zero_done:
+    mov qword ptr [r8], 0
+    xor eax, eax
+    ret
+
+.Lsb_null:
+    mov eax, MAPLE_ERR_NULL_PTR
+    ret
+
+
+/* ============================================================================
+ * 3. int32_t maple_compose_summaries(
+ *        const MapleSummaryEdge* edges,     // rdi
+ *        uint32_t                num_edges, // esi
+ *        MapleFuncSummary*       summaries, // rdx
+ *        uint32_t                num_funcs  // ecx
+ *    );
+ * ============================================================================ */
+.p2align 4
+.globl ENTRY(maple_compose_summaries)
+ENTRY(maple_compose_summaries):
+#ifdef _WIN32
+    push rdi
+    push rsi
+    sub rsp, 8
+    mov rdi, rcx
+    mov esi, edx
+    mov rdx, r8
+    mov ecx, r9d
+    call .Lsysv_compose_summaries
+    add rsp, 8
+    pop rsi
+    pop rdi
+    ret
+.Lsysv_compose_summaries:
+#endif
+    mov esi, esi                    /* zero-extend num_edges */
+    mov ecx, ecx                    /* zero-extend num_funcs */
+    test rsi, rsi
+    jz .Lcs_ok_early
+    test rdi, rdi
+    jz .Lcs_null_early
+    test rcx, rcx
+    jz .Lcs_bad_cfg_early
+    test rdx, rdx
+    jz .Lcs_null_early
+
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 16                     /* [rsp + 0] = num_funcs, [rsp + 8] = max_iters */
+
+    mov [rsp + 0], rcx
+    lea rax, [rcx * 4]
+    mov r8, 32
+    cmp rax, r8
+    cmovb rax, r8
+    mov [rsp + 8], rax              /* max_iters */
+
+    xor r9d, r9d                    /* iter = 0 */
+
+.Lcs_iter:
+    xor r10d, r10d                  /* changed = 0 */
+    xor r11d, r11d                  /* e_idx = 0 */
+
+.Lcs_edge:
+    mov rbx, r11
+    shl rbx, 5
+    add rbx, rdi                    /* &edges[e_idx] (32B) */
+
+    mov eax, [rbx + 0]              /* caller_idx */
+    mov r12d, [rbx + 4]             /* callee_idx */
+    mov rcx, [rsp + 0]              /* num_funcs */
+    cmp rax, rcx
+    jae .Lcs_bad_cfg
+    cmp r12, rcx
+    jae .Lcs_bad_cfg
+
+    /* caller = &summaries[caller_idx], callee = &summaries[callee_idx] (192B = 3*64) */
+    lea r13, [rax + rax*2]
+    shl r13, 6
+    add r13, rdx
+    lea r14, [r12 + r12*2]
+    shl r14, 6
+    add r14, rdx
+
+    mov r15, [rbx + 24]
+    not r15                         /* san = !arg_sanitize_mask */
+
+    cmp dword ptr [rbx + 16], 0     /* ret_reaches_caller_ret */
+    je .Lcs_params_start
+
+    mov rax, [r14 + 160]            /* callee.ret_sources */
+    and rax, r15
+    mov r12, [r13 + 160]            /* caller.ret_sources */
+    or rax, r12
+    cmp rax, r12
+    je .Lcs_params_start
+    mov [r13 + 160], rax
+    mov r10d, 1
+
+.Lcs_params_start:
+    xor r8d, r8d                    /* j = 0 */
+.Lcs_param_loop:
+    movzx ecx, byte ptr [rbx + 8 + r8] /* p = arg_param_map[j] */
+    cmp ecx, 8
+    jae .Lcs_param_next
+
+    cmp dword ptr [rbx + 16], 0
+    je .Lcs_param_sink
+    mov rax, [r14 + r8*8]           /* callee.param_to_ret[j] */
+    and rax, r15
+    mov r12, [r13 + rcx*8]          /* caller.param_to_ret[p] */
+    or rax, r12
+    cmp rax, r12
+    je .Lcs_param_sink
+    mov [r13 + rcx*8], rax
+    mov r10d, 1
+
+.Lcs_param_sink:
+    mov rax, [r14 + 64 + r8*8]      /* callee.param_to_sink[j] */
+    and rax, r15                    /* propagated_sink */
+    test rax, rax
+    jz .Lcs_param_next
+
+    mov r12, [r13 + 64 + rcx*8]     /* old */
+    push rdx
+    mov rdx, r12
+    and rdx, rax
+    cmp rdx, rax
+    pop rdx
+    je .Lcs_param_next
+
+    or r12, rax
+    mov [r13 + 64 + rcx*8], r12
+    cmp dword ptr [r13 + 128 + rcx*4], 0
+    jne .Lcs_sink_changed
+    mov eax, [r14 + 128 + r8*4]     /* callee.sink_rule_id[j] */
+    mov [r13 + 128 + rcx*4], eax
+
+.Lcs_sink_changed:
+    mov r10d, 1
+
+.Lcs_param_next:
+    inc r8
+    cmp r8, 8
+    jb .Lcs_param_loop
+
+    inc r11
+    cmp r11, rsi
+    jb .Lcs_edge
+
+    test r10d, r10d
+    jz .Lcs_ok
+    inc r9
+    cmp r9, [rsp + 8]
+    jb .Lcs_iter
+
+.Lcs_ok:
+    xor eax, eax
+    add rsp, 16
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+.Lcs_bad_cfg:
+    mov eax, MAPLE_ERR_BAD_CFG
+    add rsp, 16
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+.Lcs_ok_early:
+    xor eax, eax
+    ret
+
+.Lcs_null_early:
+    mov eax, MAPLE_ERR_NULL_PTR
+    ret
+
+.Lcs_bad_cfg_early:
+    mov eax, MAPLE_ERR_BAD_CFG
+    ret
+
+
+/* ============================================================================
+ * 4. int32_t maple_solve_cfg(MapleSolveCtx* ctx);  // rdi
+ * ============================================================================ */
+.p2align 4
+.globl ENTRY(maple_solve_cfg)
+ENTRY(maple_solve_cfg):
+#ifdef _WIN32
+    push rdi
+    push rsi
+    sub rsp, 8
+    mov rdi, rcx
+    call .Lsysv_solve_cfg
+    add rsp, 8
+    pop rsi
+    pop rdi
+    ret
+.Lsysv_solve_cfg:
+#endif
+    test rdi, rdi
+    jz .Lcfg_null_early
+    cmp dword ptr [rdi + CTX_ABI_VERSION], MAPLE_ABI_VERSION
+    jne .Lcfg_bad_abi_early
+
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, F_FRAME_SUB
+
+    mov rbx, rdi                    /* ctx */
+    mov eax, [rbx + CTX_NUM_BLOCKS]
+    mov [rbp + F_NUM_BLOCKS], rax
+    mov r14d, [rbx + CTX_NUM_VARS]
+    mov [rbp + F_NUM_VARS], r14
+    mov ecx, [rbx + CTX_NUM_INSTS]
+    mov [rbp + F_NUM_INSTS], rcx
+
+    test rax, rax
+    jz .Lcfg_bad_cfg
+    test r14, r14
+    jz .Lcfg_bad_cfg
+
+    mov r8, [rbx + CTX_BLOCKS]
+    test r8, r8
+    jz .Lcfg_null
+    mov r15, [rbx + CTX_INSTS]
+    test rcx, rcx
+    jz .Lcfg_insts_ok
+    test r15, r15
+    jz .Lcfg_null
+.Lcfg_insts_ok:
+    mov r9, [rbx + CTX_IN_STATES]
+    test r9, r9
+    jz .Lcfg_null
+    mov r10, [rbx + CTX_OUT_STATES]
+    test r10, r10
+    jz .Lcfg_null
+    mov r13, [rbx + CTX_ORIGINS]
+    test r13, r13
+    jz .Lcfg_null
+    mov r11, [rbx + CTX_BLOCK_REACH]
+    test r11, r11
+    jz .Lcfg_null
+
+    cmp dword ptr [rbx + CTX_NUM_SUMMARIES], 0
+    je .Lcfg_sum_ok
+    cmp qword ptr [rbx + CTX_SUMMARIES], 0
+    je .Lcfg_null
+.Lcfg_sum_ok:
+
+    /* Pre-validate all blocks: inst_start + inst_len <= num_insts and valid successors */
+    xor edx, edx                    /* b = 0 */
+.Lcfg_val_blocks:
+    mov rsi, rdx
+    shl rsi, 4
+    add rsi, r8                     /* &blocks[b] */
+    mov edi, [rsi + 0]              /* inst_start */
+    mov r12d, [rsi + 4]             /* inst_len */
+    add rdi, r12
+    cmp rdi, rcx                    /* > num_insts? */
+    ja .Lcfg_bad_cfg
+    mov edi, [rsi + 8]              /* succ_true */
+    cmp edi, MAPLE_NO_BLOCK
+    je .Lcfg_val_sf
+    cmp rdi, rax
+    jae .Lcfg_bad_cfg
+.Lcfg_val_sf:
+    mov edi, [rsi + 12]             /* succ_false */
+    cmp edi, MAPLE_NO_BLOCK
+    je .Lcfg_val_next
+    cmp rdi, rax
+    jae .Lcfg_bad_cfg
+.Lcfg_val_next:
+    inc rdx
+    cmp rdx, rax
+    jb .Lcfg_val_blocks
+
+    /* block_stride = num_vars * 16 */
+    mov rdx, r14
+    shl rdx, 4
+    mov [rbp + F_BLOCK_STRIDE], rdx
+
+    /* Zero in_states and out_states (num_blocks * num_vars slots of 16B) */
+    mov rcx, rax
+    imul rcx, r14
+    pxor xmm0, xmm0
+    mov rsi, r9
+    mov rdi, r10
+.Lcfg_zero_states:
+    movdqu [rsi], xmm0
+    movdqu [rdi], xmm0
+    add rsi, 16
+    add rdi, 16
+    dec rcx
+    jnz .Lcfg_zero_states
+
+    /* Zero block_reach[0..num_blocks], then block_reach[0] = 1 */
+    xor edx, edx
+.Lcfg_zero_reach:
+    mov byte ptr [r11 + rdx], 0
+    inc rdx
+    cmp rdx, rax
+    jb .Lcfg_zero_reach
+    mov byte ptr [r11], 1
+
+    /* Zero key_table[0..key_cap] if non-null and key_cap > 0 (24B each) */
+    mov rsi, [rbx + CTX_KEY_TABLE]
+    test rsi, rsi
+    jz .Lcfg_init_origins
+    mov ecx, [rbx + CTX_KEY_CAP]
+    test rcx, rcx
+    jz .Lcfg_init_origins
+.Lcfg_zero_keys:
+    mov qword ptr [rsi + 0], 0
+    mov qword ptr [rsi + 8], 0
+    mov qword ptr [rsi + 16], 0
+    add rsi, 24
+    dec rcx
+    jnz .Lcfg_zero_keys
+
+.Lcfg_init_origins:
+    /* Initialize origins[0..num_vars] = MAPLE_NO_ORIGIN */
+    xor edx, edx
+.Lcfg_fill_origins:
+    mov dword ptr [r13 + rdx*4], MAPLE_NO_ORIGIN
+    inc rdx
+    cmp rdx, r14
+    jb .Lcfg_fill_origins
+
+    /* Reset hit_count and iters_run */
+    mov dword ptr [rbx + CTX_HIT_COUNT], 0
+    mov dword ptr [rbx + CTX_ITERS_RUN], 0
+
+    /* max_iters = ctx.max_iters != 0 ? ctx.max_iters : max(num_blocks * 8, 32) */
+    mov ecx, [rbx + CTX_MAX_ITERS]
+    test rcx, rcx
+    jnz .Lcfg_have_max_iters
+    mov rcx, [rbp + F_NUM_BLOCKS]
+    shl rcx, 3
+    mov rdx, 32
+    cmp rcx, rdx
+    cmovb rcx, rdx
+.Lcfg_have_max_iters:
+    mov [rbp + F_MAX_ITERS], rcx
+    mov qword ptr [rbp + F_ITERS_RUN], 0
+    mov dword ptr [rbp + F_FINAL_PASS], 0
+
+/* ================= Fixed-point outer loop ================= */
+.Lcfg_fp_iter:
+    mov rax, [rbp + F_ITERS_RUN]
+    cmp rax, [rbp + F_MAX_ITERS]
+    jae .Lcfg_fp_done
+
+    mov dword ptr [rbp + F_CHANGED], 0
+    mov dword ptr [rbp + F_BLOCK_IDX], 0
+
+.Lcfg_block_loop:
+    mov eax, [rbp + F_BLOCK_IDX]
+    cmp rax, [rbp + F_NUM_BLOCKS]
+    jae .Lcfg_pass_end
+
+    mov rcx, [rbx + CTX_BLOCK_REACH]
+    cmp byte ptr [rcx + rax], 0
+    je .Lcfg_next_block
+
+    /* cur_block_ptr = &blocks[b] */
+    mov rdx, rax
+    shl rdx, 4
+    add rdx, [rbx + CTX_BLOCKS]
+    mov [rbp + F_CUR_BLOCK_PTR], rdx
+
+    /* in_b and out_b = base + b * block_stride */
+    mov rsi, rax
+    imul rsi, [rbp + F_BLOCK_STRIDE]
+    mov rdi, [rbx + CTX_IN_STATES]
+    add rdi, rsi
+    mov r12, [rbx + CTX_OUT_STATES]
+    add r12, rsi
+    mov [rbp + F_CUR_OUT_B], r12
+
+    /* SSE2 16-byte copy: in_b -> out_b */
+    mov rcx, r14
+    mov r8, rdi
+    mov r9, r12
+.Lcfg_copy_state:
+    movdqu xmm0, [r8]
+    movdqu [r9], xmm0
+    add r8, 16
+    add r9, 16
+    dec rcx
+    jnz .Lcfg_copy_state
+
+    /* Clear arg_slots[0..8] and set arg_origins[0..8] = MAPLE_NO_ORIGIN */
+    pxor xmm0, xmm0
+    movdqa [rbp + F_ARG_SLOTS + 0], xmm0
+    movdqa [rbp + F_ARG_SLOTS + 16], xmm0
+    movdqa [rbp + F_ARG_SLOTS + 32], xmm0
+    movdqa [rbp + F_ARG_SLOTS + 48], xmm0
+    movdqa [rbp + F_ARG_SLOTS + 64], xmm0
+    movdqa [rbp + F_ARG_SLOTS + 80], xmm0
+    movdqa [rbp + F_ARG_SLOTS + 96], xmm0
+    movdqa [rbp + F_ARG_SLOTS + 112], xmm0
+    pcmpeqd xmm1, xmm1
+    movdqa [rbp + F_ARG_ORIGINS + 0], xmm1
+    movdqa [rbp + F_ARG_ORIGINS + 16], xmm1
+
+    /* Default branch_mode = 3 */
+    mov dword ptr [rbp + F_BRANCH_MODE], 3
+
+    /* Instruction loop [inst_start .. inst_start + inst_len) */
+    mov eax, [rdx + 0]              /* inst_start */
+    mov ecx, [rdx + 4]              /* inst_len */
+    add ecx, eax                    /* inst_end */
+    mov [rbp + F_INST_IDX], eax
+    mov [rbp + F_INST_END], ecx
+
+.Lcfg_inst_loop:
+    mov eax, [rbp + F_INST_IDX]
+    cmp eax, [rbp + F_INST_END]
+    jae .Lcfg_after_insts
+
+    /* Load instruction fields:
+     * rdx = op, rsi = aux, rdi = dst, r8 = src1, r9 = src2, r10 = imm */
+    mov rcx, rax
+    shl rcx, 4
+    add rcx, r15
+    movzx edx, byte ptr [rcx + 0]   /* op */
+    movzx esi, byte ptr [rcx + 1]   /* aux */
+    movzx edi, word ptr [rcx + 2]   /* dst */
+    movzx r8d, word ptr [rcx + 4]   /* src1 */
+    movzx r9d, word ptr [rcx + 6]   /* src2 */
+    mov r10, [rcx + 8]              /* imm */
+
+    cmp edx, 0
+    je .Lcfg_inst_next              /* OP_NOP */
+    cmp edx, 1
+    je .Lop_source
+    cmp edx, 2
+    je .Lop_copy
+    cmp edx, 3
+    je .Lop_merge
+    cmp edx, 4
+    je .Lop_sanitize
+    cmp edx, 5
+    je .Lop_kill
+    cmp edx, 6
+    je .Lop_const_binop
+    cmp edx, 7
+    je .Lop_branch_const
+    cmp edx, 8
+    je .Lop_guard_sanitize
+    cmp edx, 9
+    je .Lop_store_key
+    cmp edx, 10
+    je .Lop_load_key
+    cmp edx, 11
+    je .Lop_sink
+    cmp edx, 12
+    je .Lop_call_summary
+    cmp edx, 13
+    je .Lop_arg
+    cmp edx, 14
+    je .Lop_return
+    cmp edx, 15
+    je .Lop_store_field_summary
+    jmp .Lcfg_bad_cfg
+
+/* --- OP_SOURCE (1) --- */
+.Lop_source:
+    cmp rdi, r14
+    jae .Lcfg_bad_cfg
+    mov rcx, rdi
+    shl rcx, 4
+    or [r12 + rcx], r10
+    mov r11, 0x0300000000000000
+    mov [r12 + rcx + 8], r11
+    cmp dword ptr [r13 + rdi*4], MAPLE_NO_ORIGIN
+    jne .Lcfg_inst_next
+    mov [r13 + rdi*4], eax
+    jmp .Lcfg_inst_next
+
+/* --- OP_COPY (2) --- */
+.Lop_copy:
+    cmp rdi, r14
+    jae .Lcfg_bad_cfg
+    cmp r8, r14
+    jae .Lcfg_bad_cfg
+    mov rcx, r8
+    shl rcx, 4
+    movdqu xmm0, [r12 + rcx]
+    mov rdx, rdi
+    shl rdx, 4
+    movdqu [r12 + rdx], xmm0
+    mov ecx, [r13 + r8*4]
+    mov [r13 + rdi*4], ecx
+    jmp .Lcfg_inst_next
+
+/* --- OP_MERGE (3) --- */
+.Lop_merge:
+    cmp rdi, r14
+    jae .Lcfg_bad_cfg
+    cmp r8, r14
+    jae .Lcfg_bad_cfg
+    cmp r9, r14
+    jae .Lcfg_bad_cfg
+    mov rcx, r8
+    shl rcx, 4
+    mov rax, [r12 + rcx]            /* t1 */
+    mov rdx, r9
+    shl rdx, 4
+    mov r11, [r12 + rdx]            /* t2 */
+    mov ecx, [r13 + r8*4]           /* o1 */
+    mov edx, [r13 + r9*4]           /* o2 */
+    or r11, rax
+    mov rsi, rdi
+    shl rsi, 4
+    mov [r12 + rsi], r11
+    mov r11, 0x0300000000000000
+    mov [r12 + rsi + 8], r11
+    test rax, rax
+    cmovz ecx, edx
+    mov [r13 + rdi*4], ecx
+    jmp .Lcfg_inst_next
+
+/* --- OP_SANITIZE (4) --- */
+.Lop_sanitize:
+    cmp rdi, r14
+    jae .Lcfg_bad_cfg
+    cmp r8, r14
+    jae .Lcfg_bad_cfg
+    mov rcx, r8
+    shl rcx, 4
+    mov rax, [r12 + rcx]
+    mov edx, [r13 + r8*4]
+    not r10
+    and rax, r10
+    mov rcx, rdi
+    shl rcx, 4
+    mov [r12 + rcx], rax
+    mov r11, 0x0300000000000000
+    mov [r12 + rcx + 8], r11
+    mov r11d, MAPLE_NO_ORIGIN
+    test rax, rax
+    cmovz edx, r11d
+    mov [r13 + rdi*4], edx
+    jmp .Lcfg_inst_next
+
+/* --- OP_KILL (5) --- */
+.Lop_kill:
+    cmp rdi, r14
+    jae .Lcfg_bad_cfg
+    mov rcx, rdi
+    shl rcx, 4
+    mov qword ptr [r12 + rcx], 0
+    mov [r12 + rcx + 8], r10
+    mov dword ptr [r13 + rdi*4], MAPLE_NO_ORIGIN
+    jmp .Lcfg_inst_next
+
+/* --- OP_CONST_BINOP (6) --- */
+.Lop_const_binop:
+    cmp rdi, r14
+    jae .Lcfg_bad_cfg
+    cmp r8, r14
+    jae .Lcfg_bad_cfg
+    cmp r9, r14
+    jae .Lcfg_bad_cfg
+
+    mov rcx, r8
+    shl rcx, 4
+    mov rax, [r12 + rcx]            /* s1.taint */
+    mov r10, [r12 + rcx + 8]        /* s1.val */
+    mov rdx, r9
+    shl rdx, 4
+    mov r11, [r12 + rdx]            /* s2.taint */
+    mov rcx, [r12 + rdx + 8]        /* s2.val */
+
+    mov r8d, [r13 + r8*4]           /* o1 */
+    mov r9d, [r13 + r9*4]           /* o2 */
+
+    /* dst.taint = s1.taint | s2.taint; origins[dst] = s1.taint != 0 ? o1 : o2 */
+    or r11, rax
+    mov rdx, rdi
+    shl rdx, 4                      /* dst byte offset in r12 */
+    mov [r12 + rdx], r11
+    test rax, rax
+    cmovz r8d, r9d
+    mov [r13 + rdi*4], r8d
+
+    /* Check tags */
+    mov r8, r10
+    shr r8, 56                      /* tag1 */
+    mov r9, rcx
+    shr r9, 56                      /* tag2 */
+    cmp r8, CONST_INT
+    jne .Lbinop_check_str
+    cmp r9, CONST_INT
+    jne .Lbinop_top
+
+    /* Sign-extend 56-bit a (rax) and b (rcx); keep dst offset in rdi */
+    mov rdi, rdx
+    mov rax, r10
+    shl rax, 8
+    sar rax, 8
+    shl rcx, 8
+    sar rcx, 8
+
+    cmp esi, 0
+    je .Lbin_add
+    cmp esi, 1
+    je .Lbin_sub
+    cmp esi, 2
+    je .Lbin_mul
+    cmp esi, 3
+    je .Lbin_div
+    cmp esi, 4
+    je .Lbin_mod
+    cmp esi, 5
+    je .Lbin_eq
+    cmp esi, 6
+    je .Lbin_ne
+    cmp esi, 7
+    je .Lbin_lt
+    cmp esi, 8
+    je .Lbin_le
+    cmp esi, 9
+    je .Lbin_gt
+    cmp esi, 10
+    je .Lbin_ge
+    cmp esi, 11
+    je .Lbin_and
+    cmp esi, 12
+    je .Lbin_or
+    cmp esi, 13
+    je .Lbin_xor
+    jmp .Lbinop_top_rdi
+
+.Lbin_add:
+    add rax, rcx
+    jmp .Lbinop_pack_int
+.Lbin_sub:
+    sub rax, rcx
+    jmp .Lbinop_pack_int
+.Lbin_mul:
+    imul rax, rcx
+    jmp .Lbinop_pack_int
+.Lbin_div:
+    test rcx, rcx
+    jz .Lbinop_top_rdi
+    cqo
+    idiv rcx
+    jmp .Lbinop_pack_int
+.Lbin_mod:
+    test rcx, rcx
+    jz .Lbinop_top_rdi
+    cqo
+    idiv rcx
+    mov rax, rdx
+    jmp .Lbinop_pack_int
+.Lbin_eq:
+    cmp rax, rcx
+    sete al
+    movzx eax, al
+    jmp .Lbinop_pack_int
+.Lbin_ne:
+    cmp rax, rcx
+    setne al
+    movzx eax, al
+    jmp .Lbinop_pack_int
+.Lbin_lt:
+    cmp rax, rcx
+    setl al
+    movzx eax, al
+    jmp .Lbinop_pack_int
+.Lbin_le:
+    cmp rax, rcx
+    setle al
+    movzx eax, al
+    jmp .Lbinop_pack_int
+.Lbin_gt:
+    cmp rax, rcx
+    setg al
+    movzx eax, al
+    jmp .Lbinop_pack_int
+.Lbin_ge:
+    cmp rax, rcx
+    setge al
+    movzx eax, al
+    jmp .Lbinop_pack_int
+.Lbin_and:
+    and rax, rcx
+    jmp .Lbinop_pack_int
+.Lbin_or:
+    or rax, rcx
+    jmp .Lbinop_pack_int
+.Lbin_xor:
+    xor rax, rcx
+    jmp .Lbinop_pack_int
+
+.Lbinop_check_str:
+    mov rdi, rdx
+    cmp r8, CONST_STR
+    jne .Lbinop_top_rdi
+    cmp r9, CONST_STR
+    jne .Lbinop_top_rdi
+    shl r10, 8
+    shr r10, 8
+    shl rcx, 8
+    shr rcx, 8
+    cmp esi, 5
+    je .Lbin_str_eq
+    cmp esi, 6
+    jne .Lbinop_top_rdi
+    cmp r10, rcx
+    setne al
+    movzx eax, al
+    jmp .Lbinop_pack_int
+.Lbin_str_eq:
+    cmp r10, rcx
+    sete al
+    movzx eax, al
+
+.Lbinop_pack_int:
+    shl rax, 8
+    shr rax, 8
+    mov rcx, 0x0100000000000000
+    or rax, rcx
+    mov [r12 + rdi + 8], rax
+    jmp .Lcfg_inst_next
+
+.Lbinop_top:
+    mov rdi, rdx
+.Lbinop_top_rdi:
+    mov rax, 0x0300000000000000
+    mov [r12 + rdi + 8], rax
+    jmp .Lcfg_inst_next
+
+/* --- OP_BRANCH_CONST (7) --- */
+.Lop_branch_const:
+    cmp r8, r14
+    jae .Lcfg_bad_cfg
+    mov rcx, r8
+    shl rcx, 4
+    mov rax, [r12 + rcx + 8]
+    mov rdx, rax
+    shr rdx, 56
+    cmp rdx, CONST_INT
+    jne .Lbranch_both
+    shl rax, 8
+    sar rax, 8
+    test rax, rax
+    jnz .Lbranch_true_only
+    mov dword ptr [rbp + F_BRANCH_MODE], 2
+    jmp .Lcfg_inst_next
+.Lbranch_true_only:
+    mov dword ptr [rbp + F_BRANCH_MODE], 1
+    jmp .Lcfg_inst_next
+.Lbranch_both:
+    mov dword ptr [rbp + F_BRANCH_MODE], 3
+    jmp .Lcfg_inst_next
+
+/* --- OP_GUARD_SANITIZE (8) --- */
+.Lop_guard_sanitize:
+    cmp r8, r14
+    jae .Lcfg_bad_cfg
+    mov rcx, r8
+    shl rcx, 4
+    not r10
+    and [r12 + rcx], r10
+    jmp .Lcfg_inst_next
+
+/* --- OP_STORE_KEY (9): obj=dst(rdi), key_var=src1(r8), val_var=src2(r9), aux=esi, imm=r10 --- */
+.Lop_store_key:
+    cmp rdi, r14
+    jae .Lcfg_bad_cfg
+    cmp r9, r14
+    jae .Lcfg_bad_cfg
+    mov rcx, r9
+    shl rcx, 4
+    mov r9, [r12 + rcx]             /* val_taint */
+
+    /* Always mark out[obj].val = CONST_TOP_VAL */
+    mov rax, rdi
+    shl rax, 4
+    mov rcx, 0x0300000000000000
+    mov [r12 + rax + 8], rcx
+
+    /* Determine key_hash -> r10 */
+    cmp esi, 1
+    je .Lsk_probe
+    test esi, esi
+    jnz .Lsk_fallback
+    cmp r8, r14
+    jae .Lsk_fallback
+    mov rcx, r8
+    shl rcx, 4
+    mov r10, [r12 + rcx + 8]
+    mov rdx, r10
+    shr rdx, 56
+    cmp rdx, CONST_STR
+    je .Lsk_dyn_key
+    cmp rdx, CONST_INT
+    jne .Lsk_fallback
+.Lsk_dyn_key:
+    shl r10, 8
+    shr r10, 8
+
+.Lsk_probe:
+    mov rsi, [rbx + CTX_KEY_TABLE]
+    test rsi, rsi
+    jz .Lsk_fallback
+    mov r11d, [rbx + CTX_KEY_CAP]
+    test r11, r11
+    jz .Lsk_fallback
+
+    /* start = (obj ^ key_hash) % key_cap */
+    mov rax, rdi
+    xor rax, r10
+    xor edx, edx
+    div r11                         /* rdx = idx */
+    xor ecx, ecx                    /* step = 0 */
+
+.Lsk_probe_loop:
+    lea r8, [rdx + rdx*2]
+    shl r8, 3
+    add r8, rsi                     /* &key_table[idx] (24B) */
+    cmp dword ptr [r8 + 4], 0       /* occupied == 0? */
+    je .Lsk_write_new
+    cmp [r8 + 0], edi               /* obj_id == obj? */
+    jne .Lsk_probe_next
+    cmp [r8 + 8], r10               /* key_hash == h? */
+    je .Lsk_join_existing
+
+.Lsk_probe_next:
+    inc rdx
+    xor eax, eax
+    cmp rdx, r11
+    cmovae rdx, rax
+    inc rcx
+    cmp rcx, r11
+    jb .Lsk_probe_loop
+    jmp .Lsk_fallback
+
+.Lsk_write_new:
+    mov [r8 + 0], edi
+    mov dword ptr [r8 + 4], 1
+    mov [r8 + 8], r10
+    mov [r8 + 16], r9
+    test r9, r9
+    jz .Lcfg_inst_next
+    mov dword ptr [rbp + F_CHANGED], 1
+    jmp .Lcfg_inst_next
+
+.Lsk_join_existing:
+    mov rax, [r8 + 16]              /* old_taint */
+    mov rcx, rax
+    or rcx, r9                      /* monotonic join */
+    cmp rcx, rax
+    je .Lcfg_inst_next
+    mov [r8 + 16], rcx
+    mov dword ptr [rbp + F_CHANGED], 1
+    jmp .Lcfg_inst_next
+
+.Lsk_fallback:
+    mov rax, rdi
+    shl rax, 4
+    or [r12 + rax], r9
+    jmp .Lcfg_inst_next
+
+/* --- OP_LOAD_KEY (10): dst=rdi, obj=src1(r8), key_var=src2(r9), aux=esi, imm=r10 --- */
+.Lop_load_key:
+    cmp rdi, r14
+    jae .Lcfg_bad_cfg
+    cmp r8, r14
+    jae .Lcfg_bad_cfg
+    mov rax, rdi
+    shl rax, 4
+    mov rcx, 0x0300000000000000
+    mov [r12 + rax + 8], rcx        /* out[dst].val = CONST_TOP_VAL */
+
+    cmp esi, 1
+    je .Llk_probe
+    test esi, esi
+    jnz .Llk_fallback
+    cmp r9, r14
+    jae .Llk_fallback
+    mov rcx, r9
+    shl rcx, 4
+    mov r10, [r12 + rcx + 8]
+    mov rdx, r10
+    shr rdx, 56
+    cmp rdx, CONST_STR
+    je .Llk_dyn_key
+    cmp rdx, CONST_INT
+    jne .Llk_fallback
+.Llk_dyn_key:
+    shl r10, 8
+    shr r10, 8
+
+.Llk_probe:
+    mov rsi, [rbx + CTX_KEY_TABLE]
+    test rsi, rsi
+    jz .Llk_fallback
+    mov r11d, [rbx + CTX_KEY_CAP]
+    test r11, r11
+    jz .Llk_fallback
+
+    mov rax, r8
+    xor rax, r10
+    xor edx, edx
+    div r11                         /* rdx = idx */
+    xor ecx, ecx                    /* step = 0 */
+
+.Llk_probe_loop:
+    lea r9, [rdx + rdx*2]
+    shl r9, 3
+    add r9, rsi
+    cmp dword ptr [r9 + 4], 0       /* occupied == 0? */
+    je .Llk_fallback
+    cmp [r9 + 0], r8d               /* obj_id == obj? */
+    jne .Llk_probe_next
+    cmp [r9 + 8], r10               /* key_hash == h? */
+    jne .Llk_probe_next
+    mov rax, [r9 + 16]              /* entry.taint */
+    jmp .Llk_finish
+
+.Llk_probe_next:
+    inc rdx
+    xor eax, eax
+    cmp rdx, r11
+    cmovae rdx, rax
+    inc rcx
+    cmp rcx, r11
+    jb .Llk_probe_loop
+
+.Llk_fallback:
+    mov rcx, r8
+    shl rcx, 4
+    mov rax, [r12 + rcx]
+
+.Llk_finish:
+    mov rcx, rdi
+    shl rcx, 4
+    mov [r12 + rcx], rax
+    mov edx, MAPLE_NO_ORIGIN
+    test rax, rax
+    jz .Llk_store_orig
+    mov edx, [r13 + r8*4]           /* origins[obj] */
+    cmp edx, MAPLE_NO_ORIGIN
+    jne .Llk_store_orig
+    mov edx, [rbp + F_INST_IDX]
+.Llk_store_orig:
+    mov [r13 + rdi*4], edx          /* origins[dst] */
+    jmp .Lcfg_inst_next
+
+/* --- OP_SINK (11): rule_id=dst(rdi), var=src1(r8), sink_mask=imm(r10) --- */
+.Lop_sink:
+    cmp r8, r14
+    jae .Lcfg_bad_cfg
+    cmp dword ptr [rbp + F_FINAL_PASS], 0
+    je .Lcfg_inst_next
+
+    mov rcx, r8
+    shl rcx, 4
+    mov r9, [r12 + rcx]             /* cur_taint */
+    mov r11, r9
+    and r11, r10                    /* hit_bits */
+    test r11, r11
+    jz .Lcfg_inst_next
+
+    /* Update out_summary if non-null */
+    mov rsi, [rbx + CTX_OUT_SUMMARY]
+    test rsi, rsi
+    jz .Lsink_emit_hit
+    mov rdx, r9
+    shr rdx, 56                     /* pbits */
+    test rdx, rdx
+    jz .Lsink_emit_hit
+    xor ecx, ecx                    /* p = 0 */
+.Lsink_sum_loop:
+    bt rdx, rcx
+    jnc .Lsink_sum_next
+    or [rsi + 64 + rcx*8], r11
+    cmp dword ptr [rsi + 128 + rcx*4], 0
+    jne .Lsink_sum_next
+    mov [rsi + 128 + rcx*4], edi    /* rule_id = dst */
+.Lsink_sum_next:
+    inc rcx
+    cmp rcx, 8
+    jb .Lsink_sum_loop
+
+.Lsink_emit_hit:
+    mov rsi, [rbx + CTX_HITS]
+    test rsi, rsi
+    jz .Lcfg_inst_next
+    mov ecx, [rbx + CTX_HIT_COUNT]
+    cmp ecx, [rbx + CTX_HIT_CAP]
+    jae .Lcfg_hit_cap
+
+    mov rdx, rcx
+    shl rdx, 5
+    add rdx, rsi                    /* &hits[hit_count] (32B) */
+    mov [rdx + 0], edi              /* rule_id */
+    mov [rdx + 4], eax              /* inst_idx */
+    mov [rdx + 8], r8d              /* var_id */
+    mov esi, [r13 + r8*4]           /* origin_inst */
+    mov [rdx + 12], esi
+    mov [rdx + 16], r9              /* taint_mask */
+    mov [rdx + 24], r10             /* sink_mask */
+    inc ecx
+    mov [rbx + CTX_HIT_COUNT], ecx
+    jmp .Lcfg_inst_next
+
+/* --- OP_ARG (13): slot=aux(esi), var=src1(r8) --- */
+.Lop_arg:
+    cmp esi, 8
+    jae .Lcfg_inst_next
+    cmp r8, r14
+    jae .Lcfg_inst_next
+    mov rcx, r8
+    shl rcx, 4
+    movdqu xmm0, [r12 + rcx]
+    mov rdx, rsi
+    shl rdx, 4
+    movdqa [rbp + F_ARG_SLOTS + rdx], xmm0
+    mov ecx, [r13 + r8*4]
+    mov [rbp + F_ARG_ORIGINS + rsi*4], ecx
+    jmp .Lcfg_inst_next
+
+/* --- OP_CALL_SUMMARY (12): dst=rdi, src1=r8, imm=r10, inst_idx=eax --- */
+.Lop_call_summary:
+    mov r9, [rbx + CTX_SUMMARIES]
+    test r9, r9
+    jz .Lcall_clear_args
+    mov ecx, r10d                   /* sid = imm as u32 */
+    cmp ecx, [rbx + CTX_NUM_SUMMARIES]
+    jae .Lcall_clear_args
+
+    /* rsi = &summaries[sid] (192B = 3*64) */
+    lea rsi, [rcx + rcx*2]
+    shl rsi, 6
+    add rsi, r9
+
+    /* Final-pass sink checks for p in 0..8 */
+    cmp dword ptr [rbp + F_FINAL_PASS], 0
+    je .Lcall_ret_flow
+
+    xor r9d, r9d                    /* p = 0 */
+.Lcall_sink_loop:
+    mov rcx, r9
+    shl rcx, 4
+    mov r10, [rbp + F_ARG_SLOTS + rcx] /* arg_slots[p].taint */
+    mov r11, [rsi + 64 + r9*8]      /* s.param_to_sink[p] */
+    mov rdx, r10
+    and rdx, r11                    /* hit_bits */
+    test rdx, rdx
+    jz .Lcall_sink_next
+
+    /* Update out_summary.param_to_sink[q] */
+    push rdi
+    push r8
+    mov rdi, [rbx + CTX_OUT_SUMMARY]
+    test rdi, rdi
+    jz .Lcall_emit_hit
+    mov r8, r10
+    shr r8, 56                      /* pbits */
+    test r8, r8
+    jz .Lcall_emit_hit
+    xor ecx, ecx                    /* q = 0 */
+.Lcall_sum_q:
+    bt r8, rcx
+    jnc .Lcall_sum_q_next
+    or [rdi + 64 + rcx*8], rdx
+    cmp dword ptr [rdi + 128 + rcx*4], 0
+    jne .Lcall_sum_q_next
+    mov eax, [rsi + 128 + r9*4]     /* s.sink_rule_id[p] */
+    mov [rdi + 128 + rcx*4], eax
+.Lcall_sum_q_next:
+    inc rcx
+    cmp rcx, 8
+    jb .Lcall_sum_q
+
+.Lcall_emit_hit:
+    pop r8
+    pop rdi
+    mov rdx, [rbx + CTX_HITS]
+    test rdx, rdx
+    jz .Lcall_sink_next
+    mov ecx, [rbx + CTX_HIT_COUNT]
+    cmp ecx, [rbx + CTX_HIT_CAP]
+    jae .Lcfg_hit_cap
+
+    shl rcx, 5
+    add rdx, rcx                    /* &hits[hit_count] */
+    mov eax, [rsi + 128 + r9*4]     /* rule_id */
+    mov [rdx + 0], eax
+    mov eax, [rbp + F_INST_IDX]
+    mov [rdx + 4], eax              /* inst_idx */
+    mov [rdx + 8], r9d              /* var_id = p */
+    mov eax, [rbp + F_ARG_ORIGINS + r9*4]
+    mov [rdx + 12], eax             /* origin_inst */
+    mov [rdx + 16], r10             /* taint_mask */
+    mov [rdx + 24], r11             /* sink_mask */
+    inc dword ptr [rbx + CTX_HIT_COUNT]
+
+.Lcall_sink_next:
+    inc r9
+    cmp r9, 8
+    jb .Lcall_sink_loop
+
+.Lcall_ret_flow:
+    mov r9, [rsi + 160]             /* ret_taint = s.ret_sources */
+    mov r10d, MAPLE_NO_ORIGIN
+    mov eax, [rbp + F_INST_IDX]
+    test r9, r9
+    cmovnz r10d, eax                /* ret_orig */
+
+    xor ecx, ecx                    /* p = 0 */
+.Lcall_ret_loop:
+    mov rdx, rcx
+    shl rdx, 4
+    mov r11, [rbp + F_ARG_SLOTS + rdx] /* at */
+    mov rax, [rsi + rcx*8]          /* s.param_to_ret[p] */
+    and rax, r11                    /* contrib */
+    test rax, rax
+    jz .Lcall_ret_next
+    shr r11, 56
+    shl r11, 56
+    or rax, r11                     /* preserve PARAM_TAG_MASK bits */
+    or r9, rax
+    cmp r10d, MAPLE_NO_ORIGIN
+    jne .Lcall_ret_next
+    mov r10d, [rbp + F_ARG_ORIGINS + rcx*4]
+.Lcall_ret_next:
+    inc rcx
+    cmp rcx, 8
+    jb .Lcall_ret_loop
+
+    /* Store return value if dst < num_vars */
+    cmp rdi, r14
+    jae .Lcall_receiver
+    mov rcx, rdi
+    shl rcx, 4
+    mov [r12 + rcx], r9
+    mov rax, 0x0300000000000000
+    mov [r12 + rcx + 8], rax
+    mov [r13 + rdi*4], r10d
+
+.Lcall_receiver:
+    mov r9, [rsi + 176]             /* s.param_to_receiver */
+    test r9, r9
+    jz .Lcall_clear_args
+    cmp r8, r14
+    jae .Lcall_clear_args
+    mov rdx, r8
+    shl rdx, 4
+    mov r10, [r12 + rdx]
+    xor ecx, ecx                    /* p = 0..8 */
+.Lcall_recv_loop:
+    mov rax, rcx
+    shl rax, 4
+    mov r11, [rbp + F_ARG_SLOTS + rax]
+    and r11, r9
+    or r10, r11
+    inc rcx
+    cmp rcx, 8
+    jb .Lcall_recv_loop
+    mov [r12 + rdx], r10
+
+.Lcall_clear_args:
+    pxor xmm0, xmm0
+    movdqa [rbp + F_ARG_SLOTS + 0], xmm0
+    movdqa [rbp + F_ARG_SLOTS + 16], xmm0
+    movdqa [rbp + F_ARG_SLOTS + 32], xmm0
+    movdqa [rbp + F_ARG_SLOTS + 48], xmm0
+    movdqa [rbp + F_ARG_SLOTS + 64], xmm0
+    movdqa [rbp + F_ARG_SLOTS + 80], xmm0
+    movdqa [rbp + F_ARG_SLOTS + 96], xmm0
+    movdqa [rbp + F_ARG_SLOTS + 112], xmm0
+    pcmpeqd xmm1, xmm1
+    movdqa [rbp + F_ARG_ORIGINS + 0], xmm1
+    movdqa [rbp + F_ARG_ORIGINS + 16], xmm1
+    jmp .Lcfg_inst_next
+
+/* --- OP_RETURN (14): var=src1(r8) --- */
+.Lop_return:
+    cmp r8, r14
+    jae .Lcfg_bad_cfg
+    cmp dword ptr [rbp + F_FINAL_PASS], 0
+    je .Lcfg_inst_next
+    mov rsi, [rbx + CTX_OUT_SUMMARY]
+    test rsi, rsi
+    jz .Lcfg_inst_next
+
+    mov rcx, r8
+    shl rcx, 4
+    mov rax, [r12 + rcx]            /* t */
+    mov rdx, rax
+    shl rdx, 8
+    shr rdx, 8                      /* payload = t & !PARAM_TAG_MASK */
+    mov rcx, rax
+    shr rax, 56                     /* pbits */
+    test rax, rax
+    jz .Lret_write_sources
+    test ecx, 0xFFFF                /* (t & ALL_SOURCE_BITS) != 0 */
+    jz .Lret_param_bits
+.Lret_write_sources:
+    or [rsi + 160], rdx
+    test rax, rax
+    jz .Lcfg_inst_next
+
+.Lret_param_bits:
+    xor ecx, ecx
+.Lret_param_loop:
+    bt rax, rcx
+    jnc .Lret_param_next
+    or [rsi + rcx*8], rdx
+.Lret_param_next:
+    inc rcx
+    cmp rcx, 8
+    jb .Lret_param_loop
+    jmp .Lcfg_inst_next
+
+/* --- OP_STORE_FIELD_SUMMARY (15): val_var=src2(r9) --- */
+.Lop_store_field_summary:
+    cmp r9, r14
+    jae .Lcfg_bad_cfg
+    cmp dword ptr [rbp + F_FINAL_PASS], 0
+    je .Lcfg_inst_next
+    mov rsi, [rbx + CTX_OUT_SUMMARY]
+    test rsi, rsi
+    jz .Lcfg_inst_next
+
+    mov rcx, r9
+    shl rcx, 4
+    mov rax, [r12 + rcx]
+    shl rax, 8
+    shr rax, 8
+    or [rsi + 176], rax
+    jmp .Lcfg_inst_next
+
+.Lcfg_inst_next:
+    inc dword ptr [rbp + F_INST_IDX]
+    jmp .Lcfg_inst_loop
+
+/* --- After block instructions: propagate to enabled successors --- */
+.Lcfg_after_insts:
+    cmp dword ptr [rbp + F_FINAL_PASS], 0
+    jne .Lcfg_next_block
+
+    test dword ptr [rbp + F_BRANCH_MODE], 1
+    jz .Lcfg_prop_false
+    mov rax, [rbp + F_CUR_BLOCK_PTR]
+    mov edi, [rax + 8]              /* succ_true */
+    cmp edi, MAPLE_NO_BLOCK
+    je .Lcfg_prop_false
+    call .Lcfg_propagate_succ
+
+.Lcfg_prop_false:
+    test dword ptr [rbp + F_BRANCH_MODE], 2
+    jz .Lcfg_next_block
+    mov rax, [rbp + F_CUR_BLOCK_PTR]
+    mov edi, [rax + 12]             /* succ_false */
+    cmp edi, MAPLE_NO_BLOCK
+    je .Lcfg_next_block
+    call .Lcfg_propagate_succ
+
+.Lcfg_next_block:
+    inc dword ptr [rbp + F_BLOCK_IDX]
+    jmp .Lcfg_block_loop
+
+.Lcfg_pass_end:
+    cmp dword ptr [rbp + F_FINAL_PASS], 0
+    jne .Lcfg_ok
+
+    inc qword ptr [rbp + F_ITERS_RUN]
+    cmp dword ptr [rbp + F_CHANGED], 0
+    jne .Lcfg_fp_iter
+
+.Lcfg_fp_done:
+    mov rax, [rbp + F_ITERS_RUN]
+    mov [rbx + CTX_ITERS_RUN], eax
+
+    mov dword ptr [rbp + F_FINAL_PASS], 1
+    mov dword ptr [rbp + F_BLOCK_IDX], 0
+    jmp .Lcfg_block_loop
+
+/* --- Helper: propagate out_b (r12) -> in_states[succ (edi)] with SSE2 16B fast skip --- */
+.Lcfg_propagate_succ:
+    mov edi, edi                    /* zero-extend succ */
+    mov rax, [rbx + CTX_BLOCK_REACH]
+    cmp byte ptr [rax + rdi], 0
+    jne .Lprop_join
+    mov byte ptr [rax + rdi], 1
+    mov dword ptr [rbp + F_CHANGED], 1
+
+.Lprop_join:
+    mov rsi, rdi
+    imul rsi, [rbp + F_BLOCK_STRIDE]
+    add rsi, [rbx + CTX_IN_STATES]  /* dst = &in_states[succ * num_vars] */
+    mov rdi, r12                    /* src = out_b */
+    mov rcx, r14                    /* v_rem = num_vars */
+    mov r11, 0x0300000000000000     /* CONST_TOP_VAL */
+    xor edx, edx                    /* local changed */
+
+.Lprop_loop:
+    movdqu xmm0, [rsi]              /* in_slot */
+    movdqu xmm1, [rdi]              /* out_slot */
+    movdqa xmm2, xmm0
+    pcmpeqb xmm2, xmm1
+    pmovmskb eax, xmm2
+    cmp eax, 0xFFFF
+    je .Lprop_next                  /* identical 128-bit slot -> skip! */
+
+    mov rax, [rsi + 0]              /* in_taint */
+    mov r8, [rsi + 8]               /* in_val */
+    mov r9, [rdi + 0]               /* out_taint */
+    mov r10, [rdi + 8]              /* out_val */
+    or r9, rax                      /* new_taint */
+
+    /* new_val lattice join */
+    test r8, r8
+    jz .Lprop_use_out
+    test r10, r10
+    jz .Lprop_use_in
+    cmp r8, r10
+    je .Lprop_use_in
+    mov r10, r11                    /* CONST_TOP_VAL */
+    jmp .Lprop_check_diff
+.Lprop_use_in:
+    mov r10, r8
+.Lprop_use_out:
+.Lprop_check_diff:
+    xor rax, r9
+    xor r8, r10
+    or rax, r8
+    jz .Lprop_next
+    mov [rsi + 0], r9
+    mov [rsi + 8], r10
+    mov edx, 1
+
+.Lprop_next:
+    add rsi, 16
+    add rdi, 16
+    dec rcx
+    jnz .Lprop_loop
+
+    test edx, edx
+    jz .Lprop_ret
+    mov dword ptr [rbp + F_CHANGED], 1
+.Lprop_ret:
+    ret
+
+/* --- Exit paths --- */
+.Lcfg_ok:
+    xor eax, eax
+    jmp .Lcfg_epilogue
+
+.Lcfg_null:
+    mov eax, MAPLE_ERR_NULL_PTR
+    jmp .Lcfg_epilogue
+
+.Lcfg_hit_cap:
+    mov eax, MAPLE_ERR_HIT_CAP
+    jmp .Lcfg_epilogue
+
+.Lcfg_bad_cfg:
+    mov eax, MAPLE_ERR_BAD_CFG
+
+.Lcfg_epilogue:
+    add rsp, F_FRAME_SUB
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+.Lcfg_null_early:
+    mov eax, MAPLE_ERR_NULL_PTR
+    ret
+
+.Lcfg_bad_abi_early:
+    mov eax, MAPLE_ERR_BAD_ABI
+    ret
+
+#if defined(__linux__) && defined(__ELF__)
+.section .note.GNU-stack,"",@progbits
+#endif

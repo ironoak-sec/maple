@@ -1,0 +1,11 @@
+[package]
+name = "maple-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Secondary Ironoak assembly sink parser (SQL/Bash/HTML) and unified IaC/AWS CDK/Dockerfile property graph"
+
+[dependencies]
+ironoak.workspace = true
+maple-abi.workspace = true

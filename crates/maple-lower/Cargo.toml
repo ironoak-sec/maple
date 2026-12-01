@@ -1,0 +1,11 @@
+[package]
+name = "maple-lower"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Direct Ironoak CST to Maple Micro-IR lowerer and zero-build polyglot cross-file call-graph linker"
+
+[dependencies]
+ironoak.workspace = true
+maple-abi.workspace = true
