@@ -62,14 +62,10 @@ extern "C" {
 #define MAPLE_INT_CHECK_I32_RANGE 3u
 
 /* Typestate bits (within ALL_TYPESTATE_BITS = 0x000FFFF000000000ULL) */
-#define MAPLE_TS_FREED            (1ULL << 41)
 #define MAPLE_TS_FIXED_BUF        (1ULL << 45)
 #define MAPLE_HAZ_MEM_OOB         (1ULL << 46)
 #define MAPLE_TS_ALLOCATED        (1ULL << 47)
 #define MAPLE_TS_PTR_OFFSET       (1ULL << 48)
-
-/* MapleSummaryEdge::pad edge flag bits */
-#define MAPLE_EDGE_FLAG_CONDITIONAL_CALL 1u
 
 #if defined(_MSC_VER)
 #define MAPLE_ALIGN16 __declspec(align(16))
@@ -144,7 +140,7 @@ typedef struct MapleSummaryEdge {
     uint32_t callee_idx;             /* offset 4  */
     uint8_t  arg_param_map[8];       /* offset 8  */
     uint32_t ret_reaches_caller_ret; /* offset 16 */
-    uint32_t pad;                    /* offset 20: edge flags (bit 0 = MAPLE_EDGE_FLAG_CONDITIONAL_CALL) */
+    uint32_t pad;                    /* offset 20 */
     uint64_t arg_sanitize_mask;      /* offset 24 */
 } MapleSummaryEdge;                  /* size 32   */
 

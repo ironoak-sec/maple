@@ -506,14 +506,9 @@ ENTRY(maple_compose_summaries):
     mov w6, #1
 
 .Lcs_param_typestate:
-    /* Propagate param_typestate_out: caller.param_typestate_out[p] |= callee.param_typestate_out[j]
-     * When EDGE_FLAG_CONDITIONAL_CALL (edge.pad bit 0) is set, mask off TS_FREED (1 << 41). */
+    /* Propagate param_typestate_out: caller.param_typestate_out[p] |= callee.param_typestate_out[j] */
     add x15, x12, #320
     ldr x15, [x15, x9, lsl #3]      /* callee.param_typestate_out[j] */
-    ldr w16, [x8, #20]              /* edge.pad (edge_flags) */
-    tbz w16, #0, .Lcs_ts_apply
-    bic x15, x15, #0x0000020000000000 /* mask off TS_FREED (1 << 41) */
-.Lcs_ts_apply:
     cbz x15, .Lcs_param_next
     add x16, x11, #320
     ldr x17, [x16, x10, lsl #3]     /* caller.param_typestate_out[p] */
@@ -1558,7 +1553,6 @@ ENTRY(maple_solve_cfg):
     ldr x0, [x19, #CTX_OUT_SUMMARY]
     cbz x0, .Lcall_ts_next
     and x15, x15, #0x000ffff000000000 /* ts_out & ALL_TYPESTATE_BITS */
-    bic x15, x15, #0x0000020000000000 /* mask off TS_FREED (computed by exit-block MUST-free pass) */
     cbz x15, .Lcall_ts_next
     lsr x16, x17, #56               /* caller ptags = out[arg_var].taint >> 56 */
     cbz x16, .Lcall_ts_next
@@ -1845,7 +1839,6 @@ ENTRY(maple_solve_cfg):
     ldr x11, [x19, #CTX_OUT_SUMMARY]
     cbz x11, .Lcfg_inst_next
     and x12, x7, #0x000ffff000000000 /* imm & ALL_TYPESTATE_BITS */
-    bic x12, x12, #0x0000020000000000 /* mask off TS_FREED (computed by exit-block MUST-free pass) */
     cbz x12, .Lcfg_inst_next
     lsr x13, x10, #56                /* ptags = out[dst].taint >> 56 */
     cbz x13, .Lcfg_inst_next
@@ -2049,7 +2042,7 @@ ENTRY(maple_solve_cfg):
 
 .Lcfg_pass_end:
     ldr w0, [x29, #F_FINAL_PASS]
-    cbnz w0, .Lcfg_must_free
+    cbnz w0, .Lcfg_ok
 
     ldr x1, [x29, #F_ITERS_RUN]
     add x1, x1, #1
@@ -2066,129 +2059,6 @@ ENTRY(maple_solve_cfg):
     str w0, [x29, #F_FINAL_PASS]
     str wzr, [x29, #F_BLOCK_IDX]
     b .Lcfg_block_loop
-
-/* --- Post-pass: Exit-block MUST-free computation for TS_FREED (1 << 41) --- */
-.Lcfg_must_free:
-    ldr x0, [x19, #CTX_OUT_SUMMARY]
-    cbz x0, .Lcfg_ok
-
-    mov x1, #0                      /* saw_freed_mask = 0 (8-bit) */
-    mov x2, #0                      /* saw_nonfreed_real_mask = 0 (8-bit) */
-    mov x3, #0                      /* b = 0 */
-    ldr x4, [x29, #F_BLOCK_STRIDE]  /* num_vars * 32 */
-    movz x5, #0x0300, lsl #48       /* CONST_TOP_VAL */
-
-.Lmf_block_loop:
-    cmp x3, x20
-    b.hs .Lmf_apply
-    ldrb w6, [x28, x3]              /* block_reach[b] */
-    cbz w6, .Lmf_block_next
-
-    add x6, x23, x3, lsl #4         /* &blocks[b] */
-    ldr w7, [x6, #8]                /* succ_true */
-    cmn w7, #1
-    b.ne .Lmf_block_next
-    ldr w7, [x6, #12]               /* succ_false */
-    cmn w7, #1
-    b.ne .Lmf_block_next
-
-    /* Reachable CFG exit block: scan out_states[b * num_vars + v] for TS_FREED */
-    mul x7, x3, x4
-    add x7, x26, x7                 /* ptr = &out_states[b * num_vars] */
-    mov x8, x21                     /* v_rem = num_vars */
-    mov x9, #0                      /* block_freed_mask = 0 */
-.Lmf_var_loop:
-    ldr x10, [x7, #0]               /* out[b][v].taint */
-    tbz x10, #41, .Lmf_var_next     /* skip if TS_FREED (bit 41) not set */
-    lsr x11, x10, #56               /* param_tags (bits 56..63) */
-    orr x9, x9, x11
-.Lmf_var_next:
-    add x7, x7, #32
-    subs x8, x8, #1
-    b.ne .Lmf_var_loop
-
-    orr x1, x1, x9                  /* saw_freed_mask |= block_freed_mask */
-
-    /* Check if exit block b is a trivial void early-return (e.g. `if (!p) return;`):
-     *   inst_len >= 2,
-     *   inst[end - 2] == OP_KILL(dst=tmp, imm=CONST_TOP_VAL),
-     *   inst[end - 1] == OP_RETURN(src1=tmp),
-     *   and all preceding insts in [start .. end - 2) are guards/NOPs
-     *   (OP_NOP, OP_GUARD_SANITIZE, OP_CHARSET_GUARD, or OP_TYPESTATE with aux=TS_OP_CLEAR). */
-    ldr w10, [x6, #0]               /* inst_start */
-    ldr w11, [x6, #4]               /* inst_len */
-    cmp x11, #2
-    b.lo .Lmf_real_exit
-
-    add x12, x10, x11               /* end = inst_start + inst_len */
-    sub x13, x12, #2                /* prev_idx = end - 2 */
-    add x14, x24, x13, lsl #4       /* &insts[end - 2] */
-    ldrb w15, [x14, #0]             /* prev.op */
-    cmp w15, #5                     /* OP_KILL */
-    b.ne .Lmf_real_exit
-    ldr x15, [x14, #8]              /* prev.imm */
-    cmp x15, x5                     /* CONST_TOP_VAL */
-    b.ne .Lmf_real_exit
-    ldrh w16, [x14, #2]             /* prev.dst */
-
-    add x14, x14, #16               /* &insts[end - 1] */
-    ldrb w15, [x14, #0]             /* last.op */
-    cmp w15, #14                    /* OP_RETURN */
-    b.ne .Lmf_real_exit
-    ldrh w15, [x14, #4]             /* last.src1 */
-    cmp w15, w16
-    b.ne .Lmf_real_exit
-
-    mov x12, x10                    /* k = inst_start */
-.Lmf_prefix_loop:
-    cmp x12, x13
-    b.hs .Lmf_block_next            /* trivial void early-return -> skip! */
-    add x14, x24, x12, lsl #4       /* &insts[k] */
-    ldrb w15, [x14, #0]             /* k.op */
-    cbz w15, .Lmf_prefix_next       /* OP_NOP (0) */
-    cmp w15, #8                     /* OP_GUARD_SANITIZE (8) */
-    b.eq .Lmf_prefix_next
-    cmp w15, #17                    /* OP_CHARSET_GUARD (17) */
-    b.eq .Lmf_prefix_next
-    cmp w15, #19                    /* OP_TYPESTATE (19) */
-    b.ne .Lmf_real_exit
-    ldrb w15, [x14, #1]             /* k.aux */
-    cmp w15, #1                     /* TS_OP_CLEAR (1) */
-    b.ne .Lmf_real_exit
-.Lmf_prefix_next:
-    add x12, x12, #1
-    b .Lmf_prefix_loop
-
-.Lmf_real_exit:
-    mvn x10, x9
-    and x10, x10, #0xFF
-    orr x2, x2, x10                 /* saw_nonfreed_real_mask |= (!block_freed_mask) & 0xFF */
-
-.Lmf_block_next:
-    add x3, x3, #1
-    b .Lmf_block_loop
-
-.Lmf_apply:
-    bic x1, x1, x2                  /* must_free_mask = saw_freed_mask & !saw_nonfreed_real_mask */
-    and x1, x1, #0xFF
-    cbz x1, .Lcfg_ok
-    add x0, x0, #320                /* &out_summary.param_typestate_out[0] */
-    mov x3, #0                      /* p = 0 */
-    mov x4, #1
-    lsl x4, x4, #41                 /* TS_FREED = 1 << 41 */
-.Lmf_apply_loop:
-    mov x5, #1
-    lsl x5, x5, x3
-    tst x1, x5
-    b.eq .Lmf_apply_next
-    ldr x6, [x0, x3, lsl #3]
-    orr x6, x6, x4
-    str x6, [x0, x3, lsl #3]
-.Lmf_apply_next:
-    add x3, x3, #1
-    cmp x3, #8
-    b.lo .Lmf_apply_loop
-    b .Lcfg_ok
 
 /* --- Helper: propagate out_b -> in_states[succ (w0)] with NEON 32B fast skip --- */
 .Lcfg_propagate_succ:

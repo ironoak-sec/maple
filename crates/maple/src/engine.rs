@@ -42,10 +42,9 @@ use maple_runtime::{
     solve_cfg_with_masks,
 };
 use maple_verify::{
-    HoleConstraint, IacFinding, MultiHoleVerdict, SinkVerdict, all_iac_rules,
-    all_polyglot_static_rules, analyze_iac_file, analyze_polyglot_static_file,
-    default_required_charset_for_rule, detect_and_verify_erasure_shape, format_witness_chars,
-    verify_bash_sink, verify_html_sink, verify_multi_hole_sink, verify_sql_sink,
+    IacFinding, SinkVerdict, all_iac_rules, all_polyglot_static_rules, analyze_iac_file,
+    analyze_polyglot_static_file, default_required_charset_for_rule, format_witness_chars,
+    verify_bash_sink, verify_html_sink, verify_sql_sink,
 };
 
 use crate::ioq::evaluate_ioq_rules;
@@ -1212,83 +1211,12 @@ fn analyze_function_pass3(
         };
         let mut verified_ctx: Option<(&'static str, String)> = None;
         let mut suppressed = false;
-        let mut multi_hole_decided = false;
 
-        // First-class `StrExpr` multi-hole per-slot Two-Compiler proof:
-        // Reads each individual hole's exact post-assembly `(taint_mask, MapleCharSet128)` from
-        // `SolverScratch::block_out_slot` and proves every hole independently against its own
-        // Ironoak L2 AST slot (e.g., `WHERE id = {int(uid)} AND name = '{no_quote}'`).
-        let multi_sec_lang = match hit.rule_id {
-            1 => Some("sql"),
-            2 => Some("bash"),
-            3 => Some("html"),
-            5 => Some("url"),
-            8 => Some("ldap"),
-            9 => Some("xpath"),
-            _ => None,
-        };
-        let has_single_tpl = func
+        // Secondary Ironoak AST + CharSet128 grammar-slot exploitability proof.
+        if let Some(tpl) = func
             .sink_templates
             .iter()
-            .any(|t| t.inst_idx == hit.inst_idx);
-        if !is_typestate_hit
-            && let Some(sec_lang) = multi_sec_lang
-            && let Some(sse) = func.sink_str_exprs.iter().find(|s| {
-                s.inst_idx == hit.inst_idx
-                    && (s.known_rule_id == Some(hit.rule_id) || s.known_rule_id.is_none())
-            })
-            && let Some(mat) = sse.expr.materialize()
-            && (mat.hole_vars.len() >= 2 || !has_single_tpl)
-        {
-            let holes: Vec<HoleConstraint> = mat
-                .hole_vars
-                .iter()
-                .map(|&(hole_id, var_id)| {
-                    let slot = scratch
-                        .block_out_slot(sse.block_idx as usize, var_id)
-                        .or_else(|| scratch.var_slot_joined_reachable(var_id))
-                        .unwrap_or_default();
-                    HoleConstraint {
-                        hole_id,
-                        var_id,
-                        taint_mask: slot.taint,
-                        charset: slot.charset,
-                    }
-                })
-                .collect();
-            match verify_multi_hole_sink(sec_lang, &mat.template, &holes) {
-                MultiHoleVerdict::ProvenSafe { .. } => {
-                    *sec_suppressed += 1;
-                    suppressed = true;
-                    multi_hole_decided = true;
-                }
-                MultiHoleVerdict::Confirmed {
-                    slot_kind,
-                    witness_chars,
-                    ..
-                } => {
-                    *sec_verified += 1;
-                    let detail = if !witness_chars.is_empty() {
-                        format!(
-                            "{slot_kind}; witness chars {}",
-                            format_witness_chars(witness_chars)
-                        )
-                    } else {
-                        slot_kind
-                    };
-                    verified_ctx = Some((sec_lang, detail));
-                    multi_hole_decided = true;
-                }
-                MultiHoleVerdict::Inconclusive => {}
-            }
-        }
-
-        // Secondary Ironoak AST + CharSet128 grammar-slot exploitability proof (single-sentinel fallback).
-        if !multi_hole_decided
-            && let Some(tpl) = func
-                .sink_templates
-                .iter()
-                .find(|t| t.inst_idx == hit.inst_idx)
+            .find(|t| t.inst_idx == hit.inst_idx)
         {
             let verdict = match tpl.secondary_lang {
                 "sql" => verify_sql_sink(&tpl.template),
@@ -1327,8 +1255,7 @@ fn analyze_function_pass3(
                 }
                 SinkVerdict::Unknown => {}
             }
-        } else if !multi_hole_decided
-            && !is_typestate_hit
+        } else if !is_typestate_hit
             && !hit_charset.is_empty()
             && let Some(req_cs) = default_required_charset_for_rule(hit.rule_id)
             && hit_charset.intersect(req_cs).is_empty()
@@ -1609,181 +1536,6 @@ fn analyze_function_pass3(
             message: format!(
                 "{}: HTML entity escaping is insufficient in `{}` [verified via Ironoak HTML AST: {}]",
                 rule.name, func.name, context
-            ),
-            remediation: sast_remediation(rule.rule_id).to_string(),
-            snippet,
-            trace,
-        });
-    }
-
-    // Zero-Catalog Two-Compiler Code/Data Erasure-Shape Proof:
-    // For any escaping unknown/uncatalogued call (`known_rule_id == None`) receiving a
-    // symbolic `StrExpr` (`Const` skeleton + dynamic `Hole`(s)), ask Ironoak's L2 assembly
-    // parsers whether the assembled string forms a genuine SQL / HTML / Bash / XPath / LDAP
-    // program AND whether any tainted hole can mutate its exact AST slot!
-    // Also handles multi-hole HTML escape-bypass (`known_rule_id == Some(3)`) where `html.escape`
-    // cleared `HAZ_XSS` on a slot like `<a href="{escaped}">`.
-    let mut emitted_shape_spans: HashSet<(u32, u32)> = HashSet::new();
-    for sse in &func.sink_str_exprs {
-        if hit_inst_indices.contains(&sse.inst_idx)
-            || !scratch.block_is_reachable(sse.block_idx as usize)
-        {
-            continue;
-        }
-        let is_unknown_call = sse.known_rule_id.is_none();
-        let is_html_bypass_check = sse.known_rule_id == Some(3);
-        if !is_unknown_call && !is_html_bypass_check {
-            continue;
-        }
-        let Some(mat) = sse.expr.materialize() else {
-            continue;
-        };
-        let mut has_external_taint = false;
-        let mut has_param_taint = false;
-        let holes: Vec<HoleConstraint> = mat
-            .hole_vars
-            .iter()
-            .map(|&(hole_id, var_id)| {
-                let mut slot = scratch
-                    .block_out_slot(sse.block_idx as usize, var_id)
-                    .or_else(|| scratch.var_slot_joined_reachable(var_id))
-                    .unwrap_or_default();
-                if (slot.taint & ALL_SOURCE_BITS) != 0 {
-                    has_external_taint = true;
-                    if is_html_bypass_check {
-                        // Restore `HAZ_XSS` bit so `verify_multi_hole_sink("html", ...)` checks
-                        // whether surviving charset breaks out of `href`/`<script>`/`on*` slots.
-                        slot.taint |= maple_abi::HAZ_XSS;
-                    }
-                }
-                if (slot.taint & PARAM_TAG_MASK) != 0 {
-                    has_param_taint = true;
-                }
-                HoleConstraint {
-                    hole_id,
-                    var_id,
-                    taint_mask: slot.taint,
-                    charset: slot.charset,
-                }
-            })
-            .collect();
-
-        if !has_external_taint
-            && (is_html_bypass_check
-                || !has_param_taint
-                || !allow_library_root_param_hits
-                || ctx.discovered_framework_wrappers.contains(&gid))
-        {
-            continue;
-        }
-
-        let confirmed = if is_html_bypass_check {
-            match verify_multi_hole_sink("html", &mat.template, &holes) {
-                MultiHoleVerdict::Confirmed {
-                    var_id,
-                    rule_id,
-                    slot_kind,
-                    witness_chars,
-                    ..
-                } => Some(("html", var_id, rule_id, slot_kind, witness_chars)),
-                _ => None,
-            }
-        } else {
-            match detect_and_verify_erasure_shape(&mat.template, &mat.const_skeleton, &holes) {
-                Some((
-                    shape_kind,
-                    MultiHoleVerdict::Confirmed {
-                        var_id,
-                        rule_id,
-                        slot_kind,
-                        witness_chars,
-                        ..
-                    },
-                )) => Some((
-                    shape_kind.lang_name(),
-                    var_id,
-                    rule_id,
-                    slot_kind,
-                    witness_chars,
-                )),
-                _ => None,
-            }
-        };
-
-        let Some((sec_lang, viol_var, rule_id, slot_kind, witness_chars)) = confirmed else {
-            continue;
-        };
-        if !emitted_shape_spans.insert((rule_id, sse.span.0)) {
-            continue;
-        }
-        let Some(rule) = rule_by_id(rule_id) else {
-            continue;
-        };
-        *sec_verified += 1;
-        hit_inst_indices.insert(sse.inst_idx);
-
-        let sink_loc = resolve_span(path, line_offsets, sse.span.0, sse.span.1);
-        let snippet = extract_snippet(src, line_offsets, sink_loc.start_line);
-        let mut trace = Vec::new();
-        if let Some(orig) = scratch.var_origin(viol_var)
-            && orig != MAPLE_NO_ORIGIN
-            && orig != sse.inst_idx
-            && let Some(&(orig_s, orig_e)) = func.inst_spans.get(orig as usize)
-        {
-            let orig_loc = resolve_span(path, line_offsets, orig_s, orig_e);
-            let orig_snip = extract_snippet(src, line_offsets, orig_loc.start_line);
-            let orig_slot = scratch
-                .block_out_slot(sse.block_idx as usize, viol_var)
-                .unwrap_or_default();
-            trace.push(TaintStepRecord {
-                location: orig_loc,
-                message: format!(
-                    "Untrusted input enters `{}` ({})",
-                    func.name,
-                    describe_source_bits(orig_slot.taint)
-                ),
-                snippet: if orig_snip.is_empty() {
-                    None
-                } else {
-                    Some(orig_snip)
-                },
-            });
-        }
-        trace.push(TaintStepRecord {
-            location: sink_loc.clone(),
-            message: format!(
-                "Code/data erasure shape reaches `{}` ({slot_kind})",
-                sse.callee_name
-            ),
-            snippet: if snippet.is_empty() {
-                None
-            } else {
-                Some(snippet.clone())
-            },
-        });
-
-        let witness_str = if !witness_chars.is_empty() {
-            format!("; witness chars {}", format_witness_chars(witness_chars))
-        } else {
-            String::new()
-        };
-        out_findings.push(Finding {
-            rule_id: rule.id.to_string(),
-            rule_name: rule.name.to_string(),
-            cwe: rule.cwe.to_string(),
-            severity: Severity::from_sast_str(rule.severity),
-            confidence: Confidence::High,
-            pack: RulePack::Sast,
-            language: lang_name,
-            location: sink_loc,
-            message: format!(
-                "{}: untrusted input in `{}` reaches `{}` [two-compiler shape proof via Ironoak {} AST: {}{}]",
-                rule.name,
-                func.name,
-                sse.callee_name,
-                sec_lang.to_ascii_uppercase(),
-                slot_kind,
-                witness_str
             ),
             remediation: sast_remediation(rule.rule_id).to_string(),
             snippet,

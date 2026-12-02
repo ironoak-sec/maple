@@ -16,14 +16,7 @@ use std::collections::{HashMap, HashSet};
 
 use maple_abi::{MapleSummaryEdge, OP_CALL_SUMMARY, OP_NOP};
 
-use crate::lower::{
-    FileImport, LoweredFile, LoweredFunction, PendingCallSite, merge_field_str_expr,
-};
-use crate::str_expr::{SinkStrExpr, StrExpr};
-
-/// Hard per-function cap on tracked `(receiver_var, field_name) -> StrExpr` entries
-/// for cross-file OOP builder composition.
-const MAX_RECEIVER_FIELD_ENTRIES: usize = 16;
+use crate::lower::{FileImport, LoweredFile, PendingCallSite};
 
 /// Output of linking a workspace of lowered files.
 #[derive(Clone, Debug)]
@@ -196,7 +189,6 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
     let mut summary_edges = Vec::new();
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); total_functions];
     let mut seen_edges: HashSet<(u32, u32)> = HashSet::new();
-    let mut resolved_targets_by_func: Vec<Vec<Vec<u32>>> = vec![Vec::new(); total_functions];
     let mut resolved_calls = 0usize;
     let mut unresolved_calls = 0usize;
 
@@ -209,7 +201,6 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
 
             let mut nop_sink_insts: HashSet<u32> = HashSet::new();
             let mut resolved_cs_targets: Vec<Option<u32>> = vec![None; func.call_sites.len()];
-            let mut per_cs_targets: Vec<Vec<u32>> = vec![Vec::new(); func.call_sites.len()];
             for (cs_idx, cs) in func.call_sites.iter().enumerate() {
                 let factory_ret_types: &[String] = cs
                     .receiver_source_call
@@ -230,7 +221,6 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                 if let Some(&primary_gid) = targets.first() {
                     resolved_calls += 1;
                     resolved_cs_targets[cs_idx] = Some(primary_gid);
-                    per_cs_targets[cs_idx] = targets.clone();
                     if let Some(inst) = func.insts.get_mut(cs.inst_idx as usize)
                         && inst.op == OP_CALL_SUMMARY
                     {
@@ -249,14 +239,13 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                             nop_sink_insts.insert(sink_idx);
                         }
                     }
-                    let is_conditional_call = cs.block_idx != 0 && func.blocks.len() > 1;
                     for target_gid in targets {
                         summary_edges.push(MapleSummaryEdge {
                             caller_idx: caller_gid,
                             callee_idx: target_gid,
                             arg_param_map: cs.arg_param_map,
                             ret_reaches_caller_ret: u32::from(cs.ret_reaches_caller_ret),
-                            pad: u32::from(is_conditional_call),
+                            pad: 0,
                             arg_sanitize_mask: cs.arg_sanitize_mask,
                         });
                         if seen_edges.insert((caller_gid, target_gid)) {
@@ -267,29 +256,15 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                     unresolved_calls += 1;
                 }
             }
-            resolved_targets_by_func[caller_gid as usize] = per_cs_targets;
             if !nop_sink_insts.is_empty() {
                 func.sink_templates
                     .retain(|t| !nop_sink_insts.contains(&t.inst_idx));
-                func.sink_str_exprs
-                    .retain(|s| !nop_sink_insts.contains(&s.inst_idx));
-                func.pending_call_sinks
-                    .retain(|s| !nop_sink_insts.contains(&s.inst_idx));
             }
         }
     }
 
     // 3. Compute iterative Tarjan SCC bottom-up topological order (leaves / callees first).
     let topo_order = tarjan_scc_bottom_up(total_functions, &adj);
-
-    // 4. Bottom-up cross-file `StrExpr` & workspace class-field composition.
-    compose_workspace_str_exprs(
-        files,
-        &index,
-        &func_locations,
-        &resolved_targets_by_func,
-        &topo_order,
-    );
 
     LinkedWorkspace {
         total_functions,
@@ -299,539 +274,6 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
         resolved_calls,
         unresolved_calls,
     }
-}
-
-/// Composes first-class [`StrExpr`]s across workspace class fields and resolved cross-file
-/// function calls in bottom-up topological order (`topo_order`, callees before callers).
-fn compose_workspace_str_exprs(
-    files: &mut [LoweredFile],
-    index: &WorkspaceIndex,
-    func_locations: &[(usize, usize)],
-    resolved_targets_by_func: &[Vec<Vec<u32>>],
-    topo_order: &[usize],
-) {
-    let total_functions = func_locations.len();
-
-    // 4a-pre. Extract per-method OOP builder field summaries BEFORE workspace-wide field
-    //         fallback mutates `sink_str_exprs`/`ret_str_expr`, recovering exact `StrPart::Field`
-    //         placeholders for both forward-order and reverse-order methods.
-    let mut method_field_writes: Vec<Vec<(String, String, StrExpr)>> =
-        vec![Vec::new(); total_functions];
-    let mut method_field_sinks: Vec<Vec<(StrExpr, String)>> = vec![Vec::new(); total_functions];
-    let mut method_field_rets: Vec<Option<StrExpr>> = vec![None; total_functions];
-
-    for (gid, &(f_idx, l_idx)) in func_locations.iter().enumerate() {
-        let func = &files[f_idx].functions[l_idx];
-        method_field_writes[gid] = func.field_str_writes.clone();
-
-        if func.field_str_reads.is_empty() && func.inherited_field_expansions.is_empty() {
-            continue;
-        }
-        for sse in func
-            .sink_str_exprs
-            .iter()
-            .chain(func.pending_call_sinks.iter())
-        {
-            if method_field_sinks[gid].len() >= 8 {
-                break;
-            }
-            let sym = unexpand_method_fields(&sse.expr, func);
-            if sym.has_field()
-                && !method_field_sinks[gid]
-                    .iter()
-                    .any(|(e, c)| e == &sym && c == &sse.callee_name)
-            {
-                method_field_sinks[gid].push((sym, sse.callee_name.clone()));
-            }
-        }
-        if let Some(ref re) = func.ret_str_expr {
-            let sym = unexpand_method_fields(re, func);
-            if sym.has_field() {
-                method_field_rets[gid] = Some(sym);
-            }
-        } else if let Some(rv) = func.ret_call_var
-            && let Some((_, _, fname)) = func.field_str_reads.iter().find(|(v, _, _)| *v == rv)
-        {
-            method_field_rets[gid] = Some(StrExpr::field(fname));
-        }
-    }
-
-    // 4a. Merge workspace-wide class-field `StrExpr`s across all files.
-    let mut workspace_field_str_exprs: HashMap<(String, String), StrExpr> = HashMap::new();
-    for file in files.iter() {
-        for (k, expr) in &file.field_str_exprs {
-            merge_field_str_expr(&mut workspace_field_str_exprs, k.clone(), expr.clone());
-        }
-    }
-
-    // Build child -> parents lookup for inherited field `StrExpr` fallback.
-    let mut child_to_parents: HashMap<String, Vec<String>> = HashMap::new();
-    for (parent, children) in &index.parent_to_children {
-        for child in children {
-            let entry = child_to_parents.entry(child.clone()).or_default();
-            if !entry.contains(parent) {
-                entry.push(parent.clone());
-            }
-        }
-    }
-
-    // 4b. Resolve deferred `self.field` / `this.field` reads (e.g. peer methods declared before
-    //     the setter, inherited base-class fields, or split-file `impl` / partial classes).
-    if !workspace_field_str_exprs.is_empty() {
-        for file in files.iter_mut() {
-            for func in &mut file.functions {
-                if func.field_str_reads.is_empty() {
-                    continue;
-                }
-                let already_expanded: HashSet<u16> = func
-                    .inherited_field_expansions
-                    .iter()
-                    .map(|(v, _, _)| *v)
-                    .collect();
-                let reads = std::mem::take(&mut func.field_str_reads);
-                for (dst_var, cls, fname) in reads {
-                    if already_expanded.contains(&dst_var) {
-                        continue;
-                    }
-                    let found = lookup_field_str_expr(
-                        &workspace_field_str_exprs,
-                        &child_to_parents,
-                        &cls,
-                        &fname,
-                    );
-                    let Some(field_expr) = found else {
-                        continue;
-                    };
-                    let rebound = field_expr.rebind_holes(dst_var);
-                    for sse in &mut func.sink_str_exprs {
-                        if sse.expr.contains_hole(dst_var) {
-                            sse.expr = sse.expr.substitute_var(dst_var, &rebound);
-                        }
-                    }
-                    for pcs in &mut func.pending_call_sinks {
-                        if pcs.expr.contains_hole(dst_var) {
-                            pcs.expr = pcs.expr.substitute_var(dst_var, &rebound);
-                        }
-                    }
-                    if let Some(ref mut ret_expr) = func.ret_str_expr
-                        && ret_expr.contains_hole(dst_var)
-                    {
-                        *ret_expr = ret_expr
-                            .substitute_var(dst_var, &rebound)
-                            .bind_params(&func.param_vars);
-                    }
-                    for cs in &mut func.call_sites {
-                        for (i, &av) in cs.arg_vars.iter().enumerate() {
-                            if let Some(slot) = cs.arg_str_exprs.get_mut(i) {
-                                if let Some(existing) = slot {
-                                    if existing.contains_hole(dst_var) {
-                                        *existing = existing.substitute_var(dst_var, &rebound);
-                                    }
-                                } else if av == dst_var {
-                                    *slot = Some(rebound.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 4c. Bottom-up inter-procedural `StrExpr` & cross-file OOP builder composition in `topo_order`.
-    let mut resolved_ret_str_exprs: Vec<Option<StrExpr>> = vec![None; total_functions];
-    for (gid, &(f_idx, l_idx)) in func_locations.iter().enumerate() {
-        resolved_ret_str_exprs[gid] = files[f_idx].functions[l_idx].ret_str_expr.clone();
-    }
-
-    for &gid in topo_order {
-        let (f_idx, l_idx) = func_locations[gid];
-        let func = &mut files[f_idx].functions[l_idx];
-        let cs_targets = &resolved_targets_by_func[gid];
-        let mut internal_builder_call_insts: HashSet<u32> = HashSet::new();
-        let mut receiver_field_str_exprs: HashMap<(u16, String), StrExpr> = HashMap::new();
-        let mut synthesized_field_sinks: Vec<SinkStrExpr> = Vec::new();
-
-        // Precompute which call site indices write each register so we resolve the latest
-        // producing call site before a sink when a variable is reused across multiple calls.
-        let mut var_writer_calls: HashMap<u16, Vec<(usize, u32)>> = HashMap::new();
-        for (idx, cs) in func.call_sites.iter().enumerate() {
-            var_writer_calls
-                .entry(cs.ret_var)
-                .or_default()
-                .push((idx, cs.inst_idx));
-            for &alias in &cs.ret_alias_vars {
-                var_writer_calls
-                    .entry(alias)
-                    .or_default()
-                    .push((idx, cs.inst_idx));
-            }
-        }
-
-        let num_cs = func.call_sites.len();
-        for cs_idx in 0..num_cs {
-            let targets = match cs_targets.get(cs_idx) {
-                Some(t) if !t.is_empty() => t,
-                _ => continue,
-            };
-
-            let (
-                cs_inst_idx,
-                cs_block_idx,
-                cs_ret_var,
-                cs_recv_var,
-                cs_recv_name,
-                cs_arg_vars,
-                cs_arg_exprs,
-                cs_ret_aliases,
-                cs_span,
-            ) = {
-                let cs = &func.call_sites[cs_idx];
-                (
-                    cs.inst_idx,
-                    cs.block_idx,
-                    cs.ret_var,
-                    cs.receiver_var,
-                    cs.receiver_name.clone(),
-                    cs.arg_vars.clone(),
-                    cs.arg_str_exprs.clone(),
-                    cs.ret_alias_vars.clone(),
-                    (cs.start_byte, cs.end_byte),
-                )
-            };
-            let arg_refs: Vec<Option<&StrExpr>> = cs_arg_exprs.iter().map(Option::as_ref).collect();
-
-            // Forward same-class `self.helper()` / `this.helper()` field sinks & writes upward.
-            if matches!(cs_recv_name.as_deref(), Some("self" | "this" | "$this")) {
-                for &tgid in targets {
-                    let t = tgid as usize;
-                    if t == gid {
-                        continue;
-                    }
-                    let child_sinks = method_field_sinks[t].clone();
-                    for (se, cname) in child_sinks {
-                        if method_field_sinks[gid].len() >= 8 {
-                            break;
-                        }
-                        if !method_field_sinks[gid]
-                            .iter()
-                            .any(|(e, c)| e == &se && c == &cname)
-                        {
-                            method_field_sinks[gid].push((se, cname));
-                        }
-                    }
-                }
-            }
-
-            // Instantiate OOP receiver field writes (`b.where_name(raw)` or `b = QueryBuilder(raw)`).
-            let mut wrote_any_field = false;
-            for &tgid in targets {
-                for (_cls, fname, bound_field) in &method_field_writes[tgid as usize] {
-                    let fallback = cs_recv_var.unwrap_or(cs_ret_var);
-                    let inst_field =
-                        bound_field.instantiate_for_call(&arg_refs, &cs_arg_vars, fallback);
-                    if !inst_field.has_const() {
-                        continue;
-                    }
-                    wrote_any_field = true;
-                    if let Some(rv) = cs_recv_var {
-                        insert_bounded_receiver_field(
-                            &mut receiver_field_str_exprs,
-                            rv,
-                            fname,
-                            inst_field.clone(),
-                        );
-                    }
-                    insert_bounded_receiver_field(
-                        &mut receiver_field_str_exprs,
-                        cs_ret_var,
-                        fname,
-                        inst_field.clone(),
-                    );
-                    for &alias in &cs_ret_aliases {
-                        insert_bounded_receiver_field(
-                            &mut receiver_field_str_exprs,
-                            alias,
-                            fname,
-                            inst_field.clone(),
-                        );
-                    }
-                }
-            }
-            // Fluent builder chaining (`b.where_name(raw).where_org(org).execute_query()`):
-            // preserve prior receiver fields onto the returned fluent reference.
-            if wrote_any_field && let Some(rv) = cs_recv_var {
-                let prior: Vec<(String, StrExpr)> = receiver_field_str_exprs
-                    .iter()
-                    .filter(|&(&(v, _), _)| v == rv)
-                    .map(|((_, f), e)| (f.clone(), e.clone()))
-                    .collect();
-                for (fname, fexpr) in prior {
-                    insert_bounded_receiver_field(
-                        &mut receiver_field_str_exprs,
-                        cs_ret_var,
-                        &fname,
-                        fexpr.clone(),
-                    );
-                    for &alias in &cs_ret_aliases {
-                        insert_bounded_receiver_field(
-                            &mut receiver_field_str_exprs,
-                            alias,
-                            &fname,
-                            fexpr.clone(),
-                        );
-                    }
-                }
-            }
-
-            // Instantiate OOP receiver field-consuming sinks (`b.execute_query()`).
-            if let Some(rv) = cs_recv_var {
-                for &tgid in targets {
-                    for (sym_sink, inner_callee) in &method_field_sinks[tgid as usize] {
-                        let (sub_fields, sub_any) = sym_sink.substitute_fields(|fname| {
-                            receiver_field_str_exprs.get(&(rv, fname.to_string()))
-                        });
-                        if !sub_any || sub_fields.has_field() {
-                            continue;
-                        }
-                        let inst_sink =
-                            sub_fields.instantiate_for_call(&arg_refs, &cs_arg_vars, rv);
-                        if inst_sink.is_erasure_shape() {
-                            synthesized_field_sinks.push(SinkStrExpr {
-                                inst_idx: cs_inst_idx,
-                                block_idx: cs_block_idx,
-                                expr: inst_sink,
-                                known_rule_id: None,
-                                callee_name: inner_callee.clone(),
-                                span: cs_span,
-                            });
-                        }
-                    }
-                }
-            }
-
-            // Prefer receiver-field-specialized return (`q = b.build()`) when available,
-            // otherwise fall back to standard cross-file `ret_str_expr`.
-            let field_ret_expr = cs_recv_var.and_then(|rv| {
-                targets.iter().find_map(|&tgid| {
-                    let sym_ret = method_field_rets.get(tgid as usize)?.as_ref()?;
-                    let (sub, sub_any) = sym_ret.substitute_fields(|fname| {
-                        receiver_field_str_exprs.get(&(rv, fname.to_string()))
-                    });
-                    (sub_any && !sub.has_field() && sub.has_const()).then_some(sub)
-                })
-            });
-
-            let best_callee_expr = field_ret_expr.or_else(|| {
-                targets
-                    .iter()
-                    .filter_map(|&tgid| resolved_ret_str_exprs.get(tgid as usize)?.as_ref())
-                    .max_by_key(|e| {
-                        (
-                            usize::from(e.has_param()),
-                            usize::from(e.has_hole()),
-                            e.parts.len(),
-                        )
-                    })
-                    .cloned()
-            });
-
-            let Some(callee_expr) = best_callee_expr else {
-                continue;
-            };
-
-            let all_targets_have_body = targets.iter().all(|&tgid| {
-                index
-                    .func_has_body
-                    .get(tgid as usize)
-                    .copied()
-                    .unwrap_or(false)
-            });
-
-            if all_targets_have_body {
-                internal_builder_call_insts.insert(cs_inst_idx);
-            }
-
-            let instantiated =
-                callee_expr.instantiate_for_call(&arg_refs, &cs_arg_vars, cs_ret_var);
-
-            let mut vars_to_sub: Vec<u16> = Vec::with_capacity(1 + cs_ret_aliases.len());
-            vars_to_sub.push(cs_ret_var);
-            for alias in cs_ret_aliases {
-                if !vars_to_sub.contains(&alias) {
-                    vars_to_sub.push(alias);
-                }
-            }
-
-            let is_latest_writer = |var: u16, target_inst_idx: u32| -> bool {
-                if target_inst_idx <= cs_inst_idx {
-                    return false;
-                }
-                let Some(writers) = var_writer_calls.get(&var) else {
-                    return true;
-                };
-                !writers.iter().any(|&(other_cs, other_inst)| {
-                    other_cs != cs_idx && other_inst > cs_inst_idx && other_inst < target_inst_idx
-                })
-            };
-
-            // Propagate into subsequent calls' `arg_str_exprs` inside the same function
-            // so chained builders (`c = build_where(u); q = wrap_select(c); exec(q)`) compose!
-            for later_cs in &mut func.call_sites[cs_idx + 1..] {
-                let later_inst = later_cs.inst_idx;
-                for (arg_i, &av) in later_cs.arg_vars.iter().enumerate() {
-                    if let Some(slot) = later_cs.arg_str_exprs.get_mut(arg_i) {
-                        if let Some(existing) = slot {
-                            for &v in &vars_to_sub {
-                                if existing.contains_hole(v) && is_latest_writer(v, later_inst) {
-                                    *existing = existing.substitute_var(v, &instantiated);
-                                }
-                            }
-                        } else if vars_to_sub.contains(&av) && is_latest_writer(av, later_inst) {
-                            *slot = Some(instantiated.clone());
-                        }
-                    }
-                }
-            }
-
-            // Substitute into `sink_str_exprs`.
-            for sse in &mut func.sink_str_exprs {
-                for &v in &vars_to_sub {
-                    if sse.expr.contains_hole(v) && is_latest_writer(v, sse.inst_idx) {
-                        sse.expr = sse.expr.substitute_var(v, &instantiated);
-                    }
-                }
-            }
-
-            // Substitute into `pending_call_sinks` (direct pass-through `q = build_query(u); exec(q)`).
-            for pcs in &mut func.pending_call_sinks {
-                for &v in &vars_to_sub {
-                    if pcs.expr.contains_hole(v) && is_latest_writer(v, pcs.inst_idx) {
-                        pcs.expr = pcs.expr.substitute_var(v, &instantiated);
-                    }
-                }
-            }
-
-            // Compose into `func.ret_str_expr` (or pass-through `func.ret_call_var`) so callers of
-            // `func` see the full multi-hop symbolic string expression!
-            if let Some(ref mut ret_expr) = func.ret_str_expr {
-                let mut changed = false;
-                for &v in &vars_to_sub {
-                    if ret_expr.contains_hole(v) {
-                        *ret_expr = ret_expr.substitute_var(v, &instantiated);
-                        changed = true;
-                    }
-                }
-                if changed {
-                    *ret_expr = ret_expr.bind_params(&func.param_vars);
-                }
-            } else if let Some(rv) = func.ret_call_var
-                && vars_to_sub.contains(&rv)
-                && instantiated.has_const()
-            {
-                func.ret_str_expr = Some(instantiated.bind_params(&func.param_vars));
-            }
-        }
-
-        // Remove unknown-call `SinkStrExpr`s targeting internal resolved string-builders so
-        // zero-catalog shape detection fires ONLY at the true escaping boundary or known sink!
-        if !internal_builder_call_insts.is_empty() {
-            func.sink_str_exprs.retain(|sse| {
-                !(sse.known_rule_id.is_none()
-                    && internal_builder_call_insts.contains(&sse.inst_idx))
-            });
-        }
-
-        // Append OOP receiver-field-composed sinks synthesized at runner call sites (`b.execute_query()`).
-        for synth in synthesized_field_sinks {
-            let dup = func.sink_str_exprs.iter().any(|existing| {
-                existing.inst_idx == synth.inst_idx
-                    && existing.known_rule_id == synth.known_rule_id
-                    && existing.expr == synth.expr
-            });
-            if !dup {
-                func.sink_str_exprs.push(synth);
-            }
-        }
-
-        // Promote any resolved `pending_call_sinks` that now form an erasure shape.
-        let pending = std::mem::take(&mut func.pending_call_sinks);
-        for pcs in pending {
-            if !pcs.expr.is_erasure_shape() {
-                continue;
-            }
-            if pcs.callee_name == "<http_return>" && !pcs.expr.has_html_markup() {
-                continue;
-            }
-            if pcs.known_rule_id.is_none() && internal_builder_call_insts.contains(&pcs.inst_idx) {
-                continue;
-            }
-            let dup = func.sink_str_exprs.iter().any(|existing| {
-                existing.inst_idx == pcs.inst_idx
-                    && existing.known_rule_id == pcs.known_rule_id
-                    && existing.expr == pcs.expr
-            });
-            if !dup {
-                func.sink_str_exprs.push(pcs);
-            }
-        }
-
-        resolved_ret_str_exprs[gid] = func.ret_str_expr.clone();
-    }
-}
-
-fn unexpand_method_fields(expr: &StrExpr, func: &LoweredFunction) -> StrExpr {
-    let mut out = expr.clone();
-    for (dst_var, field_name, expanded) in &func.inherited_field_expansions {
-        if out.contains_hole(*dst_var) {
-            out = out.unexpand_field(*dst_var, expanded, field_name);
-        }
-    }
-    for (dst_var, _cls, field_name) in &func.field_str_reads {
-        if out.contains_hole(*dst_var) {
-            out = out.substitute_var(*dst_var, &StrExpr::field(field_name));
-        }
-    }
-    out.bind_params(&func.param_vars)
-}
-
-fn insert_bounded_receiver_field(
-    map: &mut HashMap<(u16, String), StrExpr>,
-    recv_var: u16,
-    field_name: &str,
-    expr: StrExpr,
-) {
-    let key = (recv_var, field_name.to_string());
-    if map.contains_key(&key) || map.len() < MAX_RECEIVER_FIELD_ENTRIES {
-        map.insert(key, expr);
-    }
-}
-
-fn lookup_field_str_expr<'a>(
-    fields: &'a HashMap<(String, String), StrExpr>,
-    child_to_parents: &HashMap<String, Vec<String>>,
-    class_name: &str,
-    field_name: &str,
-) -> Option<&'a StrExpr> {
-    if let Some(expr) = fields.get(&(class_name.to_string(), field_name.to_string())) {
-        return Some(expr);
-    }
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut stack: Vec<String> = vec![class_name.to_string()];
-    visited.insert(class_name.to_string());
-    while let Some(cur) = stack.pop() {
-        if let Some(parents) = child_to_parents.get(&cur) {
-            for parent in parents {
-                if let Some(expr) = fields.get(&(parent.clone(), field_name.to_string())) {
-                    return Some(expr);
-                }
-                if visited.insert(parent.clone()) {
-                    stack.push(parent.clone());
-                }
-            }
-        }
-    }
-    None
 }
 
 fn resolve_call_site_targets(
