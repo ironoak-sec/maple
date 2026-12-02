@@ -447,15 +447,22 @@ fn parse_c_define_macros(
 /// parenthesized subexpressions, and `+`, `-`, `*`, `/`, `<<`, `>>`, unary `-`/`+`) for array
 /// bounds and allocation sizes.
 fn eval_c_const_int_expr(fb: &FnBuilder<'_>, raw: &str) -> Option<i64> {
-    eval_c_const_int_expr_rec(fb, raw, 0)
+    let mut budget = 64u32;
+    eval_c_const_int_expr_rec(fb, raw, 0, &mut budget)
 }
 
-fn eval_c_const_int_expr_rec(fb: &FnBuilder<'_>, raw: &str, depth: u32) -> Option<i64> {
-    if depth > 12 {
+fn eval_c_const_int_expr_rec(
+    fb: &FnBuilder<'_>,
+    raw: &str,
+    depth: u32,
+    budget: &mut u32,
+) -> Option<i64> {
+    if depth > 12 || *budget == 0 {
         return None;
     }
+    *budget -= 1;
     let mut s = raw.trim();
-    if s.is_empty() {
+    if s.is_empty() || s.len() > 256 || s.contains([';', '{', '}', '\n']) {
         return None;
     }
     // Strip outer balanced parentheses
@@ -492,7 +499,7 @@ fn eval_c_const_int_expr_rec(fb: &FnBuilder<'_>, raw: &str, depth: u32) -> Optio
             return Some(ci);
         }
         if let Some(mac_val) = fb.file_ctx.c_obj_macros.get(s) {
-            return eval_c_const_int_expr_rec(fb, mac_val, depth + 1);
+            return eval_c_const_int_expr_rec(fb, mac_val, depth + 1, budget);
         }
         return None;
     }
@@ -507,11 +514,13 @@ fn eval_c_const_int_expr_rec(fb: &FnBuilder<'_>, raw: &str, depth: u32) -> Optio
             && !arg_txt.contains(',')
         {
             let substituted = substitute_c_macro_ident(body, param, arg_txt);
-            return eval_c_const_int_expr_rec(fb, &substituted, depth + 1);
+            return eval_c_const_int_expr_rec(fb, &substituted, depth + 1, budget);
         }
     }
 
-    // Split on lowest-precedence binary operators outside parentheses (right-to-left for left-assoc)
+    // Split on lowest-precedence binary operators outside parentheses (right-to-left for left-assoc).
+    // Never backtrack across failed operator splits: if the unique rightmost split is non-constant,
+    // the entire expression is non-constant.
     for ops in [&["+", "-"][..], &["<<", ">>"][..], &["*", "/"][..]] {
         let mut bal = 0i32;
         let bytes = s.as_bytes();
@@ -523,18 +532,34 @@ fn eval_c_const_int_expr_rec(fb: &FnBuilder<'_>, raw: &str, depth: u32) -> Optio
                 b'(' => bal -= 1,
                 _ => {}
             }
-            if bal != 0 || i == 0 {
+            if bal != 0 || i == 0 || !s.is_char_boundary(i) {
                 continue;
             }
             for &op in ops {
                 let olen = op.len();
-                if i + olen <= bytes.len() && &s[i..i + olen] == op {
+                if i + olen <= bytes.len()
+                    && s.is_char_boundary(i + olen)
+                    && &bytes[i..i + olen] == op.as_bytes()
+                {
+                    // Skip `->`, `++`, `--`, `+=`, `-=`, `*=`, `/=`
+                    if olen == 1 && i + 1 < bytes.len() {
+                        let next_b = bytes[i + 1];
+                        if (op == "-" && (next_b == b'>' || next_b == b'-'))
+                            || (op == "+" && next_b == b'+')
+                            || next_b == b'='
+                        {
+                            continue;
+                        }
+                    }
                     // Skip unary sign immediately following another operator or `(`
                     let left = s[..i].trim();
                     let right = s[i + olen..].trim();
                     if left.is_empty()
                         || right.is_empty()
-                        || left.ends_with(['+', '-', '*', '/', '(', '<', '>'])
+                        || left.ends_with([
+                            '+', '-', '*', '/', '(', '<', '>', '&', '|', '^', '=', '!', '?', ':',
+                            ',',
+                        ])
                     {
                         continue;
                     }
@@ -542,20 +567,17 @@ fn eval_c_const_int_expr_rec(fb: &FnBuilder<'_>, raw: &str, depth: u32) -> Optio
                     if olen == 1 && (op == "<" || op == ">") {
                         continue;
                     }
-                    if let (Some(lv), Some(rv)) = (
-                        eval_c_const_int_expr_rec(fb, left, depth + 1),
-                        eval_c_const_int_expr_rec(fb, right, depth + 1),
-                    ) {
-                        return match op {
-                            "+" => lv.checked_add(rv),
-                            "-" => lv.checked_sub(rv),
-                            "*" => lv.checked_mul(rv),
-                            "/" => (rv != 0).then(|| lv / rv),
-                            "<<" => u32::try_from(rv).ok().and_then(|sh| lv.checked_shl(sh)),
-                            ">>" => u32::try_from(rv).ok().and_then(|sh| lv.checked_shr(sh)),
-                            _ => None,
-                        };
-                    }
+                    let lv = eval_c_const_int_expr_rec(fb, left, depth + 1, budget)?;
+                    let rv = eval_c_const_int_expr_rec(fb, right, depth + 1, budget)?;
+                    return match op {
+                        "+" => lv.checked_add(rv),
+                        "-" => lv.checked_sub(rv),
+                        "*" => lv.checked_mul(rv),
+                        "/" => (rv != 0).then(|| lv / rv),
+                        "<<" => u32::try_from(rv).ok().and_then(|sh| lv.checked_shl(sh)),
+                        ">>" => u32::try_from(rv).ok().and_then(|sh| lv.checked_shr(sh)),
+                        _ => None,
+                    };
                 }
             }
         }
@@ -563,10 +585,10 @@ fn eval_c_const_int_expr_rec(fb: &FnBuilder<'_>, raw: &str, depth: u32) -> Optio
 
     // Unary `+` / `-`
     if let Some(rest) = s.strip_prefix('-') {
-        return eval_c_const_int_expr_rec(fb, rest, depth + 1).and_then(i64::checked_neg);
+        return eval_c_const_int_expr_rec(fb, rest, depth + 1, budget).and_then(i64::checked_neg);
     }
     if let Some(rest) = s.strip_prefix('+') {
-        return eval_c_const_int_expr_rec(fb, rest, depth + 1);
+        return eval_c_const_int_expr_rec(fb, rest, depth + 1, budget);
     }
     None
 }

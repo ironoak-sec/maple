@@ -7480,4 +7480,26 @@ def eval_non_exiting_guard():
             "Non-exiting guard (`pass`) must still fire `eval(s)` CodeI; hits = {hits:?}"
         );
     }
+
+    #[test]
+    fn c_const_int_expr_long_nonconst_no_exponential_blowup() {
+        let src = r#"
+void process(int *a, int n) {
+    for (int i = n - 1 + 2 - 3 + 4 - 5 + 6 - 7 + 8 - 9 + 10 - 11 + 12 - 13 + 14 - 15 + 16 - 17; i >= 0; --i) {
+        a[i] = i;
+    }
+}
+"#;
+        let start = std::time::Instant::now();
+        let lowered = parse_and_lower(0, "loop_expr.c", "c", src);
+        assert!(
+            !lowered.functions.is_empty(),
+            "C function should lower cleanly"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "long non-constant C expression in loop must lower in milliseconds, took {:?}",
+            start.elapsed()
+        );
+    }
 }
