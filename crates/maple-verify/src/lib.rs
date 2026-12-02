@@ -13,6 +13,8 @@ pub use iac::{
 };
 pub use polyglot_static::{all_polyglot_static_rules, analyze_polyglot_static_file};
 pub use secondary::{
-    SinkVerdict, TAINT_SENTINEL, default_required_charset_for_rule, format_witness_chars,
-    verify_bash_sink, verify_html_sink, verify_sql_sink,
+    DifferentialVerdict, EmbeddedLang, HoleConstraint, MAX_MULTI_HOLES, SinkVerdict,
+    TAINT_SENTINEL, default_required_charset_for_rule, detect_and_prove_embedded_shape,
+    format_witness_chars, prove_differential_ast, verify_bash_sink, verify_html_sink,
+    verify_sql_sink,
 };

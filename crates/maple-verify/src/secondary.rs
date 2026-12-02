@@ -148,6 +148,7 @@ thread_local! {
     static SQL_PARSER: RefCell<Parser<'static>> = RefCell::new(Parser::new(Language::sql()));
     static HTML_PARSER: RefCell<Parser<'static>> = RefCell::new(Parser::new(Language::html()));
     static BASH_PARSER: RefCell<Parser<'static>> = RefCell::new(Parser::new(Language::bash()));
+    static JS_PARSER: RefCell<Parser<'static>> = RefCell::new(Parser::new(Language::javascript()));
 }
 
 fn parse_with_cached(
@@ -973,6 +974,1367 @@ fn is_in_bash_comment(src: &str, byte_pos: usize) -> bool {
         }
     }
     false
+}
+
+// =============================================================================
+// Two-Compiler Differential AST-Invariance Prover (SQL / HTML / Bash + nested JS)
+// =============================================================================
+
+/// Maximum number of distinct tainted hole sentinels (`__MAPLE_H0__` .. `__MAPLE_H7__`)
+/// supported in a single multi-hole template.
+pub const MAX_MULTI_HOLES: usize = 8;
+
+const HOLE_SENTINEL_PREFIX: &str = "__MAPLE_H";
+const HOLE_SENTINEL_LEN: usize = 12; // "__MAPLE_H0__".len()
+
+const SAFE_HOLE_TOKENS: [&str; MAX_MULTI_HOLES] = [
+    "mapleh0", "mapleh1", "mapleh2", "mapleh3", "mapleh4", "mapleh5", "mapleh6", "mapleh7",
+];
+
+/// Priority-ordered ASCII structural bytes (punctuation, quotes, whitespace, control
+/// line breaks) so unsanitized holes trigger an AST mutation on the first few parses.
+const PRIORITY_STRUCTURAL_BYTES: &[u8] = &[
+    b'\'', b'"', b'`', b';', b'<', b'>', b'$', b'(', b')', b' ', b'\n', b'\r', b'\t', b'\\', b'|',
+    b'&', b'=', b'/', b'*', b'-', b'+', b'{', b'}', b'[', b']', b',', b':', b'#', b'!', b'?', b'~',
+    b'^', b'%', b'@', b'.', b'_', 0x0b, 0x0c,
+];
+
+/// Real Ironoak-compiled embedded target languages (no hand-rolled byte scanners).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbeddedLang {
+    Sql,
+    Html,
+    Bash,
+}
+
+impl EmbeddedLang {
+    pub fn rule_id(self) -> u32 {
+        match self {
+            Self::Sql => 1,
+            Self::Bash => 2,
+            Self::Html => 3,
+        }
+    }
+
+    pub fn hazard_bit(self) -> u64 {
+        match self {
+            Self::Sql => maple_abi::HAZ_SQLI,
+            Self::Bash => maple_abi::HAZ_CMDI,
+            Self::Html => maple_abi::HAZ_XSS,
+        }
+    }
+
+    pub fn lang_name(self) -> &'static str {
+        match self {
+            Self::Sql => "sql",
+            Self::Html => "html",
+            Self::Bash => "bash",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "sql" => Some(Self::Sql),
+            "html" => Some(Self::Html),
+            "bash" => Some(Self::Bash),
+            _ => None,
+        }
+    }
+}
+
+/// Per-hole abstract taint and surviving 128-bit ASCII character-set constraint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HoleConstraint {
+    pub hole_id: u8,
+    pub var_id: u16,
+    pub taint_mask: u64,
+    pub charset: MapleCharSet128,
+}
+
+/// Verdict produced by the two-compiler differential AST-invariance prover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DifferentialVerdict {
+    /// Proven by Ironoak differential AST parsing: a probe built solely from characters
+    /// surviving in `hole.charset` mutates the target language's AST (or activates a
+    /// nested JS/URI interpreter in `<script>` / `on*` / `href`).
+    AstMutated {
+        hole_id: u8,
+        var_id: u16,
+        rule_id: u32,
+        lang: EmbeddedLang,
+        slot_description: String,
+        witness_probe: String,
+        witness_chars: MapleCharSet128,
+    },
+    /// Proven AST-invariant: no probe built from characters surviving in ANY tainted
+    /// hole's `MapleCharSet128` mutates the target language's AST.
+    AstInvariant {
+        lang: EmbeddedLang,
+        slots_checked: usize,
+        summary: String,
+    },
+    /// Template did not parse cleanly as the target language or contained no active holes.
+    Inconclusive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HoleOccurrence {
+    hole_id: u8,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AstShapeNode {
+    depth: u16,
+    kind: &'static str,
+    is_named: bool,
+    has_error: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AstShapeSig {
+    root_has_error: bool,
+    nodes: Vec<AstShapeNode>,
+}
+
+impl AstShapeSig {
+    fn from_tree(parser: ProbeParser, tree: &Tree<'static>) -> Self {
+        let root = tree.root();
+        let root_has_error = root.has_error();
+        let mut nodes = Vec::with_capacity(64);
+        let mut stack: Vec<(NodeRef<'_, 'static>, u16)> = vec![(root, 0)];
+        while let Some((node, depth)) = stack.pop() {
+            let raw_kind = node.kind();
+            let (kind, is_named) = match parser {
+                // Ironoak's Bash grammar splits unquoted literal words into `identifier`,
+                // `function_name`, or `word_text` purely on lexical spelling (e.g. `-`/`.`),
+                // all reducing identically to a single plain `word` with no shell semantics.
+                ProbeParser::Bash
+                    if matches!(raw_kind, "identifier" | "function_name" | "word_text") =>
+                {
+                    ("word_text", true)
+                }
+                _ => (raw_kind, node.is_named()),
+            };
+            nodes.push(AstShapeNode {
+                depth,
+                kind,
+                is_named,
+                has_error: node.has_error(),
+            });
+            // Ironoak's HTML grammar tokenizes `<script>`/`<style>` bodies as one
+            // `raw_byte` leaf per byte inside `raw_text`. Keeping the `raw_text` node
+            // without expanding per-byte leaves ensures length changes inside `raw_text`
+            // are not mistaken for HTML structure mutations (while `</script>` breakout
+            // still mutates the enclosing `script_element` / sibling nodes, and JS AST
+            // invariance is proven separately by `JS_PARSER`).
+            if parser == ProbeParser::Html && raw_kind == "raw_text" {
+                continue;
+            }
+            if depth < 256 {
+                let start_len = stack.len();
+                for child in node.children() {
+                    stack.push((child, depth + 1));
+                }
+                stack[start_len..].reverse();
+            }
+        }
+        Self {
+            root_has_error,
+            nodes,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeParser {
+    Sql,
+    Html,
+    Bash,
+    JavaScript,
+}
+
+impl ProbeParser {
+    fn from_embedded(lang: EmbeddedLang) -> Self {
+        match lang {
+            EmbeddedLang::Sql => Self::Sql,
+            EmbeddedLang::Html => Self::Html,
+            EmbeddedLang::Bash => Self::Bash,
+        }
+    }
+
+    fn parse(self, source: &str) -> Option<Tree<'static>> {
+        match self {
+            Self::Sql => parse_with_cached(&SQL_PARSER, Language::sql, source),
+            Self::Html => parse_with_cached(&HTML_PARSER, Language::html, source),
+            Self::Bash => parse_with_cached(&BASH_PARSER, Language::bash, source),
+            Self::JavaScript => parse_with_cached(&JS_PARSER, Language::javascript, source),
+        }
+    }
+}
+
+struct CandidateProbe {
+    probe: String,
+    witness_chars: MapleCharSet128,
+}
+
+/// Replaces `__MAPLE_H0__`..`__MAPLE_H7__` in `template` with safe alphanumeric
+/// identifiers `mapleh0`..`mapleh7` (or `override_hole`'s probe for one hole),
+/// returning the substituted string and the byte span of every hole occurrence.
+fn substitute_multi_holes(
+    template: &str,
+    override_hole: Option<(u8, &str)>,
+) -> (String, Vec<HoleOccurrence>) {
+    let mut out = String::with_capacity(template.len());
+    let mut occs = Vec::new();
+    let bytes = template.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let Some(rel) = template[i..].find(HOLE_SENTINEL_PREFIX) else {
+            out.push_str(&template[i..]);
+            break;
+        };
+        let pos = i + rel;
+        out.push_str(&template[i..pos]);
+
+        if pos + HOLE_SENTINEL_LEN <= bytes.len()
+            && (b'0'..=b'7').contains(&bytes[pos + 9])
+            && bytes[pos + 10] == b'_'
+            && bytes[pos + 11] == b'_'
+        {
+            let hole_id = bytes[pos + 9] - b'0';
+            let repl = match override_hole {
+                Some((target_id, probe)) if target_id == hole_id => probe,
+                _ => SAFE_HOLE_TOKENS[hole_id as usize],
+            };
+            let start = out.len();
+            out.push_str(repl);
+            let end = out.len();
+            occs.push(HoleOccurrence {
+                hole_id,
+                start,
+                end,
+            });
+            i = pos + HOLE_SENTINEL_LEN;
+        } else {
+            out.push_str(HOLE_SENTINEL_PREFIX);
+            i = pos + HOLE_SENTINEL_PREFIX.len();
+        }
+    }
+
+    (out, occs)
+}
+
+/// Splices `probe` into `safe_slice` at the given relative byte ranges (sorted, non-overlapping).
+fn splice_ranges(safe_slice: &str, rel_ranges: &[(usize, usize)], probe: &str) -> String {
+    let mut out = String::with_capacity(safe_slice.len() + probe.len() * rel_ranges.len());
+    let mut cursor = 0usize;
+    for &(start, end) in rel_ranges {
+        if start >= cursor && end <= safe_slice.len() {
+            out.push_str(&safe_slice[cursor..start]);
+            out.push_str(probe);
+            cursor = end;
+        }
+    }
+    if cursor <= safe_slice.len() {
+        out.push_str(&safe_slice[cursor..]);
+    }
+    out
+}
+
+fn tree_has_any_kind(tree: &Tree<'static>, predicate: impl Fn(&str) -> bool) -> bool {
+    let mut stack = vec![tree.root()];
+    while let Some(node) = stack.pop() {
+        if predicate(node.kind()) {
+            return true;
+        }
+        for child in node.children() {
+            stack.push(child);
+        }
+    }
+    false
+}
+
+fn is_valid_baseline(lang: EmbeddedLang, tree: &Tree<'static>) -> bool {
+    let root = tree.root();
+    match lang {
+        EmbeddedLang::Sql => {
+            if root.has_error() {
+                return false;
+            }
+            tree_has_any_kind(tree, |k| {
+                k.ends_with("_statement")
+                    || matches!(
+                        k,
+                        "select_statement"
+                            | "insert_statement"
+                            | "update_statement"
+                            | "delete_statement"
+                            | "with_clause"
+                            | "create_table_statement"
+                            | "alter_table_statement"
+                            | "drop_table_statement"
+                    )
+            })
+        }
+        EmbeddedLang::Html => tree_has_any_kind(tree, |k| {
+            matches!(
+                k,
+                "element"
+                    | "script_element"
+                    | "style_element"
+                    | "void_element"
+                    | "self_closing_element"
+                    | "start_tag"
+                    | "optional_start_tag"
+            )
+        }),
+        EmbeddedLang::Bash => {
+            if root.has_error() {
+                return false;
+            }
+            tree_has_any_kind(tree, |k| {
+                matches!(
+                    k,
+                    "simple_command"
+                        | "pipeline"
+                        | "and_or_list"
+                        | "list"
+                        | "subshell"
+                        | "command_substitution"
+                )
+            })
+        }
+    }
+}
+
+fn all_bytes_in_charset(charset: MapleCharSet128, bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| charset.contains_byte(b))
+}
+
+/// Builds candidate probes strictly from characters surviving in `charset`.
+///
+/// Every non-alphanumeric character in every generated probe is guaranteed to be
+/// present in `charset`.
+fn build_candidate_probes(
+    parser: ProbeParser,
+    hole_id: u8,
+    charset: MapleCharSet128,
+) -> Vec<CandidateProbe> {
+    let mut probes = Vec::new();
+    let token = SAFE_HOLE_TOKENS[hole_id as usize];
+
+    // 1. Minimal single-character structural probes for every surviving non-alnum ASCII
+    //    byte in 0x09..=0x7E, ordered by priority so unsanitized holes confirm on the
+    //    first 1-2 parses with a minimal witness charset.
+    for &b in PRIORITY_STRUCTURAL_BYTES {
+        if !charset.contains_byte(b) || b.is_ascii_alphanumeric() {
+            continue;
+        }
+        let ch = b as char;
+        let single_cs = MapleCharSet128::from_bytes(&[b]);
+
+        // For HTML, emit a well-formed `<maplep>` element probe right at `<` when `>`
+        // also survives so plain-text injection produces a crisp element-injection witness.
+        if parser == ProbeParser::Html && b == b'<' && charset.contains_byte(b'>') {
+            probes.push(CandidateProbe {
+                probe: "<maplep>".to_string(),
+                witness_chars: MapleCharSet128::from_bytes(b"<>"),
+            });
+        }
+
+        // Trailing escape probe for `\` (tests escaping a closing quote `'...'` or `"..."`).
+        if b == b'\\' {
+            probes.push(CandidateProbe {
+                probe: format!("{token}\\"),
+                witness_chars: single_cs,
+            });
+        }
+
+        // Mid-token split probe.
+        probes.push(CandidateProbe {
+            probe: format!("{token}{ch}maplep"),
+            witness_chars: single_cs,
+        });
+    }
+
+    // 2. Multi-character compound breakout probes (strictly gated on EVERY non-alnum
+    //    character in the probe surviving in `charset`).
+    match parser {
+        ProbeParser::Html => {
+            if all_bytes_in_charset(charset, b"</>") {
+                probes.push(CandidateProbe {
+                    probe: "</script><maplep>".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"</>"),
+                });
+                probes.push(CandidateProbe {
+                    probe: "</style><maplep>".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"</>"),
+                });
+            }
+            if all_bytes_in_charset(charset, b"-><") {
+                probes.push(CandidateProbe {
+                    probe: "--><maplep>".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"-><"),
+                });
+            }
+            if all_bytes_in_charset(charset, b"\" =") {
+                probes.push(CandidateProbe {
+                    probe: format!("{token}\" x=y"),
+                    witness_chars: MapleCharSet128::from_bytes(b"\" ="),
+                });
+            }
+            if all_bytes_in_charset(charset, b"' =") {
+                probes.push(CandidateProbe {
+                    probe: format!("{token}' x=y"),
+                    witness_chars: MapleCharSet128::from_bytes(b"' ="),
+                });
+            }
+            if all_bytes_in_charset(charset, b" =") {
+                probes.push(CandidateProbe {
+                    probe: format!("{token} x=y"),
+                    witness_chars: MapleCharSet128::from_bytes(b" ="),
+                });
+            }
+        }
+        ProbeParser::Bash => {
+            if all_bytes_in_charset(charset, b"$()") {
+                probes.push(CandidateProbe {
+                    probe: "$(maplep)".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"$()"),
+                });
+            }
+            if charset.contains_byte(b'`') {
+                probes.push(CandidateProbe {
+                    probe: "`maplep`".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"`"),
+                });
+            }
+            if charset.contains_byte(b'$') {
+                probes.push(CandidateProbe {
+                    probe: "$maplep".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"$"),
+                });
+            }
+            if all_bytes_in_charset(charset, b"${}") {
+                probes.push(CandidateProbe {
+                    probe: "${maplep}".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"${}"),
+                });
+            }
+        }
+        ProbeParser::Sql => {
+            if all_bytes_in_charset(charset, b"*/") {
+                probes.push(CandidateProbe {
+                    probe: "*/maplep".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"*/"),
+                });
+            }
+            if all_bytes_in_charset(charset, b"- ") {
+                probes.push(CandidateProbe {
+                    probe: format!("{token}-- maplep"),
+                    witness_chars: MapleCharSet128::from_bytes(b"- "),
+                });
+            }
+            if charset.contains_byte(b'-') {
+                probes.push(CandidateProbe {
+                    probe: format!("{token}--maplep"),
+                    witness_chars: MapleCharSet128::from_bytes(b"-"),
+                });
+            }
+        }
+        ProbeParser::JavaScript => {
+            if all_bytes_in_charset(charset, b"${}") {
+                probes.push(CandidateProbe {
+                    probe: "${maplep}".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"${}"),
+                });
+            }
+            if all_bytes_in_charset(charset, b"*/") {
+                probes.push(CandidateProbe {
+                    probe: "*/maplep".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"*/"),
+                });
+            }
+        }
+    }
+
+    probes
+}
+
+fn describe_node_slot(prefix: &str, tree: &Tree<'static>, start: usize, end: usize) -> String {
+    let root = tree.root();
+    let node = find_leaf_at_byte(root, start)
+        .unwrap_or_else(|| root.descendant_for_byte_range(start, end));
+    let ancestors = ancestor_kinds(node);
+
+    // Prefer the most specific semantic container kind over generic root kinds.
+    for &kind in &ancestors {
+        if matches!(
+            kind,
+            "string_literal"
+                | "single_quoted_string"
+                | "double_quoted_string"
+                | "quoted_identifier"
+                | "attribute_value"
+                | "attribute_name"
+                | "script_element"
+                | "style_element"
+                | "tag_name"
+                | "comment"
+                | "text"
+                | "command_substitution"
+                | "backtick_command_substitution"
+                | "subshell"
+                | "where_clause"
+                | "order_by_clause"
+                | "from_clause"
+                | "table_reference"
+                | "values_clause"
+                | "set_clause"
+                | "template_string"
+                | "string"
+                | "identifier"
+                | "simple_command"
+        ) {
+            return format!("{prefix} {kind}");
+        }
+    }
+
+    format!("{prefix} {}", node.kind())
+}
+
+fn is_uri_bearing_html_attr(attr_name: &str) -> bool {
+    matches!(
+        attr_name,
+        "href" | "src" | "action" | "formaction" | "data" | "xlink:href" | "srcdoc"
+    )
+}
+
+fn is_event_handler_html_attr(attr_name: &str) -> bool {
+    attr_name.len() >= 3
+        && attr_name.starts_with("on")
+        && attr_name[2..].bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// Runs differential AST-invariance checks on an embedded JavaScript snippet extracted
+/// from an HTML `<script>` body or `on*` event handler attribute.
+fn check_nested_js_differential(
+    js_safe: &str,
+    rel_ranges: &[(usize, usize)],
+    hole: HoleConstraint,
+    context_label: &str,
+) -> Option<DifferentialVerdict> {
+    if rel_ranges.is_empty() {
+        return None;
+    }
+    let safe_tree = ProbeParser::JavaScript.parse(js_safe)?;
+    let safe_sig = AstShapeSig::from_tree(ProbeParser::JavaScript, &safe_tree);
+    let slot_desc = describe_node_slot(context_label, &safe_tree, rel_ranges[0].0, rel_ranges[0].1);
+
+    let probes = build_candidate_probes(ProbeParser::JavaScript, hole.hole_id, hole.charset);
+    for cand in probes {
+        let probe_src = splice_ranges(js_safe, rel_ranges, &cand.probe);
+        let mutated = match ProbeParser::JavaScript.parse(&probe_src) {
+            Some(probe_tree) => {
+                AstShapeSig::from_tree(ProbeParser::JavaScript, &probe_tree) != safe_sig
+            }
+            None => true,
+        };
+        if mutated {
+            return Some(DifferentialVerdict::AstMutated {
+                hole_id: hole.hole_id,
+                var_id: hole.var_id,
+                rule_id: EmbeddedLang::Html.rule_id(),
+                lang: EmbeddedLang::Html,
+                slot_description: slot_desc,
+                witness_probe: cand.probe,
+                witness_chars: cand.witness_chars,
+            });
+        }
+    }
+    None
+}
+
+/// Inspects Ironoak's HTML CST at every occurrence of `hole` to check nested
+/// JavaScript (`<script>` body, `on*` attributes) and URI-scheme (`href`/`src`/...)
+/// interpreters before running outer HTML differential probes.
+fn check_html_nested_interpreters(
+    safe_html: &str,
+    safe_tree: &Tree<'static>,
+    occs: &[HoleOccurrence],
+    hole: HoleConstraint,
+) -> Option<DifferentialVerdict> {
+    let root = safe_tree.root();
+    let hole_occs: Vec<HoleOccurrence> = occs
+        .iter()
+        .copied()
+        .filter(|o| o.hole_id == hole.hole_id)
+        .collect();
+
+    for occ in &hole_occs {
+        let node = find_leaf_at_byte(root, occ.start)
+            .unwrap_or_else(|| root.descendant_for_byte_range(occ.start, occ.end));
+
+        // 1. Enclosing HTML attribute (`on*` JS event handler or URI attribute).
+        if let Some(attr_node) = find_ancestor_of_kind(node, "attribute") {
+            let mut attr_name = String::new();
+            let mut attr_val_range: Option<std::ops::Range<usize>> = None;
+            let mut in_attr_name = false;
+
+            for child in attr_node.children() {
+                match child.kind() {
+                    "attribute_name" | "attribute_name_token" => {
+                        attr_name = node_text(child).trim().to_ascii_lowercase();
+                        if contains_node_range(child, node) {
+                            in_attr_name = true;
+                        }
+                    }
+                    "attribute_value" | "attribute_value_token" => {
+                        attr_val_range = Some(child.byte_range());
+                    }
+                    _ => {}
+                }
+            }
+
+            if !in_attr_name
+                && let Some(val_range) = attr_val_range
+                && val_range.end <= safe_html.len()
+            {
+                let raw_val = &safe_html[val_range.clone()];
+                let (inner_start, inner_end) = if raw_val.len() >= 2
+                    && ((raw_val.starts_with('"') && raw_val.ends_with('"'))
+                        || (raw_val.starts_with('\'') && raw_val.ends_with('\'')))
+                {
+                    (val_range.start + 1, val_range.end - 1)
+                } else {
+                    (val_range.start, val_range.end)
+                };
+
+                // Case A (event handler attribute `on*`): differential JS AST parse.
+                if is_event_handler_html_attr(&attr_name) && inner_start < inner_end {
+                    let js_safe = &safe_html[inner_start..inner_end];
+                    let rel_ranges: Vec<(usize, usize)> = hole_occs
+                        .iter()
+                        .filter(|o| o.start >= inner_start && o.end <= inner_end)
+                        .map(|o| (o.start - inner_start, o.end - inner_start))
+                        .collect();
+                    let label = format!("HTML {attr_name} (JS");
+                    if let Some(mut verdict) =
+                        check_nested_js_differential(js_safe, &rel_ranges, hole, &label)
+                    {
+                        if let DifferentialVerdict::AstMutated {
+                            ref mut slot_description,
+                            ..
+                        } = verdict
+                        {
+                            slot_description.push(')');
+                        }
+                        return Some(verdict);
+                    }
+                }
+
+                // Case B (URI-bearing attribute where the hole sits at the start of the value).
+                if is_uri_bearing_html_attr(&attr_name) && hole.charset.contains_byte(b':') {
+                    let inner = &safe_html[inner_start..inner_end];
+                    let leading_ws = inner
+                        .bytes()
+                        .take_while(|b| b.is_ascii_whitespace() || *b <= 0x1f)
+                        .count();
+                    let trimmed_start = inner_start + leading_ws;
+                    if occ.start == trimmed_start {
+                        let witness_probe =
+                            if hole.charset.intersect(MapleCharSet128::alpha()).is_empty() {
+                                ":".to_string()
+                            } else {
+                                "javascript:x".to_string()
+                            };
+                        return Some(DifferentialVerdict::AstMutated {
+                            hole_id: hole.hole_id,
+                            var_id: hole.var_id,
+                            rule_id: EmbeddedLang::Html.rule_id(),
+                            lang: EmbeddedLang::Html,
+                            slot_description: format!("HTML URI attribute ({attr_name})"),
+                            witness_probe,
+                            witness_chars: MapleCharSet128::from_bytes(b":"),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 2. Inside `<script>` element body (outside start_tag / end_tag).
+        if let Some(script_node) = find_ancestor_of_kind(node, "script_element") {
+            let ancestors = ancestor_kinds(node);
+            let in_tag_header = ancestors.iter().any(|k| {
+                matches!(
+                    *k,
+                    "start_tag" | "end_tag" | "optional_start_tag" | "optional_end_tag"
+                )
+            });
+            if !in_tag_header {
+                let mut body_range: Option<std::ops::Range<usize>> = None;
+                let mut start_tag_end = None;
+                let mut end_tag_start = None;
+                for child in script_node.children() {
+                    match child.kind() {
+                        "raw_text" => {
+                            body_range = Some(child.byte_range());
+                            break;
+                        }
+                        "start_tag" | "optional_start_tag" => {
+                            start_tag_end = Some(child.byte_range().end);
+                        }
+                        "end_tag" | "optional_end_tag" => {
+                            end_tag_start = Some(child.byte_range().start);
+                        }
+                        _ => {}
+                    }
+                }
+                let range = body_range.or_else(|| {
+                    let s = start_tag_end?;
+                    let e = end_tag_start.unwrap_or(script_node.byte_range().end);
+                    (s < e).then_some(s..e)
+                });
+                if let Some(r) = range
+                    && r.end <= safe_html.len()
+                {
+                    let js_safe = &safe_html[r.clone()];
+                    let rel_ranges: Vec<(usize, usize)> = hole_occs
+                        .iter()
+                        .filter(|o| o.start >= r.start && o.end <= r.end)
+                        .map(|o| (o.start - r.start, o.end - r.start))
+                        .collect();
+                    if let Some(mut verdict) = check_nested_js_differential(
+                        js_safe,
+                        &rel_ranges,
+                        hole,
+                        "HTML <script> (JS",
+                    ) {
+                        if let DifferentialVerdict::AstMutated {
+                            ref mut slot_description,
+                            ..
+                        } = verdict
+                        {
+                            slot_description.push(')');
+                        }
+                        return Some(verdict);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Pure, first-principles Two-Compiler Differential AST-Invariance Prover.
+///
+/// Substitutes `__MAPLE_H0__`..`__MAPLE_H7__` with clean alphanumeric tokens
+/// `mapleh0`..`mapleh7` to establish a baseline Ironoak CST shape signature, then
+/// probes each tainted hole strictly using characters surviving in its
+/// [`MapleCharSet128`]. If any probe mutates the Ironoak AST (or activates a nested
+/// JS/URI interpreter inside HTML), returns [`DifferentialVerdict::AstMutated`];
+/// otherwise returns [`DifferentialVerdict::AstInvariant`].
+pub fn prove_differential_ast(
+    lang: EmbeddedLang,
+    template: &str,
+    holes: &[HoleConstraint],
+) -> DifferentialVerdict {
+    let (safe_template, occs) = substitute_multi_holes(template, None);
+    if occs.is_empty() {
+        return DifferentialVerdict::Inconclusive;
+    }
+
+    let hazard = lang.hazard_bit();
+    let active_holes: Vec<HoleConstraint> = holes
+        .iter()
+        .copied()
+        .filter(|h| {
+            (h.hole_id as usize) < MAX_MULTI_HOLES
+                && (h.taint_mask & hazard) != 0
+                && occs.iter().any(|o| o.hole_id == h.hole_id)
+        })
+        .collect();
+
+    if active_holes.is_empty() {
+        return DifferentialVerdict::Inconclusive;
+    }
+
+    let parser = ProbeParser::from_embedded(lang);
+    let Some(safe_tree) = parser.parse(&safe_template) else {
+        return DifferentialVerdict::Inconclusive;
+    };
+
+    if !is_valid_baseline(lang, &safe_tree) {
+        return DifferentialVerdict::Inconclusive;
+    }
+
+    let safe_sig = AstShapeSig::from_tree(parser, &safe_tree);
+    let lang_prefix = match lang {
+        EmbeddedLang::Sql => "SQL",
+        EmbeddedLang::Html => "HTML",
+        EmbeddedLang::Bash => "Bash",
+    };
+
+    let mut slots_checked = 0usize;
+
+    for hole in active_holes {
+        slots_checked += 1;
+        if hole.charset.is_empty() {
+            continue;
+        }
+
+        // 1. Check nested HTML interpreters (<script>, on* event attrs, URI attrs).
+        if lang == EmbeddedLang::Html
+            && let Some(verdict) =
+                check_html_nested_interpreters(&safe_template, &safe_tree, &occs, hole)
+        {
+            return verdict;
+        }
+
+        // 2. Core differential parse loop using probes built strictly from `hole.charset`.
+        let hole_ranges: Vec<(usize, usize)> = occs
+            .iter()
+            .filter(|o| o.hole_id == hole.hole_id)
+            .map(|o| (o.start, o.end))
+            .collect();
+        let slot_desc =
+            describe_node_slot(lang_prefix, &safe_tree, hole_ranges[0].0, hole_ranges[0].1);
+
+        let in_sql_string = lang == EmbeddedLang::Sql
+            && hole_ranges.iter().any(|&(s, _)| {
+                find_leaf_at_byte(safe_tree.root(), s).is_some_and(|leaf| leaf.kind() == "string")
+            });
+
+        // Standard SQL permits multiline string literals / quoted identifiers, whereas
+        // Ironoak's SQL lexer regex excludes `\r\n` inside single-line quoted tokens.
+        // Skip raw `\r`/`\n` probes only when every occurrence sits inside a SQL quoted
+        // literal/identifier token (never inside unquoted SQL or `--` line comments).
+        let effective_charset = if lang == EmbeddedLang::Sql
+            && hole_ranges.iter().all(|&(s, _)| {
+                find_leaf_at_byte(safe_tree.root(), s).is_some_and(|leaf| {
+                    let text = node_text(leaf);
+                    leaf.kind() == "string"
+                        || (leaf.kind() == "identifier"
+                            && matches!(text.as_bytes().first(), Some(b'"' | b'`' | b'[')))
+                })
+            }) {
+            hole.charset
+                .difference(MapleCharSet128::from_bytes(b"\r\n"))
+        } else {
+            hole.charset
+        };
+
+        let mut probes = build_candidate_probes(parser, hole.hole_id, effective_charset);
+
+        // For HTML tag-name slots (`<__MAPLE_H0__>`), check if lowercase `script`
+        // mutates an ordinary `element` into a `script_element`.
+        if lang == EmbeddedLang::Html && all_bytes_in_charset(hole.charset, b"script") {
+            let in_tag_name = hole_ranges.iter().any(|&(s, e)| {
+                let node = find_leaf_at_byte(safe_tree.root(), s)
+                    .unwrap_or_else(|| safe_tree.root().descendant_for_byte_range(s, e));
+                ancestor_kinds(node)
+                    .iter()
+                    .any(|k| matches!(*k, "tag_name" | "void_tag_name" | "optional_end_tag_name"))
+            });
+            if in_tag_name {
+                probes.push(CandidateProbe {
+                    probe: "script".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"script"),
+                });
+            }
+        }
+
+        for cand in probes {
+            let probe_src = splice_ranges(&safe_template, &hole_ranges, &cand.probe);
+            let mutated = match parser.parse(&probe_src) {
+                Some(probe_tree) => AstShapeSig::from_tree(parser, &probe_tree) != safe_sig,
+                None => true,
+            };
+            if mutated {
+                return DifferentialVerdict::AstMutated {
+                    hole_id: hole.hole_id,
+                    var_id: hole.var_id,
+                    rule_id: lang.rule_id(),
+                    lang,
+                    slot_description: slot_desc,
+                    witness_probe: cand.probe,
+                    witness_chars: cand.witness_chars,
+                };
+            }
+        }
+
+        // In MySQL/MariaDB/non-strict SQL dialects, `\` inside a quoted string literal
+        // escapes the closing quote (`'a\' OR 1=1--'`), whereas Ironoak's SQL lexer models
+        // ANSI `''` quoting. Report `\` after the main differential loop so `'` remains the
+        // primary witness whenever `'` survives, while `html.escape` leaving `\` is still caught.
+        if in_sql_string && hole.charset.contains_byte(b'\\') {
+            return DifferentialVerdict::AstMutated {
+                hole_id: hole.hole_id,
+                var_id: hole.var_id,
+                rule_id: lang.rule_id(),
+                lang,
+                slot_description: slot_desc,
+                witness_probe: format!("mapleh{}\\", hole.hole_id),
+                witness_chars: MapleCharSet128::from_bytes(b"\\"),
+            };
+        }
+    }
+
+    DifferentialVerdict::AstInvariant {
+        lang,
+        slots_checked,
+        summary: format!(
+            "proven AST-invariant across {slots_checked} tainted {lang_prefix} slot(s)"
+        ),
+    }
+}
+
+// =============================================================================
+// Zero-Catalog Embedded Shape Detection (`detect_and_prove_embedded_shape`)
+// =============================================================================
+
+fn is_english_sql_determiner(word: &str) -> bool {
+    matches!(
+        word,
+        "A" | "AN"
+            | "THE"
+            | "THIS"
+            | "THAT"
+            | "THESE"
+            | "THOSE"
+            | "YOUR"
+            | "OUR"
+            | "MY"
+            | "ONE"
+            | "ANY"
+            | "SOME"
+            | "EACH"
+            | "EVERY"
+            | "PLEASE"
+    )
+}
+
+fn looks_like_sql_skeleton(const_skeleton: &str) -> bool {
+    let words: Vec<String> = const_skeleton
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_uppercase())
+        .collect();
+
+    if words.len() < 2 {
+        return false;
+    }
+
+    // 1. Unambiguous adjacent SQL DML/DDL starters.
+    for pair in words.windows(2) {
+        let (a, b) = (pair[0].as_str(), pair[1].as_str());
+        if matches!(
+            (a, b),
+            ("INSERT", "INTO")
+                | ("REPLACE", "INTO")
+                | ("DELETE", "FROM")
+                | ("MERGE", "INTO")
+                | ("CREATE", "TABLE")
+                | ("CREATE", "VIEW")
+                | ("CREATE", "INDEX")
+                | ("CREATE", "DATABASE")
+                | ("DROP", "TABLE")
+                | ("DROP", "VIEW")
+                | ("DROP", "INDEX")
+                | ("DROP", "DATABASE")
+                | ("ALTER", "TABLE")
+                | ("TRUNCATE", "TABLE")
+        ) {
+            return true;
+        }
+    }
+
+    // 2. `UPDATE ... SET ... =`
+    if let Some(upd_idx) = words.iter().position(|w| w == "UPDATE")
+        && let Some(rel_set) = words[upd_idx + 1..].iter().position(|w| w == "SET")
+    {
+        let _ = rel_set;
+        if let Some(set_pos) = find_ascii_word_case_insensitive(const_skeleton, "SET")
+            && const_skeleton[set_pos..].contains('=')
+        {
+            return true;
+        }
+    }
+
+    // 3. `SELECT ... FROM ...` with prose-determiner rejection.
+    if let Some(sel_idx) = words.iter().position(|w| w == "SELECT")
+        && let Some(rel_from) = words[sel_idx + 1..].iter().position(|w| w == "FROM")
+    {
+        let from_idx = sel_idx + 1 + rel_from;
+        let has_star = const_skeleton.contains('*');
+        let has_sql_clause = words[from_idx + 1..].iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "WHERE"
+                    | "JOIN"
+                    | "INNER"
+                    | "LEFT"
+                    | "RIGHT"
+                    | "ORDER"
+                    | "GROUP"
+                    | "HAVING"
+                    | "LIMIT"
+                    | "OFFSET"
+                    | "UNION"
+            )
+        });
+        let has_sql_op = const_skeleton.contains('=')
+            || const_skeleton.contains(';')
+            || const_skeleton.contains('\'');
+
+        if has_star || has_sql_clause || has_sql_op {
+            return true;
+        }
+
+        let after_select = words.get(sel_idx + 1).map(String::as_str);
+        let after_from = words.get(from_idx + 1).map(String::as_str);
+        let select_is_prose = after_select.is_some_and(is_english_sql_determiner);
+        let from_is_prose = after_from.is_some_and(is_english_sql_determiner);
+
+        if !select_is_prose && !from_is_prose {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn find_ascii_word_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return None;
+    }
+    for i in 0..=hb.len() - nb.len() {
+        let left_ok = i == 0 || !(hb[i - 1].is_ascii_alphanumeric() || hb[i - 1] == b'_');
+        let right_ok = i + nb.len() == hb.len()
+            || !(hb[i + nb.len()].is_ascii_alphanumeric() || hb[i + nb.len()] == b'_');
+        if left_ok && right_ok && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn is_known_html_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "html"
+            | "head"
+            | "body"
+            | "div"
+            | "span"
+            | "p"
+            | "a"
+            | "img"
+            | "script"
+            | "style"
+            | "iframe"
+            | "form"
+            | "input"
+            | "button"
+            | "textarea"
+            | "select"
+            | "option"
+            | "label"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "td"
+            | "th"
+            | "ul"
+            | "ol"
+            | "li"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "br"
+            | "hr"
+            | "meta"
+            | "link"
+            | "title"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "nav"
+            | "main"
+            | "aside"
+            | "pre"
+            | "code"
+            | "strong"
+            | "em"
+            | "b"
+            | "i"
+            | "u"
+            | "small"
+            | "svg"
+            | "object"
+            | "embed"
+            | "video"
+            | "audio"
+            | "source"
+            | "canvas"
+            | "template"
+            | "dialog"
+            | "details"
+            | "summary"
+            | "blockquote"
+            | "figure"
+            | "figcaption"
+            | "fieldset"
+            | "legend"
+            | "base"
+    )
+}
+
+fn looks_like_html_skeleton(const_skeleton: &str) -> bool {
+    let bytes = const_skeleton.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+
+        // HTML comment `<!--` or doctype `<!DOCTYPE`
+        if i + 4 <= len && &bytes[i..i + 4] == b"<!--" {
+            return true;
+        }
+        if i + 9 <= len && bytes[i..i + 9].eq_ignore_ascii_case(b"<!doctype") {
+            return true;
+        }
+
+        // Reject TypeScript/Java/Rust generics like `Array<T>`, `Map<K, V>`, `std::vector<T>`.
+        let preceded_by_ident = i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'_'
+                || bytes[i - 1] == b':');
+        if preceded_by_ident {
+            i += 1;
+            continue;
+        }
+
+        let mut j = i + 1;
+        let is_closing = j < len && bytes[j] == b'/';
+        if is_closing {
+            j += 1;
+        }
+
+        let tag_start = j;
+        if tag_start < len && bytes[tag_start].is_ascii_alphabetic() {
+            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
+                j += 1;
+            }
+            let tag_lower = const_skeleton[tag_start..j].to_ascii_lowercase();
+            let boundary_ok =
+                j == len || matches!(bytes[j], b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r');
+
+            if boundary_ok
+                && (is_known_html_tag(&tag_lower) || (is_closing && j < len && bytes[j] == b'>'))
+            {
+                return true;
+            }
+        }
+
+        i += 1;
+    }
+
+    false
+}
+
+fn has_explicit_shell_wrapper(const_skeleton: &str) -> bool {
+    let lower = const_skeleton.to_ascii_lowercase();
+    for wrapper in [
+        "/bin/sh",
+        "/bin/bash",
+        "/bin/zsh",
+        "/bin/dash",
+        "/usr/bin/env",
+        "sh -c",
+        "bash -c",
+        "zsh -c",
+        "dash -c",
+        "cmd /c",
+        "cmd.exe /c",
+        "powershell -c",
+        "powershell -command",
+    ] {
+        if lower.contains(wrapper) {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_bash_skeleton(const_skeleton: &str) -> bool {
+    if has_explicit_shell_wrapper(const_skeleton) {
+        return true;
+    }
+
+    let trimmed = const_skeleton.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    // Extract the leading command token (strip optional path prefix like `/usr/bin/grep`).
+    let first_tok = trimmed
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '|' | '&'))
+        .next()
+        .unwrap_or("");
+    let cmd = first_tok.rsplit('/').next().unwrap_or(first_tok);
+    if cmd.is_empty()
+        || !cmd
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+
+    // Unmistakable Unix shell utilities (never ordinary capitalized English sentences).
+    const UNAMBIGUOUS_CMDS: &[&str] = &[
+        "ls",
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "awk",
+        "sed",
+        "xargs",
+        "rm",
+        "cp",
+        "mv",
+        "mkdir",
+        "rmdir",
+        "chmod",
+        "chown",
+        "tar",
+        "gzip",
+        "gunzip",
+        "unzip",
+        "curl",
+        "wget",
+        "ssh",
+        "scp",
+        "rsync",
+        "ping",
+        "dig",
+        "nslookup",
+        "nc",
+        "netcat",
+        "git",
+        "docker",
+        "kubectl",
+        "python3",
+        "whoami",
+        "uname",
+        "pkill",
+        "systemctl",
+        "openssl",
+        "base64",
+        "md5sum",
+        "sha256sum",
+        "ffmpeg",
+        "pdftotext",
+        "sendmail",
+        "echo",
+        "printf",
+        "cat",
+        "touch",
+    ];
+
+    if UNAMBIGUOUS_CMDS.contains(&cmd) {
+        return true;
+    }
+
+    // Commands that also exist as English words require a shell operator, flag, path, or quote.
+    const CONTEXTUAL_CMDS: &[&str] = &[
+        "find", "sort", "head", "tail", "cut", "wc", "tr", "ln", "zip", "python", "node", "ruby",
+        "perl", "php", "java", "gcc", "clang", "make", "env", "export", "ps", "kill", "id", "df",
+        "du", "mount", "service", "diff", "patch", "tee", "convert", "mail", "sh", "bash",
+    ];
+
+    if CONTEXTUAL_CMDS.contains(&cmd) {
+        let has_shell_syntax = const_skeleton.contains('|')
+            || const_skeleton.contains("&&")
+            || const_skeleton.contains("||")
+            || const_skeleton.contains(';')
+            || const_skeleton.contains("$(")
+            || const_skeleton.contains('`')
+            || const_skeleton.contains('\'')
+            || const_skeleton.contains('"')
+            || const_skeleton.contains(" -")
+            || const_skeleton.contains("/etc/")
+            || const_skeleton.contains("/var/")
+            || const_skeleton.contains("/tmp/")
+            || const_skeleton.contains("/usr/")
+            || const_skeleton.contains("/bin/")
+            || const_skeleton.contains("./");
+        return has_shell_syntax;
+    }
+
+    false
+}
+
+/// Zero-catalog embedded language shape detector + differential AST-invariance prover.
+///
+/// Uses `const_skeleton` (compile-time constant text only) to guard against English prose,
+/// log messages, and generic type syntax, then dispatches ONLY to the 3 real Ironoak-compiled
+/// embedded parsers (`Sql`, `Html`, `Bash`) via [`prove_differential_ast`].
+pub fn detect_and_prove_embedded_shape(
+    template: &str,
+    const_skeleton: &str,
+    holes: &[HoleConstraint],
+) -> Option<DifferentialVerdict> {
+    let mut candidates = [None; 3];
+    let mut count = 0usize;
+
+    let explicit_bash = has_explicit_shell_wrapper(const_skeleton);
+    if explicit_bash {
+        candidates[count] = Some(EmbeddedLang::Bash);
+        count += 1;
+    }
+    if looks_like_sql_skeleton(const_skeleton) {
+        candidates[count] = Some(EmbeddedLang::Sql);
+        count += 1;
+    }
+    if looks_like_html_skeleton(const_skeleton) {
+        candidates[count] = Some(EmbeddedLang::Html);
+        count += 1;
+    }
+    if !explicit_bash && looks_like_bash_skeleton(const_skeleton) {
+        candidates[count] = Some(EmbeddedLang::Bash);
+        count += 1;
+    }
+
+    for lang in candidates[..count].iter().flatten().copied() {
+        let verdict = prove_differential_ast(lang, template, holes);
+        match verdict {
+            DifferentialVerdict::AstMutated { .. } | DifferentialVerdict::AstInvariant { .. } => {
+                return Some(verdict);
+            }
+            DifferentialVerdict::Inconclusive => {}
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]

@@ -201,8 +201,8 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
 
             let mut nop_sink_insts: HashSet<u32> = HashSet::new();
             let mut resolved_cs_targets: Vec<Option<u32>> = vec![None; func.call_sites.len()];
-            for (cs_idx, cs) in func.call_sites.iter().enumerate() {
-                let factory_ret_types: &[String] = cs
+            for cs_idx in 0..func.call_sites.len() {
+                let factory_ret_types: &[String] = func.call_sites[cs_idx]
                     .receiver_source_call
                     .and_then(|src_cs| resolved_cs_targets.get(src_cs).copied().flatten())
                     .and_then(|fgid| index.func_factory_returns.get(fgid as usize))
@@ -215,20 +215,22 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                     caller_gid,
                     caller_class,
                     &imports,
-                    cs,
+                    &func.call_sites[cs_idx],
                     factory_ret_types,
                 );
                 if let Some(&primary_gid) = targets.first() {
                     resolved_calls += 1;
                     resolved_cs_targets[cs_idx] = Some(primary_gid);
-                    if let Some(inst) = func.insts.get_mut(cs.inst_idx as usize)
+                    func.call_sites[cs_idx].resolved_targets = targets.clone();
+                    let cs_inst_idx = func.call_sites[cs_idx].inst_idx;
+                    if let Some(inst) = func.insts.get_mut(cs_inst_idx as usize)
                         && inst.op == OP_CALL_SUMMARY
                     {
                         inst.imm = primary_gid as u64;
                     }
                     // Resolved workspace calls rely on true inter-procedural summaries rather than
                     // speculative external secondary-sink / MNET instructions.
-                    for &sink_idx in &cs.speculative_sink_insts {
+                    for &sink_idx in &func.call_sites[cs_idx].speculative_sink_insts {
                         if let Some(sinst) = func.insts.get_mut(sink_idx as usize) {
                             sinst.op = OP_NOP;
                             sinst.aux = 0;
@@ -239,20 +241,24 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                             nop_sink_insts.insert(sink_idx);
                         }
                     }
+                    let arg_param_map = func.call_sites[cs_idx].arg_param_map;
+                    let ret_reaches = u32::from(func.call_sites[cs_idx].ret_reaches_caller_ret);
+                    let arg_sanitize_mask = func.call_sites[cs_idx].arg_sanitize_mask;
                     for target_gid in targets {
                         summary_edges.push(MapleSummaryEdge {
                             caller_idx: caller_gid,
                             callee_idx: target_gid,
-                            arg_param_map: cs.arg_param_map,
-                            ret_reaches_caller_ret: u32::from(cs.ret_reaches_caller_ret),
+                            arg_param_map,
+                            ret_reaches_caller_ret: ret_reaches,
                             pad: 0,
-                            arg_sanitize_mask: cs.arg_sanitize_mask,
+                            arg_sanitize_mask,
                         });
                         if seen_edges.insert((caller_gid, target_gid)) {
                             adj[caller_gid as usize].push(target_gid as usize);
                         }
                     }
                 } else {
+                    func.call_sites[cs_idx].resolved_targets.clear();
                     unresolved_calls += 1;
                 }
             }

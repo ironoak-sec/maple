@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
 use ironoak::{Language, Parser};
-use maple_abi::MapleCharSet128;
+use maple_abi::{HAZ_CMDI, HAZ_SQLI, HAZ_XSS, MapleCharSet128};
 use maple_verify::{
-    IacFinding, SinkVerdict, TAINT_SENTINEL, all_iac_rules, all_polyglot_static_rules,
-    analyze_iac_file, analyze_polyglot_static_file, default_required_charset_for_rule,
-    format_witness_chars, lower_to_resource_graph, verify_bash_sink, verify_html_sink,
-    verify_sql_sink,
+    DifferentialVerdict, EmbeddedLang, HoleConstraint, IacFinding, MAX_MULTI_HOLES, SinkVerdict,
+    TAINT_SENTINEL, all_iac_rules, all_polyglot_static_rules, analyze_iac_file,
+    analyze_polyglot_static_file, default_required_charset_for_rule,
+    detect_and_prove_embedded_shape, format_witness_chars, lower_to_resource_graph,
+    prove_differential_ast, verify_bash_sink, verify_html_sink, verify_sql_sink,
 };
 
 fn scan(lang_name: &str, source: &str) -> Vec<IacFinding> {
@@ -5156,5 +5157,808 @@ password = "SuperSecretDb2026!"
     assert!(
         scan_polyglot("json", tf_json).is_empty(),
         "Terraform JSON must still be skipped by polyglot_static"
+    );
+}
+
+// =============================================================================
+// 11. Two-Compiler Differential AST-Invariance Prover Tests
+// =============================================================================
+
+fn hole(hole_id: u8, var_id: u16, taint_mask: u64, charset: MapleCharSet128) -> HoleConstraint {
+    HoleConstraint {
+        hole_id,
+        var_id,
+        taint_mask,
+        charset,
+    }
+}
+
+#[test]
+fn differential_prover_embedded_lang_metadata_and_constants() {
+    assert_eq!(MAX_MULTI_HOLES, 8);
+    assert_eq!(EmbeddedLang::Sql.rule_id(), 1);
+    assert_eq!(EmbeddedLang::Bash.rule_id(), 2);
+    assert_eq!(EmbeddedLang::Html.rule_id(), 3);
+    assert_eq!(EmbeddedLang::Sql.hazard_bit(), HAZ_SQLI);
+    assert_eq!(EmbeddedLang::Bash.hazard_bit(), HAZ_CMDI);
+    assert_eq!(EmbeddedLang::Html.hazard_bit(), HAZ_XSS);
+    assert_eq!(EmbeddedLang::Sql.lang_name(), "sql");
+    assert_eq!(EmbeddedLang::Html.lang_name(), "html");
+    assert_eq!(EmbeddedLang::Bash.lang_name(), "bash");
+    assert_eq!(EmbeddedLang::from_name("sql"), Some(EmbeddedLang::Sql));
+    assert_eq!(EmbeddedLang::from_name("html"), Some(EmbeddedLang::Html));
+    assert_eq!(EmbeddedLang::from_name("bash"), Some(EmbeddedLang::Bash));
+    assert_eq!(EmbeddedLang::from_name("xpath"), None);
+    assert_eq!(EmbeddedLang::from_name("ldap"), None);
+}
+
+#[test]
+fn differential_sql_single_quoted_raw_vs_escape_sql_vs_html_escape() {
+    let tpl = "SELECT * FROM users WHERE name = '__MAPLE_H0__'";
+
+    // 1. Raw input -> AstMutated with single quote witness
+    let raw = prove_differential_ast(
+        EmbeddedLang::Sql,
+        tpl,
+        &[hole(0, 10, HAZ_SQLI, MapleCharSet128::ALL)],
+    );
+    match &raw {
+        DifferentialVerdict::AstMutated {
+            hole_id,
+            var_id,
+            rule_id,
+            lang,
+            witness_chars,
+            ..
+        } => {
+            assert_eq!(*hole_id, 0);
+            assert_eq!(*var_id, 10);
+            assert_eq!(*rule_id, 1);
+            assert_eq!(*lang, EmbeddedLang::Sql);
+            assert!(
+                witness_chars.contains_byte(b'\''),
+                "expected quote witness, got {:?}",
+                raw
+            );
+        }
+        other => panic!("expected AstMutated for raw SQL string, got {other:?}"),
+    }
+
+    // 2. escape_sql (strips `'` and `\`) -> AstInvariant!
+    let escape_sql = MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"'\\"));
+    let escaped =
+        prove_differential_ast(EmbeddedLang::Sql, tpl, &[hole(0, 10, HAZ_SQLI, escape_sql)]);
+    assert!(
+        matches!(
+            escaped,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Sql,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant after escape_sql, got {escaped:?}"
+    );
+
+    // 3. html_escape stripping `< > & "` (leaving `'`) -> AstMutated!
+    let partial_html_esc = MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"<>&\""));
+    let wrong_san = prove_differential_ast(
+        EmbeddedLang::Sql,
+        tpl,
+        &[hole(0, 10, HAZ_SQLI, partial_html_esc)],
+    );
+    assert!(
+        matches!(
+            wrong_san,
+            DifferentialVerdict::AstMutated {
+                hole_id: 0,
+                var_id: 10,
+                lang: EmbeddedLang::Sql,
+                ..
+            }
+        ),
+        "expected AstMutated when html_escape leaves `'`, got {wrong_san:?}"
+    );
+}
+
+#[test]
+fn differential_sql_unquoted_numeric_int_vs_escape_sql() {
+    let tpl = "SELECT * FROM users WHERE id = __MAPLE_H0__";
+
+    // int(x) -> [0-9] -> AstInvariant
+    let numeric = prove_differential_ast(
+        EmbeddedLang::Sql,
+        tpl,
+        &[hole(0, 21, HAZ_SQLI, MapleCharSet128::digits())],
+    );
+    assert!(
+        matches!(
+            numeric,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Sql,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for digits in unquoted SQL, got {numeric:?}"
+    );
+
+    // escape_sql strips `'` and `\` but leaves ` `, `;`, `(` -> AstMutated!
+    let escape_sql = MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"'\\"));
+    let escaped =
+        prove_differential_ast(EmbeddedLang::Sql, tpl, &[hole(0, 21, HAZ_SQLI, escape_sql)]);
+    assert!(
+        matches!(
+            escaped,
+            DifferentialVerdict::AstMutated {
+                hole_id: 0,
+                var_id: 21,
+                lang: EmbeddedLang::Sql,
+                ..
+            }
+        ),
+        "expected AstMutated for escape_sql in unquoted SQL, got {escaped:?}"
+    );
+}
+
+#[test]
+fn differential_sql_multi_hole_blames_only_unsanitized_hole() {
+    let tpl = "SELECT * FROM users WHERE org = '__MAPLE_H0__' AND name = '__MAPLE_H1__'";
+    let escape_sql = MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"'\\"));
+
+    // Hole 0 (`org`, var 100) sanitized; Hole 1 (`name`, var 200) raw -> blames hole 1 / var 200!
+    let verdict = prove_differential_ast(
+        EmbeddedLang::Sql,
+        tpl,
+        &[
+            hole(0, 100, HAZ_SQLI, escape_sql),
+            hole(1, 200, HAZ_SQLI, MapleCharSet128::ALL),
+        ],
+    );
+    match &verdict {
+        DifferentialVerdict::AstMutated {
+            hole_id,
+            var_id,
+            lang,
+            ..
+        } => {
+            assert_eq!(*hole_id, 1, "must blame hole 1, not hole 0: {verdict:?}");
+            assert_eq!(*var_id, 200, "must blame var_id 200 (name): {verdict:?}");
+            assert_eq!(*lang, EmbeddedLang::Sql);
+        }
+        other => panic!("expected AstMutated blaming hole 1, got {other:?}"),
+    }
+
+    // Both sanitized -> AstInvariant with slots_checked == 2!
+    let both_safe = prove_differential_ast(
+        EmbeddedLang::Sql,
+        tpl,
+        &[
+            hole(0, 100, HAZ_SQLI, escape_sql),
+            hole(1, 200, HAZ_SQLI, escape_sql),
+        ],
+    );
+    assert!(
+        matches!(
+            both_safe,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Sql,
+                slots_checked: 2,
+                ..
+            }
+        ),
+        "expected AstInvariant for both sanitized holes, got {both_safe:?}"
+    );
+}
+
+#[test]
+fn differential_html_plain_text_and_double_quoted_attribute() {
+    // 1. Plain text
+    let text_tpl = "<div>Hello, __MAPLE_H0__!</div>";
+    let text_raw = prove_differential_ast(
+        EmbeddedLang::Html,
+        text_tpl,
+        &[hole(0, 30, HAZ_XSS, MapleCharSet128::ALL)],
+    );
+    match &text_raw {
+        DifferentialVerdict::AstMutated {
+            hole_id,
+            var_id,
+            rule_id,
+            lang,
+            witness_probe,
+            ..
+        } => {
+            assert_eq!(*hole_id, 0);
+            assert_eq!(*var_id, 30);
+            assert_eq!(*rule_id, 3);
+            assert_eq!(*lang, EmbeddedLang::Html);
+            assert!(
+                witness_probe.contains('<'),
+                "expected tag probe witness, got {text_raw:?}"
+            );
+        }
+        other => panic!("expected AstMutated for raw HTML text, got {other:?}"),
+    }
+
+    let text_esc = prove_differential_ast(
+        EmbeddedLang::Html,
+        text_tpl,
+        &[hole(0, 30, HAZ_XSS, MapleCharSet128::after_html_escape())],
+    );
+    assert!(
+        matches!(
+            text_esc,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Html,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for html_escaped HTML text, got {text_esc:?}"
+    );
+
+    // 2. Double-quoted attribute
+    let attr_tpl = "<div title=\"__MAPLE_H0__\">content</div>";
+    let attr_raw = prove_differential_ast(
+        EmbeddedLang::Html,
+        attr_tpl,
+        &[hole(0, 31, HAZ_XSS, MapleCharSet128::ALL)],
+    );
+    match &attr_raw {
+        DifferentialVerdict::AstMutated { witness_chars, .. } => {
+            assert!(
+                witness_chars.contains_byte(b'"'),
+                "expected double-quote witness, got {attr_raw:?}"
+            );
+        }
+        other => panic!("expected AstMutated for raw HTML double-quoted attr, got {other:?}"),
+    }
+
+    let attr_esc = prove_differential_ast(
+        EmbeddedLang::Html,
+        attr_tpl,
+        &[hole(0, 31, HAZ_XSS, MapleCharSet128::after_html_escape())],
+    );
+    assert!(
+        matches!(
+            attr_esc,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Html,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for html_escaped HTML double-quoted attr, got {attr_esc:?}"
+    );
+}
+
+#[test]
+fn differential_html_href_uri_scheme_vs_static_path_prefix() {
+    let html_esc = MapleCharSet128::after_html_escape();
+
+    // Hole at start of href with html_escape (still allows `:`) -> AstMutated (URI scheme)
+    let href_start = "<a href=\"__MAPLE_H0__\">Profile</a>";
+    let uri_verdict = prove_differential_ast(
+        EmbeddedLang::Html,
+        href_start,
+        &[hole(0, 40, HAZ_XSS, html_esc)],
+    );
+    match &uri_verdict {
+        DifferentialVerdict::AstMutated {
+            hole_id,
+            var_id,
+            lang,
+            witness_chars,
+            ..
+        } => {
+            assert_eq!(*hole_id, 0);
+            assert_eq!(*var_id, 40);
+            assert_eq!(*lang, EmbeddedLang::Html);
+            assert!(
+                witness_chars.contains_byte(b':'),
+                "expected ':' witness for URI scheme, got {uri_verdict:?}"
+            );
+        }
+        other => panic!("expected AstMutated for href start with ':', got {other:?}"),
+    }
+
+    // Hole after static path prefix `/users/` with html_escape -> AstInvariant!
+    let href_prefixed = "<a href=\"/users/__MAPLE_H0__\">Profile</a>";
+    let safe_verdict = prove_differential_ast(
+        EmbeddedLang::Html,
+        href_prefixed,
+        &[hole(0, 41, HAZ_XSS, html_esc)],
+    );
+    assert!(
+        matches!(
+            safe_verdict,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Html,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for static-prefixed href after html_escape, got {safe_verdict:?}"
+    );
+}
+
+#[test]
+fn differential_html_nested_javascript_script_and_event_handler() {
+    let script_tpl = "<script>var x = '__MAPLE_H0__';</script>";
+
+    // Raw -> JS AST mutated via `'`
+    let raw = prove_differential_ast(
+        EmbeddedLang::Html,
+        script_tpl,
+        &[hole(0, 50, HAZ_XSS, MapleCharSet128::ALL)],
+    );
+    assert!(
+        matches!(
+            raw,
+            DifferentialVerdict::AstMutated {
+                hole_id: 0,
+                var_id: 50,
+                lang: EmbeddedLang::Html,
+                ..
+            }
+        ),
+        "expected AstMutated for raw <script> string, got {raw:?}"
+    );
+
+    // html_escape removes `< > & " '` but leaves `\` and `\n` -> JS AST STILL mutated!
+    let html_esc_only = prove_differential_ast(
+        EmbeddedLang::Html,
+        script_tpl,
+        &[hole(0, 50, HAZ_XSS, MapleCharSet128::after_html_escape())],
+    );
+    assert!(
+        matches!(
+            html_esc_only,
+            DifferentialVerdict::AstMutated {
+                hole_id: 0,
+                var_id: 50,
+                lang: EmbeddedLang::Html,
+                ..
+            }
+        ),
+        "expected AstMutated for <script> with only html_escape, got {html_esc_only:?}"
+    );
+
+    // Alphanumeric slug `[a-zA-Z0-9_-]` -> AstInvariant in both JS and HTML!
+    let slug = MapleCharSet128::alnum().with_byte(b'_').with_byte(b'-');
+    let safe_script = prove_differential_ast(
+        EmbeddedLang::Html,
+        script_tpl,
+        &[hole(0, 50, HAZ_XSS, slug)],
+    );
+    assert!(
+        matches!(
+            safe_script,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Html,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for alphanumeric slug in <script> string, got {safe_script:?}"
+    );
+
+    // Event handler attribute `onclick` also verified via nested JS differential parser
+    let onclick_tpl = "<button onclick=\"openItem('__MAPLE_H0__')\">Go</button>";
+    let onclick_html_esc = prove_differential_ast(
+        EmbeddedLang::Html,
+        onclick_tpl,
+        &[hole(0, 51, HAZ_XSS, MapleCharSet128::after_html_escape())],
+    );
+    assert!(
+        matches!(
+            onclick_html_esc,
+            DifferentialVerdict::AstMutated {
+                hole_id: 0,
+                var_id: 51,
+                lang: EmbeddedLang::Html,
+                ..
+            }
+        ),
+        "expected AstMutated for onclick with only html_escape, got {onclick_html_esc:?}"
+    );
+    let onclick_slug = prove_differential_ast(
+        EmbeddedLang::Html,
+        onclick_tpl,
+        &[hole(0, 51, HAZ_XSS, slug)],
+    );
+    assert!(
+        matches!(
+            onclick_slug,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Html,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for slug in onclick string, got {onclick_slug:?}"
+    );
+}
+
+#[test]
+fn differential_bash_single_quoted_double_quoted_and_unquoted() {
+    // 1. Bash single-quoted: `; | $ ` " \ &` allowed -> AstInvariant; `'` allowed -> AstMutated
+    let sq_tpl = "echo '__MAPLE_H0__'";
+    let sq_safe_chars = MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(b";|$`\"\\& "));
+    let sq_safe = prove_differential_ast(
+        EmbeddedLang::Bash,
+        sq_tpl,
+        &[hole(0, 60, HAZ_CMDI, sq_safe_chars)],
+    );
+    assert!(
+        matches!(
+            sq_safe,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Bash,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for Bash single-quoted without `'`, got {sq_safe:?}"
+    );
+
+    let sq_quote_chars = sq_safe_chars.with_byte(b'\'');
+    let sq_mutated = prove_differential_ast(
+        EmbeddedLang::Bash,
+        sq_tpl,
+        &[hole(0, 60, HAZ_CMDI, sq_quote_chars)],
+    );
+    assert!(
+        matches!(
+            sq_mutated,
+            DifferentialVerdict::AstMutated {
+                hole_id: 0,
+                var_id: 60,
+                lang: EmbeddedLang::Bash,
+                ..
+            }
+        ),
+        "expected AstMutated for Bash single-quoted with `'`, got {sq_mutated:?}"
+    );
+
+    // 2. Bash double-quoted: `; | & < > '` allowed -> AstInvariant; `$`, `` ` ``, `"`, `\` -> AstMutated
+    let dq_tpl = "echo \"__MAPLE_H0__\"";
+    let dq_safe_chars = MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(b";|&<>' "));
+    let dq_safe = prove_differential_ast(
+        EmbeddedLang::Bash,
+        dq_tpl,
+        &[hole(0, 61, HAZ_CMDI, dq_safe_chars)],
+    );
+    assert!(
+        matches!(
+            dq_safe,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Bash,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for Bash double-quoted with `;|&<>' `, got {dq_safe:?}"
+    );
+
+    for dangerous in *b"$`\"\\" {
+        let cs = dq_safe_chars.with_byte(dangerous);
+        let verdict =
+            prove_differential_ast(EmbeddedLang::Bash, dq_tpl, &[hole(0, 61, HAZ_CMDI, cs)]);
+        assert!(
+            matches!(
+                verdict,
+                DifferentialVerdict::AstMutated {
+                    hole_id: 0,
+                    var_id: 61,
+                    lang: EmbeddedLang::Bash,
+                    ..
+                }
+            ),
+            "expected AstMutated for Bash double-quoted with '{}', got {verdict:?}",
+            dangerous as char
+        );
+    }
+
+    // 3. Bash unquoted: `[a-zA-Z0-9._-]` -> AstInvariant; `;` or `|` -> AstMutated
+    let uq_tpl = "ls __MAPLE_H0__";
+    let safe_path_chars = MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(b"._-"));
+    let uq_safe = prove_differential_ast(
+        EmbeddedLang::Bash,
+        uq_tpl,
+        &[hole(0, 62, HAZ_CMDI, safe_path_chars)],
+    );
+    assert!(
+        matches!(
+            uq_safe,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Bash,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for Bash unquoted [a-zA-Z0-9._-], got {uq_safe:?}"
+    );
+
+    for sep in *b";|" {
+        let cs = safe_path_chars.with_byte(sep);
+        let verdict =
+            prove_differential_ast(EmbeddedLang::Bash, uq_tpl, &[hole(0, 62, HAZ_CMDI, cs)]);
+        assert!(
+            matches!(
+                verdict,
+                DifferentialVerdict::AstMutated {
+                    hole_id: 0,
+                    var_id: 62,
+                    lang: EmbeddedLang::Bash,
+                    ..
+                }
+            ),
+            "expected AstMutated for Bash unquoted with '{}', got {verdict:?}",
+            sep as char
+        );
+    }
+}
+
+#[test]
+fn differential_zero_catalog_shape_detection_and_prose_rejection() {
+    let all_haz = HAZ_SQLI | HAZ_CMDI | HAZ_XSS;
+    let raw_hole = [hole(0, 70, all_haz, MapleCharSet128::ALL)];
+
+    // Prose / generics / log messages -> None!
+    assert_eq!(
+        detect_and_prove_embedded_shape(
+            "Select an option from the menu: __MAPLE_H0__",
+            "Select an option from the menu: ",
+            &raw_hole,
+        ),
+        None
+    );
+    assert_eq!(
+        detect_and_prove_embedded_shape("Array<__MAPLE_H0__>", "Array<>", &raw_hole),
+        None
+    );
+    assert_eq!(
+        detect_and_prove_embedded_shape(
+            "User __MAPLE_H0__ logged in",
+            "User  logged in",
+            &raw_hole,
+        ),
+        None
+    );
+    assert_eq!(
+        detect_and_prove_embedded_shape(
+            "if (a < __MAPLE_H0__ && c > d)",
+            "if (a <  && c > d)",
+            &raw_hole,
+        ),
+        None
+    );
+
+    // Real embedded SQL, HTML, and Bash shapes -> Some(AstMutated / AstInvariant)!
+    assert!(matches!(
+        detect_and_prove_embedded_shape(
+            "SELECT * FROM users WHERE name = '__MAPLE_H0__'",
+            "SELECT * FROM users WHERE name = ''",
+            &raw_hole,
+        ),
+        Some(DifferentialVerdict::AstMutated {
+            lang: EmbeddedLang::Sql,
+            ..
+        })
+    ));
+    assert!(matches!(
+        detect_and_prove_embedded_shape(
+            "<div>Hello __MAPLE_H0__</div>",
+            "<div>Hello </div>",
+            &raw_hole,
+        ),
+        Some(DifferentialVerdict::AstMutated {
+            lang: EmbeddedLang::Html,
+            ..
+        })
+    ));
+    assert!(matches!(
+        detect_and_prove_embedded_shape("sh -c 'ls __MAPLE_H0__'", "sh -c 'ls '", &raw_hole,),
+        Some(DifferentialVerdict::AstMutated {
+            lang: EmbeddedLang::Bash,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn differential_prover_adversarial_edge_cases_and_inconclusive_guards() {
+    // 1. HTML `<script>` closing-tag breakout (`</script><maplep>`) even when JS quotes/backslashes/newlines are stripped
+    let script_tpl = "<script>var x = '__MAPLE_H0__';</script>";
+    let js_escaped_but_not_html =
+        MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"'\"\\\r\n"));
+    let script_breakout = prove_differential_ast(
+        EmbeddedLang::Html,
+        script_tpl,
+        &[hole(0, 80, HAZ_XSS, js_escaped_but_not_html)],
+    );
+    match &script_breakout {
+        DifferentialVerdict::AstMutated {
+            witness_probe,
+            lang: EmbeddedLang::Html,
+            ..
+        } => {
+            assert!(
+                witness_probe.contains("</script>"),
+                "expected </script> breakout witness, got {script_breakout:?}"
+            );
+        }
+        other => panic!("expected AstMutated via </script> breakout, got {other:?}"),
+    }
+
+    // 2. HTML `<script>` unquoted numeric JS expression: digits -> AstInvariant, html_escape -> AstMutated
+    let script_num = "<script>var id = __MAPLE_H0__;</script>";
+    assert!(matches!(
+        prove_differential_ast(
+            EmbeddedLang::Html,
+            script_num,
+            &[hole(0, 81, HAZ_XSS, MapleCharSet128::digits())],
+        ),
+        DifferentialVerdict::AstInvariant {
+            lang: EmbeddedLang::Html,
+            ..
+        }
+    ));
+    assert!(matches!(
+        prove_differential_ast(
+            EmbeddedLang::Html,
+            script_num,
+            &[hole(0, 81, HAZ_XSS, MapleCharSet128::after_html_escape())],
+        ),
+        DifferentialVerdict::AstMutated {
+            lang: EmbeddedLang::Html,
+            ..
+        }
+    ));
+
+    // 3. HTML unquoted attribute: html_escape leaves space -> AstMutated; slug -> AstInvariant
+    let unquoted_attr = "<div class=__MAPLE_H0__>box</div>";
+    assert!(matches!(
+        prove_differential_ast(
+            EmbeddedLang::Html,
+            unquoted_attr,
+            &[hole(0, 82, HAZ_XSS, MapleCharSet128::after_html_escape())],
+        ),
+        DifferentialVerdict::AstMutated {
+            lang: EmbeddedLang::Html,
+            ..
+        }
+    ));
+    let slug = MapleCharSet128::alnum().with_byte(b'_').with_byte(b'-');
+    assert!(matches!(
+        prove_differential_ast(
+            EmbeddedLang::Html,
+            unquoted_attr,
+            &[hole(0, 82, HAZ_XSS, slug)],
+        ),
+        DifferentialVerdict::AstInvariant {
+            lang: EmbeddedLang::Html,
+            ..
+        }
+    ));
+
+    // 4. HTML comment: raw -> AstMutated (`-->`), html_escape -> AstInvariant
+    let html_comment = "<div><!-- __MAPLE_H0__ --></div>";
+    assert!(matches!(
+        prove_differential_ast(
+            EmbeddedLang::Html,
+            html_comment,
+            &[hole(0, 83, HAZ_XSS, MapleCharSet128::ALL)],
+        ),
+        DifferentialVerdict::AstMutated {
+            lang: EmbeddedLang::Html,
+            ..
+        }
+    ));
+    assert!(matches!(
+        prove_differential_ast(
+            EmbeddedLang::Html,
+            html_comment,
+            &[hole(0, 83, HAZ_XSS, MapleCharSet128::after_html_escape())],
+        ),
+        DifferentialVerdict::AstInvariant {
+            lang: EmbeddedLang::Html,
+            ..
+        }
+    ));
+
+    // 5. SQL block comment breakout (`*/`) & line comment newline breakout (`\n`)
+    let sql_block_comment = "SELECT /* __MAPLE_H0__ */ id FROM users";
+    assert!(matches!(
+        prove_differential_ast(
+            EmbeddedLang::Sql,
+            sql_block_comment,
+            &[hole(0, 84, HAZ_SQLI, MapleCharSet128::ALL)],
+        ),
+        DifferentialVerdict::AstMutated {
+            lang: EmbeddedLang::Sql,
+            ..
+        }
+    ));
+    assert!(matches!(
+        prove_differential_ast(
+            EmbeddedLang::Sql,
+            sql_block_comment,
+            &[hole(
+                0,
+                84,
+                HAZ_SQLI,
+                MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"*/")),
+            )],
+        ),
+        DifferentialVerdict::AstInvariant {
+            lang: EmbeddedLang::Sql,
+            ..
+        }
+    ));
+
+    let sql_line_comment = "SELECT id FROM users -- __MAPLE_H0__";
+    assert!(matches!(
+        prove_differential_ast(
+            EmbeddedLang::Sql,
+            sql_line_comment,
+            &[hole(0, 85, HAZ_SQLI, MapleCharSet128::ALL)],
+        ),
+        DifferentialVerdict::AstMutated {
+            lang: EmbeddedLang::Sql,
+            ..
+        }
+    ));
+    assert!(matches!(
+        prove_differential_ast(
+            EmbeddedLang::Sql,
+            sql_line_comment,
+            &[hole(
+                0,
+                85,
+                HAZ_SQLI,
+                MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"\r\n")),
+            )],
+        ),
+        DifferentialVerdict::AstInvariant {
+            lang: EmbeddedLang::Sql,
+            ..
+        }
+    ));
+
+    // 6. Inconclusive cases: no sentinels, mismatched hazard, empty holes, invalid SQL
+    assert_eq!(
+        prove_differential_ast(
+            EmbeddedLang::Sql,
+            "SELECT * FROM users WHERE id = 1",
+            &[hole(0, 90, HAZ_SQLI, MapleCharSet128::ALL)],
+        ),
+        DifferentialVerdict::Inconclusive
+    );
+    assert_eq!(
+        prove_differential_ast(
+            EmbeddedLang::Sql,
+            "SELECT * FROM users WHERE id = __MAPLE_H0__",
+            &[],
+        ),
+        DifferentialVerdict::Inconclusive
+    );
+    assert_eq!(
+        prove_differential_ast(
+            EmbeddedLang::Sql,
+            "SELECT * FROM users WHERE id = __MAPLE_H0__",
+            &[hole(0, 90, HAZ_XSS, MapleCharSet128::ALL)],
+        ),
+        DifferentialVerdict::Inconclusive
+    );
+    assert_eq!(
+        prove_differential_ast(
+            EmbeddedLang::Sql,
+            "Hello world __MAPLE_H0__",
+            &[hole(0, 90, HAZ_SQLI, MapleCharSet128::ALL)],
+        ),
+        DifferentialVerdict::Inconclusive
     );
 }

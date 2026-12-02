@@ -427,6 +427,19 @@ impl SolverScratch {
         &self.out_states[..self.last_blocks * self.last_vars]
     }
 
+    /// Returns the solved `MapleSlot` (taint mask, constant value, and 128-bit ASCII charset)
+    /// for `var_id` at the exit of `block_idx` from the most recent `solve_cfg` run.
+    pub fn block_out_slot(&self, block_idx: usize, var_id: u16) -> Option<MapleSlot> {
+        let stride = self.last_vars;
+        let v = var_id as usize;
+        if stride == 0 || v >= stride || block_idx >= self.last_blocks {
+            return None;
+        }
+        self.out_states
+            .get(block_idx.checked_mul(stride)?.checked_add(v)?)
+            .copied()
+    }
+
     /// Returns the per-variable source origin instruction indices from the last solve.
     pub fn origins(&self) -> &[u32] {
         &self.origins[..self.last_vars]
@@ -6016,5 +6029,81 @@ mod tests {
             assert_eq!(scratch.out_states(), oracle.out_states.as_slice());
             assert_eq!(scratch.block_reach(), oracle.block_reach.as_slice());
         }
+    }
+
+    #[test]
+    fn solver_scratch_block_out_slot_reads_per_block_taint_and_charset() {
+        let mut scratch = SolverScratch::new();
+        assert_eq!(scratch.block_out_slot(0, 0), None);
+
+        let alnum = MapleCharSet128::alnum();
+        let masks = [alnum];
+        // B0: v0 = SOURCE(HTTP_PARAM | HAZ_SQLI), v1 = COPY(v0), branch to B1 (always true: v2 = 1)
+        // B1: v1 = CHARSET_INTERSECT(v0, alnum)
+        let insts = [
+            MapleInst {
+                op: OP_SOURCE,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: BIT_HTTP_PARAM | HAZ_SQLI,
+            },
+            MapleInst {
+                op: OP_COPY,
+                aux: 0,
+                dst: 1,
+                src1: 0,
+                src2: 0,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_CHARSET_INTERSECT,
+                aux: 0,
+                dst: 1,
+                src1: 0,
+                src2: 0,
+                imm: 0,
+            },
+        ];
+        let blocks = [
+            MapleBlock {
+                inst_start: 0,
+                inst_len: 2,
+                succ_true: 1,
+                succ_false: MAPLE_NO_BLOCK,
+            },
+            MapleBlock {
+                inst_start: 2,
+                inst_len: 1,
+                succ_true: MAPLE_NO_BLOCK,
+                succ_false: MAPLE_NO_BLOCK,
+            },
+        ];
+
+        solve_cfg_with_masks(&blocks, &insts, 2, &[], &masks, 0, &mut scratch, None)
+            .expect("solve_cfg_with_masks ok");
+
+        let b0_v0 = scratch.block_out_slot(0, 0).expect("b0 v0 present");
+        assert_eq!(b0_v0.taint, BIT_HTTP_PARAM | HAZ_SQLI);
+        assert_eq!(b0_v0.charset, MapleCharSet128::ALL);
+
+        let b0_v1 = scratch.block_out_slot(0, 1).expect("b0 v1 present");
+        assert_eq!(b0_v1.taint, BIT_HTTP_PARAM | HAZ_SQLI);
+        assert_eq!(b0_v1.charset, MapleCharSet128::ALL);
+
+        let b1_v0 = scratch.block_out_slot(1, 0).expect("b1 v0 present");
+        assert_eq!(b1_v0.taint, BIT_HTTP_PARAM | HAZ_SQLI);
+        assert_eq!(b1_v0.charset, MapleCharSet128::ALL);
+
+        let b1_v1 = scratch.block_out_slot(1, 1).expect("b1 v1 present");
+        assert_eq!(b1_v1.taint, BIT_HTTP_PARAM | HAZ_SQLI);
+        assert_eq!(b1_v1.charset, alnum);
+
+        // Out-of-bounds block or var returns None.
+        assert_eq!(scratch.block_out_slot(2, 0), None);
+        assert_eq!(scratch.block_out_slot(0, 2), None);
+        assert_eq!(scratch.block_out_slot(usize::MAX, 0), None);
+        assert_eq!(scratch.block_out_slot(0, u16::MAX), None);
     }
 }

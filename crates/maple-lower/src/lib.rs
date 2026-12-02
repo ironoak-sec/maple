@@ -9,6 +9,7 @@ pub mod linker;
 pub mod lower;
 pub mod mnet;
 pub mod repo_context;
+pub mod value_graph;
 
 pub use catalog::{RuleInfo, SinkSpec, all_sast_rules, rule_by_id};
 pub use charset::{
@@ -29,6 +30,10 @@ pub use mnet::{
 };
 pub use repo_context::{
     MacroGraphInfo, RepoConfigDistribution, RepoGraphContext, analyze_repo_graph_context,
+};
+pub use value_graph::{
+    MAX_TEMPLATE_CONST_BYTES, MAX_TEMPLATE_HOLES, MAX_TEMPLATE_PARTS, SymbolicTemplate,
+    TemplateHole, WorkspaceFuncs, eval_symbolic_string,
 };
 
 #[cfg(test)]
@@ -8153,5 +8158,312 @@ def route_search(q):
         );
         let raw_cfg = infer_config_secret_logits(&cfg_model, &[179]).expect("3 logits");
         assert_eq!(raw_cfg, [0, 3200, 0]);
+    }
+
+    #[test]
+    fn value_graph_python_fstring_two_holes_exact_order() {
+        let src = r#"
+@app.get("/users")
+def list_users(org, name):
+    q = f"SELECT * FROM users WHERE org = '{org}' AND name = '{name}'"
+    cursor.execute(q)
+"#;
+        let mut files = vec![parse_and_lower(0, "routes.py", "python", src)];
+        link_workspace(&mut files);
+        let func = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "list_users")
+            .expect("list_users lowered");
+        let (sink_idx, sink_inst) = func
+            .insts
+            .iter()
+            .enumerate()
+            .find(|(_, i)| i.op == OP_SINK && i.imm == HAZ_SQLI)
+            .expect("SQLi OP_SINK emitted");
+
+        assert_eq!(func.param_names, vec!["org", "name"]);
+        assert_eq!(func.param_vars.len(), 2);
+        let org_var = func.param_vars[0];
+        let name_var = func.param_vars[1];
+        assert_ne!(org_var, name_var);
+
+        let ws = WorkspaceFuncs::new(&files);
+        let sym = eval_symbolic_string(&ws, func.func_id, sink_inst.src1, sink_idx as u32)
+            .expect("symbolic template reconstructed");
+
+        assert_eq!(
+            sym.template,
+            "SELECT * FROM users WHERE org = '__MAPLE_H0__' AND name = '__MAPLE_H1__'"
+        );
+        assert_eq!(
+            sym.const_skeleton,
+            "SELECT * FROM users WHERE org = ' ' AND name = ' '"
+        );
+        assert_eq!(sym.holes.len(), 2);
+        assert_eq!(sym.holes[0].hole_id, 0);
+        assert_eq!(sym.holes[0].gid, func.func_id);
+        assert_eq!(sym.holes[0].var_id, org_var);
+        assert_eq!(sym.holes[1].hole_id, 1);
+        assert_eq!(sym.holes[1].gid, func.func_id);
+        assert_eq!(sym.holes[1].var_id, name_var);
+    }
+
+    #[test]
+    fn value_graph_branch_and_loop_accumulation() {
+        let branch_src = r#"
+@app.get("/search")
+def search(u, cond):
+    q = "SELECT * FROM users WHERE 1=1"
+    if cond:
+        q += f" AND name = '{u}'"
+    cursor.execute(q)
+"#;
+        let mut files = vec![parse_and_lower(0, "search.py", "python", branch_src)];
+        link_workspace(&mut files);
+        let func = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "search")
+            .expect("search lowered");
+        let (sink_idx, sink_inst) = func
+            .insts
+            .iter()
+            .enumerate()
+            .find(|(_, i)| i.op == OP_SINK && i.imm == HAZ_SQLI)
+            .expect("branch SQLi OP_SINK emitted");
+        let u_var = func.param_vars[0];
+
+        let ws = WorkspaceFuncs::new(&files);
+        let sym = eval_symbolic_string(&ws, func.func_id, sink_inst.src1, sink_idx as u32)
+            .expect("branch symbolic template reconstructed");
+        assert_eq!(
+            sym.template,
+            "SELECT * FROM users WHERE 1=1 AND name = '__MAPLE_H0__'"
+        );
+        assert_eq!(
+            sym.const_skeleton,
+            "SELECT * FROM users WHERE 1=1 AND name = ' '"
+        );
+        assert_eq!(sym.holes.len(), 1);
+        assert_eq!(sym.holes[0].gid, func.func_id);
+        assert_eq!(sym.holes[0].var_id, u_var);
+
+        let loop_src = r#"
+@app.get("/filter")
+def filter_tags(tags):
+    q = "SELECT * FROM items WHERE 1=1"
+    for t in tags:
+        q += f" AND tag = '{t}'"
+    cursor.execute(q)
+"#;
+        let mut loop_files = vec![parse_and_lower(0, "filter.py", "python", loop_src)];
+        link_workspace(&mut loop_files);
+        let lfunc = loop_files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "filter_tags")
+            .expect("filter_tags lowered");
+        let (lsink_idx, lsink_inst) = lfunc
+            .insts
+            .iter()
+            .enumerate()
+            .find(|(_, i)| i.op == OP_SINK && i.imm == HAZ_SQLI)
+            .expect("loop SQLi OP_SINK emitted");
+
+        let lws = WorkspaceFuncs::new(&loop_files);
+        let lsym = eval_symbolic_string(&lws, lfunc.func_id, lsink_inst.src1, lsink_idx as u32)
+            .expect("loop symbolic template reconstructed");
+        assert_eq!(
+            lsym.template,
+            "SELECT * FROM items WHERE 1=1 AND tag = '__MAPLE_H0__'"
+        );
+        assert_eq!(
+            lsym.const_skeleton,
+            "SELECT * FROM items WHERE 1=1 AND tag = ' '"
+        );
+        assert_eq!(lsym.holes.len(), 1);
+        assert_eq!(lsym.holes[0].gid, lfunc.func_id);
+    }
+
+    #[test]
+    fn value_graph_cross_file_helper_chain() {
+        let helper_src = r#"
+def make_where(u):
+    return f"WHERE name = '{u}'"
+"#;
+        let routes_src = r#"
+from query_helpers import make_where
+
+@app.get("/user")
+def get_user(raw_name):
+    clause = make_where(raw_name)
+    q = "SELECT * FROM users " + clause
+    cursor.execute(q)
+"#;
+        let mut files = vec![
+            parse_and_lower(0, "query_helpers.py", "python", helper_src),
+            parse_and_lower(1, "routes.py", "python", routes_src),
+        ];
+        let linked = link_workspace(&mut files);
+        assert!(linked.resolved_calls >= 1);
+
+        let route_fn = files[1]
+            .functions
+            .iter()
+            .find(|f| f.name == "get_user")
+            .expect("get_user lowered");
+        let (sink_idx, sink_inst) = route_fn
+            .insts
+            .iter()
+            .enumerate()
+            .find(|(_, i)| i.op == OP_SINK && i.imm == HAZ_SQLI)
+            .expect("SQLi OP_SINK emitted");
+        let raw_name_var = route_fn.param_vars[0];
+
+        let ws = WorkspaceFuncs::new(&files);
+        let sym = eval_symbolic_string(&ws, route_fn.func_id, sink_inst.src1, sink_idx as u32)
+            .expect("cross-file symbolic template reconstructed");
+
+        assert_eq!(
+            sym.template,
+            "SELECT * FROM users WHERE name = '__MAPLE_H0__'"
+        );
+        assert_eq!(sym.const_skeleton, "SELECT * FROM users WHERE name = ' '");
+        assert_eq!(sym.holes.len(), 1);
+        assert_eq!(sym.holes[0].gid, route_fn.func_id);
+        assert_eq!(sym.holes[0].var_id, raw_name_var);
+    }
+
+    #[test]
+    fn value_graph_cross_file_oop_builder() {
+        let builder_src = r#"
+class QueryBuilder:
+    def __init__(self):
+        self.clause = ""
+
+    def where_name(self, name):
+        self.clause = f"WHERE name = '{name}'"
+
+    def build(self):
+        return "SELECT * FROM users " + self.clause
+"#;
+        let routes_src = r#"
+from builder import QueryBuilder
+
+@app.get("/builder")
+def handle_builder(raw):
+    b = QueryBuilder()
+    b.where_name(raw)
+    q = b.build()
+    cursor.execute(q)
+"#;
+        let mut files = vec![
+            parse_and_lower(0, "builder.py", "python", builder_src),
+            parse_and_lower(1, "routes.py", "python", routes_src),
+        ];
+        let linked = link_workspace(&mut files);
+        assert!(
+            linked.resolved_calls >= 2,
+            "expected where_name & build to resolve; resolved = {}",
+            linked.resolved_calls
+        );
+
+        let route_fn = files[1]
+            .functions
+            .iter()
+            .find(|f| f.name == "handle_builder")
+            .expect("handle_builder lowered");
+        let (sink_idx, sink_inst) = route_fn
+            .insts
+            .iter()
+            .enumerate()
+            .find(|(_, i)| i.op == OP_SINK && i.imm == HAZ_SQLI)
+            .expect("SQLi OP_SINK emitted");
+        let raw_var = route_fn.param_vars[0];
+
+        let ws = WorkspaceFuncs::new(&files);
+        let sym = eval_symbolic_string(&ws, route_fn.func_id, sink_inst.src1, sink_idx as u32)
+            .expect("OOP builder symbolic template reconstructed");
+
+        assert_eq!(
+            sym.template,
+            "SELECT * FROM users WHERE name = '__MAPLE_H0__'"
+        );
+        assert_eq!(sym.const_skeleton, "SELECT * FROM users WHERE name = ' '");
+        assert_eq!(sym.holes.len(), 1);
+        assert_eq!(sym.holes[0].gid, route_fn.func_id);
+        assert_eq!(sym.holes[0].var_id, raw_var);
+    }
+
+    #[test]
+    fn value_graph_non_concat_merge_and_parameterized_do_not_produce_erasure() {
+        // 1. Parameterized query: `cursor.execute("SELECT * FROM users WHERE id = ?", u)`
+        //    must NOT emit a SQLi sink or produce an erasure shape on the SQL literal arg.
+        let param_src = r#"
+@app.get("/param")
+def get_param(u):
+    sql = "SELECT * FROM users WHERE id = ?"
+    cursor.execute(sql, (u,))
+"#;
+        let mut files = vec![parse_and_lower(0, "param.py", "python", param_src)];
+        link_workspace(&mut files);
+        let pfunc = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "get_param")
+            .expect("get_param lowered");
+        assert!(
+            !pfunc
+                .insts
+                .iter()
+                .any(|i| i.op == OP_SINK && i.imm == HAZ_SQLI),
+            "parameterized query must not emit SQLi OP_SINK"
+        );
+        // Evaluating the pure constant `sql` literal itself yields None (no dynamic hole).
+        let (copy_idx, copy_inst) = pfunc
+            .insts
+            .iter()
+            .enumerate()
+            .find(|(_, i)| i.op == OP_COPY)
+            .expect("sql copy inst");
+        let ws = WorkspaceFuncs::new(&files);
+        assert_eq!(
+            eval_symbolic_string(&ws, pfunc.func_id, copy_inst.dst, (copy_idx + 1) as u32),
+            None
+        );
+
+        // 2. Non-concat `OP_MERGE` (`aux == 0`, e.g. JS/TS null-coalescing `a ?? b` or array merge)
+        //    must NOT fabricate a string-concatenation erasure shape.
+        let non_concat_src = r#"
+export function pick(u: string) {
+    const val = "SELECT * FROM users" ?? u;
+    return val;
+}
+"#;
+        let mut nc_files = vec![parse_and_lower(0, "pick.ts", "typescript", non_concat_src)];
+        link_workspace(&mut nc_files);
+        let nc_fn = nc_files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "pick")
+            .expect("pick lowered");
+        assert!(
+            nc_fn.insts.iter().any(|i| i.op == OP_MERGE && i.aux == 0),
+            "expected aux == 0 OP_MERGE for null-coalescing; insts = {:?}",
+            nc_fn.insts
+        );
+        let (ret_idx, ret_inst) = nc_fn
+            .insts
+            .iter()
+            .enumerate()
+            .find(|(_, i)| i.op == OP_RETURN)
+            .expect("OP_RETURN in pick");
+        let nc_ws = WorkspaceFuncs::new(&nc_files);
+        assert_eq!(
+            eval_symbolic_string(&nc_ws, nc_fn.func_id, ret_inst.src1, ret_idx as u32),
+            None,
+            "aux == 0 OP_MERGE must not produce a bogus erasure shape"
+        );
     }
 }

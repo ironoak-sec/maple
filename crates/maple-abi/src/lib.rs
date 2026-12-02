@@ -375,6 +375,12 @@ pub const OP_TYPESTATE: u8 = 19;
 /// - `aux = 3` (`INT_CHECK_I32_RANGE`): fire if `src1` is `CONST_INT` and outside signed 32-bit range (`v1 < i32::MIN || v1 > i32::MAX`)
 pub const OP_INT_CHECK: u8 = 20;
 
+// Sub-tag for `OP_MERGE` (`aux` field)
+/// Sub-tag on `OP_MERGE.aux`: marks ordered string concatenation (`dst = str(src1) ++ str(src2)`),
+/// distinguishing real string composition from unrelated taint joins (`aux == 0`).
+/// Ignored by the assembly solver (zero ABI or runtime changes).
+pub const MERGE_STR_CONCAT: u8 = 1;
+
 // Sub-opcodes for `OP_TYPESTATE` (`aux` field)
 pub const TS_OP_SET: u8 = 0;
 pub const TS_OP_CLEAR: u8 = 1;

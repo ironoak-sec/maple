@@ -28,13 +28,14 @@ use maple_abi::{
     BIN_MUL, BIN_NE, BIN_OR, BIN_SUB, BIN_XOR, CONST_TOP_VAL, HAZ_CMDI, HAZ_CODEI, HAZ_HEADER,
     HAZ_LDAPI, HAZ_LOGI, HAZ_MEM_OOB, HAZ_PATH, HAZ_REDIRECT, HAZ_SQLI, HAZ_SSRF, HAZ_TRUSTBOUND,
     HAZ_XPATHI, HAZ_XSS, HAZ_XXE, INT_CHECK_I32_RANGE, INT_CHECK_IN_BOUNDS, INT_CHECK_NONZERO,
-    INT_CHECK_SIZE_LE, MAPLE_ARG_NONE, MAPLE_MAX_PARAMS, MAPLE_NO_BLOCK, MapleBlock,
-    MapleCharSet128, MapleInst, OP_ARG, OP_BRANCH_CONST, OP_CALL_SUMMARY, OP_CHARSET_GUARD,
-    OP_CHARSET_INTERSECT, OP_CONST_BINOP, OP_COPY, OP_GUARD_SANITIZE, OP_INT_CHECK, OP_KILL,
-    OP_LOAD_KEY, OP_MERGE, OP_NOP, OP_RETURN, OP_SANITIZE, OP_SINK, OP_SOURCE,
-    OP_STORE_FIELD_SUMMARY, OP_STORE_KEY, OP_TYPESTATE, TS_ALLOCATED, TS_COOKIE_NO_SECURE,
-    TS_DESER_SAFE, TS_FIXED_BUF, TS_FREED, TS_MAYBE_NULL, TS_OP_CHECK, TS_OP_CLEAR, TS_OP_SET,
-    TS_PTR_OFFSET, TS_XML_UNSAFE, fnv1a_56, pack_const_int, pack_const_str, param_tag_bit,
+    INT_CHECK_SIZE_LE, MAPLE_ARG_NONE, MAPLE_MAX_PARAMS, MAPLE_NO_BLOCK, MERGE_STR_CONCAT,
+    MapleBlock, MapleCharSet128, MapleInst, OP_ARG, OP_BRANCH_CONST, OP_CALL_SUMMARY,
+    OP_CHARSET_GUARD, OP_CHARSET_INTERSECT, OP_CONST_BINOP, OP_COPY, OP_GUARD_SANITIZE,
+    OP_INT_CHECK, OP_KILL, OP_LOAD_KEY, OP_MERGE, OP_NOP, OP_RETURN, OP_SANITIZE, OP_SINK,
+    OP_SOURCE, OP_STORE_FIELD_SUMMARY, OP_STORE_KEY, OP_TYPESTATE, TS_ALLOCATED,
+    TS_COOKIE_NO_SECURE, TS_DESER_SAFE, TS_FIXED_BUF, TS_FREED, TS_MAYBE_NULL, TS_OP_CHECK,
+    TS_OP_CLEAR, TS_OP_SET, TS_PTR_OFFSET, TS_XML_UNSAFE, fnv1a_56, pack_const_int, pack_const_str,
+    param_tag_bit,
 };
 
 use crate::{catalog, charset, mnet};
@@ -101,6 +102,8 @@ pub struct LoweredFunction {
     pub start_byte: u32,
     pub end_byte: u32,
     pub param_names: Vec<String>,
+    /// Register IDs of formal parameters `0..N` (1:1 with `param_names`).
+    pub param_vars: Vec<u16>,
     pub num_params: u32,
     pub num_vars: u32,
     pub is_entrypoint: bool,
@@ -113,6 +116,8 @@ pub struct LoweredFunction {
     pub insts: Vec<MapleInst>,
     /// Exact `(start_byte, end_byte)` in source for every instruction in `insts`.
     pub inst_spans: Vec<(u32, u32)>,
+    /// Sorted `(global_inst_idx, string_literal)` for `OP_KILL` constant strings emitted in `insts`.
+    pub const_strs: Vec<(u32, String)>,
     /// Reconstructed sink templates for secondary assembly parsing (SQL/Bash/HTML).
     pub sink_templates: Vec<SinkTemplate>,
     /// Inter-procedural call sites awaiting resolution by `link_workspace`.
@@ -136,6 +141,8 @@ pub struct SinkTemplate {
 #[derive(Clone, Debug)]
 pub struct PendingCallSite {
     pub inst_idx: u32,
+    /// Basic block index in which `OP_CALL_SUMMARY` was emitted.
+    pub block_idx: u16,
     pub callee_raw: String,
     pub receiver_name: Option<String>,
     /// Declared or inferred static type name of `receiver_name`, if known (e.g. `UserService`).
@@ -149,6 +156,8 @@ pub struct PendingCallSite {
     pub ret_reaches_caller_ret: bool,
     pub start_byte: u32,
     pub end_byte: u32,
+    /// Resolved target global function IDs populated by `link_workspace`.
+    pub resolved_targets: Vec<u32>,
     /// Index of the callsite in the same function whose return value produced `receiver_var`
     /// (e.g. `svc = Factory.create(); svc.process(x)`), used by CHA factory dispatch.
     pub(crate) receiver_source_call: Option<usize>,
@@ -862,6 +871,7 @@ struct FnBuilder<'s> {
     in_sizeof_or_addr: bool,
     decorators: Vec<String>,
     param_names: Vec<String>,
+    param_vars: Vec<u16>,
     factory_returns: Vec<String>,
     local_imports: Vec<FileImport>,
     class_field_flows: HashMap<(String, String), FieldFlow>,
@@ -964,6 +974,7 @@ struct FnBuilder<'s> {
     template_locs: Vec<(usize, u32, usize)>,
     call_locs: Vec<(usize, u32, usize)>,
     speculative_sink_locs: Vec<(usize, u32, usize)>,
+    const_str_locs: Vec<(u32, usize, String)>,
 }
 
 /// Maximum valid SSA/local variable ID, capped strictly below `u16::MAX - 1` so `var_id < num_vars`
@@ -1000,6 +1011,7 @@ impl<'s> FnBuilder<'s> {
             in_sizeof_or_addr: false,
             decorators,
             param_names: Vec::new(),
+            param_vars: Vec::new(),
             factory_returns: Vec::new(),
             local_imports: Vec::new(),
             class_field_flows: HashMap::new(),
@@ -1075,6 +1087,7 @@ impl<'s> FnBuilder<'s> {
             template_locs: Vec::new(),
             call_locs: Vec::new(),
             speculative_sink_locs: Vec::new(),
+            const_str_locs: Vec::new(),
         }
     }
 
@@ -1364,7 +1377,7 @@ impl<'s> FnBuilder<'s> {
     fn emit_const_str(&mut self, val: &str, span: (u32, u32)) -> u16 {
         let dst = self.alloc_tmp();
         let hash = fnv1a_56(val.as_bytes());
-        self.emit(
+        let (blk, local_idx) = self.emit(
             MapleInst {
                 op: OP_KILL,
                 aux: 0,
@@ -1375,6 +1388,8 @@ impl<'s> FnBuilder<'s> {
             },
             span,
         );
+        self.const_str_locs
+            .push((blk, local_idx, truncate_utf8_bytes(val, 1024).to_string()));
         self.var_const_str.insert(dst, val.to_string());
         self.var_template_str.insert(dst, val.to_string());
         if let Some(m) = catalog::check_secret_literal_value(val) {
@@ -1669,6 +1684,7 @@ impl<'s> FnBuilder<'s> {
                     || tl.ends_with("error")
             });
             let v = self.get_or_alloc_var(&norm);
+            self.param_vars.push(v);
             let cur_p = p_idx;
             p_idx = p_idx.saturating_add(1);
             if (cur_p as usize) < MAPLE_MAX_PARAMS {
@@ -1830,6 +1846,7 @@ impl<'s> FnBuilder<'s> {
         for (cs_idx, blk, local_off) in self.call_locs {
             if let Some(&base) = block_offsets.get(blk as usize) {
                 self.call_sites[cs_idx].inst_idx = (base + local_off) as u32;
+                self.call_sites[cs_idx].block_idx = blk as u16;
             }
         }
         for (cs_idx, blk, local_off) in self.speculative_sink_locs {
@@ -1839,6 +1856,13 @@ impl<'s> FnBuilder<'s> {
                 cs.speculative_sink_insts.push((base + local_off) as u32);
             }
         }
+        let mut const_strs = Vec::with_capacity(self.const_str_locs.len());
+        for (blk, local_off, lit) in self.const_str_locs {
+            if let Some(&base) = block_offsets.get(blk as usize) {
+                const_strs.push(((base + local_off) as u32, lit));
+            }
+        }
+        const_strs.sort_by_key(|(idx, _)| *idx);
 
         let num_vars = (self.next_var as u32).max(1);
         let num_params = self.param_names.len() as u32;
@@ -1852,6 +1876,7 @@ impl<'s> FnBuilder<'s> {
             start_byte: self.fn_span.0,
             end_byte: self.fn_span.1,
             param_names: self.param_names,
+            param_vars: self.param_vars,
             num_params,
             num_vars,
             is_entrypoint: self.is_entrypoint,
@@ -1861,6 +1886,7 @@ impl<'s> FnBuilder<'s> {
             blocks: self.blocks,
             insts,
             inst_spans,
+            const_strs,
             sink_templates: self.sink_templates,
             call_sites: self.call_sites,
             charset_masks: self.charset_masks,
@@ -6145,7 +6171,7 @@ fn lower_bash_assign_str(fb: &mut FnBuilder<'_>, raw: &str, span: (u32, u32)) ->
         fb.emit(
             MapleInst {
                 op: OP_MERGE,
-                aux: 0,
+                aux: MERGE_STR_CONCAT,
                 dst: lhs_var,
                 src1: lhs_var,
                 src2: val_var,
@@ -6928,6 +6954,7 @@ fn lower_bash_value(fb: &mut FnBuilder<'_>, txt: &str, span: (u32, u32)) -> u16 
             let cs_idx = fb.call_sites.len();
             fb.call_sites.push(PendingCallSite {
                 inst_idx: 0,
+                block_idx: blk as u16,
                 callee_raw: cmd_tok.clone(),
                 receiver_name: None,
                 receiver_type: None,
@@ -6940,6 +6967,7 @@ fn lower_bash_value(fb: &mut FnBuilder<'_>, txt: &str, span: (u32, u32)) -> u16 
                 ret_reaches_caller_ret: false,
                 start_byte: span.0,
                 end_byte: span.1,
+                resolved_targets: Vec::new(),
                 receiver_source_call: None,
                 speculative_sink_insts: Vec::new(),
             });
@@ -7117,7 +7145,7 @@ fn merge_bash_acc(fb: &mut FnBuilder<'_>, acc: Option<u16>, next: u16, span: (u3
             fb.emit(
                 MapleInst {
                     op: OP_MERGE,
-                    aux: 0,
+                    aux: MERGE_STR_CONCAT,
                     dst: tmp,
                     src1: prev,
                     src2: next,
@@ -8460,10 +8488,13 @@ fn lower_assign_pair(
                 span,
             );
         } else {
+            let is_str_append = op == ".="
+                || (!fb.var_const_int.contains_key(&dst)
+                    && !fb.var_const_int.contains_key(&rhs_var));
             fb.emit(
                 MapleInst {
                     op: OP_MERGE,
-                    aux: 0,
+                    aux: if is_str_append { MERGE_STR_CONCAT } else { 0 },
                     dst,
                     src1: dst,
                     src2: rhs_var,
@@ -9109,26 +9140,21 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
             || (txt.len() >= 2 && txt.starts_with('`') && txt.ends_with('`'))
         {
             let inner = &txt[1..txt.len() - 1];
-            let (tpl, interp_names) = extract_php_interpolations(inner);
-            if !interp_names.is_empty() {
-                let mut acc = fb.emit_const_str(&tpl, span);
-                for ename in &interp_names {
-                    let ev = lower_php_interp_var(fb, ename, span);
-                    let tmp = fb.alloc_tmp();
-                    fb.emit(
-                        MapleInst {
-                            op: OP_MERGE,
-                            aux: 0,
-                            dst: tmp,
-                            src1: acc,
-                            src2: ev,
-                            imm: 0,
-                        },
-                        span,
-                    );
-                    fb.emit_merge_metadata(tmp, acc, ev);
-                    acc = tmp;
-                }
+            let raw_parts = extract_php_interpolations_parts(inner);
+            if raw_parts
+                .iter()
+                .any(|p| matches!(p, RawInterpPart::Expr(_)))
+            {
+                let parts: Vec<StrPart> = raw_parts
+                    .into_iter()
+                    .map(|p| match p {
+                        RawInterpPart::Const(s) => StrPart::Const(s),
+                        RawInterpPart::Expr(ename) => {
+                            StrPart::Var(lower_php_interp_var(fb, &ename, span))
+                        }
+                    })
+                    .collect();
+                let (acc, tpl) = emit_interleaved_str_parts(fb, &parts, span);
                 fb.var_const_str.remove(&acc);
                 fb.var_template_str.insert(acc, tpl);
                 emit_sink_inst(fb, 2, HAZ_CMDI, Some("bash"), acc, span);
@@ -10288,6 +10314,42 @@ fn try_lower_binary_expr(
             continue;
         }
 
+        // Python / Ruby printf-style string formatting: `"SELECT * FROM t WHERE x = '%s'" % arg`
+        if op_str == "%"
+            && matches!(fb.language, "python" | "ruby")
+            && let Some(fmt_str) = fb.var_const_str.get(&acc).cloned()
+        {
+            let val_args: Vec<u16> = fb
+                .var_list_items
+                .get(&rhs)
+                .filter(|items| !items.is_empty())
+                .cloned()
+                .unwrap_or_else(|| vec![rhs]);
+            let (parts, used_count) = split_format_parts(&fmt_str, &val_args);
+            let (mut fmt_acc, _) = emit_interleaved_str_parts(fb, &parts, span);
+            for &extra_v in val_args.iter().skip(used_count) {
+                let tmp = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_MERGE,
+                        aux: MERGE_STR_CONCAT,
+                        dst: tmp,
+                        src1: fmt_acc,
+                        src2: extra_v,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_merge_metadata(tmp, fmt_acc, extra_v);
+                fmt_acc = tmp;
+            }
+            let tpl = format_template_with_args(&fmt_str, &val_args, fb);
+            fb.var_const_str.remove(&fmt_acc);
+            fb.var_template_str.insert(fmt_acc, tpl);
+            acc = fmt_acc;
+            continue;
+        }
+
         let is_str_concat = (op_str == "+"
             && (fb.var_const_str.contains_key(&acc)
                 || fb.var_const_str.contains_key(&rhs)
@@ -10310,7 +10372,7 @@ fn try_lower_binary_expr(
             fb.emit(
                 MapleInst {
                     op: OP_MERGE,
-                    aux: 0,
+                    aux: MERGE_STR_CONCAT,
                     dst,
                     src1: acc,
                     src2: rhs,
@@ -10702,6 +10764,93 @@ fn try_lower_unary_expr(
     }
 }
 
+/// Ordered piece of an interpolated or formatted string lowered into interleaved
+/// `emit_const_str` + `OP_MERGE { aux: MERGE_STR_CONCAT }` instructions.
+enum StrPart {
+    Const(String),
+    Var(u16),
+}
+
+enum RawInterpPart {
+    Const(String),
+    Expr(String),
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Emits the exact left-to-right interleaved sequence of `emit_const_str(chunk)` and
+/// `OP_MERGE { aux: MERGE_STR_CONCAT, dst, src1: acc, src2: part }` for `parts`,
+/// returning `(result_var, legacy_taint_sentinel_template)`.
+fn emit_interleaved_str_parts(
+    fb: &mut FnBuilder<'_>,
+    parts: &[StrPart],
+    span: (u32, u32),
+) -> (u16, String) {
+    // Coalesce adjacent `Const` parts and build legacy `TAINT_SENTINEL` template string.
+    let mut merged: Vec<StrPart> = Vec::with_capacity(parts.len());
+    let mut tpl = String::new();
+    for p in parts {
+        match p {
+            StrPart::Const(s) => {
+                tpl.push_str(s);
+                if s.is_empty() {
+                    continue;
+                }
+                if let Some(StrPart::Const(prev)) = merged.last_mut() {
+                    prev.push_str(s);
+                } else {
+                    merged.push(StrPart::Const(s.clone()));
+                }
+            }
+            StrPart::Var(v) => {
+                tpl.push_str(TAINT_SENTINEL);
+                merged.push(StrPart::Var(*v));
+            }
+        }
+    }
+
+    if merged.is_empty() {
+        return (fb.emit_const_str("", span), tpl);
+    }
+
+    let mut acc_opt: Option<u16> = None;
+    for p in merged {
+        let piece_var = match p {
+            StrPart::Const(s) => fb.emit_const_str(&s, span),
+            StrPart::Var(v) => v,
+        };
+        acc_opt = Some(match acc_opt {
+            None => piece_var,
+            Some(prev) => {
+                let tmp = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_MERGE,
+                        aux: MERGE_STR_CONCAT,
+                        dst: tmp,
+                        src1: prev,
+                        src2: piece_var,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_merge_metadata(tmp, prev, piece_var);
+                tmp
+            }
+        });
+    }
+    (acc_opt.unwrap_or_else(|| fb.emit_const_str("", span)), tpl)
+}
+
 fn lower_string_expr(
     fb: &mut FnBuilder<'_>,
     node: NodeRef<'_, '_>,
@@ -10710,38 +10859,13 @@ fn lower_string_expr(
 ) -> u16 {
     // 1. Structured CST interpolated strings: Python `formatted_string` (`formatted_field_expression`),
     //    TS/JS `template_string` (`template_substitution`), Swift/Kotlin (`interpolation`).
-    //    Lower the actual CST expression inside each substitution instead of regex-splitting raw text!
-    let mut interp_vars: Vec<u16> = Vec::new();
-    let mut tpl_parts = String::new();
+    //    Lower the actual CST expression inside each substitution and emit left-to-right
+    //    interleaved `Const` + `OP_MERGE { aux: MERGE_STR_CONCAT }`!
+    let mut parts: Vec<StrPart> = Vec::new();
     let mut has_structured_interp = false;
-    collect_structured_string_parts(
-        fb,
-        node,
-        &mut tpl_parts,
-        &mut interp_vars,
-        &mut has_structured_interp,
-        depth + 1,
-    );
-    if has_structured_interp && !interp_vars.is_empty() {
-        let mut acc = fb.emit_const_str(&tpl_parts, span);
-        for ev in interp_vars {
-            let tmp = fb.alloc_tmp();
-            fb.emit(
-                MapleInst {
-                    op: OP_MERGE,
-                    aux: 0,
-                    dst: tmp,
-                    src1: acc,
-                    src2: ev,
-                    imm: 0,
-                },
-                span,
-            );
-            if let Some(&p) = fb.var_param_origin.get(&ev) {
-                fb.var_param_origin.insert(tmp, p);
-            }
-            acc = tmp;
-        }
+    collect_structured_string_parts(fb, node, &mut parts, &mut has_structured_interp, depth + 1);
+    if has_structured_interp && parts.iter().any(|p| matches!(p, StrPart::Var(_))) {
+        let (acc, tpl_parts) = emit_interleaved_str_parts(fb, &parts, span);
         fb.var_const_str.remove(&acc);
         fb.var_template_str.insert(acc, tpl_parts);
         return acc;
@@ -10762,38 +10886,32 @@ fn lower_string_expr(
 
     if is_py_fstring || is_ts_template || is_php_interp {
         let inner = unquote_string(raw);
-        let (template, expr_names) = if is_ts_template {
-            extract_braced_interpolations(&inner, "${", "}")
+        let raw_parts = if is_ts_template {
+            extract_braced_interpolations_parts(&inner, "${", "}")
         } else if is_py_fstring {
-            extract_braced_interpolations(&inner, "{", "}")
+            extract_braced_interpolations_parts(&inner, "{", "}")
         } else {
-            extract_php_interpolations(&inner)
+            extract_php_interpolations_parts(&inner)
         };
-        if !expr_names.is_empty() {
-            let mut acc = fb.emit_const_str(&template, span);
-            for ename in &expr_names {
-                let ev = if is_php_interp {
-                    lower_php_interp_var(fb, ename, span)
-                } else {
-                    fb.get_or_alloc_var(ename)
-                };
-                let tmp = fb.alloc_tmp();
-                fb.emit(
-                    MapleInst {
-                        op: OP_MERGE,
-                        aux: 0,
-                        dst: tmp,
-                        src1: acc,
-                        src2: ev,
-                        imm: 0,
-                    },
-                    span,
-                );
-                if let Some(&p) = fb.var_param_origin.get(&ev) {
-                    fb.var_param_origin.insert(tmp, p);
-                }
-                acc = tmp;
-            }
+        if raw_parts
+            .iter()
+            .any(|p| matches!(p, RawInterpPart::Expr(_)))
+        {
+            let lowered_parts: Vec<StrPart> = raw_parts
+                .into_iter()
+                .map(|p| match p {
+                    RawInterpPart::Const(s) => StrPart::Const(s),
+                    RawInterpPart::Expr(ename) => {
+                        let ev = if is_php_interp {
+                            lower_php_interp_var(fb, &ename, span)
+                        } else {
+                            fb.get_or_alloc_var(&ename)
+                        };
+                        StrPart::Var(ev)
+                    }
+                })
+                .collect();
+            let (acc, template) = emit_interleaved_str_parts(fb, &lowered_parts, span);
             fb.var_const_str.remove(&acc);
             fb.var_template_str.insert(acc, template);
             return acc;
@@ -10858,8 +10976,7 @@ fn lower_php_interp_var(fb: &mut FnBuilder<'_>, ename: &str, span: (u32, u32)) -
 fn collect_structured_string_parts(
     fb: &mut FnBuilder<'_>,
     node: NodeRef<'_, '_>,
-    tpl: &mut String,
-    vars: &mut Vec<u16>,
+    parts: &mut Vec<StrPart>,
     has_interp: &mut bool,
     depth: u32,
 ) {
@@ -10871,8 +10988,7 @@ fn collect_structured_string_parts(
         "formatted_field_expression" => {
             *has_interp = true;
             let v = lower_expr(fb, node, depth + 1);
-            vars.push(v);
-            tpl.push_str(TAINT_SENTINEL);
+            parts.push(StrPart::Var(v));
             return;
         }
         "template_substitution" | "interpolation" | "heredoc_interpolation" => {
@@ -10886,8 +11002,7 @@ fn collect_structured_string_parts(
                 Some(e) => lower_expr(fb, e, depth + 1),
                 None => fb.emit_unknown_clean(node_span(node)),
             };
-            vars.push(v);
-            tpl.push_str(TAINT_SENTINEL);
+            parts.push(StrPart::Var(v));
             return;
         }
         "fstring_double_text"
@@ -10896,7 +11011,7 @@ fn collect_structured_string_parts(
         | "fstring_triple_single_text"
         | "template_text"
         | "str_text" => {
-            tpl.push_str(node_text(node));
+            parts.push(StrPart::Const(node_text(node).to_string()));
             return;
         }
         "fstring_double_start"
@@ -10912,7 +11027,7 @@ fn collect_structured_string_parts(
         _ => {}
     }
     for ch in node.children() {
-        collect_structured_string_parts(fb, ch, tpl, vars, has_interp, depth + 1);
+        collect_structured_string_parts(fb, ch, parts, has_interp, depth + 1);
     }
 }
 
@@ -13212,7 +13327,7 @@ fn lower_call_expr(
         fb.emit(
             MapleInst {
                 op: OP_MERGE,
-                aux: 0,
+                aux: MERGE_STR_CONCAT,
                 dst: rv,
                 src1: rv,
                 src2: a0,
@@ -14465,11 +14580,21 @@ fn lower_call_expr(
             if !is_clean_const_var(fb, added_val, "") {
                 fb.const_value_maps.remove(&obj_var);
             }
+            let is_str_builder_append = method_name == "append"
+                && !fb.var_list_items.contains_key(&obj_var)
+                && recv_type_opt.as_deref().is_some_and(|t| {
+                    let tl = t.to_ascii_lowercase();
+                    tl.contains("stringbuilder") || tl.contains("stringbuffer")
+                });
             let dst = fb.alloc_tmp();
             fb.emit(
                 MapleInst {
                     op: OP_MERGE,
-                    aux: 0,
+                    aux: if is_str_builder_append {
+                        MERGE_STR_CONCAT
+                    } else {
+                        0
+                    },
                     dst: obj_var,
                     src1: obj_var,
                     src2: added_val,
@@ -14928,6 +15053,7 @@ fn lower_call_expr(
 
     fb.call_sites.push(PendingCallSite {
         inst_idx: 0,
+        block_idx: blk as u16,
         callee_raw,
         receiver_name: receiver_opt,
         receiver_type: recv_type_opt,
@@ -14940,6 +15066,7 @@ fn lower_call_expr(
         ret_reaches_caller_ret: false,
         start_byte: span.0,
         end_byte: span.1,
+        resolved_targets: Vec::new(),
         receiver_source_call,
         speculative_sink_insts: Vec::new(),
     });
@@ -15963,7 +16090,7 @@ fn lower_taint_preserving_transformer(
             fb.emit(
                 MapleInst {
                     op: OP_MERGE,
-                    aux: 0,
+                    aux: MERGE_STR_CONCAT,
                     dst: root_var,
                     src1: root_var,
                     src2: av0,
@@ -16080,41 +16207,83 @@ fn lower_taint_preserving_transformer(
         && arg_vars[start_idx..]
             .iter()
             .all(|av| fb.var_const_str.contains_key(av) || fb.var_const_int.contains_key(av));
-    for (rel_idx, &av) in arg_vars[start_idx..].iter().enumerate() {
-        let abs_idx = start_idx + rel_idx;
-        if subscripted_arg_indices.contains(&abs_idx) {
-            continue;
+    let is_fmt_call = matches!(method_lower, "format" | "format!" | "sprintf" | "fmt");
+    let merge_aux = if is_fmt_call || matches!(method_lower, "append" | "concat" | "push_str") {
+        MERGE_STR_CONCAT
+    } else {
+        0
+    };
+    let fmt_str_opt = if is_fmt_call {
+        recv_const_fmt.as_deref().or(arg0_const_fmt.as_deref())
+    } else {
+        None
+    };
+    if let Some(fs) = fmt_str_opt
+        && format_subscript_vars.is_empty()
+    {
+        let val_args = if recv_val.is_some() {
+            arg_vars
+        } else if arg_vars.len() > 1 {
+            &arg_vars[1..]
+        } else {
+            &[]
+        };
+        let (parts, used_count) = split_format_parts(fs, val_args);
+        let (mut fmt_acc, _) = emit_interleaved_str_parts(fb, &parts, span);
+        for &extra_v in val_args.iter().skip(used_count) {
+            let tmp = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_MERGE,
+                    aux: MERGE_STR_CONCAT,
+                    dst: tmp,
+                    src1: fmt_acc,
+                    src2: extra_v,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_merge_metadata(tmp, fmt_acc, extra_v);
+            fmt_acc = tmp;
         }
-        let tmp = fb.alloc_tmp();
-        fb.emit(
-            MapleInst {
-                op: OP_MERGE,
-                aux: 0,
-                dst: tmp,
-                src1: acc,
-                src2: av,
-                imm: 0,
-            },
-            span,
-        );
-        fb.emit_merge_metadata(tmp, acc, av);
-        acc = tmp;
-    }
-    for loaded_v in format_subscript_vars {
-        let tmp = fb.alloc_tmp();
-        fb.emit(
-            MapleInst {
-                op: OP_MERGE,
-                aux: 0,
-                dst: tmp,
-                src1: acc,
-                src2: loaded_v,
-                imm: 0,
-            },
-            span,
-        );
-        fb.emit_merge_metadata(tmp, acc, loaded_v);
-        acc = tmp;
+        acc = fmt_acc;
+    } else {
+        for (rel_idx, &av) in arg_vars[start_idx..].iter().enumerate() {
+            let abs_idx = start_idx + rel_idx;
+            if subscripted_arg_indices.contains(&abs_idx) {
+                continue;
+            }
+            let tmp = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_MERGE,
+                    aux: merge_aux,
+                    dst: tmp,
+                    src1: acc,
+                    src2: av,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_merge_metadata(tmp, acc, av);
+            acc = tmp;
+        }
+        for loaded_v in format_subscript_vars {
+            let tmp = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_MERGE,
+                    aux: merge_aux,
+                    dst: tmp,
+                    src1: acc,
+                    src2: loaded_v,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_merge_metadata(tmp, acc, loaded_v);
+            acc = tmp;
+        }
     }
     if extra_all_const {
         fb.record_derived_from(acc, primary_var);
@@ -19327,10 +19496,12 @@ fn lower_flat_one_stmt(
         }
         let dst = fb.get_or_alloc_var(txt);
         if op == "+=" {
+            let is_str_append =
+                !fb.var_const_int.contains_key(&dst) && !fb.var_const_int.contains_key(&rhs_var);
             fb.emit(
                 MapleInst {
                     op: OP_MERGE,
-                    aux: 0,
+                    aux: if is_str_append { MERGE_STR_CONCAT } else { 0 },
                     dst,
                     src1: dst,
                     src2: rhs_var,
@@ -19825,17 +19996,17 @@ fn lower_flat_expr(
                 let lhs = lower_flat_expr(fb, &slice[..idx], lang, span, depth + 1);
                 let rhs = lower_flat_expr(fb, &slice[idx + 1..], lang, span, depth + 1);
                 let dst = fb.alloc_tmp();
-                let is_merge_op = matches!(t, "?:" | "??")
-                    || (t == "+"
-                        && (fb.var_const_str.contains_key(&lhs)
-                            || fb.var_const_str.contains_key(&rhs)
-                            || fb.var_template_str.contains_key(&lhs)
-                            || fb.var_template_str.contains_key(&rhs)));
+                let is_str_plus = t == "+"
+                    && (fb.var_const_str.contains_key(&lhs)
+                        || fb.var_const_str.contains_key(&rhs)
+                        || fb.var_template_str.contains_key(&lhs)
+                        || fb.var_template_str.contains_key(&rhs));
+                let is_merge_op = matches!(t, "?:" | "??") || is_str_plus;
                 if is_merge_op {
                     fb.emit(
                         MapleInst {
                             op: OP_MERGE,
-                            aux: 0,
+                            aux: if is_str_plus { MERGE_STR_CONCAT } else { 0 },
                             dst,
                             src1: lhs,
                             src2: rhs,
@@ -20161,34 +20332,21 @@ fn lower_flat_string_atom(
     depth: u32,
 ) -> u16 {
     // 1. Walk structured CST string parts (`template_identifier` in Kotlin, `interpolation` in Swift)
-    let mut tpl = String::new();
-    let mut vars: Vec<u16> = Vec::new();
+    let mut parts: Vec<StrPart> = Vec::new();
     let mut has_interp = false;
-    collect_flat_string_parts(fb, atom, lang, &mut tpl, &mut vars, &mut has_interp, depth);
+    collect_flat_string_parts(fb, atom, lang, &mut parts, &mut has_interp, depth);
     if has_interp {
-        if vars.is_empty() {
+        if !parts.iter().any(|p| matches!(p, StrPart::Var(_))) {
             // All interpolations were safe parameterized binds (e.g. Swift SQLKit `\(bind: x)`).
+            let mut tpl = String::new();
+            for p in &parts {
+                if let StrPart::Const(s) = p {
+                    tpl.push_str(s);
+                }
+            }
             return fb.emit_const_str(&tpl, span);
         }
-        let mut acc = fb.emit_const_str(&tpl, span);
-        for v in vars {
-            let tmp = fb.alloc_tmp();
-            fb.emit(
-                MapleInst {
-                    op: OP_MERGE,
-                    aux: 0,
-                    dst: tmp,
-                    src1: acc,
-                    src2: v,
-                    imm: 0,
-                },
-                span,
-            );
-            if let Some(&p) = fb.var_param_origin.get(&v) {
-                fb.var_param_origin.insert(tmp, p);
-            }
-            acc = tmp;
-        }
+        let (acc, tpl) = emit_interleaved_str_parts(fb, &parts, span);
         fb.var_const_str.remove(&acc);
         fb.var_template_str.insert(acc, tpl);
         return acc;
@@ -20203,56 +20361,38 @@ fn lower_flat_string_atom(
         FlatLang::Ruby => ("#{", "}"),
     };
     if unq.contains(open) {
-        let (tpl_s, var_names) = extract_braced_interpolations(&unq, open, close);
-        if !var_names.is_empty() {
-            let mut acc = fb.emit_const_str(&tpl_s, span);
-            for vn in var_names {
-                let v = fb.get_or_alloc_var(&vn);
-                let tmp = fb.alloc_tmp();
-                fb.emit(
-                    MapleInst {
-                        op: OP_MERGE,
-                        aux: 0,
-                        dst: tmp,
-                        src1: acc,
-                        src2: v,
-                        imm: 0,
-                    },
-                    span,
-                );
-                if let Some(&p) = fb.var_param_origin.get(&v) {
-                    fb.var_param_origin.insert(tmp, p);
-                }
-                acc = tmp;
-            }
+        let raw_parts = extract_braced_interpolations_parts(&unq, open, close);
+        if raw_parts
+            .iter()
+            .any(|p| matches!(p, RawInterpPart::Expr(_)))
+        {
+            let lowered_parts: Vec<StrPart> = raw_parts
+                .into_iter()
+                .map(|p| match p {
+                    RawInterpPart::Const(s) => StrPart::Const(s),
+                    RawInterpPart::Expr(vn) => StrPart::Var(fb.get_or_alloc_var(&vn)),
+                })
+                .collect();
+            let (acc, tpl_s) = emit_interleaved_str_parts(fb, &lowered_parts, span);
             fb.var_const_str.remove(&acc);
             fb.var_template_str.insert(acc, tpl_s);
             return acc;
         }
     }
     if lang == FlatLang::Kotlin && unq.contains('$') {
-        let (tpl_s, var_names) = extract_php_interpolations(&unq);
-        if !var_names.is_empty() {
-            let mut acc = fb.emit_const_str(&tpl_s, span);
-            for vn in var_names {
-                let v = fb.get_or_alloc_var(&vn);
-                let tmp = fb.alloc_tmp();
-                fb.emit(
-                    MapleInst {
-                        op: OP_MERGE,
-                        aux: 0,
-                        dst: tmp,
-                        src1: acc,
-                        src2: v,
-                        imm: 0,
-                    },
-                    span,
-                );
-                if let Some(&p) = fb.var_param_origin.get(&v) {
-                    fb.var_param_origin.insert(tmp, p);
-                }
-                acc = tmp;
-            }
+        let raw_parts = extract_php_interpolations_parts(&unq);
+        if raw_parts
+            .iter()
+            .any(|p| matches!(p, RawInterpPart::Expr(_)))
+        {
+            let lowered_parts: Vec<StrPart> = raw_parts
+                .into_iter()
+                .map(|p| match p {
+                    RawInterpPart::Const(s) => StrPart::Const(s),
+                    RawInterpPart::Expr(vn) => StrPart::Var(fb.get_or_alloc_var(&vn)),
+                })
+                .collect();
+            let (acc, tpl_s) = emit_interleaved_str_parts(fb, &lowered_parts, span);
             fb.var_const_str.remove(&acc);
             fb.var_template_str.insert(acc, tpl_s);
             return acc;
@@ -20266,8 +20406,7 @@ fn collect_flat_string_parts(
     fb: &mut FnBuilder<'_>,
     node: NodeRef<'_, '_>,
     lang: FlatLang,
-    tpl: &mut String,
-    vars: &mut Vec<u16>,
+    parts: &mut Vec<StrPart>,
     has_interp: &mut bool,
     depth: u32,
 ) {
@@ -20276,7 +20415,7 @@ fn collect_flat_string_parts(
     }
     match node.kind() {
         "str_text" => {
-            tpl.push_str(node_text(node));
+            parts.push(StrPart::Const(node_text(node).to_string()));
             return;
         }
         "template_identifier" => {
@@ -20284,9 +20423,8 @@ fn collect_flat_string_parts(
             let raw = node_text(node).trim();
             let ident = raw.trim_start_matches('$');
             if !ident.is_empty() {
-                vars.push(fb.get_or_alloc_var(ident));
+                parts.push(StrPart::Var(fb.get_or_alloc_var(ident)));
             }
-            tpl.push_str(TAINT_SENTINEL);
             return;
         }
         "interpolation" | "template_expression" | "string_interpolation" => {
@@ -20307,7 +20445,7 @@ fn collect_flat_string_parts(
                 && node_text(expr_slice[0]).trim() == "bind"
                 && node_text(expr_slice[1]).trim() == ":"
             {
-                tpl.push('?');
+                parts.push(StrPart::Const("?".to_string()));
                 return;
             }
             // Strip Swift SQLKit unsafe labels (`\(unsafeRaw: x)`, `\(raw: x)`, `\(ident: x)`)
@@ -20324,15 +20462,14 @@ fn collect_flat_string_parts(
             } else {
                 fb.emit_unknown_clean(node_span(node))
             };
-            vars.push(v);
-            tpl.push_str(TAINT_SENTINEL);
+            parts.push(StrPart::Var(v));
             return;
         }
         "str_open" | "str_close" => return,
         _ => {}
     }
     for ch in node.children() {
-        collect_flat_string_parts(fb, ch, lang, tpl, vars, has_interp, depth + 1);
+        collect_flat_string_parts(fb, ch, lang, parts, has_interp, depth + 1);
     }
 }
 
@@ -22580,6 +22717,7 @@ fn lower_flat_call(
     let receiver_source_call = recv_var.and_then(|rv| fb.var_from_call.get(&rv).copied());
     fb.call_sites.push(PendingCallSite {
         inst_idx: 0,
+        block_idx: blk as u16,
         callee_raw: callee_raw.to_string(),
         receiver_name: recv_opt,
         receiver_type: recv_type_opt,
@@ -22592,6 +22730,7 @@ fn lower_flat_call(
         ret_reaches_caller_ret: false,
         start_byte: span.0,
         end_byte: span.1,
+        resolved_targets: Vec::new(),
         receiver_source_call,
         speculative_sink_insts: Vec::new(),
     });
@@ -23320,12 +23459,12 @@ fn extract_static_key_bytes(node: NodeRef<'_, '_>) -> Option<String> {
     None
 }
 
-fn extract_braced_interpolations(s: &str, open: &str, close: &str) -> (String, Vec<String>) {
-    let mut tpl = String::with_capacity(s.len());
-    let mut vars = Vec::new();
+fn extract_braced_interpolations_parts(s: &str, open: &str, close: &str) -> Vec<RawInterpPart> {
+    let mut parts = Vec::new();
+    let mut cur_const = String::new();
     let mut rest = s;
     while let Some(start) = rest.find(open) {
-        tpl.push_str(&rest[..start]);
+        cur_const.push_str(&rest[..start]);
         let after = &rest[start + open.len()..];
         if let Some(end) = after.find(close) {
             let expr = after[..end].trim();
@@ -23335,22 +23474,29 @@ fn extract_braced_interpolations(s: &str, open: &str, close: &str) -> (String, V
                 .unwrap_or("")
                 .trim();
             if !base.is_empty() && is_simple_ident(base) {
-                vars.push(base.to_string());
+                if !cur_const.is_empty() {
+                    parts.push(RawInterpPart::Const(std::mem::take(&mut cur_const)));
+                }
+                parts.push(RawInterpPart::Expr(base.to_string()));
+            } else {
+                cur_const.push_str(TAINT_SENTINEL);
             }
-            tpl.push_str(TAINT_SENTINEL);
             rest = &after[end + close.len()..];
         } else {
-            tpl.push_str(open);
+            cur_const.push_str(open);
             rest = after;
         }
     }
-    tpl.push_str(rest);
-    (tpl, vars)
+    cur_const.push_str(rest);
+    if !cur_const.is_empty() {
+        parts.push(RawInterpPart::Const(cur_const));
+    }
+    parts
 }
 
-fn extract_php_interpolations(s: &str) -> (String, Vec<String>) {
-    let mut tpl = String::with_capacity(s.len());
-    let mut vars = Vec::new();
+fn extract_php_interpolations_parts(s: &str) -> Vec<RawInterpPart> {
+    let mut parts = Vec::new();
+    let mut cur_const = String::new();
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -23362,8 +23508,10 @@ fn extract_php_interpolations(s: &str) -> (String, Vec<String>) {
         {
             let expr = s[i + 2..i + 2 + rel_close].trim();
             if !expr.is_empty() {
-                vars.push(expr.to_string());
-                tpl.push_str(TAINT_SENTINEL);
+                if !cur_const.is_empty() {
+                    parts.push(RawInterpPart::Const(std::mem::take(&mut cur_const)));
+                }
+                parts.push(RawInterpPart::Expr(expr.to_string()));
                 i = i + 2 + rel_close + 1;
                 continue;
             }
@@ -23384,15 +23532,22 @@ fn extract_php_interpolations(s: &str) -> (String, Vec<String>) {
             {
                 j = j + 1 + rel_rb + 1;
             }
-            vars.push(s[start..j].to_string());
-            tpl.push_str(TAINT_SENTINEL);
+            if !cur_const.is_empty() {
+                parts.push(RawInterpPart::Const(std::mem::take(&mut cur_const)));
+            }
+            parts.push(RawInterpPart::Expr(s[start..j].to_string()));
             i = j;
+        } else if let Some(ch) = s[i..].chars().next() {
+            cur_const.push(ch);
+            i += ch.len_utf8();
         } else {
-            tpl.push(bytes[i] as char);
-            i += 1;
+            break;
         }
     }
-    (tpl, vars)
+    if !cur_const.is_empty() {
+        parts.push(RawInterpPart::Const(cur_const));
+    }
+    parts
 }
 
 fn parse_int_or_bool_literal(kind: &str, txt: &str) -> Option<i64> {
@@ -24682,9 +24837,22 @@ fn classify_embedded_template_sink(tpl: &str) -> Option<(u32, u64, &'static str)
         return None;
     }
     let upper = tpl.to_ascii_uppercase();
-    if (upper.contains("SELECT ") && upper.contains(" FROM "))
+    let has_select_from = upper.contains("SELECT ") && upper.contains(" FROM ") && {
+        let has_sql_clause_or_op = upper.contains(" WHERE ")
+            || upper.contains(" JOIN ")
+            || upper.contains(" ORDER BY ")
+            || upper.contains(" GROUP BY ")
+            || upper.contains(" LIMIT ")
+            || upper.contains(" UNION ")
+            || tpl
+                .as_bytes()
+                .iter()
+                .any(|b| matches!(b, b'*' | b'=' | b',' | b'\'' | b'"' | b'`' | b';'));
+        has_sql_clause_or_op || (tpl.contains("SELECT ") && tpl.contains(" FROM "))
+    };
+    if has_select_from
         || upper.contains("INSERT INTO ")
-        || (upper.contains("UPDATE ") && upper.contains(" SET "))
+        || (upper.contains("UPDATE ") && upper.contains(" SET ") && tpl.contains('='))
         || upper.contains("DELETE FROM ")
     {
         return Some((1, HAZ_SQLI, "sql"));
@@ -25158,6 +25326,7 @@ fn emit_direct_callback_call(
     let receiver_source_call = receiver_var.and_then(|rv| fb.var_from_call.get(&rv).copied());
     fb.call_sites.push(PendingCallSite {
         inst_idx: 0,
+        block_idx: blk as u16,
         callee_raw: cb_callee.to_string(),
         receiver_name: recv_opt,
         receiver_type: recv_type_opt,
@@ -25170,6 +25339,7 @@ fn emit_direct_callback_call(
         ret_reaches_caller_ret: false,
         start_byte: span.0,
         end_byte: span.1,
+        resolved_targets: Vec::new(),
         receiver_source_call,
         speculative_sink_insts: Vec::new(),
     });
@@ -25557,6 +25727,138 @@ fn format_template_with_args(fmt_str: &str, val_args: &[u16], fb: &FnBuilder<'_>
     out
 }
 
+/// Splits a printf/Go/Rust/Python format string into ordered `StrPart::Const` chunks and
+/// `StrPart::Var(arg_var)` holes, returning `(parts, used_arg_prefix_len)`.
+fn split_format_parts(fmt_str: &str, val_args: &[u16]) -> (Vec<StrPart>, usize) {
+    let bytes = fmt_str.as_bytes();
+    let mut parts: Vec<StrPart> = Vec::new();
+    let mut cur_const = String::new();
+    let mut i = 0usize;
+    let mut arg_idx = 0usize;
+    let mut used_max = 0usize;
+
+    let push_arg =
+        |parts: &mut Vec<StrPart>, cur_const: &mut String, used_max: &mut usize, idx: usize| {
+            if let Some(&av) = val_args.get(idx) {
+                if !cur_const.is_empty() {
+                    parts.push(StrPart::Const(std::mem::take(cur_const)));
+                }
+                parts.push(StrPart::Var(av));
+                *used_max = (*used_max).max(idx + 1);
+            }
+        };
+
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'%' {
+                cur_const.push('%');
+                i += 2;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < bytes.len() && matches!(bytes[j], b'-' | b'+' | b' ' | b'#' | b'0') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'*' {
+                j += 1;
+            } else {
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+            }
+            if j < bytes.len() && bytes[j] == b'.' {
+                j += 1;
+                if j < bytes.len() && bytes[j] == b'*' {
+                    j += 1;
+                } else {
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                }
+            }
+            while j < bytes.len() && matches!(bytes[j], b'l' | b'h' | b'z' | b't' | b'j') {
+                j += 1;
+            }
+            if j < bytes.len()
+                && matches!(
+                    bytes[j],
+                    b's' | b'v'
+                        | b'q'
+                        | b'd'
+                        | b'i'
+                        | b'u'
+                        | b'x'
+                        | b'X'
+                        | b'o'
+                        | b'f'
+                        | b'F'
+                        | b'e'
+                        | b'E'
+                        | b'g'
+                        | b'G'
+                        | b'c'
+                        | b'p'
+                        | b'T'
+                )
+            {
+                let cur = arg_idx;
+                arg_idx += 1;
+                push_arg(&mut parts, &mut cur_const, &mut used_max, cur);
+                i = j + 1;
+                continue;
+            }
+        }
+        if bytes[i] == b'{' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'{' {
+                cur_const.push('{');
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1] == b'}' {
+                let cur = arg_idx;
+                arg_idx += 1;
+                push_arg(&mut parts, &mut cur_const, &mut used_max, cur);
+                i += 2;
+                continue;
+            }
+            if let Some(close_off) = fmt_str[i + 1..].find('}') {
+                let inner = &fmt_str[i + 1..i + 1 + close_off];
+                let head = inner.split([':', '!']).next().unwrap_or(inner);
+                if head.is_empty() && inner.starts_with([':', '!']) {
+                    let cur = arg_idx;
+                    arg_idx += 1;
+                    push_arg(&mut parts, &mut cur_const, &mut used_max, cur);
+                    i += close_off + 2;
+                    continue;
+                }
+                if !head.is_empty()
+                    && head.chars().all(|c| c.is_ascii_digit())
+                    && let Ok(pos) = head.parse::<usize>()
+                {
+                    push_arg(&mut parts, &mut cur_const, &mut used_max, pos);
+                    i += close_off + 2;
+                    continue;
+                }
+            }
+        }
+        if bytes[i] == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+            cur_const.push('}');
+            i += 2;
+            continue;
+        }
+        if let Some(ch) = fmt_str[i..].chars().next() {
+            cur_const.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if !cur_const.is_empty() {
+        parts.push(StrPart::Const(cur_const));
+    }
+    (parts, used_max)
+}
+
 fn is_buffer_target(fb: &FnBuilder<'_>, raw_arg: &str) -> bool {
     let trimmed = raw_arg.trim();
     if trimmed.starts_with('&') {
@@ -25604,19 +25906,7 @@ fn try_lower_buffer_out_param_call(
             .and_then(|o| o.as_deref())
             .map(parse_c_printf_specifiers);
         let num_cs = MapleCharSet128::hex().union(MapleCharSet128::from_bytes(b"xX+-."));
-        let mut acc = fb.alloc_tmp();
-        fb.emit(
-            MapleInst {
-                op: OP_COPY,
-                aux: 0,
-                dst: acc,
-                src1: arg_vars[2],
-                src2: 0,
-                imm: 0,
-            },
-            span,
-        );
-        fb.emit_copy_metadata(acc, arg_vars[2]);
+        let mut eff_args = Vec::with_capacity(arg_vars[3..].len());
         for (i, &av) in arg_vars[3..].iter().enumerate() {
             let eff_av = if specs
                 .as_ref()
@@ -25652,21 +25942,60 @@ fn try_lower_buffer_out_param_call(
             } else {
                 av
             };
-            let next = fb.alloc_tmp();
+            eff_args.push(eff_av);
+        }
+        let acc = if let Some(Some(fs)) = arg_const_strs.get(2) {
+            let (parts, used_count) = split_format_parts(fs, &eff_args);
+            let (mut fmt_acc, _) = emit_interleaved_str_parts(fb, &parts, span);
+            for &extra_v in eff_args.iter().skip(used_count) {
+                let next = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_MERGE,
+                        aux: MERGE_STR_CONCAT,
+                        dst: next,
+                        src1: fmt_acc,
+                        src2: extra_v,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_merge_metadata(next, fmt_acc, extra_v);
+                fmt_acc = next;
+            }
+            fmt_acc
+        } else {
+            let mut acc = fb.alloc_tmp();
             fb.emit(
                 MapleInst {
-                    op: OP_MERGE,
+                    op: OP_COPY,
                     aux: 0,
-                    dst: next,
-                    src1: acc,
-                    src2: eff_av,
+                    dst: acc,
+                    src1: arg_vars[2],
+                    src2: 0,
                     imm: 0,
                 },
                 span,
             );
-            fb.emit_merge_metadata(next, acc, eff_av);
-            acc = next;
-        }
+            fb.emit_copy_metadata(acc, arg_vars[2]);
+            for &eff_av in &eff_args {
+                let next = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_MERGE,
+                        aux: MERGE_STR_CONCAT,
+                        dst: next,
+                        src1: acc,
+                        src2: eff_av,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_merge_metadata(next, acc, eff_av);
+                acc = next;
+            }
+            acc
+        };
         fb.emit(
             MapleInst {
                 op: OP_COPY,
@@ -25711,19 +26040,7 @@ fn try_lower_buffer_out_param_call(
             .and_then(|o| o.as_deref())
             .map(parse_c_printf_specifiers);
         let num_cs = MapleCharSet128::hex().union(MapleCharSet128::from_bytes(b"xX+-."));
-        let mut acc = fb.alloc_tmp();
-        fb.emit(
-            MapleInst {
-                op: OP_COPY,
-                aux: 0,
-                dst: acc,
-                src1: arg_vars[1],
-                src2: 0,
-                imm: 0,
-            },
-            span,
-        );
-        fb.emit_copy_metadata(acc, arg_vars[1]);
+        let mut eff_args = Vec::with_capacity(arg_vars[2..].len());
         for (i, &av) in arg_vars[2..].iter().enumerate() {
             let eff_av = if specs
                 .as_ref()
@@ -25759,21 +26076,60 @@ fn try_lower_buffer_out_param_call(
             } else {
                 av
             };
-            let next = fb.alloc_tmp();
+            eff_args.push(eff_av);
+        }
+        let acc = if let Some(Some(fs)) = arg_const_strs.get(1) {
+            let (parts, used_count) = split_format_parts(fs, &eff_args);
+            let (mut fmt_acc, _) = emit_interleaved_str_parts(fb, &parts, span);
+            for &extra_v in eff_args.iter().skip(used_count) {
+                let next = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_MERGE,
+                        aux: MERGE_STR_CONCAT,
+                        dst: next,
+                        src1: fmt_acc,
+                        src2: extra_v,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_merge_metadata(next, fmt_acc, extra_v);
+                fmt_acc = next;
+            }
+            fmt_acc
+        } else {
+            let mut acc = fb.alloc_tmp();
             fb.emit(
                 MapleInst {
-                    op: OP_MERGE,
+                    op: OP_COPY,
                     aux: 0,
-                    dst: next,
-                    src1: acc,
-                    src2: eff_av,
+                    dst: acc,
+                    src1: arg_vars[1],
+                    src2: 0,
                     imm: 0,
                 },
                 span,
             );
-            fb.emit_merge_metadata(next, acc, eff_av);
-            acc = next;
-        }
+            fb.emit_copy_metadata(acc, arg_vars[1]);
+            for &eff_av in &eff_args {
+                let next = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_MERGE,
+                        aux: MERGE_STR_CONCAT,
+                        dst: next,
+                        src1: acc,
+                        src2: eff_av,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_merge_metadata(next, acc, eff_av);
+                acc = next;
+            }
+            acc
+        };
         fb.emit(
             MapleInst {
                 op: OP_COPY,
@@ -25816,27 +26172,58 @@ fn try_lower_buffer_out_param_call(
             .get(&buf_var)
             .cloned()
             .unwrap_or_default();
-        for &av in &arg_vars[1..] {
+        if callee_lower == "fmt.fprintf"
+            && let Some(Some(fs)) = arg_const_strs.get(1)
+        {
+            let (parts, used_count) = split_format_parts(fs, &arg_vars[2..]);
+            let (mut fmt_acc, _) = emit_interleaved_str_parts(fb, &parts, span);
+            for &extra_v in arg_vars[2..].iter().skip(used_count) {
+                let tmp = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_MERGE,
+                        aux: MERGE_STR_CONCAT,
+                        dst: tmp,
+                        src1: fmt_acc,
+                        src2: extra_v,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_merge_metadata(tmp, fmt_acc, extra_v);
+                fmt_acc = tmp;
+            }
             fb.emit(
                 MapleInst {
                     op: OP_MERGE,
-                    aux: 0,
+                    aux: MERGE_STR_CONCAT,
                     dst: buf_var,
                     src1: buf_var,
-                    src2: av,
+                    src2: fmt_acc,
                     imm: 0,
                 },
                 span,
             );
-            fb.emit_merge_metadata(buf_var, buf_var, av);
-        }
-        if callee_lower == "fmt.fprintf"
-            && let Some(Some(fs)) = arg_const_strs.get(1)
-        {
+            fb.emit_merge_metadata(buf_var, buf_var, fmt_acc);
             let piece = format_template_with_args(fs, &arg_vars[2..], fb);
             fb.var_const_str.remove(&buf_var);
             fb.var_template_str
                 .insert(buf_var, format!("{prev_tpl}{piece}"));
+        } else {
+            for &av in &arg_vars[1..] {
+                fb.emit(
+                    MapleInst {
+                        op: OP_MERGE,
+                        aux: MERGE_STR_CONCAT,
+                        dst: buf_var,
+                        src1: buf_var,
+                        src2: av,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_merge_metadata(buf_var, buf_var, av);
+            }
         }
         return Some(fb.emit_unknown_clean(span));
     }
@@ -25861,7 +26248,7 @@ fn try_lower_buffer_out_param_call(
             fb.emit(
                 MapleInst {
                     op: OP_MERGE,
-                    aux: 0,
+                    aux: MERGE_STR_CONCAT,
                     dst: buf_var,
                     src1: buf_var,
                     src2: src_v,
@@ -25897,7 +26284,7 @@ fn try_lower_buffer_out_param_call(
             fb.emit(
                 MapleInst {
                     op: OP_MERGE,
-                    aux: 0,
+                    aux: MERGE_STR_CONCAT,
                     dst: buf_var,
                     src1: buf_var,
                     src2: src_v,
@@ -25945,7 +26332,7 @@ fn try_lower_buffer_out_param_call(
             fb.emit(
                 MapleInst {
                     op: OP_MERGE,
-                    aux: 0,
+                    aux: MERGE_STR_CONCAT,
                     dst: buf_var,
                     src1: buf_var,
                     src2: src_v,

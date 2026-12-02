@@ -319,14 +319,17 @@ fn secondary_ironoak_sql_bash_html_sink_verification() {
         ..ScanConfig::default()
     });
 
-    // 1. Bash comment position is verified SAFE by Ironoak's Bash AST parser -> suppressed!
+    // 1. Single-line Bash comment position (allows `; | & $ ` but excludes `\n`/`\r`)
+    //    is proven AST-invariant by Ironoak's Bash differential parser -> suppressed!
     let py_bash_safe = r#"
 import os
+import re
 
 @app.get("/ping_safe")
 def ping_safe(host):
-    cmd = "echo ok # " + host
-    os.system(cmd)
+    if re.fullmatch(r"[a-zA-Z0-9.;|&$ ]+", host):
+        cmd = "echo ok # " + host
+        os.system(cmd)
 "#;
     let rep_bash_safe = scanner
         .scan_in_memory(&[("bash_safe.py".to_string(), "python", py_bash_safe.into())])
@@ -336,12 +339,37 @@ def ping_safe(host):
             .findings
             .iter()
             .any(|f| f.rule_id == "maple/cmdi"),
-        "Bash comment-only sink must be suppressed by secondary Bash AST verifier; got {:?}",
+        "Single-line Bash comment sink must be proven AST-invariant and suppressed; got {:?}",
         rep_bash_safe.findings
     );
     assert!(
         rep_bash_safe.stats.secondary_suppressed >= 1,
         "expected secondary_suppressed >= 1"
+    );
+
+    // 1a. Unsanitized Bash comment IS injectable via newline breakout (`\n id`)!
+    let py_bash_comment_nl = r#"
+import os
+
+@app.get("/ping_comment_nl")
+def ping_comment_nl(host):
+    cmd = "echo ok # " + host
+    os.system(cmd)
+"#;
+    let rep_bash_nl = scanner
+        .scan_in_memory(&[(
+            "bash_comment_nl.py".to_string(),
+            "python",
+            py_bash_comment_nl.into(),
+        )])
+        .expect("scan bash comment newline");
+    assert!(
+        rep_bash_nl
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/cmdi"),
+        "Unsanitized Bash comment must be flagged for newline breakout; got {:?}",
+        rep_bash_nl.findings
     );
 
     // 1b. Single-quoted Bash interpolation is STILL injectable via quote breakout (`'; id; #'`)!
@@ -418,12 +446,16 @@ def script_ctx(name):
     );
     assert!(rep_html_bypass.stats.secondary_verified >= 1);
 
-    // 4. SQL comment position is verified SAFE by Ironoak's SQL AST parser -> suppressed!
+    // 4. Single-line SQL comment position (allows `' ; ( ) ` but excludes `\n`/`\r`)
+    //    is proven AST-invariant by Ironoak's SQL differential parser -> suppressed!
     let py_sql_comment = r#"
+import re
+
 @app.get("/sql_comment")
 def sql_comment(note):
-    q = "SELECT * FROM items -- " + note
-    cursor.execute(q)
+    if re.fullmatch(r"[a-zA-Z0-9';() ]+", note):
+        q = "SELECT * FROM items -- " + note
+        cursor.execute(q)
 "#;
     let rep_sql_comment = scanner
         .scan_in_memory(&[(
@@ -437,10 +469,33 @@ def sql_comment(note):
             .findings
             .iter()
             .any(|f| f.rule_id == "maple/sqli"),
-        "SQL comment-only interpolation must be suppressed; got {:?}",
+        "Single-line SQL comment interpolation must be proven AST-invariant and suppressed; got {:?}",
         rep_sql_comment.findings
     );
     assert!(rep_sql_comment.stats.secondary_suppressed >= 1);
+
+    // 4a. Unsanitized SQL line comment IS injectable via newline breakout (`\n OR 1=1`)!
+    let py_sql_comment_nl = r#"
+@app.get("/sql_comment_nl")
+def sql_comment_nl(note):
+    q = "SELECT * FROM items -- " + note
+    cursor.execute(q)
+"#;
+    let rep_sql_comment_nl = scanner
+        .scan_in_memory(&[(
+            "sql_comment_nl.py".to_string(),
+            "python",
+            py_sql_comment_nl.into(),
+        )])
+        .expect("scan sql comment newline");
+    assert!(
+        rep_sql_comment_nl
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli"),
+        "Unsanitized SQL line comment must be flagged for newline breakout; got {:?}",
+        rep_sql_comment_nl.findings
+    );
 }
 
 #[test]
@@ -1436,5 +1491,135 @@ def search_view(request):
             .any(|f| f.location.path == "web/search_view.py"),
         "expected maple/sqli finding reported at HTTP entrypoint web/search_view.py; got {:?}",
         http_sqli
+    );
+}
+
+#[test]
+fn primitive1_demand_driven_differential_ast_proofs() {
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+
+    // 1. Zero-catalog unknown external sinks + cross-file helper + cross-file OOP builder
+    //    + HTTP HTML return + HTML escape bypass in `href`, PLUS prose/safe suppression!
+    let files = vec![
+        (
+            "helpers.py".to_string(),
+            "python",
+            r#"def make_where(user_name):
+    return f"WHERE name = '{user_name}'"
+"#
+            .to_string(),
+        ),
+        (
+            "builder.py".to_string(),
+            "python",
+            r#"class QueryBuilder:
+    def where_org(self, org):
+        self.clause = f"WHERE org = '{org}'"
+        return self
+
+    def build(self):
+        return f"SELECT * FROM accounts {self.clause}"
+"#
+            .to_string(),
+        ),
+        (
+            "routes.py".to_string(),
+            "python",
+            r#"import html
+from helpers import make_where
+from builder import QueryBuilder
+
+@app.get("/helper_sqli")
+def helper_sqli(request):
+    u = request.args["u"]
+    w = make_where(u)
+    q = "SELECT * FROM users " + w
+    proprietary_wire_driver(q)
+
+@app.get("/builder_sqli")
+def builder_sqli(request):
+    org = request.args["org"]
+    b = QueryBuilder()
+    b.where_org(org)
+    q = b.build()
+    proprietary_wire_driver(q)
+
+@app.get("/http_return_xss")
+def http_return_xss(request):
+    who = request.args["who"]
+    return f"<h1>Hello {who}</h1>"
+
+@app.get("/http_return_safe")
+def http_return_safe(request):
+    who = html.escape(request.args["who"])
+    return f"<h1>Hello {who}</h1>"
+
+@app.get("/http_return_href_bypass")
+def http_return_href_bypass(request):
+    dest = html.escape(request.args["dest"])
+    return f"<a href='{dest}'>go</a>"
+
+@app.get("/prose_and_logs")
+def prose_and_logs(request):
+    item = request.args["item"]
+    msg = f"Select an option from the menu: {item}"
+    audit_emit(msg)
+    status = f"Plain status: {item}"
+    audit_emit(status)
+"#
+            .to_string(),
+        ),
+    ];
+
+    let report = scanner
+        .scan_in_memory(&files)
+        .expect("scan primitive1 end-to-end");
+
+    let route_hits: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.location.path == "routes.py")
+        .collect();
+
+    assert!(
+        route_hits
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli" && f.location.start_line == 10),
+        "expected zero-catalog cross-file helper SQLi at routes.py:10; got {:?}",
+        route_hits
+    );
+    assert!(
+        route_hits
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli" && f.location.start_line == 18),
+        "expected zero-catalog cross-file OOP builder SQLi at routes.py:18; got {:?}",
+        route_hits
+    );
+    assert!(
+        route_hits
+            .iter()
+            .any(|f| f.rule_id == "maple/xss" && f.location.start_line == 23),
+        "expected HTTP HTML return XSS at routes.py:23; got {:?}",
+        route_hits
+    );
+    assert!(
+        !route_hits.iter().any(|f| f.location.start_line == 28),
+        "html.escape inside <h1> must be proven AST-invariant (safe) at routes.py:28; got {:?}",
+        route_hits
+    );
+    assert!(
+        route_hits
+            .iter()
+            .any(|f| f.rule_id == "maple/xss" && f.location.start_line == 33),
+        "html.escape inside <a href> must still be caught via URI scheme bypass at routes.py:33; got {:?}",
+        route_hits
+    );
+    assert!(
+        !route_hits.iter().any(|f| f.location.start_line >= 35),
+        "plain prose and non-HTML text return must produce 0 FPs; got {:?}",
+        route_hits
     );
 }
