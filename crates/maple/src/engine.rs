@@ -1222,6 +1222,7 @@ fn analyze_function_pass3(
             1 => Some("sql"),
             2 => Some("bash"),
             3 => Some("html"),
+            5 => Some("url"),
             8 => Some("ldap"),
             9 => Some("xpath"),
             _ => None,

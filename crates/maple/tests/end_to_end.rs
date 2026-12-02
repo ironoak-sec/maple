@@ -1569,3 +1569,156 @@ def multi_hole_html_href_bypass():
         report.findings
     );
 }
+
+#[test]
+fn shape_first_oop_builder_join_http_return_and_url_authority() {
+    let scanner = Scanner::new(ScanConfig::default());
+    let files = vec![
+        (
+            "builder.py".to_string(),
+            "python",
+            r#"class QueryBuilder:
+    def where_name(self, name):
+        self.clause = f"WHERE name = '{name}'"
+
+    def execute_query(self):
+        q = "SELECT * FROM users " + self.clause
+        acme_unknown_driver_42(q)
+"#
+            .to_string(),
+        ),
+        (
+            "routes.py".to_string(),
+            "python",
+            r#"from builder import QueryBuilder
+
+@app.route("/oop_sql")
+def oop_sql_route():
+    b = QueryBuilder()
+    b.where_name(request.args.get("n"))
+    b.execute_query()
+
+@app.route("/join_sql")
+def join_sql_route():
+    u = request.args.get("u")
+    parts = ["SELECT * FROM items WHERE tag = '", u, "'"]
+    q = "".join(parts)
+    acme_unknown_driver_42(q)
+
+@app.route("/greet")
+def http_return_xss():
+    who = request.args.get("who")
+    return f"<h1>Hello {who}</h1>"
+
+@app.route("/ssrf_host")
+def url_authority_ssrf():
+    host = request.args.get("host")
+    acme_unknown_http_get(f"https://{host}/v1/data")
+
+@app.route("/ssrf_query_safe")
+def url_static_host_query_safe():
+    term = request.args.get("q")
+    acme_unknown_http_get(f"https://api.example.com/v1/search?q={term}")
+"#
+            .to_string(),
+        ),
+    ];
+
+    let report = scanner
+        .scan_in_memory(&files)
+        .expect("scan OOP builder + join + http_return + url authority");
+    assert!(
+        report.findings.iter().any(|f| f.rule_id == "maple/sqli"
+            && ((f.location.path == "routes.py" && f.location.start_line == 7)
+                || (f.location.path == "builder.py" && f.location.start_line == 7))),
+        "cross-file OOP builder `b.where_name(raw); b.execute_query()` must fire SQLi; got {:?}",
+        report.findings
+    );
+    assert!(
+        report.findings.iter().any(|f| f.rule_id == "maple/sqli"
+            && f.location.path == "routes.py"
+            && f.location.start_line == 14),
+        "`\"\".join(parts)` SQL shape passed to unknown driver must fire SQLi at routes.py:14; got {:?}",
+        report.findings
+    );
+    assert!(
+        report.findings.iter().any(|f| f.rule_id == "maple/xss"
+            && f.location.path == "routes.py"
+            && f.location.start_line == 19),
+        "HTTP entrypoint returning `<h1>Hello {{who}}</h1>` must fire XSS at routes.py:19; got {:?}",
+        report.findings
+    );
+    assert!(
+        report.findings.iter().any(|f| f.rule_id == "maple/ssrf"
+            && f.location.path == "routes.py"
+            && f.location.start_line == 24),
+        "URL authority `https://{{host}}/v1/data` passed to unknown client must fire SSRF at routes.py:24; got {:?}",
+        report.findings
+    );
+    assert!(
+        !report.findings.iter().any(|f| f.rule_id == "maple/ssrf"
+            && f.location.path == "routes.py"
+            && f.location.start_line == 29),
+        "static-host URL query param must NOT fire zero-catalog SSRF; got {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn assembly_must_free_vs_error_branch_conditional_free_c() {
+    let scanner = Scanner::new(ScanConfig::default());
+    let src = r#"
+#include <stdlib.h>
+
+typedef struct { int val; } Item;
+
+void safe_release(Item *p) {
+    if (!p) return;
+    free(p);
+}
+
+int process_maybe_err(Item *c, int err) {
+    if (err) {
+        free(c);
+        return -1;
+    }
+    return 0;
+}
+
+int caller_real_uaf(void) {
+    Item *a = (Item *)malloc(sizeof(Item));
+    if (!a) return 0;
+    safe_release(a);
+    return a->val;
+}
+
+int caller_no_uaf_after_error_branch_helper(int flag) {
+    Item *b = (Item *)malloc(sizeof(Item));
+    if (!b) return 0;
+    if (process_maybe_err(b, flag) != 0) {
+        return -1;
+    }
+    int v = b->val;
+    free(b);
+    return v;
+}
+"#;
+    let report = scanner
+        .scan_in_memory(&[("must_free.c".to_string(), "c", src.to_string())])
+        .expect("scan MUST-free vs conditional error-branch free");
+    let uafs: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/use-after-free")
+        .collect();
+    assert!(
+        uafs.iter().any(|f| f.location.start_line == 23),
+        "real UAF after `safe_release(a)` (`if (!p) return; free(p);`) must fire at line 23; got {:?}",
+        uafs
+    );
+    assert!(
+        !uafs.iter().any(|f| f.location.start_line == 32),
+        "error-branch-only `free(c)` in `process_maybe_err` must NOT poison caller at line 32; got {:?}",
+        uafs
+    );
+}

@@ -135,9 +135,19 @@ pub struct LoweredFunction {
     /// Deferred `self.field` / `this.field` reads not resolved at lowering time (e.g. peer
     /// method declared later or in another file): `(dst_var, class_name, field_name)`.
     pub(crate) field_str_reads: Vec<(u16, String, String)>,
+    /// Class-field symbolic string expressions written inside this method (with formal params
+    /// bound as `StrPart::Param`): `(class_name, field_name, bound_expr)`.
+    pub(crate) field_str_writes: Vec<(String, String, StrExpr)>,
+    /// Eager same-file `inherited_field_str_exprs` expansions applied during lowering:
+    /// `(dst_var, field_name, expanded_expr)`, so `linker.rs` can recover exact `StrPart::Field`
+    /// templates for per-receiver OOP builder substitution without doubling constant prefixes.
+    pub(crate) inherited_field_expansions: Vec<(u16, String, StrExpr)>,
     /// Bare-hole sinks/calls whose argument came from a call return or deferred field read,
     /// promoted into `sink_str_exprs` by `linker.rs` if resolution yields an erasure shape.
     pub(crate) pending_call_sinks: Vec<SinkStrExpr>,
+    /// Return-shape `<http_return>` candidates captured before `promote_to_entrypoint`
+    /// (moved into `sink_str_exprs`/`pending_call_sinks` ONLY if promoted to an HTTP entrypoint).
+    pub(crate) deferred_http_returns: Vec<(SinkStrExpr, bool)>,
     /// Local register returned directly from a call (for pass-through wrapper `ret_str_expr`).
     pub(crate) ret_call_var: Option<u16>,
 }
@@ -182,6 +192,8 @@ pub struct PendingCallSite {
     /// Instruction indices of speculative secondary-sink `OP_SINK` or MNET `OP_SINK`/`OP_SOURCE`/`OP_MERGE`
     /// emitted for unresolved external calls; neutralized to `OP_NOP` by the linker if resolved internally.
     pub(crate) speculative_sink_insts: Vec<u32>,
+    /// Basic block index containing this `OP_CALL_SUMMARY` instruction (populated in `finish()`).
+    pub(crate) block_idx: u16,
 }
 
 /// High-precision non-taint security finding detected directly during CST lowering.
@@ -850,6 +862,13 @@ fn promote_to_entrypoint(func: &mut LoweredFunction) {
             }
         }
     }
+    for (sse, is_pending) in std::mem::take(&mut func.deferred_http_returns) {
+        if is_pending {
+            func.pending_call_sinks.push(sse);
+        } else {
+            func.sink_str_exprs.push(sse);
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -866,6 +885,9 @@ struct GuardSpec {
     on_true: bool,
 }
 
+/// Maximum number of symbolic `StrExpr` elements tracked per list/array variable.
+const MAX_LIST_STR_EXPRS: usize = 16;
+
 type PendingSinkStrExpr = (usize, usize, StrExpr, Option<u32>, String, (u32, u32));
 
 #[derive(Clone)]
@@ -873,6 +895,7 @@ struct FlowSnapshot {
     var_const_str: HashMap<u16, String>,
     var_const_int: HashMap<u16, i64>,
     var_list_items: HashMap<u16, Vec<u16>>,
+    var_list_str_exprs: HashMap<u16, Vec<StrExpr>>,
     var_template_str: HashMap<u16, String>,
     var_str_expr: HashMap<u16, StrExpr>,
 }
@@ -911,6 +934,7 @@ struct FnBuilder<'s> {
     var_const_str: HashMap<u16, String>,
     var_const_int: HashMap<u16, i64>,
     var_list_items: HashMap<u16, Vec<u16>>,
+    var_list_str_exprs: HashMap<u16, Vec<StrExpr>>,
     var_dict_entries: HashMap<u16, Vec<(String, u16)>>,
     var_regex_charset: HashMap<u16, MapleCharSet128>,
     var_allowlist_charset: HashMap<u16, MapleCharSet128>,
@@ -992,11 +1016,16 @@ struct FnBuilder<'s> {
     inherited_field_str_exprs: HashMap<(String, String), StrExpr>,
     /// Deferred `self.field` / `this.field` reads awaiting workspace resolution in `linker.rs`.
     field_str_reads: Vec<(u16, String, String)>,
+    /// Eager same-file `inherited_field_str_exprs` expansions applied during lowering:
+    /// `(dst_var, field_name, expanded_expr)`.
+    inherited_field_expansions: Vec<(u16, String, StrExpr)>,
     /// Pending sink/escaping-call symbolic string expressions:
     /// `(block_idx, local_off, expr, known_rule_id, callee_name, span)`.
     sink_str_exprs: Vec<PendingSinkStrExpr>,
     /// Pending bare-hole sinks whose arg came from a call return or deferred field read.
     pending_call_sinks: Vec<PendingSinkStrExpr>,
+    /// Deferred `<http_return>` candidates for non-entrypoints in case `promote_to_entrypoint` runs.
+    deferred_http_returns: Vec<(PendingSinkStrExpr, bool)>,
     /// Captured return `StrExpr` (with formal params bound as `StrPart::Param`).
     ret_str_expr: Option<StrExpr>,
     /// Register returned directly from a call site (for pass-through wrapper `ret_str_expr`).
@@ -1076,6 +1105,7 @@ impl<'s> FnBuilder<'s> {
             var_const_str: HashMap::new(),
             var_const_int: HashMap::new(),
             var_list_items: HashMap::new(),
+            var_list_str_exprs: HashMap::new(),
             var_dict_entries: HashMap::new(),
             var_regex_charset: HashMap::new(),
             var_allowlist_charset: HashMap::new(),
@@ -1123,8 +1153,10 @@ impl<'s> FnBuilder<'s> {
             same_fn_field_str_exprs: HashMap::new(),
             inherited_field_str_exprs: HashMap::new(),
             field_str_reads: Vec::new(),
+            inherited_field_expansions: Vec::new(),
             sink_str_exprs: Vec::new(),
             pending_call_sinks: Vec::new(),
+            deferred_http_returns: Vec::new(),
             ret_str_expr: None,
             ret_call_var: None,
             current_sink_callee: None,
@@ -1215,6 +1247,7 @@ impl<'s> FnBuilder<'s> {
             var_const_str: self.var_const_str.clone(),
             var_const_int: self.var_const_int.clone(),
             var_list_items: self.var_list_items.clone(),
+            var_list_str_exprs: self.var_list_str_exprs.clone(),
             var_template_str: self.var_template_str.clone(),
             var_str_expr: self.var_str_expr.clone(),
         }
@@ -1224,6 +1257,7 @@ impl<'s> FnBuilder<'s> {
         self.var_const_str = snap.var_const_str.clone();
         self.var_const_int = snap.var_const_int.clone();
         self.var_list_items = snap.var_list_items.clone();
+        self.var_list_str_exprs = snap.var_list_str_exprs.clone();
         self.var_template_str = snap.var_template_str.clone();
         self.var_str_expr = snap.var_str_expr.clone();
     }
@@ -1247,6 +1281,27 @@ impl<'s> FnBuilder<'s> {
                 lists.insert(*k, va.clone());
             }
         }
+        let mut list_exprs = HashMap::new();
+        let list_richness = |v: &[StrExpr]| -> (usize, usize) {
+            let holes: usize = v.iter().map(StrExpr::hole_count).sum();
+            (v.len(), holes)
+        };
+        for (k, va) in &a.var_list_str_exprs {
+            if let Some(vb) = b.var_list_str_exprs.get(k) {
+                if list_richness(vb) > list_richness(va) {
+                    list_exprs.insert(*k, vb.clone());
+                } else {
+                    list_exprs.insert(*k, va.clone());
+                }
+            } else if !va.is_empty() {
+                list_exprs.insert(*k, va.clone());
+            }
+        }
+        for (k, vb) in &b.var_list_str_exprs {
+            if !a.var_list_str_exprs.contains_key(k) && !vb.is_empty() {
+                list_exprs.insert(*k, vb.clone());
+            }
+        }
         let mut tpls = HashMap::new();
         for (k, va) in &a.var_template_str {
             if b.var_template_str.get(k) == Some(va) {
@@ -1254,13 +1309,20 @@ impl<'s> FnBuilder<'s> {
             }
         }
         let mut exprs = HashMap::new();
+        let expr_richness = |e: &StrExpr| -> (usize, usize, usize) {
+            (
+                usize::from(e.is_erasure_shape()),
+                e.hole_count(),
+                e.parts.len(),
+            )
+        };
         for (k, ea) in &a.var_str_expr {
             if let Some(eb) = b.var_str_expr.get(k) {
-                let pick_a = ea == eb
-                    || (ea.is_erasure_shape() && !eb.is_erasure_shape())
-                    || (!(eb.is_erasure_shape() && !ea.is_erasure_shape())
-                        && ea.parts.len() >= eb.parts.len());
-                exprs.insert(*k, if pick_a { ea.clone() } else { eb.clone() });
+                if expr_richness(eb) > expr_richness(ea) {
+                    exprs.insert(*k, eb.clone());
+                } else {
+                    exprs.insert(*k, ea.clone());
+                }
             } else if ea.is_erasure_shape() {
                 exprs.insert(*k, ea.clone());
             }
@@ -1273,6 +1335,7 @@ impl<'s> FnBuilder<'s> {
         self.var_const_str = strs;
         self.var_const_int = ints;
         self.var_list_items = lists;
+        self.var_list_str_exprs = list_exprs;
         self.var_template_str = tpls;
         self.var_str_expr = exprs;
     }
@@ -1515,6 +1578,11 @@ impl<'s> FnBuilder<'s> {
             self.var_list_items.insert(dst, items);
         } else {
             self.var_list_items.remove(&dst);
+        }
+        if let Some(list_exprs) = self.var_list_str_exprs.get(&src).cloned() {
+            self.var_list_str_exprs.insert(dst, list_exprs);
+        } else {
+            self.var_list_str_exprs.remove(&dst);
         }
         if let Some(entries) = self.var_dict_entries.get(&src).cloned() {
             self.var_dict_entries.insert(dst, entries);
@@ -1765,6 +1833,37 @@ impl<'s> FnBuilder<'s> {
         }
     }
 
+    /// Returns `var`'s `StrExpr` if tracked, otherwise `StrExpr::hole(var)`.
+    fn str_expr_for_var(&self, var: u16) -> StrExpr {
+        self.var_str_expr
+            .get(&var)
+            .cloned()
+            .unwrap_or_else(|| StrExpr::hole(var))
+    }
+
+    /// Populates `var_list_str_exprs[list_var]` from element variable IDs (capped at [`MAX_LIST_STR_EXPRS`]).
+    fn set_list_str_exprs_from_vars(&mut self, list_var: u16, elem_vars: &[u16]) {
+        let mut exprs = Vec::with_capacity(elem_vars.len().min(MAX_LIST_STR_EXPRS));
+        for &ev in elem_vars.iter().take(MAX_LIST_STR_EXPRS) {
+            exprs.push(self.str_expr_for_var(ev));
+        }
+        self.var_list_str_exprs.insert(list_var, exprs);
+    }
+
+    /// Appends (or prepends when `prepend == true`) `val_var`'s `StrExpr` into `var_list_str_exprs[list_var]`
+    /// (capped at [`MAX_LIST_STR_EXPRS`]).
+    fn push_list_str_expr(&mut self, list_var: u16, val_var: u16, prepend: bool) {
+        let item_expr = self.str_expr_for_var(val_var);
+        let list = self.var_list_str_exprs.entry(list_var).or_default();
+        if list.len() < MAX_LIST_STR_EXPRS {
+            if prepend {
+                list.insert(0, item_expr);
+            } else {
+                list.push(item_expr);
+            }
+        }
+    }
+
     fn record_field_str_write(&mut self, field_name: &str, rhs_var: u16, is_aug_concat: bool) {
         let Some(ref cls) = self.class_name else {
             return;
@@ -1793,15 +1892,16 @@ impl<'s> FnBuilder<'s> {
         if let Some(expr) = expr_opt {
             self.same_fn_field_str_exprs
                 .insert(key.clone(), expr.clone());
+            let bound = bind_fn_params(self, &expr);
             if let Some(existing) = self
                 .field_str_writes
                 .iter_mut()
                 .find(|(c, f, _)| c == cls && f == field_name)
             {
-                existing.2 = expr;
+                existing.2 = bound;
             } else {
                 self.field_str_writes
-                    .push((cls.clone(), field_name.to_string(), expr));
+                    .push((cls.clone(), field_name.to_string(), bound));
             }
         }
     }
@@ -1813,11 +1913,17 @@ impl<'s> FnBuilder<'s> {
         let key = (cls.clone(), field_name.to_string());
         if let Some(expr) = self.same_fn_field_str_exprs.get(&key).cloned() {
             self.var_str_expr.insert(dst, expr);
-        } else if let Some(expr) = self.inherited_field_str_exprs.get(&key).cloned() {
-            self.var_str_expr.insert(dst, expr.rebind_holes(dst));
         } else {
             self.field_str_reads
                 .push((dst, cls.clone(), field_name.to_string()));
+            if let Some(expr) = self.inherited_field_str_exprs.get(&key).cloned()
+                && (expr.has_hole() || expr.has_param())
+            {
+                let expanded = expr.rebind_holes(dst);
+                self.var_str_expr.insert(dst, expanded.clone());
+                self.inherited_field_expansions
+                    .push((dst, field_name.to_string(), expanded));
+            }
         }
     }
 
@@ -2030,6 +2136,7 @@ impl<'s> FnBuilder<'s> {
         for (cs_idx, blk, local_off) in self.call_locs {
             if let Some(&base) = block_offsets.get(blk as usize) {
                 self.call_sites[cs_idx].inst_idx = (base + local_off) as u32;
+                self.call_sites[cs_idx].block_idx = blk as u16;
             }
         }
         for (cs_idx, blk, local_off) in self.speculative_sink_locs {
@@ -2066,6 +2173,24 @@ impl<'s> FnBuilder<'s> {
                 });
             }
         }
+        let mut deferred_http_returns = Vec::with_capacity(self.deferred_http_returns.len());
+        for ((blk, local_off, expr, known_rule_id, callee_name, span), is_pending) in
+            self.deferred_http_returns
+        {
+            if let Some(&base) = block_offsets.get(blk) {
+                deferred_http_returns.push((
+                    SinkStrExpr {
+                        inst_idx: (base + local_off) as u32,
+                        block_idx: blk as u16,
+                        expr,
+                        known_rule_id,
+                        callee_name,
+                        span,
+                    },
+                    is_pending,
+                ));
+            }
+        }
 
         let num_vars = (self.next_var as u32).max(1);
         let num_params = self.param_names.len() as u32;
@@ -2095,7 +2220,10 @@ impl<'s> FnBuilder<'s> {
             charset_masks: self.charset_masks,
             param_vars: self.param_vars,
             field_str_reads: self.field_str_reads,
+            field_str_writes: self.field_str_writes,
+            inherited_field_expansions: self.inherited_field_expansions,
             pending_call_sinks,
+            deferred_http_returns,
             ret_call_var: self.ret_call_var,
         };
         (func, self.nested_functions, self.direct_findings)
@@ -3434,9 +3562,12 @@ fn lower_function_node<'s, 't, 'g>(
     for (k, flow) in written_fields {
         merge_field_flow(&mut file.class_fields, k, flow);
     }
-    let written_str_fields = std::mem::take(&mut fb.field_str_writes);
-    for (cls, fname, expr) in written_str_fields {
-        merge_field_str_expr(&mut file.field_str_exprs, (cls, fname), expr);
+    for (cls, fname, expr) in &fb.field_str_writes {
+        merge_field_str_expr(
+            &mut file.field_str_exprs,
+            (cls.clone(), fname.clone()),
+            expr.clone(),
+        );
     }
     file.imports.extend(std::mem::take(&mut fb.local_imports));
 
@@ -4757,7 +4888,7 @@ fn emit_return_inst(fb: &mut FnBuilder<'_>, ret_var: u16, span: (u32, u32)) {
         cs.ret_reaches_caller_ret = true;
     }
     record_return_str_expr(fb, ret_var);
-    fb.emit(
+    let (ret_blk, ret_local_off) = fb.emit(
         MapleInst {
             op: OP_RETURN,
             aux: 0,
@@ -4768,6 +4899,54 @@ fn emit_return_inst(fb: &mut FnBuilder<'_>, ret_var: u16, span: (u32, u32)) {
         },
         span,
     );
+    // HTTP Return-Shape Detection (`<http_return>`):
+    // Returning an assembled HTML `StrExpr` directly from an HTTP route entrypoint (or via a
+    // helper call/field that `linker.rs` later instantiates into HTML markup) is a two-compiler
+    // code/data erasure boundary (Host -> HTTP -> Browser).
+    // Strictly guarded by `is_entrypoint` AND HTML markup (`<` + `>`) so non-entrypoint helpers
+    // and non-HTML returns (SQL debug strings, URLs, plain text) NEVER emit `<http_return>`.
+    let http_return_candidate: Option<(StrExpr, bool)> =
+        if let Some(expr) = fb.var_str_expr.get(&ret_var).cloned() {
+            if expr.is_erasure_shape() && expr.has_html_markup() {
+                Some((expr, false))
+            } else {
+                let has_deferred_hole = expr.parts.iter().any(|p| {
+                    matches!(p, StrPart::Hole { var_id }
+                        if fb.var_from_call.contains_key(var_id)
+                            || fb.field_str_reads.iter().any(|(v, _, _)| v == var_id))
+                });
+                if has_deferred_hole {
+                    Some((expr, true))
+                } else {
+                    None
+                }
+            }
+        } else if fb.var_from_call.contains_key(&ret_var)
+            || fb.field_str_reads.iter().any(|(v, _, _)| *v == ret_var)
+        {
+            Some((StrExpr::hole(ret_var), true))
+        } else {
+            None
+        };
+    if let Some((ret_expr, is_pending)) = http_return_candidate {
+        let entry = (
+            ret_blk as usize,
+            ret_local_off,
+            ret_expr,
+            None,
+            "<http_return>".to_string(),
+            span,
+        );
+        if fb.is_entrypoint {
+            if is_pending {
+                fb.pending_call_sinks.push(entry);
+            } else {
+                fb.sink_str_exprs.push(entry);
+            }
+        } else {
+            fb.deferred_http_returns.push((entry, is_pending));
+        }
+    }
     fb.mark_terminated();
 }
 
@@ -7199,6 +7378,7 @@ fn lower_bash_value(fb: &mut FnBuilder<'_>, txt: &str, span: (u32, u32)) -> u16 
                 receiver_source_call: None,
                 ret_alias_vars: Vec::new(),
                 speculative_sink_insts: Vec::new(),
+                block_idx: 0,
             });
             fb.call_locs.push((cs_idx, blk, local_off));
             fb.var_from_call.insert(ret_var, cs_idx);
@@ -9767,6 +9947,7 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
         kind,
         "dict" | "dictionary" | "object" | "object_literal" | "map_literal"
     ) || (matches!(kind, "composite_literal" | "named_composite_literal")
+        && !txt.starts_with('[')
         && txt.contains('{')
         && txt.contains(':'))
         || (txt.starts_with('{') && txt.ends_with('}') && txt.contains(':'))
@@ -9778,7 +9959,7 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
         return lower_dict_literal(fb, node, span, depth);
     }
 
-    // 10. List / Array / Tuple literal (`[a, b]`, `(a, b)`, `{a, b}`, `[]`)
+    // 10. List / Array / Tuple literal (`[a, b]`, `(a, b)`, `{a, b}`, `[]`, Go `[]string{...}`)
     if matches!(
         kind,
         "list"
@@ -9790,7 +9971,10 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
             | "tuple_items"
             | "list_literal"
             | "set"
-    ) || (txt.starts_with('[') && txt.ends_with(']') && (txt == "[]" || !txt.starts_with("[]")))
+    ) || (matches!(kind, "composite_literal" | "named_composite_literal")
+        && txt.contains('{')
+        && txt.ends_with('}'))
+        || (txt.starts_with('[') && txt.ends_with(']') && (txt == "[]" || !txt.starts_with("[]")))
     {
         return lower_list_literal(fb, node, span, depth);
     }
@@ -11519,9 +11703,17 @@ fn lower_list_literal(
     let raw_trimmed = node_text(node).trim();
     if matches!(raw_trimmed, "[]" | "()" | "{}") {
         fb.var_list_items.insert(obj_var, Vec::new());
+        fb.var_list_str_exprs.insert(obj_var, Vec::new());
         return obj_var;
     }
-    let elems = collect_arg_nodes(node);
+    let list_root = if matches!(node.kind(), "composite_literal" | "named_composite_literal") {
+        node.children()
+            .find(|c| c.kind() == "literal_value")
+            .unwrap_or(node)
+    } else {
+        node
+    };
+    let elems = collect_arg_nodes(list_root);
     let mut tracked_items = Vec::new();
     let mut all_const_lits: Option<Vec<String>> = Some(Vec::new());
     let mut all_const_values = true;
@@ -11571,6 +11763,7 @@ fn lower_list_literal(
     if !tracked_items.is_empty() && all_const_values {
         fb.const_value_maps.insert(obj_var);
     }
+    fb.set_list_str_exprs_from_vars(obj_var, &tracked_items);
     fb.var_list_items.insert(obj_var, tracked_items);
     if let Some(lits) = all_const_lits
         && let Some(cs) = charset::charset_for_literal_allowlist(&lits)
@@ -12346,6 +12539,7 @@ fn lower_call_expr(
                     span,
                 );
             }
+            fb.set_list_str_exprs_from_vars(obj_var, &arg_vars);
             fb.var_list_items.insert(obj_var, arg_vars.clone());
             if all_const_values {
                 fb.const_value_maps.insert(obj_var);
@@ -12399,6 +12593,7 @@ fn lower_call_expr(
                         items.push(val_v);
                     }
                 }
+                fb.push_list_str_expr(q_var, val_v, callee_lower == "array_unshift");
                 fb.emit(
                     MapleInst {
                         op: OP_MERGE,
@@ -13418,6 +13613,7 @@ fn lower_call_expr(
     {
         let dst = fb.emit_unknown_clean(span);
         fb.var_list_items.insert(dst, Vec::new());
+        fb.var_list_str_exprs.insert(dst, Vec::new());
         return dst;
     }
     if receiver_opt.is_none()
@@ -13554,6 +13750,7 @@ fn lower_call_expr(
                 span,
             );
         }
+        fb.set_list_str_exprs_from_vars(dst, &arg_vars);
         fb.var_list_items.insert(dst, arg_vars.clone());
         if all_const_vals {
             fb.const_value_maps.insert(dst);
@@ -14547,6 +14744,9 @@ fn lower_call_expr(
             if let Some(items) = fb.var_list_items.get_mut(&obj_var) {
                 items.clear();
             }
+            if let Some(exprs) = fb.var_list_str_exprs.get_mut(&obj_var) {
+                exprs.clear();
+            }
             return obj_var;
         }
         if method_name == "get" && arg_nodes.len() >= 2 {
@@ -14853,6 +15053,13 @@ fn lower_call_expr(
                     } else {
                         items.push(arg_vars[0]);
                     }
+                }
+                for &av in &arg_vars {
+                    fb.push_list_str_expr(
+                        obj_var,
+                        av,
+                        matches!(method_name.as_str(), "push_front" | "unshift"),
+                    );
                 }
                 arg_vars[0]
             };
@@ -15378,6 +15585,7 @@ fn lower_call_expr(
         receiver_source_call,
         ret_alias_vars: Vec::new(),
         speculative_sink_insts: Vec::new(),
+        block_idx: 0,
     });
     fb.call_locs.push((cs_idx, blk, local_off));
     fb.var_from_call.insert(ret_var, cs_idx);
@@ -16475,6 +16683,15 @@ fn lower_taint_preserving_transformer(
         );
         fb.emit_copy_metadata(dst, acc);
         fb.record_derived_from(dst, primary_var);
+        if let Some(joined) =
+            try_fold_join_str_expr(fb, method_lower, recv_val, arg_vars, arg_const_strs)
+            && joined.has_const()
+        {
+            if joined.has_hole() {
+                fb.var_const_str.remove(&dst);
+            }
+            fb.var_str_expr.insert(dst, joined);
+        }
         return dst;
     }
 
@@ -16594,6 +16811,34 @@ fn lower_taint_preserving_transformer(
         fb.var_sanitize_mask.insert(acc, os);
     }
 
+    // Go `append(parts, x, ...)` free-function list accumulation
+    if method_lower == "append" && recv_val.is_none() && arg_vars.len() >= 2 {
+        let mut list = fb
+            .var_list_str_exprs
+            .get(&arg_vars[0])
+            .cloned()
+            .unwrap_or_default();
+        for &av in &arg_vars[1..] {
+            if list.len() < MAX_LIST_STR_EXPRS {
+                list.push(fb.str_expr_for_var(av));
+            }
+        }
+        fb.var_list_str_exprs.insert(acc, list);
+    }
+
+    // List/Array join folding: Python `sep.join(parts)`, JS/TS/Ruby/Rust `parts.join(sep)`,
+    // Kotlin `parts.joinToString(sep)`, Go `strings.Join(parts, sep)`, PHP `implode(sep, $parts)`,
+    // Java/C# `String.join(sep, parts)`.
+    if let Some(joined) =
+        try_fold_join_str_expr(fb, method_lower, recv_val, arg_vars, arg_const_strs)
+        && joined.has_const()
+    {
+        if joined.has_hole() {
+            fb.var_const_str.remove(&acc);
+        }
+        fb.var_str_expr.insert(acc, joined);
+    }
+
     // Reconstruct format string template when format pattern is statically known
     if matches!(method_lower, "format" | "format!" | "sprintf" | "fmt") {
         let fmt_str = recv_const_fmt.or(arg0_const_fmt);
@@ -16653,6 +16898,97 @@ fn lower_taint_preserving_transformer(
     }
 
     acc
+}
+
+fn fold_list_str_exprs(items: &[StrExpr], sep: &str) -> StrExpr {
+    let sep_expr = StrExpr::const_str(sep);
+    let mut parts = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 && !sep_expr.parts.is_empty() {
+            parts.extend(sep_expr.parts.iter().cloned());
+        }
+        parts.extend(item.parts.iter().cloned());
+    }
+    StrExpr::from_parts(parts)
+}
+
+fn try_fold_join_str_expr(
+    fb: &FnBuilder<'_>,
+    method_lower: &str,
+    recv_val: Option<u16>,
+    arg_vars: &[u16],
+    arg_const_strs: &[Option<String>],
+) -> Option<StrExpr> {
+    if !matches!(method_lower, "join" | "jointostring" | "implode") {
+        return None;
+    }
+    if let Some(rv) = recv_val {
+        // JS/TS/Ruby/Rust `parts.join(sep)` / Kotlin `parts.joinToString(sep)`
+        if let Some(items) = fb.var_list_str_exprs.get(&rv)
+            && !items.is_empty()
+        {
+            let default_sep = if fb.language == "ruby" { "" } else { "," };
+            let sep = arg_const_strs
+                .first()
+                .and_then(Option::as_deref)
+                .unwrap_or(default_sep);
+            return Some(fold_list_str_exprs(items, sep));
+        }
+        // Python `sep.join(parts)`
+        if method_lower == "join"
+            && let Some(&parts_var) = arg_vars.first()
+            && let Some(items) = fb.var_list_str_exprs.get(&parts_var)
+            && !items.is_empty()
+        {
+            let sep = fb.var_const_str.get(&rv).map(String::as_str).unwrap_or("");
+            return Some(fold_list_str_exprs(items, sep));
+        }
+        return None;
+    }
+
+    // Go `strings.Join(parts, sep)` or PHP legacy `implode($parts, sep)`
+    if arg_vars.len() >= 2
+        && let Some(items) = fb.var_list_str_exprs.get(&arg_vars[0])
+        && !items.is_empty()
+    {
+        let sep = arg_const_strs
+            .get(1)
+            .and_then(Option::as_deref)
+            .unwrap_or("");
+        return Some(fold_list_str_exprs(items, sep));
+    }
+    // PHP `implode(sep, $parts)` or Java/C# `String.join(sep, parts)`
+    if arg_vars.len() >= 2
+        && let Some(items) = fb.var_list_str_exprs.get(&arg_vars[1])
+        && !items.is_empty()
+    {
+        let sep = arg_const_strs
+            .first()
+            .and_then(Option::as_deref)
+            .unwrap_or("");
+        return Some(fold_list_str_exprs(items, sep));
+    }
+    // Java/C# varargs `String.join(sep, a, b, ...)`
+    if method_lower == "join"
+        && arg_vars.len() >= 3
+        && let Some(Some(sep)) = arg_const_strs.first()
+    {
+        let items: Vec<StrExpr> = arg_vars[1..]
+            .iter()
+            .take(MAX_LIST_STR_EXPRS)
+            .map(|&v| fb.str_expr_for_var(v))
+            .collect();
+        return Some(fold_list_str_exprs(&items, sep));
+    }
+    // PHP 1-arg `implode($parts)`
+    if method_lower == "implode"
+        && arg_vars.len() == 1
+        && let Some(items) = fb.var_list_str_exprs.get(&arg_vars[0])
+        && !items.is_empty()
+    {
+        return Some(fold_list_str_exprs(items, ""));
+    }
+    None
 }
 
 fn emit_sink_inst(
@@ -18748,9 +19084,12 @@ fn lower_flat_top_items<'t, 'g>(
                     for (k, flow) in written_fields {
                         merge_field_flow(&mut file.class_fields, k, flow);
                     }
-                    let written_str_fields = std::mem::take(&mut fb.field_str_writes);
-                    for (cls, fname, expr) in written_str_fields {
-                        merge_field_str_expr(&mut file.field_str_exprs, (cls, fname), expr);
+                    for (cls, fname, expr) in &fb.field_str_writes {
+                        merge_field_str_expr(
+                            &mut file.field_str_exprs,
+                            (cls.clone(), fname.clone()),
+                            expr.clone(),
+                        );
                     }
                     let (func, nested, direct) = fb.finish(file.functions.len() as u32);
                     file.direct_findings.extend(direct);
@@ -19012,9 +19351,12 @@ fn lower_flat_top_items<'t, 'g>(
                     for (k, flow) in written_fields {
                         merge_field_flow(&mut file.class_fields, k, flow);
                     }
-                    let written_str_fields = std::mem::take(&mut fb.field_str_writes);
-                    for (cls, fname, expr) in written_str_fields {
-                        merge_field_str_expr(&mut file.field_str_exprs, (cls, fname), expr);
+                    for (cls, fname, expr) in &fb.field_str_writes {
+                        merge_field_str_expr(
+                            &mut file.field_str_exprs,
+                            (cls.clone(), fname.clone()),
+                            expr.clone(),
+                        );
                     }
                     let (func, nested, direct) = fb.finish(file.functions.len() as u32);
                     file.direct_findings.extend(direct);
@@ -19547,6 +19889,7 @@ fn lower_flat_one_stmt(
                 },
                 span,
             );
+            let pre_snap = fb.snapshot_flow_state();
             let htail = fb.cur_block;
             fb.set_branch_edges(htail, body_blk, exit_blk);
             fb.switch_to(body_blk);
@@ -19554,6 +19897,8 @@ fn lower_flat_one_stmt(
             lower_flat_stmts(fb, &binner, lang, depth + 1);
             let btail = fb.cur_block;
             fb.connect_fallthrough(btail, hdr_blk);
+            let post_snap = fb.snapshot_flow_state();
+            fb.join_flow_states(&pre_snap, &post_snap);
             fb.switch_to(exit_blk);
             return ((j + 1) - i, None);
         }
@@ -20031,6 +20376,7 @@ fn lower_flat_expr(
                 span,
             );
         }
+        fb.set_list_str_exprs_from_vars(obj_var, &elem_vars);
         fb.var_list_items.insert(obj_var, elem_vars);
         if let Some(lits) = all_const
             && let Some(cs) = charset::charset_for_literal_allowlist(&lits)
@@ -22395,6 +22741,7 @@ fn lower_flat_call(
                         items.push(av);
                     }
                 }
+                fb.push_list_str_expr(rv, av, method == "unshift");
                 fb.emit(
                     MapleInst {
                         op: OP_MERGE,
@@ -22488,6 +22835,7 @@ fn lower_flat_call(
                 span,
             );
         }
+        fb.set_list_str_exprs_from_vars(dst, &arg_vars);
         fb.var_list_items.insert(dst, arg_vars.clone());
         if let Some(lits) = all_const
             && let Some(cs) = charset::charset_for_literal_allowlist(&lits)
@@ -23207,6 +23555,7 @@ fn lower_flat_call(
         receiver_source_call,
         ret_alias_vars: Vec::new(),
         speculative_sink_insts: Vec::new(),
+        block_idx: 0,
     });
     fb.call_locs.push((cs_idx, blk, local_off));
     fb.var_from_call.insert(ret_var, cs_idx);
@@ -23810,11 +24159,24 @@ fn collect_arg_nodes<'t, 'g>(container: NodeRef<'t, 'g>) -> Vec<NodeRef<'t, 'g>>
                 | "var_init"
                 | "list_item"
                 | "array_entry"
+                | "literal_element"
         ) {
             out.push(cur);
             continue;
         }
-        if matches!(k, "tuple" | "tuple_expression") && cur.byte_range() == container.byte_range() {
+        if cur.byte_range() == container.byte_range()
+            && matches!(
+                k,
+                "tuple"
+                    | "tuple_expression"
+                    | "non_soft_atom"
+                    | "atom"
+                    | "literal_value"
+                    | "candidate_array"
+                    | "noncandidate_array"
+                    | "array_creation_expression"
+            )
+        {
             push_children_rev(&mut stack, cur);
             continue;
         }
@@ -23833,6 +24195,13 @@ fn collect_arg_nodes<'t, 'g>(container: NodeRef<'t, 'g>) -> Vec<NodeRef<'t, 'g>>
                 | "array_init_vals"
                 | "array_literal"
                 | "array_entries"
+                | "array_elements"
+                | "array_element_tail"
+                | "candidate_array_elements"
+                | "candidate_array_tail"
+                | "noncandidate_array_elements"
+                | "literal_value"
+                | "literal_elements"
                 | "tuple_expression_tail"
                 | "tuple_expression_elements"
                 | "tuple_items"
@@ -25221,6 +25590,8 @@ fn is_static_namespace_receiver(recv: &str) -> bool {
         r,
         "String"
             | "Strings"
+            | "string"
+            | "strings"
             | "fmt"
             | "str"
             | "os"
@@ -25805,6 +26176,7 @@ fn emit_direct_callback_call(
         receiver_source_call,
         ret_alias_vars: Vec::new(),
         speculative_sink_insts: Vec::new(),
+        block_idx: 0,
     });
     fb.call_locs.push((cs_idx, blk, local_off));
     ret_var
@@ -27266,14 +27638,16 @@ pub(crate) fn merge_field_str_expr(
             map.insert(key, expr);
         }
         Some(prev) => {
+            let new_has_dyn = expr.has_hole() || expr.has_param();
+            let old_has_dyn = prev.has_hole() || prev.has_param();
             let new_score = (
-                usize::from(expr.is_erasure_shape()),
-                usize::from(expr.has_hole()),
+                usize::from(expr.has_const() && new_has_dyn),
+                usize::from(new_has_dyn),
                 expr.parts.len(),
             );
             let old_score = (
-                usize::from(prev.is_erasure_shape()),
-                usize::from(prev.has_hole()),
+                usize::from(prev.has_const() && old_has_dyn),
+                usize::from(old_has_dyn),
                 prev.parts.len(),
             );
             if new_score >= old_score {

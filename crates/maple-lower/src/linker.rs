@@ -16,8 +16,14 @@ use std::collections::{HashMap, HashSet};
 
 use maple_abi::{MapleSummaryEdge, OP_CALL_SUMMARY, OP_NOP};
 
-use crate::lower::{FileImport, LoweredFile, PendingCallSite, merge_field_str_expr};
-use crate::str_expr::StrExpr;
+use crate::lower::{
+    FileImport, LoweredFile, LoweredFunction, PendingCallSite, merge_field_str_expr,
+};
+use crate::str_expr::{SinkStrExpr, StrExpr};
+
+/// Hard per-function cap on tracked `(receiver_var, field_name) -> StrExpr` entries
+/// for cross-file OOP builder composition.
+const MAX_RECEIVER_FIELD_ENTRIES: usize = 16;
 
 /// Output of linking a workspace of lowered files.
 #[derive(Clone, Debug)]
@@ -243,13 +249,14 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                             nop_sink_insts.insert(sink_idx);
                         }
                     }
+                    let is_conditional_call = cs.block_idx != 0 && func.blocks.len() > 1;
                     for target_gid in targets {
                         summary_edges.push(MapleSummaryEdge {
                             caller_idx: caller_gid,
                             callee_idx: target_gid,
                             arg_param_map: cs.arg_param_map,
                             ret_reaches_caller_ret: u32::from(cs.ret_reaches_caller_ret),
-                            pad: 0,
+                            pad: u32::from(is_conditional_call),
                             arg_sanitize_mask: cs.arg_sanitize_mask,
                         });
                         if seen_edges.insert((caller_gid, target_gid)) {
@@ -305,6 +312,50 @@ fn compose_workspace_str_exprs(
 ) {
     let total_functions = func_locations.len();
 
+    // 4a-pre. Extract per-method OOP builder field summaries BEFORE workspace-wide field
+    //         fallback mutates `sink_str_exprs`/`ret_str_expr`, recovering exact `StrPart::Field`
+    //         placeholders for both forward-order and reverse-order methods.
+    let mut method_field_writes: Vec<Vec<(String, String, StrExpr)>> =
+        vec![Vec::new(); total_functions];
+    let mut method_field_sinks: Vec<Vec<(StrExpr, String)>> = vec![Vec::new(); total_functions];
+    let mut method_field_rets: Vec<Option<StrExpr>> = vec![None; total_functions];
+
+    for (gid, &(f_idx, l_idx)) in func_locations.iter().enumerate() {
+        let func = &files[f_idx].functions[l_idx];
+        method_field_writes[gid] = func.field_str_writes.clone();
+
+        if func.field_str_reads.is_empty() && func.inherited_field_expansions.is_empty() {
+            continue;
+        }
+        for sse in func
+            .sink_str_exprs
+            .iter()
+            .chain(func.pending_call_sinks.iter())
+        {
+            if method_field_sinks[gid].len() >= 8 {
+                break;
+            }
+            let sym = unexpand_method_fields(&sse.expr, func);
+            if sym.has_field()
+                && !method_field_sinks[gid]
+                    .iter()
+                    .any(|(e, c)| e == &sym && c == &sse.callee_name)
+            {
+                method_field_sinks[gid].push((sym, sse.callee_name.clone()));
+            }
+        }
+        if let Some(ref re) = func.ret_str_expr {
+            let sym = unexpand_method_fields(re, func);
+            if sym.has_field() {
+                method_field_rets[gid] = Some(sym);
+            }
+        } else if let Some(rv) = func.ret_call_var
+            && let Some((_, _, fname)) = func.field_str_reads.iter().find(|(v, _, _)| *v == rv)
+        {
+            method_field_rets[gid] = Some(StrExpr::field(fname));
+        }
+    }
+
     // 4a. Merge workspace-wide class-field `StrExpr`s across all files.
     let mut workspace_field_str_exprs: HashMap<(String, String), StrExpr> = HashMap::new();
     for file in files.iter() {
@@ -332,8 +383,16 @@ fn compose_workspace_str_exprs(
                 if func.field_str_reads.is_empty() {
                     continue;
                 }
+                let already_expanded: HashSet<u16> = func
+                    .inherited_field_expansions
+                    .iter()
+                    .map(|(v, _, _)| *v)
+                    .collect();
                 let reads = std::mem::take(&mut func.field_str_reads);
                 for (dst_var, cls, fname) in reads {
+                    if already_expanded.contains(&dst_var) {
+                        continue;
+                    }
                     let found = lookup_field_str_expr(
                         &workspace_field_str_exprs,
                         &child_to_parents,
@@ -379,7 +438,7 @@ fn compose_workspace_str_exprs(
         }
     }
 
-    // 4c. Bottom-up inter-procedural `StrExpr` composition in `topo_order`.
+    // 4c. Bottom-up inter-procedural `StrExpr` & cross-file OOP builder composition in `topo_order`.
     let mut resolved_ret_str_exprs: Vec<Option<StrExpr>> = vec![None; total_functions];
     for (gid, &(f_idx, l_idx)) in func_locations.iter().enumerate() {
         resolved_ret_str_exprs[gid] = files[f_idx].functions[l_idx].ret_str_expr.clone();
@@ -390,6 +449,8 @@ fn compose_workspace_str_exprs(
         let func = &mut files[f_idx].functions[l_idx];
         let cs_targets = &resolved_targets_by_func[gid];
         let mut internal_builder_call_insts: HashSet<u32> = HashSet::new();
+        let mut receiver_field_str_exprs: HashMap<(u16, String), StrExpr> = HashMap::new();
+        let mut synthesized_field_sinks: Vec<SinkStrExpr> = Vec::new();
 
         // Precompute which call site indices write each register so we resolve the latest
         // producing call site before a sink when a variable is reused across multiple calls.
@@ -414,17 +475,166 @@ fn compose_workspace_str_exprs(
                 _ => continue,
             };
 
-            let best_callee_expr = targets
-                .iter()
-                .filter_map(|&tgid| resolved_ret_str_exprs.get(tgid as usize)?.as_ref())
-                .max_by_key(|e| {
-                    (
-                        usize::from(e.has_param()),
-                        usize::from(e.has_hole()),
-                        e.parts.len(),
-                    )
+            let (
+                cs_inst_idx,
+                cs_block_idx,
+                cs_ret_var,
+                cs_recv_var,
+                cs_recv_name,
+                cs_arg_vars,
+                cs_arg_exprs,
+                cs_ret_aliases,
+                cs_span,
+            ) = {
+                let cs = &func.call_sites[cs_idx];
+                (
+                    cs.inst_idx,
+                    cs.block_idx,
+                    cs.ret_var,
+                    cs.receiver_var,
+                    cs.receiver_name.clone(),
+                    cs.arg_vars.clone(),
+                    cs.arg_str_exprs.clone(),
+                    cs.ret_alias_vars.clone(),
+                    (cs.start_byte, cs.end_byte),
+                )
+            };
+            let arg_refs: Vec<Option<&StrExpr>> = cs_arg_exprs.iter().map(Option::as_ref).collect();
+
+            // Forward same-class `self.helper()` / `this.helper()` field sinks & writes upward.
+            if matches!(cs_recv_name.as_deref(), Some("self" | "this" | "$this")) {
+                for &tgid in targets {
+                    let t = tgid as usize;
+                    if t == gid {
+                        continue;
+                    }
+                    let child_sinks = method_field_sinks[t].clone();
+                    for (se, cname) in child_sinks {
+                        if method_field_sinks[gid].len() >= 8 {
+                            break;
+                        }
+                        if !method_field_sinks[gid]
+                            .iter()
+                            .any(|(e, c)| e == &se && c == &cname)
+                        {
+                            method_field_sinks[gid].push((se, cname));
+                        }
+                    }
+                }
+            }
+
+            // Instantiate OOP receiver field writes (`b.where_name(raw)` or `b = QueryBuilder(raw)`).
+            let mut wrote_any_field = false;
+            for &tgid in targets {
+                for (_cls, fname, bound_field) in &method_field_writes[tgid as usize] {
+                    let fallback = cs_recv_var.unwrap_or(cs_ret_var);
+                    let inst_field =
+                        bound_field.instantiate_for_call(&arg_refs, &cs_arg_vars, fallback);
+                    if !inst_field.has_const() {
+                        continue;
+                    }
+                    wrote_any_field = true;
+                    if let Some(rv) = cs_recv_var {
+                        insert_bounded_receiver_field(
+                            &mut receiver_field_str_exprs,
+                            rv,
+                            fname,
+                            inst_field.clone(),
+                        );
+                    }
+                    insert_bounded_receiver_field(
+                        &mut receiver_field_str_exprs,
+                        cs_ret_var,
+                        fname,
+                        inst_field.clone(),
+                    );
+                    for &alias in &cs_ret_aliases {
+                        insert_bounded_receiver_field(
+                            &mut receiver_field_str_exprs,
+                            alias,
+                            fname,
+                            inst_field.clone(),
+                        );
+                    }
+                }
+            }
+            // Fluent builder chaining (`b.where_name(raw).where_org(org).execute_query()`):
+            // preserve prior receiver fields onto the returned fluent reference.
+            if wrote_any_field && let Some(rv) = cs_recv_var {
+                let prior: Vec<(String, StrExpr)> = receiver_field_str_exprs
+                    .iter()
+                    .filter(|&(&(v, _), _)| v == rv)
+                    .map(|((_, f), e)| (f.clone(), e.clone()))
+                    .collect();
+                for (fname, fexpr) in prior {
+                    insert_bounded_receiver_field(
+                        &mut receiver_field_str_exprs,
+                        cs_ret_var,
+                        &fname,
+                        fexpr.clone(),
+                    );
+                    for &alias in &cs_ret_aliases {
+                        insert_bounded_receiver_field(
+                            &mut receiver_field_str_exprs,
+                            alias,
+                            &fname,
+                            fexpr.clone(),
+                        );
+                    }
+                }
+            }
+
+            // Instantiate OOP receiver field-consuming sinks (`b.execute_query()`).
+            if let Some(rv) = cs_recv_var {
+                for &tgid in targets {
+                    for (sym_sink, inner_callee) in &method_field_sinks[tgid as usize] {
+                        let (sub_fields, sub_any) = sym_sink.substitute_fields(|fname| {
+                            receiver_field_str_exprs.get(&(rv, fname.to_string()))
+                        });
+                        if !sub_any || sub_fields.has_field() {
+                            continue;
+                        }
+                        let inst_sink =
+                            sub_fields.instantiate_for_call(&arg_refs, &cs_arg_vars, rv);
+                        if inst_sink.is_erasure_shape() {
+                            synthesized_field_sinks.push(SinkStrExpr {
+                                inst_idx: cs_inst_idx,
+                                block_idx: cs_block_idx,
+                                expr: inst_sink,
+                                known_rule_id: None,
+                                callee_name: inner_callee.clone(),
+                                span: cs_span,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Prefer receiver-field-specialized return (`q = b.build()`) when available,
+            // otherwise fall back to standard cross-file `ret_str_expr`.
+            let field_ret_expr = cs_recv_var.and_then(|rv| {
+                targets.iter().find_map(|&tgid| {
+                    let sym_ret = method_field_rets.get(tgid as usize)?.as_ref()?;
+                    let (sub, sub_any) = sym_ret.substitute_fields(|fname| {
+                        receiver_field_str_exprs.get(&(rv, fname.to_string()))
+                    });
+                    (sub_any && !sub.has_field() && sub.has_const()).then_some(sub)
                 })
-                .cloned();
+            });
+
+            let best_callee_expr = field_ret_expr.or_else(|| {
+                targets
+                    .iter()
+                    .filter_map(|&tgid| resolved_ret_str_exprs.get(tgid as usize)?.as_ref())
+                    .max_by_key(|e| {
+                        (
+                            usize::from(e.has_param()),
+                            usize::from(e.has_hole()),
+                            e.parts.len(),
+                        )
+                    })
+                    .cloned()
+            });
 
             let Some(callee_expr) = best_callee_expr else {
                 continue;
@@ -438,22 +648,10 @@ fn compose_workspace_str_exprs(
                     .unwrap_or(false)
             });
 
-            let (cs_inst_idx, cs_ret_var, cs_arg_vars, cs_arg_exprs, cs_ret_aliases) = {
-                let cs = &func.call_sites[cs_idx];
-                (
-                    cs.inst_idx,
-                    cs.ret_var,
-                    cs.arg_vars.clone(),
-                    cs.arg_str_exprs.clone(),
-                    cs.ret_alias_vars.clone(),
-                )
-            };
-
             if all_targets_have_body {
                 internal_builder_call_insts.insert(cs_inst_idx);
             }
 
-            let arg_refs: Vec<Option<&StrExpr>> = cs_arg_exprs.iter().map(Option::as_ref).collect();
             let instantiated =
                 callee_expr.instantiate_for_call(&arg_refs, &cs_arg_vars, cs_ret_var);
 
@@ -544,10 +742,25 @@ fn compose_workspace_str_exprs(
             });
         }
 
+        // Append OOP receiver-field-composed sinks synthesized at runner call sites (`b.execute_query()`).
+        for synth in synthesized_field_sinks {
+            let dup = func.sink_str_exprs.iter().any(|existing| {
+                existing.inst_idx == synth.inst_idx
+                    && existing.known_rule_id == synth.known_rule_id
+                    && existing.expr == synth.expr
+            });
+            if !dup {
+                func.sink_str_exprs.push(synth);
+            }
+        }
+
         // Promote any resolved `pending_call_sinks` that now form an erasure shape.
         let pending = std::mem::take(&mut func.pending_call_sinks);
         for pcs in pending {
             if !pcs.expr.is_erasure_shape() {
+                continue;
+            }
+            if pcs.callee_name == "<http_return>" && !pcs.expr.has_html_markup() {
                 continue;
             }
             if pcs.known_rule_id.is_none() && internal_builder_call_insts.contains(&pcs.inst_idx) {
@@ -564,6 +777,33 @@ fn compose_workspace_str_exprs(
         }
 
         resolved_ret_str_exprs[gid] = func.ret_str_expr.clone();
+    }
+}
+
+fn unexpand_method_fields(expr: &StrExpr, func: &LoweredFunction) -> StrExpr {
+    let mut out = expr.clone();
+    for (dst_var, field_name, expanded) in &func.inherited_field_expansions {
+        if out.contains_hole(*dst_var) {
+            out = out.unexpand_field(*dst_var, expanded, field_name);
+        }
+    }
+    for (dst_var, _cls, field_name) in &func.field_str_reads {
+        if out.contains_hole(*dst_var) {
+            out = out.substitute_var(*dst_var, &StrExpr::field(field_name));
+        }
+    }
+    out.bind_params(&func.param_vars)
+}
+
+fn insert_bounded_receiver_field(
+    map: &mut HashMap<(u16, String), StrExpr>,
+    recv_var: u16,
+    field_name: &str,
+    expr: StrExpr,
+) {
+    let key = (recv_var, field_name.to_string());
+    if map.contains_key(&key) || map.len() < MAX_RECEIVER_FIELD_ENTRIES {
+        map.insert(key, expr);
     }
 }
 

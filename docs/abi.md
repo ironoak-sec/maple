@@ -24,7 +24,7 @@ Maple ABI v3 implements the **256-bit 3-Plane Abstract Virtual Machine** with **
 | `MapleKeyEntry` | 40 B | 8 B | `obj_id @ 0`, `occupied @ 4`, `key_hash @ 8`, `taint @ 16`, `charset_lo @ 24`, `charset_hi @ 32` |
 | `MapleHit` | 48 B | 8 B | `rule_id @ 0`, `inst_idx @ 4`, `var_id @ 8`, `origin_inst @ 12`, `taint_mask @ 16`, `sink_mask @ 24`, `charset_lo @ 32`, `charset_hi @ 40` |
 | `MapleFuncSummary` | 384 B | 16 B | `param_to_ret @ 0`, `param_to_sink @ 64`, `sink_rule_id @ 128`, `ret_sources @ 160`, `guard_clear_mask @ 168`, `param_to_receiver @ 176`, `flags @ 184`, `num_params @ 188`, `param_charset_out @ 192`, `param_typestate_out @ 320` |
-| `MapleSummaryEdge` | 32 B | 8 B | `caller_idx @ 0`, `callee_idx @ 4`, `arg_param_map @ 8`, `ret_reaches_caller_ret @ 16`, `arg_sanitize_mask @ 24` |
+| `MapleSummaryEdge` | 32 B | 8 B | `caller_idx @ 0`, `callee_idx @ 4`, `arg_param_map @ 8`, `ret_reaches_caller_ret @ 16`, `pad @ 20` (edge flags: bit 0 = `EDGE_FLAG_CONDITIONAL_CALL`), `arg_sanitize_mask @ 24` |
 | `MapleSolveCtx` | 144 B | 8 B | `abi_version @ 0`, `num_blocks @ 4`, `num_vars @ 8`, `num_insts @ 12`, `blocks @ 16`, `insts @ 24`, `summaries @ 32`, `num_summaries @ 40`, `max_iters @ 44`, `in_states @ 48`, `out_states @ 56`, `origins @ 64`, `block_reach @ 72`, `key_table @ 80`, `key_cap @ 88`, `hit_cap @ 92`, `hits @ 96`, `hit_count @ 104`, `iters_run @ 108`, `out_summary @ 112`, `charset_masks @ 120`, `num_charset_masks @ 128`, `pad_v2 @ 132`, `reserved @ 136` |
 | `MapleNeedle` | 16 B | 4 B | `bytes @ 0`, `len @ 8`, `bit_index @ 9`, `flags @ 10` |
 | `MapleMnetView` | 48 B | 8 B | `w1 @ 0`, `b1 @ 8`, `w2 @ 16`, `b2 @ 24`, `input_dim @ 32`, `hidden_dim @ 36`, `num_classes @ 40`, `shift1 @ 44` |
@@ -52,7 +52,7 @@ Maple ABI v3 implements the **256-bit 3-Plane Abstract Virtual Machine** with **
 | `OP_CHARSET_INTERSECT` | 16 | `0` | `dst` | `src` | `0` | `mask_idx` | `out[dst].taint = src.taint; out[dst].charset = src.charset & charset_masks[imm]` (SIMD AND) |
 | `OP_CHARSET_GUARD` | 17 | `0=self, 1=+parent` | `parent_var` | `var` | `0` | `mask_idx` | `out[src1].charset &= charset_masks[imm]` (+ `out[dst]` if `aux == 1`) |
 | `OP_CHARSET_SINK` | 18 | `0` | `rule_id` | `var` | `0` | `mask_idx` | Emit `MapleHit` if `(out[src1].charset & charset_masks[imm]) != 0` (SIMD AND + non-zero check) |
-| `OP_TYPESTATE` | 19 | `0=SET, 1=CLR, 2=CHK` | `var` (0/1) / `rule_id` (2) | `var` (2) | `0` | `ts_mask` | Unified typestate set/clear/check on `taint` bits `36..52` (+ records `out_summary.param_typestate_out` on SET) |
+| `OP_TYPESTATE` | 19 | `0=SET, 1=CLR, 2=CHK` | `var` (0/1) / `rule_id` (2) | `var` (2) | `0` | `ts_mask` | Unified typestate set/clear/check on `taint` bits `36..52` (+ records non-`TS_FREED` bits into `out_summary.param_typestate_out` on SET; `TS_FREED` is computed via exit-block MUST-free post-pass ignoring trivial void early-returns, and masked on `EDGE_FLAG_CONDITIONAL_CALL` edges in `maple_compose_summaries`) |
 | `OP_INT_CHECK` | 20 | `0=NONZERO, 1=IN_BOUNDS, 2=SIZE_LE, 3=I32_RANGE` | `rule_id` | `val_or_idx` | `cap_var` (1/2) | `guard_haz_mask` | Final-pass integer zero / constant OOB / tainted dynamic bounds / 32-bit signed range check emitting `MapleHit` |
 
 ## Quantized Assembly INT8 Micro-Classifier Formats (`MNET0002` & `MNET0003`)

@@ -8666,4 +8666,411 @@ void run_c(int uid, const char *uname) {
         assert_eq!(c_mat.hole_vars.len(), 2);
         assert_ne!(c_mat.hole_vars[0].1, c_mat.hole_vars[1].1);
     }
+
+    #[test]
+    fn http_return_shape_emits_only_for_html_on_entrypoints() {
+        let helper_py = r#"
+def render_card(user):
+    return f"<div>Hello {user}</div>"
+
+def build_debug_sql(user):
+    return f"SELECT * FROM users WHERE name = '{user}'"
+"#;
+        let routes_py = r#"
+from helper import render_card, build_debug_sql
+
+@app.route("/direct")
+def direct_html(user):
+    return f"<h1>Hello {user}</h1>"
+
+@app.route("/indirect")
+def indirect_html(user):
+    return render_card(user)
+
+@app.route("/sql_debug")
+def sql_debug_route(user):
+    return f"SELECT * FROM users WHERE name = '{user}'"
+
+@app.route("/sql_indirect")
+def sql_indirect_route(user):
+    return build_debug_sql(user)
+"#;
+        let mut files = vec![
+            parse_and_lower(0, "routes.py", "python", routes_py),
+            parse_and_lower(1, "helper.py", "python", helper_py),
+        ];
+        let _ = link_workspace(&mut files);
+
+        // 1. Non-entrypoint helper MUST NOT emit `<http_return>`
+        let render_fn = files[1]
+            .functions
+            .iter()
+            .find(|f| f.name == "render_card")
+            .expect("render_card");
+        assert!(!render_fn.is_entrypoint);
+        assert!(
+            !render_fn
+                .sink_str_exprs
+                .iter()
+                .any(|s| s.callee_name == "<http_return>"),
+            "non-entrypoint helper must not emit <http_return>: {:?}",
+            render_fn.sink_str_exprs
+        );
+
+        // 2. Direct HTML return on route entrypoint MUST emit `<http_return>`
+        let direct_fn = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "direct_html")
+            .expect("direct_html");
+        assert!(direct_fn.is_entrypoint);
+        let direct_ret = direct_fn
+            .sink_str_exprs
+            .iter()
+            .find(|s| s.callee_name == "<http_return>" && s.known_rule_id.is_none())
+            .expect("expected <http_return> SinkStrExpr on direct_html");
+        assert_eq!(
+            direct_ret.expr.materialize().unwrap().template,
+            "<h1>Hello __MAPLE_H0__</h1>"
+        );
+
+        // 3. Cross-file helper returning HTML composed into route entrypoint MUST emit `<http_return>`
+        let indirect_fn = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "indirect_html")
+            .expect("indirect_html");
+        let indirect_ret = indirect_fn
+            .sink_str_exprs
+            .iter()
+            .find(|s| s.callee_name == "<http_return>" && s.known_rule_id.is_none())
+            .expect("expected composed <http_return> SinkStrExpr on indirect_html");
+        assert_eq!(
+            indirect_ret.expr.materialize().unwrap().template,
+            "<div>Hello __MAPLE_H0__</div>"
+        );
+
+        // 4. SQL debug string return (direct or cross-file) MUST NOT emit `<http_return>`
+        for name in ["sql_debug_route", "sql_indirect_route"] {
+            let f = files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .expect(name);
+            assert!(
+                !f.sink_str_exprs
+                    .iter()
+                    .any(|s| s.callee_name == "<http_return>"),
+                "SQL string return in {name} must NOT emit <http_return>: {:?}",
+                f.sink_str_exprs
+            );
+        }
+    }
+
+    #[test]
+    fn list_join_and_loop_accumulated_str_exprs_preserve_multi_hole_templates() {
+        // 1. Python list literal + `"".join(parts)`, `.append` + `" ".join`, and loop `+=`
+        let py_src = r#"
+def run_joins(u, v, items):
+    parts = ["SELECT * FROM t WHERE a = '", u, "'"]
+    q1 = "".join(parts)
+    unknown_db(q1)
+
+    dyn = []
+    dyn.append("SELECT * FROM t")
+    dyn.append(f"WHERE a = '{u}'")
+    dyn.append(f"AND b = '{v}'")
+    q2 = " ".join(dyn)
+    unknown_db(q2)
+
+    q3 = "SELECT * FROM t WHERE 1=1"
+    for item in items:
+        q3 += f" AND b = '{v}'"
+    unknown_db(q3)
+"#;
+        let py_lf = parse_and_lower(0, "joins.py", "python", py_src);
+        let py_fn = py_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "run_joins")
+            .expect("run_joins");
+        let py_tpls: Vec<String> = py_fn
+            .sink_str_exprs
+            .iter()
+            .filter_map(|s| s.expr.materialize().map(|m| m.template))
+            .collect();
+        assert!(
+            py_tpls
+                .iter()
+                .any(|t| t == "SELECT * FROM t WHERE a = '__MAPLE_H0__'"),
+            "expected Python list join template in {py_tpls:?}"
+        );
+        assert!(
+            py_tpls
+                .iter()
+                .any(|t| t == "SELECT * FROM t WHERE a = '__MAPLE_H0__' AND b = '__MAPLE_H1__'"),
+            "expected Python append+join multi-hole template in {py_tpls:?}"
+        );
+        assert!(
+            py_tpls
+                .iter()
+                .any(|t| t == "SELECT * FROM t WHERE 1=1 AND b = '__MAPLE_H0__'"),
+            "expected Python loop-accumulated += template in {py_tpls:?}"
+        );
+
+        // 2. TypeScript array push + `.join("")`
+        let ts_src = r#"
+export function runJsJoin(u: string) {
+    const parts = ["SELECT * FROM t WHERE a = '"];
+    parts.push(u);
+    parts.push("'");
+    const q = parts.join("");
+    unknownDb(q);
+}
+"#;
+        let ts_lf = parse_and_lower(1, "joins.ts", "typescript", ts_src);
+        let ts_fn = ts_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "runJsJoin")
+            .unwrap();
+        let ts_tpl = ts_fn
+            .sink_str_exprs
+            .iter()
+            .find(|s| s.callee_name == "unknownDb")
+            .and_then(|s| s.expr.materialize())
+            .expect("TS join SinkStrExpr");
+        assert_eq!(ts_tpl.template, "SELECT * FROM t WHERE a = '__MAPLE_H0__'");
+
+        // 3. Go `strings.Join(parts, "")`
+        let go_src = r#"
+package main
+import "strings"
+func runGoJoin(u string) {
+    parts := []string{"SELECT * FROM t WHERE a = '", u, "'"}
+    q := strings.Join(parts, "")
+    unknownDb(q)
+}
+"#;
+        let go_lf = parse_and_lower(2, "joins.go", "go", go_src);
+        let go_fn = go_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "runGoJoin")
+            .unwrap();
+        let go_tpl = go_fn
+            .sink_str_exprs
+            .iter()
+            .find(|s| s.callee_name == "unknownDb")
+            .and_then(|s| s.expr.materialize())
+            .expect("Go strings.Join SinkStrExpr");
+        assert_eq!(go_tpl.template, "SELECT * FROM t WHERE a = '__MAPLE_H0__'");
+
+        // 4. PHP `array_push` + `implode`
+        let php_src = r#"<?php
+function runPhpJoin($u) {
+    $parts = ["SELECT * FROM t WHERE a = '"];
+    array_push($parts, $u);
+    array_push($parts, "'");
+    $q = implode("", $parts);
+    unknown_db($q);
+}
+?>"#;
+        let php_lf = parse_and_lower(3, "joins.php", "php", php_src);
+        let php_fn = php_lf
+            .functions
+            .iter()
+            .find(|f| f.name == "runPhpJoin")
+            .unwrap();
+        let php_tpl = php_fn
+            .sink_str_exprs
+            .iter()
+            .find(|s| s.callee_name == "unknown_db")
+            .and_then(|s| s.expr.materialize())
+            .expect("PHP implode SinkStrExpr");
+        assert_eq!(php_tpl.template, "SELECT * FROM t WHERE a = '__MAPLE_H0__'");
+
+        // 5. Java `String.join("", parts)`
+        let java_src = r#"
+import java.util.*;
+public class JoinDemo {
+    public void run(String u) {
+        List<String> parts = Arrays.asList("SELECT * FROM t WHERE a = '", u, "'");
+        String q = String.join("", parts);
+        unknownDb(q);
+    }
+}
+"#;
+        let java_lf = parse_and_lower(4, "JoinDemo.java", "java", java_src);
+        let java_fn = java_lf.functions.iter().find(|f| f.name == "run").unwrap();
+        let java_tpl = java_fn
+            .sink_str_exprs
+            .iter()
+            .find(|s| s.callee_name == "unknownDb")
+            .and_then(|s| s.expr.materialize())
+            .expect("Java String.join SinkStrExpr");
+        assert_eq!(
+            java_tpl.template,
+            "SELECT * FROM t WHERE a = '__MAPLE_H0__'"
+        );
+    }
+
+    #[test]
+    fn cross_file_oop_builder_composes_receiver_field_str_expr_into_caller_sink() {
+        let builder_py = r#"
+class QueryBuilder:
+    def where_name(self, name):
+        self.clause = f"WHERE name = '{name}'"
+
+    def execute_query(self):
+        q = "SELECT * FROM users " + self.clause
+        unknown_db_exec(q)
+
+    def build(self):
+        return "SELECT * FROM users " + self.clause
+"#;
+        let views_py = r#"
+from builder import QueryBuilder
+
+@app.route("/u")
+def view():
+    raw = request.args.get("n")
+    b = QueryBuilder()
+    b.where_name(raw)
+    b.execute_query()
+
+@app.route("/b")
+def view_build():
+    raw = request.args.get("n")
+    b = QueryBuilder()
+    b.where_name(raw)
+    sql = b.build()
+    unknown_runner(sql)
+"#;
+        let mut files = vec![
+            parse_and_lower(0, "views.py", "python", views_py),
+            parse_and_lower(1, "builder.py", "python", builder_py),
+        ];
+
+        // Verify `where_name` bound formal param 0 into `field_str_writes`
+        let where_fn = files[1]
+            .functions
+            .iter()
+            .find(|f| f.name == "where_name")
+            .expect("where_name");
+        assert_eq!(where_fn.field_str_writes.len(), 1);
+        assert_eq!(where_fn.field_str_writes[0].0, "QueryBuilder");
+        assert_eq!(where_fn.field_str_writes[0].1, "clause");
+        assert!(where_fn.field_str_writes[0].2.has_param());
+
+        let linked = link_workspace(&mut files);
+        assert!(
+            linked.resolved_calls >= 4,
+            "expected QueryBuilder methods to link across files, got {}",
+            linked.resolved_calls
+        );
+
+        // 1. `view()` must have a composed `SinkStrExpr` at `b.execute_query()` with caller's `raw` hole!
+        let view_fn = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "view")
+            .expect("view");
+        let exec_sse = view_fn
+            .sink_str_exprs
+            .iter()
+            .find(|s| s.callee_name == "unknown_db_exec" && s.known_rule_id.is_none())
+            .expect("expected composed OOP builder SinkStrExpr on view()");
+        let exec_mat = exec_sse
+            .expr
+            .materialize()
+            .expect("materialize view OOP sink");
+        assert_eq!(
+            exec_mat.template,
+            "SELECT * FROM users WHERE name = '__MAPLE_H0__'"
+        );
+        assert_eq!(exec_mat.hole_vars.len(), 1);
+        assert!(
+            (exec_mat.hole_vars[0].1 as u32) < view_fn.num_vars,
+            "hole var must be valid register in view()"
+        );
+
+        // 2. `view_build()` must compose `b.where_name(raw)` + `sql = b.build()` into `unknown_runner(sql)`!
+        let build_fn = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "view_build")
+            .expect("view_build");
+        let build_sse = build_fn
+            .sink_str_exprs
+            .iter()
+            .find(|s| s.callee_name == "unknown_runner" && s.known_rule_id.is_none())
+            .expect("expected composed OOP build() SinkStrExpr on view_build()");
+        let build_mat = build_sse
+            .expr
+            .materialize()
+            .expect("materialize view_build OOP sink");
+        assert_eq!(
+            build_mat.template,
+            "SELECT * FROM users WHERE name = '__MAPLE_H0__'"
+        );
+    }
+
+    #[test]
+    fn linker_sets_conditional_call_edge_flag_in_pad_bit0() {
+        let src = r#"
+def leaf(x):
+    return x
+
+def caller_uncond(x):
+    return leaf(x)
+
+def caller_cond(flag, x):
+    if flag:
+        return leaf(x)
+    return "ok"
+"#;
+        let mut files = vec![parse_and_lower(0, "cond_edge.py", "python", src)];
+        let linked = link_workspace(&mut files);
+
+        let leaf_id = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "leaf")
+            .unwrap()
+            .func_id;
+        let uncond_id = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "caller_uncond")
+            .unwrap()
+            .func_id;
+        let cond_id = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "caller_cond")
+            .unwrap()
+            .func_id;
+
+        let uncond_edge = linked
+            .summary_edges
+            .iter()
+            .find(|e| e.caller_idx == uncond_id && e.callee_idx == leaf_id)
+            .expect("unconditional edge");
+        assert_eq!(
+            uncond_edge.pad, 0,
+            "unconditional entry-block call must have pad == 0"
+        );
+
+        let cond_edge = linked
+            .summary_edges
+            .iter()
+            .find(|e| e.caller_idx == cond_id && e.callee_idx == leaf_id)
+            .expect("conditional edge");
+        assert_eq!(
+            cond_edge.pad & 1,
+            1,
+            "conditional branch call must set pad bit 0 (EDGE_FLAG_CONDITIONAL_CALL)"
+        );
+    }
 }

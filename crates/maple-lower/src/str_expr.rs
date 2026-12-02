@@ -27,6 +27,8 @@ pub enum StrPart {
     Hole { var_id: u16 },
     /// Formal parameter slot `param_idx` (for cross-file `ret_str_expr` summaries).
     Param { param_idx: u8 },
+    /// Class/receiver instance field placeholder (for cross-file OOP builder summaries).
+    Field { field_name: String },
 }
 
 /// Bounded symbolic string expression tree flattened into normalized parts.
@@ -92,6 +94,15 @@ impl StrExpr {
         }
     }
 
+    /// Constructs a class/receiver field placeholder for cross-file builder summaries.
+    pub fn field(field_name: &str) -> Self {
+        Self {
+            parts: vec![StrPart::Field {
+                field_name: field_name.to_string(),
+            }],
+        }
+    }
+
     /// Normalizes `parts` by merging adjacent `Const` parts, dropping empty `Const`s,
     /// and enforcing [`STR_EXPR_MAX_PARTS`] and [`STR_EXPR_MAX_CONST_BYTES`] gracefully.
     pub fn from_parts(parts: Vec<StrPart>) -> Self {
@@ -130,6 +141,11 @@ impl StrExpr {
                         out.push(StrPart::Param { param_idx });
                     }
                 }
+                StrPart::Field { field_name } => {
+                    if out.len() < STR_EXPR_MAX_PARTS {
+                        out.push(StrPart::Field { field_name });
+                    }
+                }
             }
         }
 
@@ -162,6 +178,55 @@ impl StrExpr {
         self.parts
             .iter()
             .any(|p| matches!(p, StrPart::Param { .. }))
+    }
+
+    /// Returns `true` if this expression contains at least one instance `Field` placeholder.
+    pub fn has_field(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|p| matches!(p, StrPart::Field { .. }))
+    }
+
+    /// Returns the number of `Hole` parts in this expression.
+    pub fn hole_count(&self) -> usize {
+        self.parts
+            .iter()
+            .filter(|p| matches!(p, StrPart::Hole { .. }))
+            .count()
+    }
+
+    /// Returns `true` if the compile-time `Const` skeleton contains potential HTML/XML tag
+    /// markup (`<` opening a tag or dynamic tag followed by `>`), excluding SQL/URL/prose strings.
+    pub fn has_html_markup(&self) -> bool {
+        let mut has_tag_open = false;
+        let mut has_gt = false;
+        for (idx, part) in self.parts.iter().enumerate() {
+            if let StrPart::Const(s) = part {
+                if s.contains('>') {
+                    has_gt = true;
+                }
+                let bytes = s.as_bytes();
+                for (i, &b) in bytes.iter().enumerate() {
+                    if b == b'<' {
+                        if let Some(&next) = bytes.get(i + 1) {
+                            if next.is_ascii_alphabetic() || next == b'/' || next == b'!' {
+                                has_tag_open = true;
+                            }
+                        } else if matches!(
+                            self.parts.get(idx + 1),
+                            Some(StrPart::Hole { .. } | StrPart::Param { .. })
+                        ) {
+                            // Dynamic tag name `<__MAPLE_H0__>`
+                            has_tag_open = true;
+                        }
+                    }
+                }
+                if has_tag_open && has_gt {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Returns `true` if this expression mixes compile-time constant text with at least one dynamic hole.
@@ -252,19 +317,22 @@ impl StrExpr {
                     });
                 }
                 StrPart::Const(s) => out.push(StrPart::Const(s.clone())),
+                StrPart::Field { field_name } => out.push(StrPart::Field {
+                    field_name: field_name.clone(),
+                }),
             }
         }
         Self::from_parts(out)
     }
 
-    /// Rebinds every `Hole` and `Param` to `target_var` (used when loading a class-field
+    /// Rebinds every `Hole`, `Param`, and `Field` to `target_var` (used when loading a class-field
     /// `StrExpr` written in another method into the current method's `OP_LOAD_KEY` register).
     pub fn rebind_holes(&self, target_var: u16) -> Self {
         let mut out = Vec::with_capacity(self.parts.len());
         for part in &self.parts {
             match part {
                 StrPart::Const(s) => out.push(StrPart::Const(s.clone())),
-                StrPart::Hole { .. } | StrPart::Param { .. } => {
+                StrPart::Hole { .. } | StrPart::Param { .. } | StrPart::Field { .. } => {
                     out.push(StrPart::Hole { var_id: target_var });
                 }
             }
@@ -285,6 +353,113 @@ impl StrExpr {
             }
         }
         Self::from_parts(out)
+    }
+
+    /// Reverses an eager same-file field expansion (`expanded`, whose holes were rebound to
+    /// `target_var`) or an unresolved `Hole { var_id: target_var }` back into
+    /// `StrPart::Field { field_name }` so callers can substitute per-receiver field values.
+    pub fn unexpand_field(&self, target_var: u16, expanded: &StrExpr, field_name: &str) -> Self {
+        let first_h = expanded
+            .parts
+            .iter()
+            .position(|p| matches!(p, StrPart::Hole { var_id } if *var_id == target_var));
+        let last_h = expanded
+            .parts
+            .iter()
+            .rposition(|p| matches!(p, StrPart::Hole { var_id } if *var_id == target_var));
+        let (Some(first_h), Some(last_h)) = (first_h, last_h) else {
+            return self.substitute_var(target_var, &Self::field(field_name));
+        };
+
+        let pre_opt = if first_h == 1 {
+            match &expanded.parts[0] {
+                StrPart::Const(s) => Some(s.as_str()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let middle = &expanded.parts[first_h..=last_h];
+        let suf_opt = if last_h + 1 < expanded.parts.len() {
+            match &expanded.parts[last_h + 1] {
+                StrPart::Const(s) => Some(s.as_str()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let mut out: Vec<StrPart> = Vec::with_capacity(self.parts.len());
+        let mut i = 0usize;
+        while i < self.parts.len() {
+            let mid_matches =
+                i + middle.len() <= self.parts.len() && self.parts[i..i + middle.len()] == *middle;
+            let pre_matches = match pre_opt {
+                None => true,
+                Some(pre) => {
+                    matches!(out.last(), Some(StrPart::Const(prev)) if prev.ends_with(pre))
+                }
+            };
+            let suf_matches = match suf_opt {
+                None => true,
+                Some(suf) => matches!(
+                    self.parts.get(i + middle.len()),
+                    Some(StrPart::Const(next)) if next.starts_with(suf)
+                ),
+            };
+            if mid_matches && pre_matches && suf_matches {
+                if let Some(pre) = pre_opt
+                    && let Some(StrPart::Const(prev)) = out.last_mut()
+                {
+                    let new_len = prev.len() - pre.len();
+                    prev.truncate(new_len);
+                    if prev.is_empty() {
+                        out.pop();
+                    }
+                }
+                out.push(StrPart::Field {
+                    field_name: field_name.to_string(),
+                });
+                i += middle.len();
+                if let Some(suf) = suf_opt
+                    && let Some(StrPart::Const(next)) = self.parts.get(i)
+                {
+                    let rem = &next[suf.len()..];
+                    if !rem.is_empty() {
+                        out.push(StrPart::Const(rem.to_string()));
+                    }
+                    i += 1;
+                }
+            } else {
+                out.push(self.parts[i].clone());
+                i += 1;
+            }
+        }
+        Self::from_parts(out)
+    }
+
+    /// Substitutes each `StrPart::Field { field_name }` using `resolve`, returning the
+    /// normalized result and whether at least one field was substituted.
+    pub fn substitute_fields<'a, F>(&self, resolve: F) -> (Self, bool)
+    where
+        F: Fn(&str) -> Option<&'a StrExpr>,
+    {
+        let mut out = Vec::with_capacity(self.parts.len());
+        let mut substituted = false;
+        for part in &self.parts {
+            match part {
+                StrPart::Field { field_name } => {
+                    if let Some(rep) = resolve(field_name) {
+                        out.extend(rep.parts.iter().cloned());
+                        substituted = true;
+                    } else {
+                        out.push(part.clone());
+                    }
+                }
+                other => out.push(other.clone()),
+            }
+        }
+        (Self::from_parts(out), substituted)
     }
 
     /// Flattens this symbolic expression into a multi-hole [`MaterializedTemplate`] with
@@ -332,7 +507,7 @@ impl StrExpr {
                         template.push(' ');
                     }
                 }
-                StrPart::Param { .. } => {
+                StrPart::Param { .. } | StrPart::Field { .. } => {
                     if !const_skeleton.is_empty() && !const_skeleton.ends_with(' ') {
                         const_skeleton.push(' ');
                     }

@@ -406,6 +406,12 @@ pub const BIN_XOR: u8 = 13;
 pub const SUMMARY_HAS_GUARD: u32 = 1 << 0;
 pub const SUMMARY_RETURNS_CONST: u32 = 1 << 1;
 
+// Flags for `MapleSummaryEdge::pad` (edge flags bitfield at offset 20)
+/// Marks a call edge that executes inside a conditional branch; suppresses inter-procedural
+/// `TS_FREED` propagation in `maple_compose_summaries` (sound MUST-free semantics) while
+/// preserving all other typestate bits.
+pub const EDGE_FLAG_CONDITIONAL_CALL: u32 = 1 << 0;
+
 // Flags for `MapleNeedle::flags`
 pub const NEEDLE_CASE_INSENSITIVE: u16 = 1 << 0;
 
@@ -526,6 +532,7 @@ pub struct MapleSummaryEdge {
     pub callee_idx: u32,
     pub arg_param_map: [u8; MAPLE_MAX_PARAMS],
     pub ret_reaches_caller_ret: u32,
+    /// Edge flags bitfield (bit 0 = [`EDGE_FLAG_CONDITIONAL_CALL`]; `0` = unconditional call).
     pub pad: u32,
     pub arg_sanitize_mask: u64,
 }

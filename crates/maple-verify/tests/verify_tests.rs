@@ -2,8 +2,8 @@
 
 use ironoak::{Language, Parser};
 use maple_abi::{
-    ALL_INJECTION_HAZ, BIT_HTTP_PARAM, HAZ_CMDI, HAZ_LDAPI, HAZ_SQLI, HAZ_XPATHI, HAZ_XSS,
-    MapleCharSet128,
+    ALL_INJECTION_HAZ, BIT_HTTP_PARAM, HAZ_CMDI, HAZ_LDAPI, HAZ_SQLI, HAZ_SSRF, HAZ_XPATHI,
+    HAZ_XSS, MapleCharSet128,
 };
 use maple_verify::{
     EmbeddedShapeKind, HoleConstraint, IacFinding, MAX_MULTI_HOLES, MultiHoleVerdict, SinkVerdict,
@@ -5911,4 +5911,144 @@ fn zero_catalog_shape_detector_detects_all_five_grammars_and_rejects_prose() {
             "prose false positive for template=`{template}`, skeleton=`{skeleton}`: got {res:?}"
         );
     }
+}
+
+#[test]
+fn url_authority_host_ssrf_tp_vs_static_host_and_digits_subdomain_tn() {
+    let raw_ssrf_hole = [HoleConstraint {
+        hole_id: 0,
+        var_id: 1,
+        taint_mask: BIT_HTTP_PARAM | HAZ_SSRF,
+        charset: MapleCharSet128::ALL,
+    }];
+    let expected_url_cs = MapleCharSet128::from_bytes(b"./:@?\\");
+
+    // 1. True Positives: raw tainted hole in URL authority/host position -> Confirmed SSRF (rule 5)
+    for &(template, skeleton) in &[
+        ("https://__MAPLE_H0__/v1", "https:// /v1"),
+        ("http://__MAPLE_H0__:8080/api", "http:// :8080/api"),
+        ("https://api.__MAPLE_H0__/v1", "https://api. /v1"),
+        ("ftp://__MAPLE_H0__/pub", "ftp:// /pub"),
+        ("HTTPS://__MAPLE_H0__", "HTTPS:// "),
+    ] {
+        let direct = verify_multi_hole_sink("url", template, &raw_ssrf_hole);
+        assert!(
+            matches!(
+                direct,
+                MultiHoleVerdict::Confirmed {
+                    hole_id: 0,
+                    rule_id: 5,
+                    required_charset,
+                    witness_chars,
+                    ..
+                } if required_charset == expected_url_cs && witness_chars == expected_url_cs
+            ),
+            "expected Confirmed(rule=5) from verify_multi_hole_sink for `{template}`, got {direct:?}"
+        );
+
+        let detected = detect_and_verify_erasure_shape(template, skeleton, &raw_ssrf_hole);
+        assert!(
+            matches!(
+                detected,
+                Some((
+                    EmbeddedShapeKind::Url,
+                    MultiHoleVerdict::Confirmed {
+                        hole_id: 0,
+                        rule_id: 5,
+                        witness_chars,
+                        ..
+                    }
+                )) if witness_chars == expected_url_cs
+            ),
+            "expected Some((Url, Confirmed(rule=5))) from detect_and_verify_erasure_shape for `{template}`, got {detected:?}"
+        );
+    }
+
+    // 2. True Negatives: static-host query & path holes MUST be ProvenSafe (direct) / None (shape detector)
+    for &(template, skeleton) in &[
+        (
+            "https://api.example.com/search?q=__MAPLE_H0__",
+            "https://api.example.com/search?q=",
+        ),
+        (
+            "https://api.example.com/v1/__MAPLE_H0__",
+            "https://api.example.com/v1/",
+        ),
+        (
+            "http://service.internal:8080/items?id=__MAPLE_H0__&fmt=json",
+            "http://service.internal:8080/items?id=&fmt=json",
+        ),
+        (
+            "https://api.example.com#__MAPLE_H0__",
+            "https://api.example.com#",
+        ),
+    ] {
+        let direct = verify_multi_hole_sink("url", template, &raw_ssrf_hole);
+        assert!(
+            matches!(
+                direct,
+                MultiHoleVerdict::ProvenSafe {
+                    slots_checked: 1,
+                    ..
+                }
+            ),
+            "expected ProvenSafe for static-host URL `{template}`, got {direct:?}"
+        );
+        let detected = detect_and_verify_erasure_shape(template, skeleton, &raw_ssrf_hole);
+        assert_eq!(
+            detected, None,
+            "static-host URL `{template}` must NOT trigger zero-catalog URL shape detector"
+        );
+    }
+
+    // 3. True Negative: digits-only subdomain cannot break out of authority/host slot -> ProvenSafe
+    let digits_hole = [HoleConstraint {
+        hole_id: 0,
+        var_id: 2,
+        taint_mask: BIT_HTTP_PARAM | HAZ_SSRF,
+        charset: MapleCharSet128::digits(),
+    }];
+    let shard_tpl = "https://shard-__MAPLE_H0__.internal.example.com/api";
+    let shard_skel = "https://shard- .internal.example.com/api";
+    assert!(matches!(
+        verify_multi_hole_sink("url", shard_tpl, &digits_hole),
+        MultiHoleVerdict::ProvenSafe {
+            slots_checked: 1,
+            ..
+        }
+    ));
+    assert!(matches!(
+        detect_and_verify_erasure_shape(shard_tpl, shard_skel, &digits_hole),
+        Some((
+            EmbeddedShapeKind::Url,
+            MultiHoleVerdict::ProvenSafe {
+                slots_checked: 1,
+                ..
+            }
+        ))
+    ));
+
+    // 4. HTML href and Bash curl MUST still classify as Html / Bash (never Url)
+    let all_haz_hole = [HoleConstraint {
+        hole_id: 0,
+        var_id: 3,
+        taint_mask: BIT_HTTP_PARAM | ALL_INJECTION_HAZ,
+        charset: MapleCharSet128::ALL,
+    }];
+    assert!(matches!(
+        detect_and_verify_erasure_shape(
+            "<a href=\"https://__MAPLE_H0__/go\">link</a>",
+            "<a href=\"https:// /go\">link</a>",
+            &all_haz_hole,
+        ),
+        Some((EmbeddedShapeKind::Html, MultiHoleVerdict::Confirmed { .. }))
+    ));
+    assert!(matches!(
+        detect_and_verify_erasure_shape(
+            "curl -s https://__MAPLE_H0__/api",
+            "curl -s https:// /api",
+            &all_haz_hole,
+        ),
+        Some((EmbeddedShapeKind::Bash, MultiHoleVerdict::Confirmed { .. }))
+    ));
 }

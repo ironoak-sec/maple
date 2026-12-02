@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::fmt::Write as _;
 
 use ironoak::{Language, NodeRef, Parser, Tree};
-use maple_abi::{HAZ_CMDI, HAZ_LDAPI, HAZ_SQLI, HAZ_XPATHI, HAZ_XSS, MapleCharSet128};
+use maple_abi::{HAZ_CMDI, HAZ_LDAPI, HAZ_SQLI, HAZ_SSRF, HAZ_XPATHI, HAZ_XSS, MapleCharSet128};
 
 /// Sentinel token substituted into reconstructed sink templates at tainted positions.
 pub const TAINT_SENTINEL: &str = "__MAPLE_TAINT__";
@@ -98,6 +98,7 @@ pub enum EmbeddedShapeKind {
     Sql,   // rule_id = 1, CWE-89
     Bash,  // rule_id = 2, CWE-78
     Html,  // rule_id = 3, CWE-79
+    Url,   // rule_id = 5, CWE-918
     XPath, // rule_id = 9, CWE-643
     Ldap,  // rule_id = 8, CWE-90
 }
@@ -110,6 +111,7 @@ impl EmbeddedShapeKind {
             Self::Sql => 1,
             Self::Bash => 2,
             Self::Html => 3,
+            Self::Url => 5,
             Self::Ldap => 8,
             Self::XPath => 9,
         }
@@ -122,6 +124,7 @@ impl EmbeddedShapeKind {
             Self::Sql => HAZ_SQLI,
             Self::Bash => HAZ_CMDI,
             Self::Html => HAZ_XSS,
+            Self::Url => HAZ_SSRF,
             Self::Ldap => HAZ_LDAPI,
             Self::XPath => HAZ_XPATHI,
         }
@@ -134,6 +137,7 @@ impl EmbeddedShapeKind {
             Self::Sql => "sql",
             Self::Bash => "bash",
             Self::Html => "html",
+            Self::Url => "url",
             Self::Ldap => "ldap",
             Self::XPath => "xpath",
         }
@@ -157,6 +161,8 @@ const XPATH_DOUBLE_QUOTED_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes
 const XPATH_UNQUOTED_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"'\"/[]()=");
 
 const LDAP_FILTER_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"()*\\\0");
+
+const URL_AUTHORITY_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"./:@?\\");
 
 // Exact grammar-slot metacharacter masks derived from Ironoak CST contexts.
 const SQL_SINGLE_QUOTED_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"'\\");
@@ -1157,6 +1163,8 @@ fn shape_kind_for_lang(lang: &str) -> Option<EmbeddedShapeKind> {
         || lang.eq_ignore_ascii_case("shell")
     {
         Some(EmbeddedShapeKind::Bash)
+    } else if lang.eq_ignore_ascii_case("url") || lang.eq_ignore_ascii_case("uri") {
+        Some(EmbeddedShapeKind::Url)
     } else if lang.eq_ignore_ascii_case("xpath") {
         Some(EmbeddedShapeKind::XPath)
     } else if lang.eq_ignore_ascii_case("ldap") {
@@ -1167,7 +1175,7 @@ fn shape_kind_for_lang(lang: &str) -> Option<EmbeddedShapeKind> {
 }
 
 /// Evaluates a multi-hole sink template by parsing `template` ONCE with the target
-/// embedded grammar (`"sql"`, `"html"`, `"bash"`, `"xpath"`, `"ldap"`) and checking
+/// embedded grammar (`"sql"`, `"html"`, `"bash"`, `"url"`, `"xpath"`, `"ldap"`) and checking
 /// each tainted hole against its own exact AST/syntactic slot breakout charset.
 pub fn verify_multi_hole_sink(
     lang: &str,
@@ -1202,6 +1210,12 @@ pub fn verify_multi_hole_sink(
             };
             verify_bash_multi_hole_with_root(tree.root(), template, holes)
         }
+        EmbeddedShapeKind::Url => verify_multi_hole_with_classifier(
+            EmbeddedShapeKind::Url,
+            template,
+            holes,
+            |start, _end| classify_url_slot_at(template, start),
+        ),
         EmbeddedShapeKind::XPath => verify_multi_hole_with_classifier(
             EmbeddedShapeKind::XPath,
             template,
@@ -1646,14 +1660,86 @@ fn classify_ldap_slot_at(template: &str, byte_pos: usize) -> (String, MapleCharS
     }
 }
 
+/// Finds the byte offset immediately after the last explicit `http://`, `https://`, or `ftp://`
+/// scheme prefix (case-insensitive, non-alphanumeric boundary before scheme) occurring at or
+/// before `byte_pos`, provided no whitespace or quote terminates the URL before `byte_pos`.
+fn find_active_url_authority_start(template: &str, byte_pos: usize) -> Option<usize> {
+    let prefix = template.get(..byte_pos)?;
+    let lower = prefix.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut best_auth_start: Option<usize> = None;
+
+    for scheme in ["https://", "http://", "ftp://"] {
+        let mut offset = 0;
+        while let Some(rel) = lower[offset..].find(scheme) {
+            let pos = offset + rel;
+            let clean_boundary =
+                pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+            let auth_start = pos + scheme.len();
+            if clean_boundary
+                && auth_start <= byte_pos
+                && best_auth_start.is_none_or(|prev| auth_start > prev)
+            {
+                best_auth_start = Some(auth_start);
+            }
+            offset = pos + 1;
+        }
+    }
+
+    let auth_start = best_auth_start?;
+    let between = &template[auth_start..byte_pos];
+    if between
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b == b'\'' || b == b'"' || b == b'<' || b == b'>')
+    {
+        return None;
+    }
+    Some(auth_start)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UrlSlotPosition {
+    AuthorityHost,
+    StaticHostPathOrQuery,
+}
+
+fn classify_url_position_at(template: &str, byte_pos: usize) -> Option<UrlSlotPosition> {
+    let auth_start = find_active_url_authority_start(template, byte_pos)?;
+    let between = &template[auth_start..byte_pos];
+    if let Some(delim_rel) = between.find(['/', '?', '#']) {
+        // Hole sits after the first `/`, `?`, or `#`: check that the host/authority before the
+        // delimiter is non-empty (so the host is static).
+        let authority = &between[..delim_rel];
+        if !authority.is_empty() {
+            Some(UrlSlotPosition::StaticHostPathOrQuery)
+        } else {
+            None
+        }
+    } else {
+        Some(UrlSlotPosition::AuthorityHost)
+    }
+}
+
+fn classify_url_slot_at(template: &str, byte_pos: usize) -> Option<(String, MapleCharSet128)> {
+    match classify_url_position_at(template, byte_pos)? {
+        UrlSlotPosition::AuthorityHost => {
+            Some(("URL authority/host".to_string(), URL_AUTHORITY_CHARSET))
+        }
+        UrlSlotPosition::StaticHostPathOrQuery => Some((
+            "URL static-host path/query".to_string(),
+            MapleCharSet128::EMPTY,
+        )),
+    }
+}
+
 // =============================================================================
 // Zero-Catalog Two-Compiler Shape Detector
 // =============================================================================
 
 /// Detects whether an assembled string with compile-time constant skeleton
 /// `const_skeleton` and interpolated holes `template` forms a genuine embedded
-/// language statement/document (SQL, HTML, Bash, XPath, or LDAP) and runs exact
-/// per-slot two-compiler proof verification on `holes`.
+/// language statement/document (SQL, HTML, Bash, URL authority, XPath, or LDAP)
+/// and runs exact per-slot two-compiler proof verification on `holes`.
 ///
 /// Returns:
 /// - `Some((kind, MultiHoleVerdict::Confirmed { .. }))` when an embedded shape is
@@ -1721,6 +1807,18 @@ pub fn detect_and_verify_erasure_shape(
         && let Some(verdict) = verify_bash_shape(template, holes)
     {
         return Some((EmbeddedShapeKind::Bash, verdict));
+    }
+
+    // 7. URL authority/host shape (`http://`, `https://`, `ftp://` with a hole strictly
+    //    inside the authority/host slot before any `/`, `?`, or `#`).
+    if has_url_authority_skeleton_shape(const_skeleton, template, holes) {
+        let verdict = verify_multi_hole_sink("url", template, holes);
+        if matches!(
+            verdict,
+            MultiHoleVerdict::Confirmed { .. } | MultiHoleVerdict::ProvenSafe { .. }
+        ) {
+            return Some((EmbeddedShapeKind::Url, verdict));
+        }
     }
 
     None
@@ -2256,6 +2354,37 @@ fn has_ldap_skeleton_shape(const_skeleton: &str) -> bool {
     ]
     .iter()
     .any(|pat| lower.contains(pat))
+}
+
+fn has_url_scheme_prefix(s: &str) -> bool {
+    let trimmed = s.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("ftp://")
+}
+
+fn has_url_authority_skeleton_shape(
+    const_skeleton: &str,
+    template: &str,
+    holes: &[HoleConstraint],
+) -> bool {
+    if !has_url_scheme_prefix(const_skeleton) {
+        return false;
+    }
+    // At least one active hole must occupy the URL authority/host slot (before any `/`, `?`, `#`).
+    // Static-host path/query URLs (`https://api.example.com/v1/__MAPLE_H0__`) return `false` -> `None`.
+    for hole in holes {
+        let idx = hole.hole_id as usize;
+        if idx >= MAX_MULTI_HOLES || hole.taint_mask == 0 || hole.charset.is_empty() {
+            continue;
+        }
+        let sentinel = hole_sentinel(idx);
+        for (start, _end) in find_pattern_ranges(template, sentinel) {
+            if classify_url_position_at(template, start) == Some(UrlSlotPosition::AuthorityHost) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
