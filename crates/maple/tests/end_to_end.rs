@@ -1176,3 +1176,265 @@ fn remediation_arms_cover_rules_29_through_38() {
         );
     }
 }
+
+#[test]
+fn mnet_v3_auto_discovered_assertion_macro_suppresses_null_deref() {
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+
+    // Guarded: custom C assertion macro (zero hardcoded name) discovered via MNET0003
+    // Pass 1.5 Graph+Structural assembly inference suppresses the guarded null-deref FP.
+    let guarded_c = r#"
+#include <stdlib.h>
+#define custom_verify_invariant(cond) ((cond)?(void)0:(fail_trap(),abort()))
+
+void fail_trap(void) {
+    abort();
+}
+
+void worker_one(void) {
+    int *ptr = (int *)malloc(sizeof(int));
+    custom_verify_invariant(ptr != NULL);
+    *ptr = 1;
+    free(ptr);
+}
+
+void worker_two(void) {
+    int *buf = (int *)malloc(sizeof(int));
+    custom_verify_invariant(buf != NULL);
+    *buf = 2;
+    free(buf);
+}
+
+void worker_three(void) {
+    int *slot = (int *)malloc(sizeof(int));
+    custom_verify_invariant(slot != NULL);
+    *slot = 3;
+    free(slot);
+}
+"#;
+
+    let guarded_report = scanner
+        .scan_in_memory(&[("guarded.c".to_string(), "c", guarded_c.to_string())])
+        .expect("scan guarded C file");
+    let guarded_nulls: Vec<_> = guarded_report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/null-deref")
+        .collect();
+    assert!(
+        guarded_nulls.is_empty(),
+        "MNET v3 auto-discovered assertion macro must suppress guarded null-deref findings; got {:?}",
+        guarded_nulls
+    );
+
+    // Negative control: omitting the macro guard MUST still fire `maple/null-deref`.
+    let unguarded_c = r#"
+#include <stdlib.h>
+#define custom_verify_invariant(cond) ((cond)?(void)0:(fail_trap(),abort()))
+
+void fail_trap(void) {
+    abort();
+}
+
+void worker_one(void) {
+    int *ptr = (int *)malloc(sizeof(int));
+    *ptr = 1;
+    free(ptr);
+}
+
+void worker_two(void) {
+    int *buf = (int *)malloc(sizeof(int));
+    custom_verify_invariant(buf != NULL);
+    *buf = 2;
+    free(buf);
+}
+
+void worker_three(void) {
+    int *slot = (int *)malloc(sizeof(int));
+    custom_verify_invariant(slot != NULL);
+    *slot = 3;
+    free(slot);
+}
+"#;
+
+    let unguarded_report = scanner
+        .scan_in_memory(&[("unguarded.c".to_string(), "c", unguarded_c.to_string())])
+        .expect("scan unguarded C file");
+    assert!(
+        unguarded_report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/null-deref"),
+        "omitting the assertion macro must still fire maple/null-deref; findings = {:?}",
+        unguarded_report.findings
+    );
+}
+
+#[test]
+fn mnet_v3_distributional_config_secret_vs_repo_enum_schema() {
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast, RulePack::Iac],
+        ..ScanConfig::default()
+    });
+
+    let enum_vals = [
+        "ALPHA_MODE",
+        "BETA_MODE",
+        "GAMMA_MODE",
+        "DELTA_MODE",
+        "EPSILON_MODE",
+        "ZETA_MODE",
+        "ETA_MODE",
+        "THETA_MODE",
+        "IOTA_MODE",
+        "KAPPA_MODE",
+    ];
+
+    let mut files: Vec<(String, &'static str, String)> = enum_vals
+        .iter()
+        .enumerate()
+        .map(|(idx, val)| {
+            (
+                format!("schema_{idx:02}.json"),
+                "json",
+                format!("{{\n  \"mode_id\": {idx},\n  \"token\": \"{val}\"\n}}\n"),
+            )
+        })
+        .collect();
+
+    // 10-file schema-enum repo: MNET0003 distributional config/secret model suppresses all 10 benign enum FPs.
+    let clean_report = scanner
+        .scan_in_memory(&files)
+        .expect("scan benign JSON enum schema repo");
+    let clean_cfg_secrets: Vec<_> = clean_report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "MAPLE-CFG-001")
+        .collect();
+    assert!(
+        clean_cfg_secrets.is_empty(),
+        "10 uppercase enum schema values for `token` must produce 0 MAPLE-CFG-001 findings; got {:?}",
+        clean_cfg_secrets
+    );
+
+    // Add 11th file with a genuine high-entropy secret outlier: MUST still fire MAPLE-CFG-001!
+    files.push((
+        "prod_creds.json".to_string(),
+        "json",
+        "{\n  \"token\": \"k9Xp4mQ2vR8nL5wZ7yB3cF6hJ1dT0sA\"\n}\n".to_string(),
+    ));
+    let mixed_report = scanner
+        .scan_in_memory(&files)
+        .expect("scan mixed JSON schema + real secret repo");
+    let mixed_cfg_secrets: Vec<_> = mixed_report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "MAPLE-CFG-001")
+        .collect();
+    assert_eq!(
+        mixed_cfg_secrets.len(),
+        1,
+        "11th high-entropy token file must fire exactly 1 MAPLE-CFG-001 finding; got {:?}",
+        mixed_cfg_secrets
+    );
+    assert_eq!(mixed_cfg_secrets[0].location.path, "prod_creds.json");
+}
+
+#[test]
+fn mnet_v3_internal_sink_wrapper_vs_external_http_entrypoint() {
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+
+    // 12-file repo with an internal sink wrapper `run_raw_query(sql)` called by clean internal callers.
+    let mut base_files: Vec<(String, &'static str, String)> = vec![
+        (
+            "core/query_runner.py".to_string(),
+            "python",
+            r#"def run_raw_query(sql):
+    q = "SELECT * FROM records WHERE id = '" + sql + "'"
+    cursor.execute(q)
+"#
+            .to_string(),
+        ),
+        (
+            "jobs/report_a.py".to_string(),
+            "python",
+            "from core.query_runner import run_raw_query\n\ndef job_a():\n    return run_raw_query(\"active\")\n"
+                .to_string(),
+        ),
+        (
+            "jobs/report_b.py".to_string(),
+            "python",
+            "from core.query_runner import run_raw_query\n\ndef job_b():\n    return run_raw_query(\"archived\")\n"
+                .to_string(),
+        ),
+        (
+            "jobs/report_c.py".to_string(),
+            "python",
+            "from core.query_runner import run_raw_query\n\ndef job_c():\n    return run_raw_query(\"pending\")\n"
+                .to_string(),
+        ),
+    ];
+    for i in 0..8 {
+        base_files.push((
+            format!("modules/mod_{i:02}.py"),
+            "python",
+            format!("def helper_{i:02}(val):\n    return val\n"),
+        ));
+    }
+
+    let clean_report = scanner
+        .scan_in_memory(&base_files)
+        .expect("scan 12-file internal wrapper repo");
+    let clean_sqli: Vec<_> = clean_report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/sqli")
+        .collect();
+    assert!(
+        clean_sqli.is_empty(),
+        "internal framework sink wrapper with only clean callers must suppress speculative param SQLi; got {:?}",
+        clean_sqli
+    );
+
+    // Adding an HTTP handler passing `request.GET["q"]` into `run_raw_query` MUST still fire `maple/sqli`!
+    let mut http_files = base_files;
+    http_files.push((
+        "web/search_view.py".to_string(),
+        "python",
+        r#"from core.query_runner import run_raw_query
+
+@app.get("/search")
+def search_view(request):
+    q = request.GET["q"]
+    return run_raw_query(q)
+"#
+        .to_string(),
+    ));
+
+    let http_report = scanner
+        .scan_in_memory(&http_files)
+        .expect("scan 13-file repo with HTTP entrypoint calling wrapper");
+    let http_sqli: Vec<_> = http_report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/sqli")
+        .collect();
+    assert!(
+        !http_sqli.is_empty(),
+        "HTTP handler passing request.GET[\"q\"] into run_raw_query must still fire maple/sqli; findings = {:?}",
+        http_report.findings
+    );
+    assert!(
+        http_sqli
+            .iter()
+            .any(|f| f.location.path == "web/search_view.py"),
+        "expected maple/sqli finding reported at HTTP entrypoint web/search_view.py; got {:?}",
+        http_sqli
+    );
+}

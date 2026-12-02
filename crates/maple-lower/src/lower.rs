@@ -7969,11 +7969,15 @@ fn lower_assignment_or_decl(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth
             }
             false
         }
-        "for_init" | "for_initializer" => {
+        "for_init" | "for_initializer" | "for_declarator_list" => {
             let kids: Vec<_> = node
                 .children()
                 .filter(|c| !node_text(*c).trim().is_empty())
                 .collect();
+            let mut lowered_any = false;
+            if let Some(decl_list) = child_of_kind(node, "for_declarator_list") {
+                lowered_any |= lower_assignment_or_decl(fb, decl_list, depth + 1);
+            }
             if let Some(opt_init) = child_of_kind(node, "optional_initializer") {
                 let rhs = child_of_kind(opt_init, "initializer_value")
                     .or_else(|| opt_init.children().nth(1));
@@ -7985,7 +7989,8 @@ fn lower_assignment_or_decl(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth
                     lower_assign_pair(fb, id, "=", r, span, depth);
                     return true;
                 }
-            } else if let Some(eq_pos) = kids.iter().position(|k| node_text(*k).trim() == "=")
+            } else if !lowered_any
+                && let Some(eq_pos) = kids.iter().position(|k| node_text(*k).trim() == "=")
                 && eq_pos > 0
                 && let Some(&rhs) = kids.get(eq_pos + 1)
                 && let Some(id) = find_first(kids[eq_pos - 1], is_ident_node)
@@ -7993,7 +7998,7 @@ fn lower_assignment_or_decl(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth
                 lower_assign_pair(fb, id, "=", rhs, span, depth);
                 return true;
             }
-            false
+            lowered_any
         }
         "unresolved_init_declarator" | "unresolved_array_declarator" | "array_declarator"
             if is_c_or_cpp(fb.language) =>
@@ -12174,9 +12179,12 @@ fn lower_call_expr(
         if matches!(callee_lower.as_str(), "free" | "std::free")
             && let Some(&p_var) = arg_vars.first()
         {
-            let is_deref_free = arg_texts.first().is_some_and(|t| t.trim().starts_with('*'));
-            if is_deref_free {
-                // Freeing the pointee `*a`: check/update a separate loaded slot so `a` itself stays valid!
+            let is_subobject_free = arg_texts
+                .first()
+                .is_some_and(|t| !is_simple_ident(t.trim()));
+            if is_subobject_free {
+                // Freeing a pointee `*a`, struct field `u->buf`, or element `arr[i]`:
+                // check/update a separate loaded slot so the enclosing variable stays valid!
                 let pointee = fb.alloc_tmp();
                 fb.emit(
                     MapleInst {
@@ -12185,7 +12193,7 @@ fn lower_call_expr(
                         dst: pointee,
                         src1: p_var,
                         src2: 0,
-                        imm: fnv1a_56(b"*"),
+                        imm: fnv1a_56(arg_texts[0].trim().as_bytes()),
                     },
                     span,
                 );
@@ -14609,12 +14617,38 @@ fn lower_call_expr(
     let mut arg_sanitize_mask = 0u64;
     let capped_args = arg_vars.len().min(MAPLE_MAX_PARAMS);
     for (idx, &av) in arg_vars.iter().take(capped_args).enumerate() {
+        // In C/C++, passing a struct field (`u->field`, `s.field`), array element (`arr[i]`),
+        // pointee (`*pp`), or address (`&x`) to a callee must NOT apply the callee's
+        // `param_typestate_out` (e.g. `TS_FREED` from `zfree(u->buf)`) onto the enclosing
+        // struct/array variable `u` itself. Copy into a fresh temporary so dataflow taint
+        // still propagates identically while `u` stays live.
+        let arg_slot = if is_c_or_cpp(fb.language)
+            && arg_texts
+                .get(idx)
+                .is_some_and(|t| !is_simple_ident(t.trim()))
+        {
+            let tmp = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst: tmp,
+                    src1: av,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            tmp
+        } else {
+            av
+        };
         fb.emit(
             MapleInst {
                 op: OP_ARG,
                 aux: idx as u8,
                 dst: 0,
-                src1: av,
+                src1: arg_slot,
                 src2: 0,
                 imm: 0,
             },

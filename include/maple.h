@@ -175,6 +175,21 @@ typedef struct MapleSolveCtx {
 #define MAPLE_MNET_HIDDEN_DIM  32u
 #define MAPLE_MNET_NUM_CLASSES 24u
 
+/* MNET0003 Graph + Structural API Role Model (768 -> 32 -> 28) */
+#define MAPLE_MNET_V3_INPUT_DIM               768u
+#define MAPLE_MNET_V3_NUM_CLASSES             28u
+#define MAPLE_MNET_CLS_ASSERTION_GUARD        24u
+#define MAPLE_MNET_CLS_FRAMEWORK_SINK_WRAPPER 25u
+#define MAPLE_MNET_CLS_NULLABLE_CONTRACT      26u
+#define MAPLE_MNET_CLS_NONNULL_CONTRACT       27u
+
+/* MNET0003 Distributional Config/Secret Anomaly Model (256 -> 32 -> 3) */
+#define MAPLE_MNET_CFG_INPUT_DIM              256u
+#define MAPLE_MNET_CFG_NUM_CLASSES            3u
+#define MAPLE_MNET_CFG_BENIGN_SCHEMA          0u
+#define MAPLE_MNET_CFG_HARDCODED_SECRET       1u
+#define MAPLE_MNET_CFG_PLACEHOLDER_REF        2u
+
 typedef struct MapleMnetView {
     const int8_t*  w1;          /* offset 0  */
     const int32_t* b1;          /* offset 8  */

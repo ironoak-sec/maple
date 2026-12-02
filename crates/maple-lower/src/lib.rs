@@ -8,6 +8,7 @@ pub mod charset;
 pub mod linker;
 pub mod lower;
 pub mod mnet;
+pub mod repo_context;
 
 pub use catalog::{RuleInfo, SinkSpec, all_sast_rules, rule_by_id};
 pub use charset::{
@@ -19,7 +20,15 @@ pub use lower::{
     SinkTemplate, TAINT_SENTINEL, TypeHierarchy, lower_file, lower_file_with_properties,
 };
 pub use mnet::{
-    CallFeatureInput, InferredApiRole, LoadedMnet, extract_callsite_features, infer_unseen_api,
+    CallFeatureInput, ConfigSecretFeatures, GraphContextFeatures, InferredApiRole,
+    InferredConfigRole, InferredGraphRole, LoadedMnet, extract_callsite_and_graph_features,
+    extract_callsite_features, extract_config_secret_features, infer_config_secret_logits,
+    infer_config_secret_with_model, infer_dynamic_logits, infer_graph_role_with_model,
+    infer_unseen_api, loaded_config_secret_model, loaded_v3_model, parse_mnet_dynamic_bytes,
+    shannon_entropy,
+};
+pub use repo_context::{
+    MacroGraphInfo, RepoConfigDistribution, RepoGraphContext, analyze_repo_graph_context,
 };
 
 #[cfg(test)]
@@ -3000,6 +3009,27 @@ function parseBody(req) {
             (maple_abi::MAPLE_MNET_NUM_CLASSES * maple_abi::MAPLE_MNET_HIDDEN_DIM) as usize
         );
         assert_eq!(model.b2.len(), maple_abi::MAPLE_MNET_NUM_CLASSES as usize);
+
+        let v3_model = loaded_v3_model().expect("embedded api_role_v3.mnet must parse cleanly");
+        assert_eq!(v3_model.input_dim, maple_abi::MAPLE_MNET_V3_INPUT_DIM);
+        assert_eq!(v3_model.num_classes, maple_abi::MAPLE_MNET_V3_NUM_CLASSES);
+        assert_eq!(
+            v3_model.w1.len(),
+            (maple_abi::MAPLE_MNET_V3_INPUT_DIM * maple_abi::MAPLE_MNET_HIDDEN_DIM) as usize
+        );
+        assert_eq!(
+            v3_model.w2.len(),
+            (maple_abi::MAPLE_MNET_V3_NUM_CLASSES * maple_abi::MAPLE_MNET_HIDDEN_DIM) as usize
+        );
+        assert_eq!(
+            v3_model.b2.len(),
+            maple_abi::MAPLE_MNET_V3_NUM_CLASSES as usize
+        );
+
+        let cfg_model =
+            loaded_config_secret_model().expect("embedded config_secret_v3.mnet must parse");
+        assert_eq!(cfg_model.input_dim, maple_abi::MAPLE_MNET_CFG_INPUT_DIM);
+        assert_eq!(cfg_model.num_classes, maple_abi::MAPLE_MNET_CFG_NUM_CLASSES);
 
         // Verify exact identifier splitting matches Python trainer (`HTTPServer`, `getUserById`)
         assert_eq!(
@@ -7501,5 +7531,627 @@ void process(int *a, int n) {
             "long non-constant C expression in loop must lower in milliseconds, took {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn mnet_v3_graph_buckets_exact_indices() {
+        let call = CallFeatureInput {
+            callee_name: "verify_invariant",
+            receiver_raw: "engine",
+            receiver_type: "Engine",
+            arg_count: 1,
+            lang: "c",
+            ..Default::default()
+        };
+
+        // Without repo graph context, buckets 512..768 MUST all be absent and 0..512 bit-identical.
+        let iso = extract_callsite_and_graph_features(&call, None);
+        assert_eq!(iso, extract_callsite_features(&call));
+        assert!(iso.iter().all(|&b| b < 512));
+
+        // 1. Assertion macro + null-cmp arg + tiny body + recursive + branch + loop
+        let g_assert = GraphContextFeatures {
+            in_degree: 32,
+            out_degree: 8,
+            ret_used_sites: 12,
+            null_checked_sites: 11, // 91.7% >= 0.85
+            in_condition_ratio: 0.75,
+            const_arg_ratio: 0.90,
+            tainted_arg_ratio: 0.75,
+            has_body: true,
+            is_macro_def: true,
+            body_has_noreturn_on_param_guard: true,
+            body_has_direct_sink: false,
+            body_has_external_source: false,
+            body_has_loop: true,
+            body_has_branch: true,
+            body_inst_count: 6,
+            is_recursive: true,
+            has_http_caller: false,
+            has_internal_caller: true,
+            is_method_on_class: true,
+            returns_bool_or_void: true,
+            call_has_null_cmp_arg: true,
+            clears_single_quote: true,
+            clears_double_quote: true,
+            clears_angle_brackets: true,
+            clears_shell_meta: true,
+            clears_path_sep: true,
+            clears_crlf: true,
+            clears_non_alnum: true,
+            param_to_ret_taint_preserved: true,
+            param_to_ret_sanitized: true,
+            param_typestate_out_set: true,
+            body_has_regex_or_replace: true,
+            body_has_alloc_ret: true,
+        };
+        let feats = extract_callsite_and_graph_features(&call, Some(&g_assert));
+        let has = |b: u16| feats.binary_search(&b).is_ok();
+        for &expected in &[
+            512, 514, 515, 516, 517, 518, 519, // in_degree >= 1..32
+            521, 522, 523, // out_degree >= 1..8
+            524, 525, 526, 529, 530, 531, 532, // ret_used + null_check >= 0.25..0.85
+            533, 534, 535, // in_condition >= 0.25..0.75
+            536, 537, 538, 539, // const_arg >= 0.25..0.90
+            541, 542, 543, // tainted_arg >= 0.25..0.75
+            544, 545, 546, 549, 550, 551, 554, 556, 557, 558, 559, // body CFG + macro
+            560, 561, 562, 563, 564, 565, 566, 567, 568, 569, 570, 571, // lattice
+            572, 573, 577, 580, 581, 582, 583, 584, 585, 586, // pairwise
+        ] {
+            assert!(has(expected), "missing expected graph bucket {expected}");
+        }
+        for &absent in &[
+            513, 520, 527, 528, 540, 547, 548, 552, 553, 555, 574, 575, 578, 579,
+        ] {
+            assert!(!has(absent), "unexpected graph bucket {absent} set");
+        }
+
+        // 2. Internal framework sink wrapper + zero null-checks + medium body
+        let g_wrapper = GraphContextFeatures {
+            in_degree: 4,
+            out_degree: 0,
+            ret_used_sites: 8,
+            null_checked_sites: 0,
+            const_arg_ratio: 0.80,
+            tainted_arg_ratio: 0.0,
+            has_body: true,
+            body_has_direct_sink: true,
+            body_has_external_source: false,
+            body_inst_count: 20,
+            has_http_caller: false,
+            has_internal_caller: true,
+            is_method_on_class: true,
+            ..Default::default()
+        };
+        let fw = extract_callsite_and_graph_features(&call, Some(&g_wrapper));
+        for &b in &[
+            512, 514, 515, 516, 520, 524, 525, 527, 528, 540, 547, 552, 556, 557, 574, 575, 576,
+            578, 579, 591,
+        ] {
+            assert!(
+                fw.binary_search(&b).is_ok(),
+                "missing wrapper bucket {b}; got {fw:?}"
+            );
+        }
+        assert!(fw.binary_search(&588).is_err());
+        assert!(fw.binary_search(&589).is_err());
+
+        // 3. Large HTTP-reachable sink + direct external source + dead class method (in_degree==0)
+        let g_http = GraphContextFeatures {
+            in_degree: 0,
+            has_body: true,
+            body_has_direct_sink: true,
+            body_has_external_source: true,
+            body_inst_count: 55,
+            has_http_caller: true,
+            has_internal_caller: false,
+            is_method_on_class: true,
+            ..Default::default()
+        };
+        let fh = extract_callsite_and_graph_features(&call, Some(&g_http));
+        for &b in &[513, 547, 548, 553, 555, 587, 588, 589] {
+            assert!(fh.binary_search(&b).is_ok(), "missing http bucket {b}");
+        }
+        assert!(fh.binary_search(&590).is_err());
+
+        let g_unreferenced_method = GraphContextFeatures {
+            in_degree: 0,
+            has_body: true,
+            body_has_direct_sink: true,
+            body_has_external_source: false,
+            is_method_on_class: true,
+            ..Default::default()
+        };
+        let fu = extract_callsite_and_graph_features(&call, Some(&g_unreferenced_method));
+        assert!(fu.binary_search(&590).is_ok(), "expected bucket 590");
+    }
+
+    #[test]
+    fn mnet_v3_config_secret_buckets_exact_indices() {
+        // 1. Enum keyword in high-frequency uppercase repo column
+        let enum_stats = ConfigSecretFeatures {
+            repo_key_freq: 25,
+            repo_all_upper_ratio: 0.96,
+            repo_mean_entropy: 2.3,
+            repo_std_entropy: 0.2,
+            entropy_zscore: 0.1,
+            repo_unique_ratio: 0.20,
+        };
+        let enum_feats =
+            extract_config_secret_features(&["mode"], &["schema"], "STRICT_MODE", &enum_stats);
+        let has_enum = |b: u16| enum_feats.binary_search(&b).is_ok();
+        let expected_kt = (mnet::fnv1a_32(b"kt:mode") % 128) as u16;
+        let expected_ks = (mnet::fnv1a_32(b"ks:schema") % 128) as u16;
+        assert!(has_enum(expected_kt));
+        assert!(has_enum(expected_ks));
+        for &b in &[
+            129, 130, 131, 137, 138, 139, 142, 143, 144, 145, 149, 150, 152, 154, 157, 166, 169,
+            175, 176,
+        ] {
+            assert!(has_enum(b), "missing enum bucket {b}; feats={enum_feats:?}");
+        }
+
+        // 2. High-entropy prefixed secret token outlier
+        let secret_stats = ConfigSecretFeatures {
+            repo_key_freq: 10,
+            repo_all_upper_ratio: 0.1,
+            repo_mean_entropy: 2.2,
+            repo_std_entropy: 0.4,
+            entropy_zscore: 3.8,
+            repo_unique_ratio: 0.90,
+        };
+        let tok_val = "tok_live_9aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2u";
+        let sec_feats =
+            extract_config_secret_features(&["api", "token"], &["auth"], tok_val, &secret_stats);
+        let has_sec = |b: u16| sec_feats.binary_search(&b).is_ok();
+        for &b in &[
+            129, 130, 131, 132, 133, 134, // entropy >= 4.5
+            137, 138, // freq >= 5
+            145, 146, 147, 148, 151, // zscore >= 3.5 + unique >= 0.85
+            154, 155, 156, 157, 158, 160, 161,
+            165, // mixed case+digit, token shape, prefix delim, compound key
+            169, 170, 171, 172, 173, // len >= 32
+            177, 178, 179, 181, // pairwise secret interactions
+        ] {
+            assert!(has_sec(b), "missing secret bucket {b}; feats={sec_feats:?}");
+        }
+
+        // 3. Template / env-var placeholder, PEM header, hex string, single dictionary word
+        let single_stats = ConfigSecretFeatures {
+            repo_key_freq: 1,
+            repo_unique_ratio: 1.0,
+            ..Default::default()
+        };
+        let tpl_feats = extract_config_secret_features(
+            &["api", "key"],
+            &[],
+            "${API_SECRET_KEY}",
+            &single_stats,
+        );
+        assert!(tpl_feats.binary_search(&136).is_ok());
+        assert!(tpl_feats.binary_search(&162).is_ok());
+        assert!(tpl_feats.binary_search(&178).is_err());
+
+        let pem_feats = extract_config_secret_features(
+            &["private", "key"],
+            &[],
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAn...",
+            &single_stats,
+        );
+        assert!(pem_feats.binary_search(&167).is_ok());
+        assert!(pem_feats.binary_search(&182).is_ok());
+        assert!(pem_feats.binary_search(&174).is_ok()); // len >= 48
+
+        let hex_feats = extract_config_secret_features(
+            &["signing", "key"],
+            &[],
+            "0123456789abcdef0123456789abcdef",
+            &single_stats,
+        );
+        assert!(hex_feats.binary_search(&159).is_ok());
+        assert!(hex_feats.binary_search(&183).is_ok());
+
+        let dict_feats = extract_config_secret_features(&["key"], &[], "example", &single_stats);
+        assert!(dict_feats.binary_search(&164).is_ok());
+        assert!(dict_feats.binary_search(&168).is_ok()); // len < 8
+        assert!(dict_feats.binary_search(&180).is_ok());
+    }
+
+    #[test]
+    fn repo_context_discovers_assertion_macro_orm_wrapper_and_null_contracts() {
+        // 1. C workspace with synthetic noreturn assertion macro + nullable (90%) vs nonnull (0%) callees
+        let c_src = r#"
+#include <stdlib.h>
+#define my_check(e) ((e)?(void)0:(fail_now(),abort()))
+
+void fail_now(void) {
+    abort();
+}
+
+int *find_maybe(int k) {
+    if (k > 0) return (int*)malloc(sizeof(int));
+    return NULL;
+}
+
+int *always_ready(int k) {
+    return (int*)malloc(sizeof(int));
+}
+
+int caller_checked_sites(int k) {
+    int sum = 0;
+    int *a = find_maybe(k); if (a != NULL) { sum += *a; }
+    int *b = find_maybe(k); if (b != NULL) { sum += *b; }
+    int *c = find_maybe(k); if (c != NULL) { sum += *c; }
+    int *d = find_maybe(k); if (d != NULL) { sum += *d; }
+    int *e = find_maybe(k); if (e != NULL) { sum += *e; }
+    int *f = find_maybe(k); if (f != NULL) { sum += *f; }
+    int *g = find_maybe(k); if (g != NULL) { sum += *g; }
+    int *h = find_maybe(k); if (h != NULL) { sum += *h; }
+    int *i = find_maybe(k); if (i != NULL) { sum += *i; }
+    int *j = find_maybe(k); sum += *j;
+
+    int *u0 = always_ready(k); sum += *u0;
+    int *u1 = always_ready(k); sum += *u1;
+    int *u2 = always_ready(k); sum += *u2;
+    int *u3 = always_ready(k); sum += *u3;
+    int *u4 = always_ready(k); sum += *u4;
+    int *u5 = always_ready(k); sum += *u5;
+    int *u6 = always_ready(k); sum += *u6;
+    int *u7 = always_ready(k); sum += *u7;
+
+    my_check(a != NULL);
+    my_check(b != NULL);
+    my_check(c != NULL);
+    return sum;
+}
+"#;
+        let mut c_files = vec![parse_and_lower(0, "core.c", "c", c_src)];
+        let c_linked = link_workspace(&mut c_files);
+        let c_summaries = vec![maple_abi::MapleFuncSummary::default(); c_linked.total_functions];
+        let c_ctx = analyze_repo_graph_context(&c_files, &c_linked, &c_summaries, &[c_src]);
+
+        // Verify synthetic noreturn assertion macro auto-discovery (zero hardcoded macro names!)
+        let macro_f = c_ctx
+            .features_for_macro("my_check")
+            .expect("must discover #define my_check");
+        assert!(macro_f.is_macro_def);
+        assert!(macro_f.has_body);
+        assert!(macro_f.body_has_noreturn_on_param_guard);
+        assert!(macro_f.call_has_null_cmp_arg);
+        assert_eq!(macro_f.in_degree, 3);
+        let macro_buckets = extract_callsite_and_graph_features(
+            &CallFeatureInput {
+                callee_name: "my_check",
+                lang: "c",
+                arg_count: 1,
+                ..Default::default()
+            },
+            Some(macro_f),
+        );
+        for &b in &[512, 545, 546, 559, 572, 573, 586] {
+            assert!(
+                macro_buckets.binary_search(&b).is_ok(),
+                "expected macro assertion bucket {b} in {macro_buckets:?}"
+            );
+        }
+
+        // Verify 90% null-checked callee vs 0% null-checked callee
+        let find_gid = c_files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "find_maybe")
+            .unwrap()
+            .func_id;
+        let always_gid = c_files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "always_ready")
+            .unwrap()
+            .func_id;
+        let find_f = c_ctx.features_for_func(find_gid).unwrap();
+        let always_f = c_ctx.features_for_func(always_gid).unwrap();
+        assert_eq!(find_f.ret_used_sites, 10);
+        assert_eq!(find_f.null_checked_sites, 9);
+        assert_eq!(always_f.ret_used_sites, 8);
+        assert_eq!(always_f.null_checked_sites, 0);
+
+        let find_buckets =
+            extract_callsite_and_graph_features(&CallFeatureInput::default(), Some(find_f));
+        assert!(find_buckets.binary_search(&531).is_ok()); // >= 0.70
+        assert!(find_buckets.binary_search(&532).is_ok()); // >= 0.85
+        assert!(find_buckets.binary_search(&577).is_ok()); // nullable contract interaction
+
+        let always_buckets =
+            extract_callsite_and_graph_features(&CallFeatureInput::default(), Some(always_f));
+        assert!(always_buckets.binary_search(&527).is_ok()); // == 0.0
+        assert!(always_buckets.binary_search(&528).is_ok()); // < 0.15
+        assert!(always_buckets.binary_search(&578).is_ok());
+        assert!(always_buckets.binary_search(&579).is_ok()); // nonnull contract interaction
+
+        // 2. Python internal storage/ORM sink wrapper (in_degree >= 2, !has_http_caller) vs HTTP-reachable sink + Pass 1 sanitizer charset
+        let py_src = r#"
+import html
+
+class StorageDriver:
+    def run_internal_sql(self, expr):
+        q = "SELECT * FROM items WHERE k = " + expr
+        cursor.execute(q)
+
+    def caller_alpha(self):
+        self.run_internal_sql("alpha")
+
+    def caller_beta(self):
+        self.run_internal_sql("beta")
+
+    def run_http_sql(self, expr):
+        q = "SELECT * FROM items WHERE k = " + expr
+        cursor.execute(q)
+
+    def clean_markup(self, s):
+        return html.escape(s)
+
+@app.get("/search")
+def route_search(q):
+    drv = StorageDriver()
+    drv.run_http_sql(q)
+"#;
+        let mut py_files = vec![parse_and_lower(0, "storage.py", "python", py_src)];
+        let py_linked = link_workspace(&mut py_files);
+        let mut py_summaries =
+            vec![maple_abi::MapleFuncSummary::default(); py_linked.total_functions];
+        let mut scratch = maple_runtime::SolverScratch::new();
+        for &gid in &py_linked.topo_order {
+            let (fi, li) = py_linked.func_locations[gid];
+            let f = &py_files[fi].functions[li];
+            if !f.blocks.is_empty() && f.num_vars > 0 {
+                let mut out_sum = maple_abi::MapleFuncSummary::default();
+                let _ = maple_runtime::solve_cfg_summary_only_with_masks(
+                    &f.blocks,
+                    &f.insts,
+                    f.num_vars as usize,
+                    &py_summaries,
+                    &f.charset_masks,
+                    64,
+                    &mut scratch,
+                    Some(&mut out_sum),
+                );
+                py_summaries[gid] = out_sum;
+            }
+        }
+        let py_ctx = analyze_repo_graph_context(&py_files, &py_linked, &py_summaries, &[py_src]);
+
+        let internal_gid = py_files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "run_internal_sql")
+            .unwrap()
+            .func_id;
+        let http_gid = py_files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "run_http_sql")
+            .unwrap()
+            .func_id;
+        let clean_gid = py_files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "clean_markup")
+            .unwrap()
+            .func_id;
+
+        let internal_f = py_ctx.features_for_func(internal_gid).unwrap();
+        assert!(internal_f.body_has_direct_sink);
+        assert!(internal_f.in_degree >= 2);
+        assert!(internal_f.has_internal_caller);
+        assert!(!internal_f.has_http_caller);
+        assert!(!internal_f.body_has_external_source);
+        assert!(internal_f.is_method_on_class);
+        assert_eq!(internal_f.tainted_arg_ratio, 0.0);
+        let internal_buckets =
+            extract_callsite_and_graph_features(&CallFeatureInput::default(), Some(internal_f));
+        assert!(internal_buckets.binary_search(&574).is_ok());
+        assert!(internal_buckets.binary_search(&575).is_ok());
+        assert!(internal_buckets.binary_search(&576).is_ok());
+
+        let http_f = py_ctx.features_for_func(http_gid).unwrap();
+        assert!(http_f.body_has_direct_sink);
+        assert!(http_f.has_http_caller);
+        let http_buckets =
+            extract_callsite_and_graph_features(&CallFeatureInput::default(), Some(http_f));
+        assert!(http_buckets.binary_search(&589).is_ok());
+        assert!(http_buckets.binary_search(&574).is_err());
+
+        let clean_f = py_ctx.features_for_func(clean_gid).unwrap();
+        assert!(clean_f.clears_angle_brackets);
+        assert!(clean_f.clears_single_quote);
+        assert!(clean_f.param_to_ret_sanitized);
+        let clean_buckets =
+            extract_callsite_and_graph_features(&CallFeatureInput::default(), Some(clean_f));
+        assert!(clean_buckets.binary_search(&560).is_ok());
+        assert!(clean_buckets.binary_search(&562).is_ok());
+        assert!(clean_buckets.binary_search(&568).is_ok());
+        assert!(clean_buckets.binary_search(&580).is_ok());
+    }
+
+    #[test]
+    fn repo_config_distribution_entropy_zscore_and_enum_vs_outlier() {
+        assert!((shannon_entropy("aaaa") - 0.0).abs() < 1e-9);
+        assert!((shannon_entropy("ab") - 1.0).abs() < 1e-9);
+        assert!((shannon_entropy("abcd") - 2.0).abs() < 1e-9);
+
+        let mut dist = RepoConfigDistribution::new();
+        let enum_values = ["ALPHA_ONE", "BETA_TWO", "GAMMA_MODE", "DELTA_OPT"];
+        for i in 0..20 {
+            dist.add_observation("token", enum_values[i % enum_values.len()]);
+        }
+        let outlier = "a9X2kLm8Qp4Zr7Wv1Bn5Ct6Dy3Ef0Gh";
+        dist.add_observation("token", outlier);
+
+        assert_eq!(dist.key_count("TOKEN"), 21);
+        assert_eq!(dist.total_observations(), 21);
+
+        let enum_stats = dist.stats_for("token", "ALPHA_ONE");
+        assert_eq!(enum_stats.repo_key_freq, 21);
+        assert!(enum_stats.repo_all_upper_ratio >= 0.95);
+        assert!(enum_stats.repo_unique_ratio <= 0.30);
+        assert!(enum_stats.entropy_zscore <= 0.5);
+
+        let outlier_stats = dist.stats_for("token", outlier);
+        assert!(
+            outlier_stats.entropy_zscore >= 3.5,
+            "expected >= 3.5 sigma outlier, got z={}",
+            outlier_stats.entropy_zscore
+        );
+
+        let enum_feats = extract_config_secret_features(&["token"], &[], "ALPHA_ONE", &enum_stats);
+        assert!(enum_feats.binary_search(&144).is_ok()); // all_upper >= 0.95
+        assert!(enum_feats.binary_search(&149).is_ok()); // zscore <= 0.5
+        assert!(enum_feats.binary_search(&150).is_ok()); // unique_ratio <= 0.30
+        assert!(enum_feats.binary_search(&175).is_ok()); // enum interaction
+
+        let outlier_feats =
+            extract_config_secret_features(&["token"], &[], outlier, &outlier_stats);
+        assert!(outlier_feats.binary_search(&148).is_ok()); // zscore >= 3.5
+        assert!(outlier_feats.binary_search(&158).is_ok()); // mixed case + digit
+        assert!(outlier_feats.binary_search(&177).is_ok());
+        assert!(outlier_feats.binary_search(&179).is_ok());
+    }
+
+    #[test]
+    fn mnet_v3_assembly_infer_int8_768x32x28_and_256x32x3() {
+        // 1. Synthetic MNET0003 Graph + Structural model (768 -> 32 -> 28)
+        let input_dim = maple_abi::MAPLE_MNET_V3_INPUT_DIM as usize;
+        let hidden_dim = maple_abi::MAPLE_MNET_HIDDEN_DIM as usize;
+        let num_classes = maple_abi::MAPLE_MNET_V3_NUM_CLASSES as usize;
+
+        let mut w1 = vec![0i8; input_dim * hidden_dim];
+        let b1 = [0i32; maple_abi::MAPLE_MNET_HIDDEN_DIM as usize];
+        let mut w2 = vec![0i8; num_classes * hidden_dim];
+        let b2 = vec![0i32; num_classes];
+
+        // Wire dedicated hidden units 0..4 to our 4 new graph buckets -> 4 new classes (24..28)
+        w1[572 * hidden_dim] = 100; // bucket 572 -> h[0] -> AssertionGuard (24)
+        w2[maple_abi::MNET_CLS_ASSERTION_GUARD * hidden_dim] = 50;
+
+        w1[574 * hidden_dim + 1] = 100; // bucket 574 -> h[1] -> FrameworkSinkWrapper (25)
+        w2[maple_abi::MNET_CLS_FRAMEWORK_SINK_WRAPPER * hidden_dim + 1] = 50;
+
+        w1[577 * hidden_dim + 2] = 100; // bucket 577 -> h[2] -> NullableContract (26)
+        w2[maple_abi::MNET_CLS_NULLABLE_CONTRACT * hidden_dim + 2] = 50;
+
+        w1[579 * hidden_dim + 3] = 100; // bucket 579 -> h[3] -> NonnullContract (27)
+        w2[maple_abi::MNET_CLS_NONNULL_CONTRACT * hidden_dim + 3] = 50;
+
+        let blob = mnet::serialize_mnet_v3_bytes(
+            maple_abi::MAPLE_MNET_V3_INPUT_DIM,
+            maple_abi::MAPLE_MNET_V3_NUM_CLASSES,
+            0,
+            &w1,
+            &b1,
+            &w2,
+            &b2,
+        )
+        .expect("serialize MNET0003 768->32->28");
+        let model = parse_mnet_dynamic_bytes(&blob).expect("parse MNET0003 768->32->28");
+        assert_eq!(model.input_dim, 768);
+        assert_eq!(model.num_classes, 28);
+
+        let dummy_call = CallFeatureInput {
+            callee_name: "opaque_fn",
+            lang: "c",
+            ..Default::default()
+        };
+
+        let r_assert = infer_graph_role_with_model(
+            &model,
+            &dummy_call,
+            Some(&GraphContextFeatures {
+                in_degree: 2,
+                is_macro_def: true,
+                body_has_noreturn_on_param_guard: true,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(r_assert, Some(InferredGraphRole::AssertionGuard));
+
+        let r_wrap = infer_graph_role_with_model(
+            &model,
+            &dummy_call,
+            Some(&GraphContextFeatures {
+                in_degree: 3,
+                has_internal_caller: true,
+                body_has_direct_sink: true,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(r_wrap, Some(InferredGraphRole::FrameworkSinkWrapper));
+
+        let r_null = infer_graph_role_with_model(
+            &model,
+            &dummy_call,
+            Some(&GraphContextFeatures {
+                ret_used_sites: 10,
+                null_checked_sites: 9,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(r_null, Some(InferredGraphRole::NullableContract));
+
+        let r_nonnull = infer_graph_role_with_model(
+            &model,
+            &dummy_call,
+            Some(&GraphContextFeatures {
+                ret_used_sites: 10,
+                null_checked_sites: 0,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(r_nonnull, Some(InferredGraphRole::NonnullContract));
+
+        // 2. Synthetic MNET0003 Config/Secret model (256 -> 32 -> 3)
+        let cfg_in = maple_abi::MAPLE_MNET_CFG_INPUT_DIM as usize;
+        let cfg_cls = maple_abi::MAPLE_MNET_CFG_NUM_CLASSES as usize;
+        let mut cw1 = vec![0i8; cfg_in * hidden_dim];
+        let cb1 = [0i32; maple_abi::MAPLE_MNET_HIDDEN_DIM as usize];
+        let mut cw2 = vec![0i8; cfg_cls * hidden_dim];
+        let cb2 = vec![0i32; cfg_cls];
+
+        cw1[175 * hidden_dim] = 80; // enum interaction -> BENIGN_SCHEMA (0)
+        cw2[maple_abi::MNET_CFG_BENIGN_SCHEMA * hidden_dim] = 40;
+
+        cw1[179 * hidden_dim + 1] = 80; // outlier secret interaction -> HARDCODED_SECRET (1)
+        cw2[maple_abi::MNET_CFG_HARDCODED_SECRET * hidden_dim + 1] = 40;
+
+        cw1[162 * hidden_dim + 2] = 80; // template/env marker -> PLACEHOLDER_REF (2)
+        cw2[maple_abi::MNET_CFG_PLACEHOLDER_REF * hidden_dim + 2] = 40;
+
+        let cfg_blob = mnet::serialize_mnet_v3_bytes(
+            maple_abi::MAPLE_MNET_CFG_INPUT_DIM,
+            maple_abi::MAPLE_MNET_CFG_NUM_CLASSES,
+            0,
+            &cw1,
+            &cb1,
+            &cw2,
+            &cb2,
+        )
+        .expect("serialize MNET0003 256->32->3");
+        let cfg_model = parse_mnet_dynamic_bytes(&cfg_blob).expect("parse MNET0003 256->32->3");
+        assert_eq!(cfg_model.input_dim, 256);
+        assert_eq!(cfg_model.num_classes, 3);
+
+        assert_eq!(
+            infer_config_secret_with_model(&cfg_model, &[175]),
+            Some(InferredConfigRole::BenignSchema)
+        );
+        assert_eq!(
+            infer_config_secret_with_model(&cfg_model, &[179]),
+            Some(InferredConfigRole::HardcodedSecret)
+        );
+        assert_eq!(
+            infer_config_secret_with_model(&cfg_model, &[162]),
+            Some(InferredConfigRole::PlaceholderRef)
+        );
+        let raw_cfg = infer_config_secret_logits(&cfg_model, &[179]).expect("3 logits");
+        assert_eq!(raw_cfg, [0, 3200, 0]);
     }
 }

@@ -1,18 +1,24 @@
-//! Zero-dependency assembly INT8 unseen-API micro-classifier (`MNET0002`).
+//! Zero-dependency assembly INT8 unseen-API, Graph+Structural, and Distributional
+//! Config/Secret micro-classifiers (`MNET0002` & `MNET0003`).
 //!
-//! Embeds the pre-trained 17,400-byte `api_role_v2.mnet` sparse-feature 2-layer INT8
-//! MLP (`512 -> 32 ReLU -> 24`), hashes callsite lexical/structural features bit-for-bit
-//! identically to `tools/train_mnet.py`, and executes inference via Maple's hand-written
-//! AArch64 NEON / x86_64 SSE2 `maple_runtime::infer_int8` assembly kernel.
+//! Embeds the pre-trained sparse-feature 2-layer INT8 MLP weights, extracts feature
+//! buckets bit-for-bit identically to the offline trainer, and executes inference
+//! via Maple's hand-written AArch64 NEON / x86_64 SSE2 `maple_runtime::infer_int8`
+//! assembly kernel.
 
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use maple_abi::{
     ALL_INJECTION_HAZ, HAZ_CMDI, HAZ_CODEI, HAZ_DESER, HAZ_HEADER, HAZ_LDAPI, HAZ_PATH,
-    HAZ_REDIRECT, HAZ_SQLI, HAZ_SSRF, HAZ_XPATHI, HAZ_XSS, HAZ_XXE, MAPLE_MNET_HIDDEN_DIM,
-    MAPLE_MNET_INPUT_DIM, MAPLE_MNET_MAGIC, MAPLE_MNET_NUM_CLASSES, MNET_CLS_GUARD_PRED,
-    MNET_CLS_NONE, MNET_CLS_PROPAGATOR, MNET_CLS_SAFE_DESER_XML, MNET_CLS_SAN_HTML,
-    MNET_CLS_SAN_PATH, MNET_CLS_SAN_SHELL, MNET_CLS_SAN_SQL, MNET_CLS_SAN_STRICT, MNET_CLS_SAN_URL,
+    HAZ_REDIRECT, HAZ_SQLI, HAZ_SSRF, HAZ_XPATHI, HAZ_XSS, HAZ_XXE, MAPLE_MNET_CFG_INPUT_DIM,
+    MAPLE_MNET_CFG_NUM_CLASSES, MAPLE_MNET_HIDDEN_DIM, MAPLE_MNET_INPUT_DIM, MAPLE_MNET_MAGIC,
+    MAPLE_MNET_NUM_CLASSES, MAPLE_MNET_V3_INPUT_DIM, MAPLE_MNET_V3_MAGIC,
+    MAPLE_MNET_V3_NUM_CLASSES, MNET_CFG_BENIGN_SCHEMA, MNET_CFG_HARDCODED_SECRET,
+    MNET_CFG_PLACEHOLDER_REF, MNET_CLS_ASSERTION_GUARD, MNET_CLS_FRAMEWORK_SINK_WRAPPER,
+    MNET_CLS_GUARD_PRED, MNET_CLS_NONE, MNET_CLS_NONNULL_CONTRACT, MNET_CLS_NULLABLE_CONTRACT,
+    MNET_CLS_PROPAGATOR, MNET_CLS_SAFE_DESER_XML, MNET_CLS_SAN_HTML, MNET_CLS_SAN_PATH,
+    MNET_CLS_SAN_SHELL, MNET_CLS_SAN_SQL, MNET_CLS_SAN_STRICT, MNET_CLS_SAN_URL,
     MNET_CLS_SINK_CMDI, MNET_CLS_SINK_CODEI, MNET_CLS_SINK_DESER, MNET_CLS_SINK_HEADER_LOG,
     MNET_CLS_SINK_LDAPI, MNET_CLS_SINK_PATH, MNET_CLS_SINK_REDIRECT, MNET_CLS_SINK_SQLI,
     MNET_CLS_SINK_SSRF, MNET_CLS_SINK_XPATHI, MNET_CLS_SINK_XSS, MNET_CLS_SINK_XXE,
@@ -20,19 +26,20 @@ use maple_abi::{
 };
 
 const EMBEDDED_MNET_BYTES: &[u8] = include_bytes!("../models/api_role_v2.mnet");
+const EMBEDDED_MNET_V3_BYTES: &[u8] = include_bytes!("../models/api_role_v3.mnet");
+const EMBEDDED_CFG_MNET_BYTES: &[u8] = include_bytes!("../models/config_secret_v3.mnet");
 
-const EXPECTED_MNET_LEN: usize = 24
-    + (MAPLE_MNET_INPUT_DIM as usize) * (MAPLE_MNET_HIDDEN_DIM as usize)
-    + (MAPLE_MNET_HIDDEN_DIM as usize) * 4
-    + (MAPLE_MNET_NUM_CLASSES as usize) * (MAPLE_MNET_HIDDEN_DIM as usize)
-    + (MAPLE_MNET_NUM_CLASSES as usize) * 4;
+/// Maximum output classes supported by `maple_infer_int8` assembly kernel.
+pub const MNET_MAX_CLASSES: u32 = 64;
 
-const _: () = assert!(EXPECTED_MNET_LEN == 17_400);
+/// Number of hashed lexical buckets in the Config/Secret distributional model (`0..128`).
+const MNET_CFG_HASH_BUCKETS: u32 = 128;
 
-/// High-precision logit floor required for protective (`SAN_*`, `GUARD_PRED`, `SAFE_DESER_XML`)
-/// and `PROPAGATOR` classifications.
+/// High-precision logit floor required for protective (`SAN_*`, `GUARD_PRED`, `SAFE_DESER_XML`),
+/// `PROPAGATOR`, and MNET0003 repo-invariant graph classifications.
 pub const MNET_MIN_LOGIT: i32 = 1800;
-/// High-precision margin (`top1 - top2`) required for protective and `PROPAGATOR` classifications.
+/// High-precision margin (`top1 - top2`) required for protective, `PROPAGATOR`, and repo-invariant
+/// graph classifications.
 pub const MNET_MIN_MARGIN: i32 = 1000;
 /// Strict logit floor required for speculative `SOURCE_*` and `SINK_*` classifications.
 pub const MNET_SINK_SOURCE_MIN_LOGIT: i32 = 2400;
@@ -42,19 +49,23 @@ pub const MNET_SINK_SOURCE_MIN_MARGIN: i32 = 1400;
 pub const MNET_HEADER_LOG_MIN_LOGIT: i32 = 3000;
 /// Stricter margin for `MNET_CLS_SINK_HEADER_LOG`.
 pub const MNET_HEADER_LOG_MIN_MARGIN: i32 = 1800;
+/// Minimum top-1 vs top-2 margin required for 3-class distributional config/secret classification.
+pub const MNET_CFG_MIN_MARGIN: i32 = 400;
 
-/// Parsed read-only `MNET0002` INT8 weights ready for `maple_runtime::infer_int8`.
+/// Parsed read-only `MNET0002` or `MNET0003` INT8 weights ready for `maple_runtime::infer_int8`.
 #[derive(Clone, Debug)]
 pub struct LoadedMnet {
     pub w1: Vec<i8>,
     pub b1: [i32; MAPLE_MNET_HIDDEN_DIM as usize],
     pub w2: Vec<i8>,
-    pub b2: [i32; MAPLE_MNET_NUM_CLASSES as usize],
+    pub b2: Vec<i32>,
     pub input_dim: u32,
+    pub hidden_dim: u32,
+    pub num_classes: u32,
     pub shift1: u32,
 }
 
-/// Lexical and structural features describing an unseen external callsite.
+/// Lexical and structural features describing an external or workspace callsite (`0..512`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CallFeatureInput<'a> {
     pub callee_name: &'a str,
@@ -70,7 +81,57 @@ pub struct CallFeatureInput<'a> {
     pub has_out_ref: bool,
 }
 
-/// High-confidence API security role inferred by the embedded assembly INT8 model.
+/// Whole-repository graph, CFG, belief-ratio, and Pass 1 lattice semantics (`512..768`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GraphContextFeatures {
+    pub in_degree: u32,
+    pub out_degree: u32,
+    pub ret_used_sites: u32,
+    pub null_checked_sites: u32,
+    pub in_condition_ratio: f32,
+    pub const_arg_ratio: f32,
+    pub tainted_arg_ratio: f32,
+    pub has_body: bool,
+    pub is_macro_def: bool,
+    pub body_has_noreturn_on_param_guard: bool,
+    pub body_has_direct_sink: bool,
+    pub body_has_external_source: bool,
+    pub body_has_loop: bool,
+    pub body_has_branch: bool,
+    pub body_inst_count: u32,
+    pub is_recursive: bool,
+    pub has_http_caller: bool,
+    pub has_internal_caller: bool,
+    pub is_method_on_class: bool,
+    pub returns_bool_or_void: bool,
+    pub call_has_null_cmp_arg: bool,
+    // Pass 1 Assembly Lattice & Charset Semantics
+    pub clears_single_quote: bool,
+    pub clears_double_quote: bool,
+    pub clears_angle_brackets: bool,
+    pub clears_shell_meta: bool,
+    pub clears_path_sep: bool,
+    pub clears_crlf: bool,
+    pub clears_non_alnum: bool,
+    pub param_to_ret_taint_preserved: bool,
+    pub param_to_ret_sanitized: bool,
+    pub param_typestate_out_set: bool,
+    pub body_has_regex_or_replace: bool,
+    pub body_has_alloc_ret: bool,
+}
+
+/// Whole-repository distributional statistics for a configuration key-value pair (`128..256`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ConfigSecretFeatures {
+    pub repo_key_freq: u32,
+    pub repo_all_upper_ratio: f64,
+    pub repo_mean_entropy: f64,
+    pub repo_std_entropy: f64,
+    pub entropy_zscore: f64,
+    pub repo_unique_ratio: f64,
+}
+
+/// High-confidence API security role inferred by the embedded assembly INT8 model (`0..24`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InferredApiRole {
     SourceHttp,
@@ -89,11 +150,33 @@ pub enum InferredApiRole {
     SafeDeserXml,
 }
 
-static LOADED_MODEL: OnceLock<Option<LoadedMnet>> = OnceLock::new();
+/// High-confidence Graph + Structural API/repo-invariant role inferred by MNET0003 (`0..28`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InferredGraphRole {
+    Api(InferredApiRole),
+    AssertionGuard,
+    FrameworkSinkWrapper,
+    NullableContract,
+    NonnullContract,
+}
 
-/// Parses an exact 17,400-byte `MNET0002` binary image using 100% safe Rust.
-pub fn parse_mnet_bytes(blob: &[u8]) -> Option<LoadedMnet> {
-    if blob.len() != EXPECTED_MNET_LEN || blob.get(..8) != Some(&MAPLE_MNET_MAGIC[..]) {
+/// Distributional configuration / hardcoded secret role inferred by MNET0003 (`0..3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InferredConfigRole {
+    BenignSchema,
+    HardcodedSecret,
+    PlaceholderRef,
+}
+
+static LOADED_MODEL: OnceLock<Option<LoadedMnet>> = OnceLock::new();
+static LOADED_V3_MODEL: OnceLock<Option<LoadedMnet>> = OnceLock::new();
+static LOADED_CFG_MODEL: OnceLock<Option<LoadedMnet>> = OnceLock::new();
+
+/// Parses either an `MNET0002` or `MNET0003` binary image with any valid
+/// `input_dim >= 1`, `hidden_dim == 32`, `num_classes in 1..=64`, and `shift1 in 0..=31`.
+pub fn parse_mnet_dynamic_bytes(blob: &[u8]) -> Option<LoadedMnet> {
+    let magic = blob.get(..8)?;
+    if magic != MAPLE_MNET_MAGIC && magic != MAPLE_MNET_V3_MAGIC {
         return None;
     }
 
@@ -111,20 +194,30 @@ pub fn parse_mnet_bytes(blob: &[u8]) -> Option<LoadedMnet> {
     let num_classes = read_u32(16)?;
     let shift1 = read_u32(20)?;
 
-    if input_dim != MAPLE_MNET_INPUT_DIM
+    if input_dim == 0
         || hidden_dim != MAPLE_MNET_HIDDEN_DIM
-        || num_classes != MAPLE_MNET_NUM_CLASSES
+        || num_classes == 0
+        || num_classes > MNET_MAX_CLASSES
         || shift1 > 31
     {
         return None;
     }
 
-    let w1_len = (input_dim as usize) * (hidden_dim as usize);
-    let w1_start = 24;
-    let b1_start = w1_start + w1_len;
-    let w2_len = (num_classes as usize) * (hidden_dim as usize);
-    let w2_start = b1_start + (hidden_dim as usize) * 4;
-    let b2_start = w2_start + w2_len;
+    let hidden_usize = hidden_dim as usize;
+    let w1_len = (input_dim as usize).checked_mul(hidden_usize)?;
+    let b1_bytes = hidden_usize.checked_mul(4)?;
+    let w2_len = (num_classes as usize).checked_mul(hidden_usize)?;
+    let b2_bytes = (num_classes as usize).checked_mul(4)?;
+
+    let w1_start = 24usize;
+    let b1_start = w1_start.checked_add(w1_len)?;
+    let w2_start = b1_start.checked_add(b1_bytes)?;
+    let b2_start = w2_start.checked_add(w2_len)?;
+    let expected_len = b2_start.checked_add(b2_bytes)?;
+
+    if blob.len() != expected_len {
+        return None;
+    }
 
     let w1: Vec<i8> = blob
         .get(w1_start..b1_start)?
@@ -143,9 +236,9 @@ pub fn parse_mnet_bytes(blob: &[u8]) -> Option<LoadedMnet> {
         .map(|&b| b as i8)
         .collect();
 
-    let mut b2 = [0i32; MAPLE_MNET_NUM_CLASSES as usize];
-    for (i, slot) in b2.iter_mut().enumerate() {
-        *slot = read_i32(b2_start + i * 4)?;
+    let mut b2 = Vec::with_capacity(num_classes as usize);
+    for i in 0..(num_classes as usize) {
+        b2.push(read_i32(b2_start + i * 4)?);
     }
 
     Some(LoadedMnet {
@@ -154,18 +247,79 @@ pub fn parse_mnet_bytes(blob: &[u8]) -> Option<LoadedMnet> {
         w2,
         b2,
         input_dim,
+        hidden_dim,
+        num_classes,
         shift1,
     })
 }
 
-/// Returns the lazily parsed singleton embedded `api_role_v2.mnet` model.
-pub fn loaded_model() -> Option<&'static LoadedMnet> {
-    LOADED_MODEL
-        .get_or_init(|| parse_mnet_bytes(EMBEDDED_MNET_BYTES))
+/// Parses an `MNET0002` or `MNET0003` binary image using 100% safe Rust.
+pub fn parse_mnet_bytes(blob: &[u8]) -> Option<LoadedMnet> {
+    parse_mnet_dynamic_bytes(blob)
+}
+
+/// Serializes quantized INT8 MLP weights into the canonical `MNET0003` 24-byte header format.
+pub fn serialize_mnet_v3_bytes(
+    input_dim: u32,
+    num_classes: u32,
+    shift1: u32,
+    w1: &[i8],
+    b1: &[i32; MAPLE_MNET_HIDDEN_DIM as usize],
+    w2: &[i8],
+    b2: &[i32],
+) -> Option<Vec<u8>> {
+    let hidden = MAPLE_MNET_HIDDEN_DIM as usize;
+    if input_dim == 0
+        || num_classes == 0
+        || num_classes > MNET_MAX_CLASSES
+        || shift1 > 31
+        || w1.len() != (input_dim as usize).checked_mul(hidden)?
+        || w2.len() != (num_classes as usize).checked_mul(hidden)?
+        || b2.len() != num_classes as usize
+    {
+        return None;
+    }
+
+    let total_len = 24 + w1.len() + hidden * 4 + w2.len() + b2.len() * 4;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&MAPLE_MNET_V3_MAGIC);
+    out.extend_from_slice(&input_dim.to_le_bytes());
+    out.extend_from_slice(&MAPLE_MNET_HIDDEN_DIM.to_le_bytes());
+    out.extend_from_slice(&num_classes.to_le_bytes());
+    out.extend_from_slice(&shift1.to_le_bytes());
+    out.extend(w1.iter().map(|&v| v as u8));
+    for &v in b1 {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend(w2.iter().map(|&v| v as u8));
+    for &v in b2 {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    Some(out)
+}
+
+/// Returns the lazily parsed singleton embedded `MNET0003` Graph + Structural API role model (`768 -> 32 -> 28`).
+pub fn loaded_v3_model() -> Option<&'static LoadedMnet> {
+    LOADED_V3_MODEL
+        .get_or_init(|| parse_mnet_dynamic_bytes(EMBEDDED_MNET_V3_BYTES))
         .as_ref()
 }
 
-/// Deterministic 32-bit FNV-1a hash (bit-exact with `tools/train_mnet.py`).
+/// Returns the lazily parsed singleton embedded `MNET0003` Distributional Config/Secret model (`256 -> 32 -> 3`).
+pub fn loaded_config_secret_model() -> Option<&'static LoadedMnet> {
+    LOADED_CFG_MODEL
+        .get_or_init(|| parse_mnet_dynamic_bytes(EMBEDDED_CFG_MNET_BYTES))
+        .as_ref()
+}
+
+/// Returns the lazily parsed singleton embedded `MNET0002` isolated API role model (`512 -> 32 -> 24`).
+pub fn loaded_model() -> Option<&'static LoadedMnet> {
+    LOADED_MODEL
+        .get_or_init(|| parse_mnet_dynamic_bytes(EMBEDDED_MNET_BYTES))
+        .as_ref()
+}
+
+/// Deterministic 32-bit FNV-1a hash (bit-exact with offline Python trainer).
 #[inline]
 pub fn fnv1a_32(data: &[u8]) -> u32 {
     let mut h: u32 = 0x811C_9DC5;
@@ -175,9 +329,9 @@ pub fn fnv1a_32(data: &[u8]) -> u32 {
     h
 }
 
-/// Hashes `"{tag}:{val}"` into `0..MAPLE_MNET_INPUT_DIM` (bit-exact with `tools/train_mnet.py`).
+/// Hashes `"{tag}:{val}"` modulo `modulo` using 32-bit FNV-1a.
 #[inline]
-pub fn feat_bucket(tag: &str, val: &str) -> u16 {
+pub fn feat_bucket_mod(tag: &str, val: &str, modulo: u32) -> u16 {
     let mut h: u32 = 0x811C_9DC5;
     for &b in tag.as_bytes() {
         h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
@@ -186,13 +340,19 @@ pub fn feat_bucket(tag: &str, val: &str) -> u16 {
     for &b in val.as_bytes() {
         h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
     }
-    (h % MAPLE_MNET_INPUT_DIM) as u16
+    (h % modulo) as u16
+}
+
+/// Hashes `"{tag}:{val}"` into `0..MAPLE_MNET_INPUT_DIM` (`0..512`).
+#[inline]
+pub fn feat_bucket(tag: &str, val: &str) -> u16 {
+    feat_bucket_mod(tag, val, MAPLE_MNET_INPUT_DIM)
 }
 
 /// Splits an identifier/expression on non-alphanumeric separators AND camelCase / acronym
 /// transitions, lowercases all tokens, and keeps tokens of length `>= 2`.
 ///
-/// Bit-exact mirror of `split_ident` in `tools/train_mnet.py`:
+/// Examples:
 /// - `"getUserById"` -> `["get", "user", "by", "id"]`
 /// - `"HTTPServer"` -> `["http", "server"]`
 pub fn split_ident(s: &str) -> Vec<String> {
@@ -239,10 +399,7 @@ pub fn split_ident(s: &str) -> Vec<String> {
     tokens
 }
 
-/// Extracts sorted, deduplicated sparse feature bucket indices (`0..512`) for a callsite,
-/// matching `tools/train_mnet.py`'s `extract_features` bit-for-bit.
-pub fn extract_callsite_features(ctx: &CallFeatureInput<'_>) -> Vec<u16> {
-    let mut seen = [false; MAPLE_MNET_INPUT_DIM as usize];
+fn mark_callsite_lexical_buckets(ctx: &CallFeatureInput<'_>, seen: &mut [bool]) {
     let mut mark = |b: u16| {
         if (b as usize) < seen.len() {
             seen[b as usize] = true;
@@ -300,6 +457,12 @@ pub fn extract_callsite_features(ctx: &CallFeatureInput<'_>) -> Vec<u16> {
     if ctx.has_out_ref {
         mark(feat_bucket("st", "outref"));
     }
+}
+
+/// Extracts sorted, deduplicated sparse feature bucket indices (`0..512`) for a callsite.
+pub fn extract_callsite_features(ctx: &CallFeatureInput<'_>) -> Vec<u16> {
+    let mut seen = [false; MAPLE_MNET_INPUT_DIM as usize];
+    mark_callsite_lexical_buckets(ctx, &mut seen);
 
     let mut out = Vec::with_capacity(32);
     for (idx, &present) in seen.iter().enumerate() {
@@ -310,89 +473,538 @@ pub fn extract_callsite_features(ctx: &CallFeatureInput<'_>) -> Vec<u16> {
     out
 }
 
+/// Extracts sorted, deduplicated sparse feature bucket indices (`0..768`) combining
+/// callsite lexical features (`0..512`) and dedicated zero-collision Pass 1.5 Graph +
+/// Structural + Lattice features (`512..768`) per the canonical `MNET0003` specification.
+pub fn extract_callsite_and_graph_features(
+    call: &CallFeatureInput<'_>,
+    graph: Option<&GraphContextFeatures>,
+) -> Vec<u16> {
+    let mut seen = [false; MAPLE_MNET_V3_INPUT_DIM as usize];
+    mark_callsite_lexical_buckets(call, &mut seen[..MAPLE_MNET_INPUT_DIM as usize]);
+
+    if let Some(g) = graph {
+        let mut set = |idx: usize, cond: bool| {
+            if cond && idx < seen.len() {
+                seen[idx] = true;
+            }
+        };
+
+        let null_check_ratio = if g.ret_used_sites > 0 {
+            f64::from(g.null_checked_sites) / f64::from(g.ret_used_sites)
+        } else {
+            0.0
+        };
+
+        // 512: has_repo_graph_context
+        set(512, true);
+
+        // In-degree thermometer (513..520)
+        set(513, g.in_degree == 0);
+        set(514, g.in_degree >= 1);
+        set(515, g.in_degree >= 2);
+        set(516, g.in_degree >= 4);
+        set(517, g.in_degree >= 8);
+        set(518, g.in_degree >= 16);
+        set(519, g.in_degree >= 32);
+
+        // Out-degree thermometer (520..524)
+        set(520, g.out_degree == 0);
+        set(521, g.out_degree >= 1);
+        set(522, g.out_degree >= 3);
+        set(523, g.out_degree >= 8);
+
+        // Caller null-check belief ratio (524..533)
+        set(524, g.ret_used_sites >= 3);
+        set(525, g.ret_used_sites >= 6);
+        set(526, g.ret_used_sites >= 12);
+        set(527, g.ret_used_sites >= 3 && null_check_ratio == 0.0);
+        set(528, g.ret_used_sites >= 3 && null_check_ratio < 0.15);
+        set(529, g.ret_used_sites >= 3 && null_check_ratio >= 0.25);
+        set(530, g.ret_used_sites >= 3 && null_check_ratio >= 0.50);
+        set(531, g.ret_used_sites >= 3 && null_check_ratio >= 0.70);
+        set(532, g.ret_used_sites >= 3 && null_check_ratio >= 0.85);
+
+        // Call-site context ratios (533..544)
+        set(533, g.in_condition_ratio >= 0.25);
+        set(534, g.in_condition_ratio >= 0.50);
+        set(535, g.in_condition_ratio >= 0.75);
+        set(536, g.const_arg_ratio >= 0.25);
+        set(537, g.const_arg_ratio >= 0.50);
+        set(538, g.const_arg_ratio >= 0.75);
+        set(539, g.const_arg_ratio >= 0.90);
+        set(540, g.in_degree >= 2 && g.tainted_arg_ratio == 0.0);
+        set(541, g.tainted_arg_ratio >= 0.25);
+        set(542, g.tainted_arg_ratio >= 0.50);
+        set(543, g.tainted_arg_ratio >= 0.75);
+
+        // Body CFG & Macro Structural Semantics (544..560)
+        set(544, g.has_body);
+        set(545, g.is_macro_def);
+        set(546, g.body_has_noreturn_on_param_guard);
+        set(547, g.body_has_direct_sink);
+        set(548, g.body_has_external_source);
+        set(549, g.body_has_loop);
+        set(550, g.body_has_branch);
+        set(551, g.has_body && g.body_inst_count <= 8);
+        set(552, g.has_body && (9..=40).contains(&g.body_inst_count));
+        set(553, g.has_body && g.body_inst_count > 40);
+        set(554, g.is_recursive);
+        set(555, g.has_http_caller);
+        set(556, g.has_internal_caller);
+        set(557, g.is_method_on_class);
+        set(558, g.returns_bool_or_void);
+        set(559, g.call_has_null_cmp_arg);
+
+        // Pass 1 Assembly Lattice & Charset Semantics (560..572)
+        set(560, g.clears_single_quote);
+        set(561, g.clears_double_quote);
+        set(562, g.clears_angle_brackets);
+        set(563, g.clears_shell_meta);
+        set(564, g.clears_path_sep);
+        set(565, g.clears_crlf);
+        set(566, g.clears_non_alnum);
+        set(567, g.param_to_ret_taint_preserved);
+        set(568, g.param_to_ret_sanitized);
+        set(569, g.param_typestate_out_set);
+        set(570, g.body_has_regex_or_replace);
+        set(571, g.body_has_alloc_ret);
+
+        // High-Signal Pairwise Interaction Buckets (572..592)
+        set(
+            572,
+            g.body_has_noreturn_on_param_guard && (g.in_degree >= 1 || g.is_macro_def),
+        );
+        set(
+            573,
+            g.body_has_noreturn_on_param_guard && g.call_has_null_cmp_arg,
+        );
+        set(
+            574,
+            g.body_has_direct_sink
+                && g.has_internal_caller
+                && !g.has_http_caller
+                && !g.body_has_external_source,
+        );
+        set(
+            575,
+            g.body_has_direct_sink
+                && g.in_degree >= 2
+                && !g.has_http_caller
+                && !g.body_has_external_source,
+        );
+        set(
+            576,
+            g.body_has_direct_sink
+                && g.is_method_on_class
+                && !g.body_has_external_source
+                && g.tainted_arg_ratio == 0.0,
+        );
+        set(577, g.ret_used_sites >= 4 && null_check_ratio >= 0.70);
+        set(578, g.ret_used_sites >= 4 && null_check_ratio < 0.15);
+        set(579, g.ret_used_sites >= 8 && null_check_ratio == 0.0);
+        set(
+            580,
+            g.clears_angle_brackets && !g.body_has_direct_sink && g.param_to_ret_sanitized,
+        );
+        set(
+            581,
+            g.clears_single_quote && !g.body_has_direct_sink && g.param_to_ret_sanitized,
+        );
+        set(
+            582,
+            g.clears_shell_meta && !g.body_has_direct_sink && g.param_to_ret_sanitized,
+        );
+        set(
+            583,
+            g.clears_path_sep && !g.body_has_direct_sink && g.param_to_ret_sanitized,
+        );
+        set(584, g.clears_non_alnum && !g.body_has_direct_sink);
+        set(
+            585,
+            g.in_condition_ratio >= 0.50 && g.returns_bool_or_void && !g.body_has_direct_sink,
+        );
+        set(
+            586,
+            g.is_macro_def && g.call_has_null_cmp_arg && g.in_degree >= 2,
+        );
+        set(587, g.body_has_external_source && !g.has_internal_caller);
+        set(588, g.body_has_direct_sink && g.body_has_external_source);
+        set(589, g.body_has_direct_sink && g.has_http_caller);
+        set(
+            590,
+            g.in_degree == 0
+                && g.body_has_direct_sink
+                && !g.body_has_external_source
+                && g.is_method_on_class,
+        );
+        set(
+            591,
+            g.const_arg_ratio >= 0.75 && g.body_has_direct_sink && !g.body_has_external_source,
+        );
+    }
+
+    let mut out = Vec::with_capacity(48);
+    for (idx, &present) in seen.iter().enumerate() {
+        if present {
+            out.push(idx as u16);
+        }
+    }
+    out
+}
+
+/// Computes exact Shannon entropy in bits per character for `s`.
+pub fn shannon_entropy(s: &str) -> f64 {
+    let mut ascii_counts = [0u32; 128];
+    let mut non_ascii: HashMap<char, u32> = HashMap::new();
+    let mut total = 0usize;
+
+    for ch in s.chars() {
+        total += 1;
+        let code = ch as u32;
+        if code < 128 {
+            ascii_counts[code as usize] += 1;
+        } else {
+            *non_ascii.entry(ch).or_insert(0) += 1;
+        }
+    }
+    if total == 0 {
+        return 0.0;
+    }
+
+    let total_f = total as f64;
+    let mut entropy = 0.0f64;
+    for &c in &ascii_counts {
+        if c > 0 {
+            let p = f64::from(c) / total_f;
+            entropy -= p * p.log2();
+        }
+    }
+    for &c in non_ascii.values() {
+        if c > 0 {
+            let p = f64::from(c) / total_f;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy
+}
+
+fn has_prefix_delim_high_entropy(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let len = bytes.len();
+    if len < 19 || value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let max_pos = len.saturating_sub(17).min(12);
+    for pos in 2..=max_pos {
+        if !matches!(bytes[pos], b'_' | b'-' | b':') {
+            continue;
+        }
+        let prefix = &bytes[..pos];
+        if !prefix[0].is_ascii_alphabetic()
+            || !prefix
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            continue;
+        }
+        let suffix = &value[pos + 1..];
+        if suffix.len() < 16 {
+            continue;
+        }
+        let s_bytes = suffix.as_bytes();
+        let s_all_upper = s_bytes.iter().all(|b| b.is_ascii_uppercase() || *b == b'_');
+        let s_all_lower = s_bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || *b == b'_' || *b == b'-');
+        if !s_all_upper && !s_all_lower && shannon_entropy(suffix) >= 3.3 {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_template_or_env_marker(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.contains("${") || trimmed.contains("{{") || trimmed.contains("%s") {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'$' && bytes[1].is_ascii_alphabetic() {
+        return true;
+    }
+    if bytes.len() >= 3 && bytes[0] == b'<' && bytes[bytes.len() - 1] == b'>' {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("env:")
+        || lower.starts_with("vault:")
+        || lower.starts_with("arn:")
+        || lower.starts_with("ssm:")
+}
+
+/// Extracts sorted, deduplicated sparse feature bucket indices (`0..256`) for the
+/// `MNET0003` Distributional Config/Secret Anomaly Model (`256 -> 32 -> 3`).
+pub fn extract_config_secret_features(
+    key_tokens: &[&str],
+    section_tokens: &[&str],
+    value: &str,
+    stats: &ConfigSecretFeatures,
+) -> Vec<u16> {
+    let mut seen = [false; MAPLE_MNET_CFG_INPUT_DIM as usize];
+    let mut set = |idx: usize, cond: bool| {
+        if cond && idx < seen.len() {
+            seen[idx] = true;
+        }
+    };
+
+    // Buckets 0..128: hashed key & section tokens
+    for &tok in key_tokens {
+        let lower = tok.trim().to_ascii_lowercase();
+        if !lower.is_empty() {
+            let b = feat_bucket_mod("kt", &lower, MNET_CFG_HASH_BUCKETS) as usize;
+            set(b, true);
+        }
+    }
+    for &tok in section_tokens {
+        let lower = tok.trim().to_ascii_lowercase();
+        if !lower.is_empty() {
+            let b = feat_bucket_mod("ks", &lower, MNET_CFG_HASH_BUCKETS) as usize;
+            set(b, true);
+        }
+    }
+
+    let entropy = shannon_entropy(value);
+    let bytes = value.as_bytes();
+    let len = value.len();
+
+    // Value Shannon entropy (bits/char, 128..136)
+    set(128, entropy < 1.8);
+    set(129, entropy >= 2.0);
+    set(130, entropy >= 2.5);
+    set(131, entropy >= 3.0);
+    set(132, entropy >= 3.5);
+    set(133, entropy >= 4.0);
+    set(134, entropy >= 4.5);
+    set(135, entropy >= 5.0);
+
+    // Repo key-name frequency (136..142)
+    set(136, stats.repo_key_freq == 1);
+    set(137, stats.repo_key_freq >= 2);
+    set(138, stats.repo_key_freq >= 5);
+    set(139, stats.repo_key_freq >= 15);
+    set(140, stats.repo_key_freq >= 50);
+    set(141, stats.repo_key_freq >= 100);
+
+    // Repo distribution & z-score (142..152)
+    set(
+        142,
+        stats.repo_key_freq >= 5 && stats.repo_all_upper_ratio >= 0.50,
+    );
+    set(
+        143,
+        stats.repo_key_freq >= 5 && stats.repo_all_upper_ratio >= 0.80,
+    );
+    set(
+        144,
+        stats.repo_key_freq >= 5 && stats.repo_all_upper_ratio >= 0.95,
+    );
+    set(
+        145,
+        stats.repo_key_freq >= 5 && stats.repo_mean_entropy < 3.4,
+    );
+    set(146, stats.repo_key_freq >= 5 && stats.entropy_zscore >= 1.5);
+    set(147, stats.repo_key_freq >= 5 && stats.entropy_zscore >= 2.5);
+    set(148, stats.repo_key_freq >= 5 && stats.entropy_zscore >= 3.5);
+    set(149, stats.repo_key_freq >= 5 && stats.entropy_zscore <= 0.5);
+    set(
+        150,
+        stats.repo_key_freq >= 1 && stats.repo_unique_ratio <= 0.30,
+    );
+    set(
+        151,
+        stats.repo_key_freq >= 1 && stats.repo_unique_ratio >= 0.85,
+    );
+
+    // Value lexical/character-class structure (152..168)
+    let has_upper = bytes.iter().any(|b| b.is_ascii_uppercase());
+    let has_lower = bytes.iter().any(|b| b.is_ascii_lowercase());
+    let has_digit = bytes.iter().any(|b| b.is_ascii_digit());
+    let has_symbol = bytes
+        .iter()
+        .any(|b| !b.is_ascii_alphanumeric() && !b.is_ascii_whitespace());
+    let is_all_upper_alpha_or_underscore = !value.is_empty()
+        && has_upper
+        && bytes.iter().all(|b| b.is_ascii_uppercase() || *b == b'_');
+    let is_all_lower_alpha_or_underscore = !value.is_empty()
+        && has_lower
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || *b == b'_' || *b == b'-');
+    let has_mixed_case_and_digit = has_upper && has_lower && has_digit;
+    let is_hex_string_ge16 = len >= 16 && bytes.iter().all(|b| b.is_ascii_hexdigit());
+    let char_classes =
+        u8::from(has_upper) + u8::from(has_lower) + u8::from(has_digit) + u8::from(has_symbol);
+    let is_base64_or_token_shape = len >= 20
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'/' | b'='))
+        && (char_classes >= 3 || entropy >= 3.8);
+    let has_prefix_delim = has_prefix_delim_high_entropy(value);
+    let has_tpl_or_env = has_template_or_env_marker(value);
+    let has_whitespace = value.chars().any(char::is_whitespace);
+    let is_single_dictionary_shape =
+        !value.is_empty() && len <= 16 && bytes.iter().all(|b| b.is_ascii_alphabetic());
+    let is_compound_secret_key = key_tokens.len() >= 2;
+    let is_bare_single_word_key = key_tokens.len() == 1;
+    let is_pem_header = value.contains("-----BEGIN") && value.contains("PRIVATE KEY");
+
+    set(152, is_all_upper_alpha_or_underscore);
+    set(153, is_all_lower_alpha_or_underscore);
+    set(154, has_upper);
+    set(155, has_lower);
+    set(156, has_digit);
+    set(157, has_symbol);
+    set(158, has_mixed_case_and_digit);
+    set(159, is_hex_string_ge16);
+    set(160, is_base64_or_token_shape);
+    set(161, has_prefix_delim);
+    set(162, has_tpl_or_env);
+    set(163, has_whitespace);
+    set(164, is_single_dictionary_shape);
+    set(165, is_compound_secret_key);
+    set(166, is_bare_single_word_key);
+    set(167, is_pem_header);
+
+    // Value length thermometer (168..175)
+    set(168, len < 8);
+    set(169, len >= 8);
+    set(170, len >= 12);
+    set(171, len >= 16);
+    set(172, len >= 24);
+    set(173, len >= 32);
+    set(174, len >= 48);
+
+    // Pairwise interaction buckets (175..184)
+    set(
+        175,
+        is_all_upper_alpha_or_underscore
+            && stats.repo_key_freq >= 5
+            && stats.repo_all_upper_ratio >= 0.80,
+    );
+    set(
+        176,
+        is_all_upper_alpha_or_underscore && is_bare_single_word_key && !has_digit,
+    );
+    set(177, has_mixed_case_and_digit && len >= 16 && entropy >= 3.5);
+    set(
+        178,
+        is_compound_secret_key && len >= 12 && !has_tpl_or_env && !is_all_upper_alpha_or_underscore,
+    );
+    set(
+        179,
+        stats.entropy_zscore >= 2.5 && entropy >= 3.5 && len >= 16,
+    );
+    set(
+        180,
+        is_single_dictionary_shape && is_bare_single_word_key && entropy < 3.5,
+    );
+    set(181, has_prefix_delim && !has_tpl_or_env);
+    set(182, is_pem_header);
+    set(183, is_hex_string_ge16 && entropy >= 3.0);
+
+    let mut out = Vec::with_capacity(32);
+    for (idx, &present) in seen.iter().enumerate() {
+        if present {
+            out.push(idx as u16);
+        }
+    }
+    out
+}
+
+/// Evaluates any loaded `MNET0002` or `MNET0003` model (`input_dim >= 1`, `hidden_dim == 32`,
+/// `num_classes in 1..=64`) using Maple's hand-written AArch64 NEON / x86_64 SSE2
+/// `maple_runtime::infer_int8` assembly kernel.
+///
+/// Output classes are tiled in exact 24-class slices (zero-padding any partial tail slice)
+/// so the output vector is bit-for-bit identical to direct multi-class assembly execution.
+pub fn infer_dynamic_logits(model: &LoadedMnet, features: &[u16]) -> Option<Vec<i32>> {
+    let hidden = MAPLE_MNET_HIDDEN_DIM as usize;
+    let num_classes = model.num_classes as usize;
+    if model.input_dim == 0
+        || model.hidden_dim != MAPLE_MNET_HIDDEN_DIM
+        || num_classes == 0
+        || model.num_classes > MNET_MAX_CLASSES
+        || model.shift1 > 31
+        || model.w1.len() != (model.input_dim as usize).checked_mul(hidden)?
+        || model.w2.len() != num_classes.checked_mul(hidden)?
+        || model.b2.len() != num_classes
+    {
+        return None;
+    }
+
+    let chunk = MAPLE_MNET_NUM_CLASSES as usize;
+    let mut out = Vec::with_capacity(num_classes);
+    let mut offset = 0usize;
+
+    while offset < num_classes {
+        let take = (num_classes - offset).min(chunk);
+        let tile = if take == chunk {
+            let w2_slice = &model.w2[offset * hidden..(offset + chunk) * hidden];
+            let mut b2_tile = [0i32; MAPLE_MNET_NUM_CLASSES as usize];
+            b2_tile.copy_from_slice(&model.b2[offset..offset + chunk]);
+            maple_runtime::infer_int8(
+                &model.w1,
+                &model.b1,
+                w2_slice,
+                &b2_tile,
+                model.input_dim,
+                model.shift1,
+                features,
+            )
+            .ok()?
+        } else {
+            let mut w2_tile = [0i8; (MAPLE_MNET_NUM_CLASSES * MAPLE_MNET_HIDDEN_DIM) as usize];
+            let mut b2_tile = [0i32; MAPLE_MNET_NUM_CLASSES as usize];
+            w2_tile[..take * hidden]
+                .copy_from_slice(&model.w2[offset * hidden..(offset + take) * hidden]);
+            b2_tile[..take].copy_from_slice(&model.b2[offset..offset + take]);
+            maple_runtime::infer_int8(
+                &model.w1,
+                &model.b1,
+                &w2_tile,
+                &b2_tile,
+                model.input_dim,
+                model.shift1,
+                features,
+            )
+            .ok()?
+        };
+        out.extend_from_slice(&tile[..take]);
+        offset += take;
+    }
+
+    Some(out)
+}
+
 /// Runs the embedded INT8 model via Maple's assembly `maple_runtime::infer_int8` kernel
-/// and returns the raw 24 class logits.
+/// and returns the raw 24 API-role class logits.
 pub fn infer_raw_logits(
     ctx: &CallFeatureInput<'_>,
 ) -> Option<[i32; MAPLE_MNET_NUM_CLASSES as usize]> {
     let model = loaded_model()?;
     let features = extract_callsite_features(ctx);
-    maple_runtime::infer_int8(
-        &model.w1,
-        &model.b1,
-        &model.w2,
-        &model.b2,
-        model.input_dim,
-        model.shift1,
-        &features,
-    )
-    .ok()
+    let logits = infer_dynamic_logits(model, &features)?;
+    if logits.len() < MAPLE_MNET_NUM_CLASSES as usize {
+        return None;
+    }
+    let mut out = [0i32; MAPLE_MNET_NUM_CLASSES as usize];
+    out.copy_from_slice(&logits[..MAPLE_MNET_NUM_CLASSES as usize]);
+    Some(out)
 }
 
-/// Classifies an unseen external API callsite using Maple's hand-written NEON / SSE2
-/// `maple_runtime::infer_int8` assembly kernel with strict high-precision confidence margins.
-///
-/// Thresholds:
-/// - `MNET_CLS_NONE` -> always `None`.
-/// - `MNET_CLS_SINK_HEADER_LOG` -> requires `top1_logit >= 3000 && margin >= 1800`.
-/// - All other `SOURCE_*` / `SINK_*` -> requires `top1_logit >= 2400 && margin >= 1400`.
-/// - `SAN_*`, `GUARD_PRED`, `SAFE_DESER_XML`, `PROPAGATOR` -> requires `top1_logit >= 1800 && margin >= 1000`.
-pub fn infer_unseen_api(ctx: &CallFeatureInput<'_>) -> Option<InferredApiRole> {
-    if ctx.callee_name.trim().is_empty() {
-        return None;
-    }
-    let logits = infer_raw_logits(ctx)?;
-
-    let mut top1_cls = MNET_CLS_NONE;
-    let mut top1_logit = i32::MIN;
-    let mut top2_logit = i32::MIN;
-    for (cls, &val) in logits.iter().enumerate() {
-        if val > top1_logit {
-            top2_logit = top1_logit;
-            top1_logit = val;
-            top1_cls = cls;
-        } else if val > top2_logit {
-            top2_logit = val;
-        }
-    }
-
-    if top1_cls == MNET_CLS_NONE {
-        return None;
-    }
-
-    let (min_logit, min_margin) = match top1_cls {
-        MNET_CLS_SINK_HEADER_LOG => (MNET_HEADER_LOG_MIN_LOGIT, MNET_HEADER_LOG_MIN_MARGIN),
-        MNET_CLS_SOURCE_HTTP
-        | MNET_CLS_SOURCE_ENV_FILE
-        | MNET_CLS_SINK_SQLI
-        | MNET_CLS_SINK_CMDI
-        | MNET_CLS_SINK_XSS
-        | MNET_CLS_SINK_PATH
-        | MNET_CLS_SINK_SSRF
-        | MNET_CLS_SINK_DESER
-        | MNET_CLS_SINK_XXE
-        | MNET_CLS_SINK_LDAPI
-        | MNET_CLS_SINK_XPATHI
-        | MNET_CLS_SINK_CODEI
-        | MNET_CLS_SINK_REDIRECT => (MNET_SINK_SOURCE_MIN_LOGIT, MNET_SINK_SOURCE_MIN_MARGIN),
-        MNET_CLS_PROPAGATOR
-        | MNET_CLS_SAN_HTML
-        | MNET_CLS_SAN_SQL
-        | MNET_CLS_SAN_SHELL
-        | MNET_CLS_SAN_PATH
-        | MNET_CLS_SAN_URL
-        | MNET_CLS_SAN_STRICT
-        | MNET_CLS_GUARD_PRED
-        | MNET_CLS_SAFE_DESER_XML => (MNET_MIN_LOGIT, MNET_MIN_MARGIN),
-        _ => return None,
-    };
-
-    let margin = top1_logit.saturating_sub(top2_logit);
-    if top1_logit < min_logit || margin < min_margin {
-        return None;
-    }
-
-    match top1_cls {
+fn map_api_role_class(cls: usize) -> Option<InferredApiRole> {
+    match cls {
         MNET_CLS_SOURCE_HTTP => Some(InferredApiRole::SourceHttp),
         MNET_CLS_SOURCE_ENV_FILE => Some(InferredApiRole::SourceEnvFile),
         MNET_CLS_SINK_SQLI => Some(InferredApiRole::Sink {
@@ -482,6 +1094,157 @@ pub fn infer_unseen_api(ctx: &CallFeatureInput<'_>) -> Option<InferredApiRole> {
         }),
         MNET_CLS_GUARD_PRED => Some(InferredApiRole::GuardPredicate),
         MNET_CLS_SAFE_DESER_XML => Some(InferredApiRole::SafeDeserXml),
+        _ => None,
+    }
+}
+
+fn top_two_classes(logits: &[i32]) -> (usize, i32, i32) {
+    let mut top1_cls = MNET_CLS_NONE;
+    let mut top1_logit = i32::MIN;
+    let mut top2_logit = i32::MIN;
+    for (cls, &val) in logits.iter().enumerate() {
+        if val > top1_logit {
+            top2_logit = top1_logit;
+            top1_logit = val;
+            top1_cls = cls;
+        } else if val > top2_logit {
+            top2_logit = val;
+        }
+    }
+    (top1_cls, top1_logit, top2_logit)
+}
+
+fn thresholds_for_role_class(cls: usize) -> Option<(i32, i32)> {
+    match cls {
+        MNET_CLS_SINK_HEADER_LOG => Some((MNET_HEADER_LOG_MIN_LOGIT, MNET_HEADER_LOG_MIN_MARGIN)),
+        MNET_CLS_SOURCE_HTTP
+        | MNET_CLS_SOURCE_ENV_FILE
+        | MNET_CLS_SINK_SQLI
+        | MNET_CLS_SINK_CMDI
+        | MNET_CLS_SINK_XSS
+        | MNET_CLS_SINK_PATH
+        | MNET_CLS_SINK_SSRF
+        | MNET_CLS_SINK_DESER
+        | MNET_CLS_SINK_XXE
+        | MNET_CLS_SINK_LDAPI
+        | MNET_CLS_SINK_XPATHI
+        | MNET_CLS_SINK_CODEI
+        | MNET_CLS_SINK_REDIRECT => Some((MNET_SINK_SOURCE_MIN_LOGIT, MNET_SINK_SOURCE_MIN_MARGIN)),
+        MNET_CLS_PROPAGATOR
+        | MNET_CLS_SAN_HTML
+        | MNET_CLS_SAN_SQL
+        | MNET_CLS_SAN_SHELL
+        | MNET_CLS_SAN_PATH
+        | MNET_CLS_SAN_URL
+        | MNET_CLS_SAN_STRICT
+        | MNET_CLS_GUARD_PRED
+        | MNET_CLS_SAFE_DESER_XML
+        | MNET_CLS_ASSERTION_GUARD
+        | MNET_CLS_FRAMEWORK_SINK_WRAPPER
+        | MNET_CLS_NULLABLE_CONTRACT
+        | MNET_CLS_NONNULL_CONTRACT => Some((MNET_MIN_LOGIT, MNET_MIN_MARGIN)),
+        _ => None,
+    }
+}
+
+/// Classifies an unseen external API callsite using Maple's hand-written NEON / SSE2
+/// `maple_runtime::infer_int8` assembly kernel with strict high-precision confidence margins.
+///
+/// Thresholds:
+/// - `MNET_CLS_NONE` -> always `None`.
+/// - `MNET_CLS_SINK_HEADER_LOG` -> requires `top1_logit >= 3000 && margin >= 1800`.
+/// - All other `SOURCE_*` / `SINK_*` -> requires `top1_logit >= 2400 && margin >= 1400`.
+/// - `SAN_*`, `GUARD_PRED`, `SAFE_DESER_XML`, `PROPAGATOR` -> requires `top1_logit >= 1800 && margin >= 1000`.
+pub fn infer_unseen_api(ctx: &CallFeatureInput<'_>) -> Option<InferredApiRole> {
+    if ctx.callee_name.trim().is_empty() {
+        return None;
+    }
+    let logits = infer_raw_logits(ctx)?;
+    let (top1_cls, top1_logit, top2_logit) = top_two_classes(&logits);
+    if top1_cls == MNET_CLS_NONE {
+        return None;
+    }
+    let (min_logit, min_margin) = thresholds_for_role_class(top1_cls)?;
+    let margin = top1_logit.saturating_sub(top2_logit);
+    if top1_logit < min_logit || margin < min_margin {
+        return None;
+    }
+    map_api_role_class(top1_cls)
+}
+
+/// Runs `MNET0003` Graph + Structural inference (`768 -> 32 -> 28`) using the supplied
+/// model via Maple's assembly `maple_runtime::infer_int8` kernel.
+pub fn infer_graph_role_with_model(
+    model: &LoadedMnet,
+    call: &CallFeatureInput<'_>,
+    graph: Option<&GraphContextFeatures>,
+) -> Option<InferredGraphRole> {
+    if call.callee_name.trim().is_empty() && graph.is_none() {
+        return None;
+    }
+    let mut features = extract_callsite_and_graph_features(call, graph);
+    if model.input_dim < MAPLE_MNET_V3_INPUT_DIM {
+        features.retain(|&f| u32::from(f) < model.input_dim);
+    }
+    let logits = infer_dynamic_logits(model, &features)?;
+    let (top1_cls, top1_logit, top2_logit) = top_two_classes(&logits);
+    if top1_cls == MNET_CLS_NONE {
+        return None;
+    }
+    let (min_logit, min_margin) = thresholds_for_role_class(top1_cls)?;
+    let margin = top1_logit.saturating_sub(top2_logit);
+    if top1_logit < min_logit || margin < min_margin {
+        return None;
+    }
+
+    match top1_cls {
+        MNET_CLS_ASSERTION_GUARD if model.num_classes >= MAPLE_MNET_V3_NUM_CLASSES => {
+            Some(InferredGraphRole::AssertionGuard)
+        }
+        MNET_CLS_FRAMEWORK_SINK_WRAPPER if model.num_classes >= MAPLE_MNET_V3_NUM_CLASSES => {
+            Some(InferredGraphRole::FrameworkSinkWrapper)
+        }
+        MNET_CLS_NULLABLE_CONTRACT if model.num_classes >= MAPLE_MNET_V3_NUM_CLASSES => {
+            Some(InferredGraphRole::NullableContract)
+        }
+        MNET_CLS_NONNULL_CONTRACT if model.num_classes >= MAPLE_MNET_V3_NUM_CLASSES => {
+            Some(InferredGraphRole::NonnullContract)
+        }
+        cls => map_api_role_class(cls).map(InferredGraphRole::Api),
+    }
+}
+
+/// Evaluates the 3-class distributional Config/Secret model via `maple_runtime::infer_int8`,
+/// returning raw logits `[BENIGN_SCHEMA, HARDCODED_SECRET, PLACEHOLDER_REF]`.
+pub fn infer_config_secret_logits(
+    model: &LoadedMnet,
+    feats: &[u16],
+) -> Option<[i32; MAPLE_MNET_CFG_NUM_CLASSES as usize]> {
+    if model.num_classes < MAPLE_MNET_CFG_NUM_CLASSES {
+        return None;
+    }
+    let logits = infer_dynamic_logits(model, feats)?;
+    let mut out = [0i32; MAPLE_MNET_CFG_NUM_CLASSES as usize];
+    out.copy_from_slice(&logits[..MAPLE_MNET_CFG_NUM_CLASSES as usize]);
+    Some(out)
+}
+
+/// Classifies a configuration key-value pair using the `MNET0003` Distributional
+/// Config/Secret Anomaly Model (`256 -> 32 -> 3`) via `maple_runtime::infer_int8`.
+pub fn infer_config_secret_with_model(
+    model: &LoadedMnet,
+    feats: &[u16],
+) -> Option<InferredConfigRole> {
+    let logits = infer_config_secret_logits(model, feats)?;
+    let (top1_cls, top1_logit, top2_logit) = top_two_classes(&logits);
+    let margin = top1_logit.saturating_sub(top2_logit);
+    if margin < MNET_CFG_MIN_MARGIN {
+        return None;
+    }
+    match top1_cls {
+        MNET_CFG_BENIGN_SCHEMA => Some(InferredConfigRole::BenignSchema),
+        MNET_CFG_HARDCODED_SECRET => Some(InferredConfigRole::HardcodedSecret),
+        MNET_CFG_PLACEHOLDER_REF => Some(InferredConfigRole::PlaceholderRef),
         _ => None,
     }
 }

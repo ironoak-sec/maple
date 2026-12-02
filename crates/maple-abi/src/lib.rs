@@ -574,7 +574,7 @@ pub struct MapleSolveCtx {
 }
 
 // -----------------------------------------------------------------------------
-// Zero-Dependency Assembly INT8 Micro-Classifier ABI (`MapleMnetView`, MNET0002)
+// Zero-Dependency Assembly INT8 Micro-Classifier ABI (`MapleMnetView`, MNET0002 / MNET0003)
 // -----------------------------------------------------------------------------
 
 pub const MAPLE_MNET_MAGIC: [u8; 8] = *b"MNET0002";
@@ -582,7 +582,12 @@ pub const MAPLE_MNET_INPUT_DIM: u32 = 512;
 pub const MAPLE_MNET_HIDDEN_DIM: u32 = 32;
 pub const MAPLE_MNET_NUM_CLASSES: u32 = 24;
 
-// Class indices returned in `out_logits[0..24]` by `maple_infer_int8`
+// MNET0003 Graph + Structural API Role Model (`768 -> 32 ReLU -> 28`)
+pub const MAPLE_MNET_V3_MAGIC: [u8; 8] = *b"MNET0003";
+pub const MAPLE_MNET_V3_INPUT_DIM: u32 = 768;
+pub const MAPLE_MNET_V3_NUM_CLASSES: u32 = 28;
+
+// Class indices returned in `out_logits[0..24]` (MNET0002) and `out_logits[0..28]` (MNET0003)
 pub const MNET_CLS_NONE: usize = 0;
 pub const MNET_CLS_SOURCE_HTTP: usize = 1;
 pub const MNET_CLS_SOURCE_ENV_FILE: usize = 2;
@@ -607,6 +612,18 @@ pub const MNET_CLS_SAN_URL: usize = 20;
 pub const MNET_CLS_SAN_STRICT: usize = 21;
 pub const MNET_CLS_GUARD_PRED: usize = 22;
 pub const MNET_CLS_SAFE_DESER_XML: usize = 23;
+// MNET0003 Graph + Structural Repo-Invariant Classes (24..28)
+pub const MNET_CLS_ASSERTION_GUARD: usize = 24;
+pub const MNET_CLS_FRAMEWORK_SINK_WRAPPER: usize = 25;
+pub const MNET_CLS_NULLABLE_CONTRACT: usize = 26;
+pub const MNET_CLS_NONNULL_CONTRACT: usize = 27;
+
+// MNET0003 Distributional Config/Secret Anomaly Model (`256 -> 32 ReLU -> 3`)
+pub const MAPLE_MNET_CFG_INPUT_DIM: u32 = 256;
+pub const MAPLE_MNET_CFG_NUM_CLASSES: u32 = 3;
+pub const MNET_CFG_BENIGN_SCHEMA: usize = 0;
+pub const MNET_CFG_HARDCODED_SECRET: usize = 1;
+pub const MNET_CFG_PLACEHOLDER_REF: usize = 2;
 
 /// Read-only view of a quantized 2-layer INT8 sparse-feature MLP (48 bytes).
 /// Total weight footprint is ~16.7 KiB (fits inside L1 data cache).

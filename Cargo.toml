@@ -17,8 +17,8 @@ keywords = ["sast", "security", "assembly", "sarif", "ironoak"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
-ironoak = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "1f48825c5910594bfb12f7b75097f315e7a35ade" }
-ironoak-ir = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "1f48825c5910594bfb12f7b75097f315e7a35ade" }
+ironoak = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "0258c9aa11c7e1f794535933715394546b571cd0" }
+ironoak-ir = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "0258c9aa11c7e1f794535933715394546b571cd0" }
 maple-abi = { version = "0.2.0", path = "crates/maple-abi" }
 maple-runtime = { version = "0.2.0", path = "crates/maple-runtime" }
 maple-lower = { version = "0.2.0", path = "crates/maple-lower" }

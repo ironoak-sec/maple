@@ -22,16 +22,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use ironoak::{Language, Limits, ParallelConfig, parse_polyglot_map};
+use ironoak::{Language, Limits, ParallelConfig, Parser, parse_polyglot_map};
 use ironoak_ir::{FileId, FileIr, WorkspaceIr, lower_tree};
 use maple_abi::{
     ALL_SOURCE_BITS, ALL_TYPESTATE_BITS, MAPLE_ERR_HIT_CAP, MAPLE_ERR_KEY_CAP, MAPLE_MAX_PARAMS,
     MAPLE_NO_ORIGIN, MapleBlock, MapleCharSet128, MapleFuncSummary, MapleInst, MapleNeedle,
-    OP_CALL_SUMMARY, OP_SINK,
+    OP_CALL_SUMMARY, OP_COPY, OP_KILL, OP_SINK, OP_SOURCE, OP_TYPESTATE, PARAM_TAG_MASK,
+    TS_MAYBE_NULL, TS_OP_SET,
 };
 use maple_lower::{
-    LinkedWorkspace, LoweredFile, LoweredFunction, link_workspace, lower_file_with_properties,
-    rule_by_id,
+    CallFeatureInput, InferredApiRole, InferredConfigRole, InferredGraphRole, LinkedWorkspace,
+    LoweredFile, LoweredFunction, RepoConfigDistribution, analyze_repo_graph_context,
+    extract_config_secret_features, infer_config_secret_with_model, infer_graph_role_with_model,
+    link_workspace, loaded_config_secret_model, loaded_v3_model, lower_file_with_properties,
+    mnet::split_ident, rule_by_id,
 };
 use maple_runtime::{
     SolverScratch, compose_summaries, index_lines, scan_bytes, solve_cfg_summary_only_with_masks,
@@ -433,7 +437,16 @@ fn run_pipeline(
             // Assembly NEON/SSE2 SIMD multi-needle prefilter.
             let prefilter_mask = scan_bytes(src.as_bytes(), PREFILTER_NEEDLES).unwrap_or(u64::MAX);
 
-            match res {
+            // Retry once with Ironoak's auto-growing Parser if fixed parallel limits were exhausted.
+            let tree_res = match res {
+                Ok(tree) => Ok(tree),
+                Err(_) => {
+                    let lang = Language::by_name(lang_name).expect("validated Ironoak language");
+                    Parser::new(lang).parse(src)
+                }
+            };
+
+            match tree_res {
                 Ok(tree) => {
                     let lowered = if run_sast && is_sast_language(lang_name) {
                         Some(lower_file_with_properties(
@@ -505,6 +518,31 @@ fn run_pipeline(
     let mut ir_files: Vec<FileIr> = Vec::new();
     let mut findings: Vec<Finding> = Vec::new();
 
+    // Distributional Config/Secret MNET0003 (`config_secret_v3.mnet`):
+    // Only scan config files when at least one `MAPLE-CFG-001` finding was emitted (0 ms overhead otherwise).
+    let has_cfg_secret_finding = parsed_items.iter().any(|item| {
+        let lang_name = all_inputs[item.file_idx].1;
+        matches!(lang_name, "json" | "toml" | "yaml")
+            && item
+                .iac_findings
+                .iter()
+                .any(|f| f.rule_id == "MAPLE-CFG-001")
+    });
+    let cfg_dist_and_model = if has_cfg_secret_finding
+        && let Some(cfg_model) = loaded_config_secret_model()
+    {
+        let mut dist = RepoConfigDistribution::new();
+        for (idx, (_, lang_name, orig_src)) in all_inputs.iter().take(target_count).enumerate() {
+            if matches!(*lang_name, "json" | "toml" | "yaml") {
+                let src = effective_source(orig_src, &expanded_sources[idx]);
+                collect_config_kv_observations(lang_name, src, &mut dist);
+            }
+        }
+        Some((dist, cfg_model))
+    } else {
+        None
+    };
+
     for item in parsed_items {
         let idx = item.file_idx;
         line_tables[idx] = item.line_offsets;
@@ -526,6 +564,21 @@ fn run_pipeline(
         for iac_f in item.iac_findings {
             let pack = iac_rule_pack(iac_f.rule_id);
             if !config.pack_enabled(pack) {
+                continue;
+            }
+            if iac_f.rule_id == "MAPLE-CFG-001"
+                && matches!(lang_name, "json" | "toml" | "yaml")
+                && let Some((ref repo_cfg_dist, cfg_model)) = cfg_dist_and_model
+                && should_suppress_cfg_secret_mnet(
+                    &iac_f,
+                    lang_name,
+                    src,
+                    &line_tables[idx],
+                    repo_cfg_dist,
+                    cfg_model,
+                )
+            {
+                stats.secondary_suppressed += 1;
                 continue;
             }
             findings.push(convert_iac_finding(
@@ -597,7 +650,16 @@ fn run_pipeline(
                         line_offsets.push(0);
                     }
 
-                    let lowered = res.ok().map(|tree| {
+                    let tree_res = match res {
+                        Ok(tree) => Ok(tree),
+                        Err(_) => {
+                            let lang =
+                                Language::by_name(lang_name).expect("validated Ironoak language");
+                            Parser::new(lang).parse(src)
+                        }
+                    };
+
+                    let lowered = tree_res.ok().map(|tree| {
                         lower_file_with_properties(
                             idx as u32,
                             path.clone(),
@@ -720,6 +782,126 @@ fn run_pipeline(
             }
         }
 
+        // Pass 1.5: Whole-Repository Graph + Structural + Lattice `MNET0003` (`api_role_v3.mnet`)
+        // Assembly INT8 inference (`768 -> 32 -> 28`) via `maple_runtime::infer_int8`.
+        let mut discovered_assertion_guards: HashSet<String> = HashSet::new();
+        let mut discovered_nonnull_contracts: HashSet<String> = HashSet::new();
+        let mut discovered_framework_wrappers: HashSet<usize> = HashSet::new();
+
+        if linked.total_functions >= 4
+            && let Some(v3_model) = loaded_v3_model()
+        {
+            let source_slices: Vec<&str> = lowered_files
+                .iter()
+                .map(|lf| {
+                    let fidx = lf.file_id as usize;
+                    effective_source(&all_inputs[fidx].2, &expanded_sources[fidx])
+                })
+                .collect();
+            let repo_ctx =
+                analyze_repo_graph_context(&lowered_files, &linked, &summaries, &source_slices);
+
+            // Classify workspace functions with combined lexical + graph + Pass 1 lattice features.
+            for (gid, &(lf_idx, fn_idx)) in linked.func_locations.iter().enumerate() {
+                let lf = &lowered_files[lf_idx];
+                let func = &lf.functions[fn_idx];
+                if func.name == "<top_level>" {
+                    continue;
+                }
+                let Some(gf) = repo_ctx.features_for_func(gid as u32) else {
+                    continue;
+                };
+                let recv = func.class_name.as_deref().unwrap_or("");
+                let call_input = CallFeatureInput {
+                    callee_name: &func.name,
+                    receiver_raw: recv,
+                    receiver_type: recv,
+                    arg_count: func.num_params as usize,
+                    lang: lf.language,
+                    ..Default::default()
+                };
+                match infer_graph_role_with_model(v3_model, &call_input, Some(gf)) {
+                    Some(InferredGraphRole::AssertionGuard) => {
+                        discovered_assertion_guards.insert(func.name.clone());
+                    }
+                    Some(InferredGraphRole::NonnullContract) => {
+                        if gf.ret_used_sites >= 4 && !is_explicit_nullable_stdlib(&func.name) {
+                            discovered_nonnull_contracts.insert(func.name.clone());
+                        }
+                    }
+                    Some(InferredGraphRole::FrameworkSinkWrapper) => {
+                        if target_count >= 10
+                            && !func.is_entrypoint
+                            && !gf.has_http_caller
+                            && !gf.body_has_external_source
+                            && gf.body_has_direct_sink
+                            && gf.in_degree >= 1
+                            && gf.has_internal_caller
+                        {
+                            discovered_framework_wrappers.insert(gid);
+                        }
+                    }
+                    Some(InferredGraphRole::Api(InferredApiRole::Sanitize {
+                        clear_hazards,
+                        charset,
+                    })) if !gf.body_has_direct_sink && !gf.body_has_external_source => {
+                        let n_params = (summaries[gid].num_params as usize).min(MAPLE_MAX_PARAMS);
+                        for p in 0..n_params {
+                            summaries[gid].param_to_ret[p] &= !clear_hazards;
+                            if summaries[gid].param_to_ret[p] != 0
+                                || !summaries[gid].param_charset_out[p].is_empty()
+                            {
+                                if summaries[gid].param_charset_out[p].is_empty() {
+                                    summaries[gid].param_charset_out[p] = charset;
+                                } else {
+                                    summaries[gid].param_charset_out[p] =
+                                        summaries[gid].param_charset_out[p].intersect(charset);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Classify discovered C/C++ `#define` function-like macros.
+            for (macro_name, macro_info) in &repo_ctx.macro_features {
+                let lang = lowered_files
+                    .get(macro_info.file_idx)
+                    .map_or("c", |lf| lf.language);
+                let call_input = CallFeatureInput {
+                    callee_name: macro_name,
+                    arg_count: macro_info.params.len(),
+                    lang,
+                    ..Default::default()
+                };
+                if matches!(
+                    infer_graph_role_with_model(v3_model, &call_input, Some(&macro_info.features)),
+                    Some(InferredGraphRole::AssertionGuard)
+                ) {
+                    discovered_assertion_guards.insert(macro_name.clone());
+                }
+            }
+
+            // Classify unresolved external callees using repo-wide caller belief ratios.
+            for (ext_name, ext_feats) in &repo_ctx.external_callee_features {
+                if ext_feats.ret_used_sites < 4 || is_explicit_nullable_stdlib(ext_name) {
+                    continue;
+                }
+                let call_input = CallFeatureInput {
+                    callee_name: ext_name,
+                    arg_count: 1,
+                    ..Default::default()
+                };
+                if matches!(
+                    infer_graph_role_with_model(v3_model, &call_input, Some(ext_feats)),
+                    Some(InferredGraphRole::NonnullContract)
+                ) {
+                    discovered_nonnull_contracts.insert(ext_name.clone());
+                }
+            }
+        }
+
         // Pass 2: Full transitive Kleene bit-matrix closure across arbitrary call depths
         // and mutual recursion via `maple_runtime::compose_summaries`.
         if !linked.summary_edges.is_empty() {
@@ -758,6 +940,9 @@ fn run_pipeline(
             summaries: &summaries,
             has_caller: &has_caller,
             file_has_explicit_entrypoint: &file_has_explicit_entrypoint,
+            discovered_assertion_guards: &discovered_assertion_guards,
+            discovered_nonnull_contracts: &discovered_nonnull_contracts,
+            discovered_framework_wrappers: &discovered_framework_wrappers,
         };
 
         let p3_workers = effective_workers(config.max_workers, pass3_gids.len());
@@ -918,6 +1103,9 @@ struct Pass3Context<'a> {
     summaries: &'a [MapleFuncSummary],
     has_caller: &'a [bool],
     file_has_explicit_entrypoint: &'a [bool],
+    discovered_assertion_guards: &'a HashSet<String>,
+    discovered_nonnull_contracts: &'a HashSet<String>,
+    discovered_framework_wrappers: &'a HashSet<usize>,
 }
 
 fn solve_pass1_summary(
@@ -1001,6 +1189,17 @@ fn analyze_function_pass3(
         if !has_explicit_source && !is_typestate_hit && !allow_library_root_param_hits {
             continue;
         }
+        // Pass 1.5 MNET0003 FrameworkSinkWrapper suppression: skip speculative param-only
+        // noise inside internal framework sink wrappers (never suppressing explicit external
+        // sources or HTTP-reachable callees).
+        if !has_explicit_source
+            && !is_typestate_hit
+            && (hit.taint_mask & PARAM_TAG_MASK) != 0
+            && ctx.discovered_framework_wrappers.contains(&gid)
+        {
+            *sec_suppressed += 1;
+            continue;
+        }
         hit_inst_indices.insert(hit.inst_idx);
         let Some(rule) = rule_by_id(hit.rule_id) else {
             continue;
@@ -1075,6 +1274,35 @@ fn analyze_function_pass3(
             .get(hit.inst_idx as usize)
             .copied()
             .unwrap_or((func.start_byte, func.end_byte));
+        if hit.rule_id == 22 {
+            if !ctx.discovered_assertion_guards.is_empty()
+                && is_null_deref_guarded_by_discovered_assertion(
+                    func,
+                    src,
+                    hit.inst_idx,
+                    hit.var_id as u16,
+                    hit.origin_inst,
+                    (sink_start, sink_end),
+                    ctx.discovered_assertion_guards,
+                )
+            {
+                *sec_suppressed += 1;
+                continue;
+            }
+            if !ctx.discovered_nonnull_contracts.is_empty()
+                && is_null_deref_from_nonnull_contract(
+                    func,
+                    src,
+                    line_offsets,
+                    hit.var_id as u16,
+                    hit.origin_inst,
+                    ctx.discovered_nonnull_contracts,
+                )
+            {
+                *sec_suppressed += 1;
+                continue;
+            }
+        }
         let sink_loc = resolve_span(path, line_offsets, sink_start, sink_end);
         let snippet = extract_snippet(src, line_offsets, sink_loc.start_line);
 
@@ -1637,17 +1865,7 @@ fn is_public_library_api_name(name: &str) -> bool {
 }
 
 fn limits_for_source(len: usize) -> Limits {
-    let default = Limits::default();
-    if len <= 32_768 {
-        return default;
-    }
-    Limits {
-        nodes: len
-            .saturating_mul(3)
-            .clamp(default.nodes as usize, 16_777_216) as u32,
-        stack: (len / 2).clamp(default.stack as usize, 1_048_576) as u32,
-        tokens: len.clamp(default.tokens as usize, 8_388_608) as u32,
-    }
+    Limits::for_source_len(len)
 }
 
 fn collect_files(path: &Path, config: &ScanConfig, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -2634,4 +2852,955 @@ fn deduplicate_and_sort(findings: Vec<Finding>) -> Vec<Finding> {
             ))
     });
     out
+}
+
+// -----------------------------------------------------------------------------
+// MNET0003 Distributional Config/Secret Anomaly Helpers (`config_secret_v3.mnet`)
+// -----------------------------------------------------------------------------
+
+fn collect_config_kv_observations(lang_name: &str, src: &str, dist: &mut RepoConfigDistribution) {
+    match lang_name {
+        "json" => scan_json_kv_pairs(src, dist),
+        "toml" => {
+            for raw_line in src.lines() {
+                let line = raw_line.trim();
+                if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+                    continue;
+                }
+                if let Some((key, val)) = extract_toml_kv(line) {
+                    dist.add_observation(&key, &val);
+                }
+            }
+        }
+        "yaml" => {
+            for raw_line in src.lines() {
+                let line = raw_line.trim();
+                if line.is_empty() || line.starts_with('#') || line == "---" || line == "..." {
+                    continue;
+                }
+                if line.contains('{') {
+                    scan_json_kv_pairs(line, dist);
+                }
+                if let Some((key, val)) = extract_yaml_kv(line) {
+                    dist.add_observation(&key, &val);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_json_kv_pairs(src: &str, dist: &mut RepoConfigDistribution) {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let Some((key, after_key)) = parse_quoted_string(src, i, b'"') else {
+            break;
+        };
+        let mut j = after_key;
+        while j < len && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < len && bytes[j] == b':' {
+            j += 1;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < len
+                && bytes[j] == b'"'
+                && let Some((val, after_val)) = parse_quoted_string(src, j, b'"')
+            {
+                if !key.is_empty() {
+                    dist.add_observation(&key, &val);
+                }
+                i = after_val;
+                continue;
+            }
+        }
+        i = after_key;
+    }
+}
+
+fn parse_quoted_string(src: &str, quote_start: usize, quote: u8) -> Option<(String, usize)> {
+    let bytes = src.as_bytes();
+    if quote_start >= bytes.len() || bytes[quote_start] != quote {
+        return None;
+    }
+    let mut i = quote_start + 1;
+    let mut has_escape = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && quote == b'"' {
+            has_escape = true;
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == quote {
+            let raw = &src[quote_start + 1..i];
+            let s = if has_escape {
+                unescape_simple_string(raw)
+            } else {
+                raw.to_string()
+            };
+            return Some((s, i + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn unescape_simple_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('/') => out.push('/'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => break,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn extract_toml_kv(line: &str) -> Option<(String, String)> {
+    let eq_idx = find_unquoted_byte(line, b'=')?;
+    let lhs = line[..eq_idx].trim();
+    let rhs = line[eq_idx + 1..].trim();
+    if lhs.is_empty() || rhs.is_empty() {
+        return None;
+    }
+    let leaf_key = lhs
+        .rsplit('.')
+        .next()
+        .unwrap_or(lhs)
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\''));
+    if leaf_key.is_empty() {
+        return None;
+    }
+    let val = if rhs.starts_with('"') {
+        parse_quoted_string(rhs, 0, b'"')?.0
+    } else if rhs.starts_with('\'') {
+        parse_quoted_string(rhs, 0, b'\'')?.0
+    } else {
+        return None;
+    };
+    Some((leaf_key.to_string(), val))
+}
+
+fn extract_yaml_kv(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim_start().strip_prefix("- ").unwrap_or(line).trim();
+    let colon_idx = find_yaml_colon(trimmed)?;
+    let raw_key = trimmed[..colon_idx]
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\''));
+    if raw_key.is_empty() || raw_key.contains(' ') {
+        return None;
+    }
+    let rhs = trimmed[colon_idx + 1..].trim();
+    if rhs.is_empty() || matches!(rhs, "|" | ">" | "|-" | ">-" | "{}" | "[]") {
+        return None;
+    }
+    let val = if rhs.starts_with('"') {
+        parse_quoted_string(rhs, 0, b'"')?.0
+    } else if rhs.starts_with('\'') {
+        parse_quoted_string(rhs, 0, b'\'')?.0
+    } else {
+        let no_comment = rhs.split(" #").next().unwrap_or(rhs).trim();
+        if no_comment.is_empty()
+            || matches!(
+                no_comment.to_ascii_lowercase().as_str(),
+                "true" | "false" | "null" | "~"
+            )
+            || no_comment
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.'))
+        {
+            return None;
+        }
+        no_comment.to_string()
+    };
+    Some((raw_key.to_string(), val))
+}
+
+fn find_unquoted_byte(s: &str, target: u8) -> Option<usize> {
+    let mut in_str: Option<u8> = None;
+    let mut esc = false;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        if let Some(q) = in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' && q == b'"' {
+                esc = true;
+            } else if b == q {
+                in_str = None;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_str = Some(b);
+            continue;
+        }
+        if b == target {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn find_yaml_colon(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut in_str: Option<u8> = None;
+    let mut esc = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' && q == b'"' {
+                esc = true;
+            } else if b == q {
+                in_str = None;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_str = Some(b);
+            continue;
+        }
+        if b == b':' && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn extract_kv_from_snippet(lang_name: &str, text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match lang_name {
+        "toml" => extract_toml_kv(trimmed),
+        "yaml" => extract_yaml_kv(trimmed).or_else(|| extract_json_kv_single(trimmed)),
+        _ => extract_json_kv_single(trimmed).or_else(|| extract_yaml_kv(trimmed)),
+    }
+}
+
+fn extract_json_kv_single(text: &str) -> Option<(String, String)> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let (key, after_key) = parse_quoted_string(text, i, b'"')?;
+        let mut j = after_key;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b':' {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len()
+                && bytes[j] == b'"'
+                && let Some((val, _)) = parse_quoted_string(text, j, b'"')
+            {
+                return Some((key, val));
+            }
+        }
+        i = after_key;
+    }
+    None
+}
+
+fn should_suppress_cfg_secret_mnet(
+    iac_f: &IacFinding,
+    lang_name: &str,
+    src: &str,
+    line_offsets: &[u32],
+    dist: &RepoConfigDistribution,
+    cfg_model: &maple_lower::LoadedMnet,
+) -> bool {
+    let span_txt = slice_span_usize(src, iac_f.byte_span.0, iac_f.byte_span.1);
+    let kv = extract_kv_from_snippet(lang_name, span_txt).or_else(|| {
+        let start_b = iac_f.byte_span.0.min(src.len()) as u32;
+        let (line_1based, _) = resolve_byte_offset(line_offsets, start_b);
+        let line_txt = extract_snippet(src, line_offsets, line_1based);
+        extract_kv_from_snippet(lang_name, &line_txt)
+    });
+    let Some((parsed_key, value_str)) = kv else {
+        return false;
+    };
+
+    let path_parts: Vec<&str> = iac_f
+        .resource_name
+        .split('.')
+        .map(str::trim)
+        .filter(|seg| {
+            !seg.is_empty()
+                && !seg.bytes().all(|b| b.is_ascii_digit())
+                && !(seg.starts_with('[') && seg.ends_with(']'))
+        })
+        .collect();
+
+    let (key_str, section_parts): (&str, &[&str]) =
+        if let Some((&last, rest)) = path_parts.split_last() {
+            (last, rest)
+        } else {
+            (parsed_key.as_str(), &[])
+        };
+    if key_str.is_empty() {
+        return false;
+    }
+
+    let mut key_tokens = split_ident(key_str);
+    if key_tokens.is_empty() {
+        key_tokens.push(key_str.to_ascii_lowercase());
+    }
+    let mut section_tokens: Vec<String> = Vec::new();
+    for &seg in section_parts {
+        section_tokens.extend(split_ident(seg));
+    }
+
+    let key_tok_refs: Vec<&str> = key_tokens.iter().map(String::as_str).collect();
+    let sec_tok_refs: Vec<&str> = section_tokens.iter().map(String::as_str).collect();
+    let stats = dist.stats_for(key_str, &value_str);
+    let feats = extract_config_secret_features(&key_tok_refs, &sec_tok_refs, &value_str, &stats);
+
+    matches!(
+        infer_config_secret_with_model(cfg_model, &feats),
+        Some(InferredConfigRole::BenignSchema | InferredConfigRole::PlaceholderRef)
+    )
+}
+
+// -----------------------------------------------------------------------------
+// Pass 1.5 MNET0003 Assertion Guard & Nonnull Contract Helpers
+// -----------------------------------------------------------------------------
+
+fn is_explicit_nullable_stdlib(name: &str) -> bool {
+    matches!(
+        name,
+        "malloc"
+            | "calloc"
+            | "realloc"
+            | "fopen"
+            | "fdopen"
+            | "freopen"
+            | "strchr"
+            | "strrchr"
+            | "strstr"
+            | "getenv"
+            | "strdup"
+            | "strndup"
+            | "aligned_alloc"
+    )
+}
+
+fn slice_span_usize(src: &str, start: usize, end: usize) -> &str {
+    let s = start.min(src.len());
+    let e = end.min(src.len());
+    if s <= e && src.is_char_boundary(s) && src.is_char_boundary(e) {
+        &src[s..e]
+    } else {
+        ""
+    }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_null_deref_guarded_by_discovered_assertion(
+    func: &LoweredFunction,
+    src: &str,
+    hit_inst_idx: u32,
+    var_id: u16,
+    origin_inst: u32,
+    sink_span: (u32, u32),
+    guards: &HashSet<String>,
+) -> bool {
+    let (sink_start, sink_end) = sink_span;
+
+    // 1. CFG-level callsite check: an earlier call to a discovered assertion guard on `var_id`
+    //    without any intervening redefinition or nullability reset on `var_id`.
+    for cs in &func.call_sites {
+        if cs.start_byte >= sink_start || cs.inst_idx >= hit_inst_idx {
+            continue;
+        }
+        if !guards.contains(&cs.method_name) && !guards.contains(&cs.callee_raw) {
+            continue;
+        }
+        if cs.arg_vars.first() != Some(&var_id) {
+            continue;
+        }
+        let redefined = func
+            .insts
+            .get((cs.inst_idx as usize + 1)..(hit_inst_idx as usize))
+            .unwrap_or(&[])
+            .iter()
+            .any(|inst| {
+                inst.dst == var_id
+                    && (matches!(inst.op, OP_SOURCE | OP_KILL | OP_COPY | OP_CALL_SUMMARY)
+                        || (inst.op == OP_TYPESTATE
+                            && inst.aux == TS_OP_SET
+                            && (inst.imm & TS_MAYBE_NULL) != 0))
+            });
+        if !redefined {
+            return true;
+        }
+    }
+
+    // 2. Source-level check (essential for C/C++ `#define` assertion macros and condition
+    //    arguments such as `guard(ptr != NULL)` before dereferencing `*ptr` / `ptr->f`).
+    let mut candidates = extract_deref_candidate_vars(func, src, origin_inst, sink_start, sink_end);
+    candidates.sort_unstable();
+    candidates.dedup();
+    if candidates.is_empty() {
+        return false;
+    }
+
+    let mut search_start = (func.start_byte as usize).min(src.len());
+    if origin_inst != MAPLE_NO_ORIGIN
+        && let Some(&(_, orig_e)) = func.inst_spans.get(origin_inst as usize)
+        && (orig_e as usize) <= (sink_start as usize)
+        && (orig_e as usize) >= search_start
+    {
+        search_start = orig_e as usize;
+    }
+    let prefix = slice_span_usize(src, search_start, sink_start as usize);
+    if prefix.is_empty() {
+        return false;
+    }
+
+    let bytes = prefix.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_str: Option<u8> = None;
+    let mut esc = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+
+    while i < len {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_str = Some(b);
+            i += 1;
+            continue;
+        }
+
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let ident_start = i;
+            while i < len && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let ident = &prefix[ident_start..i];
+            if guards.contains(ident) {
+                let mut k = i;
+                while k < len && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < len
+                    && bytes[k] == b'('
+                    && let Some(close_idx) = find_matching_paren_in_src(prefix, k)
+                {
+                    let args_inner = &prefix[k + 1..close_idx];
+                    let after_call = &prefix[close_idx + 1..];
+                    for &var in &candidates {
+                        if arg_asserts_nonnull(args_inner, var)
+                            && !has_var_reassignment(after_call, var)
+                        {
+                            return true;
+                        }
+                    }
+                    i = close_idx + 1;
+                    continue;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    false
+}
+
+fn extract_deref_candidate_vars<'a>(
+    func: &LoweredFunction,
+    src: &'a str,
+    origin_inst: u32,
+    sink_start: u32,
+    sink_end: u32,
+) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let sink_txt = slice_span_usize(src, sink_start as usize, sink_end as usize).trim();
+    if let Some(id) = extract_deref_ident_from_expr(sink_txt) {
+        out.push(id);
+    }
+
+    if origin_inst != MAPLE_NO_ORIGIN
+        && let Some(&(orig_s, orig_e)) = func.inst_spans.get(origin_inst as usize)
+    {
+        let orig_txt = slice_span_usize(src, orig_s as usize, orig_e as usize).trim();
+        if let Some(id) = extract_lhs_ident_from_assign(orig_txt) {
+            out.push(id);
+        }
+        // If `orig_span` covers only the RHS call (e.g. `malloc(...)`), scan backwards to the `=`.
+        let fn_start = (func.start_byte as usize).min(src.len());
+        let os = (orig_s as usize).min(src.len());
+        if os > fn_start && src.is_char_boundary(fn_start) && src.is_char_boundary(os) {
+            let lb = os.saturating_sub(96).max(fn_start);
+            let mut lb_aligned = lb;
+            while lb_aligned < os && !src.is_char_boundary(lb_aligned) {
+                lb_aligned += 1;
+            }
+            let before = src[lb_aligned..os]
+                .rsplit([';', '{', '}'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if let Some(lhs) = strip_trailing_single_eq(before)
+                .or_else(|| find_single_assign_eq(before).map(|eq| before[..eq].trim()))
+                && let Some(id) = extract_trailing_ident_local(lhs)
+            {
+                out.push(id);
+            }
+        }
+    }
+
+    out
+}
+
+fn extract_deref_ident_from_expr(expr: &str) -> Option<&str> {
+    let lhs_only = find_single_assign_eq(expr)
+        .map(|eq| expr[..eq].trim())
+        .unwrap_or_else(|| expr.trim());
+    let s = strip_outer_parens_local(lhs_only);
+    if s.is_empty() {
+        return None;
+    }
+    let core = if let Some(rest) = s.strip_prefix('*') {
+        strip_outer_parens_local(rest.trim())
+    } else {
+        s
+    };
+    let head = core
+        .split("->")
+        .next()
+        .unwrap_or(core)
+        .split('.')
+        .next()
+        .unwrap_or(core)
+        .split('[')
+        .next()
+        .unwrap_or(core)
+        .trim();
+    let clean = strip_outer_parens_local(head)
+        .trim_start_matches('*')
+        .trim();
+    let bytes = clean.as_bytes();
+    if !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes.iter().all(|&b| is_ident_byte(b))
+    {
+        Some(clean)
+    } else {
+        None
+    }
+}
+
+fn extract_lhs_ident_from_assign(stmt: &str) -> Option<&str> {
+    let eq_idx = find_single_assign_eq(stmt)?;
+    let lhs = stmt[..eq_idx].trim();
+    extract_trailing_ident_local(lhs)
+}
+
+fn find_single_assign_eq(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'=' {
+            let prev = i.checked_sub(1).map(|p| bytes[p]);
+            let next = bytes.get(i + 1).copied();
+            if !matches!(prev, Some(b'=' | b'!' | b'<' | b'>')) && next != Some(b'=') {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn strip_trailing_single_eq(s: &str) -> Option<&str> {
+    if let Some(lhs) = s.strip_suffix(":=") {
+        return Some(lhs.trim());
+    }
+    if s.ends_with('=')
+        && !s.ends_with("==")
+        && !s.ends_with("!=")
+        && !s.ends_with("<=")
+        && !s.ends_with(">=")
+    {
+        return s.strip_suffix('=').map(str::trim);
+    }
+    None
+}
+
+fn extract_trailing_ident_local(s: &str) -> Option<&str> {
+    let trimmed = s.trim_end_matches(|c: char| c.is_ascii_whitespace() || c == ')');
+    let bytes = trimmed.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && !is_ident_byte(bytes[end - 1]) {
+        if matches!(bytes[end - 1], b'*' | b'&') {
+            end -= 1;
+        } else {
+            return None;
+        }
+    }
+    let mut start = end;
+    while start > 0 && is_ident_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    if start < end && !bytes[start].is_ascii_digit() {
+        Some(&trimmed[start..end])
+    } else {
+        None
+    }
+}
+
+fn strip_outer_parens_local(mut s: &str) -> &str {
+    while s.starts_with('(') && s.ends_with(')') && s.len() >= 2 {
+        let inner = &s[1..s.len() - 1];
+        let mut depth = 0i32;
+        let mut balanced = true;
+        for b in inner.bytes() {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth < 0 {
+                    balanced = false;
+                    break;
+                }
+            }
+        }
+        if balanced && depth == 0 {
+            s = inner.trim();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn find_matching_paren_in_src(src: &str, open_idx: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str: Option<u8> = None;
+    let mut esc = false;
+    for (idx, &b) in bytes.iter().enumerate().skip(open_idx) {
+        if let Some(q) = in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == q {
+                in_str = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_str = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn arg_asserts_nonnull(args_inner: &str, var: &str) -> bool {
+    // Only inspect the first argument before any top-level comma (assertion macros often take
+    // `(cond, "message", ...)`).
+    let first_arg = split_top_level_first_arg(args_inner);
+    let cleaned = strip_outer_parens_local(first_arg.trim());
+    if cleaned.is_empty() {
+        return false;
+    }
+
+    // Split top-level `&&` conjuncts: if ANY conjunct proves `var` is non-null (and there is
+    // no top-level `||`), then `var` is guaranteed non-null after the assertion succeeds.
+    if has_top_level_or(cleaned) {
+        return false;
+    }
+
+    for part in split_top_level_and(cleaned) {
+        let conj = strip_outer_parens_local(part.trim());
+        if conj == var {
+            return true;
+        }
+        if let Some((lhs, rhs)) = conj.split_once("!=") {
+            let l = strip_outer_parens_local(lhs.trim());
+            let r = strip_outer_parens_local(rhs.trim());
+            if (l == var && is_null_literal_token(r)) || (r == var && is_null_literal_token(l)) {
+                return true;
+            }
+        }
+        if let Some((lhs, rhs)) = conj.split_once(" is not ") {
+            let l = strip_outer_parens_local(lhs.trim());
+            let r = strip_outer_parens_local(rhs.trim());
+            if l == var && is_null_literal_token(r) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_null_literal_token(tok: &str) -> bool {
+    let t = tok.trim();
+    matches!(t, "NULL" | "0" | "nullptr" | "nil" | "null" | "None")
+        || t == "(void *)0"
+        || t == "(void*)0"
+}
+
+fn split_top_level_first_arg(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str: Option<u8> = None;
+    let mut esc = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == q {
+                in_str = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_str = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => return &s[..i],
+            _ => {}
+        }
+    }
+    s
+}
+
+fn has_top_level_or(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str: Option<u8> = None;
+    let mut esc = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_str = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'|' if depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b'|' => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn split_top_level_and(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut in_str: Option<u8> = None;
+    let mut esc = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_str = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'&' if depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
+                parts.push(&s[start..i]);
+                i += 2;
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn has_var_reassignment(after: &str, var: &str) -> bool {
+    let ab = after.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = after[pos..].find(var) {
+        let abs = pos + rel;
+        let before_ok = abs == 0 || !is_ident_byte(ab[abs - 1]);
+        let after_idx = abs + var.len();
+        let after_ok = after_idx == ab.len() || !is_ident_byte(ab[after_idx]);
+        if before_ok && after_ok {
+            // Skip pointer dereference writes like `*ptr = 1;` (which write through `ptr`,
+            // NOT reassigning `ptr` itself!).
+            let prev_non_ws = after[..abs].trim_end().as_bytes().last().copied();
+            if prev_non_ws != Some(b'*') && prev_non_ws != Some(b'.') && prev_non_ws != Some(b'>') {
+                let tail = after[after_idx..].trim_start();
+                if (tail.starts_with('=') && !tail.starts_with("==")) || tail.starts_with(":=") {
+                    return true;
+                }
+            }
+        }
+        pos = after_idx;
+    }
+    false
+}
+
+fn is_null_deref_from_nonnull_contract(
+    func: &LoweredFunction,
+    src: &str,
+    line_offsets: &[u32],
+    var_id: u16,
+    origin_inst: u32,
+    contracts: &HashSet<String>,
+) -> bool {
+    if origin_inst == MAPLE_NO_ORIGIN {
+        return false;
+    }
+    let orig_span = func.inst_spans.get(origin_inst as usize).copied();
+
+    for cs in &func.call_sites {
+        let matches_origin = cs.inst_idx == origin_inst
+            || (cs.ret_var == var_id
+                && orig_span.is_some_and(|(os, oe)| cs.start_byte <= oe && cs.end_byte >= os));
+        if matches_origin
+            && contracts.contains(&cs.method_name)
+            && !is_explicit_nullable_stdlib(&cs.method_name)
+        {
+            return true;
+        }
+    }
+
+    if let Some((orig_s, _)) = orig_span {
+        let (orig_line, _) = resolve_byte_offset(line_offsets, orig_s);
+        let line_txt = extract_snippet(src, line_offsets, orig_line);
+        let rhs = find_single_assign_eq(&line_txt)
+            .map(|eq| &line_txt[eq + 1..])
+            .unwrap_or(&line_txt);
+        let bytes = rhs.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                while i < bytes.len() && is_ident_byte(bytes[i]) {
+                    i += 1;
+                }
+                let ident = &rhs[start..i];
+                let mut k = i;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len()
+                    && bytes[k] == b'('
+                    && contracts.contains(ident)
+                    && !is_explicit_nullable_stdlib(ident)
+                {
+                    return true;
+                }
+                continue;
+            }
+            i += 1;
+        }
+    }
+
+    false
 }

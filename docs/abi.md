@@ -54,3 +54,26 @@ Maple ABI v3 implements the **256-bit 3-Plane Abstract Virtual Machine** with **
 | `OP_CHARSET_SINK` | 18 | `0` | `rule_id` | `var` | `0` | `mask_idx` | Emit `MapleHit` if `(out[src1].charset & charset_masks[imm]) != 0` (SIMD AND + non-zero check) |
 | `OP_TYPESTATE` | 19 | `0=SET, 1=CLR, 2=CHK` | `var` (0/1) / `rule_id` (2) | `var` (2) | `0` | `ts_mask` | Unified typestate set/clear/check on `taint` bits `36..52` (+ records `out_summary.param_typestate_out` on SET) |
 | `OP_INT_CHECK` | 20 | `0=NONZERO, 1=IN_BOUNDS, 2=SIZE_LE, 3=I32_RANGE` | `rule_id` | `val_or_idx` | `cap_var` (1/2) | `guard_haz_mask` | Final-pass integer zero / constant OOB / tainted dynamic bounds / 32-bit signed range check emitting `MapleHit` |
+
+## Quantized Assembly INT8 Micro-Classifier Formats (`MNET0002` & `MNET0003`)
+
+`maple_infer_int8` evaluates any sparse-feature 2-layer INT8 MLP with `input_dim >= 1`, `hidden_dim == 32`, `num_classes in 1..=64`, and `shift1 in 0..=31`. Binary images use a 24-byte little-endian header:
+
+| Offset | Type | Field |
+| :---: | :--- | :--- |
+| `0..8` | `[u8; 8]` | Magic: `"MNET0002"` (legacy callsite-only) or `"MNET0003"` (graph + structural / distributional) |
+| `8..12` | `u32` | `input_dim` (`512` for `MNET0002`; `768` for `MNET0003` API/Graph; `256` for `MNET0003` Config/Secret) |
+| `12..16` | `u32` | `hidden_dim` (`32`) |
+| `16..20` | `u32` | `num_classes` (`24` for `MNET0002`; `28` for `MNET0003` API/Graph; `3` for `MNET0003` Config/Secret) |
+| `20..24` | `u32` | `shift1` (`0..=31`) |
+
+Followed immediately by `w1: [i8; input_dim * 32]` (row-major `[feat_idx * 32 + h]`), `b1: [i32; 32]`, `w2: [i8; num_classes * 32]` (row-major `[cls * 32 + h]`), and `b2: [i32; num_classes]`.
+
+### `MNET0003` Class Extensions
+- **Graph + Structural API Role Model (`768 -> 32 -> 28`):**
+  - Classes `0..24`: identical to `MNET0002` (`MNET_CLS_NONE`..`MNET_CLS_SAFE_DESER_XML`).
+  - `24` (`MNET_CLS_ASSERTION_GUARD`), `25` (`MNET_CLS_FRAMEWORK_SINK_WRAPPER`), `26` (`MNET_CLS_NULLABLE_CONTRACT`), `27` (`MNET_CLS_NONNULL_CONTRACT`).
+  - Buckets `0..512`: FNV-1a hashed callsite lexical/structural features; buckets `512..768`: zero-collision graph, CFG, belief-ratio, and Pass 1 charset/lattice features.
+- **Distributional Config/Secret Anomaly Model (`256 -> 32 -> 3`):**
+  - `0` (`MNET_CFG_BENIGN_SCHEMA`), `1` (`MNET_CFG_HARDCODED_SECRET`), `2` (`MNET_CFG_PLACEHOLDER_REF`).
+  - Buckets `0..128`: FNV-1a hashed key/section tokens; buckets `128..256`: zero-collision entropy, repo key frequency, z-score, character-class, length, and interaction features.
