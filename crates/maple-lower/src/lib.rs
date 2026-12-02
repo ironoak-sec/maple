@@ -9,6 +9,7 @@ pub mod linker;
 pub mod lower;
 pub mod mnet;
 pub mod repo_context;
+pub mod str_expr;
 
 pub use catalog::{RuleInfo, SinkSpec, all_sast_rules, rule_by_id};
 pub use charset::{
@@ -29,6 +30,10 @@ pub use mnet::{
 };
 pub use repo_context::{
     MacroGraphInfo, RepoConfigDistribution, RepoGraphContext, analyze_repo_graph_context,
+};
+pub use str_expr::{
+    MaterializedTemplate, STR_EXPR_MAX_CONST_BYTES, STR_EXPR_MAX_HOLES, STR_EXPR_MAX_PARTS,
+    SinkStrExpr, StrExpr, StrPart,
 };
 
 #[cfg(test)]
@@ -8153,5 +8158,512 @@ def route_search(q):
         );
         let raw_cfg = infer_config_secret_logits(&cfg_model, &[179]).expect("3 logits");
         assert_eq!(raw_cfg, [0, 3200, 0]);
+    }
+
+    #[test]
+    fn str_expr_algebra_bounds_materialize_bind_instantiate_substitute() {
+        // Adjacent const auto-merge & empty const dropping
+        let a = StrExpr::const_str("SELECT * FROM ");
+        let b = StrExpr::const_str("users WHERE id = ");
+        let merged = a
+            .concat(&b)
+            .concat(&StrExpr::hole(3))
+            .concat(&StrExpr::const_str(""));
+        assert_eq!(
+            merged.parts,
+            vec![
+                StrPart::Const("SELECT * FROM users WHERE id = ".to_string()),
+                StrPart::Hole { var_id: 3 },
+            ]
+        );
+        assert!(merged.has_const());
+        assert!(merged.has_hole());
+        assert!(merged.is_erasure_shape());
+
+        // Whitespace-only const is NOT an erasure shape
+        let ws = StrExpr::const_str("   ").concat(&StrExpr::hole(1));
+        assert!(!ws.has_const());
+        assert!(!ws.is_erasure_shape());
+        assert!(ws.materialize().is_none());
+
+        // Pure const or pure hole cannot materialize
+        assert!(StrExpr::const_str("SELECT 1").materialize().is_none());
+        assert!(StrExpr::hole(0).materialize().is_none());
+
+        // Bounds capping: STR_EXPR_MAX_CONST_BYTES (with multi-byte UTF-8 safety) & STR_EXPR_MAX_PARTS
+        let big_utf8 = "é".repeat(STR_EXPR_MAX_CONST_BYTES);
+        let capped_const = StrExpr::const_str(&big_utf8);
+        match &capped_const.parts[0] {
+            StrPart::Const(s) => assert!(s.len() <= STR_EXPR_MAX_CONST_BYTES),
+            other => panic!("expected Const, got {other:?}"),
+        }
+
+        let mut many_parts = Vec::new();
+        for i in 0..64u16 {
+            many_parts.push(StrPart::Const("x".to_string()));
+            many_parts.push(StrPart::Hole { var_id: i });
+        }
+        let capped_parts = StrExpr::from_parts(many_parts);
+        assert!(capped_parts.parts.len() <= STR_EXPR_MAX_PARTS);
+
+        // Multi-hole materialize: deterministic IDs, reuse same hole_id for duplicate var_id,
+        // const_skeleton separates consts across holes so keywords never fuse across untrusted holes
+        let split_kw = StrExpr::from_parts(vec![
+            StrPart::Const("SEL".to_string()),
+            StrPart::Hole { var_id: 10 },
+            StrPart::Const("ECT ".to_string()),
+            StrPart::Hole { var_id: 20 },
+            StrPart::Const(" AND ".to_string()),
+            StrPart::Hole { var_id: 10 },
+        ]);
+        let mat = split_kw.materialize().expect("materialized template");
+        assert_eq!(
+            mat.template,
+            "SEL__MAPLE_H0__ECT __MAPLE_H1__ AND __MAPLE_H0__"
+        );
+        assert_eq!(mat.hole_vars, vec![(0, 10), (1, 20)]);
+        assert!(!mat.const_skeleton.contains("SELECT"));
+        assert_eq!(mat.const_skeleton, "SEL ECT  AND ");
+
+        // Cap distinct materialized holes at STR_EXPR_MAX_HOLES (8)
+        let mut twelve_holes = vec![StrPart::Const("SELECT ".to_string())];
+        for i in 0..12u16 {
+            twelve_holes.push(StrPart::Hole { var_id: i });
+            twelve_holes.push(StrPart::Const(",".to_string()));
+        }
+        let mat12 = StrExpr::from_parts(twelve_holes)
+            .materialize()
+            .expect("capped materialize");
+        assert_eq!(mat12.hole_vars.len(), STR_EXPR_MAX_HOLES);
+        assert!(mat12.template.contains("__MAPLE_H0__"));
+        assert!(mat12.template.contains("__MAPLE_H7__"));
+        assert!(!mat12.template.contains("__MAPLE_H8__"));
+
+        // bind_params + instantiate + substitute_var
+        let raw_where = StrExpr::from_parts(vec![
+            StrPart::Const("WHERE name = '".to_string()),
+            StrPart::Hole { var_id: 7 },
+            StrPart::Const("' AND org = '".to_string()),
+            StrPart::Hole { var_id: 9 },
+            StrPart::Const("'".to_string()),
+        ]);
+        let summary = raw_where.bind_params(&[7, 9]);
+        assert_eq!(
+            summary.parts,
+            vec![
+                StrPart::Const("WHERE name = '".to_string()),
+                StrPart::Param { param_idx: 0 },
+                StrPart::Const("' AND org = '".to_string()),
+                StrPart::Param { param_idx: 1 },
+                StrPart::Const("'".to_string()),
+            ]
+        );
+        let org_const = StrExpr::const_str("acme");
+        let inst = summary.instantiate(&[None, Some(&org_const)], &[42, 43]);
+        assert_eq!(
+            inst.parts,
+            vec![
+                StrPart::Const("WHERE name = '".to_string()),
+                StrPart::Hole { var_id: 42 },
+                StrPart::Const("' AND org = 'acme'".to_string()),
+            ]
+        );
+
+        let outer = StrExpr::from_parts(vec![
+            StrPart::Const("SELECT * FROM users ".to_string()),
+            StrPart::Hole { var_id: 99 },
+        ]);
+        let composed = outer.substitute_var(99, &inst);
+        assert_eq!(
+            composed.parts,
+            vec![
+                StrPart::Const("SELECT * FROM users WHERE name = '".to_string()),
+                StrPart::Hole { var_id: 42 },
+                StrPart::Const("' AND org = 'acme'".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn str_expr_python_multi_hole_fstring_preserves_distinct_holes() {
+        let src = r#"
+def query_users(uid, uname):
+    q = f"SELECT * FROM users WHERE id = {uid} AND name = '{uname}'"
+    print(q)
+    len(q)
+    repr(q)
+    cursor.execute(q)
+    custom_db_exec(q)
+"#;
+        let lf = parse_and_lower(0, "multi_hole.py", "python", src);
+        let func = lf
+            .functions
+            .iter()
+            .find(|f| f.name == "query_users")
+            .expect("query_users lowered");
+
+        // Harmless print/len/repr calls must NOT produce SinkStrExprs
+        assert!(
+            !func
+                .sink_str_exprs
+                .iter()
+                .any(|s| matches!(s.callee_name.as_str(), "print" | "len" | "repr")),
+            "print/len/repr must be excluded from SinkStrExpr; got {:?}",
+            func.sink_str_exprs
+        );
+
+        // Known catalog sink (`cursor.execute`) -> known_rule_id = Some(1)
+        let known = func
+            .sink_str_exprs
+            .iter()
+            .find(|s| s.known_rule_id == Some(1))
+            .expect("expected known SQLi SinkStrExpr");
+        assert_eq!(known.callee_name, "cursor.execute");
+        assert_eq!(known.expr.parts.len(), 5, "parts = {:?}", known.expr.parts);
+        let (uid_var, uname_var) = match known.expr.parts.as_slice() {
+            [
+                StrPart::Const(c0),
+                StrPart::Hole { var_id: v0 },
+                StrPart::Const(c1),
+                StrPart::Hole { var_id: v1 },
+                StrPart::Const(c2),
+            ] => {
+                assert_eq!(c0, "SELECT * FROM users WHERE id = ");
+                assert_eq!(c1, " AND name = '");
+                assert_eq!(c2, "'");
+                assert_ne!(
+                    v0, v1,
+                    "distinct interpolated vars must keep distinct Hole var_ids"
+                );
+                (*v0, *v1)
+            }
+            other => panic!("unexpected parts: {other:?}"),
+        };
+        let mat = known.expr.materialize().expect("materialize multi-hole");
+        assert_eq!(
+            mat.template,
+            "SELECT * FROM users WHERE id = __MAPLE_H0__ AND name = '__MAPLE_H1__'"
+        );
+        assert_eq!(mat.hole_vars, vec![(0, uid_var), (1, uname_var)]);
+
+        // Escaping unknown call (`custom_db_exec`) -> known_rule_id = None
+        let escaping = func
+            .sink_str_exprs
+            .iter()
+            .find(|s| s.known_rule_id.is_none() && s.callee_name == "custom_db_exec")
+            .expect("expected escaping unknown-call SinkStrExpr");
+        assert_eq!(escaping.expr, known.expr);
+    }
+
+    #[test]
+    fn str_expr_cross_file_composition_two_and_three_hop() {
+        let file_b = r#"
+def build_where(n):
+    return f"WHERE name = '{n}'"
+"#;
+        let file_a = r#"
+from file_b import build_where
+
+def handle(user):
+    clause = build_where(user)
+    q = "SELECT * FROM users " + clause
+    custom_db_exec(q)
+"#;
+        let mut files = vec![
+            parse_and_lower(0, "file_a.py", "python", file_a),
+            parse_and_lower(1, "file_b.py", "python", file_b),
+        ];
+
+        // Before linking, `build_where` already captured its parameterized `ret_str_expr`
+        let build_where_fn = files[1]
+            .functions
+            .iter()
+            .find(|f| f.name == "build_where")
+            .expect("build_where");
+        assert_eq!(
+            build_where_fn.ret_str_expr,
+            Some(StrExpr::from_parts(vec![
+                StrPart::Const("WHERE name = '".to_string()),
+                StrPart::Param { param_idx: 0 },
+                StrPart::Const("'".to_string()),
+            ]))
+        );
+
+        let linked = link_workspace(&mut files);
+        assert_eq!(linked.resolved_calls, 1);
+
+        let handle_fn = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "handle")
+            .expect("handle");
+        assert_eq!(
+            handle_fn.sink_str_exprs.len(),
+            1,
+            "expected ONE composed SinkStrExpr at escaping boundary, got {:?}",
+            handle_fn.sink_str_exprs
+        );
+        let sse = &handle_fn.sink_str_exprs[0];
+        assert_eq!(sse.known_rule_id, None);
+        assert_eq!(sse.callee_name, "custom_db_exec");
+        match sse.expr.parts.as_slice() {
+            [
+                StrPart::Const(prefix),
+                StrPart::Hole { var_id },
+                StrPart::Const(suffix),
+            ] => {
+                assert_eq!(prefix, "SELECT * FROM users WHERE name = '");
+                assert_eq!(suffix, "'");
+                assert!(
+                    (*var_id as u32) < handle_fn.num_vars,
+                    "hole var_id {var_id} must be valid register in handle"
+                );
+            }
+            other => panic!("expected composed 3-part StrExpr, got {other:?}"),
+        }
+
+        // 3-hop chain + direct pass-through (`q = build_full(user); custom_db_exec(q)`)
+        let file_c3 = r#"
+def quote_val(x):
+    return f"'{x}'"
+"#;
+        let file_b3 = r#"
+from file_c3 import quote_val
+
+def build_full(n):
+    q = quote_val(n)
+    return "SELECT * FROM accounts WHERE name = " + q
+"#;
+        let file_a3 = r#"
+from file_b3 import build_full
+
+def entry(user):
+    sql = build_full(user)
+    custom_db_exec(sql)
+"#;
+        let mut files3 = vec![
+            parse_and_lower(0, "file_a3.py", "python", file_a3),
+            parse_and_lower(1, "file_b3.py", "python", file_b3),
+            parse_and_lower(2, "file_c3.py", "python", file_c3),
+        ];
+        let _ = link_workspace(&mut files3);
+        let entry_fn = files3[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "entry")
+            .expect("entry");
+        assert_eq!(
+            entry_fn.sink_str_exprs.len(),
+            1,
+            "direct pass-through 3-hop call should promote ONE SinkStrExpr, got {:?}",
+            entry_fn.sink_str_exprs
+        );
+        let mat3 = entry_fn.sink_str_exprs[0]
+            .expr
+            .materialize()
+            .expect("materialize 3-hop");
+        assert_eq!(
+            mat3.template,
+            "SELECT * FROM accounts WHERE name = '__MAPLE_H0__'"
+        );
+    }
+
+    #[test]
+    fn str_expr_class_field_composition_forward_and_reverse_order() {
+        // Forward order: setter declared before reader
+        let fwd_src = r#"
+class Repo:
+    def set_filter(self, n):
+        self.where_sql = f"WHERE name = '{n}'"
+
+    def run(self):
+        q = "SELECT * FROM t " + self.where_sql
+        custom_db_exec(q)
+"#;
+        let lf_fwd = parse_and_lower(0, "repo_fwd.py", "python", fwd_src);
+        assert!(
+            lf_fwd
+                .field_str_exprs
+                .contains_key(&("Repo".to_string(), "where_sql".to_string())),
+            "expected field_str_exprs entry for (Repo, where_sql)"
+        );
+        let run_fwd = lf_fwd
+            .functions
+            .iter()
+            .find(|f| f.name == "run")
+            .expect("run");
+        let sse_fwd = run_fwd
+            .sink_str_exprs
+            .iter()
+            .find(|s| s.callee_name == "custom_db_exec")
+            .expect("expected composed class-field SinkStrExpr");
+        let mat_fwd = sse_fwd.expr.materialize().expect("materialize fwd field");
+        assert_eq!(
+            mat_fwd.template,
+            "SELECT * FROM t WHERE name = '__MAPLE_H0__'"
+        );
+        assert!((mat_fwd.hole_vars[0].1 as u32) < run_fwd.num_vars);
+
+        // Reverse order: reader declared BEFORE setter -> resolved via link_workspace!
+        let rev_src = r#"
+class RepoRev:
+    def run(self):
+        q = "SELECT * FROM t " + self.where_sql
+        custom_db_exec(q)
+
+    def set_filter(self, n):
+        self.where_sql = f"WHERE name = '{n}'"
+"#;
+        let mut rev_files = vec![parse_and_lower(0, "repo_rev.py", "python", rev_src)];
+        let _ = link_workspace(&mut rev_files);
+        let run_rev = rev_files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "run")
+            .expect("run rev");
+        let sse_rev = run_rev
+            .sink_str_exprs
+            .iter()
+            .find(|s| s.callee_name == "custom_db_exec")
+            .expect("expected reverse-order class-field SinkStrExpr after linking");
+        let mat_rev = sse_rev.expr.materialize().expect("materialize rev field");
+        assert_eq!(
+            mat_rev.template,
+            "SELECT * FROM t WHERE name = '__MAPLE_H0__'"
+        );
+        assert!((mat_rev.hole_vars[0].1 as u32) < run_rev.num_vars);
+    }
+
+    #[test]
+    fn str_expr_polyglot_branches_formatters_builders_and_transformers() {
+        // 1. Python `%` formatting + branch `+=`
+        let py_src = r#"
+def run_py(cond, uid, tag):
+    q1 = "SELECT * FROM u WHERE id = %s AND tag = '%s'" % (uid, tag)
+    custom_exec(q1)
+    q2 = "SELECT * FROM u "
+    if cond:
+        q2 += f"WHERE id = {uid}"
+    custom_exec(q2)
+"#;
+        let py_lf = parse_and_lower(0, "poly.py", "python", py_src);
+        let py_fn = py_lf.functions.iter().find(|f| f.name == "run_py").unwrap();
+        let py_templates: Vec<String> = py_fn
+            .sink_str_exprs
+            .iter()
+            .filter_map(|s| s.expr.materialize().map(|m| m.template))
+            .collect();
+        assert!(
+            py_templates
+                .iter()
+                .any(|t| t == "SELECT * FROM u WHERE id = __MAPLE_H0__ AND tag = '__MAPLE_H1__'"),
+            "expected Python % multi-hole template in {py_templates:?}"
+        );
+        assert!(
+            py_templates
+                .iter()
+                .any(|t| t == "SELECT * FROM u WHERE id = __MAPLE_H0__"),
+            "expected branch-joined += template in {py_templates:?}"
+        );
+
+        // 2. TypeScript template literal with two distinct holes
+        let ts_src = r#"
+export function runTs(uid: string, role: string) {
+    const q = `SELECT * FROM u WHERE id = ${uid} AND role = '${role}'`;
+    customQuery(q);
+}
+"#;
+        let ts_lf = parse_and_lower(1, "poly.ts", "typescript", ts_src);
+        let ts_fn = ts_lf.functions.iter().find(|f| f.name == "runTs").unwrap();
+        let ts_sse = ts_fn
+            .sink_str_exprs
+            .iter()
+            .find(|s| s.callee_name == "customQuery")
+            .expect("TS SinkStrExpr");
+        let ts_mat = ts_sse.expr.materialize().expect("TS materialize");
+        assert_eq!(
+            ts_mat.template,
+            "SELECT * FROM u WHERE id = __MAPLE_H0__ AND role = '__MAPLE_H1__'"
+        );
+        assert_eq!(ts_mat.hole_vars.len(), 2);
+
+        // 3. Java StringBuilder.append + toString
+        let java_src = r#"
+public class BuilderDemo {
+    public void run(String uid) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("SELECT * FROM u WHERE id = '");
+        sb.append(uid);
+        sb.append("'");
+        customExec(sb.toString());
+    }
+}
+"#;
+        let java_lf = parse_and_lower(2, "BuilderDemo.java", "java", java_src);
+        let java_fn = java_lf.functions.iter().find(|f| f.name == "run").unwrap();
+        let java_sse = java_fn
+            .sink_str_exprs
+            .iter()
+            .find(|s| s.callee_name == "customExec")
+            .expect("Java StringBuilder SinkStrExpr");
+        let java_mat = java_sse.expr.materialize().expect("Java materialize");
+        assert_eq!(
+            java_mat.template,
+            "SELECT * FROM u WHERE id = '__MAPLE_H0__'"
+        );
+
+        // 4. Rust format! + .as_str() & push_str
+        let rs_src = r#"
+fn run_rs(uid: &str, name: &str) {
+    let q = format!("SELECT * FROM u WHERE id = {} AND name = '{}'", uid, name);
+    custom_sql(q.as_str());
+    let mut buf = String::new();
+    buf.push_str("DELETE FROM u WHERE id = ");
+    buf.push_str(uid);
+    custom_sql(buf.as_str());
+}
+"#;
+        let rs_lf = parse_and_lower(3, "poly.rs", "rust", rs_src);
+        let rs_fn = rs_lf.functions.iter().find(|f| f.name == "run_rs").unwrap();
+        let rs_templates: Vec<String> = rs_fn
+            .sink_str_exprs
+            .iter()
+            .filter_map(|s| s.expr.materialize().map(|m| m.template))
+            .collect();
+        assert!(
+            rs_templates
+                .iter()
+                .any(|t| t == "SELECT * FROM u WHERE id = __MAPLE_H0__ AND name = '__MAPLE_H1__'"),
+            "expected Rust format! multi-hole template in {rs_templates:?}"
+        );
+        assert!(
+            rs_templates
+                .iter()
+                .any(|t| t == "DELETE FROM u WHERE id = __MAPLE_H0__"),
+            "expected Rust push_str template in {rs_templates:?}"
+        );
+
+        // 5. C snprintf with distinct %d and %s holes
+        let c_src = r#"
+void run_c(int uid, const char *uname) {
+    char buf[256];
+    snprintf(buf, sizeof(buf), "SELECT * FROM u WHERE id = %d AND name = '%s'", uid, uname);
+    custom_sqlite_exec(buf);
+}
+"#;
+        let c_lf = parse_and_lower(4, "poly.c", "c", c_src);
+        let c_fn = c_lf.functions.iter().find(|f| f.name == "run_c").unwrap();
+        let c_sse = c_fn
+            .sink_str_exprs
+            .iter()
+            .find(|s| s.callee_name == "custom_sqlite_exec")
+            .expect("C snprintf SinkStrExpr");
+        let c_mat = c_sse.expr.materialize().expect("C materialize");
+        assert_eq!(
+            c_mat.template,
+            "SELECT * FROM u WHERE id = __MAPLE_H0__ AND name = '__MAPLE_H1__'"
+        );
+        assert_eq!(c_mat.hole_vars.len(), 2);
+        assert_ne!(c_mat.hole_vars[0].1, c_mat.hole_vars[1].1);
     }
 }

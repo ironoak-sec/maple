@@ -10,10 +10,153 @@ use std::cell::RefCell;
 use std::fmt::Write as _;
 
 use ironoak::{Language, NodeRef, Parser, Tree};
-use maple_abi::MapleCharSet128;
+use maple_abi::{HAZ_CMDI, HAZ_LDAPI, HAZ_SQLI, HAZ_XPATHI, HAZ_XSS, MapleCharSet128};
 
 /// Sentinel token substituted into reconstructed sink templates at tainted positions.
 pub const TAINT_SENTINEL: &str = "__MAPLE_TAINT__";
+
+/// Maximum number of distinct variable holes tracked in a single multi-hole template.
+pub const MAX_MULTI_HOLES: usize = 8;
+
+const HOLE_SENTINELS: [&str; MAX_MULTI_HOLES] = [
+    "__MAPLE_H0__",
+    "__MAPLE_H1__",
+    "__MAPLE_H2__",
+    "__MAPLE_H3__",
+    "__MAPLE_H4__",
+    "__MAPLE_H5__",
+    "__MAPLE_H6__",
+    "__MAPLE_H7__",
+];
+
+/// Same-length ASCII-alphabetic replacements used solely for HTML CST parsing so
+/// tag names (`<__MAPLE_H0__>`) satisfy HTML's `[a-zA-Z]` tag-name start rule
+/// without shifting any byte offsets.
+const HTML_HOLE_PARSE_SENTINELS: [&str; MAX_MULTI_HOLES] = [
+    "mapleHoleAaa",
+    "mapleHoleBbb",
+    "mapleHoleCcc",
+    "mapleHoleDdd",
+    "mapleHoleEee",
+    "mapleHoleFff",
+    "mapleHoleGgg",
+    "mapleHoleHhh",
+];
+
+const _: () = {
+    let mut i = 0;
+    while i < MAX_MULTI_HOLES {
+        assert!(HOLE_SENTINELS[i].len() == HTML_HOLE_PARSE_SENTINELS[i].len());
+        i += 1;
+    }
+};
+
+/// Returns the deterministic placeholder sentinel string `"__MAPLE_H0__"` .. `"__MAPLE_H7__"`
+/// for multi-hole template slot `idx`.
+#[inline]
+pub fn hole_sentinel(idx: usize) -> &'static str {
+    HOLE_SENTINELS
+        .get(idx)
+        .copied()
+        .unwrap_or(HOLE_SENTINELS[MAX_MULTI_HOLES - 1])
+}
+
+/// Per-hole abstract taint and surviving 128-bit ASCII character set constraint
+/// captured at a sink or unknown wrapper callsite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HoleConstraint {
+    pub hole_id: u8,
+    pub var_id: u16,
+    pub taint_mask: u64,
+    pub charset: MapleCharSet128,
+}
+
+/// Verdict produced by multi-hole per-slot two-compiler verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MultiHoleVerdict {
+    /// At least one tainted hole has surviving charset intersecting its exact AST slot's breakout chars.
+    Confirmed {
+        hole_id: u8,
+        var_id: u16,
+        rule_id: u32,
+        slot_kind: String,
+        required_charset: MapleCharSet128,
+        witness_chars: MapleCharSet128,
+    },
+    /// Every tainted hole in the assembled string is mathematically proven disjoint from its AST slot's breakout chars.
+    ProvenSafe {
+        slots_checked: usize,
+        summary: String,
+    },
+    /// Could not reliably classify / verify as a target embedded grammar.
+    Inconclusive,
+}
+
+/// Embedded language shape identified by the zero-catalog two-compiler shape detector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbeddedShapeKind {
+    Sql,   // rule_id = 1, CWE-89
+    Bash,  // rule_id = 2, CWE-78
+    Html,  // rule_id = 3, CWE-79
+    XPath, // rule_id = 9, CWE-643
+    Ldap,  // rule_id = 8, CWE-90
+}
+
+impl EmbeddedShapeKind {
+    /// Returns Maple's canonical rule ID for this embedded language shape.
+    #[inline]
+    pub const fn rule_id(self) -> u32 {
+        match self {
+            Self::Sql => 1,
+            Self::Bash => 2,
+            Self::Html => 3,
+            Self::Ldap => 8,
+            Self::XPath => 9,
+        }
+    }
+
+    /// Returns Maple's ABI hazard bit for this embedded language shape.
+    #[inline]
+    pub const fn hazard_bit(self) -> u64 {
+        match self {
+            Self::Sql => HAZ_SQLI,
+            Self::Bash => HAZ_CMDI,
+            Self::Html => HAZ_XSS,
+            Self::Ldap => HAZ_LDAPI,
+            Self::XPath => HAZ_XPATHI,
+        }
+    }
+
+    /// Returns the canonical language key accepted by [`verify_multi_hole_sink`].
+    #[inline]
+    pub const fn lang_name(self) -> &'static str {
+        match self {
+            Self::Sql => "sql",
+            Self::Bash => "bash",
+            Self::Html => "html",
+            Self::Ldap => "ldap",
+            Self::XPath => "xpath",
+        }
+    }
+}
+
+// Multi-hole exact per-slot breakout charsets
+const SQL_MH_SINGLE_QUOTED_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"'");
+const SQL_MH_DOUBLE_QUOTED_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"\"");
+const SQL_MH_BACKTICK_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"`");
+const SQL_MH_LINE_COMMENT_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"\n\r");
+const SQL_MH_BLOCK_COMMENT_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"*/");
+
+const HTML_MH_UNQUOTED_ATTR_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b" \t\n\r>/\"'");
+const HTML_MH_COMMENT_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"<>");
+
+const BASH_MH_COMMENT_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"\n\r");
+
+const XPATH_SINGLE_QUOTED_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"'");
+const XPATH_DOUBLE_QUOTED_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"\"");
+const XPATH_UNQUOTED_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"'\"/[]()=");
+
+const LDAP_FILTER_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"()*\\\0");
 
 // Exact grammar-slot metacharacter masks derived from Ironoak CST contexts.
 const SQL_SINGLE_QUOTED_CHARSET: MapleCharSet128 = MapleCharSet128::from_bytes(b"'\\");
@@ -375,15 +518,21 @@ fn classify_sql_leaf(leaf: NodeRef<'_, '_>, template: &str) -> SinkVerdict {
     SinkVerdict::Unknown
 }
 
-/// Returns `Some(b'\'')` or `Some(b'"')` when `byte_pos` sits inside an active
-/// SQL single- or double-quoted literal, ignoring comments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SqlCommentKind {
+    Line,
+    Block,
+}
+
+/// Returns `Some(b'\'')`, `Some(b'"')`, or `Some(b'`')` when `byte_pos` sits inside
+/// an active SQL single-, double-, or backtick-quoted literal/identifier, ignoring comments.
 fn sql_quote_context_at(src: &str, byte_pos: usize) -> Option<u8> {
     let b = src.as_bytes();
     let len = b.len();
     let mut i = 0;
     while i < len && i <= byte_pos {
         match b[i] {
-            b'\'' | b'"' => {
+            b'\'' | b'"' | b'`' => {
                 let q = b[i];
                 let start = i;
                 i += 1;
@@ -421,33 +570,21 @@ fn sql_quote_context_at(src: &str, byte_pos: usize) -> Option<u8> {
     None
 }
 
-/// Checks whether `byte_pos` lies inside a SQL `--` line comment or `/* ... */`
-/// block comment, properly ignoring comment delimiters inside quoted literals.
-fn is_in_sql_comment(src: &str, byte_pos: usize) -> bool {
+/// Returns `Some(SqlCommentKind::Line)` or `Some(SqlCommentKind::Block)` when `byte_pos`
+/// lies inside a SQL `--` line comment or `/* ... */` block comment, properly ignoring
+/// comment delimiters inside quoted literals.
+fn sql_comment_context_at(src: &str, byte_pos: usize) -> Option<SqlCommentKind> {
     let b = src.as_bytes();
     let len = b.len();
     let mut i = 0;
     while i < len && i <= byte_pos {
         match b[i] {
-            b'\'' => {
+            b'\'' | b'"' | b'`' => {
+                let q = b[i];
                 i += 1;
                 while i < len {
-                    if b[i] == b'\'' {
-                        if i + 1 < len && b[i + 1] == b'\'' {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            b'"' => {
-                i += 1;
-                while i < len {
-                    if b[i] == b'"' {
-                        if i + 1 < len && b[i + 1] == b'"' {
+                    if b[i] == q {
+                        if i + 1 < len && b[i + 1] == q {
                             i += 2;
                             continue;
                         }
@@ -464,7 +601,7 @@ fn is_in_sql_comment(src: &str, byte_pos: usize) -> bool {
                     i += 1;
                 }
                 if byte_pos >= comment_start && byte_pos < i {
-                    return true;
+                    return Some(SqlCommentKind::Line);
                 }
             }
             b'/' if i + 1 < len && b[i + 1] == b'*' => {
@@ -479,13 +616,19 @@ fn is_in_sql_comment(src: &str, byte_pos: usize) -> bool {
                     i = len;
                 }
                 if byte_pos >= comment_start && byte_pos < i {
-                    return true;
+                    return Some(SqlCommentKind::Block);
                 }
             }
             _ => i += 1,
         }
     }
-    false
+    None
+}
+
+/// Checks whether `byte_pos` lies inside a SQL `--` line comment or `/* ... */`
+/// block comment, properly ignoring comment delimiters inside quoted literals.
+fn is_in_sql_comment(src: &str, byte_pos: usize) -> bool {
+    sql_comment_context_at(src, byte_pos).is_some()
 }
 
 fn contains_sql_statement_keyword(template: &str) -> bool {
@@ -973,6 +1116,1146 @@ fn is_in_bash_comment(src: &str, byte_pos: usize) -> bool {
         }
     }
     false
+}
+
+// =============================================================================
+// Multi-Hole Per-Slot Two-Compiler Proof Engine
+// =============================================================================
+
+fn find_pattern_ranges(template: &str, needle: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    if needle.is_empty() {
+        return ranges;
+    }
+    let mut offset = 0;
+    while let Some(rel) = template[offset..].find(needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        ranges.push((start, end));
+        offset = end;
+    }
+    ranges
+}
+
+fn replace_html_sentinels_same_len(template: &str) -> String {
+    let mut out = template.replace(TAINT_SENTINEL, HTML_PARSE_SENTINEL);
+    for (sentinel, replacement) in HOLE_SENTINELS.iter().zip(HTML_HOLE_PARSE_SENTINELS.iter()) {
+        if out.contains(sentinel) {
+            out = out.replace(sentinel, replacement);
+        }
+    }
+    out
+}
+
+fn shape_kind_for_lang(lang: &str) -> Option<EmbeddedShapeKind> {
+    if lang.eq_ignore_ascii_case("sql") {
+        Some(EmbeddedShapeKind::Sql)
+    } else if lang.eq_ignore_ascii_case("html") {
+        Some(EmbeddedShapeKind::Html)
+    } else if lang.eq_ignore_ascii_case("bash")
+        || lang.eq_ignore_ascii_case("sh")
+        || lang.eq_ignore_ascii_case("shell")
+    {
+        Some(EmbeddedShapeKind::Bash)
+    } else if lang.eq_ignore_ascii_case("xpath") {
+        Some(EmbeddedShapeKind::XPath)
+    } else if lang.eq_ignore_ascii_case("ldap") {
+        Some(EmbeddedShapeKind::Ldap)
+    } else {
+        None
+    }
+}
+
+/// Evaluates a multi-hole sink template by parsing `template` ONCE with the target
+/// embedded grammar (`"sql"`, `"html"`, `"bash"`, `"xpath"`, `"ldap"`) and checking
+/// each tainted hole against its own exact AST/syntactic slot breakout charset.
+pub fn verify_multi_hole_sink(
+    lang: &str,
+    template: &str,
+    holes: &[HoleConstraint],
+) -> MultiHoleVerdict {
+    let Some(kind) = shape_kind_for_lang(lang) else {
+        return MultiHoleVerdict::Inconclusive;
+    };
+
+    if !has_active_hole_in_template(template, holes) {
+        return MultiHoleVerdict::Inconclusive;
+    }
+
+    match kind {
+        EmbeddedShapeKind::Sql => {
+            let Some(tree) = parse_with_cached(&SQL_PARSER, Language::sql, template) else {
+                return MultiHoleVerdict::Inconclusive;
+            };
+            verify_sql_multi_hole_with_root(tree.root(), template, holes)
+        }
+        EmbeddedShapeKind::Html => {
+            let parse_input = replace_html_sentinels_same_len(template);
+            let Some(tree) = parse_with_cached(&HTML_PARSER, Language::html, &parse_input) else {
+                return MultiHoleVerdict::Inconclusive;
+            };
+            verify_html_multi_hole_with_root(tree.root(), template, holes)
+        }
+        EmbeddedShapeKind::Bash => {
+            let Some(tree) = parse_with_cached(&BASH_PARSER, Language::bash, template) else {
+                return MultiHoleVerdict::Inconclusive;
+            };
+            verify_bash_multi_hole_with_root(tree.root(), template, holes)
+        }
+        EmbeddedShapeKind::XPath => verify_multi_hole_with_classifier(
+            EmbeddedShapeKind::XPath,
+            template,
+            holes,
+            |start, _end| Some(classify_xpath_slot_at(template, start)),
+        ),
+        EmbeddedShapeKind::Ldap => verify_multi_hole_with_classifier(
+            EmbeddedShapeKind::Ldap,
+            template,
+            holes,
+            |start, _end| Some(classify_ldap_slot_at(template, start)),
+        ),
+    }
+}
+
+fn has_active_hole_in_template(template: &str, holes: &[HoleConstraint]) -> bool {
+    holes.iter().any(|h| {
+        (h.hole_id as usize) < MAX_MULTI_HOLES
+            && h.taint_mask != 0
+            && !h.charset.is_empty()
+            && template.contains(hole_sentinel(h.hole_id as usize))
+    })
+}
+
+fn verify_multi_hole_with_classifier<F>(
+    kind: EmbeddedShapeKind,
+    template: &str,
+    holes: &[HoleConstraint],
+    mut classify_slot: F,
+) -> MultiHoleVerdict
+where
+    F: FnMut(usize, usize) -> Option<(String, MapleCharSet128)>,
+{
+    let rule_id = kind.rule_id();
+    let hazard = kind.hazard_bit();
+    let mut slots_checked = 0usize;
+    let mut had_unknown = false;
+
+    for hole in holes {
+        let idx = hole.hole_id as usize;
+        if idx >= MAX_MULTI_HOLES || hole.taint_mask == 0 || hole.charset.is_empty() {
+            continue;
+        }
+        let sentinel = hole_sentinel(idx);
+        let ranges = find_pattern_ranges(template, sentinel);
+        if ranges.is_empty() {
+            continue;
+        }
+        for (start, end) in ranges {
+            let Some((slot_kind, required_charset)) = classify_slot(start, end) else {
+                had_unknown = true;
+                continue;
+            };
+            slots_checked += 1;
+            let witness_chars = hole.charset.intersect(required_charset);
+            if !witness_chars.is_empty() && (hole.taint_mask & hazard) != 0 {
+                return MultiHoleVerdict::Confirmed {
+                    hole_id: hole.hole_id,
+                    var_id: hole.var_id,
+                    rule_id,
+                    slot_kind,
+                    required_charset,
+                    witness_chars,
+                };
+            }
+        }
+    }
+
+    if slots_checked > 0 && !had_unknown {
+        MultiHoleVerdict::ProvenSafe {
+            slots_checked,
+            summary: format!(
+                "all {slots_checked} tainted {} slot(s) proven breakout-disjoint",
+                kind.lang_name()
+            ),
+        }
+    } else {
+        MultiHoleVerdict::Inconclusive
+    }
+}
+
+fn verify_sql_multi_hole_with_root(
+    root: NodeRef<'_, '_>,
+    template: &str,
+    holes: &[HoleConstraint],
+) -> MultiHoleVerdict {
+    verify_multi_hole_with_classifier(EmbeddedShapeKind::Sql, template, holes, |start, _end| {
+        classify_sql_slot_at(root, template, start)
+    })
+}
+
+fn verify_html_multi_hole_with_root(
+    root: NodeRef<'_, '_>,
+    template: &str,
+    holes: &[HoleConstraint],
+) -> MultiHoleVerdict {
+    verify_multi_hole_with_classifier(EmbeddedShapeKind::Html, template, holes, |start, end| {
+        Some(classify_html_slot_at(root, start, end))
+    })
+}
+
+fn verify_bash_multi_hole_with_root(
+    root: NodeRef<'_, '_>,
+    template: &str,
+    holes: &[HoleConstraint],
+) -> MultiHoleVerdict {
+    verify_multi_hole_with_classifier(EmbeddedShapeKind::Bash, template, holes, |start, _end| {
+        Some(classify_bash_slot_at(root, template, start))
+    })
+}
+
+fn classify_sql_slot_at(
+    root: NodeRef<'_, '_>,
+    template: &str,
+    byte_pos: usize,
+) -> Option<(String, MapleCharSet128)> {
+    if let Some(leaf) = find_leaf_at_byte(root, byte_pos) {
+        let leaf_kind = leaf.kind();
+        let leaf_text = node_text(leaf);
+        let ancestors = ancestor_kinds(leaf);
+
+        if ancestors
+            .iter()
+            .any(|k| k.contains("comment") || *k == "line_comment" || *k == "block_comment")
+        {
+            return match sql_comment_context_at(template, byte_pos) {
+                Some(SqlCommentKind::Block) => Some((
+                    "SQL block comment".to_string(),
+                    SQL_MH_BLOCK_COMMENT_CHARSET,
+                )),
+                _ => Some(("SQL line comment".to_string(), SQL_MH_LINE_COMMENT_CHARSET)),
+            };
+        }
+
+        // Exact quote / backtick detection on both CST token and lexical quote context.
+        if (leaf_text.starts_with('`') && leaf_text.ends_with('`') && leaf_text.len() >= 2)
+            || sql_quote_context_at(template, byte_pos) == Some(b'`')
+        {
+            return Some((
+                "SQL backtick-quoted identifier".to_string(),
+                SQL_MH_BACKTICK_CHARSET,
+            ));
+        }
+
+        if (leaf_text.starts_with('"') && leaf_text.ends_with('"') && leaf_text.len() >= 2)
+            || sql_quote_context_at(template, byte_pos) == Some(b'"')
+        {
+            return Some((
+                "SQL double-quoted literal/identifier".to_string(),
+                SQL_MH_DOUBLE_QUOTED_CHARSET,
+            ));
+        }
+
+        let in_single_string = leaf_kind.contains("string")
+            || ancestors.iter().any(|k| k.contains("string"))
+            || (leaf_text.starts_with('\'') && leaf_text.ends_with('\'') && leaf_text.len() >= 2)
+            || sql_quote_context_at(template, byte_pos) == Some(b'\'');
+        if in_single_string {
+            return Some((
+                "SQL single-quoted string literal".to_string(),
+                SQL_MH_SINGLE_QUOTED_CHARSET,
+            ));
+        }
+
+        for &kind in &ancestors {
+            let slot_name = match kind {
+                "where_clause" => Some("SQL WHERE clause expression"),
+                "from_clause" | "table_reference" | "join_clause" => {
+                    Some("SQL FROM/table identifier")
+                }
+                "order_by_clause" => Some("SQL ORDER BY clause"),
+                "group_by_clause" => Some("SQL GROUP BY clause"),
+                "having_clause" => Some("SQL HAVING clause"),
+                "limit_clause" | "offset_clause" => Some("SQL LIMIT/OFFSET clause"),
+                "select_list" | "select_item" => Some("SQL SELECT projection"),
+                "column_assignment" | "assignment_list" | "set_clause" => {
+                    Some("SQL UPDATE SET assignment")
+                }
+                "values_clause" | "expression_list" => Some("SQL VALUES/expression list"),
+                "function_call" => Some("SQL function call argument"),
+                "column_reference" => Some("SQL column/identifier expression"),
+                "select_statement" => Some("SQL SELECT statement"),
+                "insert_statement" => Some("SQL INSERT statement"),
+                "update_statement" => Some("SQL UPDATE statement"),
+                "delete_statement" => Some("SQL DELETE statement"),
+                "create_table_statement"
+                | "create_view_statement"
+                | "create_index_statement"
+                | "create_database_statement"
+                | "alter_table_statement"
+                | "alter_database_statement"
+                | "drop_table_statement"
+                | "drop_database_statement"
+                | "grant_statement" => Some("SQL DDL/DCL statement"),
+                _ => None,
+            };
+            if let Some(name) = slot_name {
+                return Some((name.to_string(), SQL_UNQUOTED_CHARSET));
+            }
+        }
+
+        if ancestors
+            .iter()
+            .any(|k| k.contains("expression") || k.contains("statement") || k.contains("clause"))
+            || contains_sql_statement_keyword(template)
+        {
+            return Some((
+                format!("SQL expression ({leaf_kind})"),
+                SQL_UNQUOTED_CHARSET,
+            ));
+        }
+
+        None
+    } else if let Some(comment_kind) = sql_comment_context_at(template, byte_pos) {
+        match comment_kind {
+            SqlCommentKind::Line => {
+                Some(("SQL line comment".to_string(), SQL_MH_LINE_COMMENT_CHARSET))
+            }
+            SqlCommentKind::Block => Some((
+                "SQL block comment".to_string(),
+                SQL_MH_BLOCK_COMMENT_CHARSET,
+            )),
+        }
+    } else if contains_sql_statement_keyword(template) {
+        let (slot_kind, req) = match sql_quote_context_at(template, byte_pos) {
+            Some(b'\'') => (
+                "SQL single-quoted string literal",
+                SQL_MH_SINGLE_QUOTED_CHARSET,
+            ),
+            Some(b'"') => (
+                "SQL double-quoted literal/identifier",
+                SQL_MH_DOUBLE_QUOTED_CHARSET,
+            ),
+            Some(b'`') => ("SQL backtick-quoted identifier", SQL_MH_BACKTICK_CHARSET),
+            _ => ("SQL statement fragment", SQL_UNQUOTED_CHARSET),
+        };
+        Some((slot_kind.to_string(), req))
+    } else {
+        None
+    }
+}
+
+fn classify_html_slot_at(
+    root: NodeRef<'_, '_>,
+    start: usize,
+    end: usize,
+) -> (String, MapleCharSet128) {
+    let node = find_leaf_at_byte(root, start)
+        .unwrap_or_else(|| root.descendant_for_byte_range(start, end));
+
+    if let Some(attr_node) = find_ancestor_of_kind(node, "attribute") {
+        let mut attr_name = String::new();
+        let mut attr_val = String::new();
+        let mut in_attr_name = false;
+
+        for child in attr_node.children() {
+            match child.kind() {
+                "attribute_name" | "attribute_name_token" => {
+                    attr_name = node_text(child).trim().to_ascii_lowercase();
+                    if contains_node_range(child, node) {
+                        in_attr_name = true;
+                    }
+                }
+                "attribute_value" | "attribute_value_token" => {
+                    attr_val = node_text(child).trim().to_string();
+                }
+                _ => {}
+            }
+        }
+
+        if in_attr_name {
+            return ("HTML attribute name".to_string(), HTML_TAG_HEADER_CHARSET);
+        }
+
+        let is_double_quoted =
+            attr_val.starts_with('"') && attr_val.ends_with('"') && attr_val.len() >= 2;
+        let is_single_quoted =
+            attr_val.starts_with('\'') && attr_val.ends_with('\'') && attr_val.len() >= 2;
+        let is_quoted = is_double_quoted || is_single_quoted;
+
+        if let Some(base_charset) = dangerous_html_attribute_charset(&attr_name) {
+            let required_charset = if is_quoted {
+                base_charset
+            } else {
+                base_charset.union(HTML_MH_UNQUOTED_ATTR_CHARSET)
+            };
+            return (
+                format!("dangerous attribute ({attr_name})"),
+                required_charset,
+            );
+        }
+
+        if !is_quoted {
+            return (
+                format!("unquoted HTML attribute ({attr_name})"),
+                HTML_MH_UNQUOTED_ATTR_CHARSET,
+            );
+        }
+
+        if is_double_quoted {
+            return (
+                format!("double-quoted HTML attribute ({attr_name})"),
+                HTML_DOUBLE_QUOTED_ATTR_CHARSET,
+            );
+        }
+
+        return (
+            format!("single-quoted HTML attribute ({attr_name})"),
+            HTML_SINGLE_QUOTED_ATTR_CHARSET,
+        );
+    }
+
+    let ancestors = ancestor_kinds(node);
+    let in_script_or_style = ancestors
+        .iter()
+        .any(|k| *k == "script_element" || *k == "style_element");
+    let in_tag_header = ancestors.iter().any(|k| {
+        matches!(
+            *k,
+            "start_tag"
+                | "end_tag"
+                | "optional_start_tag"
+                | "optional_end_tag"
+                | "erroneous_end_tag"
+                | "self_closing_element"
+                | "void_element"
+        )
+    });
+
+    if in_script_or_style && !in_tag_header {
+        return ("script/style body".to_string(), HTML_SCRIPT_STYLE_CHARSET);
+    }
+
+    if ancestors.contains(&"comment") {
+        return ("HTML comment".to_string(), HTML_MH_COMMENT_CHARSET);
+    }
+
+    let in_tag_name = ancestors
+        .iter()
+        .any(|k| *k == "tag_name" || *k == "void_tag_name" || *k == "optional_end_tag_name");
+    if in_tag_name || in_tag_header {
+        let label = if in_tag_name {
+            "HTML tag name"
+        } else {
+            "HTML tag header markup"
+        };
+        return (label.to_string(), HTML_TAG_HEADER_CHARSET);
+    }
+
+    ("HTML plain text node".to_string(), HTML_PLAIN_TEXT_CHARSET)
+}
+
+fn classify_bash_slot_at(
+    root: NodeRef<'_, '_>,
+    template: &str,
+    byte_pos: usize,
+) -> (String, MapleCharSet128) {
+    if let Some(leaf) = find_leaf_at_byte(root, byte_pos) {
+        match classify_bash_leaf(leaf) {
+            SinkVerdict::Injectable {
+                context,
+                required_charset,
+                ..
+            } => (context, required_charset),
+            _ => ("Bash unquoted word".to_string(), BASH_UNQUOTED_CHARSET),
+        }
+    } else if is_in_bash_comment(template, byte_pos) {
+        ("Bash comment".to_string(), BASH_MH_COMMENT_CHARSET)
+    } else {
+        (
+            "Bash unquoted shell text".to_string(),
+            BASH_UNQUOTED_CHARSET,
+        )
+    }
+}
+
+fn classify_xpath_slot_at(template: &str, byte_pos: usize) -> (String, MapleCharSet128) {
+    let b = template.as_bytes();
+    let len = b.len();
+    let mut i = 0;
+    while i < len && i <= byte_pos {
+        match b[i] {
+            b'\'' | b'"' => {
+                let q = b[i];
+                let start = i;
+                i += 1;
+                while i < len {
+                    if b[i] == q {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                if byte_pos > start && byte_pos < i {
+                    return if q == b'\'' {
+                        (
+                            "XPath single-quoted string literal".to_string(),
+                            XPATH_SINGLE_QUOTED_CHARSET,
+                        )
+                    } else {
+                        (
+                            "XPath double-quoted string literal".to_string(),
+                            XPATH_DOUBLE_QUOTED_CHARSET,
+                        )
+                    };
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    (
+        "XPath unquoted expression".to_string(),
+        XPATH_UNQUOTED_CHARSET,
+    )
+}
+
+fn classify_ldap_slot_at(template: &str, byte_pos: usize) -> (String, MapleCharSet128) {
+    let mut depth = 0i32;
+    let b = template.as_bytes();
+    let limit = byte_pos.min(b.len());
+    let mut i = 0;
+    while i < limit {
+        match b[i] {
+            b'\\' if i + 1 < limit => i += 2,
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if depth > 0 {
+        ("LDAP filter value".to_string(), LDAP_FILTER_CHARSET)
+    } else {
+        ("LDAP filter expression".to_string(), LDAP_FILTER_CHARSET)
+    }
+}
+
+// =============================================================================
+// Zero-Catalog Two-Compiler Shape Detector
+// =============================================================================
+
+/// Detects whether an assembled string with compile-time constant skeleton
+/// `const_skeleton` and interpolated holes `template` forms a genuine embedded
+/// language statement/document (SQL, HTML, Bash, XPath, or LDAP) and runs exact
+/// per-slot two-compiler proof verification on `holes`.
+///
+/// Returns:
+/// - `Some((kind, MultiHoleVerdict::Confirmed { .. }))` when an embedded shape is
+///   verified and at least one tainted hole can break out of its exact slot.
+/// - `Some((kind, MultiHoleVerdict::ProvenSafe { .. }))` when an embedded shape is
+///   verified and EVERY tainted hole is mathematically proven disjoint from its
+///   slot's breakout charset.
+/// - `None` for plain English prose, logging, formatting strings, arithmetic
+///   expressions, or unverified fragments.
+pub fn detect_and_verify_erasure_shape(
+    template: &str,
+    const_skeleton: &str,
+    holes: &[HoleConstraint],
+) -> Option<(EmbeddedShapeKind, MultiHoleVerdict)> {
+    if !has_active_hole_in_template(template, holes) {
+        return None;
+    }
+
+    // 1. Explicit shell wrapper invocation (`sh -c`, `bash -c`, `/bin/sh`, `/bin/bash`, `cmd /c`)
+    //    checked first so `sh -c "echo <div>__MAPLE_H0__</div>"` classifies as Bash.
+    if has_explicit_shell_invocation(const_skeleton)
+        && let Some(verdict) = verify_bash_shape(template, holes)
+    {
+        return Some((EmbeddedShapeKind::Bash, verdict));
+    }
+
+    // 2. XPath shape (`//` + `[@` + `=`, or `/*/` + `[@`).
+    if has_xpath_skeleton_shape(const_skeleton) {
+        let verdict = verify_multi_hole_sink("xpath", template, holes);
+        if matches!(
+            verdict,
+            MultiHoleVerdict::Confirmed { .. } | MultiHoleVerdict::ProvenSafe { .. }
+        ) {
+            return Some((EmbeddedShapeKind::XPath, verdict));
+        }
+    }
+
+    // 3. LDAP filter shape (`(` + LDAP combinator or attribute assertion).
+    if has_ldap_skeleton_shape(const_skeleton) {
+        let verdict = verify_multi_hole_sink("ldap", template, holes);
+        if matches!(
+            verdict,
+            MultiHoleVerdict::Confirmed { .. } | MultiHoleVerdict::ProvenSafe { .. }
+        ) {
+            return Some((EmbeddedShapeKind::Ldap, verdict));
+        }
+    }
+
+    // 4. SQL DML/DDL statement shape + Ironoak L2 SQL AST verification.
+    if has_sql_skeleton_shape(const_skeleton, template)
+        && let Some(verdict) = verify_sql_shape(template, holes)
+    {
+        return Some((EmbeddedShapeKind::Sql, verdict));
+    }
+
+    // 5. HTML element shape + Ironoak L2 HTML AST verification.
+    if has_html_skeleton_shape(const_skeleton)
+        && let Some(verdict) = verify_html_shape(template, holes)
+    {
+        return Some((EmbeddedShapeKind::Html, verdict));
+    }
+
+    // 6. Bash/Shell Unix command + pipe/chain/CLI shape + Ironoak L2 Bash AST verification.
+    if has_bash_command_skeleton_shape(const_skeleton)
+        && let Some(verdict) = verify_bash_shape(template, holes)
+    {
+        return Some((EmbeddedShapeKind::Bash, verdict));
+    }
+
+    None
+}
+
+fn verify_sql_shape(template: &str, holes: &[HoleConstraint]) -> Option<MultiHoleVerdict> {
+    let tree = parse_with_cached(&SQL_PARSER, Language::sql, template)?;
+    let root = tree.root();
+    if root.has_error() || !tree_has_sql_statement_node(root) {
+        return None;
+    }
+    let verdict = verify_sql_multi_hole_with_root(root, template, holes);
+    match verdict {
+        MultiHoleVerdict::Confirmed { .. } | MultiHoleVerdict::ProvenSafe { .. } => Some(verdict),
+        MultiHoleVerdict::Inconclusive => None,
+    }
+}
+
+fn verify_html_shape(template: &str, holes: &[HoleConstraint]) -> Option<MultiHoleVerdict> {
+    let parse_input = replace_html_sentinels_same_len(template);
+    let tree = parse_with_cached(&HTML_PARSER, Language::html, &parse_input)?;
+    let root = tree.root();
+    if !tree_has_html_element_node(root) {
+        return None;
+    }
+    let verdict = verify_html_multi_hole_with_root(root, template, holes);
+    match verdict {
+        MultiHoleVerdict::Confirmed { .. } | MultiHoleVerdict::ProvenSafe { .. } => Some(verdict),
+        MultiHoleVerdict::Inconclusive => None,
+    }
+}
+
+fn verify_bash_shape(template: &str, holes: &[HoleConstraint]) -> Option<MultiHoleVerdict> {
+    let tree = parse_with_cached(&BASH_PARSER, Language::bash, template)?;
+    let root = tree.root();
+    if root.has_error() || !tree_has_bash_command_node(root) {
+        return None;
+    }
+    let verdict = verify_bash_multi_hole_with_root(root, template, holes);
+    match verdict {
+        MultiHoleVerdict::Confirmed { .. } | MultiHoleVerdict::ProvenSafe { .. } => Some(verdict),
+        MultiHoleVerdict::Inconclusive => None,
+    }
+}
+
+fn tree_contains_any_kind(root: NodeRef<'_, '_>, predicate: fn(&str) -> bool) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if predicate(node.kind()) {
+            return true;
+        }
+        for child in node.children() {
+            stack.push(child);
+        }
+    }
+    false
+}
+
+fn tree_has_sql_statement_node(root: NodeRef<'_, '_>) -> bool {
+    tree_contains_any_kind(root, |k| {
+        matches!(
+            k,
+            "select_statement"
+                | "insert_statement"
+                | "update_statement"
+                | "delete_statement"
+                | "with_clause"
+                | "create_table_statement"
+                | "alter_table_statement"
+                | "drop_table_statement"
+        )
+    })
+}
+
+fn tree_has_html_element_node(root: NodeRef<'_, '_>) -> bool {
+    tree_contains_any_kind(root, |k| {
+        matches!(
+            k,
+            "element"
+                | "script_element"
+                | "style_element"
+                | "void_element"
+                | "self_closing_element"
+                | "start_tag"
+                | "optional_start_tag"
+                | "optional_element"
+        ) || k.ends_with("_element")
+    })
+}
+
+fn tree_has_bash_command_node(root: NodeRef<'_, '_>) -> bool {
+    tree_contains_any_kind(root, |k| {
+        matches!(k, "simple_command" | "pipeline" | "and_or_list" | "list")
+    })
+}
+
+fn ascii_words(s: &str) -> Vec<&str> {
+    s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+fn is_english_determiner(w: &str) -> bool {
+    matches!(
+        w.to_ascii_lowercase().as_str(),
+        "a" | "an" | "the" | "your" | "my" | "our" | "their" | "this" | "that" | "any" | "some"
+    )
+}
+
+fn has_sql_skeleton_shape(const_skeleton: &str, template: &str) -> bool {
+    let words = ascii_words(const_skeleton);
+    if words.len() < 2 {
+        return false;
+    }
+
+    // 1. `INSERT INTO ...`
+    for pair in words.windows(2) {
+        if pair[0].eq_ignore_ascii_case("INSERT") && pair[1].eq_ignore_ascii_case("INTO") {
+            return true;
+        }
+    }
+
+    // 2. `DELETE FROM ...`
+    for pair in words.windows(2) {
+        if pair[0].eq_ignore_ascii_case("DELETE") && pair[1].eq_ignore_ascii_case("FROM") {
+            return true;
+        }
+    }
+
+    // 3. `UPDATE ... SET ...` (every valid SQL UPDATE SET assignment includes `=`)
+    if let Some(upd_pos) = words.iter().position(|w| w.eq_ignore_ascii_case("UPDATE"))
+        && words[upd_pos + 1..]
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case("SET"))
+        && const_skeleton.contains('=')
+    {
+        return true;
+    }
+
+    // 4. `SELECT ... FROM ...` (including `WITH ... SELECT ... FROM ...`)
+    if let Some(sel_pos) = words.iter().position(|w| w.eq_ignore_ascii_case("SELECT"))
+        && let Some(rel_from) = words[sel_pos + 1..]
+            .iter()
+            .position(|w| w.eq_ignore_ascii_case("FROM"))
+    {
+        let from_pos = sel_pos + 1 + rel_from;
+        let has_sql_clause_or_op = words[sel_pos + 1..].iter().any(|w| {
+            w.eq_ignore_ascii_case("WHERE")
+                || w.eq_ignore_ascii_case("JOIN")
+                || w.eq_ignore_ascii_case("ORDER")
+                || w.eq_ignore_ascii_case("GROUP")
+                || w.eq_ignore_ascii_case("HAVING")
+                || w.eq_ignore_ascii_case("LIMIT")
+                || w.eq_ignore_ascii_case("OFFSET")
+                || w.eq_ignore_ascii_case("UNION")
+                || w.eq_ignore_ascii_case("DISTINCT")
+        }) || const_skeleton.as_bytes().iter().any(|b| {
+            matches!(
+                b,
+                b'*' | b'=' | b'<' | b'>' | b',' | b'(' | b')' | b'\'' | b'"' | b'`' | b';'
+            )
+        });
+
+        // Reject plain English prose like `"Select an option from the menu ..."`
+        // that lacks SQL clauses/operators and uses English determiners after SELECT/FROM.
+        let sel_next_is_det = words
+            .get(sel_pos + 1)
+            .is_some_and(|w| is_english_determiner(w));
+        let from_next_is_det = words
+            .get(from_pos + 1)
+            .is_some_and(|w| is_english_determiner(w));
+        if !has_sql_clause_or_op && (sel_next_is_det || from_next_is_det) {
+            return false;
+        }
+
+        // Also reject prose like `"Select item from catalog __MAPLE_H0__"` where no SQL
+        // clause/operator exists and the hole isn't directly replacing a projection/table.
+        if !has_sql_clause_or_op {
+            let tpl_words = ascii_words(template);
+            let hole_after_select_or_from = tpl_words.windows(2).any(|w| {
+                (w[0].eq_ignore_ascii_case("SELECT") || w[0].eq_ignore_ascii_case("FROM"))
+                    && HOLE_SENTINELS.contains(&w[1])
+            });
+            let uppercase_sql = words[sel_pos] == "SELECT" && words[from_pos] == "FROM";
+            if !hole_after_select_or_from && !uppercase_sql {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    false
+}
+
+fn is_known_html_tag(tag_lower: &str) -> bool {
+    matches!(
+        tag_lower,
+        "div"
+            | "span"
+            | "p"
+            | "a"
+            | "img"
+            | "script"
+            | "iframe"
+            | "form"
+            | "input"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "td"
+            | "th"
+            | "ul"
+            | "ol"
+            | "li"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "body"
+            | "html"
+            | "head"
+            | "title"
+            | "style"
+            | "button"
+            | "svg"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "nav"
+            | "main"
+            | "label"
+            | "select"
+            | "option"
+            | "textarea"
+            | "br"
+            | "hr"
+            | "meta"
+            | "link"
+            | "pre"
+            | "code"
+            | "strong"
+            | "em"
+            | "blockquote"
+            | "video"
+            | "audio"
+            | "canvas"
+            | "object"
+            | "embed"
+            | "b"
+            | "i"
+            | "u"
+    )
+}
+
+fn has_html_skeleton_shape(const_skeleton: &str) -> bool {
+    let bytes = const_skeleton.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        // Reject generic type parameters like `Vec<T>` or `Option<p>`.
+        if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+            i += 1;
+            continue;
+        }
+        let name_start = i + 1;
+        if name_start >= len || !bytes[name_start].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let mut name_end = name_start + 1;
+        while name_end < len && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'-')
+        {
+            name_end += 1;
+        }
+        // Must be followed by `>`, `/`, or ASCII whitespace (so `<apple` does NOT match `<a`).
+        if name_end >= len || !matches!(bytes[name_end], b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+        {
+            i = name_end;
+            continue;
+        }
+
+        // Locate the matching closing `>` of the opening tag.
+        let Some(gt_rel) = const_skeleton[name_end..].find('>') else {
+            i = name_end;
+            continue;
+        };
+        let gt_pos = name_end + gt_rel;
+        let tag_lower = const_skeleton[name_start..name_end].to_ascii_lowercase();
+        let close_tag = format!("</{tag_lower}>");
+        let has_matching_close = const_skeleton[gt_pos + 1..]
+            .to_ascii_lowercase()
+            .contains(&close_tag);
+
+        // Matching `<tag ...>...</tag>` pair in const_skeleton is a strong HTML/XML tag signal.
+        if has_matching_close {
+            return true;
+        }
+
+        if is_known_html_tag(&tag_lower) {
+            // Single-letter tags (`<a ...>`, `<p ...>`, `<b ...>`, `<i ...>`, `<u ...>`)
+            // when followed by whitespace require an HTML attribute `=` inside `<tag ...>`
+            // so C/JS expressions like `if (x < a && b > c)` never false-positive.
+            if tag_lower.len() == 1 && bytes[name_end] != b'>' && bytes[name_end] != b'/' {
+                let inside = &const_skeleton[name_end..gt_pos];
+                if inside.contains('=') {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        }
+
+        i = name_end;
+    }
+
+    false
+}
+
+fn has_explicit_shell_invocation(const_skeleton: &str) -> bool {
+    let lower = const_skeleton.to_ascii_lowercase();
+    const_skeleton.contains("/bin/sh")
+        || const_skeleton.contains("/bin/bash")
+        || const_skeleton.contains("/usr/bin/env sh")
+        || const_skeleton.contains("/usr/bin/env bash")
+        || contains_word_prefix(const_skeleton, "sh -c ")
+        || contains_word_prefix(const_skeleton, "sh -c'")
+        || contains_word_prefix(const_skeleton, "sh -c\"")
+        || contains_word_prefix(const_skeleton, "bash -c ")
+        || contains_word_prefix(const_skeleton, "bash -c'")
+        || contains_word_prefix(const_skeleton, "bash -c\"")
+        || contains_word_prefix(&lower, "cmd /c ")
+        || contains_word_prefix(&lower, "cmd.exe /c ")
+}
+
+fn contains_word_prefix(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let pos = offset + rel;
+        if pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_') {
+            return true;
+        }
+        offset = pos + 1;
+    }
+    false
+}
+
+fn is_unix_command_name(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "grep"
+            | "egrep"
+            | "fgrep"
+            | "awk"
+            | "sed"
+            | "find"
+            | "cat"
+            | "curl"
+            | "wget"
+            | "tar"
+            | "rm"
+            | "mv"
+            | "cp"
+            | "chmod"
+            | "chown"
+            | "git"
+            | "openssl"
+            | "pdftotext"
+            | "ffmpeg"
+            | "convert"
+            | "unzip"
+            | "zip"
+            | "gzip"
+            | "gunzip"
+            | "ssh"
+            | "scp"
+            | "rsync"
+            | "ping"
+            | "dig"
+            | "nslookup"
+            | "whois"
+            | "ls"
+            | "mkdir"
+            | "tail"
+            | "head"
+            | "sort"
+            | "cut"
+            | "tr"
+            | "xargs"
+            | "echo"
+            | "printf"
+            | "docker"
+            | "kubectl"
+    )
+}
+
+fn is_unambiguous_unix_binary(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "grep"
+            | "egrep"
+            | "fgrep"
+            | "awk"
+            | "sed"
+            | "curl"
+            | "wget"
+            | "tar"
+            | "rm"
+            | "chmod"
+            | "chown"
+            | "git"
+            | "openssl"
+            | "pdftotext"
+            | "ffmpeg"
+            | "unzip"
+            | "gzip"
+            | "gunzip"
+            | "ssh"
+            | "scp"
+            | "rsync"
+            | "xargs"
+            | "kubectl"
+            | "docker"
+    )
+}
+
+fn has_shell_operator(s: &str) -> bool {
+    s.contains('|')
+        || s.contains("&&")
+        || s.contains("||")
+        || s.contains(';')
+        || s.contains("> ")
+        || s.contains(">>")
+        || s.contains("2>&1")
+        || s.contains("$(")
+        || s.contains('`')
+}
+
+fn has_cli_flag_or_unix_path(rest: &str) -> bool {
+    let has_flag = rest.split_whitespace().any(|tok| {
+        tok.starts_with('-') && tok.len() >= 2 && tok.as_bytes()[1].is_ascii_alphabetic()
+    });
+    let has_unix_path =
+        rest.contains(" /") || rest.starts_with('/') || rest.contains("./") || rest.contains("../");
+    has_flag || has_unix_path
+}
+
+fn has_bash_command_skeleton_shape(const_skeleton: &str) -> bool {
+    let trimmed = const_skeleton.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    // Must start with a real Unix command followed by space/tab.
+    let first_end = trimmed.find([' ', '\t']).unwrap_or(trimmed.len());
+    if first_end == trimmed.len() {
+        return false;
+    }
+    let first_cmd = &trimmed[..first_end];
+    let rest = &trimmed[first_end..];
+    let cmd_name = if first_cmd.starts_with("/bin/")
+        || first_cmd.starts_with("/usr/bin/")
+        || first_cmd.starts_with("/usr/local/bin/")
+    {
+        first_cmd.rsplit('/').next().unwrap_or(first_cmd)
+    } else {
+        first_cmd
+    };
+
+    if is_unix_command_name(cmd_name) && has_shell_operator(const_skeleton) {
+        return true;
+    }
+
+    if is_unambiguous_unix_binary(cmd_name)
+        && (has_cli_flag_or_unix_path(rest) || cmd_name == "pdftotext")
+    {
+        return true;
+    }
+
+    false
+}
+
+fn has_xpath_double_slash(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = s[offset..].find("//") {
+        let pos = offset + rel;
+        // Reject URL schemes such as `http://`, `https://`, `file://`.
+        if pos == 0 || bytes[pos - 1] != b':' {
+            return true;
+        }
+        offset = pos + 2;
+    }
+    false
+}
+
+fn has_xpath_skeleton_shape(const_skeleton: &str) -> bool {
+    (has_xpath_double_slash(const_skeleton)
+        && const_skeleton.contains("[@")
+        && const_skeleton.contains('='))
+        || (const_skeleton.contains("/*/") && const_skeleton.contains("[@"))
+}
+
+fn has_ldap_skeleton_shape(const_skeleton: &str) -> bool {
+    let trimmed = const_skeleton.trim();
+    if !trimmed.starts_with('(') {
+        return false;
+    }
+    if trimmed.contains("(&(") || trimmed.contains("(|(") || trimmed.contains("(!(") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    [
+        "(uid=",
+        "(cn=",
+        "(samaccountname=",
+        "(objectclass=",
+        "(mail=",
+        "(sn=",
+        "(memberof=",
+        "(userprincipalname=",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
 }
 
 #[cfg(test)]

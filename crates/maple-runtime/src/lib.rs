@@ -441,6 +441,64 @@ impl SolverScratch {
     pub fn key_table(&self) -> &[MapleKeyEntry] {
         &self.key_table
     }
+
+    /// Returns whether `block_idx` was reached during the most recent `solve_cfg` call.
+    #[inline]
+    pub fn block_is_reachable(&self, block_idx: usize) -> bool {
+        block_idx < self.last_blocks && self.block_reach.get(block_idx).copied().unwrap_or(0) != 0
+    }
+
+    /// Returns the converged exit state for `(block_idx, var_id)` from the most recent
+    /// `solve_cfg` call, or `None` if either index is out of bounds.
+    #[inline]
+    pub fn block_out_slot(&self, block_idx: usize, var_id: u16) -> Option<MapleSlot> {
+        let var = var_id as usize;
+        if block_idx >= self.last_blocks || var >= self.last_vars {
+            return None;
+        }
+        let idx = block_idx.checked_mul(self.last_vars)?.checked_add(var)?;
+        self.out_states.get(idx).copied()
+    }
+
+    /// Returns the recorded source origin instruction index for `var_id` from the most
+    /// recent `solve_cfg` call, or `None` if `var_id` is out of bounds.
+    #[inline]
+    pub fn var_origin(&self, var_id: u16) -> Option<u32> {
+        let var = var_id as usize;
+        if var >= self.last_vars {
+            return None;
+        }
+        self.origins.get(var).copied()
+    }
+
+    /// Joins (`taint |=`, `charset |=`, constant lattice join on `val`) the converged exit
+    /// state of `var_id` across all reachable blocks from the most recent `solve_cfg` call,
+    /// returning `None` if `var_id` is out of bounds.
+    pub fn var_slot_joined_reachable(&self, var_id: u16) -> Option<MapleSlot> {
+        let var = var_id as usize;
+        if var >= self.last_vars {
+            return None;
+        }
+        let mut joined = MapleSlot::default();
+        for b in 0..self.last_blocks {
+            if !self.block_is_reachable(b) {
+                continue;
+            }
+            let Some(slot) = self.block_out_slot(b, var_id) else {
+                continue;
+            };
+            joined.taint |= slot.taint;
+            joined.charset = joined.charset.union(slot.charset);
+            let old_tag = const_tag(joined.val);
+            let new_tag = const_tag(slot.val);
+            if old_tag == CONST_UNINIT {
+                joined.val = slot.val;
+            } else if new_tag != CONST_UNINIT && joined.val != slot.val {
+                joined.val = CONST_TOP_VAL;
+            }
+        }
+        Some(joined)
+    }
 }
 
 /// Summary statistics returned by `solve_cfg`.
@@ -6016,5 +6074,177 @@ mod tests {
             assert_eq!(scratch.out_states(), oracle.out_states.as_slice());
             assert_eq!(scratch.block_reach(), oracle.block_reach.as_slice());
         }
+    }
+
+    #[test]
+    fn solver_scratch_post_solve_slot_accessors_exact_charset_and_reachability() {
+        let mut scratch = SolverScratch::new();
+        // Before any solve, all accessors safely report unreachable / None.
+        assert!(!scratch.block_is_reachable(0));
+        assert_eq!(scratch.block_out_slot(0, 0), None);
+        assert_eq!(scratch.var_origin(0), None);
+        assert_eq!(scratch.var_slot_joined_reachable(0), None);
+
+        let masks = [
+            MapleCharSet128::digits(),
+            MapleCharSet128::after_html_escape(),
+            MapleCharSet128::alpha(),
+        ];
+
+        // B0: v0 = SOURCE(SQLI), v1 = SOURCE(XSS), v2 = CONST_INT(1), BRANCH_CONST(v2) -> B1 / B2(dead)
+        // B1 (reachable): v0 = CHARSET_INTERSECT(v0, digits), v1 = CHARSET_INTERSECT(v1, after_html_escape)
+        // B2 (unreachable): v0 = CHARSET_INTERSECT(v0, alpha), v3 = SOURCE(CMDI)
+        let insts = [
+            MapleInst {
+                op: OP_SOURCE,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: BIT_HTTP_PARAM | HAZ_SQLI,
+            },
+            MapleInst {
+                op: OP_SOURCE,
+                aux: 0,
+                dst: 1,
+                src1: 0,
+                src2: 0,
+                imm: BIT_HTTP_HEADER | HAZ_XSS,
+            },
+            MapleInst {
+                op: OP_KILL,
+                aux: 0,
+                dst: 2,
+                src1: 0,
+                src2: 0,
+                imm: pack_const_int(1) as u64,
+            },
+            MapleInst {
+                op: OP_BRANCH_CONST,
+                aux: 0,
+                dst: 0,
+                src1: 2,
+                src2: 0,
+                imm: 0,
+            },
+            // B1 (4..6)
+            MapleInst {
+                op: OP_CHARSET_INTERSECT,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: 0, // digits
+            },
+            MapleInst {
+                op: OP_CHARSET_INTERSECT,
+                aux: 0,
+                dst: 1,
+                src1: 1,
+                src2: 0,
+                imm: 1, // after_html_escape
+            },
+            // B2 (6..8) - dead branch
+            MapleInst {
+                op: OP_CHARSET_INTERSECT,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: 2, // alpha
+            },
+            MapleInst {
+                op: OP_SOURCE,
+                aux: 0,
+                dst: 3,
+                src1: 0,
+                src2: 0,
+                imm: BIT_CLI_ARG | HAZ_CMDI,
+            },
+        ];
+
+        let blocks = [
+            MapleBlock {
+                inst_start: 0,
+                inst_len: 4,
+                succ_true: 1,
+                succ_false: 2,
+            },
+            MapleBlock {
+                inst_start: 4,
+                inst_len: 2,
+                succ_true: MAPLE_NO_BLOCK,
+                succ_false: MAPLE_NO_BLOCK,
+            },
+            MapleBlock {
+                inst_start: 6,
+                inst_len: 2,
+                succ_true: MAPLE_NO_BLOCK,
+                succ_false: MAPLE_NO_BLOCK,
+            },
+        ];
+
+        let res = solve_cfg_with_masks(&blocks, &insts, 4, &[], &masks, 0, &mut scratch, None)
+            .expect("solve_cfg_with_masks ok");
+        assert_eq!(res.reachable_blocks, 2);
+
+        // Reachability checks (including out-of-bounds)
+        assert!(scratch.block_is_reachable(0));
+        assert!(scratch.block_is_reachable(1));
+        assert!(!scratch.block_is_reachable(2));
+        assert!(!scratch.block_is_reachable(3));
+        assert!(!scratch.block_is_reachable(usize::MAX));
+
+        // Exact per-block exit slots
+        let b0_v0 = scratch.block_out_slot(0, 0).expect("B0 v0 exists");
+        assert_eq!(b0_v0.taint, BIT_HTTP_PARAM | HAZ_SQLI);
+        assert_eq!(b0_v0.charset, MapleCharSet128::ALL);
+
+        let b1_v0 = scratch.block_out_slot(1, 0).expect("B1 v0 exists");
+        assert_eq!(b1_v0.taint, BIT_HTTP_PARAM | HAZ_SQLI);
+        assert_eq!(b1_v0.charset, MapleCharSet128::digits());
+
+        let b1_v1 = scratch.block_out_slot(1, 1).expect("B1 v1 exists");
+        assert_eq!(b1_v1.taint, BIT_HTTP_HEADER | HAZ_XSS);
+        assert_eq!(b1_v1.charset, MapleCharSet128::after_html_escape());
+
+        let b1_v2 = scratch.block_out_slot(1, 2).expect("B1 v2 exists");
+        assert_eq!(b1_v2.taint, 0);
+        assert_eq!(b1_v2.val, pack_const_int(1));
+
+        // Out-of-bounds block/var returns None
+        assert_eq!(scratch.block_out_slot(3, 0), None);
+        assert_eq!(scratch.block_out_slot(0, 4), None);
+        assert_eq!(scratch.block_out_slot(usize::MAX, 0), None);
+
+        // Origins
+        assert_eq!(scratch.var_origin(0), Some(0));
+        assert_eq!(scratch.var_origin(1), Some(1));
+        assert_eq!(scratch.var_origin(2), Some(MAPLE_NO_ORIGIN));
+        assert_eq!(scratch.var_origin(3), Some(MAPLE_NO_ORIGIN));
+        assert_eq!(scratch.var_origin(4), None);
+
+        // Joined across reachable blocks only (excludes dead B2!)
+        let joined_v0 = scratch
+            .var_slot_joined_reachable(0)
+            .expect("v0 joined exists");
+        assert_eq!(joined_v0.taint, BIT_HTTP_PARAM | HAZ_SQLI);
+        // B0 had ALL and B1 had digits -> join is ALL
+        assert_eq!(joined_v0.charset, MapleCharSet128::ALL);
+
+        let joined_v2 = scratch
+            .var_slot_joined_reachable(2)
+            .expect("v2 joined exists");
+        assert_eq!(joined_v2.taint, 0);
+        assert_eq!(joined_v2.val, pack_const_int(1));
+
+        // v3 is only tainted in unreachable B2 -> joined across reachable blocks stays clean!
+        let joined_v3 = scratch
+            .var_slot_joined_reachable(3)
+            .expect("v3 joined exists");
+        assert_eq!(joined_v3.taint, 0);
+        assert_eq!(joined_v3.charset, MapleCharSet128::EMPTY);
+
+        assert_eq!(scratch.var_slot_joined_reachable(4), None);
     }
 }
