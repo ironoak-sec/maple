@@ -1623,3 +1623,177 @@ def prose_and_logs(request):
         route_hits
     );
 }
+
+#[test]
+fn primitive1_bidirectional_boundaries_wrong_slot_and_code_ast_proofs() {
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+
+    let files = vec![
+        (
+            "repo.py".to_string(),
+            "python",
+            r#"def find_users(where_clause):
+    q = "SELECT * FROM users " + where_clause
+    proprietary_driver(q)
+
+def run_raw(sql):
+    proprietary_driver(sql)
+"#
+            .to_string(),
+        ),
+        (
+            "runner.py".to_string(),
+            "python",
+            r#"class QueryRunner:
+    def where_org(self, org):
+        self.clause = f"WHERE org = '{org}'"
+        return self
+
+    def execute(self):
+        q = f"SELECT * FROM accounts {self.clause}"
+        proprietary_driver(q)
+"#
+            .to_string(),
+        ),
+        (
+            "routes.py".to_string(),
+            "python",
+            r#"import re
+from repo import find_users, run_raw
+from runner import QueryRunner
+
+@app.get("/split_sqli")
+def split_sqli(request):
+    u = request.args["u"]
+    w = f"WHERE name = '{u}'"
+    find_users(w)
+
+@app.get("/wrapper_sqli")
+def wrapper_sqli(request):
+    u = request.args["u"]
+    q = f"SELECT * FROM orders WHERE id = '{u}'"
+    run_raw(q)
+
+@app.get("/oop_runner_sqli")
+def oop_runner_sqli(request):
+    org = request.args["org"]
+    r = QueryRunner()
+    r.where_org(org)
+    r.execute()
+
+@app.get("/join_sqli")
+def join_sqli(request):
+    tag = request.args["tag"]
+    parts = ["SELECT * FROM items WHERE tag = '", tag, "'"]
+    q = "".join(parts)
+    proprietary_driver(q)
+
+@app.get("/sql_escape_slots")
+def sql_escape_slots(request):
+    name = conn.escape_string(request.args["name"])
+    q_safe = f"SELECT * FROM users WHERE name = '{name}'"
+    cursor.execute(q_safe)
+    uid = conn.escape_string(request.args["uid"])
+    q_unquoted = f"SELECT * FROM users WHERE id = {uid}"
+    cursor.execute(q_unquoted)
+
+@app.get("/eval_slots")
+def eval_slots(request):
+    raw = request.args["raw"]
+    eval(f"lookup('{raw}')")
+    alnum = request.args["alnum"]
+    if re.fullmatch(r"[a-zA-Z0-9_]+", alnum):
+        eval(f"lookup('{alnum}')")
+        eval(f"calc({alnum})")
+    num = request.args["num"]
+    if re.fullmatch(r"[0-9]+", num):
+        eval(f"calc({num})")
+"#
+            .to_string(),
+        ),
+    ];
+
+    let report = scanner
+        .scan_in_memory(&files)
+        .expect("scan primitive1 bidirectional & code AST proofs");
+
+    let route_hits: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.location.path == "routes.py")
+        .collect();
+
+    assert!(
+        route_hits
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli" && f.location.start_line == 9),
+        "expected split-boundary SQLi at routes.py:9; got {:?}",
+        route_hits
+    );
+    assert!(
+        route_hits
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli" && f.location.start_line == 15),
+        "expected wrapped external SQLi at routes.py:15; got {:?}",
+        route_hits
+    );
+    assert!(
+        route_hits
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli" && f.location.start_line == 22),
+        "expected OOP runner SQLi at routes.py:22; got {:?}",
+        route_hits
+    );
+    assert!(
+        route_hits
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli" && f.location.start_line == 29),
+        "expected IR-native list join SQLi at routes.py:29; got {:?}",
+        route_hits
+    );
+    assert!(
+        !route_hits
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli" && f.location.start_line == 35),
+        "escape_sql inside single-quoted SQL literal must be proven AST-invariant (routes.py:35); got {:?}",
+        route_hits
+    );
+    assert!(
+        route_hits
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli" && f.location.start_line == 38),
+        "escape_sql inside unquoted SQL WHERE id = {{uid}} must be caught (routes.py:38); got {:?}",
+        route_hits
+    );
+    assert!(
+        route_hits
+            .iter()
+            .any(|f| f.rule_id == "maple/code-injection" && f.location.start_line == 43),
+        "raw eval(f\"lookup('{{raw}}')\") must be caught (routes.py:43); got {:?}",
+        route_hits
+    );
+    assert!(
+        !route_hits
+            .iter()
+            .any(|f| f.rule_id == "maple/code-injection" && f.location.start_line == 46),
+        "[a-zA-Z0-9_] inside quoted eval(f\"lookup('{{alnum}}')\") must be proven AST-invariant (routes.py:46); got {:?}",
+        route_hits
+    );
+    assert!(
+        route_hits
+            .iter()
+            .any(|f| f.rule_id == "maple/code-injection" && f.location.start_line == 47),
+        "[a-zA-Z0-9_] inside unquoted eval(f\"calc({{alnum}})\") must be caught via keyword AST mutation (routes.py:47); got {:?}",
+        route_hits
+    );
+    assert!(
+        !route_hits
+            .iter()
+            .any(|f| f.rule_id == "maple/code-injection" && f.location.start_line == 50),
+        "[0-9]+ inside unquoted eval(f\"calc({{num}})\") must be proven AST-invariant (routes.py:50); got {:?}",
+        route_hits
+    );
+}

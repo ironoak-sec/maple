@@ -1,4 +1,5 @@
-//! Secondary Ironoak assembly sink parser (SQL / HTML / Bash) and unified
+//! Secondary Ironoak assembly sink parser and two-compiler differential
+//! AST-invariance prover (SQL / HTML / Bash / JavaScript / Python), plus unified
 //! imperative + declarative IaC abstract property graph evaluator.
 
 #![forbid(unsafe_code)]

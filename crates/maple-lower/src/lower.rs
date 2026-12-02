@@ -43,6 +43,9 @@ use crate::{catalog, charset, mnet};
 /// Sentinel injected into reconstructed sink templates wherever a dynamic/tainted value appears.
 pub const TAINT_SENTINEL: &str = "__MAPLE_TAINT__";
 
+/// Maximum ordered element registers tracked per list/array variable for IR-native joins and indexing.
+const MAX_LIST_TRACKED_ITEMS: usize = 16;
+
 // -----------------------------------------------------------------------------
 // Public Output Types
 // -----------------------------------------------------------------------------
@@ -11246,18 +11249,47 @@ fn lower_list_literal(
         fb.var_list_items.insert(obj_var, Vec::new());
         return obj_var;
     }
-    let elems = collect_arg_nodes(node);
+    // Unwrap single-child wrappers (`expression -> ... -> atom/non_soft_atom`) down to the
+    // delimited container node (`[ items ]`, `( items )`, `{ items }`) so `collect_arg_nodes`
+    // extracts the inner element expressions instead of returning the outer wrapper node itself.
+    let mut inner = node;
+    for _ in 0..32 {
+        let kids: Vec<_> = inner
+            .children()
+            .filter(|c| !node_text(*c).trim().is_empty())
+            .collect();
+        if kids.len() == 1 {
+            inner = kids[0];
+        } else {
+            break;
+        }
+    }
+    let mut elems = Vec::new();
+    for ch in inner.children() {
+        let ct = node_text(ch).trim();
+        if matches!(ct, "[" | "]" | "(" | ")" | "{" | "}" | "," | "") {
+            continue;
+        }
+        elems.extend(collect_arg_nodes(ch));
+    }
     let mut tracked_items = Vec::new();
+    let mut elem_idx = 0usize;
     let mut all_const_lits: Option<Vec<String>> = Some(Vec::new());
     let mut all_const_values = true;
     for elem in elems {
+        if elem.byte_range() == node.byte_range() {
+            continue;
+        }
         let et = node_text(elem).trim();
         if matches!(et, "[" | "]" | "(" | ")" | "{" | "}" | "," | "") {
             continue;
         }
-        let idx = tracked_items.len();
+        let idx = elem_idx;
+        elem_idx += 1;
         let ev = lower_expr(fb, elem, depth + 1);
-        tracked_items.push(ev);
+        if tracked_items.len() < MAX_LIST_TRACKED_ITEMS {
+            tracked_items.push(ev);
+        }
         if !is_clean_const_var(fb, ev, et) {
             all_const_values = false;
         }
@@ -12071,7 +12103,14 @@ fn lower_call_expr(
                     span,
                 );
             }
-            fb.var_list_items.insert(obj_var, arg_vars.clone());
+            fb.var_list_items.insert(
+                obj_var,
+                arg_vars
+                    .iter()
+                    .copied()
+                    .take(MAX_LIST_TRACKED_ITEMS)
+                    .collect(),
+            );
             if all_const_values {
                 fb.const_value_maps.insert(obj_var);
             }
@@ -12117,7 +12156,9 @@ fn lower_call_expr(
                 if !is_clean_const_var(fb, val_v, "") {
                     fb.const_value_maps.remove(&q_var);
                 }
-                if let Some(items) = fb.var_list_items.get_mut(&q_var) {
+                if let Some(items) = fb.var_list_items.get_mut(&q_var)
+                    && items.len() < MAX_LIST_TRACKED_ITEMS
+                {
                     if callee_lower == "array_unshift" {
                         items.insert(0, val_v);
                     } else {
@@ -13279,7 +13320,14 @@ fn lower_call_expr(
                 span,
             );
         }
-        fb.var_list_items.insert(dst, arg_vars.clone());
+        fb.var_list_items.insert(
+            dst,
+            arg_vars
+                .iter()
+                .copied()
+                .take(MAX_LIST_TRACKED_ITEMS)
+                .collect(),
+        );
         if all_const_vals {
             fb.const_value_maps.insert(dst);
         }
@@ -14561,14 +14609,18 @@ fn lower_call_expr(
                         && let Some(items) = fb.var_list_items.get_mut(&obj_var)
                         && (idx_val as usize) <= items.len()
                     {
-                        items.insert(idx_val as usize, arg_vars[1]);
+                        if items.len() < MAX_LIST_TRACKED_ITEMS {
+                            items.insert(idx_val as usize, arg_vars[1]);
+                        }
                     } else {
                         fb.var_list_items.remove(&obj_var);
                     }
                 }
                 arg_vars[1]
             } else {
-                if let Some(items) = fb.var_list_items.get_mut(&obj_var) {
+                if let Some(items) = fb.var_list_items.get_mut(&obj_var)
+                    && items.len() < MAX_LIST_TRACKED_ITEMS
+                {
                     if matches!(method_name.as_str(), "push_front" | "unshift") {
                         items.insert(0, arg_vars[0]);
                     } else {
@@ -16080,6 +16132,117 @@ fn lower_taint_preserving_transformer(
         None
     };
 
+    // IR-native list/array string join:
+    // - `parts.join(sep)` (JS/TS/Ruby) / `parts.joinToString(sep)` (Kotlin)
+    // - `sep.join(parts)` (Python)
+    // - `strings.Join(parts, sep)` (Go)
+    // - `String.join(sep, parts)` / `string.Join(sep, parts)` (Java/C#)
+    // - `implode(sep, parts)` / `implode(parts)` (PHP)
+    // Emits standard `OP_MERGE { aux: MERGE_STR_CONCAT }` directly into `fb` so
+    // `value_graph::eval_symbolic_string` handles joined lists automatically with zero shadow maps.
+    let recv_lower_trim = recv_str.map(|r| r.trim().to_ascii_lowercase());
+    let is_path_join = matches!(
+        recv_lower_trim.as_deref(),
+        Some("os.path" | "path" | "filepath")
+    );
+    if matches!(method_lower, "join" | "jointostring" | "implode") && !is_path_join {
+        let join_plan: Option<(Vec<u16>, Option<u16>)> = if let Some(rv) = recv_val
+            && let Some(items) = fb.var_list_items.get(&rv).cloned()
+            && !items.is_empty()
+        {
+            let sep_opt = arg_vars.first().copied().or_else(|| match fb.language {
+                "javascript" | "typescript" => Some(fb.emit_const_str(",", span)),
+                "kotlin" => Some(fb.emit_const_str(", ", span)),
+                _ => None,
+            });
+            Some((items, sep_opt))
+        } else if method_lower == "join"
+            && arg_vars.len() == 1
+            && let Some(rv) = recv_val
+            && !matches!(
+                recv_lower_trim.as_deref(),
+                Some("strings" | "string" | "system.string")
+            )
+            && let Some(items) = fb.var_list_items.get(&arg_vars[0]).cloned()
+            && !items.is_empty()
+        {
+            Some((items, Some(rv)))
+        } else if arg_vars.len() >= 2
+            && let Some(items) = fb.var_list_items.get(&arg_vars[0]).cloned()
+            && !items.is_empty()
+        {
+            Some((items, Some(arg_vars[1])))
+        } else if arg_vars.len() >= 2
+            && let Some(items) = fb.var_list_items.get(&arg_vars[1]).cloned()
+            && !items.is_empty()
+        {
+            Some((items, Some(arg_vars[0])))
+        } else if method_lower == "implode"
+            && arg_vars.len() == 1
+            && let Some(items) = fb.var_list_items.get(&arg_vars[0]).cloned()
+            && !items.is_empty()
+        {
+            Some((items, None))
+        } else {
+            None
+        };
+
+        if let Some((items, sep_var)) = join_plan {
+            let eff_sep =
+                sep_var.filter(|sv| !fb.var_const_str.get(sv).is_some_and(|s| s.is_empty()));
+            if items.len() == 1 {
+                let dst = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_COPY,
+                        aux: 0,
+                        dst,
+                        src1: items[0],
+                        src2: 0,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_copy_metadata(dst, items[0]);
+                return dst;
+            }
+            let mut joined_acc = items[0];
+            for &item_v in &items[1..] {
+                if let Some(sv) = eff_sep {
+                    let tmp = fb.alloc_tmp();
+                    fb.emit(
+                        MapleInst {
+                            op: OP_MERGE,
+                            aux: MERGE_STR_CONCAT,
+                            dst: tmp,
+                            src1: joined_acc,
+                            src2: sv,
+                            imm: 0,
+                        },
+                        span,
+                    );
+                    fb.emit_merge_metadata(tmp, joined_acc, sv);
+                    joined_acc = tmp;
+                }
+                let tmp = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_MERGE,
+                        aux: MERGE_STR_CONCAT,
+                        dst: tmp,
+                        src1: joined_acc,
+                        src2: item_v,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_merge_metadata(tmp, joined_acc, item_v);
+                joined_acc = tmp;
+            }
+            return joined_acc;
+        }
+    }
+
     // Chained StringBuilder/StringBuffer `.append(x)` also mutates the root builder variable!
     if method_lower == "append"
         && let (Some(r), Some(&av0)) = (recv_str, arg_vars.first())
@@ -16342,6 +16505,20 @@ fn lower_taint_preserving_transformer(
         if tpl.contains(TAINT_SENTINEL) {
             fb.var_template_str.insert(acc, tpl);
         }
+    }
+
+    // Go free-function `append(slice, x, ...)` preserves tracked ordered list elements on the returned slice.
+    if method_lower == "append"
+        && recv_val.is_none()
+        && arg_vars.len() >= 2
+        && let Some(mut items) = fb.var_list_items.get(&arg_vars[0]).cloned()
+    {
+        for &av in &arg_vars[1..] {
+            if items.len() < MAX_LIST_TRACKED_ITEMS {
+                items.push(av);
+            }
+        }
+        fb.var_list_items.insert(acc, items);
     }
 
     acc
@@ -19650,7 +19827,9 @@ fn lower_flat_expr(
         let mut all_const: Option<Vec<String>> = Some(Vec::new());
         for (idx, esl) in elem_slices.into_iter().enumerate() {
             let ev = lower_flat_expr(fb, esl, lang, span, depth + 1);
-            elem_vars.push(ev);
+            if elem_vars.len() < MAX_LIST_TRACKED_ITEMS {
+                elem_vars.push(ev);
+            }
             if let Some(ref mut lits) = all_const {
                 if let Some(s) = fb.var_const_str.get(&ev) {
                     lits.push(s.clone());
@@ -21937,7 +22116,9 @@ fn lower_flat_call(
         }
         if matches!(method.as_str(), "push" | "unshift") && !arg_vars.is_empty() {
             for &av in &arg_vars {
-                if let Some(items) = fb.var_list_items.get_mut(&rv) {
+                if let Some(items) = fb.var_list_items.get_mut(&rv)
+                    && items.len() < MAX_LIST_TRACKED_ITEMS
+                {
                     if method == "unshift" {
                         items.insert(0, av);
                     } else {
@@ -22037,7 +22218,14 @@ fn lower_flat_call(
                 span,
             );
         }
-        fb.var_list_items.insert(dst, arg_vars.clone());
+        fb.var_list_items.insert(
+            dst,
+            arg_vars
+                .iter()
+                .copied()
+                .take(MAX_LIST_TRACKED_ITEMS)
+                .collect(),
+        );
         if let Some(lits) = all_const
             && let Some(cs) = charset::charset_for_literal_allowlist(&lits)
         {

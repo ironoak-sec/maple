@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use ironoak::{Language, Parser};
-use maple_abi::{HAZ_CMDI, HAZ_SQLI, HAZ_XSS, MapleCharSet128};
+use maple_abi::{HAZ_CMDI, HAZ_CODEI, HAZ_SQLI, HAZ_XSS, MapleCharSet128};
 use maple_verify::{
     DifferentialVerdict, EmbeddedLang, HoleConstraint, IacFinding, MAX_MULTI_HOLES, SinkVerdict,
     TAINT_SENTINEL, all_iac_rules, all_polyglot_static_rules, analyze_iac_file,
@@ -5179,15 +5179,42 @@ fn differential_prover_embedded_lang_metadata_and_constants() {
     assert_eq!(EmbeddedLang::Sql.rule_id(), 1);
     assert_eq!(EmbeddedLang::Bash.rule_id(), 2);
     assert_eq!(EmbeddedLang::Html.rule_id(), 3);
+    assert_eq!(EmbeddedLang::JavaScript.rule_id(), 10);
+    assert_eq!(EmbeddedLang::Python.rule_id(), 10);
     assert_eq!(EmbeddedLang::Sql.hazard_bit(), HAZ_SQLI);
     assert_eq!(EmbeddedLang::Bash.hazard_bit(), HAZ_CMDI);
     assert_eq!(EmbeddedLang::Html.hazard_bit(), HAZ_XSS);
+    assert_eq!(EmbeddedLang::JavaScript.hazard_bit(), HAZ_CODEI);
+    assert_eq!(EmbeddedLang::Python.hazard_bit(), HAZ_CODEI);
     assert_eq!(EmbeddedLang::Sql.lang_name(), "sql");
     assert_eq!(EmbeddedLang::Html.lang_name(), "html");
     assert_eq!(EmbeddedLang::Bash.lang_name(), "bash");
+    assert_eq!(EmbeddedLang::JavaScript.lang_name(), "javascript");
+    assert_eq!(EmbeddedLang::Python.lang_name(), "python");
     assert_eq!(EmbeddedLang::from_name("sql"), Some(EmbeddedLang::Sql));
     assert_eq!(EmbeddedLang::from_name("html"), Some(EmbeddedLang::Html));
     assert_eq!(EmbeddedLang::from_name("bash"), Some(EmbeddedLang::Bash));
+    assert_eq!(
+        EmbeddedLang::from_name("javascript"),
+        Some(EmbeddedLang::JavaScript)
+    );
+    assert_eq!(
+        EmbeddedLang::from_name("typescript"),
+        Some(EmbeddedLang::JavaScript)
+    );
+    assert_eq!(
+        EmbeddedLang::from_name("js"),
+        Some(EmbeddedLang::JavaScript)
+    );
+    assert_eq!(
+        EmbeddedLang::from_name("ts"),
+        Some(EmbeddedLang::JavaScript)
+    );
+    assert_eq!(
+        EmbeddedLang::from_name("python"),
+        Some(EmbeddedLang::Python)
+    );
+    assert_eq!(EmbeddedLang::from_name("py"), Some(EmbeddedLang::Python));
     assert_eq!(EmbeddedLang::from_name("xpath"), None);
     assert_eq!(EmbeddedLang::from_name("ldap"), None);
 }
@@ -5960,5 +5987,512 @@ fn differential_prover_adversarial_edge_cases_and_inconclusive_guards() {
             &[hole(0, 90, HAZ_SQLI, MapleCharSet128::ALL)],
         ),
         DifferentialVerdict::Inconclusive
+    );
+}
+
+#[test]
+fn differential_python_code_eval_quoted_vs_unquoted_and_digits() {
+    // 1. Single-quoted Python string argument: `lookup('__MAPLE_H0__')`
+    let quoted_tpl = "lookup('__MAPLE_H0__')";
+
+    // Raw input -> AstMutated with `'` witness
+    let raw = prove_differential_ast(
+        EmbeddedLang::Python,
+        quoted_tpl,
+        &[hole(0, 101, HAZ_CODEI, MapleCharSet128::ALL)],
+    );
+    match &raw {
+        DifferentialVerdict::AstMutated {
+            hole_id,
+            var_id,
+            rule_id,
+            lang,
+            witness_chars,
+            ..
+        } => {
+            assert_eq!(*hole_id, 0);
+            assert_eq!(*var_id, 101);
+            assert_eq!(*rule_id, 10);
+            assert_eq!(*lang, EmbeddedLang::Python);
+            assert!(
+                witness_chars.contains_byte(b'\''),
+                "expected single-quote witness for raw Python string, got {raw:?}"
+            );
+        }
+        other => panic!("expected AstMutated for raw Python quoted eval, got {other:?}"),
+    }
+
+    // `[a-zA-Z0-9_]` (`word()`) -> AstInvariant (even keyword `return` stays a string literal!)
+    let word = MapleCharSet128::word();
+    let safe_word = prove_differential_ast(
+        EmbeddedLang::Python,
+        quoted_tpl,
+        &[hole(0, 101, HAZ_CODEI, word)],
+    );
+    assert!(
+        matches!(
+            safe_word,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Python,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for [a-zA-Z0-9_] in Python quoted string, got {safe_word:?}"
+    );
+
+    // `\` surviving (e.g., quote stripped but backslash left) -> AstMutated with `\` witness
+    let backslash_surviving = word.with_byte(b'\\');
+    let bs_verdict = prove_differential_ast(
+        EmbeddedLang::Python,
+        quoted_tpl,
+        &[hole(0, 101, HAZ_CODEI, backslash_surviving)],
+    );
+    match &bs_verdict {
+        DifferentialVerdict::AstMutated {
+            hole_id,
+            var_id,
+            rule_id,
+            lang,
+            witness_chars,
+            ..
+        } => {
+            assert_eq!(*hole_id, 0);
+            assert_eq!(*var_id, 101);
+            assert_eq!(*rule_id, 10);
+            assert_eq!(*lang, EmbeddedLang::Python);
+            assert!(
+                witness_chars.contains_byte(b'\\'),
+                "expected backslash witness, got {bs_verdict:?}"
+            );
+        }
+        other => panic!("expected AstMutated when `\\` survives in Python string, got {other:?}"),
+    }
+
+    // Newline `\n` surviving in single-quoted Python string -> AstMutated
+    let nl_verdict = prove_differential_ast(
+        EmbeddedLang::Python,
+        quoted_tpl,
+        &[hole(0, 101, HAZ_CODEI, word.with_byte(b'\n'))],
+    );
+    assert!(
+        matches!(
+            nl_verdict,
+            DifferentialVerdict::AstMutated {
+                lang: EmbeddedLang::Python,
+                rule_id: 10,
+                ..
+            }
+        ),
+        "expected AstMutated when `\\n` survives in Python string, got {nl_verdict:?}"
+    );
+
+    // 2. Unquoted Python expression: `calc(__MAPLE_H0__)`
+    let unquoted_tpl = "calc(__MAPLE_H0__)";
+
+    // `[0-9]` (`int(x)`) -> AstInvariant
+    let digits_safe = prove_differential_ast(
+        EmbeddedLang::Python,
+        unquoted_tpl,
+        &[hole(0, 102, HAZ_CODEI, MapleCharSet128::digits())],
+    );
+    assert!(
+        matches!(
+            digits_safe,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Python,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for [0-9] in unquoted Python calc(), got {digits_safe:?}"
+    );
+
+    // `[a-zA-Z0-9_]` -> AstMutated (keyword `return` mutates unquoted Python expression!)
+    let ident_mutated = prove_differential_ast(
+        EmbeddedLang::Python,
+        unquoted_tpl,
+        &[hole(0, 102, HAZ_CODEI, word)],
+    );
+    match &ident_mutated {
+        DifferentialVerdict::AstMutated {
+            hole_id,
+            var_id,
+            rule_id,
+            lang,
+            witness_probe,
+            ..
+        } => {
+            assert_eq!(*hole_id, 0);
+            assert_eq!(*var_id, 102);
+            assert_eq!(*rule_id, 10);
+            assert_eq!(*lang, EmbeddedLang::Python);
+            assert_eq!(witness_probe, "return");
+        }
+        other => panic!(
+            "expected AstMutated via keyword probe for [a-zA-Z0-9_] in unquoted Python, got {other:?}"
+        ),
+    }
+
+    // Raw unquoted -> AstMutated
+    let unquoted_raw = prove_differential_ast(
+        EmbeddedLang::Python,
+        unquoted_tpl,
+        &[hole(0, 102, HAZ_CODEI, MapleCharSet128::ALL)],
+    );
+    assert!(
+        matches!(
+            unquoted_raw,
+            DifferentialVerdict::AstMutated {
+                lang: EmbeddedLang::Python,
+                rule_id: 10,
+                ..
+            }
+        ),
+        "expected AstMutated for raw unquoted Python, got {unquoted_raw:?}"
+    );
+
+    // Structural operators `(`, `)`, `;`, `+`, `,` individually mutate unquoted Python expression
+    for op in *b"();+," {
+        let cs = MapleCharSet128::digits().with_byte(op);
+        let verdict = prove_differential_ast(
+            EmbeddedLang::Python,
+            unquoted_tpl,
+            &[hole(0, 102, HAZ_CODEI, cs)],
+        );
+        assert!(
+            matches!(
+                verdict,
+                DifferentialVerdict::AstMutated {
+                    lang: EmbeddedLang::Python,
+                    rule_id: 10,
+                    ..
+                }
+            ),
+            "expected AstMutated for '{}' in unquoted Python calc(), got {verdict:?}",
+            op as char
+        );
+    }
+
+    // 3. Bare `eval("__MAPLE_H0__")`: `[a-zA-Z0-9_]` -> AstMutated, `[0-9]` -> AstInvariant
+    assert!(matches!(
+        prove_differential_ast(
+            EmbeddedLang::Python,
+            "__MAPLE_H0__",
+            &[hole(0, 103, HAZ_CODEI, word)],
+        ),
+        DifferentialVerdict::AstMutated {
+            lang: EmbeddedLang::Python,
+            rule_id: 10,
+            ..
+        }
+    ));
+    assert!(matches!(
+        prove_differential_ast(
+            EmbeddedLang::Python,
+            "__MAPLE_H0__",
+            &[hole(0, 103, HAZ_CODEI, MapleCharSet128::digits())],
+        ),
+        DifferentialVerdict::AstInvariant {
+            lang: EmbeddedLang::Python,
+            slots_checked: 1,
+            ..
+        }
+    ));
+
+    // 4. Malformed partial fragments or comment-only templates -> Inconclusive
+    for bad in [
+        "lookup('__MAPLE_H0__",
+        "def f(: __MAPLE_H0__",
+        "# __MAPLE_H0__",
+    ] {
+        assert_eq!(
+            prove_differential_ast(
+                EmbeddedLang::Python,
+                bad,
+                &[hole(0, 104, HAZ_CODEI, MapleCharSet128::ALL)],
+            ),
+            DifferentialVerdict::Inconclusive,
+            "expected Inconclusive for malformed/comment Python template `{bad}`"
+        );
+    }
+}
+
+#[test]
+fn differential_js_code_eval_quoted_template_and_unquoted() {
+    let word = MapleCharSet128::word();
+
+    // 1. Double-quoted JS string: `lookup("__MAPLE_H0__")`
+    let dq_tpl = r#"lookup("__MAPLE_H0__")"#;
+
+    // Raw -> AstMutated with `"` witness
+    let dq_raw = prove_differential_ast(
+        EmbeddedLang::JavaScript,
+        dq_tpl,
+        &[hole(0, 201, HAZ_CODEI, MapleCharSet128::ALL)],
+    );
+    match &dq_raw {
+        DifferentialVerdict::AstMutated {
+            hole_id,
+            var_id,
+            rule_id,
+            lang,
+            witness_chars,
+            ..
+        } => {
+            assert_eq!(*hole_id, 0);
+            assert_eq!(*var_id, 201);
+            assert_eq!(*rule_id, 10);
+            assert_eq!(*lang, EmbeddedLang::JavaScript);
+            assert!(
+                witness_chars.contains_byte(b'"'),
+                "expected double-quote witness for raw JS string, got {dq_raw:?}"
+            );
+        }
+        other => panic!("expected AstMutated for raw JS double-quoted string, got {other:?}"),
+    }
+
+    // `[a-zA-Z0-9_]` -> AstInvariant
+    let dq_safe = prove_differential_ast(
+        EmbeddedLang::JavaScript,
+        dq_tpl,
+        &[hole(0, 201, HAZ_CODEI, word)],
+    );
+    assert!(
+        matches!(
+            dq_safe,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::JavaScript,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for [a-zA-Z0-9_] in JS double-quoted string, got {dq_safe:?}"
+    );
+
+    // 2. Backtick JS template string: `` lookup(`__MAPLE_H0__`) ``
+    let tpl_str = "lookup(`__MAPLE_H0__`)";
+
+    // `${}` surviving (even with quotes/backticks/backslashes stripped) -> AstMutated (`${maplep}`)
+    let interp_cs = word.union(MapleCharSet128::from_bytes(b"${}"));
+    let interp_verdict = prove_differential_ast(
+        EmbeddedLang::JavaScript,
+        tpl_str,
+        &[hole(0, 202, HAZ_CODEI, interp_cs)],
+    );
+    match &interp_verdict {
+        DifferentialVerdict::AstMutated {
+            hole_id,
+            var_id,
+            rule_id,
+            lang,
+            witness_probe,
+            witness_chars,
+            ..
+        } => {
+            assert_eq!(*hole_id, 0);
+            assert_eq!(*var_id, 202);
+            assert_eq!(*rule_id, 10);
+            assert_eq!(*lang, EmbeddedLang::JavaScript);
+            assert_eq!(witness_probe, "${maplep}");
+            assert_eq!(*witness_chars, MapleCharSet128::from_bytes(b"${}"));
+        }
+        other => panic!(
+            "expected AstMutated with `${{maplep}}` witness in JS template literal, got {other:?}"
+        ),
+    }
+
+    // Backtick `` ` `` surviving -> AstMutated
+    let bt_verdict = prove_differential_ast(
+        EmbeddedLang::JavaScript,
+        tpl_str,
+        &[hole(0, 202, HAZ_CODEI, word.with_byte(b'`'))],
+    );
+    match &bt_verdict {
+        DifferentialVerdict::AstMutated {
+            lang: EmbeddedLang::JavaScript,
+            rule_id: 10,
+            witness_chars,
+            ..
+        } => assert!(witness_chars.contains_byte(b'`')),
+        other => panic!("expected AstMutated for backtick in JS template literal, got {other:?}"),
+    }
+
+    // `[a-zA-Z0-9_]` -> AstInvariant
+    let tpl_safe = prove_differential_ast(
+        EmbeddedLang::JavaScript,
+        tpl_str,
+        &[hole(0, 202, HAZ_CODEI, word)],
+    );
+    assert!(
+        matches!(
+            tpl_safe,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::JavaScript,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for [a-zA-Z0-9_] in JS template literal, got {tpl_safe:?}"
+    );
+
+    // 3. Unquoted JS expression: `calc(__MAPLE_H0__)`
+    let unquoted_tpl = "calc(__MAPLE_H0__)";
+
+    // `[0-9]` -> AstInvariant
+    let digits_safe = prove_differential_ast(
+        EmbeddedLang::JavaScript,
+        unquoted_tpl,
+        &[hole(0, 203, HAZ_CODEI, MapleCharSet128::digits())],
+    );
+    assert!(
+        matches!(
+            digits_safe,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::JavaScript,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for [0-9] in unquoted JS calc(), got {digits_safe:?}"
+    );
+
+    // `[a-zA-Z0-9_]` -> AstMutated (keyword `return` mutates unquoted JS expression!)
+    let ident_mutated = prove_differential_ast(
+        EmbeddedLang::JavaScript,
+        unquoted_tpl,
+        &[hole(0, 203, HAZ_CODEI, word)],
+    );
+    match &ident_mutated {
+        DifferentialVerdict::AstMutated {
+            hole_id,
+            var_id,
+            rule_id,
+            lang,
+            witness_probe,
+            ..
+        } => {
+            assert_eq!(*hole_id, 0);
+            assert_eq!(*var_id, 203);
+            assert_eq!(*rule_id, 10);
+            assert_eq!(*lang, EmbeddedLang::JavaScript);
+            assert_eq!(witness_probe, "return");
+        }
+        other => panic!(
+            "expected AstMutated via keyword probe for [a-zA-Z0-9_] in unquoted JS, got {other:?}"
+        ),
+    }
+
+    // Structural operators `(`, `)`, `;`, `+`, `,` individually mutate unquoted JS expression
+    for op in *b"();+," {
+        let cs = MapleCharSet128::digits().with_byte(op);
+        let verdict = prove_differential_ast(
+            EmbeddedLang::JavaScript,
+            unquoted_tpl,
+            &[hole(0, 203, HAZ_CODEI, cs)],
+        );
+        assert!(
+            matches!(
+                verdict,
+                DifferentialVerdict::AstMutated {
+                    lang: EmbeddedLang::JavaScript,
+                    rule_id: 10,
+                    ..
+                }
+            ),
+            "expected AstMutated for '{}' in unquoted JS calc(), got {verdict:?}",
+            op as char
+        );
+    }
+
+    // 4. Malformed partial fragments or comment-only JS templates -> Inconclusive
+    for bad in [
+        "lookup(\"__MAPLE_H0__",
+        "function ( __MAPLE_H0__",
+        "// __MAPLE_H0__",
+    ] {
+        assert_eq!(
+            prove_differential_ast(
+                EmbeddedLang::JavaScript,
+                bad,
+                &[hole(0, 204, HAZ_CODEI, MapleCharSet128::ALL)],
+            ),
+            DifferentialVerdict::Inconclusive,
+            "expected Inconclusive for malformed/comment JS template `{bad}`"
+        );
+    }
+
+    // 5. `detect_and_prove_embedded_shape` remains strictly SQL/HTML/Bash ONLY (never auto-detects JS/Python)
+    let code_hole = [hole(0, 205, HAZ_CODEI, MapleCharSet128::ALL)];
+    assert_eq!(
+        detect_and_prove_embedded_shape("calc(__MAPLE_H0__)", "calc()", &code_hole),
+        None
+    );
+    assert_eq!(
+        detect_and_prove_embedded_shape("lookup('__MAPLE_H0__')", "lookup('')", &code_hole),
+        None
+    );
+}
+
+#[test]
+fn differential_sql_escape_safe_in_quoted_vs_bypass_in_unquoted() {
+    let sql_quote_escape = MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"'\\\0"));
+
+    // 1. Single-quoted SQL string literal -> AstInvariant!
+    let quoted = prove_differential_ast(
+        EmbeddedLang::Sql,
+        "SELECT * FROM users WHERE name = '__MAPLE_H0__'",
+        &[hole(0, 301, HAZ_SQLI, sql_quote_escape)],
+    );
+    assert!(
+        matches!(
+            quoted,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Sql,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for SQL quote escape inside single-quoted string, got {quoted:?}"
+    );
+
+    // 2. Unquoted WHERE numeric expression -> AstMutated (whitespace/semicolon/paren still breaks out)!
+    let unquoted_where = prove_differential_ast(
+        EmbeddedLang::Sql,
+        "SELECT * FROM users WHERE id = __MAPLE_H0__",
+        &[hole(0, 302, HAZ_SQLI, sql_quote_escape)],
+    );
+    assert!(
+        matches!(
+            unquoted_where,
+            DifferentialVerdict::AstMutated {
+                hole_id: 0,
+                var_id: 302,
+                rule_id: 1,
+                lang: EmbeddedLang::Sql,
+                ..
+            }
+        ),
+        "expected AstMutated for SQL quote escape in unquoted WHERE clause, got {unquoted_where:?}"
+    );
+
+    // 3. Unquoted ORDER BY clause -> AstMutated!
+    let unquoted_order = prove_differential_ast(
+        EmbeddedLang::Sql,
+        "SELECT * FROM users ORDER BY __MAPLE_H0__",
+        &[hole(0, 303, HAZ_SQLI, sql_quote_escape)],
+    );
+    assert!(
+        matches!(
+            unquoted_order,
+            DifferentialVerdict::AstMutated {
+                hole_id: 0,
+                var_id: 303,
+                rule_id: 1,
+                lang: EmbeddedLang::Sql,
+                ..
+            }
+        ),
+        "expected AstMutated for SQL quote escape in unquoted ORDER BY clause, got {unquoted_order:?}"
     );
 }

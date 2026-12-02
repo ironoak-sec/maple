@@ -33,10 +33,10 @@ use maple_abi::{
 use maple_lower::{
     CallFeatureInput, InferredApiRole, InferredConfigRole, InferredGraphRole, LinkedWorkspace,
     LoweredFile, LoweredFunction, RepoConfigDistribution, WorkspaceFuncs,
-    analyze_repo_graph_context, eval_symbolic_string, extract_config_secret_features,
-    infer_config_secret_with_model, infer_graph_role_with_model, link_workspace,
-    loaded_config_secret_model, loaded_v3_model, lower_file_with_properties, mnet::split_ident,
-    rule_by_id,
+    analyze_repo_graph_context, eval_call_boundary_sinks, eval_symbolic_string,
+    extract_config_secret_features, infer_config_secret_with_model, infer_graph_role_with_model,
+    link_workspace, loaded_config_secret_model, loaded_v3_model, lower_file_with_properties,
+    mnet::split_ident, rule_by_id,
 };
 use maple_runtime::{
     SolverScratch, compose_summaries, index_lines, scan_bytes, solve_cfg_summary_only_with_masks,
@@ -1220,38 +1220,89 @@ fn analyze_function_pass3(
         let mut diff_decided = false;
 
         // Primitive #1: Demand-driven backward IR evaluation + Ironoak Differential AST-Invariance
-        // proof across all holes for SQL / Bash / HTML sinks.
+        // proof across all holes for SQL / Bash / HTML / Python / JavaScript sinks (including
+        // bidirectional call-boundary composition when the hit arrives via `OP_CALL_SUMMARY`).
         if !is_typestate_hit
-            && let Some(embedded_lang) = embedded_lang_for_rule(hit.rule_id)
-            && let Some(sym) =
-                eval_symbolic_string(ctx.ws_funcs, gid as u32, hit.var_id as u16, hit.inst_idx)
+            && let Some(embedded_lang) = embedded_lang_for_rule(hit.rule_id, lang_name)
         {
             let fb_cs = (!hit_charset.is_empty()).then_some(hit_charset);
-            let (holes, _, _) = build_hole_constraints(&sym, scratch, fb_cs, false);
-            match prove_differential_ast(embedded_lang, &sym.template, &holes) {
-                DifferentialVerdict::AstInvariant { .. } => {
+            let is_call_hit = func_insts
+                .get(hit.inst_idx as usize)
+                .is_some_and(|i| i.op == OP_CALL_SUMMARY);
+            if is_call_hit
+                && let Some(cs) = func.call_sites.iter().find(|c| c.inst_idx == hit.inst_idx)
+                && !cs.resolved_targets.is_empty()
+            {
+                let boundaries = eval_call_boundary_sinks(ctx.ws_funcs, gid as u32, cs);
+                let mut checked_any = false;
+                let mut mutated_detail: Option<(&'static str, String)> = None;
+                for b in boundaries {
+                    if b.known_rule_id.is_some() && b.known_rule_id != Some(hit.rule_id) {
+                        continue;
+                    }
+                    let (holes, _, _) = build_hole_constraints(&b.template, scratch, fb_cs, None);
+                    match prove_differential_ast(embedded_lang, &b.template.template, &holes) {
+                        DifferentialVerdict::AstInvariant { .. } => {
+                            checked_any = true;
+                        }
+                        DifferentialVerdict::AstMutated {
+                            slot_description,
+                            witness_chars,
+                            ..
+                        } => {
+                            checked_any = true;
+                            let detail = if !witness_chars.is_empty() {
+                                format!(
+                                    "{slot_description}; witness chars {}",
+                                    format_witness_chars(witness_chars)
+                                )
+                            } else {
+                                slot_description
+                            };
+                            mutated_detail = Some((embedded_lang.lang_name(), detail));
+                            break;
+                        }
+                        DifferentialVerdict::Inconclusive => {}
+                    }
+                }
+                if let Some((sl, detail)) = mutated_detail {
+                    *sec_verified += 1;
+                    verified_ctx = Some((sl, detail));
+                    diff_decided = true;
+                } else if checked_any {
                     *sec_suppressed += 1;
                     suppressed = true;
                     diff_decided = true;
                 }
-                DifferentialVerdict::AstMutated {
-                    slot_description,
-                    witness_chars,
-                    ..
-                } => {
-                    *sec_verified += 1;
-                    let detail = if !witness_chars.is_empty() {
-                        format!(
-                            "{slot_description}; witness chars {}",
-                            format_witness_chars(witness_chars)
-                        )
-                    } else {
-                        slot_description
-                    };
-                    verified_ctx = Some((embedded_lang.lang_name(), detail));
-                    diff_decided = true;
+            } else if let Some(sym) =
+                eval_symbolic_string(ctx.ws_funcs, gid as u32, hit.var_id as u16, hit.inst_idx)
+            {
+                let (holes, _, _) = build_hole_constraints(&sym, scratch, fb_cs, None);
+                match prove_differential_ast(embedded_lang, &sym.template, &holes) {
+                    DifferentialVerdict::AstInvariant { .. } => {
+                        *sec_suppressed += 1;
+                        suppressed = true;
+                        diff_decided = true;
+                    }
+                    DifferentialVerdict::AstMutated {
+                        slot_description,
+                        witness_chars,
+                        ..
+                    } => {
+                        *sec_verified += 1;
+                        let detail = if !witness_chars.is_empty() {
+                            format!(
+                                "{slot_description}; witness chars {}",
+                                format_witness_chars(witness_chars)
+                            )
+                        } else {
+                            slot_description
+                        };
+                        verified_ctx = Some((embedded_lang.lang_name(), detail));
+                        diff_decided = true;
+                    }
+                    DifferentialVerdict::Inconclusive => {}
                 }
-                DifferentialVerdict::Inconclusive => {}
             }
         }
 
@@ -1471,11 +1522,105 @@ fn analyze_function_pass3(
         });
     }
 
-    // Secondary HTML escape-bypass check:
-    // If an HTML sink did NOT fire `HAZ_XSS` (e.g. because `html.escape` cleared `HAZ_XSS`),
-    // check whether `verify_html_sink(tpl, true)` reports `bypasses_html_escape: true`
-    // (such as `<script>` / `<style>` body or `href`/`on*` attributes) AND a tainted
-    // source (`ALL_SOURCE_BITS`) still reached the sink in a reachable block.
+    // Primitive #1: Unified differential wrong-slot sanitizer bypass across ALL Ironoak-compiled
+    // sinks (SQL, Bash, HTML, Python/JS). When a coarse `OP_SANITIZE` cleared the hazard bit
+    // while narrowing `MapleCharSet128` (`charset != ALL && !charset.is_empty()`), Ironoak's own
+    // parser proves whether surviving characters still mutate the target language's AST
+    // (e.g. `escape_sql` in unquoted `WHERE id = {u}`, `html.escape` in `<a href>` / `<script>`,
+    // or `[a-zA-Z0-9_]` in unquoted `eval(f"calc({u})")`).
+    for (blk_idx, blk) in func.blocks.iter().enumerate() {
+        if scratch.block_reach().get(blk_idx).copied().unwrap_or(0) == 0 {
+            continue;
+        }
+        let start = blk.inst_start as usize;
+        let end = start
+            .saturating_add(blk.inst_len as usize)
+            .min(func_insts.len());
+        for (local_i, inst) in func_insts[start..end].iter().enumerate() {
+            if inst.op != OP_SINK {
+                continue;
+            }
+            let inst_idx = (start + local_i) as u32;
+            if hit_inst_indices.contains(&inst_idx) {
+                continue;
+            }
+            let rule_id = inst.dst as u32;
+            let Some(embedded_lang) = embedded_lang_for_rule(rule_id, lang_name) else {
+                continue;
+            };
+            let arg_var = inst.src1;
+            let Some(arg_slot) = scratch.block_out_slot(blk_idx, arg_var) else {
+                continue;
+            };
+            if (arg_slot.taint & ALL_SOURCE_BITS) == 0
+                || arg_slot.charset.is_empty()
+                || arg_slot.charset == MapleCharSet128::ALL
+            {
+                continue;
+            }
+            let Some(sym) = eval_symbolic_string(ctx.ws_funcs, gid as u32, arg_var, inst_idx)
+            else {
+                continue;
+            };
+            let (holes, has_ext, _) =
+                build_hole_constraints(&sym, scratch, None, Some(embedded_lang.hazard_bit()));
+            if !has_ext {
+                continue;
+            }
+            match prove_differential_ast(embedded_lang, &sym.template, &holes) {
+                DifferentialVerdict::AstMutated {
+                    var_id,
+                    rule_id: proved_rule_id,
+                    lang,
+                    slot_description,
+                    witness_probe,
+                    witness_chars,
+                    ..
+                } => {
+                    let span = func
+                        .inst_spans
+                        .get(inst_idx as usize)
+                        .copied()
+                        .unwrap_or((func.start_byte, func.end_byte));
+                    if !emitted_spans.insert((proved_rule_id, span.0)) {
+                        hit_inst_indices.insert(inst_idx);
+                        continue;
+                    }
+                    emit_differential_shape_finding(
+                        func,
+                        path,
+                        lang_name,
+                        src,
+                        line_offsets,
+                        scratch,
+                        inst_idx,
+                        span,
+                        "sanitized sink",
+                        var_id,
+                        blk_idx,
+                        proved_rule_id,
+                        lang,
+                        &slot_description,
+                        &witness_probe,
+                        witness_chars,
+                        None,
+                        ctx,
+                        out_findings,
+                        sec_verified,
+                    );
+                    hit_inst_indices.insert(inst_idx);
+                }
+                DifferentialVerdict::AstInvariant { .. } => {
+                    *sec_suppressed += 1;
+                    hit_inst_indices.insert(inst_idx);
+                }
+                DifferentialVerdict::Inconclusive => {}
+            }
+        }
+    }
+
+    // Secondary HTML escape-bypass fallback for single-slot templates when `eval_symbolic_string`
+    // returned `None` or `Inconclusive`.
     for tpl in &func.sink_templates {
         if tpl.secondary_lang != "html" || hit_inst_indices.contains(&tpl.inst_idx) {
             continue;
@@ -1595,37 +1740,168 @@ fn analyze_function_pass3(
     }
 
     // Primitive #1: Demand-driven zero-catalog differential AST proof for tainted escaping
-    // external calls (zero eager linker passes; skips >99% of calls in O(1) via SolverScratch).
+    // external calls AND bidirectional call-boundary composition across resolved callees
+    // (wrapper sinks, split-boundary shapes, and cross-file OOP runners).
     let allow_param_shape =
         allow_library_root_param_hits && !ctx.discovered_framework_wrappers.contains(&gid);
+    let mut tainted_receivers: HashSet<u16> = HashSet::new();
     for cs in &func.call_sites {
-        if !cs.resolved_targets.is_empty()
-            || hit_inst_indices.contains(&cs.inst_idx)
-            || is_non_execution_log_or_format_call(&cs.method_name)
-        {
+        let blk = cs.block_idx as usize;
+        if scratch.block_reach().get(blk).copied().unwrap_or(0) == 0 {
+            continue;
+        }
+        let arg_tainted = cs.arg_vars.iter().any(|&av| {
+            scratch.block_out_slot(blk, av).is_some_and(|s| {
+                (s.taint & ALL_SOURCE_BITS) != 0
+                    || (allow_param_shape && (s.taint & PARAM_TAG_MASK) != 0)
+            })
+        });
+        let recv_tainted = cs.receiver_var.is_some_and(|rv| {
+            tainted_receivers.contains(&rv)
+                || scratch.block_out_slot(blk, rv).is_some_and(|s| {
+                    (s.taint & ALL_SOURCE_BITS) != 0
+                        || (allow_param_shape && (s.taint & PARAM_TAG_MASK) != 0)
+                })
+        });
+        if arg_tainted || recv_tainted {
+            if let Some(rv) = cs.receiver_var {
+                tainted_receivers.insert(rv);
+            }
+            tainted_receivers.insert(cs.ret_var);
+        }
+    }
+
+    for cs in &func.call_sites {
+        if hit_inst_indices.contains(&cs.inst_idx) {
             continue;
         }
         let blk = cs.block_idx as usize;
         if scratch.block_reach().get(blk).copied().unwrap_or(0) == 0 {
             continue;
         }
-        for &arg_var in &cs.arg_vars {
-            let Some(arg_slot) = scratch.block_out_slot(blk, arg_var) else {
-                continue;
-            };
-            let arg_has_ext = (arg_slot.taint & ALL_SOURCE_BITS) != 0;
-            let arg_has_param = (arg_slot.taint & PARAM_TAG_MASK) != 0;
-            if !arg_has_ext && !(allow_param_shape && arg_has_param) {
+
+        if cs.resolved_targets.is_empty() {
+            if is_non_execution_log_or_format_call(&cs.method_name) {
                 continue;
             }
-            let Some(sym) = eval_symbolic_string(ctx.ws_funcs, gid as u32, arg_var, cs.inst_idx)
-            else {
-                continue;
-            };
-            let (holes, has_ext, has_param) = build_hole_constraints(&sym, scratch, None, false);
-            if !has_ext && !(allow_param_shape && has_param) {
+            for &arg_var in &cs.arg_vars {
+                let Some(arg_slot) = scratch.block_out_slot(blk, arg_var) else {
+                    continue;
+                };
+                let arg_has_ext = (arg_slot.taint & ALL_SOURCE_BITS) != 0;
+                let arg_has_param = (arg_slot.taint & PARAM_TAG_MASK) != 0;
+                if !arg_has_ext && !(allow_param_shape && arg_has_param) {
+                    continue;
+                }
+                let Some(sym) =
+                    eval_symbolic_string(ctx.ws_funcs, gid as u32, arg_var, cs.inst_idx)
+                else {
+                    continue;
+                };
+                let (holes, has_ext, has_param) = build_hole_constraints(&sym, scratch, None, None);
+                if !has_ext && !(allow_param_shape && has_param) {
+                    continue;
+                }
+                if let Some(DifferentialVerdict::AstMutated {
+                    var_id,
+                    rule_id,
+                    lang,
+                    slot_description,
+                    witness_probe,
+                    witness_chars,
+                    ..
+                }) = detect_and_prove_embedded_shape(&sym.template, &sym.const_skeleton, &holes)
+                {
+                    if !emitted_spans.insert((rule_id, cs.start_byte)) {
+                        continue;
+                    }
+                    emit_differential_shape_finding(
+                        func,
+                        path,
+                        lang_name,
+                        src,
+                        line_offsets,
+                        scratch,
+                        cs.inst_idx,
+                        (cs.start_byte, cs.end_byte),
+                        &cs.callee_raw,
+                        var_id,
+                        blk,
+                        rule_id,
+                        lang,
+                        &slot_description,
+                        &witness_probe,
+                        witness_chars,
+                        None,
+                        ctx,
+                        out_findings,
+                        sec_verified,
+                    );
+                    hit_inst_indices.insert(cs.inst_idx);
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // Resolved internal call: O(1) gate on tainted args or tainted OOP receiver.
+        let has_tainted_input = cs.arg_vars.iter().any(|&av| {
+            scratch.block_out_slot(blk, av).is_some_and(|s| {
+                (s.taint & ALL_SOURCE_BITS) != 0
+                    || (allow_param_shape && (s.taint & PARAM_TAG_MASK) != 0)
+            })
+        }) || cs.receiver_var.is_some_and(|rv| {
+            tainted_receivers.contains(&rv)
+                || scratch.block_out_slot(blk, rv).is_some_and(|s| {
+                    (s.taint & ALL_SOURCE_BITS) != 0
+                        || (allow_param_shape && (s.taint & PARAM_TAG_MASK) != 0)
+                })
+        });
+        if !has_tainted_input {
+            continue;
+        }
+
+        for boundary in eval_call_boundary_sinks(ctx.ws_funcs, gid as u32, cs) {
+            let boundary_leaf = boundary
+                .boundary_callee
+                .rsplit(['.', ':', '>'])
+                .next()
+                .unwrap_or(&boundary.boundary_callee);
+            if boundary.known_rule_id.is_none()
+                && is_non_execution_log_or_format_call(boundary_leaf)
+            {
                 continue;
             }
+            let verdict = if let Some(known_rid) = boundary.known_rule_id {
+                let Some(el) = embedded_lang_for_rule(known_rid, lang_name) else {
+                    continue;
+                };
+                let (holes, has_ext, has_param) = build_hole_constraints(
+                    &boundary.template,
+                    scratch,
+                    None,
+                    Some(el.hazard_bit()),
+                );
+                if !has_ext && !(allow_param_shape && has_param) {
+                    continue;
+                }
+                match prove_differential_ast(el, &boundary.template.template, &holes) {
+                    v @ DifferentialVerdict::AstMutated { .. } => Some(v),
+                    _ => None,
+                }
+            } else {
+                let (holes, has_ext, has_param) =
+                    build_hole_constraints(&boundary.template, scratch, None, None);
+                if !has_ext && !(allow_param_shape && has_param) {
+                    continue;
+                }
+                detect_and_prove_embedded_shape(
+                    &boundary.template.template,
+                    &boundary.template.const_skeleton,
+                    &holes,
+                )
+            };
+
             if let Some(DifferentialVerdict::AstMutated {
                 var_id,
                 rule_id,
@@ -1634,7 +1910,7 @@ fn analyze_function_pass3(
                 witness_probe,
                 witness_chars,
                 ..
-            }) = detect_and_prove_embedded_shape(&sym.template, &sym.const_skeleton, &holes)
+            }) = verdict
             {
                 if !emitted_spans.insert((rule_id, cs.start_byte)) {
                     continue;
@@ -1648,7 +1924,7 @@ fn analyze_function_pass3(
                     scratch,
                     cs.inst_idx,
                     (cs.start_byte, cs.end_byte),
-                    &cs.callee_raw,
+                    &boundary.boundary_callee,
                     var_id,
                     blk,
                     rule_id,
@@ -1656,6 +1932,8 @@ fn analyze_function_pass3(
                     &slot_description,
                     &witness_probe,
                     witness_chars,
+                    Some(boundary.callee_gid as usize),
+                    ctx,
                     out_findings,
                     sec_verified,
                 );
@@ -1695,7 +1973,8 @@ fn analyze_function_pass3(
                 else {
                     continue;
                 };
-                let (holes, has_ext, _) = build_hole_constraints(&sym, scratch, None, true);
+                let (holes, has_ext, _) =
+                    build_hole_constraints(&sym, scratch, None, Some(HAZ_XSS));
                 if !has_ext {
                     continue;
                 }
@@ -1734,6 +2013,8 @@ fn analyze_function_pass3(
                         &slot_description,
                         &witness_probe,
                         witness_chars,
+                        None,
+                        ctx,
                         out_findings,
                         sec_verified,
                     );
@@ -1744,11 +2025,16 @@ fn analyze_function_pass3(
     }
 }
 
-fn embedded_lang_for_rule(rule_id: u32) -> Option<EmbeddedLang> {
+fn embedded_lang_for_rule(rule_id: u32, host_lang: &str) -> Option<EmbeddedLang> {
     match rule_id {
         1 => Some(EmbeddedLang::Sql),
         2 => Some(EmbeddedLang::Bash),
         3 => Some(EmbeddedLang::Html),
+        10 => match host_lang {
+            "python" => Some(EmbeddedLang::Python),
+            "javascript" | "typescript" => Some(EmbeddedLang::JavaScript),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1790,7 +2076,7 @@ fn build_hole_constraints(
     sym: &maple_lower::SymbolicTemplate,
     scratch: &SolverScratch,
     fallback_charset: Option<MapleCharSet128>,
-    force_html_hazard: bool,
+    restore_narrowed_hazard: Option<u64>,
 ) -> (Vec<HoleConstraint>, bool, bool) {
     let mut has_ext = false;
     let mut has_param = false;
@@ -1814,9 +2100,12 @@ fn build_hole_constraints(
             {
                 slot.charset = fb;
             }
-            if force_html_hazard && (slot.taint & ALL_SOURCE_BITS) != 0 && !slot.charset.is_empty()
+            if let Some(haz) = restore_narrowed_hazard
+                && (slot.taint & ALL_SOURCE_BITS) != 0
+                && !slot.charset.is_empty()
+                && slot.charset != MapleCharSet128::ALL
             {
-                slot.taint |= HAZ_XSS;
+                slot.taint |= haz;
             }
             HoleConstraint {
                 hole_id: h.hole_id,
@@ -1847,6 +2136,8 @@ fn emit_differential_shape_finding(
     slot_description: &str,
     witness_probe: &str,
     witness_chars: MapleCharSet128,
+    callee_gid_opt: Option<usize>,
+    ctx: &Pass3Context<'_>,
     out_findings: &mut Vec<Finding>,
     sec_verified: &mut usize,
 ) {
@@ -1897,6 +2188,21 @@ fn emit_differential_shape_finding(
             Some(snippet.clone())
         },
     });
+    if let Some(cgid) = callee_gid_opt
+        && let Some(&(callee_lf_idx, callee_fn_idx)) = ctx.linked.func_locations.get(cgid)
+    {
+        let callee_lf = &ctx.lowered_files[callee_lf_idx];
+        let callee_fn = &callee_lf.functions[callee_fn_idx];
+        append_callee_trace_step(
+            &mut trace,
+            callee_lf,
+            callee_fn,
+            rule_id,
+            ctx.all_inputs,
+            ctx.expanded_sources,
+            ctx.line_tables,
+        );
+    }
 
     let witness_str = if !witness_chars.is_empty() {
         format!("; witness chars {}", format_witness_chars(witness_chars))

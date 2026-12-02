@@ -269,6 +269,16 @@ impl MapleCharSet128 {
     pub const fn after_html_escape() -> Self {
         Self::ALL.difference(Self::from_bytes(b"<>&\"'"))
     }
+
+    /// Exact 128-bit ASCII charset remaining after SQL quote/backslash escaping
+    /// (e.g. `mysqli_real_escape_string`, `pg_escape_string`, `escape_sql`):
+    /// strips `'`, `\`, and `\0` while leaving whitespace, `;`, `(`, `)`, and operators
+    /// intact — so quoted SQL literals are proven AST-invariant while unquoted SQL slots
+    /// (`WHERE id = {escape_sql(u)}`) are still caught by Ironoak's differential SQL prover.
+    #[inline]
+    pub const fn after_sql_escape() -> Self {
+        Self::ALL.difference(Self::from_bytes(b"'\\\0"))
+    }
 }
 
 // -----------------------------------------------------------------------------

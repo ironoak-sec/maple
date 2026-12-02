@@ -10,7 +10,7 @@ use std::collections::{HashSet, VecDeque};
 use maple_abi::{
     MAPLE_NO_BLOCK, MERGE_STR_CONCAT, MapleInst, OP_CALL_SUMMARY, OP_CHARSET_INTERSECT,
     OP_CONST_BINOP, OP_COPY, OP_GUARD_SANITIZE, OP_KILL, OP_LOAD_KEY, OP_MERGE, OP_RETURN,
-    OP_SANITIZE, OP_SOURCE, OP_STORE_KEY, param_tag_bit,
+    OP_SANITIZE, OP_SINK, OP_SOURCE, OP_STORE_KEY, param_tag_bit,
 };
 
 use crate::lower::{LoweredFile, LoweredFunction, PendingCallSite};
@@ -24,6 +24,29 @@ pub const MAX_TEMPLATE_PARTS: usize = 32;
 
 const MAX_DEPTH: usize = 10;
 const MAX_STEPS: usize = 128;
+const MAX_BOUNDARY_CALL_DEPTH: usize = 3;
+const MAX_BOUNDARY_TARGETS_PER_CALL: usize = 2;
+const MAX_BOUNDARY_RESULTS: usize = 8;
+const MAX_BOUNDARY_VISITS: usize = 24;
+
+/// One sink/escaping-call site discovered inside a resolved callee chain while evaluating
+/// a caller's tainted call site (`caller_gid`, `cs`) with `caller_gid`'s frame pre-pushed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CalleeBoundaryEval {
+    /// Global function ID of the callee containing the boundary sink/call.
+    pub callee_gid: u32,
+    /// Instruction index inside `callee_gid` of the sink/call.
+    pub callee_inst_idx: u32,
+    /// Known catalog rule ID if `Some(1 | 2 | 3 | 10)` (from `OP_SINK` inside `callee`),
+    /// or `None` for an unresolved escaping external call inside `callee`.
+    pub known_rule_id: Option<u32>,
+    /// Raw callee name of the boundary call (e.g. `"proprietary_driver"` or `"cursor.execute"`).
+    pub boundary_callee: String,
+    /// Source span `(start_byte, end_byte)` of the boundary sink/call inside `callee_gid`.
+    pub callee_span: (u32, u32),
+    /// Fully composed symbolic template where every `TemplateHole` has `gid == caller_gid`!
+    pub template: SymbolicTemplate,
+}
 
 /// Provenance of one dynamic hole inside a [`SymbolicTemplate`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,7 +119,6 @@ struct EvalFrame<'a> {
     gid: u32,
     call_inst_idx: u32,
     call_block_idx: u16,
-    call_ret_var: u16,
     arg_vars: &'a [u16],
     receiver_var: Option<u16>,
 }
@@ -150,7 +172,194 @@ pub fn eval_symbolic_string(
     materialize(parts)
 }
 
+/// Evaluates resolved callee chains reachable from `(caller_gid, cs)` (up to call depth 3)
+/// with `caller_gid`'s `EvalFrame` pre-pushed on `EvalCtx`.
+///
+/// Unifies:
+/// 1. Wrapped unknown external sinks (`routes.py -> db.run(q) -> proprietary_driver(q)`)
+/// 2. Split-boundary shapes (`routes.py: w = f"WHERE id = {u}"; repo.query(w)` -> `repo.py: exec("SELECT * FROM users " + w)`)
+/// 3. Cross-file OOP runners (`b.where_org(org); b.execute()` -> `builder.py: exec(f"SELECT ... {self.clause}")`)
+///
+/// Every returned `TemplateHole` is guaranteed to have `gid == caller_gid` so callers can read
+/// exact per-hole `MapleSlot` from `caller_gid`'s `SolverScratch` in O(1).
+pub fn eval_call_boundary_sinks(
+    ws: &WorkspaceFuncs<'_>,
+    caller_gid: u32,
+    cs: &PendingCallSite,
+) -> Vec<CalleeBoundaryEval> {
+    if cs.resolved_targets.is_empty() {
+        return Vec::new();
+    }
+    let mut ctx = EvalCtx {
+        ws,
+        root_gid: caller_gid,
+        frames: Vec::new(),
+        root_fallback: None,
+        active_defs: HashSet::new(),
+        steps: 0,
+    };
+    let mut visited_gids: HashSet<u32> = HashSet::new();
+    visited_gids.insert(caller_gid);
+    let mut results: Vec<CalleeBoundaryEval> = Vec::new();
+    let mut visits: usize = 0;
+
+    ctx.descend_call_boundary(
+        caller_gid,
+        cs,
+        1,
+        &mut visited_gids,
+        &mut visits,
+        &mut results,
+    );
+    results
+}
+
 impl<'a> EvalCtx<'a> {
+    fn descend_call_boundary(
+        &mut self,
+        cur_caller_gid: u32,
+        cs: &'a PendingCallSite,
+        call_depth: usize,
+        visited_gids: &mut HashSet<u32>,
+        visits: &mut usize,
+        results: &mut Vec<CalleeBoundaryEval>,
+    ) {
+        if results.len() >= MAX_BOUNDARY_RESULTS || *visits >= MAX_BOUNDARY_VISITS {
+            return;
+        }
+        let frame = EvalFrame {
+            gid: cur_caller_gid,
+            call_inst_idx: cs.inst_idx,
+            call_block_idx: cs.block_idx,
+            arg_vars: &cs.arg_vars,
+            receiver_var: cs.receiver_var,
+        };
+        self.frames.push(frame);
+
+        let mut tried_targets = 0usize;
+        for &tgid in &cs.resolved_targets {
+            if tried_targets >= MAX_BOUNDARY_TARGETS_PER_CALL
+                || results.len() >= MAX_BOUNDARY_RESULTS
+                || *visits >= MAX_BOUNDARY_VISITS
+            {
+                break;
+            }
+            if visited_gids.contains(&tgid) {
+                continue;
+            }
+            let Some(callee) = self.ws.get(tgid) else {
+                continue;
+            };
+            if !callee.has_body {
+                continue;
+            }
+            tried_targets += 1;
+            *visits += 1;
+            visited_gids.insert(tgid);
+
+            let mut covered_call_sites: HashSet<u32> = HashSet::new();
+
+            // 1. Known `OP_SINK` instructions (rules 1, 2, 3, 10) inside `callee`.
+            for (idx, inst) in callee.insts.iter().enumerate() {
+                if results.len() >= MAX_BOUNDARY_RESULTS {
+                    break;
+                }
+                if inst.op != OP_SINK || !matches!(inst.dst, 1 | 2 | 3 | 10) {
+                    continue;
+                }
+                let sink_inst_idx = idx as u32;
+                let Some(sink_blk) = block_of_inst(callee, sink_inst_idx) else {
+                    continue;
+                };
+                self.steps = 0;
+                self.active_defs.clear();
+                if let Some(parts) = self.eval_var(tgid, inst.src1, sink_inst_idx, sink_blk, 0)
+                    && let Some(sym) = materialize(parts)
+                    && sym.holes.iter().all(|h| h.gid == self.root_gid)
+                {
+                    let spec_owner = callee
+                        .call_sites
+                        .iter()
+                        .find(|inner| inner.speculative_sink_insts.contains(&sink_inst_idx));
+                    let boundary_callee = if let Some(inner) = spec_owner {
+                        covered_call_sites.insert(inner.inst_idx);
+                        inner.callee_raw.clone()
+                    } else {
+                        callee.qualified_name.clone()
+                    };
+                    let callee_span = callee
+                        .inst_spans
+                        .get(idx)
+                        .copied()
+                        .unwrap_or((callee.start_byte, callee.end_byte));
+                    results.push(CalleeBoundaryEval {
+                        callee_gid: tgid,
+                        callee_inst_idx: sink_inst_idx,
+                        known_rule_id: Some(inst.dst as u32),
+                        boundary_callee,
+                        callee_span,
+                        template: sym,
+                    });
+                }
+            }
+
+            // 2. Unresolved escaping external calls inside `callee`.
+            for inner_cs in &callee.call_sites {
+                if results.len() >= MAX_BOUNDARY_RESULTS {
+                    break;
+                }
+                if !inner_cs.resolved_targets.is_empty()
+                    || covered_call_sites.contains(&inner_cs.inst_idx)
+                {
+                    continue;
+                }
+                for &av in &inner_cs.arg_vars {
+                    self.steps = 0;
+                    self.active_defs.clear();
+                    if let Some(parts) =
+                        self.eval_var(tgid, av, inner_cs.inst_idx, inner_cs.block_idx, 0)
+                        && let Some(sym) = materialize(parts)
+                        && sym.holes.iter().all(|h| h.gid == self.root_gid)
+                    {
+                        results.push(CalleeBoundaryEval {
+                            callee_gid: tgid,
+                            callee_inst_idx: inner_cs.inst_idx,
+                            known_rule_id: None,
+                            boundary_callee: inner_cs.callee_raw.clone(),
+                            callee_span: (inner_cs.start_byte, inner_cs.end_byte),
+                            template: sym,
+                        });
+                        break;
+                    }
+                }
+            }
+
+            // 3. Recurse into resolved internal calls inside `callee` up to depth 3.
+            if call_depth < MAX_BOUNDARY_CALL_DEPTH {
+                for inner_cs in &callee.call_sites {
+                    if results.len() >= MAX_BOUNDARY_RESULTS || *visits >= MAX_BOUNDARY_VISITS {
+                        break;
+                    }
+                    if inner_cs.resolved_targets.is_empty() {
+                        continue;
+                    }
+                    self.descend_call_boundary(
+                        tgid,
+                        inner_cs,
+                        call_depth + 1,
+                        visited_gids,
+                        visits,
+                        results,
+                    );
+                }
+            }
+
+            visited_gids.remove(&tgid);
+        }
+
+        self.frames.pop();
+    }
+
     fn make_hole(&self, cur_gid: u32, cur_var: u16, use_block: u16) -> EvalPart {
         if cur_gid == self.root_gid {
             EvalPart::Hole {
@@ -164,15 +373,9 @@ impl<'a> EvalCtx<'a> {
                 var_id: fb_var,
                 block_idx: fb_blk,
             }
-        } else if let Some(first) = self.frames.first() {
-            EvalPart::Hole {
-                gid: self.root_gid,
-                var_id: first.call_ret_var,
-                block_idx: first.call_block_idx,
-            }
         } else {
             EvalPart::Hole {
-                gid: self.root_gid,
+                gid: cur_gid,
                 var_id: cur_var,
                 block_idx: use_block,
             }
@@ -409,7 +612,6 @@ impl<'a> EvalCtx<'a> {
             gid: cur_gid,
             call_inst_idx: cs.inst_idx,
             call_block_idx: cs.block_idx,
-            call_ret_var: cs.ret_var,
             arg_vars: &cs.arg_vars,
             receiver_var: cs.receiver_var,
         };
@@ -493,38 +695,51 @@ impl<'a> EvalCtx<'a> {
             return Some(parts);
         }
 
-        // 2. Step up to caller frame (receiver or parameter object) and search for direct
-        //    `OP_STORE_KEY` or an earlier setter call on the same receiver object!
-        if let Some(frame) = self.frames.pop() {
-            let caller_obj = cur_func
-                .param_vars
-                .iter()
-                .position(|&p| p == base_var)
-                .and_then(|p_idx| frame.arg_vars.get(p_idx).copied())
-                .or(frame.receiver_var);
-
-            let res = if let (Some(cobj), Some(caller_func)) = (caller_obj, self.ws.get(frame.gid))
-            {
-                self.find_and_eval_key_writer(
-                    caller_func,
-                    frame.gid,
-                    cobj,
-                    key_hash,
-                    frame.call_inst_idx,
-                    frame.call_block_idx,
-                    depth + 1,
-                )
-            } else {
-                None
-            };
-
-            self.frames.push(frame);
-            if let Some(parts) = res {
-                return Some(parts);
-            }
+        // 2. Step up through caller frames (receiver or parameter object) and search for direct
+        //    `OP_STORE_KEY` or an earlier setter call on the same receiver object, supporting
+        //    arbitrary nesting (`caller -> helper(b) -> b.execute()`).
+        if let Some(parts) = self.eval_load_key_from_frames(cur_func, base_var, key_hash, depth) {
+            return Some(parts);
         }
 
         Some(vec![self.make_hole(cur_gid, cur_var, hole_block)])
+    }
+
+    fn eval_load_key_from_frames(
+        &mut self,
+        cur_func: &'a LoweredFunction,
+        base_var: u16,
+        key_hash: u64,
+        depth: usize,
+    ) -> Option<Vec<EvalPart>> {
+        if depth >= MAX_DEPTH || self.steps >= MAX_STEPS {
+            return None;
+        }
+        let frame = self.frames.pop()?;
+        let caller_obj = cur_func
+            .param_vars
+            .iter()
+            .position(|&p| p == base_var)
+            .and_then(|p_idx| frame.arg_vars.get(p_idx).copied())
+            .or(frame.receiver_var);
+
+        let res = if let (Some(cobj), Some(caller_func)) = (caller_obj, self.ws.get(frame.gid)) {
+            self.find_and_eval_key_writer(
+                caller_func,
+                frame.gid,
+                cobj,
+                key_hash,
+                frame.call_inst_idx,
+                frame.call_block_idx,
+                depth + 1,
+            )
+            .or_else(|| self.eval_load_key_from_frames(caller_func, cobj, key_hash, depth + 1))
+        } else {
+            None
+        };
+
+        self.frames.push(frame);
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -636,7 +851,6 @@ impl<'a> EvalCtx<'a> {
                 gid: caller_gid,
                 call_inst_idx: cs.inst_idx,
                 call_block_idx: cs.block_idx,
-                call_ret_var: cs.ret_var,
                 arg_vars: &cs.arg_vars,
                 receiver_var: cs.receiver_var,
             };

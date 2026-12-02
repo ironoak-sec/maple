@@ -32,8 +32,8 @@ pub use repo_context::{
     MacroGraphInfo, RepoConfigDistribution, RepoGraphContext, analyze_repo_graph_context,
 };
 pub use value_graph::{
-    MAX_TEMPLATE_CONST_BYTES, MAX_TEMPLATE_HOLES, MAX_TEMPLATE_PARTS, SymbolicTemplate,
-    TemplateHole, WorkspaceFuncs, eval_symbolic_string,
+    CalleeBoundaryEval, MAX_TEMPLATE_CONST_BYTES, MAX_TEMPLATE_HOLES, MAX_TEMPLATE_PARTS,
+    SymbolicTemplate, TemplateHole, WorkspaceFuncs, eval_call_boundary_sinks, eval_symbolic_string,
 };
 
 #[cfg(test)]
@@ -8465,5 +8465,283 @@ export function pick(u: string) {
             None,
             "aux == 0 OP_MERGE must not produce a bogus erasure shape"
         );
+    }
+
+    #[test]
+    fn value_graph_list_join_emits_concat_ir() {
+        let src = r#"
+@app.get("/join-lit")
+def join_lit(u):
+    parts = ["SELECT * FROM users WHERE name = '", u, "'"]
+    q = "".join(parts)
+    cursor.execute(q)
+
+@app.get("/join-append")
+def join_append(u):
+    parts = ["SELECT * FROM users"]
+    parts.append("WHERE name = '")
+    parts.append(u)
+    parts.append("'")
+    q = " ".join(parts)
+    cursor.execute(q)
+"#;
+        let mut files = vec![parse_and_lower(0, "join.py", "python", src)];
+        link_workspace(&mut files);
+        let ws = WorkspaceFuncs::new(&files);
+
+        // 1. List literal + "".join(parts)
+        let lit_fn = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "join_lit")
+            .expect("join_lit lowered");
+        let (lit_sink_idx, lit_sink_inst) = lit_fn
+            .insts
+            .iter()
+            .enumerate()
+            .find(|(_, i)| i.op == OP_SINK && i.imm == HAZ_SQLI)
+            .expect("join_lit SQLi OP_SINK emitted");
+        let lit_u_var = lit_fn.param_vars[0];
+        let lit_sym =
+            eval_symbolic_string(&ws, lit_fn.func_id, lit_sink_inst.src1, lit_sink_idx as u32)
+                .expect("list literal join symbolic template reconstructed");
+        assert_eq!(
+            lit_sym.template,
+            "SELECT * FROM users WHERE name = '__MAPLE_H0__'"
+        );
+        assert_eq!(lit_sym.holes.len(), 1);
+        assert_eq!(lit_sym.holes[0].gid, lit_fn.func_id);
+        assert_eq!(lit_sym.holes[0].var_id, lit_u_var);
+
+        // 2. List literal + parts.append(...) + " ".join(parts)
+        let app_fn = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "join_append")
+            .expect("join_append lowered");
+        let (app_sink_idx, app_sink_inst) = app_fn
+            .insts
+            .iter()
+            .enumerate()
+            .find(|(_, i)| i.op == OP_SINK && i.imm == HAZ_SQLI)
+            .expect("join_append SQLi OP_SINK emitted");
+        let app_u_var = app_fn.param_vars[0];
+        let app_sym =
+            eval_symbolic_string(&ws, app_fn.func_id, app_sink_inst.src1, app_sink_idx as u32)
+                .expect("appended list join symbolic template reconstructed");
+        assert_eq!(
+            app_sym.template,
+            "SELECT * FROM users WHERE name = ' __MAPLE_H0__ '"
+        );
+        assert_eq!(app_sym.holes.len(), 1);
+        assert_eq!(app_sym.holes[0].gid, app_fn.func_id);
+        assert_eq!(app_sym.holes[0].var_id, app_u_var);
+    }
+
+    #[test]
+    fn value_graph_call_boundary_wrapper_sink() {
+        let db_src = r#"
+def run_raw(sql):
+    proprietary_driver(sql)
+"#;
+        let routes_src = r#"
+from db import run_raw
+
+@app.get("/users")
+def get_user(u):
+    q = f"SELECT * FROM users WHERE name = '{u}'"
+    run_raw(q)
+"#;
+        let mut files = vec![
+            parse_and_lower(0, "db.py", "python", db_src),
+            parse_and_lower(1, "routes.py", "python", routes_src),
+        ];
+        let linked = link_workspace(&mut files);
+        assert!(linked.resolved_calls >= 1);
+
+        let route_fn = files[1]
+            .functions
+            .iter()
+            .find(|f| f.name == "get_user")
+            .expect("get_user lowered");
+        let db_fn = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "run_raw")
+            .expect("run_raw lowered");
+        let u_var = route_fn.param_vars[0];
+        let run_raw_cs = route_fn
+            .call_sites
+            .iter()
+            .find(|c| c.method_name == "run_raw")
+            .expect("run_raw call site");
+
+        let ws = WorkspaceFuncs::new(&files);
+        let evals = eval_call_boundary_sinks(&ws, route_fn.func_id, run_raw_cs);
+        assert_eq!(evals.len(), 1, "expected 1 boundary eval, got {evals:?}");
+        let ev = &evals[0];
+        assert_eq!(ev.callee_gid, db_fn.func_id);
+        assert_eq!(ev.known_rule_id, None);
+        assert_eq!(ev.boundary_callee, "proprietary_driver");
+        assert_eq!(
+            ev.template.template,
+            "SELECT * FROM users WHERE name = '__MAPLE_H0__'"
+        );
+        assert_eq!(ev.template.holes.len(), 1);
+        assert_eq!(ev.template.holes[0].gid, route_fn.func_id);
+        assert_eq!(ev.template.holes[0].var_id, u_var);
+    }
+
+    #[test]
+    fn value_graph_call_boundary_split_shape() {
+        let repo_src = r#"
+def find_users(clause):
+    proprietary_driver("SELECT * FROM users " + clause)
+"#;
+        let routes_src = r#"
+from repo import find_users
+
+@app.get("/find")
+def handle_find(u):
+    w = f"WHERE name = '{u}'"
+    find_users(w)
+"#;
+        let mut files = vec![
+            parse_and_lower(0, "repo.py", "python", repo_src),
+            parse_and_lower(1, "routes.py", "python", routes_src),
+        ];
+        let linked = link_workspace(&mut files);
+        assert!(linked.resolved_calls >= 1);
+
+        let route_fn = files[1]
+            .functions
+            .iter()
+            .find(|f| f.name == "handle_find")
+            .expect("handle_find lowered");
+        let repo_fn = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "find_users")
+            .expect("find_users lowered");
+        let u_var = route_fn.param_vars[0];
+        let find_cs = route_fn
+            .call_sites
+            .iter()
+            .find(|c| c.method_name == "find_users")
+            .expect("find_users call site");
+
+        let ws = WorkspaceFuncs::new(&files);
+        let evals = eval_call_boundary_sinks(&ws, route_fn.func_id, find_cs);
+        assert_eq!(evals.len(), 1, "expected 1 split-shape eval, got {evals:?}");
+        let ev = &evals[0];
+        assert_eq!(ev.callee_gid, repo_fn.func_id);
+        assert_eq!(ev.boundary_callee, "proprietary_driver");
+        assert_eq!(
+            ev.template.template,
+            "SELECT * FROM users WHERE name = '__MAPLE_H0__'"
+        );
+        assert_eq!(ev.template.holes.len(), 1);
+        assert_eq!(ev.template.holes[0].gid, route_fn.func_id);
+        assert_eq!(ev.template.holes[0].var_id, u_var);
+    }
+
+    #[test]
+    fn value_graph_call_boundary_oop_runner() {
+        let builder_src = r#"
+class QueryBuilder:
+    def __init__(self):
+        self.clause = ""
+
+    def where_org(self, org):
+        self.clause = f"WHERE org = '{org}'"
+
+    def execute(self):
+        proprietary_driver(f"SELECT * FROM accounts {self.clause}")
+"#;
+        let routes_src = r#"
+from builder import QueryBuilder
+
+@app.get("/accounts")
+def list_accounts(org):
+    b = QueryBuilder()
+    b.where_org(org)
+    b.execute()
+"#;
+        let mut files = vec![
+            parse_and_lower(0, "builder.py", "python", builder_src),
+            parse_and_lower(1, "routes.py", "python", routes_src),
+        ];
+        let linked = link_workspace(&mut files);
+        assert!(
+            linked.resolved_calls >= 2,
+            "expected where_org & execute to resolve; resolved = {}",
+            linked.resolved_calls
+        );
+
+        let route_fn = files[1]
+            .functions
+            .iter()
+            .find(|f| f.name == "list_accounts")
+            .expect("list_accounts lowered");
+        let exec_fn = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "execute")
+            .expect("execute lowered");
+        let org_var = route_fn.param_vars[0];
+        let exec_cs = route_fn
+            .call_sites
+            .iter()
+            .find(|c| c.method_name == "execute")
+            .expect("b.execute() call site");
+
+        let ws = WorkspaceFuncs::new(&files);
+        let evals = eval_call_boundary_sinks(&ws, route_fn.func_id, exec_cs);
+        assert_eq!(evals.len(), 1, "expected 1 OOP runner eval, got {evals:?}");
+        let ev = &evals[0];
+        assert_eq!(ev.callee_gid, exec_fn.func_id);
+        assert_eq!(ev.boundary_callee, "proprietary_driver");
+        assert_eq!(
+            ev.template.template,
+            "SELECT * FROM accounts WHERE org = '__MAPLE_H0__'"
+        );
+        assert_eq!(ev.template.holes.len(), 1);
+        assert_eq!(ev.template.holes[0].gid, route_fn.func_id);
+        assert_eq!(ev.template.holes[0].var_id, org_var);
+    }
+
+    #[test]
+    fn charset_after_sql_escape_strips_quotes_not_spaces_or_parens() {
+        let cs = MapleCharSet128::after_sql_escape();
+        assert!(!cs.contains_byte(b'\''));
+        assert!(!cs.contains_byte(b'\\'));
+        assert!(!cs.contains_byte(b'\0'));
+        assert!(cs.contains_byte(b' '));
+        assert!(cs.contains_byte(b';'));
+        assert!(cs.contains_byte(b'('));
+        assert!(cs.contains_byte(b')'));
+        assert!(cs.contains_byte(b'='));
+
+        assert_eq!(
+            charset_for_builtin_sanitizer("mysqli_real_escape_string"),
+            Some(cs)
+        );
+        assert_eq!(charset_for_builtin_sanitizer("pg_escape_string"), Some(cs));
+        assert_eq!(charset_for_builtin_sanitizer("db.escape_sql"), Some(cs));
+        assert_eq!(charset_for_builtin_sanitizer("addslashes"), Some(cs));
+        assert_eq!(
+            charset_for_builtin_sanitizer("conn.escape_string"),
+            Some(cs)
+        );
+        assert_eq!(
+            charset_for_builtin_sanitizer("mysql.escapestring"),
+            Some(cs)
+        );
+        // Existing HTML escapeString branch must remain intact
+        assert_eq!(
+            charset_for_builtin_sanitizer("html.escapestring"),
+            Some(MapleCharSet128::after_html_escape())
+        );
+        assert_eq!(charset_for_builtin_sanitizer("util.escapestring"), None);
     }
 }

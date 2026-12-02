@@ -149,6 +149,7 @@ thread_local! {
     static HTML_PARSER: RefCell<Parser<'static>> = RefCell::new(Parser::new(Language::html()));
     static BASH_PARSER: RefCell<Parser<'static>> = RefCell::new(Parser::new(Language::bash()));
     static JS_PARSER: RefCell<Parser<'static>> = RefCell::new(Parser::new(Language::javascript()));
+    static PY_PARSER: RefCell<Parser<'static>> = RefCell::new(Parser::new(Language::python()));
 }
 
 fn parse_with_cached(
@@ -977,7 +978,7 @@ fn is_in_bash_comment(src: &str, byte_pos: usize) -> bool {
 }
 
 // =============================================================================
-// Two-Compiler Differential AST-Invariance Prover (SQL / HTML / Bash + nested JS)
+// Two-Compiler Differential AST-Invariance Prover (SQL / HTML / Bash / JS / Python)
 // =============================================================================
 
 /// Maximum number of distinct tainted hole sentinels (`__MAPLE_H0__` .. `__MAPLE_H7__`)
@@ -1005,6 +1006,8 @@ pub enum EmbeddedLang {
     Sql,
     Html,
     Bash,
+    JavaScript,
+    Python,
 }
 
 impl EmbeddedLang {
@@ -1013,6 +1016,7 @@ impl EmbeddedLang {
             Self::Sql => 1,
             Self::Bash => 2,
             Self::Html => 3,
+            Self::JavaScript | Self::Python => 10,
         }
     }
 
@@ -1021,6 +1025,7 @@ impl EmbeddedLang {
             Self::Sql => maple_abi::HAZ_SQLI,
             Self::Bash => maple_abi::HAZ_CMDI,
             Self::Html => maple_abi::HAZ_XSS,
+            Self::JavaScript | Self::Python => maple_abi::HAZ_CODEI,
         }
     }
 
@@ -1029,6 +1034,8 @@ impl EmbeddedLang {
             Self::Sql => "sql",
             Self::Html => "html",
             Self::Bash => "bash",
+            Self::JavaScript => "javascript",
+            Self::Python => "python",
         }
     }
 
@@ -1037,6 +1044,8 @@ impl EmbeddedLang {
             "sql" => Some(Self::Sql),
             "html" => Some(Self::Html),
             "bash" => Some(Self::Bash),
+            "javascript" | "typescript" | "js" | "ts" => Some(Self::JavaScript),
+            "python" | "py" => Some(Self::Python),
             _ => None,
         }
     }
@@ -1153,6 +1162,7 @@ enum ProbeParser {
     Html,
     Bash,
     JavaScript,
+    Python,
 }
 
 impl ProbeParser {
@@ -1161,6 +1171,8 @@ impl ProbeParser {
             EmbeddedLang::Sql => Self::Sql,
             EmbeddedLang::Html => Self::Html,
             EmbeddedLang::Bash => Self::Bash,
+            EmbeddedLang::JavaScript => Self::JavaScript,
+            EmbeddedLang::Python => Self::Python,
         }
     }
 
@@ -1170,6 +1182,7 @@ impl ProbeParser {
             Self::Html => parse_with_cached(&HTML_PARSER, Language::html, source),
             Self::Bash => parse_with_cached(&BASH_PARSER, Language::bash, source),
             Self::JavaScript => parse_with_cached(&JS_PARSER, Language::javascript, source),
+            Self::Python => parse_with_cached(&PY_PARSER, Language::python, source),
         }
     }
 }
@@ -1257,6 +1270,20 @@ fn tree_has_any_kind(tree: &Tree<'static>, predicate: impl Fn(&str) -> bool) -> 
     false
 }
 
+fn tree_has_named_descendant(tree: &Tree<'static>) -> bool {
+    let root = tree.root();
+    let mut stack: Vec<NodeRef<'_, 'static>> = root.children().collect();
+    while let Some(node) = stack.pop() {
+        if node.is_named() && !node.kind().contains("comment") {
+            return true;
+        }
+        for child in node.children() {
+            stack.push(child);
+        }
+    }
+    false
+}
+
 fn is_valid_baseline(lang: EmbeddedLang, tree: &Tree<'static>) -> bool {
     let root = tree.root();
     match lang {
@@ -1307,6 +1334,12 @@ fn is_valid_baseline(lang: EmbeddedLang, tree: &Tree<'static>) -> bool {
                 )
             })
         }
+        EmbeddedLang::JavaScript | EmbeddedLang::Python => {
+            if root.has_error() {
+                return false;
+            }
+            tree_has_named_descendant(tree)
+        }
     }
 }
 
@@ -1342,6 +1375,16 @@ fn build_candidate_probes(
             probes.push(CandidateProbe {
                 probe: "<maplep>".to_string(),
                 witness_chars: MapleCharSet128::from_bytes(b"<>"),
+            });
+        }
+
+        // For JavaScript, emit a well-formed `${maplep}` template-interpolation probe right
+        // at `$` when `{` and `}` also survive so template-literal injection produces a crisp
+        // `${maplep}` interpolation witness instead of splitting on a lone `$`.
+        if parser == ProbeParser::JavaScript && b == b'$' && all_bytes_in_charset(charset, b"${}") {
+            probes.push(CandidateProbe {
+                probe: "${maplep}".to_string(),
+                witness_chars: MapleCharSet128::from_bytes(b"${}"),
             });
         }
 
@@ -1446,16 +1489,55 @@ fn build_candidate_probes(
             }
         }
         ProbeParser::JavaScript => {
-            if all_bytes_in_charset(charset, b"${}") {
+            // Keyword probes built strictly from surviving lowercase ASCII letters:
+            // inert inside quoted/template string literals, but mutate the JS AST in
+            // unquoted code expressions where arbitrary identifiers/globals are executable.
+            if all_bytes_in_charset(charset, b"return") {
                 probes.push(CandidateProbe {
-                    probe: "${maplep}".to_string(),
-                    witness_chars: MapleCharSet128::from_bytes(b"${}"),
+                    probe: "return".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"return"),
+                });
+            }
+            if all_bytes_in_charset(charset, b"import") {
+                probes.push(CandidateProbe {
+                    probe: "import".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"import"),
                 });
             }
             if all_bytes_in_charset(charset, b"*/") {
                 probes.push(CandidateProbe {
                     probe: "*/maplep".to_string(),
                     witness_chars: MapleCharSet128::from_bytes(b"*/"),
+                });
+            }
+        }
+        ProbeParser::Python => {
+            // Keyword probes built strictly from surviving lowercase ASCII letters:
+            // inert inside quoted string literals, but mutate the Python AST in
+            // unquoted code expressions where arbitrary identifiers/globals are executable.
+            if all_bytes_in_charset(charset, b"return") {
+                probes.push(CandidateProbe {
+                    probe: "return".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"return"),
+                });
+            }
+            if all_bytes_in_charset(charset, b"import") {
+                probes.push(CandidateProbe {
+                    probe: "import".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"import"),
+                });
+            }
+            // Triple-quoted Python string breakout probes (gated on the quote char surviving).
+            if charset.contains_byte(b'\'') {
+                probes.push(CandidateProbe {
+                    probe: format!("{token}'''maplep"),
+                    witness_chars: MapleCharSet128::from_bytes(b"'"),
+                });
+            }
+            if charset.contains_byte(b'"') {
+                probes.push(CandidateProbe {
+                    probe: format!("{token}\"\"\"maplep"),
+                    witness_chars: MapleCharSet128::from_bytes(b"\""),
                 });
             }
         }
@@ -1495,6 +1577,7 @@ fn describe_node_slot(prefix: &str, tree: &Tree<'static>, start: usize, end: usi
                 | "values_clause"
                 | "set_clause"
                 | "template_string"
+                | "formatted_string"
                 | "string"
                 | "identifier"
                 | "simple_command"
@@ -1778,6 +1861,8 @@ pub fn prove_differential_ast(
         EmbeddedLang::Sql => "SQL",
         EmbeddedLang::Html => "HTML",
         EmbeddedLang::Bash => "Bash",
+        EmbeddedLang::JavaScript => "JavaScript",
+        EmbeddedLang::Python => "Python",
     };
 
     let mut slots_checked = 0usize;
@@ -2349,6 +2434,12 @@ mod tests {
         let bash_safe = "echo ok # __MAPLE_TAINT__";
         let html_bypass = "<script>var u = '__MAPLE_TAINT__';</script>";
         let html_safe = "<p>__MAPLE_TAINT__</p>";
+        let py_hole = [HoleConstraint {
+            hole_id: 0,
+            var_id: 1,
+            taint_mask: maple_abi::HAZ_CODEI,
+            charset: MapleCharSet128::word(),
+        }];
 
         let expected = (
             verify_sql_sink(sql_vuln),
@@ -2357,6 +2448,10 @@ mod tests {
             verify_bash_sink(bash_safe),
             verify_html_sink(html_bypass, true),
             verify_html_sink(html_safe, true),
+            prove_differential_ast(EmbeddedLang::Python, "lookup('__MAPLE_H0__')", &py_hole),
+            prove_differential_ast(EmbeddedLang::Python, "calc(__MAPLE_H0__)", &py_hole),
+            prove_differential_ast(EmbeddedLang::JavaScript, "lookup(`__MAPLE_H0__`)", &py_hole),
+            prove_differential_ast(EmbeddedLang::JavaScript, "calc(__MAPLE_H0__)", &py_hole),
         );
 
         std::thread::scope(|s| {
@@ -2371,6 +2466,26 @@ mod tests {
                                 verify_bash_sink(bash_safe),
                                 verify_html_sink(html_bypass, true),
                                 verify_html_sink(html_safe, true),
+                                prove_differential_ast(
+                                    EmbeddedLang::Python,
+                                    "lookup('__MAPLE_H0__')",
+                                    &py_hole,
+                                ),
+                                prove_differential_ast(
+                                    EmbeddedLang::Python,
+                                    "calc(__MAPLE_H0__)",
+                                    &py_hole,
+                                ),
+                                prove_differential_ast(
+                                    EmbeddedLang::JavaScript,
+                                    "lookup(`__MAPLE_H0__`)",
+                                    &py_hole,
+                                ),
+                                prove_differential_ast(
+                                    EmbeddedLang::JavaScript,
+                                    "calc(__MAPLE_H0__)",
+                                    &py_hole,
+                                ),
                             );
                             assert_eq!(got, expected);
                         }
@@ -2381,5 +2496,112 @@ mod tests {
                 h.join().expect("worker thread succeeded");
             }
         });
+    }
+
+    #[test]
+    fn ast_shape_sig_python_and_js_invariance_and_slot_mutations() {
+        let sig = |parser: ProbeParser, src: &str| {
+            let tree = parser.parse(src).expect("parse should succeed");
+            AstShapeSig::from_tree(parser, &tree)
+        };
+
+        // Python string literals: `mapleh0`, `12345`, `mapleh0x`, `return` share identical AST shape.
+        let py_str_base = sig(ProbeParser::Python, "lookup('mapleh0')");
+        assert_eq!(py_str_base, sig(ProbeParser::Python, "lookup('12345')"));
+        assert_eq!(py_str_base, sig(ProbeParser::Python, "lookup('mapleh0x')"));
+        assert_eq!(py_str_base, sig(ProbeParser::Python, "lookup('return')"));
+        assert_ne!(
+            py_str_base,
+            sig(ProbeParser::Python, "lookup('mapleh0'maplep')")
+        );
+        assert_ne!(py_str_base, sig(ProbeParser::Python, "lookup('mapleh0\\')"));
+        assert_ne!(
+            py_str_base,
+            sig(ProbeParser::Python, "lookup('mapleh0\nmaplep')")
+        );
+
+        // Python unquoted call arg: `mapleh0` vs `mapleh0x` identical; operators & `return` mutate.
+        let py_call_base = sig(ProbeParser::Python, "calc(mapleh0)");
+        assert_eq!(py_call_base, sig(ProbeParser::Python, "calc(mapleh0x)"));
+        for mutated in [
+            "calc(return)",
+            "calc(mapleh0(maplep)",
+            "calc(mapleh0)maplep)",
+            "calc(mapleh0;maplep)",
+            "calc(mapleh0+maplep)",
+            "calc(mapleh0,maplep)",
+        ] {
+            assert_ne!(
+                py_call_base,
+                sig(ProbeParser::Python, mutated),
+                "expected Python AST mutation for `{mutated}`"
+            );
+        }
+
+        // JavaScript double-quoted string: `mapleh0`, `12345`, `mapleh0x`, `return` share shape.
+        let js_dq_base = sig(ProbeParser::JavaScript, r#"lookup("mapleh0")"#);
+        assert_eq!(
+            js_dq_base,
+            sig(ProbeParser::JavaScript, r#"lookup("12345")"#)
+        );
+        assert_eq!(
+            js_dq_base,
+            sig(ProbeParser::JavaScript, r#"lookup("mapleh0x")"#)
+        );
+        assert_eq!(
+            js_dq_base,
+            sig(ProbeParser::JavaScript, r#"lookup("return")"#)
+        );
+        assert_ne!(
+            js_dq_base,
+            sig(ProbeParser::JavaScript, r#"lookup("mapleh0"maplep")"#)
+        );
+        assert_ne!(
+            js_dq_base,
+            sig(ProbeParser::JavaScript, "lookup(\"mapleh0\\\")")
+        );
+        assert_ne!(
+            js_dq_base,
+            sig(ProbeParser::JavaScript, "lookup(\"mapleh0\nmaplep\")")
+        );
+
+        // JavaScript template literal: `mapleh0`, `12345`, `mapleh0x`, `return` share shape;
+        // backtick and `${maplep}` mutate.
+        let js_tpl_base = sig(ProbeParser::JavaScript, "lookup(`mapleh0`)");
+        assert_eq!(js_tpl_base, sig(ProbeParser::JavaScript, "lookup(`12345`)"));
+        assert_eq!(
+            js_tpl_base,
+            sig(ProbeParser::JavaScript, "lookup(`mapleh0x`)")
+        );
+        assert_eq!(
+            js_tpl_base,
+            sig(ProbeParser::JavaScript, "lookup(`return`)")
+        );
+        assert_ne!(
+            js_tpl_base,
+            sig(ProbeParser::JavaScript, "lookup(`mapleh0`maplep`)")
+        );
+        assert_ne!(
+            js_tpl_base,
+            sig(ProbeParser::JavaScript, "lookup(`${maplep}`)")
+        );
+
+        // JavaScript unquoted call arg: `mapleh0` vs `mapleh0x` identical; operators & `return` mutate.
+        let js_call_base = sig(ProbeParser::JavaScript, "calc(mapleh0)");
+        assert_eq!(js_call_base, sig(ProbeParser::JavaScript, "calc(mapleh0x)"));
+        for mutated in [
+            "calc(return)",
+            "calc(mapleh0(maplep)",
+            "calc(mapleh0)maplep)",
+            "calc(mapleh0;maplep)",
+            "calc(mapleh0+maplep)",
+            "calc(mapleh0,maplep)",
+        ] {
+            assert_ne!(
+                js_call_base,
+                sig(ProbeParser::JavaScript, mutated),
+                "expected JavaScript AST mutation for `{mutated}`"
+            );
+        }
     }
 }

@@ -794,7 +794,6 @@ pub fn charset_for_builtin_sanitizer(callee_lower: &str) -> Option<MapleCharSet1
         leaf,
         "escapehtml"
             | "escape_html"
-            | "escapestring"
             | "htmlescapestring"
             | "htmlspecialchars"
             | "htmlentities"
@@ -804,12 +803,30 @@ pub fn charset_for_builtin_sanitizer(callee_lower: &str) -> Option<MapleCharSet1
             | "encodeforhtmlattribute"
             | "sanitizehtml"
             | "sanitize_html"
-    ) {
-        // Guard against generic `escapestring` unless it's `html.escapestring`
-        if leaf == "escapestring" && !callee_lower.contains("html") {
-            return None;
-        }
+    ) || (leaf == "escapestring" && callee_lower.contains("html"))
+    {
         return Some(MapleCharSet128::after_html_escape());
+    }
+
+    // SQL quote/backslash escaping (strips `'`, `\`, `\0`, leaving whitespace/operators intact)
+    if matches!(
+        leaf,
+        "mysqli_real_escape_string"
+            | "mysql_real_escape_string"
+            | "pg_escape_string"
+            | "escape_sql"
+            | "sql_escape"
+            | "sqlescape"
+            | "addslashes"
+    ) || (matches!(leaf, "escape_string" | "escapestring")
+        && (callee_lower.contains("sql")
+            || callee_lower.contains("db")
+            || callee_lower.contains("conn")
+            || callee_lower.contains("pg")
+            || callee_lower.contains("mysql")
+            || callee_lower.contains("cursor")))
+    {
+        return Some(MapleCharSet128::after_sql_escape());
     }
 
     // Path / filename sanitizers
