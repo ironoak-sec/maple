@@ -4,6 +4,17 @@
 
 Maple pairs Ironoak's 23-language assembly CST engine with its own hand-written **AArch64 NEON** (`aarch64.S`) and **x86_64 SSE2** (`x86_64.S`) SAST runtime to deliver fast, high-precision polyglot static security analysis — including inter-procedural cross-file taint tracking, dual-lattice MUST-free + MAY-taint memory safety, constant-folding dead-branch elimination, key-sensitive container modeling, **7-grammar Ironoak Differential AST proofs** (`SQL`, `HTML+JS`, `Bash`, `Python`, `JavaScript`, `PHP`, `Ruby`), algebraic Path Containment & RFC 3986/WHATWG URL Origin proofs, body-driven closed-delimiter sanitizer synthesis, unified imperative + declarative IaC security analysis, and native **SARIF 2.1.0** output.
 
+## The 4 Fundamental Bug Classes
+
+When you zoom all the way out, every SAST/IaC bug falls into just 4 primitives:
+
+| Primitive | Core Question | Examples |
+| :--- | :--- | :--- |
+| **1. Dataflow + Grammar** | Does untrusted input reach a sink with surviving breakout chars? | SQLi, XSS, CMDi, Path, SSRF, XXE, Deser, Redirect |
+| **2. Typestate (Temporal)** | Does an object undergo an illegal state transition over time? | UAF (free → use), Double-Free, Memory Leak, Null Deref |
+| **3. Value / Interval** | Can a numeric value violate a bounds/hardware invariant? | Buffer OOB, Integer Overflow, Divide-by-Zero |
+| **4. Posture / Absence** | Is an unsafe static config present, or is a required guard missing? | Weak crypto/TLS, IAM/K8s/S3 misconfig, Secrets, Missing Auth / IDOR |
+
 ## Architecture
 
 Maple is structured as a zero-dependency 5-crate workspace:
