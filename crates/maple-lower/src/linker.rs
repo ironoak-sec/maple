@@ -142,7 +142,14 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                 .push(gid);
 
             if let Some(ref cls) = func.class_name {
-                by_file_class_method.insert((file_idx, cls.clone(), func.name.clone()), gid);
+                let fcm_key = (file_idx, cls.clone(), func.name.clone());
+                let should_insert = match by_file_class_method.get(&fcm_key) {
+                    None => true,
+                    Some(&existing) => func.has_body && !func_has_body[existing as usize],
+                };
+                if should_insert {
+                    by_file_class_method.insert(fcm_key, gid);
+                }
                 by_pkg_class_method
                     .entry((pkg_key.clone(), cls.clone(), func.name.clone()))
                     .or_default()
@@ -163,6 +170,24 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                 .or_default()
                 .push(gid);
         }
+    }
+
+    // Definition-over-declaration precedence: stably order concrete definitions (`has_body == true`)
+    // before forward prototypes / ambient declarations (`has_body == false`) in every candidate list.
+    for cands in by_file_name.values_mut() {
+        cands.sort_by_key(|&gid| !func_has_body[gid as usize]);
+    }
+    for cands in by_pkg_name.values_mut() {
+        cands.sort_by_key(|&gid| !func_has_body[gid as usize]);
+    }
+    for cands in by_pkg_class_method.values_mut() {
+        cands.sort_by_key(|&gid| !func_has_body[gid as usize]);
+    }
+    for cands in by_class_method.values_mut() {
+        cands.sort_by_key(|&gid| !func_has_body[gid as usize]);
+    }
+    for cands in by_global_name.values_mut() {
+        cands.sort_by_key(|&gid| !func_has_body[gid as usize]);
     }
 
     let index = WorkspaceIndex {
@@ -452,11 +477,41 @@ fn resolve_cha_targets(
     chosen
 }
 
+/// Picks a candidate from `cands` with strict definition-over-declaration precedence:
+/// - If any candidate has a concrete body (`has_body == true`), selects it when unambiguous
+///   (or first when `allow_first` is true).
+/// - Otherwise (only bodiless declarations/prototypes exist), returns the candidate when
+///   unambiguous (or first when `allow_first` is true) so callers may record a fallback prototype.
+fn pick_preferred_candidate(
+    index: &WorkspaceIndex,
+    cands: &[u32],
+    allow_first: bool,
+) -> Option<u32> {
+    let concrete: Vec<u32> = cands
+        .iter()
+        .copied()
+        .filter(|&g| index.func_has_body[g as usize])
+        .collect();
+    if !concrete.is_empty() {
+        return if allow_first || concrete.len() == 1 {
+            Some(concrete[0])
+        } else {
+            None
+        };
+    }
+    if allow_first || cands.len() == 1 {
+        cands.first().copied()
+    } else {
+        None
+    }
+}
+
 fn resolve_constructor_in_file(
     index: &WorkspaceIndex,
     file_idx: usize,
     class_name: &str,
 ) -> Option<u32> {
+    let mut fallback = None;
     for ctor_name in [
         class_name,
         "__init__",
@@ -470,10 +525,13 @@ fn resolve_constructor_in_file(
             class_name.to_string(),
             ctor_name.to_string(),
         )) {
-            return Some(gid);
+            if index.func_has_body[gid as usize] {
+                return Some(gid);
+            }
+            fallback.get_or_insert(gid);
         }
     }
-    None
+    fallback
 }
 
 fn resolve_constructor_global(
@@ -482,6 +540,7 @@ fn resolve_constructor_global(
     caller_gid: u32,
     class_name: &str,
 ) -> Option<u32> {
+    let mut fallback = None;
     for ctor_name in [
         class_name,
         "__init__",
@@ -502,12 +561,15 @@ fn resolve_constructor_global(
                         && same_language_family(caller_lang, index.func_languages[g as usize])
                 })
                 .collect();
-            if same_lang.len() == 1 {
-                return Some(same_lang[0]);
+            if let Some(gid) = pick_preferred_candidate(index, &same_lang, false) {
+                if index.func_has_body[gid as usize] {
+                    return Some(gid);
+                }
+                fallback.get_or_insert(gid);
             }
         }
     }
-    None
+    fallback
 }
 
 fn resolve_call_site(
@@ -524,6 +586,19 @@ fn resolve_call_site(
         let base = t.split('<').next().unwrap_or(t).trim();
         base.rsplit(['.', ':', '>']).next().unwrap_or(base).trim()
     });
+    // First bodiless declaration/prototype matched in an earlier layer; returned only if no
+    // concrete (`has_body == true`) definition of the symbol exists in any layer.
+    let mut fallback_proto: Option<u32> = None;
+
+    macro_rules! accept_or_defer {
+        ($gid:expr) => {{
+            let g = $gid;
+            if index.func_has_body[g as usize] {
+                return Some(g);
+            }
+            fallback_proto.get_or_insert(g);
+        }};
+    }
 
     // -------------------------------------------------------------------------
     // Layer 1: Same-file function or `self`/`this` method in same class
@@ -536,7 +611,7 @@ fn resolve_call_site(
                     .by_file_class_method
                     .get(&(file_idx, cls.to_string(), method.to_string()))
         {
-            return Some(gid);
+            accept_or_defer!(gid);
         }
         // Inline object construction in same file (`new Test().method(...)`,
         // `new com.foo.Helper(a, b).method(...)`, `new Inner<String>().method(...)`)
@@ -547,7 +622,7 @@ fn resolve_call_site(
                 method.to_string(),
             ))
         {
-            return Some(gid);
+            accept_or_defer!(gid);
         }
         // Static / qualified class call in same file (`MyClass.helper()`)
         if let Some(&gid) =
@@ -555,13 +630,13 @@ fn resolve_call_site(
                 .by_file_class_method
                 .get(&(file_idx, r.to_string(), method.to_string()))
         {
-            return Some(gid);
+            accept_or_defer!(gid);
         }
         // Ruby / Rust `Class.new(...)` constructor call in same file
         if method == "new"
             && let Some(gid) = resolve_constructor_in_file(index, file_idx, r)
         {
-            return Some(gid);
+            accept_or_defer!(gid);
         }
         // Typed variable / field call in same file (`svc.helper()` where `svc: MyClass`)
         if let Some(rt) = recv_type
@@ -571,7 +646,7 @@ fn resolve_call_site(
                     .by_file_class_method
                     .get(&(file_idx, rt.to_string(), method.to_string()))
         {
-            return Some(gid);
+            accept_or_defer!(gid);
         }
         // Same-file expression with a single unique non-generic function in this file
         // (checked before falling out to noisy package/workspace-wide pools, while
@@ -579,31 +654,44 @@ fn resolve_call_site(
         if !is_generic_method_name(method)
             && !recv_matches_any_import(imports, r, recv_type)
             && let Some(cands) = index.by_file_name.get(&(file_idx, method.to_string()))
-            && cands.len() == 1
-            && cands[0] != caller_gid
         {
-            return Some(cands[0]);
+            let non_self: Vec<u32> = cands.iter().copied().filter(|&g| g != caller_gid).collect();
+            if let Some(gid) = pick_preferred_candidate(index, &non_self, false) {
+                accept_or_defer!(gid);
+            }
         }
     } else {
         // Prefer same-file constructor `Class.Class` / `Class.__init__` / `Class.constructor` for `new Class(...)`
         if let Some(gid) = resolve_constructor_in_file(index, file_idx, method) {
-            return Some(gid);
+            accept_or_defer!(gid);
         }
         if let Some(cands) = index.by_file_name.get(&(file_idx, method.to_string())) {
-            if cands.len() == 1 {
-                return Some(cands[0]);
+            let concrete: Vec<u32> = cands
+                .iter()
+                .copied()
+                .filter(|&g| index.func_has_body[g as usize])
+                .collect();
+            if concrete.len() == 1 {
+                return Some(concrete[0]);
             }
-            // Prefer same-class method if overloaded
-            if let Some(cls) = caller_class
-                && let Some(&gid) =
-                    index
-                        .by_file_class_method
-                        .get(&(file_idx, cls.to_string(), method.to_string()))
-            {
-                return Some(gid);
+            if !concrete.is_empty() {
+                // Prefer same-class concrete method if overloaded
+                if let Some(cls) = caller_class
+                    && let Some(&gid) = index.by_file_class_method.get(&(
+                        file_idx,
+                        cls.to_string(),
+                        method.to_string(),
+                    ))
+                    && index.func_has_body[gid as usize]
+                {
+                    return Some(gid);
+                }
+                return Some(concrete[0]);
             }
+            // Only forward declaration prototype(s) exist in this file: defer and keep searching
+            // imported modules / package / workspace for a concrete definition (`has_body == true`).
             if let Some(&first) = cands.first() {
-                return Some(first);
+                fallback_proto.get_or_insert(first);
             }
         }
     }
@@ -640,20 +728,20 @@ fn resolve_call_site(
                             method.to_string(),
                         ))
                     {
-                        return Some(gid);
+                        accept_or_defer!(gid);
                     }
                     if recv_matches_import {
                         if let Some(cands) = index.by_file_name.get(&(tf, method.to_string()))
-                            && let Some(&gid) = cands.first()
+                            && let Some(gid) = pick_preferred_candidate(index, cands, true)
                         {
-                            return Some(gid);
+                            accept_or_defer!(gid);
                         }
                         if let Some(&gid) =
                             index
                                 .by_file_class_method
                                 .get(&(tf, r.to_string(), method.to_string()))
                         {
-                            return Some(gid);
+                            accept_or_defer!(gid);
                         }
                     }
                 }
@@ -665,9 +753,9 @@ fn resolve_call_site(
                 if local_name == method {
                     for &tf in &target_files {
                         if let Some(cands) = index.by_file_name.get(&(tf, orig.clone()))
-                            && let Some(&gid) = cands.first()
+                            && let Some(gid) = pick_preferred_candidate(index, cands, true)
                         {
-                            return Some(gid);
+                            accept_or_defer!(gid);
                         }
                     }
                 }
@@ -676,9 +764,9 @@ fn resolve_call_site(
             if imp.is_wildcard {
                 for &tf in &target_files {
                     if let Some(cands) = index.by_file_name.get(&(tf, method.to_string()))
-                        && cands.len() == 1
+                        && let Some(gid) = pick_preferred_candidate(index, cands, false)
                     {
-                        return Some(cands[0]);
+                        accept_or_defer!(gid);
                     }
                 }
             }
@@ -711,8 +799,8 @@ fn resolve_call_site(
                         && same_language_family(caller_lang, index.func_languages[g as usize])
                 })
                 .collect();
-            if filtered.len() == 1 {
-                return Some(filtered[0]);
+            if let Some(gid) = pick_preferred_candidate(index, &filtered, false) {
+                accept_or_defer!(gid);
             }
         }
         let class_leaf = extract_inline_new_class(r)
@@ -730,12 +818,16 @@ fn resolve_call_site(
                         && same_language_family(caller_lang, index.func_languages[g as usize])
                 })
                 .collect();
-            if filtered.len() == 1 {
-                return Some(filtered[0]);
+            if let Some(gid) = pick_preferred_candidate(index, &filtered, false) {
+                accept_or_defer!(gid);
             }
         }
     }
-    if let Some(cands) = index.by_pkg_name.get(&(pkg_key, method.to_string())) {
+    let has_class_scoped_proto = recv.is_some()
+        && fallback_proto.is_some_and(|g| index.func_class_names[g as usize].is_some());
+    if !has_class_scoped_proto
+        && let Some(cands) = index.by_pkg_name.get(&(pkg_key, method.to_string()))
+    {
         let filtered: Vec<u32> = cands
             .iter()
             .copied()
@@ -744,8 +836,10 @@ fn resolve_call_site(
                     && same_language_family(caller_lang, index.func_languages[g as usize])
             })
             .collect();
-        if filtered.len() == 1 && (recv.is_none() || !is_generic_method_name(method)) {
-            return Some(filtered[0]);
+        if (recv.is_none() || !is_generic_method_name(method))
+            && let Some(gid) = pick_preferred_candidate(index, &filtered, false)
+        {
+            accept_or_defer!(gid);
         }
     }
 
@@ -757,7 +851,7 @@ fn resolve_call_site(
         if method == "new"
             && let Some(gid) = resolve_constructor_global(index, caller_lang, caller_gid, r)
         {
-            return Some(gid);
+            accept_or_defer!(gid);
         }
         if let Some(rt) = recv_type
             && !rt.is_empty()
@@ -770,8 +864,8 @@ fn resolve_call_site(
                 .copied()
                 .filter(|&g| same_language_family(caller_lang, index.func_languages[g as usize]))
                 .collect();
-            if same_lang.len() == 1 {
-                return Some(same_lang[0]);
+            if let Some(gid) = pick_preferred_candidate(index, &same_lang, false) {
+                accept_or_defer!(gid);
             }
         }
         let class_leaf = extract_inline_new_class(r)
@@ -785,16 +879,16 @@ fn resolve_call_site(
                 .copied()
                 .filter(|&g| same_language_family(caller_lang, index.func_languages[g as usize]))
                 .collect();
-            if same_lang.len() == 1 {
-                return Some(same_lang[0]);
+            if let Some(gid) = pick_preferred_candidate(index, &same_lang, false) {
+                accept_or_defer!(gid);
             }
         }
-        return None;
+        return fallback_proto;
     }
 
     // Constructor call across workspace (`new Foo(arg)` / `Foo(arg)` -> `Foo.Foo`/`Foo.__init__`/etc.)
     if let Some(gid) = resolve_constructor_global(index, caller_lang, caller_gid, method) {
-        return Some(gid);
+        accept_or_defer!(gid);
     }
 
     if !is_generic_method_name(method)
@@ -808,12 +902,12 @@ fn resolve_call_site(
                     && same_language_family(caller_lang, index.func_languages[g as usize])
             })
             .collect();
-        if same_lang.len() == 1 {
-            return Some(same_lang[0]);
+        if let Some(gid) = pick_preferred_candidate(index, &same_lang, false) {
+            accept_or_defer!(gid);
         }
     }
 
-    None
+    fallback_proto
 }
 
 fn same_language_family(a: &str, b: &str) -> bool {

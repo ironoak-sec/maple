@@ -1815,31 +1815,9 @@ ENTRY(maple_solve_cfg):
 
     /* Record origin if unset */
     cmp dword ptr [r13 + r8*4], MAPLE_NO_ORIGIN
-    jne .Lcall_ts_summary
+    jne .Lcall_ts_next
     mov eax, [rbp + F_INST_IDX]
     mov [r13 + r8*4], eax
-
-.Lcall_ts_summary:
-    cmp dword ptr [rbp + F_FINAL_PASS], 0
-    je .Lcall_ts_next
-    mov rdi, [rbx + CTX_OUT_SUMMARY]
-    test rdi, rdi
-    jz .Lcall_ts_next
-    mov rax, 0x000FFFF000000000     /* ALL_TYPESTATE_BITS */
-    and r9, rax                     /* ts_bits = ts_out & ALL_TYPESTATE_BITS */
-    jz .Lcall_ts_next
-    shr r10, 56                     /* caller ptags = out[arg_var].taint >> 56 */
-    test r10, r10
-    jz .Lcall_ts_next
-    xor r11d, r11d                  /* cp = 0 */
-.Lcall_ts_cp_loop:
-    bt r10, r11
-    jnc .Lcall_ts_cp_next
-    or [rdi + 320 + r11*8], r9
-.Lcall_ts_cp_next:
-    inc r11
-    cmp r11, 8
-    jb .Lcall_ts_cp_loop
 
 .Lcall_ts_next:
     inc rcx
@@ -2133,29 +2111,8 @@ ENTRY(maple_solve_cfg):
     or r9, r10
     mov [r12 + rcx], r9
     cmp dword ptr [r13 + rdi*4], MAPLE_NO_ORIGIN
-    jne .Lts_set_summary
+    jne .Lcfg_inst_next
     mov [r13 + rdi*4], eax
-.Lts_set_summary:
-    cmp dword ptr [rbp + F_FINAL_PASS], 0
-    je .Lcfg_inst_next
-    mov rsi, [rbx + CTX_OUT_SUMMARY]
-    test rsi, rsi
-    jz .Lcfg_inst_next
-    mov rax, 0x000FFFF000000000     /* ALL_TYPESTATE_BITS */
-    and r10, rax                    /* ts_bits = imm & ALL_TYPESTATE_BITS */
-    jz .Lcfg_inst_next
-    shr r9, 56                      /* ptags = out[dst].taint >> 56 */
-    test r9, r9
-    jz .Lcfg_inst_next
-    xor ecx, ecx                    /* p = 0 */
-.Lts_set_sum_loop:
-    bt r9, rcx
-    jnc .Lts_set_sum_next
-    or [rsi + 320 + rcx*8], r10
-.Lts_set_sum_next:
-    inc rcx
-    cmp rcx, 8
-    jb .Lts_set_sum_loop
     jmp .Lcfg_inst_next
 
 .Lts_clear:
@@ -2352,7 +2309,7 @@ ENTRY(maple_solve_cfg):
 
 .Lcfg_pass_end:
     cmp dword ptr [rbp + F_FINAL_PASS], 0
-    jne .Lcfg_ok
+    jne .Lcfg_exit_summary
 
     inc qword ptr [rbp + F_ITERS_RUN]
     cmp dword ptr [rbp + F_CHANGED], 0
@@ -2366,21 +2323,130 @@ ENTRY(maple_solve_cfg):
     mov dword ptr [rbp + F_BLOCK_IDX], 0
     jmp .Lcfg_block_loop
 
-/* --- Helper: propagate out_b (r12) -> in_states[succ (edi)] with SSE2 32B fast skip --- */
+/* --- Exit-block MUST-Free summary post-pass (pass-by-value soundness) --- */
+.Lcfg_exit_summary:
+    mov rdi, [rbx + CTX_OUT_SUMMARY]
+    test rdi, rdi
+    jz .Lcfg_ok
+
+    mov r8, 0x0000020000000000      /* TS_FREED = 1 << 41 */
+    xor r9d, r9d                    /* saw_freed_mask = 0 */
+    xor r10d, r10d                  /* saw_nonfreed_mask = 0 */
+    xor r11d, r11d                  /* b = 0 */
+    mov r13, [rbx + CTX_BLOCK_REACH]
+
+.Lex_block_loop:
+    cmp r11, [rbp + F_NUM_BLOCKS]
+    jae .Lex_write_summary
+
+    cmp byte ptr [r13 + r11], 0     /* block_reach[b] == 0? */
+    je .Lex_next_block
+
+    mov rsi, r11
+    shl rsi, 4
+    add rsi, [rbx + CTX_BLOCKS]     /* &blocks[b] */
+    cmp dword ptr [rsi + 8], MAPLE_NO_BLOCK  /* succ_true */
+    jne .Lex_next_block
+    cmp dword ptr [rsi + 12], MAPLE_NO_BLOCK /* succ_false */
+    jne .Lex_next_block
+
+    /* Reachable exit block b: scan out_states[b][0..num_vars] for TS_FREED */
+    mov rdx, r11
+    imul rdx, [rbp + F_BLOCK_STRIDE]
+    add rdx, [rbx + CTX_OUT_STATES] /* ptr = &out_states[b * num_vars] */
+    mov rcx, r14                    /* v_rem = num_vars */
+    xor eax, eax                    /* eax = block_freed_mask */
+.Lex_var_loop:
+    mov r12, [rdx]                  /* out[b][v].taint */
+    test r12, r8                    /* (t & TS_FREED) != 0? */
+    jz .Lex_var_next
+    shr r12, 56                     /* (t >> PARAM_TAG_SHIFT) as u8 */
+    or eax, r12d
+.Lex_var_next:
+    add rdx, 32
+    dec rcx
+    jnz .Lex_var_loop
+
+    /* Skip trivial void null-guard early returns:
+     * block_freed_mask == 0 && b > 0 &&
+     * (inst_len == 0 || (inst_len == 1 && (op == OP_NOP || (op == OP_TYPESTATE && aux == TS_OP_CLEAR)))) */
+    test eax, eax
+    jnz .Lex_record_block
+    test r11, r11
+    jz .Lex_record_block
+    mov ecx, [rsi + 4]              /* inst_len */
+    test ecx, ecx
+    jz .Lex_next_block
+    cmp ecx, 1
+    jne .Lex_record_block
+    mov edx, [rsi + 0]              /* inst_start (zero-extended into rdx) */
+    shl rdx, 4
+    add rdx, r15                    /* &insts[inst_start] */
+    movzx ecx, byte ptr [rdx + 0]   /* op */
+    test ecx, ecx
+    jz .Lex_next_block              /* OP_NOP (0) */
+    cmp ecx, 19                     /* OP_TYPESTATE (19) */
+    jne .Lex_record_block
+    cmp byte ptr [rdx + 1], 1       /* aux == TS_OP_CLEAR (1) */
+    je .Lex_next_block
+
+.Lex_record_block:
+    or r9d, eax                     /* saw_freed_mask |= block_freed_mask */
+    mov edx, eax
+    not edx
+    and edx, 0xFF
+    or r10d, edx                    /* saw_nonfreed_mask |= !block_freed_mask */
+
+.Lex_next_block:
+    inc r11
+    jmp .Lex_block_loop
+
+.Lex_write_summary:
+    not r10d
+    and r9d, r10d                   /* must_freed_mask = saw_freed_mask & !saw_nonfreed_mask */
+    xor ecx, ecx                    /* p = 0..8 */
+.Lex_write_loop:
+    xor eax, eax
+    bt r9, rcx
+    cmovc rax, r8                   /* (must_freed_mask & (1 << p)) != 0 ? TS_FREED : 0 */
+    mov [rdi + 320 + rcx*8], rax
+    inc rcx
+    cmp rcx, 8
+    jb .Lex_write_loop
+    jmp .Lcfg_ok
+
+/* --- Helper: propagate out_b (r12) -> in_states[succ (edi)] with Dual-Lattice Join ---
+ * First reachable predecessor (block_reach[succ] == 0): verbatim 32B SSE2 copy.
+ * Subsequent predecessors (block_reach[succ] != 0): MAY (OR) on !TS_FREED,
+ * MUST (AND) on TS_FREED (1 << 41), with SSE2 32B identical-slot fast skip. */
 .Lcfg_propagate_succ:
     mov edi, edi                    /* zero-extend succ */
-    mov rax, [rbx + CTX_BLOCK_REACH]
-    cmp byte ptr [rax + rdi], 0
-    jne .Lprop_join
-    mov byte ptr [rax + rdi], 1
-    mov dword ptr [rbp + F_CHANGED], 1
-
-.Lprop_join:
     mov rsi, rdi
     imul rsi, [rbp + F_BLOCK_STRIDE]
     add rsi, [rbx + CTX_IN_STATES]  /* dst = &in_states[succ * num_vars] */
-    mov rdi, r12                    /* src = out_b */
     mov rcx, r14                    /* v_rem = num_vars */
+
+    mov rax, [rbx + CTX_BLOCK_REACH]
+    cmp byte ptr [rax + rdi], 0
+    jne .Lprop_join
+
+    /* First reachable predecessor: set reach=1, changed=1, verbatim 32B copy */
+    mov byte ptr [rax + rdi], 1
+    mov dword ptr [rbp + F_CHANGED], 1
+    mov rdi, r12                    /* src = out_b */
+.Lprop_first_copy:
+    movdqa xmm0, [rdi]
+    movdqa xmm1, [rdi + 16]
+    movdqa [rsi], xmm0
+    movdqa [rsi + 16], xmm1
+    add rdi, 32
+    add rsi, 32
+    dec rcx
+    jnz .Lprop_first_copy
+    ret
+
+.Lprop_join:
+    mov rdi, r12                    /* src = out_b */
     mov r11, 0x0300000000000000     /* CONST_TOP_VAL */
     xor edx, edx                    /* local changed */
 
@@ -2399,11 +2465,16 @@ ENTRY(maple_solve_cfg):
     je .Lprop_next                  /* identical 256-bit slot -> skip! */
 
     por xmm3, xmm1                  /* new_cs = out_cs | in_cs */
-    mov rax, [rsi + 0]              /* in_taint */
+    mov rax, [rsi + 0]              /* in_taint (old) */
+    mov r9, [rdi + 0]               /* out_taint (pred) */
+    mov r8, r9
+    or r9, rax                      /* old | pred */
+    xor r8, rax                     /* old ^ pred */
+    mov r10, 0x0000020000000000     /* TS_FREED = 1 << 41 */
+    and r8, r10                     /* (old ^ pred) & TS_FREED */
+    xor r9, r8                      /* MAY(OR) on !TS_FREED, MUST(AND) on TS_FREED */
     mov r8, [rsi + 8]               /* in_val */
-    mov r9, [rdi + 0]               /* out_taint */
     mov r10, [rdi + 8]              /* out_val */
-    or r9, rax                      /* new_taint */
 
     /* new_val lattice join */
     test r8, r8

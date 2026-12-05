@@ -803,6 +803,7 @@ pub fn charset_for_builtin_sanitizer(callee_lower: &str) -> Option<MapleCharSet1
             | "encodeforhtmlattribute"
             | "sanitizehtml"
             | "sanitize_html"
+            | "conditional_escape"
     ) || (leaf == "escapestring" && callee_lower.contains("html"))
     {
         return Some(MapleCharSet128::after_html_escape());

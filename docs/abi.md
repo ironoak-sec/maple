@@ -4,7 +4,7 @@ Maple ABI v3 implements the **256-bit 3-Plane Abstract Virtual Machine** with **
 
 - **Plane 1 (`MapleCharSet128`, 128 bits):** Exact attacker-controllable ASCII character set (`0x00..=0x7F`, 1 bit per byte) operated on natively in NEON `q` / SSE2 `xmm` registers. Compiles arbitrary regex whitelists, character replacements, encoders, and custom user sanitizers into single-cycle SIMD bitwise intersections, and intersects against Ironoak secondary-AST required metacharacter masks at sinks.
 - **Plane 2 (`val: i64`, 64 bits):** Micro-symbolic constant integer / string-hash lane enabling constant folding, dead-branch pruning (`OP_BRANCH_CONST`), key-sensitive container slots, and hardware integer/bounds checking (`OP_INT_CHECK`).
-- **Plane 3 (`taint: u64`, 64 bits):** Source provenance (`0..16`), hazard bitmasks (`16..36`), unified object typestate (`36..52`, including `TS_FIXED_BUF` bit 45, `HAZ_MEM_OOB` bit 46, `TS_ALLOCATED` bit 47, `TS_PTR_OFFSET` bit 48), and parameter tags (`56..64`).
+- **Plane 3 (`taint: u64`, 64 bits):** Source provenance (`0..16`), hazard bitmasks (`16..36`), unified object typestate (`36..52`, including `TS_FIXED_BUF` bit 45, `HAZ_MEM_OOB` bit 46, `TS_ALLOCATED` bit 47, `TS_PTR_OFFSET` bit 48), and parameter tags (`56..64`). CFG predecessor-to-successor merges use a **Dual-Lattice Product**: on the first reachable predecessor (`block_reach[succ] == 0`), all 64 bits copy verbatim; on subsequent predecessors, `TS_FREED` (bit 41) joins as a **MUST-lattice** (`AND`) while the remaining 63 bits (`!TS_FREED`) join as a **MAY-lattice** (`OR`).
 
 ## Hard Invariants
 
@@ -52,8 +52,18 @@ Maple ABI v3 implements the **256-bit 3-Plane Abstract Virtual Machine** with **
 | `OP_CHARSET_INTERSECT` | 16 | `0` | `dst` | `src` | `0` | `mask_idx` | `out[dst].taint = src.taint; out[dst].charset = src.charset & charset_masks[imm]` (SIMD AND) |
 | `OP_CHARSET_GUARD` | 17 | `0=self, 1=+parent` | `parent_var` | `var` | `0` | `mask_idx` | `out[src1].charset &= charset_masks[imm]` (+ `out[dst]` if `aux == 1`) |
 | `OP_CHARSET_SINK` | 18 | `0` | `rule_id` | `var` | `0` | `mask_idx` | Emit `MapleHit` if `(out[src1].charset & charset_masks[imm]) != 0` (SIMD AND + non-zero check) |
-| `OP_TYPESTATE` | 19 | `0=SET, 1=CLR, 2=CHK` | `var` (0/1) / `rule_id` (2) | `var` (2) | `0` | `ts_mask` | Unified typestate set/clear/check on `taint` bits `36..52` (+ records `out_summary.param_typestate_out` on SET) |
+| `OP_TYPESTATE` | 19 | `0=SET, 1=CLR, 2=CHK` | `var` (0/1) / `rule_id` (2) | `var` (2) | `0` | `ts_mask` | Unified typestate set/clear/check on `taint` bits `36..52` |
 | `OP_INT_CHECK` | 20 | `0=NONZERO, 1=IN_BOUNDS, 2=SIZE_LE, 3=I32_RANGE` | `rule_id` | `val_or_idx` | `cap_var` (1/2) | `guard_haz_mask` | Final-pass integer zero / constant OOB / tainted dynamic bounds / 32-bit signed range check emitting `MapleHit` |
+
+### Dual-Lattice CFG Join & Pass-By-Value `param_typestate_out` Semantics
+
+1. **Dual-Lattice Predecessor Join (`maple_solve_cfg`):**
+   - First reachable predecessor reaching `succ` (`block_reach[succ] == 0`): sets `block_reach[succ] = 1`, copies `out[pred][v]` verbatim into `in[succ][v]` (preserving `TS_FREED`, `val`, and `charset`).
+   - Subsequent reachable predecessors (`block_reach[succ] != 0`): joins `taint` via `((old | pred) & !TS_FREED) | ((old & pred) & TS_FREED)` — `TS_FREED` (bit 41) is strictly **MUST** (`AND`, monotone `1 -> 0`) while all other 63 bits are **MAY** (`OR`, monotone `0 -> 1`).
+2. **Pass-By-Value `param_typestate_out` Extraction:**
+   - `OP_TYPESTATE (TS_OP_SET)` and `OP_CALL_SUMMARY` never OR local typestate bits directly into `out_summary.param_typestate_out`.
+   - At the end of `maple_solve_cfg` (when `out_summary != NULL`), an exit-block post-pass scans all reachable exit blocks (`block_reach[b] != 0`, `succ_true == MAPLE_NO_BLOCK`, `succ_false == MAPLE_NO_BLOCK`), skipping only trivial non-entry void null-guard returns (`b > 0`, no parameter freed in `out[b]`, and `inst_len == 0` or sole instruction is `OP_NOP` / `OP_TYPESTATE(TS_OP_CLEAR)`).
+   - `out_summary.param_typestate_out[p]` is set to `TS_FREED` iff parameter `p` carries `TS_FREED` in **every** non-skipped reachable exit block (and at least one such exit block exists); otherwise `0`. Local value-level states (`TS_MAYBE_NULL`, `TS_ALLOCATED`, `TS_PTR_OFFSET`, etc.) are never exported.
 
 ## Quantized Assembly INT8 Micro-Classifier Formats (`MNET0002` & `MNET0003`)
 

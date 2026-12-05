@@ -1357,19 +1357,6 @@ mod tests {
                                         if st.origins[arg_var] == MAPLE_NO_ORIGIN {
                                             st.origins[arg_var] = inst_idx as u32;
                                         }
-                                        if final_pass && use_out_summary {
-                                            let ts_bits = ts_out & ALL_TYPESTATE_BITS;
-                                            if ts_bits != 0 {
-                                                let pbits = st.out_states[base + arg_var].taint
-                                                    >> PARAM_TAG_SHIFT;
-                                                for cp in 0..MAPLE_MAX_PARAMS {
-                                                    if (pbits & (1u64 << cp)) != 0 {
-                                                        st.out_summary.param_typestate_out[cp] |=
-                                                            ts_bits;
-                                                    }
-                                                }
-                                            }
-                                        }
                                     }
                                 }
                             }
@@ -1508,17 +1495,6 @@ mod tests {
                             if st.origins[dst] == MAPLE_NO_ORIGIN {
                                 st.origins[dst] = inst_idx as u32;
                             }
-                            if final_pass && use_out_summary {
-                                let ts_bits = inst.imm & ALL_TYPESTATE_BITS;
-                                if ts_bits != 0 {
-                                    let pbits = st.out_states[base + dst].taint >> PARAM_TAG_SHIFT;
-                                    for p in 0..MAPLE_MAX_PARAMS {
-                                        if (pbits & (1u64 << p)) != 0 {
-                                            st.out_summary.param_typestate_out[p] |= ts_bits;
-                                        }
-                                    }
-                                }
-                            }
                         }
                         TS_OP_CLEAR => {
                             if dst >= num_vars {
@@ -1629,20 +1605,27 @@ mod tests {
 
         let propagate = |src_b: usize, succ: u32, st: &mut OracleSolveState| -> bool {
             let succ_idx = succ as usize;
-            let mut changed = false;
-            if st.block_reach[succ_idx] == 0 {
-                st.block_reach[succ_idx] = 1;
-                changed = true;
-            }
             let src_base = src_b * num_vars;
             let dst_base = succ_idx * num_vars;
+            if st.block_reach[succ_idx] == 0 {
+                // First reachable predecessor: verbatim copy (preserves MUST bit TS_FREED).
+                st.block_reach[succ_idx] = 1;
+                for v in 0..num_vars {
+                    st.in_states[dst_base + v] = st.out_states[src_base + v];
+                }
+                return true;
+            }
+            // Subsequent reachable predecessor: Dual-Lattice join
+            // (MAY = OR on !TS_FREED, MUST = AND on TS_FREED).
+            let mut changed = false;
             for v in 0..num_vars {
                 let in_s = st.in_states[dst_base + v];
                 let out_s = st.out_states[src_base + v];
                 if in_s == out_s {
                     continue;
                 }
-                let new_taint = in_s.taint | out_s.taint;
+                let new_taint = ((in_s.taint | out_s.taint) & !TS_FREED)
+                    | ((in_s.taint & out_s.taint) & TS_FREED);
                 let new_val = if in_s.val == 0 {
                     out_s.val
                 } else if out_s.val == 0 || in_s.val == out_s.val {
@@ -1700,6 +1683,53 @@ mod tests {
             if let Err(code) = exec_block(b, true, &mut st) {
                 st.rc = code;
                 return st;
+            }
+        }
+
+        // Exit-block MUST-Free summary post-pass (pass-by-value soundness)
+        if use_out_summary {
+            let mut saw_freed_mask: u8 = 0;
+            let mut saw_nonfreed_mask: u8 = 0;
+            for (b, blk) in blocks.iter().enumerate() {
+                if st.block_reach[b] == 0
+                    || blk.succ_true != MAPLE_NO_BLOCK
+                    || blk.succ_false != MAPLE_NO_BLOCK
+                {
+                    continue;
+                }
+                let base = b * num_vars;
+                let mut block_freed_mask: u8 = 0;
+                for v in 0..num_vars {
+                    let t = st.out_states[base + v].taint;
+                    if (t & TS_FREED) != 0 {
+                        block_freed_mask |= (t >> PARAM_TAG_SHIFT) as u8;
+                    }
+                }
+                // Skip trivial void null-guard early returns (b > 0, no param freed,
+                // inst_len == 0 or sole inst is OP_NOP / OP_TYPESTATE(TS_OP_CLEAR)).
+                if block_freed_mask == 0 && b > 0 {
+                    let trivial_guard = if blk.inst_len == 0 {
+                        true
+                    } else if blk.inst_len == 1 {
+                        let sole = insts[blk.inst_start as usize];
+                        sole.op == OP_NOP || (sole.op == OP_TYPESTATE && sole.aux == TS_OP_CLEAR)
+                    } else {
+                        false
+                    };
+                    if trivial_guard {
+                        continue;
+                    }
+                }
+                saw_freed_mask |= block_freed_mask;
+                saw_nonfreed_mask |= !block_freed_mask;
+            }
+            let must_freed_mask = saw_freed_mask & !saw_nonfreed_mask;
+            for p in 0..MAPLE_MAX_PARAMS {
+                st.out_summary.param_typestate_out[p] = if (must_freed_mask & (1u8 << p)) != 0 {
+                    TS_FREED
+                } else {
+                    0
+                };
             }
         }
         st
@@ -5321,12 +5351,12 @@ mod tests {
     #[test]
     fn test_interproc_param_typestate_2hop_compose_and_direct() {
         // 1. Test 2-hop transitive composition via maple_compose_summaries:
-        //    func 0 (`inner`): sets TS_FREED on param 0, TS_MAYBE_NULL on param 1
+        //    func 0 (`inner`): sets TS_FREED on param 0 and param 1
         //    func 1 (`mid`):   calls inner(mid_param_1, mid_param_3)
         //    func 2 (`outer`): calls mid(const, outer_param_2, const, outer_param_5)
         let mut sums = vec![MapleFuncSummary::default(); 3];
         sums[0].param_typestate_out[0] = TS_FREED;
-        sums[0].param_typestate_out[1] = TS_MAYBE_NULL;
+        sums[0].param_typestate_out[1] = TS_FREED;
 
         let mut e_mid_inner = MapleSummaryEdge {
             caller_idx: 1,
@@ -5355,13 +5385,14 @@ mod tests {
         assert_eq!(sums, ref_sums);
 
         assert_eq!(sums[1].param_typestate_out[1], TS_FREED);
-        assert_eq!(sums[1].param_typestate_out[3], TS_MAYBE_NULL);
+        assert_eq!(sums[1].param_typestate_out[3], TS_FREED);
         assert_eq!(sums[2].param_typestate_out[2], TS_FREED);
-        assert_eq!(sums[2].param_typestate_out[5], TS_MAYBE_NULL);
+        assert_eq!(sums[2].param_typestate_out[5], TS_FREED);
 
         // 2. Caller invokes `outer` (summary idx 2) passing `v1` as arg 2 and `v2` as arg 5,
-        //    then checks UAF on `v1` and null-deref on `v2`!
-        //    Also tag `v1` with `param_tag_bit(4)` to verify direct propagation into caller's `out_summary.param_typestate_out[4]`.
+        //    then checks UAF on `v1` and double-free on `v2`!
+        //    Also tag `v1` with `param_tag_bit(4)` to verify exit-block MUST-free propagation
+        //    into caller's `out_summary.param_typestate_out[4]`.
         let caller_insts = [
             MapleInst {
                 op: OP_SOURCE,
@@ -5406,10 +5437,10 @@ mod tests {
             MapleInst {
                 op: OP_TYPESTATE,
                 aux: TS_OP_CHECK,
-                dst: 476,
+                dst: 415,
                 src1: 2,
                 src2: 0,
-                imm: TS_MAYBE_NULL,
+                imm: TS_FREED,
             },
         ];
         let caller_blocks = [MapleBlock {
@@ -5433,7 +5464,7 @@ mod tests {
         assert_eq!(res.hit_count, 2);
         assert_eq!(scratch.hits()[0].rule_id, 416);
         assert_eq!(scratch.hits()[0].var_id, 1);
-        assert_eq!(scratch.hits()[1].rule_id, 476);
+        assert_eq!(scratch.hits()[1].rule_id, 415);
         assert_eq!(scratch.hits()[1].var_id, 2);
         assert_eq!(scratch.hits()[1].origin_inst, 3); // callsite origin recorded when unset
         assert_eq!(caller_sum.param_typestate_out[4], TS_FREED);
@@ -6105,5 +6136,565 @@ mod tests {
         assert_eq!(scratch.block_out_slot(0, 2), None);
         assert_eq!(scratch.block_out_slot(usize::MAX, 0), None);
         assert_eq!(scratch.block_out_slot(0, u16::MAX), None);
+    }
+
+    #[test]
+    fn test_dual_lattice_cfg_merge_conditional_free_clears_ts_freed_preserves_may_taint() {
+        // B0: v0 = param_tag_bit(0) -> branches to B1 (then) and B2 (else)
+        // B1: free(v0) (TS_FREED) + taint v0 (BIT_HTTP_PARAM | HAZ_SQLI) -> merges into B3
+        // B2: no free, no taint -> merges into B3
+        // B3: TS_OP_CHECK(416, v0, TS_FREED) must NOT fire (1 AND 0 = 0),
+        //     OP_SINK(10, v0, HAZ_SQLI) MUST fire (1 OR 0 = 1)!
+        //     param_typestate_out[0] must be 0.
+        let insts = [
+            // B0 (0..1)
+            MapleInst {
+                op: OP_SOURCE,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: param_tag_bit(0),
+            },
+            // B1 (1..3)
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_SET,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: TS_FREED,
+            },
+            MapleInst {
+                op: OP_SOURCE,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: BIT_HTTP_PARAM | HAZ_SQLI,
+            },
+            // B3 (3..5)
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_CHECK,
+                dst: 416,
+                src1: 0,
+                src2: 0,
+                imm: TS_FREED,
+            },
+            MapleInst {
+                op: OP_SINK,
+                aux: 0,
+                dst: 10,
+                src1: 0,
+                src2: 0,
+                imm: HAZ_SQLI,
+            },
+        ];
+        let blocks = [
+            MapleBlock {
+                inst_start: 0,
+                inst_len: 1,
+                succ_true: 1,
+                succ_false: 2,
+            },
+            MapleBlock {
+                inst_start: 1,
+                inst_len: 2,
+                succ_true: 3,
+                succ_false: MAPLE_NO_BLOCK,
+            },
+            MapleBlock {
+                inst_start: 0,
+                inst_len: 0,
+                succ_true: 3,
+                succ_false: MAPLE_NO_BLOCK,
+            },
+            MapleBlock {
+                inst_start: 3,
+                inst_len: 2,
+                succ_true: MAPLE_NO_BLOCK,
+                succ_false: MAPLE_NO_BLOCK,
+            },
+        ];
+
+        let mut scratch = SolverScratch::new();
+        let mut summary = MapleFuncSummary {
+            num_params: 1,
+            ..MapleFuncSummary::default()
+        };
+        let res = solve_cfg(&blocks, &insts, 1, &[], 0, &mut scratch, Some(&mut summary))
+            .expect("dual-lattice conditional free ok");
+
+        assert_eq!(res.hit_count, 1, "only MAY SQLi sink must fire, not UAF");
+        assert_eq!(scratch.hits()[0].rule_id, 10);
+        let b3_v0 = scratch.block_out_slot(3, 0).expect("b3 v0");
+        assert_eq!(b3_v0.taint & TS_FREED, 0, "TS_FREED must be cleared by AND");
+        assert_ne!(
+            b3_v0.taint & (BIT_HTTP_PARAM | HAZ_SQLI),
+            0,
+            "MAY taint must be preserved by OR"
+        );
+        assert_eq!(summary.param_typestate_out[0], 0);
+
+        let oracle = oracle_solve_cfg(
+            &blocks,
+            &insts,
+            1,
+            &[],
+            &[],
+            0,
+            256,
+            1024,
+            MapleFuncSummary {
+                num_params: 1,
+                ..MapleFuncSummary::default()
+            },
+            true,
+        );
+        assert_eq!(oracle.rc, MAPLE_OK);
+        assert_eq!(scratch.hits(), oracle.hits.as_slice());
+        assert_eq!(scratch.in_states(), oracle.in_states.as_slice());
+        assert_eq!(scratch.out_states(), oracle.out_states.as_slice());
+        assert_eq!(summary, oracle.out_summary);
+    }
+
+    #[test]
+    fn test_dual_lattice_cfg_merge_both_branches_free_preserves_ts_freed() {
+        // if (flag) { free(p); } else { free(p); }
+        // B3 merge exit has TS_FREED preserved (1 AND 1 = 1) -> UAF fires and param_typestate_out[0] == TS_FREED!
+        let insts = [
+            // B0 (0..1)
+            MapleInst {
+                op: OP_SOURCE,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: param_tag_bit(0),
+            },
+            // B1 (1..2)
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_SET,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: TS_FREED,
+            },
+            // B2 (2..3)
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_SET,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: TS_FREED,
+            },
+            // B3 (3..4)
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_CHECK,
+                dst: 416,
+                src1: 0,
+                src2: 0,
+                imm: TS_FREED,
+            },
+        ];
+        let blocks = [
+            MapleBlock {
+                inst_start: 0,
+                inst_len: 1,
+                succ_true: 1,
+                succ_false: 2,
+            },
+            MapleBlock {
+                inst_start: 1,
+                inst_len: 1,
+                succ_true: 3,
+                succ_false: MAPLE_NO_BLOCK,
+            },
+            MapleBlock {
+                inst_start: 2,
+                inst_len: 1,
+                succ_true: 3,
+                succ_false: MAPLE_NO_BLOCK,
+            },
+            MapleBlock {
+                inst_start: 3,
+                inst_len: 1,
+                succ_true: MAPLE_NO_BLOCK,
+                succ_false: MAPLE_NO_BLOCK,
+            },
+        ];
+
+        let mut scratch = SolverScratch::new();
+        let mut summary = MapleFuncSummary {
+            num_params: 1,
+            ..MapleFuncSummary::default()
+        };
+        let res = solve_cfg(&blocks, &insts, 1, &[], 0, &mut scratch, Some(&mut summary))
+            .expect("both-branch free ok");
+
+        assert_eq!(res.hit_count, 1);
+        assert_eq!(scratch.hits()[0].rule_id, 416);
+        assert_eq!(
+            scratch.block_out_slot(3, 0).expect("b3 v0").taint & TS_FREED,
+            TS_FREED
+        );
+        assert_eq!(summary.param_typestate_out[0], TS_FREED);
+
+        // Also test when merge exit block B3 is empty (`inst_len == 0`) — MUST still export TS_FREED!
+        let blocks_empty_merge = [
+            blocks[0],
+            blocks[1],
+            blocks[2],
+            MapleBlock {
+                inst_start: 0,
+                inst_len: 0,
+                succ_true: MAPLE_NO_BLOCK,
+                succ_false: MAPLE_NO_BLOCK,
+            },
+        ];
+        let mut summary_empty_merge = MapleFuncSummary {
+            num_params: 1,
+            ..MapleFuncSummary::default()
+        };
+        solve_cfg_summary_only(
+            &blocks_empty_merge,
+            &insts,
+            1,
+            &[],
+            0,
+            &mut scratch,
+            Some(&mut summary_empty_merge),
+        )
+        .expect("empty merge exit ok");
+        assert_eq!(summary_empty_merge.param_typestate_out[0], TS_FREED);
+
+        let oracle = oracle_solve_cfg(
+            &blocks,
+            &insts,
+            1,
+            &[],
+            &[],
+            0,
+            256,
+            1024,
+            MapleFuncSummary {
+                num_params: 1,
+                ..MapleFuncSummary::default()
+            },
+            true,
+        );
+        assert_eq!(oracle.rc, MAPLE_OK);
+        assert_eq!(summary, oracle.out_summary);
+    }
+
+    #[test]
+    fn test_exit_summary_error_branch_early_return_free_not_exported() {
+        // int f(void *p, int err) { if (err) { free(p); return -1; } return 0; }
+        // B1 exits with TS_FREED + OP_RETURN; B2 exits without TS_FREED + OP_RETURN.
+        // Exit-block MUST-free intersection must yield param_typestate_out[0] == 0.
+        let insts = [
+            // B0 (0..1)
+            MapleInst {
+                op: OP_SOURCE,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: param_tag_bit(0),
+            },
+            // B1 (1..4): free(p); return -1;
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_SET,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: TS_FREED,
+            },
+            MapleInst {
+                op: OP_KILL,
+                aux: 0,
+                dst: 1,
+                src1: 0,
+                src2: 0,
+                imm: pack_const_int(-1) as u64,
+            },
+            MapleInst {
+                op: OP_RETURN,
+                aux: 0,
+                dst: 0,
+                src1: 1,
+                src2: 0,
+                imm: 0,
+            },
+            // B2 (4..6): return 0;
+            MapleInst {
+                op: OP_KILL,
+                aux: 0,
+                dst: 1,
+                src1: 0,
+                src2: 0,
+                imm: pack_const_int(0) as u64,
+            },
+            MapleInst {
+                op: OP_RETURN,
+                aux: 0,
+                dst: 0,
+                src1: 1,
+                src2: 0,
+                imm: 0,
+            },
+        ];
+        let blocks = [
+            MapleBlock {
+                inst_start: 0,
+                inst_len: 1,
+                succ_true: 1,
+                succ_false: 2,
+            },
+            MapleBlock {
+                inst_start: 1,
+                inst_len: 3,
+                succ_true: MAPLE_NO_BLOCK,
+                succ_false: MAPLE_NO_BLOCK,
+            },
+            MapleBlock {
+                inst_start: 4,
+                inst_len: 2,
+                succ_true: MAPLE_NO_BLOCK,
+                succ_false: MAPLE_NO_BLOCK,
+            },
+        ];
+
+        let mut scratch = SolverScratch::new();
+        let mut summary = MapleFuncSummary {
+            num_params: 1,
+            ..MapleFuncSummary::default()
+        };
+        solve_cfg_summary_only(&blocks, &insts, 2, &[], 0, &mut scratch, Some(&mut summary))
+            .expect("error-branch early return ok");
+        assert_eq!(
+            summary.param_typestate_out[0], 0,
+            "error-path-only free must NOT be exported as MUST-free"
+        );
+
+        let oracle = oracle_solve_cfg(
+            &blocks,
+            &insts,
+            2,
+            &[],
+            &[],
+            0,
+            256,
+            1024,
+            MapleFuncSummary {
+                num_params: 1,
+                ..MapleFuncSummary::default()
+            },
+            true,
+        );
+        assert_eq!(oracle.rc, MAPLE_OK);
+        assert_eq!(summary, oracle.out_summary);
+    }
+
+    #[test]
+    fn test_exit_summary_null_guard_free_wrapper_exports_ts_freed() {
+        // void my_free(void *p) { if (!p) return; free(p); }
+        // B1 is a trivial void null-guard early return (empty OR sole TS_OP_CLEAR) and is skipped;
+        // B2 frees p unconditionally -> param_typestate_out[0] == TS_FREED.
+        let insts = [
+            // B0 (0..1)
+            MapleInst {
+                op: OP_SOURCE,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: param_tag_bit(0),
+            },
+            // B1 (1..2): optional TS_OP_CLEAR(TS_MAYBE_NULL)
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_CLEAR,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: TS_MAYBE_NULL,
+            },
+            // B2 (2..3): free(p)
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_SET,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: TS_FREED,
+            },
+        ];
+
+        for b1_len in [0u32, 1u32] {
+            let blocks = [
+                MapleBlock {
+                    inst_start: 0,
+                    inst_len: 1,
+                    succ_true: 1,
+                    succ_false: 2,
+                },
+                MapleBlock {
+                    inst_start: 1,
+                    inst_len: b1_len,
+                    succ_true: MAPLE_NO_BLOCK,
+                    succ_false: MAPLE_NO_BLOCK,
+                },
+                MapleBlock {
+                    inst_start: 2,
+                    inst_len: 1,
+                    succ_true: MAPLE_NO_BLOCK,
+                    succ_false: MAPLE_NO_BLOCK,
+                },
+            ];
+
+            let mut scratch = SolverScratch::new();
+            let mut summary = MapleFuncSummary {
+                num_params: 1,
+                ..MapleFuncSummary::default()
+            };
+            solve_cfg_summary_only(&blocks, &insts, 1, &[], 0, &mut scratch, Some(&mut summary))
+                .expect("null-guard free wrapper ok");
+            assert_eq!(
+                summary.param_typestate_out[0], TS_FREED,
+                "null-guard wrapper (b1_len={b1_len}) must export TS_FREED"
+            );
+
+            let oracle = oracle_solve_cfg(
+                &blocks,
+                &insts,
+                1,
+                &[],
+                &[],
+                0,
+                256,
+                1024,
+                MapleFuncSummary {
+                    num_params: 1,
+                    ..MapleFuncSummary::default()
+                },
+                true,
+            );
+            assert_eq!(oracle.rc, MAPLE_OK);
+            assert_eq!(summary, oracle.out_summary);
+        }
+    }
+
+    #[test]
+    fn test_pass_by_value_maybe_null_does_not_leak_to_param_typestate_out() {
+        // Calling strchr(p->field, ' ') or reassigning a param-derived local sets
+        // TS_MAYBE_NULL / TS_ALLOCATED / TS_PTR_OFFSET on a slot carrying param_tag_bit(0).
+        // Pass-by-value soundness requires that ONLY TS_FREED ever enters param_typestate_out.
+        let mut callee = MapleFuncSummary::default();
+        callee.param_typestate_out[0] = TS_MAYBE_NULL | TS_PTR_OFFSET;
+        let summaries = [callee];
+
+        let insts = [
+            MapleInst {
+                op: OP_SOURCE,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: param_tag_bit(0),
+            },
+            MapleInst {
+                op: OP_COPY,
+                aux: 0,
+                dst: 1,
+                src1: 0,
+                src2: 0,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_SET,
+                dst: 1,
+                src1: 0,
+                src2: 0,
+                imm: TS_MAYBE_NULL | TS_ALLOCATED | TS_PTR_OFFSET,
+            },
+            MapleInst {
+                op: OP_SOURCE,
+                aux: 0,
+                dst: 2,
+                src1: 0,
+                src2: 0,
+                imm: param_tag_bit(1),
+            },
+            MapleInst {
+                op: OP_ARG,
+                aux: 0,
+                dst: 0,
+                src1: 2,
+                src2: 0,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_CALL_SUMMARY,
+                aux: 0,
+                dst: u16::MAX,
+                src1: u16::MAX,
+                src2: 0,
+                imm: 0,
+            },
+        ];
+        let blocks = [MapleBlock {
+            inst_start: 0,
+            inst_len: insts.len() as u32,
+            succ_true: MAPLE_NO_BLOCK,
+            succ_false: MAPLE_NO_BLOCK,
+        }];
+
+        let mut scratch = SolverScratch::new();
+        let mut summary = MapleFuncSummary {
+            num_params: 2,
+            ..MapleFuncSummary::default()
+        };
+        solve_cfg_summary_only(
+            &blocks,
+            &insts,
+            3,
+            &summaries,
+            0,
+            &mut scratch,
+            Some(&mut summary),
+        )
+        .expect("pass-by-value isolation ok");
+
+        for p in 0..MAPLE_MAX_PARAMS {
+            assert_eq!(
+                summary.param_typestate_out[p], 0,
+                "param {p} must NOT leak non-TS_FREED typestate bits"
+            );
+        }
+
+        let oracle = oracle_solve_cfg(
+            &blocks,
+            &insts,
+            3,
+            &summaries,
+            &[],
+            0,
+            256,
+            1024,
+            MapleFuncSummary {
+                num_params: 2,
+                ..MapleFuncSummary::default()
+            },
+            true,
+        );
+        assert_eq!(oracle.rc, MAPLE_OK);
+        assert_eq!(summary, oracle.out_summary);
     }
 }

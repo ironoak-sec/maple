@@ -878,7 +878,14 @@ fn check_call_ret_usage_and_null_check(
     let mut null_checked = false;
 
     let start_idx = (cs.inst_idx as usize).saturating_add(1);
-    for inst in caller_fn.insts.get(start_idx..).unwrap_or(&[]) {
+    for (offset, inst) in caller_fn
+        .insts
+        .get(start_idx..)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
+        let abs_idx = start_idx + offset;
         match inst.op {
             OP_COPY => {
                 if tracked_vars.contains(&inst.src1) {
@@ -893,8 +900,18 @@ fn check_call_ret_usage_and_null_check(
                     && (inst.imm & TS_MAYBE_NULL) != 0
                     && tracked_vars.contains(&inst.dst)
                 {
+                    let is_deref_post_clear = abs_idx > 0
+                        && caller_fn.insts.get(abs_idx - 1).is_some_and(|prev| {
+                            prev.op == OP_TYPESTATE
+                                && prev.aux == maple_abi::TS_OP_CHECK
+                                && prev.dst == 22
+                                && prev.src1 == inst.dst
+                                && (prev.imm & TS_MAYBE_NULL) != 0
+                        });
                     ret_used = true;
-                    null_checked = true;
+                    if !is_deref_post_clear {
+                        null_checked = true;
+                    }
                 } else if tracked_vars.contains(&inst.src1) {
                     ret_used = true;
                 }

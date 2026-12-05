@@ -1207,6 +1207,18 @@ fn analyze_function_pass3(
             *sec_suppressed += 1;
             continue;
         }
+        // Pass-Through Wrapper Theorem: for uncalled library functions with NO explicit attacker
+        // source (`!has_explicit_source && !is_typestate_hit`), suppress bare pass-through
+        // framework primitives (`executemany(query, args)`, `fetchInternal(input, init)`,
+        // `unserialize($v)`, `console.error(msg)`) while preserving both erasure-shape library
+        // APIs and genuine whole-payload handlers (`restoreCart`, `parseFeed`, `fetchWebhook`).
+        if !has_explicit_source
+            && !is_typestate_hit
+            && is_param_only_pass_through_wrapper(ctx, gid, func, &hit, src)
+        {
+            *sec_suppressed += 1;
+            continue;
+        }
         hit_inst_indices.insert(hit.inst_idx);
         let Some(rule) = rule_by_id(hit.rule_id) else {
             continue;
@@ -1888,6 +1900,72 @@ fn embedded_lang_for_rule(rule_id: u32, host_lang: &str) -> Option<EmbeddedLang>
         },
         _ => None,
     }
+}
+
+fn is_param_only_pass_through_wrapper(
+    ctx: &Pass3Context<'_>,
+    gid: usize,
+    func: &LoweredFunction,
+    hit: &maple_abi::MapleHit,
+    src: &str,
+) -> bool {
+    let is_call_hit = func
+        .insts
+        .get(hit.inst_idx as usize)
+        .is_some_and(|i| i.op == OP_CALL_SUMMARY);
+
+    // 1. Grammar-mixing & output-formatting sinks (`SQLi`, `XSS`, `HeaderI`, `LogI`):
+    //    An uncalled library function with no explicit attacker source that forwards a bare
+    //    parameter with zero code/data erasure shape (`Const + Hole`) is a driver/renderer/logger
+    //    primitive wrapper rather than a vulnerability.
+    if matches!(hit.rule_id, 1 | 3 | 12 | 14) {
+        let constructs_shape = if is_call_hit {
+            matches!(hit.rule_id, 1 | 3)
+                && func
+                    .call_sites
+                    .iter()
+                    .find(|c| c.inst_idx == hit.inst_idx)
+                    .is_some_and(|cs| {
+                        !cs.resolved_targets.is_empty()
+                            && !eval_call_boundary_sinks(ctx.ws_funcs, gid as u32, cs).is_empty()
+                    })
+        } else {
+            eval_symbolic_string(ctx.ws_funcs, gid as u32, hit.var_id as u16, hit.inst_idx)
+                .is_some()
+        };
+        return !constructs_shape;
+    }
+
+    // 2. Whole-payload sinks (`Path`, `SSRF`, `XXE`, `Deser`, `CodeI`, `SSTI`, `CmdI`):
+    //    Whole-payload attacks do not require string concatenation; suppress only direct
+    //    structural self-delegates (`!is_call_hit`) whose own identifier tokens overlap the
+    //    direct primitive sink's callee tokens (e.g. `fetchInternal` <-> `fetch`,
+    //    `unserialize` <-> `unserialize`) with no erasure shape.
+    if is_call_hit
+        || eval_symbolic_string(ctx.ws_funcs, gid as u32, hit.var_id as u16, hit.inst_idx).is_some()
+    {
+        return false;
+    }
+    let fn_tokens = split_ident(&func.name);
+    if fn_tokens.is_empty() {
+        return false;
+    }
+    let sink_text = func
+        .inst_spans
+        .get(hit.inst_idx as usize)
+        .and_then(|&(s, e)| src.get(s as usize..e as usize))
+        .unwrap_or("");
+    let sink_callee = sink_text
+        .split('(')
+        .next()
+        .unwrap_or("")
+        .rsplit(['.', ':', '>', ' '])
+        .next()
+        .unwrap_or("");
+    let sink_tokens = split_ident(sink_callee);
+    fn_tokens
+        .iter()
+        .any(|t| t.len() >= 3 && sink_tokens.iter().any(|st| st == t))
 }
 
 fn is_non_execution_log_or_format_call(method_name: &str) -> bool {

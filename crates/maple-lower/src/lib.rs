@@ -44,10 +44,10 @@ mod tests {
         BIT_HTTP_PARAM, HAZ_CMDI, HAZ_DESER, HAZ_LDAPI, HAZ_PATH, HAZ_SQLI, HAZ_SSRF,
         HAZ_TRUSTBOUND, HAZ_XPATHI, HAZ_XSS, MAPLE_NO_BLOCK, MapleCharSet128, OP_BRANCH_CONST,
         OP_CALL_SUMMARY, OP_CHARSET_GUARD, OP_CHARSET_INTERSECT, OP_CONST_BINOP, OP_COPY,
-        OP_GUARD_SANITIZE, OP_KILL, OP_LOAD_KEY, OP_MERGE, OP_RETURN, OP_SANITIZE, OP_SINK,
-        OP_SOURCE, OP_STORE_FIELD_SUMMARY, OP_STORE_KEY, OP_TYPESTATE, TS_COOKIE_NO_SECURE,
-        TS_DESER_SAFE, TS_MAYBE_NULL, TS_OP_CHECK, TS_OP_CLEAR, TS_OP_SET, TS_XML_UNSAFE, fnv1a_56,
-        pack_const_int, pack_const_str, param_tag_bit,
+        OP_GUARD_SANITIZE, OP_KILL, OP_LOAD_KEY, OP_MERGE, OP_NOP, OP_RETURN, OP_SANITIZE, OP_SINK,
+        OP_SOURCE, OP_STORE_FIELD_SUMMARY, OP_STORE_KEY, OP_TYPESTATE, PARAM_TAG_MASK,
+        TS_COOKIE_NO_SECURE, TS_DESER_SAFE, TS_FREED, TS_MAYBE_NULL, TS_OP_CHECK, TS_OP_CLEAR,
+        TS_OP_SET, TS_XML_UNSAFE, fnv1a_56, pack_const_int, pack_const_str, param_tag_bit,
     };
 
     use super::*;
@@ -8881,5 +8881,308 @@ def list_accounts(org):
             Some(MapleCharSet128::after_html_escape())
         );
         assert_eq!(charset_for_builtin_sanitizer("util.escapestring"), None);
+    }
+
+    #[test]
+    fn c_condition_embedded_assignment_clears_uninit_and_guards_null() {
+        let src = r#"
+void walk_clients(listIter li) {
+    listNode *ln;
+    while ((ln = listNext(&li)) != NULL) {
+        use(ln);
+    }
+}
+"#;
+        let lf = parse_and_lower(0, "walk.c", "c", src);
+        let func = lf
+            .functions
+            .iter()
+            .find(|f| f.name == "walk_clients")
+            .expect("walk_clients lowered");
+
+        let uninit_findings: Vec<_> = lf
+            .direct_findings
+            .iter()
+            .filter(|f| f.rule_id == 38)
+            .collect();
+        assert!(
+            uninit_findings.is_empty(),
+            "condition-embedded assignment must clear uninit tracking on `ln`; got {uninit_findings:?}"
+        );
+
+        let clear_null = func
+            .insts
+            .iter()
+            .any(|i| i.op == OP_TYPESTATE && i.aux == TS_OP_CLEAR && (i.imm & TS_MAYBE_NULL) != 0);
+        assert!(
+            clear_null,
+            "while ((ln = listNext(&li)) != NULL) must guard `ln != NULL` in loop body; insts = {:?}",
+            func.insts
+        );
+    }
+
+    #[test]
+    fn c_deref_emits_dereferenceable_null_clear() {
+        let src = r#"
+int sum_fields(Node *p) {
+    int x = p->a;
+    int y = p->b;
+    int z = p->c;
+    return x + y + z;
+}
+"#;
+        let lf = parse_and_lower(0, "deref.c", "c", src);
+        let func = lf
+            .functions
+            .iter()
+            .find(|f| f.name == "sum_fields")
+            .expect("sum_fields lowered");
+        let p_var = func.param_vars[0];
+
+        let first_check_idx = func
+            .insts
+            .iter()
+            .position(|i| {
+                i.op == OP_TYPESTATE
+                    && i.aux == TS_OP_CHECK
+                    && i.dst == 22
+                    && i.src1 == p_var
+                    && (i.imm & TS_MAYBE_NULL) != 0
+            })
+            .expect("first TS_MAYBE_NULL check on p");
+        let next_inst = func
+            .insts
+            .get(first_check_idx + 1)
+            .expect("instruction after first null check");
+        assert_eq!(
+            next_inst.op, OP_TYPESTATE,
+            "expected OP_TYPESTATE(TS_OP_CLEAR) immediately after first null check; insts = {:?}",
+            func.insts
+        );
+        assert_eq!(next_inst.aux, TS_OP_CLEAR);
+        assert_eq!(next_inst.dst, p_var);
+        assert_eq!(next_inst.imm, TS_MAYBE_NULL);
+    }
+
+    #[test]
+    fn c_subobject_field_free_strips_param_tag_before_ts_freed() {
+        let src = r#"
+void reset(User *u) {
+    char *p = u->pass;
+    free(p);
+}
+"#;
+        let lf = parse_and_lower(0, "reset.c", "c", src);
+        let func = lf
+            .functions
+            .iter()
+            .find(|f| f.name == "reset")
+            .expect("reset lowered");
+        let u_var = func.param_vars[0];
+
+        // `u` must still be seeded with `param_tag_bit(0)` and never have its param tag stripped
+        assert!(
+            func.insts
+                .iter()
+                .any(|i| i.op == OP_SOURCE && i.dst == u_var && (i.imm & param_tag_bit(0)) != 0),
+            "expected parameter `u` seeded with param_tag_bit(0)"
+        );
+        assert!(
+            !func.insts.iter().any(|i| {
+                i.op == OP_SANITIZE && i.dst == u_var && (i.imm & PARAM_TAG_MASK) != 0
+            }),
+            "parameter `u` itself must keep param_tag_bit(0)"
+        );
+
+        let set_freed_idx = func
+            .insts
+            .iter()
+            .position(|i| i.op == OP_TYPESTATE && i.aux == TS_OP_SET && (i.imm & TS_FREED) != 0)
+            .expect("TS_OP_SET(TS_FREED) on p");
+        let p_var = func.insts[set_freed_idx].dst;
+        assert_ne!(p_var, u_var, "freed var must be loaded field `p`, not `u`");
+
+        let strip_idx = func.insts[..set_freed_idx]
+            .iter()
+            .rposition(|i| {
+                i.op == OP_SANITIZE
+                    && i.dst == p_var
+                    && i.src1 == p_var
+                    && i.imm == PARAM_TAG_MASK
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected OP_SANITIZE(PARAM_TAG_MASK) on loaded field `p` before TS_OP_SET(TS_FREED); insts = {:?}",
+                    func.insts
+                )
+            });
+        assert!(strip_idx < set_freed_idx);
+    }
+
+    #[test]
+    fn linker_prefers_concrete_definition_over_forward_prototype() {
+        // Case 1: Same-file forward prototype followed by concrete definition
+        let same_file_src = r#"
+void helper(int x);
+
+void caller(int a) {
+    helper(a);
+}
+
+void helper(int x) {
+    int y = x + 1;
+}
+"#;
+        // Case 2: Cross-file `.h` bodiless declaration (`has_body == false`) + `.c` concrete definition
+        let hdr_src = r#"
+void moduleCreateContext(void *ctx) {}
+"#;
+        let impl_src = r#"
+void moduleCreateContext(void *ctx) {
+    int ok = 1;
+}
+"#;
+        let user_src = r#"
+#include "mod.h"
+void dispatch(void *ctx) {
+    moduleCreateContext(ctx);
+}
+"#;
+        let mut files = vec![
+            parse_and_lower(0, "same.c", "c", same_file_src),
+            parse_and_lower(1, "include/mod.h", "c", hdr_src),
+            parse_and_lower(2, "src/mod.c", "c", impl_src),
+            parse_and_lower(3, "src/caller.c", "c", user_src),
+        ];
+        // Also insert an explicit bodiless prototype of `helper` ahead of the concrete definition
+        // in `files[0]` to verify same-file definition-over-declaration precedence in `linker.rs`.
+        let mut helper_proto = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "helper" && f.has_body)
+            .expect("concrete helper definition")
+            .clone();
+        helper_proto.has_body = false;
+        files[0].functions.insert(0, helper_proto);
+        assert!(
+            files[1]
+                .functions
+                .iter()
+                .any(|f| f.name == "moduleCreateContext" && !f.has_body),
+            "expected bodiless declaration in mod.h"
+        );
+        // Attach a synthetic speculative sink to `dispatch`'s call site to verify neutralization.
+        let dispatch_fn = files[3]
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "dispatch")
+            .expect("dispatch lowered");
+        let spec_idx = dispatch_fn.insts.len() as u32;
+        dispatch_fn.insts.push(maple_abi::MapleInst {
+            op: OP_SINK,
+            aux: 0,
+            dst: 10,
+            src1: dispatch_fn.param_vars[0],
+            src2: 0,
+            imm: HAZ_CMDI,
+        });
+        dispatch_fn.inst_spans.push((0, 0));
+        let dispatch_cs = dispatch_fn
+            .call_sites
+            .iter_mut()
+            .find(|c| c.method_name == "moduleCreateContext")
+            .expect("moduleCreateContext call site");
+        dispatch_cs.speculative_sink_insts.push(spec_idx);
+
+        let _linked = link_workspace(&mut files);
+
+        // Verify same-file resolution picks the concrete `has_body == true` definition of `helper`
+        let helper_def_gid = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "helper" && f.has_body)
+            .expect("concrete helper definition")
+            .func_id;
+        let caller_fn = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "caller")
+            .expect("caller lowered");
+        let helper_cs = caller_fn
+            .call_sites
+            .iter()
+            .find(|c| c.method_name == "helper")
+            .expect("helper call site");
+        assert_eq!(
+            helper_cs.resolved_targets,
+            vec![helper_def_gid],
+            "same-file call must resolve to concrete definition, not forward prototype"
+        );
+
+        // Verify cross-file `.h` prototype + `.c` body resolves to `.c` concrete definition
+        let mod_def_gid = files[2]
+            .functions
+            .iter()
+            .find(|f| f.name == "moduleCreateContext" && f.has_body)
+            .expect("concrete moduleCreateContext definition")
+            .func_id;
+        let dispatch_fn = files[3]
+            .functions
+            .iter()
+            .find(|f| f.name == "dispatch")
+            .expect("dispatch lowered");
+        let mod_cs = dispatch_fn
+            .call_sites
+            .iter()
+            .find(|c| c.method_name == "moduleCreateContext")
+            .expect("moduleCreateContext call site");
+        assert_eq!(
+            mod_cs.resolved_targets,
+            vec![mod_def_gid],
+            "cross-file call must resolve to concrete .c definition over .h prototype"
+        );
+        assert_eq!(
+            dispatch_fn.insts[spec_idx as usize].op, OP_NOP,
+            "speculative sink on resolved concrete call must be neutralized to OP_NOP"
+        );
+    }
+
+    #[test]
+    fn higher_order_map_propagates_sanitizer_and_charset() {
+        let src = r#"
+def format_html(fmt, args):
+    args_safe = map(conditional_escape, args)
+    return mark_safe(fmt.format(*args_safe))
+"#;
+        let lf = parse_and_lower(0, "html_fmt.py", "python", src);
+        let func = lf
+            .functions
+            .iter()
+            .find(|f| f.name == "format_html")
+            .expect("format_html lowered");
+
+        let san_inst = func
+            .insts
+            .iter()
+            .find(|i| i.op == OP_SANITIZE && (i.imm & HAZ_XSS) != 0)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected OP_SANITIZE(HAZ_XSS) for map(conditional_escape, args); insts = {:?}",
+                    func.insts
+                )
+            });
+
+        let expected_cs = MapleCharSet128::after_html_escape();
+        let cs_inst = func.insts.iter().find(|i| {
+            i.op == OP_CHARSET_INTERSECT
+                && i.src1 == san_inst.dst
+                && func.charset_masks.get(i.imm as usize) == Some(&expected_cs)
+        });
+        assert!(
+            cs_inst.is_some(),
+            "expected OP_CHARSET_INTERSECT(after_html_escape()) chained from OP_SANITIZE; insts = {:?}, masks = {:?}",
+            func.insts,
+            func.charset_masks
+        );
     }
 }

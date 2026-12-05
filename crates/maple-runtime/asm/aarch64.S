@@ -1544,32 +1544,8 @@ ENTRY(maple_solve_cfg):
     /* Record origin if unset */
     ldr w0, [x27, x14, lsl #2]
     cmn w0, #1
-    b.ne .Lcall_ts_summary
+    b.ne .Lcall_ts_next
     str w4, [x27, x14, lsl #2]
-
-.Lcall_ts_summary:
-    ldr w0, [x29, #F_FINAL_PASS]
-    cbz w0, .Lcall_ts_next
-    ldr x0, [x19, #CTX_OUT_SUMMARY]
-    cbz x0, .Lcall_ts_next
-    and x15, x15, #0x000ffff000000000 /* ts_out & ALL_TYPESTATE_BITS */
-    cbz x15, .Lcall_ts_next
-    lsr x16, x17, #56               /* caller ptags = out[arg_var].taint >> 56 */
-    cbz x16, .Lcall_ts_next
-    add x0, x0, #320                /* &out_summary.param_typestate_out[0] */
-    mov x1, #0                      /* cp = 0 */
-.Lcall_ts_cp_loop:
-    mov x5, #1
-    lsl x5, x5, x1
-    tst x16, x5
-    b.eq .Lcall_ts_cp_next
-    ldr x6, [x0, x1, lsl #3]
-    orr x6, x6, x15
-    str x6, [x0, x1, lsl #3]
-.Lcall_ts_cp_next:
-    add x1, x1, #1
-    cmp x1, #8
-    b.lo .Lcall_ts_cp_loop
 
 .Lcall_ts_next:
     add x13, x13, #1
@@ -1831,31 +1807,8 @@ ENTRY(maple_solve_cfg):
     str x10, [x9, #0]
     ldr w11, [x27, x2, lsl #2]
     cmn w11, #1
-    b.ne .Lts_set_summary
+    b.ne .Lcfg_inst_next
     str w4, [x27, x2, lsl #2]
-.Lts_set_summary:
-    ldr w11, [x29, #F_FINAL_PASS]
-    cbz w11, .Lcfg_inst_next
-    ldr x11, [x19, #CTX_OUT_SUMMARY]
-    cbz x11, .Lcfg_inst_next
-    and x12, x7, #0x000ffff000000000 /* imm & ALL_TYPESTATE_BITS */
-    cbz x12, .Lcfg_inst_next
-    lsr x13, x10, #56                /* ptags = out[dst].taint >> 56 */
-    cbz x13, .Lcfg_inst_next
-    add x11, x11, #320               /* &out_summary.param_typestate_out[0] */
-    mov x14, #0                      /* p = 0 */
-.Lts_set_sum_loop:
-    mov x15, #1
-    lsl x15, x15, x14
-    tst x13, x15
-    b.eq .Lts_set_sum_next
-    ldr x16, [x11, x14, lsl #3]
-    orr x16, x16, x12
-    str x16, [x11, x14, lsl #3]
-.Lts_set_sum_next:
-    add x14, x14, #1
-    cmp x14, #8
-    b.lo .Lts_set_sum_loop
     b .Lcfg_inst_next
 
 .Lts_clear:
@@ -2042,7 +1995,7 @@ ENTRY(maple_solve_cfg):
 
 .Lcfg_pass_end:
     ldr w0, [x29, #F_FINAL_PASS]
-    cbnz w0, .Lcfg_ok
+    cbnz w0, .Lcfg_exit_summary
 
     ldr x1, [x29, #F_ITERS_RUN]
     add x1, x1, #1
@@ -2060,21 +2013,120 @@ ENTRY(maple_solve_cfg):
     str wzr, [x29, #F_BLOCK_IDX]
     b .Lcfg_block_loop
 
-/* --- Helper: propagate out_b -> in_states[succ (w0)] with NEON 32B fast skip --- */
+/* --- Exit-block MUST-Free summary post-pass (pass-by-value soundness) --- */
+.Lcfg_exit_summary:
+    ldr x0, [x19, #CTX_OUT_SUMMARY]
+    cbz x0, .Lcfg_ok
+
+    movz x1, #0x0200, lsl #32       /* x1 = TS_FREED (1 << 41) */
+    mov w2, #0                      /* w2 = saw_freed_mask (u8) */
+    mov w3, #0                      /* w3 = saw_nonfreed_mask (u8) */
+    ldr x4, [x29, #F_BLOCK_STRIDE]  /* x4 = num_vars * 32 */
+    mov x5, #0                      /* x5 = b (0..num_blocks) */
+
+.Lex_block_loop:
+    cmp x5, x20
+    b.hs .Lex_write_summary
+
+    ldrb w6, [x28, x5]              /* block_reach[b] */
+    cbz w6, .Lex_next_block
+
+    add x7, x23, x5, lsl #4         /* &blocks[b] */
+    ldr w8, [x7, #8]                /* succ_true */
+    cmn w8, #1
+    b.ne .Lex_next_block
+    ldr w8, [x7, #12]               /* succ_false */
+    cmn w8, #1
+    b.ne .Lex_next_block
+
+    /* Reachable exit block b: scan out_states[b][0..num_vars] for TS_FREED */
+    mul x8, x5, x4
+    add x8, x26, x8                 /* ptr = &out_states[b * num_vars] */
+    mov x9, x21                     /* v_rem = num_vars */
+    mov w10, #0                     /* w10 = block_freed_mask */
+.Lex_var_loop:
+    ldr x11, [x8, #0]               /* out[b][v].taint */
+    tst x11, x1                     /* (t & TS_FREED) != 0? */
+    b.eq .Lex_var_next
+    lsr x11, x11, #56               /* (t >> PARAM_TAG_SHIFT) as u8 */
+    orr w10, w10, w11
+.Lex_var_next:
+    add x8, x8, #32
+    subs x9, x9, #1
+    b.ne .Lex_var_loop
+
+    /* Skip trivial void null-guard early returns:
+     * block_freed_mask == 0 && b > 0 &&
+     * (inst_len == 0 || (inst_len == 1 && (op == OP_NOP || (op == OP_TYPESTATE && aux == TS_OP_CLEAR)))) */
+    cbnz w10, .Lex_record_block
+    cbz x5, .Lex_record_block
+    ldr w11, [x7, #4]               /* inst_len */
+    cbz w11, .Lex_next_block
+    cmp w11, #1
+    b.ne .Lex_record_block
+    ldr w12, [x7, #0]               /* inst_start (zero-extended) */
+    add x12, x24, x12, lsl #4       /* &insts[inst_start] */
+    ldrb w13, [x12, #0]             /* op */
+    cbz w13, .Lex_next_block        /* OP_NOP (0) */
+    cmp w13, #19                    /* OP_TYPESTATE (19) */
+    b.ne .Lex_record_block
+    ldrb w13, [x12, #1]             /* aux */
+    cmp w13, #1                     /* TS_OP_CLEAR (1) */
+    b.eq .Lex_next_block
+
+.Lex_record_block:
+    orr w2, w2, w10                 /* saw_freed_mask |= block_freed_mask */
+    mvn w11, w10
+    and w11, w11, #0xFF
+    orr w3, w3, w11                 /* saw_nonfreed_mask |= !block_freed_mask */
+
+.Lex_next_block:
+    add x5, x5, #1
+    b .Lex_block_loop
+
+.Lex_write_summary:
+    bic w2, w2, w3                  /* must_freed_mask = saw_freed_mask & !saw_nonfreed_mask */
+    add x6, x0, #320                /* &out_summary.param_typestate_out[0] */
+    mov x7, #0                      /* p = 0..8 */
+.Lex_write_loop:
+    mov w8, #1
+    lsl w8, w8, w7
+    tst w2, w8
+    csel x9, x1, xzr, ne            /* (must_freed_mask & (1 << p)) != 0 ? TS_FREED : 0 */
+    str x9, [x6, x7, lsl #3]
+    add x7, x7, #1
+    cmp x7, #8
+    b.lo .Lex_write_loop
+    b .Lcfg_ok
+
+/* --- Helper: propagate out_b -> in_states[succ (w0)] with Dual-Lattice Join ---
+ * First reachable predecessor (block_reach[succ] == 0): verbatim 32B NEON copy.
+ * Subsequent predecessors (block_reach[succ] != 0): MAY (OR) on !TS_FREED,
+ * MUST (AND) on TS_FREED (1 << 41), with NEON 32B identical-slot fast skip. */
 .Lcfg_propagate_succ:
     mov w0, w0                      /* zero-extend succ */
-    ldrb w3, [x28, x0]
-    cbnz w3, .Lprop_join
-    mov w3, #1
-    strb w3, [x28, x0]
-    str w3, [x29, #F_CHANGED]
-
-.Lprop_join:
     ldr x4, [x29, #F_BLOCK_STRIDE]
     mul x5, x0, x4
     add x6, x25, x5                 /* dst = &in_states[succ * num_vars] */
     ldr x7, [x29, #F_CUR_OUT_B]     /* src = out_b */
     mov x8, x21                     /* v_rem = num_vars */
+
+    ldrb w3, [x28, x0]
+    cbnz w3, .Lprop_join
+
+    /* First reachable predecessor: set reach=1, changed=1, verbatim 32B copy */
+    mov w3, #1
+    strb w3, [x28, x0]
+    str w3, [x29, #F_CHANGED]
+.Lprop_first_copy:
+    ldp q0, q1, [x7], #32
+    stp q0, q1, [x6], #32
+    subs x8, x8, #1
+    b.ne .Lprop_first_copy
+    ret
+
+.Lprop_join:
+    movz x3, #0x0200, lsl #32       /* TS_FREED = 1 << 41 */
     movz x14, #0x0300, lsl #48      /* CONST_TOP_VAL */
     mov w15, #0                     /* local changed */
 
@@ -2088,9 +2140,12 @@ ENTRY(maple_solve_cfg):
     fmov x9, d4
     cbz x9, .Lprop_next             /* identical 256-bit slot -> skip! */
 
-    ldp x9, x10, [x6]               /* in_taint, in_val */
-    ldp x11, x12, [x7]              /* out_taint, out_val */
-    orr x13, x9, x11                /* new_taint */
+    ldp x9, x10, [x6]               /* in_taint (old), in_val */
+    ldp x11, x12, [x7]              /* out_taint (pred), out_val */
+    orr x13, x9, x11                /* old | pred */
+    eor x0, x9, x11                 /* old ^ pred */
+    and x0, x0, x3                  /* (old ^ pred) & TS_FREED */
+    eor x13, x13, x0                /* MAY(OR) on !TS_FREED, MUST(AND) on TS_FREED */
 
     /* new_val lattice join */
     cbz x10, .Lprop_use_out

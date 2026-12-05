@@ -934,6 +934,10 @@ struct FnBuilder<'s> {
     c_ptr_return_vars: HashSet<u16>,
     /// Uninitialized local C/C++ scalar/pointer variables (for CWE-457).
     c_uninit_vars: HashSet<u16>,
+    /// C/C++ variables produced by sub-object field/subscript reads (`OP_LOAD_KEY` from `p->f`, `s.f`, `a[i]`).
+    /// Freeing one of these strips `PARAM_TAG_MASK` before `TS_OP_SET(TS_FREED)` so freeing a struct member
+    /// catches intra-procedural UAF/double-free without poisoning the enclosing struct parameter's summary.
+    loaded_field_vars: HashSet<u16>,
     /// Locally written property keys `(obj_var, key)` so local `setProperty` shadows `.properties` files.
     written_prop_keys: HashSet<(u16, String)>,
     /// Property objects that received at least one local `setProperty`/`set` call.
@@ -1055,6 +1059,7 @@ impl<'s> FnBuilder<'s> {
             c_unsigned_vars: HashSet::new(),
             c_ptr_return_vars: HashSet::new(),
             c_uninit_vars: HashSet::new(),
+            loaded_field_vars: HashSet::new(),
             written_prop_keys: HashSet::new(),
             written_prop_objs: HashSet::new(),
             var_dynamic_callee: HashMap::new(),
@@ -1625,6 +1630,11 @@ impl<'s> FnBuilder<'s> {
         if self.heap_alloc_vars.contains(&src) {
             self.heap_alloc_vars.insert(dst);
         }
+        if self.loaded_field_vars.contains(&src) {
+            self.loaded_field_vars.insert(dst);
+        } else {
+            self.loaded_field_vars.remove(&dst);
+        }
     }
 
     fn emit_merge_metadata(&mut self, dst: u16, lhs: u16, rhs: u16) {
@@ -2032,6 +2042,20 @@ fn emit_c_deref_checks(fb: &mut FnBuilder<'_>, ptr_var: u16, check_null: bool, s
             },
             span,
         );
+        // LLVM `dereferenceable` post-condition: after the first unguarded dereference, either
+        // execution trapped on NULL (already reported above) or `ptr_var` is proven non-null
+        // for subsequent dereferences along this path.
+        fb.emit(
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_CLEAR,
+                dst: ptr_var,
+                src1: 0,
+                src2: 0,
+                imm: TS_MAYBE_NULL,
+            },
+            span,
+        );
     }
     fb.emit(
         MapleInst {
@@ -2077,6 +2101,23 @@ fn emit_c_free(fb: &mut FnBuilder<'_>, ptr_var: u16, span: (u32, u32)) {
         },
         span,
     );
+    // Sub-object free isolation: when freeing a pointer loaded from a struct field or array
+    // slot (`p = u->field; free(p);`), strip `PARAM_TAG_MASK` BEFORE setting `TS_FREED` so
+    // intra-procedural UAF/double-free on `p` still fires while NEVER poisoning `u`'s
+    // inter-procedural `param_typestate_out`!
+    if fb.loaded_field_vars.contains(&ptr_var) {
+        fb.emit(
+            MapleInst {
+                op: OP_SANITIZE,
+                aux: 0,
+                dst: ptr_var,
+                src1: ptr_var,
+                src2: 0,
+                imm: maple_abi::PARAM_TAG_MASK,
+            },
+            span,
+        );
+    }
     fb.emit(
         MapleInst {
             op: OP_TYPESTATE,
@@ -2261,6 +2302,7 @@ fn try_register_c_stack_array(
     fb.stack_array_vars.insert(arr_var);
     fb.maybe_null_vars.remove(&arr_var);
     fb.c_uninit_vars.remove(&arr_var);
+    fb.loaded_field_vars.remove(&arr_var);
     fb.emit(
         MapleInst {
             op: OP_TYPESTATE,
@@ -2538,6 +2580,7 @@ fn apply_c_addr_of_arg_clears(fb: &mut FnBuilder<'_>, arg_texts: &[String], span
             if let Some(&x_var) = fb.var_ids.get(&norm) {
                 fb.c_uninit_vars.remove(&x_var);
                 fb.maybe_null_vars.remove(&x_var);
+                fb.loaded_field_vars.remove(&x_var);
                 fb.emit(
                     MapleInst {
                         op: OP_TYPESTATE,
@@ -3765,7 +3808,17 @@ fn extract_function_parts<'t, 'g>(
         }
         "c" | "cpp" => {
             let decl = find_first(node, |n| n.kind() == "function_declarator").unwrap_or(node);
-            let name_node = find_first(decl, |n| n.kind() == "identifier")?;
+            let name_node = find_first(decl, |n| n.kind() == "declarator_name")
+                .and_then(|dn| {
+                    find_first(dn, |n| {
+                        matches!(n.kind(), "identifier" | "ordinary_identifier")
+                    })
+                })
+                .or_else(|| {
+                    find_first(decl, |n| {
+                        matches!(n.kind(), "identifier" | "ordinary_identifier")
+                    })
+                })?;
             let name = node_text(name_node).trim().to_string();
             let mut params = Vec::new();
             if let Some(plist) = find_first(decl, |n| n.kind() == "parameter_list") {
@@ -5894,7 +5947,9 @@ fn lower_loop(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
 
     fb.switch_to(hdr_blk);
     let mut while_let_bindings: Vec<(String, u16)> = Vec::new();
+    let mut loop_guards: Vec<GuardSpec> = Vec::new();
     if let Some(c) = cond_node {
+        let mut extract_guards = false;
         let cond_var =
             if fb.language == "bash" && find_first(c, |n| n.kind() == "simple_command").is_some() {
                 // Lower Bash `while IFS= read -r line; do ... done` condition command(s) directly!
@@ -5915,8 +5970,16 @@ fn lower_loop(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
                 }
                 fb.emit_unknown_clean(span)
             } else {
-                lower_expr(fb, c, depth + 1)
+                extract_guards = true;
+                let prev_cond = fb.in_condition;
+                fb.in_condition = true;
+                let v = lower_expr(fb, c, depth + 1);
+                fb.in_condition = prev_cond;
+                v
             };
+        if extract_guards {
+            loop_guards = extract_guard_sanitizers(fb, c);
+        }
         fb.emit(
             MapleInst {
                 op: OP_BRANCH_CONST,
@@ -5947,6 +6010,11 @@ fn lower_loop(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
     fb.break_targets.push(exit_blk);
     fb.continue_targets.push(hdr_blk);
     fb.switch_to(body_blk);
+    for g in &loop_guards {
+        if g.on_true {
+            emit_guard_spec(fb, g, span);
+        }
+    }
     // Propagate iterable taint into loop variables (`for item in iterable`, `while let Some(x) = e`)!
     if let Some(iv) = iter_var {
         for tgt_name in &foreach_targets {
@@ -8124,7 +8192,7 @@ fn lower_assign_pair(
     rhs: NodeRef<'_, '_>,
     span: (u32, u32),
     depth: u32,
-) {
+) -> u16 {
     // Strip leading `=` if Python wrapped `= expr` inside rhs
     let rhs_expr = if node_text(rhs).trim().starts_with('=') && rhs.children().count() >= 2 {
         rhs.children()
@@ -8206,6 +8274,7 @@ fn lower_assign_pair(
                     fb.var_const_str.insert(obj_var, String::new());
                     fb.var_str_flags.remove(&obj_var);
                     fb.var_source_mask.remove(&obj_var);
+                    fb.loaded_field_vars.remove(&obj_var);
                 }
                 fb.emit(
                     MapleInst {
@@ -8231,10 +8300,10 @@ fn lower_assign_pair(
                     span,
                 );
             }
-            return;
+            return rhs_var;
         }
         emit_store_key_node(fb, obj_var, key_node, rhs_var, span, depth + 1);
-        return;
+        return rhs_var;
     }
 
     // 1b. C/C++ pointer dereference assignment LHS: `*p = val` -> null & UAF checks!
@@ -8292,7 +8361,7 @@ fn lower_assign_pair(
             },
             span,
         );
-        return;
+        return rhs_var;
     }
 
     // 2. Field assignment: `obj.field = x` / `p->field = x` / `self.field = x` -> `OP_STORE_KEY`
@@ -8423,7 +8492,7 @@ fn lower_assign_pair(
                 fb.record_var_type(&format!("self.{field_name}"), &ty);
             }
         }
-        return;
+        return rhs_var;
     }
 
     // 2b. Go multi-target assignment / short-var decl (`_, ok := allowed[x]`, `v, ok := m[k]`,
@@ -8465,7 +8534,7 @@ fn lower_assign_pair(
                     fb.var_err_validator.insert(dst1, ev);
                 }
             }
-            return;
+            return rhs_var;
         }
     }
 
@@ -8475,7 +8544,7 @@ fn lower_assign_pair(
         None => (lhs_text, None),
     };
     if var_name.is_empty() {
-        return;
+        return rhs_var;
     }
     let dst = fb.get_or_alloc_var(var_name);
     // Any assignment initializes the variable (CWE-457)
@@ -8528,7 +8597,7 @@ fn lower_assign_pair(
         fb.var_sanitize_mask.insert(dst, prev | ALL_INJECTION_HAZ);
         fb.var_const_str.remove(&dst);
         fb.var_str_flags.remove(&dst);
-        return;
+        return dst;
     }
     if matches!(op, "+=" | ".=") {
         if is_c_or_cpp(fb.language)
@@ -8740,6 +8809,7 @@ fn lower_assign_pair(
             }
         }
     }
+    dst
 }
 
 fn lower_container_target(fb: &mut FnBuilder<'_>, obj_node: NodeRef<'_, '_>, depth: u32) -> u16 {
@@ -9101,6 +9171,34 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
         return res;
     }
 
+    // 0-assign. Condition-embedded & value-producing assignment expressions:
+    // C/C++/JS/Java/PHP `((ln = listNext(&li)) != NULL)`, `((p = malloc(n)) != NULL)`,
+    // and Python walrus `(x := expr)`.
+    if matches!(
+        kind,
+        "assignment_expression"
+            | "statement_assignment_expression"
+            | "parenthesized_assignment_expression"
+            | "assigned_operand"
+            | "s_assign"
+            | "named_expression"
+            | "stmt_named_expr"
+    ) {
+        let kids: Vec<_> = node
+            .children()
+            .filter(|c| !node_text(*c).trim().is_empty())
+            .collect();
+        if kids.len() == 3 {
+            let op_text = node_text(kids[1]).trim();
+            if op_text == ":="
+                || (op_text.ends_with('=')
+                    && !matches!(op_text, "==" | "===" | "!=" | "!==" | "<=" | ">="))
+            {
+                return lower_assign_pair(fb, kids[0], op_text, kids[2], span, depth);
+            }
+        }
+    }
+
     // 0a. Rust value-returning `if_expression` and `match_expression` / `bare_match_expression`
     if kind == "if_expression" || (fb.language == "rust" && kind == "if_statement") {
         return lower_if_expr(fb, node, span, depth);
@@ -9441,6 +9539,7 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
                     span,
                 );
             }
+            fb.loaded_field_vars.insert(dst);
             if let Some(&p) = fb.var_param_origin.get(&obj_var) {
                 fb.var_param_origin.insert(dst, p);
             }
@@ -9632,6 +9731,9 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
             },
             span,
         );
+        if is_c_or_cpp(fb.language) {
+            fb.loaded_field_vars.insert(dst);
+        }
         // Class-field provenance: when a peer method reads `this.field` / `self.field` that was
         // populated from a constructor/setter param or source, seed `dst` so taint flows cleanly!
         if matches!(obj_text.as_str(), "self" | "this" | "$this")
@@ -12410,6 +12512,7 @@ fn lower_call_expr(
                     },
                     span,
                 );
+                fb.loaded_field_vars.insert(pointee);
                 emit_c_free(fb, pointee, span);
             } else {
                 emit_c_free(fb, p_var, span);
@@ -13898,6 +14001,21 @@ fn lower_call_expr(
         return san_var;
     }
 
+    // 4-ho. Higher-order sanitizer mapping (`map(conditional_escape, args)`, `items.map(escapeHtml)`)
+    if let Some(mapped_san) = try_lower_higher_order_map_sanitizer(
+        fb,
+        &callee_lower,
+        &method_lower,
+        receiver_opt.is_some(),
+        resolved_recv_var,
+        recv_str,
+        &arg_vars,
+        &arg_texts,
+        span,
+    ) {
+        return mapped_san;
+    }
+
     // 4b. Substring-removal & Regex-strip sanitizers (`x.replace("'", "")`, `re.sub(r"[^a-z0-9]", "", x)`)
     if let Some(cs_var) = try_lower_charset_strip_call(
         fb,
@@ -14845,6 +14963,12 @@ fn lower_call_expr(
         })
     });
 
+    let is_c_freeing_call = is_c_or_cpp(fb.language)
+        && (fb.file_ctx.c_freeing_fns.contains(&method_name)
+            || method_lower.contains("free")
+            || method_lower.contains("destroy")
+            || method_lower.contains("delete")
+            || method_lower.contains("release"));
     let mut arg_param_map = [MAPLE_ARG_NONE; MAPLE_MAX_PARAMS];
     let mut arg_sanitize_mask = 0u64;
     let capped_args = arg_vars.len().min(MAPLE_MAX_PARAMS);
@@ -14875,6 +14999,23 @@ fn lower_call_expr(
         } else {
             av
         };
+        let is_subobject_free_arg = is_c_freeing_call && fb.loaded_field_vars.contains(&av);
+        if is_subobject_free_arg {
+            // Sub-object free isolation for custom freeing callees (`sdsfree(pass)`, `zfree(u->buf)`):
+            // strip `PARAM_TAG_MASK` before passing to the freeing callee so intra-procedural UAF on
+            // `pass` still fires without poisoning the enclosing struct parameter `u`'s summary!
+            fb.emit(
+                MapleInst {
+                    op: OP_SANITIZE,
+                    aux: 0,
+                    dst: arg_slot,
+                    src1: arg_slot,
+                    src2: 0,
+                    imm: maple_abi::PARAM_TAG_MASK,
+                },
+                span,
+            );
+        }
         fb.emit(
             MapleInst {
                 op: OP_ARG,
@@ -14886,7 +15027,7 @@ fn lower_call_expr(
             },
             span,
         );
-        if let Some(&p) = fb.var_param_origin.get(&av) {
+        if !is_subobject_free_arg && let Some(&p) = fb.var_param_origin.get(&av) {
             arg_param_map[idx] = p;
         }
         if let Some(&sm) = fb.var_sanitize_mask.get(&av) {
@@ -16772,6 +16913,23 @@ fn resolve_guarded_target(
             expr = kids[1];
             continue;
         }
+        // Unwrap condition-embedded assignment expressions (`(ln = listNext(&li))`,
+        // `(p = malloc(n))`, Python walrus `(x := expr)`) to their assigned LHS target!
+        if matches!(
+            expr.kind(),
+            "assignment_expression"
+                | "statement_assignment_expression"
+                | "parenthesized_assignment_expression"
+                | "assigned_operand"
+                | "s_assign"
+                | "named_expression"
+                | "stmt_named_expr"
+        ) && kids.len() == 3
+            && matches!(node_text(kids[1]).trim(), "=" | ":=")
+        {
+            expr = kids[0];
+            continue;
+        }
         // Unwrap fallback expressions (`parsed.hostname or ''`, `host ?? ""`, `host || ""`)
         if kids.len() == 3
             && matches!(node_text(kids[1]).trim(), "or" | "??" | "||")
@@ -17099,6 +17257,27 @@ fn extract_guard_sanitizers_rec(
             }
             return;
         }
+    }
+
+    // 0a. Condition-embedded assignment expression (`while ((ln = listNext(&li)))`,
+    //     `if ((p = malloc(n)))`, Python `if (m := re.match(...)):`):
+    //     extract guards from BOTH the assigned LHS variable (null/truthiness check)
+    //     and the RHS expression (predicate/regex/allowlist check).
+    if matches!(
+        cond.kind(),
+        "assignment_expression"
+            | "statement_assignment_expression"
+            | "parenthesized_assignment_expression"
+            | "assigned_operand"
+            | "s_assign"
+            | "named_expression"
+            | "stmt_named_expr"
+    ) && kids.len() == 3
+        && matches!(node_text(kids[1]).trim(), "=" | ":=")
+    {
+        extract_guard_sanitizers_rec(fb, kids[0], negated, guards, depth + 1);
+        extract_guard_sanitizers_rec(fb, kids[2], negated, guards, depth + 1);
+        return;
     }
 
     // 0b. Simple identifier: truthiness null-check (`if x:` / `if not x: return`) AND
@@ -20321,6 +20500,9 @@ fn lower_flat_expr(
             },
             span,
         );
+        if is_c_or_cpp(fb.language) {
+            fb.loaded_field_vars.insert(dst);
+        }
         if dot_idx == 1
             && matches!(node_text(slice[0]).trim(), "self" | "this")
             && !fb.is_constructor
@@ -22360,6 +22542,19 @@ fn lower_flat_call(
             return dst;
         }
         return san_var;
+    }
+    if let Some(mapped_san) = try_lower_higher_order_map_sanitizer(
+        fb,
+        &callee_lower,
+        &method_lower,
+        recv_str.is_some() || recv_expr_var.is_some(),
+        resolved_recv_var,
+        recv_str,
+        &arg_vars,
+        &arg_texts,
+        span,
+    ) {
+        return mapped_san;
     }
     // Substring-removal & chained HTML escape (`s.replace("<", "&lt;")`, `s.gsub(...)`)
     if let Some(cs_var) = try_lower_charset_strip_call(
@@ -25635,6 +25830,141 @@ fn dispatch_higher_order_callbacks(
     }
 
     ret_var
+}
+
+/// Models higher-order sanitizer mapping calls:
+/// - Free-function `map(sanitizer_fn, iter, ...)` / `array_map(sanitizer_fn, iter)` (2+ args)
+/// - Method `iter.map(sanitizer_fn)` (1+ args across JS/TS/Ruby/Kotlin/Rust)
+///
+/// When `sanitizer_fn` is a known builtin sanitizer in `catalog` and/or `charset`, emits
+/// `OP_SANITIZE` and/or `OP_CHARSET_INTERSECT` from `iter` into the mapped result.
+#[allow(clippy::too_many_arguments)]
+fn try_lower_higher_order_map_sanitizer(
+    fb: &mut FnBuilder<'_>,
+    callee_lower: &str,
+    method_lower: &str,
+    has_receiver: bool,
+    resolved_recv_var: Option<u16>,
+    recv_str: Option<&str>,
+    arg_vars: &[u16],
+    arg_texts: &[String],
+    span: (u32, u32),
+) -> Option<u16> {
+    let (fn_raw_text, iter_vars): (&str, Vec<u16>) = if !has_receiver
+        && matches!(callee_lower, "map" | "array_map")
+        && arg_vars.len() >= 2
+        && !arg_texts.is_empty()
+    {
+        (arg_texts[0].trim(), arg_vars[1..].to_vec())
+    } else if has_receiver && method_lower == "map" && !arg_vars.is_empty() && !arg_texts.is_empty()
+    {
+        let rv = resolved_recv_var.or_else(|| recv_str.map(|r| fb.get_or_alloc_var(r)))?;
+        (arg_texts[0].trim(), vec![rv])
+    } else {
+        return None;
+    };
+
+    let fn_unquoted = if is_quoted_string_literal_text(fn_raw_text) {
+        unquote_string(fn_raw_text)
+    } else {
+        fn_raw_text.to_string()
+    };
+    let fn_clean = fn_unquoted
+        .trim()
+        .trim_start_matches('&')
+        .trim_start_matches("::")
+        .trim();
+    if fn_clean.is_empty()
+        || fn_clean.contains(|c: char| {
+            c.is_whitespace() || matches!(c, '(' | ')' | '{' | '}' | '=' | '>' | ',')
+        })
+    {
+        return None;
+    }
+
+    let (_, fn_method) = split_callee(fn_clean);
+    let fn_lower = fn_clean.to_ascii_lowercase();
+    let clear_opt = catalog::classify_sanitizer(fb.language, fn_clean, &fn_method, &[]);
+    let cs_opt = charset::charset_for_builtin_sanitizer(&fn_lower);
+    if clear_opt.is_none() && cs_opt.is_none() {
+        return None;
+    }
+
+    let mut input_var = iter_vars[0];
+    for &extra in &iter_vars[1..] {
+        let merged = fb.alloc_tmp();
+        fb.emit(
+            MapleInst {
+                op: OP_MERGE,
+                aux: 0,
+                dst: merged,
+                src1: input_var,
+                src2: extra,
+                imm: 0,
+            },
+            span,
+        );
+        fb.emit_merge_metadata(merged, input_var, extra);
+        input_var = merged;
+    }
+
+    let prev = fb.var_sanitize_mask.get(&input_var).copied().unwrap_or(0);
+    let pre_encode = fb
+        .encoded_vars
+        .get(&input_var)
+        .copied()
+        .unwrap_or(input_var);
+
+    let mut cur_var = input_var;
+    if let Some(clear_mask) = clear_opt {
+        let san_var = fb.alloc_tmp();
+        fb.emit(
+            MapleInst {
+                op: OP_SANITIZE,
+                aux: 0,
+                dst: san_var,
+                src1: cur_var,
+                src2: 0,
+                imm: clear_mask,
+            },
+            span,
+        );
+        if let Some(&p) = fb.var_param_origin.get(&cur_var) {
+            fb.var_param_origin.insert(san_var, p);
+        }
+        fb.var_sanitize_mask.insert(san_var, prev | clear_mask);
+        if clear_mask != ALL_INJECTION_HAZ {
+            fb.encoded_vars.insert(san_var, pre_encode);
+        }
+        cur_var = san_var;
+    }
+
+    if let Some(cs) = cs_opt {
+        let mask_idx = fb.intern_charset_mask(cs);
+        let dst = fb.alloc_tmp();
+        fb.emit(
+            MapleInst {
+                op: OP_CHARSET_INTERSECT,
+                aux: 0,
+                dst,
+                src1: cur_var,
+                src2: 0,
+                imm: mask_idx,
+            },
+            span,
+        );
+        if let Some(&p) = fb.var_param_origin.get(&cur_var) {
+            fb.var_param_origin.insert(dst, p);
+        }
+        fb.var_sanitize_mask
+            .insert(dst, prev | clear_opt.unwrap_or(0));
+        if clear_opt != Some(ALL_INJECTION_HAZ) {
+            fb.encoded_vars.insert(dst, pre_encode);
+        }
+        cur_var = dst;
+    }
+
+    Some(cur_var)
 }
 
 /// Splits a printf/Go/Rust/Python format string into ordered `StrPart::Const` chunks and

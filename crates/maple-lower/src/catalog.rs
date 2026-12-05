@@ -1764,6 +1764,7 @@ pub fn classify_sanitizer(
             | "escapehtml4"
             | "htmlspecialchars"
             | "htmlentities"
+            | "conditional_escape"
     ) || ((method == "escape" || method_lower == "escapestring") && raw_lower.contains("html"))
     {
         return Some(HAZ_XSS);
