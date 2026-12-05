@@ -13,8 +13,9 @@
 //!    - Pass 1 (bottom-up over Tarjan SCC `topo_order`): `maple_runtime::solve_cfg` summary extraction
 //!    - Pass 2: `maple_runtime::compose_summaries` transitive Kleene bit-matrix closure
 //!    - Pass 3: `maple_runtime::solve_cfg` final hit collection with reusable `SolverScratch`
-//! 5. Secondary Ironoak assembly AST sink verification (`maple_verify::secondary::{verify_sql_sink, verify_html_sink, verify_bash_sink}`)
-//!    for false-positive suppression and HTML escape-bypass detection.
+//! 5. Demand-driven symbolic string evaluation (`maple_lower::value_graph`) + Ironoak Differential AST
+//!    prover (`maple_verify::{prove_differential_ast, detect_and_prove_embedded_shape}`) for
+//!    false-positive suppression, wrong-slot sanitizer bypass detection, and zero-catalog sink discovery.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -43,10 +44,10 @@ use maple_runtime::{
     solve_cfg_with_masks,
 };
 use maple_verify::{
-    DifferentialVerdict, EmbeddedLang, HoleConstraint, IacFinding, SinkVerdict, all_iac_rules,
+    DifferentialVerdict, EmbeddedLang, HoleConstraint, IacFinding, all_iac_rules,
     all_polyglot_static_rules, analyze_iac_file, analyze_polyglot_static_file,
     default_required_charset_for_rule, detect_and_prove_embedded_shape, format_witness_chars,
-    prove_differential_ast, verify_bash_sink, verify_html_sink, verify_sql_sink,
+    prove_differential_ast,
 };
 
 use crate::ioq::evaluate_ioq_rules;
@@ -1306,63 +1307,33 @@ fn analyze_function_pass3(
             }
         }
 
-        // Secondary Ironoak AST + CharSet128 grammar-slot exploitability fallback for partial
-        // fragments or single-slot templates.
-        if !diff_decided {
-            if let Some(tpl) = func
-                .sink_templates
-                .iter()
-                .find(|t| t.inst_idx == hit.inst_idx)
-            {
-                let verdict = match tpl.secondary_lang {
-                    "sql" => verify_sql_sink(&tpl.template),
-                    "bash" => verify_bash_sink(&tpl.template),
-                    "html" => verify_html_sink(&tpl.template, false),
-                    _ => SinkVerdict::Unknown,
-                };
-                match verdict {
-                    SinkVerdict::Safe { .. } => {
-                        *sec_suppressed += 1;
-                        suppressed = true;
-                    }
-                    SinkVerdict::Injectable {
-                        context,
-                        required_charset,
-                        ..
-                    } => {
-                        let witness = hit_charset.intersect(required_charset);
-                        if !is_typestate_hit
-                            && !hit_charset.is_empty()
-                            && !required_charset.is_empty()
-                            && witness.is_empty()
-                        {
-                            // Attacker cannot supply ANY metacharacter required by this AST slot.
-                            *sec_suppressed += 1;
-                            suppressed = true;
-                        } else {
-                            *sec_verified += 1;
-                            let detail = if !witness.is_empty() {
-                                format!(
-                                    "{context}; witness chars {}",
-                                    format_witness_chars(witness)
-                                )
-                            } else {
-                                context
-                            };
-                            verified_ctx = Some((tpl.secondary_lang, detail));
-                        }
-                    }
-                    SinkVerdict::Unknown => {}
-                }
-            } else if !is_typestate_hit
-                && !hit_charset.is_empty()
-                && let Some(req_cs) = default_required_charset_for_rule(hit.rule_id)
-                && hit_charset.intersect(req_cs).is_empty()
-            {
-                // CharSet128 proves no required metacharacter for this sink class can arrive.
-                *sec_suppressed += 1;
-                suppressed = true;
-            }
+        // On-demand quoted-slot breakout check for XPathI (rule 9): when every `__MAPLE_H{i}__`
+        // hole in the reconstructed XPath expression sits strictly inside `'...'` or `"..."` and
+        // `hit_charset` excludes the enclosing quote character, prove safety and suppress.
+        if !diff_decided
+            && hit.rule_id == 9
+            && !is_typestate_hit
+            && !hit_charset.is_empty()
+            && let Some(sym) =
+                eval_symbolic_string(ctx.ws_funcs, gid as u32, hit.var_id as u16, hit.inst_idx)
+            && let Some(req_cs) = xpath_quoted_slot_breakout_charset(&sym.template)
+            && hit_charset.intersect(req_cs).is_empty()
+        {
+            *sec_suppressed += 1;
+            suppressed = true;
+            diff_decided = true;
+        }
+
+        // CharSet128 grammar-slot fallback when differential AST proof was inconclusive or N/A.
+        if !diff_decided
+            && !is_typestate_hit
+            && !hit_charset.is_empty()
+            && let Some(req_cs) = default_required_charset_for_rule(hit.rule_id)
+            && hit_charset.intersect(req_cs).is_empty()
+        {
+            // CharSet128 proves no required metacharacter for this sink class can arrive.
+            *sec_suppressed += 1;
+            suppressed = true;
         }
 
         if suppressed {
@@ -1617,126 +1588,6 @@ fn analyze_function_pass3(
                 DifferentialVerdict::Inconclusive => {}
             }
         }
-    }
-
-    // Secondary HTML escape-bypass fallback for single-slot templates when `eval_symbolic_string`
-    // returned `None` or `Inconclusive`.
-    for tpl in &func.sink_templates {
-        if tpl.secondary_lang != "html" || hit_inst_indices.contains(&tpl.inst_idx) {
-            continue;
-        }
-        let SinkVerdict::Injectable {
-            context,
-            bypasses_html_escape: true,
-            required_charset,
-        } = verify_html_sink(&tpl.template, true)
-        else {
-            continue;
-        };
-
-        let Some(blk_idx) = block_containing_inst(&func.blocks, tpl.inst_idx) else {
-            continue;
-        };
-        if scratch.block_reach().get(blk_idx).copied().unwrap_or(0) == 0 {
-            continue;
-        }
-        let Some(inst) = func_insts.get(tpl.inst_idx as usize) else {
-            continue;
-        };
-        if inst.op != OP_SINK {
-            continue;
-        }
-        let src_var = inst.src1 as usize;
-        let num_vars = func.num_vars as usize;
-        let state_idx = blk_idx * num_vars + src_var;
-        let reached_slot = scratch
-            .out_states()
-            .get(state_idx)
-            .copied()
-            .unwrap_or_default();
-        if (reached_slot.taint & ALL_SOURCE_BITS) == 0 {
-            continue;
-        }
-        // If CharSet128 survived (e.g. via OP_CHARSET_INTERSECT) and has zero overlap
-        // with the grammar slot's required metacharacters, suppress as proven safe!
-        if !reached_slot.charset.is_empty()
-            && !required_charset.is_empty()
-            && reached_slot.charset.intersect(required_charset).is_empty()
-        {
-            *sec_suppressed += 1;
-            continue;
-        }
-
-        *sec_verified += 1;
-        let rule = rule_by_id(tpl.rule_id).or_else(|| rule_by_id(3));
-        let Some(rule) = rule else {
-            continue;
-        };
-
-        let (sink_start, sink_end) = func
-            .inst_spans
-            .get(tpl.inst_idx as usize)
-            .copied()
-            .unwrap_or((tpl.start_byte, tpl.end_byte));
-        let sink_loc = resolve_span(path, line_offsets, sink_start, sink_end);
-        let snippet = extract_snippet(src, line_offsets, sink_loc.start_line);
-
-        let mut trace = Vec::new();
-        let orig = scratch
-            .origins()
-            .get(src_var)
-            .copied()
-            .unwrap_or(MAPLE_NO_ORIGIN);
-        if orig != MAPLE_NO_ORIGIN
-            && orig != tpl.inst_idx
-            && let Some(&(orig_s, orig_e)) = func.inst_spans.get(orig as usize)
-        {
-            let orig_loc = resolve_span(path, line_offsets, orig_s, orig_e);
-            let orig_snip = extract_snippet(src, line_offsets, orig_loc.start_line);
-            trace.push(TaintStepRecord {
-                location: orig_loc,
-                message: format!(
-                    "Untrusted input enters `{}` ({})",
-                    func.name,
-                    describe_source_bits(reached_slot.taint)
-                ),
-                snippet: if orig_snip.is_empty() {
-                    None
-                } else {
-                    Some(orig_snip)
-                },
-            });
-        }
-        trace.push(TaintStepRecord {
-            location: sink_loc.clone(),
-            message: format!(
-                "HTML-escaped input lands in unsafe context ({context}) where HTML entity escaping does not prevent XSS"
-            ),
-            snippet: if snippet.is_empty() {
-                None
-            } else {
-                Some(snippet.clone())
-            },
-        });
-
-        emitted_spans.insert((rule.rule_id, sink_start));
-        out_findings.push(Finding {
-            rule_id: rule.id.to_string(),
-            rule_name: rule.name.to_string(),
-            cwe: rule.cwe.to_string(),
-            severity: Severity::from_sast_str(rule.severity),
-            confidence: Confidence::High,
-            pack: RulePack::Sast,
-            language: lang_name,
-            location: sink_loc,
-            message: format!(
-                "{}: HTML entity escaping is insufficient in `{}` [verified via Ironoak HTML AST: {}]",
-                rule.name, func.name, context
-            ),
-            remediation: sast_remediation(rule.rule_id).to_string(),
-            snippet,
-            trace,
-        });
     }
 
     // Primitive #1: Demand-driven zero-catalog differential AST proof for tainted escaping
@@ -2275,12 +2126,47 @@ fn solve_cfg_with_growth(
     Err(MAPLE_ERR_HIT_CAP)
 }
 
-fn block_containing_inst(blocks: &[MapleBlock], inst_idx: u32) -> Option<usize> {
-    blocks.iter().position(|b| {
-        let start = b.inst_start;
-        let end = start.saturating_add(b.inst_len);
-        inst_idx >= start && inst_idx < end
-    })
+/// Returns the required breakout quote character set when every `__MAPLE_H{d}__` hole in an
+/// XPath template sits strictly inside single (`'...'`) or double (`"..."`) quotes.
+/// Returns `None` if any hole is unquoted or no hole is present.
+fn xpath_quoted_slot_breakout_charset(template: &str) -> Option<MapleCharSet128> {
+    let bytes = template.as_bytes();
+    let prefix = b"__MAPLE_H";
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut found_any = false;
+    let mut required = MapleCharSet128::EMPTY;
+
+    while i < bytes.len() {
+        if i + prefix.len() + 3 <= bytes.len()
+            && &bytes[i..i + prefix.len()] == prefix
+            && bytes[i + prefix.len()].is_ascii_digit()
+            && bytes[i + prefix.len() + 1] == b'_'
+            && bytes[i + prefix.len() + 2] == b'_'
+        {
+            found_any = true;
+            match in_quote {
+                Some(b'\'') => required = required.with_byte(b'\''),
+                Some(b'"') => required = required.with_byte(b'"'),
+                _ => return None,
+            }
+            i += prefix.len() + 3;
+            continue;
+        }
+        let b = bytes[i];
+        match in_quote {
+            None if b == b'\'' || b == b'"' => in_quote = Some(b),
+            Some(q) if b == q => in_quote = None,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if found_any && !required.is_empty() {
+        Some(required)
+    } else {
+        None
+    }
 }
 
 fn append_callee_trace_step(

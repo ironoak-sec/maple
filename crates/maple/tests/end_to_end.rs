@@ -1797,3 +1797,145 @@ def eval_slots(request):
         route_hits
     );
 }
+
+#[test]
+fn primitive1_zero_shadow_xpath_bash_and_extern_bridges() {
+    let scanner = Scanner::new(ScanConfig::default());
+
+    // 1. On-demand XPathI (rule 9) + CodeI (rule 10) quoted-slot breakout verification via pure IR
+    let py_src = r#"
+from lxml import etree
+
+@app.get("/xpath-safe")
+def xpath_safe(request):
+    user = request.args.get("u")
+    if "'" in user:
+        return
+    q = f"//account[@name='{user}']"
+    tree = etree.fromstring("<root/>")
+    tree.xpath(q)
+
+@app.get("/xpath-vuln")
+def xpath_vuln(request):
+    user = request.args.get("u")
+    if "'" in user:
+        return
+    q = f"//account[@id={user}]"
+    tree = etree.fromstring("<root/>")
+    tree.xpath(q)
+
+@app.get("/eval-safe")
+def eval_safe(request):
+    user = request.args.get("u")
+    if "'" in user or "\\" in user or "\n" in user or "\r" in user:
+        return
+    eval(f"lookup('{user}')")
+
+@app.get("/eval-newline-breakout")
+def eval_newline_breakout(request):
+    user = request.args.get("u")
+    if "'" in user or "\\" in user:
+        return
+    eval(f"lookup('{user}')")
+"#;
+    let rep_py = scanner
+        .scan_in_memory(&[("guards.py".to_string(), "python", py_src.into())])
+        .expect("scan guards.py");
+    assert!(
+        !rep_py
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/xpathi" && f.location.start_line <= 12),
+        "single-quoted XPath with `'` blocked must be suppressed via on-demand IR; got {:?}",
+        rep_py.findings
+    );
+    assert!(
+        rep_py
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/xpathi" && f.location.start_line >= 18),
+        "unquoted XPath with only `'` blocked must still fire; got {:?}",
+        rep_py.findings
+    );
+    assert!(
+        !rep_py
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/code-injection" && f.location.start_line <= 28),
+        "single-quoted eval with `'`, `\\`, `\\n`, `\\r` blocked must be proven AST-invariant; got {:?}",
+        rep_py.findings
+    );
+    assert!(
+        rep_py.findings.iter().any(|f| {
+            f.rule_id == "maple/code-injection"
+                && f.location.start_line >= 30
+                && f.message.contains("Ironoak PYTHON AST")
+        }),
+        "single-quoted eval missing newline exclusion must still be flagged by differential Python AST prover; got {:?}",
+        rep_py.findings
+    );
+
+    // 2. Bash `printf -v` + double-quoted interpolation emit pure IR concat for differential proof
+    let sh_src = r#"#!/usr/bin/env bash
+uid="$1"
+printf -v q "SELECT * FROM items WHERE id = '%s'" "$uid"
+sqlite3 app.db "$q"
+"#;
+    let rep_sh = scanner
+        .scan_in_memory(&[("query.sh".to_string(), "bash", sh_src.into())])
+        .expect("scan query.sh");
+    assert!(
+        rep_sh
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli" && f.message.contains("Ironoak SQL AST")),
+        "Bash printf -v must be verified via Ironoak SQL AST from pure IR; got {:?}",
+        rep_sh.findings
+    );
+
+    // 3. Bodiless TS `declare function` HTML shape + Rust `extern "C"` SQL shape via zero-catalog proof
+    let ts_src = r#"
+declare function mountFragment(markup: string): void;
+
+export function renderCard(req: any, res: any) {
+    const bio = req.query.bio;
+    const html = "<div class='card'>" + bio + "</div>";
+    mountFragment(html);
+}
+"#;
+    let rep_ts = scanner
+        .scan_in_memory(&[("card.ts".to_string(), "typescript", ts_src.into())])
+        .expect("scan card.ts");
+    assert!(
+        rep_ts
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/xss" && f.message.contains("Ironoak HTML AST")),
+        "bodiless TS declare function must fire XSS via differential HTML AST proof; got {:?}",
+        rep_ts.findings
+    );
+
+    let rs_src = r#"
+extern "C" {
+    fn raw_sql_bridge(q: *const u8);
+}
+
+#[actix_web::get("/lookup")]
+pub fn lookup(name: String) {
+    let sql = format!("SELECT * FROM records WHERE name = '{}'", name);
+    let ptr = sql.as_ptr();
+    raw_sql_bridge(ptr);
+}
+"#;
+    let rep_rs = scanner
+        .scan_in_memory(&[("bridge.rs".to_string(), "rust", rs_src.into())])
+        .expect("scan bridge.rs");
+    assert!(
+        rep_rs
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli" && f.message.contains("Ironoak SQL AST")),
+        "bodiless Rust extern \"C\" must fire SQLi via differential SQL AST proof; got {:?}",
+        rep_rs.findings
+    );
+}

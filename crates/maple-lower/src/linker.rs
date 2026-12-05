@@ -199,7 +199,6 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
             let caller_gid = func.func_id;
             let caller_class = func.class_name.as_deref();
 
-            let mut nop_sink_insts: HashSet<u32> = HashSet::new();
             let mut resolved_cs_targets: Vec<Option<u32>> = vec![None; func.call_sites.len()];
             for cs_idx in 0..func.call_sites.len() {
                 let factory_ret_types: &[String] = func.call_sites[cs_idx]
@@ -238,7 +237,6 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                             sinst.src1 = 0;
                             sinst.src2 = 0;
                             sinst.imm = 0;
-                            nop_sink_insts.insert(sink_idx);
                         }
                     }
                     let arg_param_map = func.call_sites[cs_idx].arg_param_map;
@@ -261,10 +259,6 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                     func.call_sites[cs_idx].resolved_targets.clear();
                     unresolved_calls += 1;
                 }
-            }
-            if !nop_sink_insts.is_empty() {
-                func.sink_templates
-                    .retain(|t| !nop_sink_insts.contains(&t.inst_idx));
             }
         }
     }

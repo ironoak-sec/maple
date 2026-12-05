@@ -18,7 +18,7 @@ pub use charset::{
 pub use linker::{LinkedWorkspace, link_workspace};
 pub use lower::{
     DirectFinding, FieldFlow, FileImport, LoweredFile, LoweredFunction, PendingCallSite,
-    SinkTemplate, TAINT_SENTINEL, TypeHierarchy, lower_file, lower_file_with_properties,
+    TypeHierarchy, lower_file, lower_file_with_properties,
 };
 pub use mnet::{
     CallFeatureInput, ConfigSecretFeatures, GraphContextFeatures, InferredApiRole,
@@ -62,6 +62,60 @@ mod tests {
         let mut parser = Parser::new(lang);
         let tree = parser.parse(src).expect("ironoak parse succeeded");
         lower_file(file_id, path, lang_name, &tree)
+    }
+
+    fn eval_sink_templates_for(lf: &LoweredFile, fn_name: &str, rule_id: u32) -> Vec<String> {
+        let mut files = vec![lf.clone()];
+        let _ = link_workspace(&mut files);
+        let ws = WorkspaceFuncs::new(&files);
+        let func = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == fn_name)
+            .expect("function found");
+        func.insts
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.op == OP_SINK && i.dst as u32 == rule_id)
+            .filter_map(|(idx, i)| {
+                eval_symbolic_string(&ws, func.func_id, i.src1, idx as u32).map(|s| s.template)
+            })
+            .collect()
+    }
+
+    fn eval_linked_sink_templates(
+        files: &[LoweredFile],
+        func: &LoweredFunction,
+        rule_id: u32,
+    ) -> Vec<String> {
+        let ws = WorkspaceFuncs::new(files);
+        func.insts
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.op == OP_SINK && i.dst as u32 == rule_id)
+            .filter_map(|(idx, i)| {
+                eval_symbolic_string(&ws, func.func_id, i.src1, idx as u32).map(|s| s.template)
+            })
+            .collect()
+    }
+
+    fn eval_call_arg_templates(
+        files: &[LoweredFile],
+        func: &LoweredFunction,
+        callee_substr: &str,
+    ) -> Vec<String> {
+        let ws = WorkspaceFuncs::new(files);
+        let mut out = Vec::new();
+        for cs in &func.call_sites {
+            if cs.callee_raw.contains(callee_substr) || cs.method_name.contains(callee_substr) {
+                for &av in &cs.arg_vars {
+                    if let Some(sym) = eval_symbolic_string(&ws, func.func_id, av, cs.inst_idx) {
+                        out.push(sym.template);
+                    }
+                }
+            }
+        }
+        out
     }
 
     #[test]
@@ -308,14 +362,13 @@ def get_user(uid):
             sqli_sinks
         );
 
-        assert_eq!(func.sink_templates.len(), 1);
-        let tpl = &func.sink_templates[0];
-        assert_eq!(tpl.secondary_lang, "sql");
+        let tpls = eval_sink_templates_for(&lf, "get_user", 1);
+        assert_eq!(tpls.len(), 1);
         assert!(
-            tpl.template.contains("SELECT * FROM users WHERE id = '")
-                && tpl.template.contains(TAINT_SENTINEL),
-            "unexpected sink template: {}",
-            tpl.template
+            tpls[0].contains("SELECT * FROM users WHERE id = '")
+                && tpls[0].contains("__MAPLE_H0__"),
+            "unexpected symbolic SQL template: {}",
+            tpls[0]
         );
     }
 
@@ -1440,15 +1493,12 @@ def run(user_id, path, mode):
             .iter()
             .find(|f| f.name == "run")
             .expect("run");
+        let py_tpls = eval_sink_templates_for(&py_lf, "run", 1);
         assert!(
-            py_fn
-                .sink_templates
+            py_tpls
                 .iter()
-                .any(|t| t.secondary_lang == "sql"
-                    && t.template.contains("SELECT * FROM accounts")
-                    && t.template.contains(TAINT_SENTINEL)),
-            "Python f-string must build SQL template with TAINT_SENTINEL; tpls = {:?}",
-            py_fn.sink_templates
+                .any(|t| t.contains("SELECT * FROM accounts") && t.contains("__MAPLE_H0__")),
+            "Python f-string must reconstruct SQL symbolic template via IR; tpls = {py_tpls:?}"
         );
         assert!(
             py_fn.insts.iter().any(|i| i.op == OP_MERGE),
@@ -1520,15 +1570,13 @@ async fn login(Form(form): Form<LoginForm>) -> String {
             vec!["form".to_string()],
             "destructuring Form(form) must bind `form`, NOT `Form`"
         );
+        let rs_tpls = eval_sink_templates_for(&rs_lf, "login", 1);
         assert!(
-            rs_fn
-                .sink_templates
+            rs_tpls
                 .iter()
-                .any(|t| t.secondary_lang == "sql"
-                    && t.template.contains("SELECT * FROM users WHERE name = '")
-                    && t.template.contains(TAINT_SENTINEL)),
-            "Rust format! must construct SQL SinkTemplate; tpls = {:?}",
-            rs_fn.sink_templates
+                .any(|t| t.contains("SELECT * FROM users WHERE name = '")
+                    && t.contains("__MAPLE_H0__")),
+            "Rust format! must reconstruct SQL symbolic template via IR; tpls = {rs_tpls:?}"
         );
         assert!(
             rs_fn.insts.iter().any(|i| i.op == OP_RETURN),
@@ -1552,12 +1600,12 @@ export function find(req: any, res: any) {
             ts_fn.insts.iter().any(|i| i.op == OP_SOURCE),
             "template_substitution `${{req.query.id}}` must lower inner source expression"
         );
+        let ts_tpls = eval_sink_templates_for(&ts_lf, "find", 1);
         assert!(
-            ts_fn
-                .sink_templates
+            ts_tpls
                 .iter()
-                .any(|t| t.template.contains("SELECT * FROM t")
-                    && t.template.contains(TAINT_SENTINEL))
+                .any(|t| t.contains("SELECT * FROM t") && t.contains("__MAPLE_H0__")),
+            "TypeScript template string must reconstruct SQL symbolic template; tpls = {ts_tpls:?}"
         );
     }
 
@@ -1591,15 +1639,13 @@ fun search(@RequestParam customerCode: String): String {
                 .any(|i| i.op == OP_SOURCE && (i.imm & BIT_HTTP_PARAM) != 0),
             "@RequestParam customerCode must be seeded with BIT_HTTP_PARAM"
         );
+        let kt_tpls = eval_sink_templates_for(&kt_lf, "search", 1);
         assert!(
-            kt_fn
-                .sink_templates
+            kt_tpls
                 .iter()
-                .any(|t| t.secondary_lang == "sql"
-                    && t.template.contains("SELECT * FROM orders WHERE code = '")
-                    && t.template.contains(TAINT_SENTINEL)),
-            "Kotlin bare `$customerCode` must build SQL SinkTemplate; tpls = {:?}",
-            kt_fn.sink_templates
+                .any(|t| t.contains("SELECT * FROM orders WHERE code = '")
+                    && t.contains("__MAPLE_H0__")),
+            "Kotlin bare `$customerCode` must reconstruct SQL symbolic template via IR; tpls = {kt_tpls:?}"
         );
         assert!(
             kt_fn.insts.iter().any(|i| i.op == OP_RETURN),
@@ -1627,16 +1673,13 @@ func handle(req: Request) async throws -> Response {
             sw_fn.is_entrypoint,
             "Swift Vapor `req: Request` must infer entrypoint"
         );
+        let sw_tpls = eval_sink_templates_for(&sw_lf, "handle", 1);
         assert!(
-            sw_fn
-                .sink_templates
+            sw_tpls
                 .iter()
-                .any(|t| t.secondary_lang == "sql"
-                    && t.template.contains("SELECT * FROM items")
-                    && t.template.contains(TAINT_SENTINEL)),
-            "Swift `try await sql.raw(...).all()` must emit SQLi sink + template; insts = {:?}, tpls = {:?}",
-            sw_fn.insts,
-            sw_fn.sink_templates
+                .any(|t| t.contains("SELECT * FROM items") && t.contains("__MAPLE_H0__")),
+            "Swift `try await sql.raw(...).all()` must emit SQLi sink + reconstruct symbolic template; insts = {:?}, tpls = {sw_tpls:?}",
+            sw_fn.insts
         );
         assert!(
             sw_fn
@@ -1955,8 +1998,9 @@ func echoVal(x: String) -> String {
             "Swift tail expression must emit implicit OP_RETURN"
         );
 
-        // Fix 10: Unresolved external call with embedded SQL template emits secondary-parser OP_SINK + SinkTemplate,
-        // while a resolved workspace call neutralizes the speculative sink so real summaries decide!
+        // Fix 10: Unresolved external call with embedded SQL template is reconstructible via
+        // `eval_symbolic_string` at its escaping call site, while a resolved workspace call to a
+        // safe local helper resolves to `safe_local_helper` and has 0 boundary sinks!
         let caller_py = r#"
 @app.get("/report")
 def report(uid):
@@ -1972,24 +2016,42 @@ def safe_local_helper(sql_text):
             parse_and_lower(2, "caller.py", "python", caller_py),
             parse_and_lower(3, "helper.py", "python", helper_py),
         ];
-        // Before linking, both unknown calls have candidate secondary SQL templates
-        assert_eq!(
-            files[0].functions[0].sink_templates.len(),
-            2,
-            "expected 2 candidate templates before linking"
-        );
         let linked = link_workspace(&mut files);
         assert_eq!(linked.resolved_calls, 1);
-        // After linking, `safe_local_helper` is neutralized while unresolved `external_driver.run_custom` keeps its SQL sink!
-        assert_eq!(
-            files[0].functions[0].sink_templates.len(),
-            1,
-            "unresolved external call must keep its SQL SinkTemplate while resolved call is neutralized; tpls = {:?}",
-            files[0].functions[0].sink_templates
+        let report_fn = &files[0].functions[0];
+        let ext_cs = report_fn
+            .call_sites
+            .iter()
+            .find(|cs| cs.method_name == "run_custom")
+            .expect("external_driver.run_custom call site");
+        assert!(
+            ext_cs.resolved_targets.is_empty(),
+            "unresolved external call must stay unresolved"
         );
-        assert_eq!(
-            files[0].functions[0].sink_templates[0].secondary_lang,
-            "sql"
+        let ws = WorkspaceFuncs::new(&files);
+        let ext_sym =
+            eval_symbolic_string(&ws, report_fn.func_id, ext_cs.arg_vars[0], ext_cs.inst_idx)
+                .expect("reconstructed SQL template for external_driver.run_custom");
+        assert!(
+            ext_sym
+                .template
+                .contains("SELECT * FROM invoices WHERE user_id = '")
+                && ext_sym.template.contains("__MAPLE_H0__"),
+            "unexpected external call template: {}",
+            ext_sym.template
+        );
+        let helper_cs = report_fn
+            .call_sites
+            .iter()
+            .find(|cs| cs.method_name == "safe_local_helper")
+            .expect("safe_local_helper call site");
+        assert!(
+            !helper_cs.resolved_targets.is_empty(),
+            "safe_local_helper must resolve internally"
+        );
+        assert!(
+            eval_call_boundary_sinks(&ws, report_fn.func_id, helper_cs).is_empty(),
+            "safe local helper must produce 0 escaping boundary sinks"
         );
     }
 
@@ -3182,9 +3244,13 @@ def search(q):
             "Unseen acme_db.exec_raw_sql must emit speculative SQLi sink; insts = {:?}",
             f.insts
         );
+        let ext_tpls = eval_sink_templates_for(&lf, "search", 1);
         assert!(
-            f.sink_templates.iter().any(|t| t.secondary_lang == "sql"),
-            "Unseen SQLi sink must capture secondary SQL template"
+            ext_tpls
+                .iter()
+                .any(|t| t.contains("SELECT * FROM items WHERE name = '")
+                    && t.contains("__MAPLE_H0__")),
+            "Unseen SQLi sink must reconstruct symbolic SQL template via IR; tpls = {ext_tpls:?}"
         );
 
         // If `exec_raw_sql` IS defined locally in the workspace, linker neutralizes speculative MNET sink!
@@ -3837,14 +3903,25 @@ void run_lookup(char *key) {
             "C snprintf must propagate format/value arg taint into buf via OP_MERGE; insts = {:?}",
             c_fn.insts
         );
+        let c_tpls = {
+            let mut c_files = vec![c_lf.clone()];
+            let _ = link_workspace(&mut c_files);
+            let f = c_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == "run_lookup")
+                .expect("run_lookup");
+            let mut tpls = eval_linked_sink_templates(&c_files, f, 1);
+            if tpls.is_empty() {
+                tpls = eval_call_arg_templates(&c_files, f, "acme_sql_exec");
+            }
+            tpls
+        };
         assert!(
-            c_fn.sink_templates.iter().any(|t| {
-                t.secondary_lang == "sql"
-                    && t.template.contains("SELECT * FROM t WHERE k='")
-                    && t.template.contains(TAINT_SENTINEL)
-            }),
-            "C snprintf must reconstruct SQL template in buf for downstream sink; templates = {:?}",
-            c_fn.sink_templates
+            c_tpls
+                .iter()
+                .any(|t| { t.contains("SELECT * FROM t WHERE k='") && t.contains("__MAPLE_H0__") }),
+            "C snprintf must reconstruct SQL symbolic template in buf for downstream sink; templates = {c_tpls:?}"
         );
 
         // 2. Go `fmt.Fprintf(&buf, "SELECT * FROM users WHERE name='%s'", name)` + `db.Query(buf.String())`
@@ -3872,14 +3949,12 @@ func searchHandler(w http.ResponseWriter, r *http.Request) {
             .find(|f| f.name == "searchHandler")
             .expect("searchHandler");
 
+        let go_tpls = eval_linked_sink_templates(&go_files, go_fn, 1);
         assert!(
-            go_fn.sink_templates.iter().any(|t| {
-                t.secondary_lang == "sql"
-                    && t.template.contains("SELECT * FROM users WHERE name='")
-                    && t.template.contains(TAINT_SENTINEL)
+            go_tpls.iter().any(|t| {
+                t.contains("SELECT * FROM users WHERE name='") && t.contains("__MAPLE_H0__")
             }),
-            "Go fmt.Fprintf(&buf, ...) must reconstruct SQL template through buf.String(); templates = {:?}",
-            go_fn.sink_templates
+            "Go fmt.Fprintf(&buf, ...) must reconstruct SQL symbolic template through buf.String(); templates = {go_tpls:?}"
         );
         assert!(
             go_hits.iter().any(|(gid, h)| {
@@ -3986,14 +4061,12 @@ public class ServletHandlers {
             .find(|f| f.name == "deepNegatedAllowlistGuard")
             .expect("deepNegatedAllowlistGuard");
 
+        let decode_tpls = eval_linked_sink_templates(&files, fn_decode, 1);
         assert!(
-            fn_decode.sink_templates.iter().any(|t| {
-                t.secondary_lang == "sql"
-                    && t.template.contains("SELECT * FROM accounts WHERE name = '")
-                    && t.template.contains(TAINT_SENTINEL)
+            decode_tpls.iter().any(|t| {
+                t.contains("SELECT * FROM accounts WHERE name = '") && t.contains("__MAPLE_H0__")
             }),
-            "if (param == null) param = \"\" must NOT poison var_template_str; templates = {:?}",
-            fn_decode.sink_templates
+            "if (param == null) param = \"\" must NOT poison symbolic SQL template; templates = {decode_tpls:?}"
         );
         assert!(
             hits.iter()
@@ -4269,13 +4342,12 @@ exec 3<>"/dev/tcp/$host/80"
             vhits.iter().any(|(_, h)| h.rule_id == 1),
             "Bash `printf -v` + `sqlite3` must fire SQLi; hits = {vhits:?}"
         );
+        let bash_tpls = eval_linked_sink_templates(&vfiles, top_fn, 1);
         assert!(
-            top_fn
-                .sink_templates
+            bash_tpls
                 .iter()
-                .any(|t| t.secondary_lang == "sql" && t.template.contains("SELECT * FROM items")),
-            "Bash `printf -v` + `sqlite3` must record SQL template; templates = {:?}",
-            top_fn.sink_templates
+                .any(|t| t.contains("SELECT * FROM items") && t.contains("__MAPLE_H0__")),
+            "Bash `printf -v` + `sqlite3` must reconstruct SQL symbolic template via IR; templates = {bash_tpls:?}"
         );
         let ssrf_count = vhits.iter().filter(|(_, h)| h.rule_id == 5).count();
         assert!(
@@ -5451,15 +5523,22 @@ export function renderCard(req: any, res: any) {
             .expect("renderCard lowered");
         assert!(
             render_fn
-                .insts
+                .call_sites
                 .iter()
-                .any(|i| i.op == OP_SINK && i.dst == 3),
-            "speculative XSS sink on bodiless TS `declare function` must be preserved; insts = {:?}",
-            render_fn.insts
+                .any(|cs| cs.method_name == "mountFragment" && cs.resolved_targets.is_empty()),
+            "bodiless TS `declare function mountFragment` must stay unresolved; call_sites = {:?}",
+            render_fn.call_sites
+        );
+        let ts_tpls = eval_call_arg_templates(&ts_files, render_fn, "mountFragment");
+        assert!(
+            ts_tpls
+                .iter()
+                .any(|t| t.contains("<div class='card'>__MAPLE_H0__</div>")),
+            "bodiless TS `declare function` call site must reconstruct HTML template via IR; tpls = {ts_tpls:?}"
         );
 
         // 2. Rust `extern "C" { fn raw_sql_bridge(...); }` with SQL template arg + `as_ptr()`:
-        //    linker must leave `raw_sql_bridge` unresolved so speculative SQLi sink is preserved!
+        //    linker must leave `raw_sql_bridge` unresolved so demand-driven IR evaluation reconstructs it!
         let rs_src = r#"
 extern "C" {
     fn raw_sql_bridge(q: *const u8);
@@ -5473,14 +5552,30 @@ pub fn lookup(name: String) {
 }
 "#;
         let mut rs_files = vec![parse_and_lower(1, "bridge.rs", "rust", rs_src)];
-        let (rs_linked, rs_hits) = solve_linked_workspace(&mut rs_files);
+        let (rs_linked, _rs_hits) = solve_linked_workspace(&mut rs_files);
         assert_eq!(
             rs_linked.resolved_calls, 0,
             "bodiless Rust `extern \"C\"` prototype must NOT resolve as an internal workspace call"
         );
+        let lookup_fn = rs_files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "lookup")
+            .expect("lookup lowered");
         assert!(
-            rs_hits.iter().any(|(_, h)| h.rule_id == 1),
-            "Rust `as_ptr()` + bodiless `extern \"C\"` SQL template must preserve and fire SQLi hit; hits = {rs_hits:?}"
+            lookup_fn
+                .call_sites
+                .iter()
+                .any(|cs| cs.method_name == "raw_sql_bridge" && cs.resolved_targets.is_empty()),
+            "bodiless Rust `extern \"C\"` call site must stay unresolved; call_sites = {:?}",
+            lookup_fn.call_sites
+        );
+        let rs_tpls = eval_call_arg_templates(&rs_files, lookup_fn, "raw_sql_bridge");
+        assert!(
+            rs_tpls
+                .iter()
+                .any(|t| t.contains("SELECT * FROM records WHERE name = '__MAPLE_H0__'")),
+            "Rust `as_ptr()` + bodiless `extern \"C\"` must reconstruct SQL template via IR; tpls = {rs_tpls:?}"
         );
     }
 
@@ -6528,27 +6623,68 @@ def xml_unsafe_reenabled_parser(request):
                 .position(|&(fi, fn_i)| files[fi].functions[fn_i].name == name)
                 .unwrap() as u32
         };
+        let xpath_guarded_fn = &files[0].functions[fid("xpath_single_quote_guarded") as usize];
+        let xpath_guarded_hit = hits
+            .iter()
+            .find(|(g, h)| *g == xpath_guarded_fn.func_id && h.rule_id == 9)
+            .expect(
+                "raw solver records XPath hit with narrowed charset for on-demand verification",
+            );
+        let xpath_guarded_cs = MapleCharSet128 {
+            lo: xpath_guarded_hit.1.charset_lo,
+            hi: xpath_guarded_hit.1.charset_hi,
+        };
         assert!(
-            !hits
+            !xpath_guarded_cs.is_empty() && !xpath_guarded_cs.contains_byte(b'\''),
+            "Single-quoted XPath guarded by `if \"'\" in user: return` must exclude `'` in hit charset; cs = {xpath_guarded_cs:?}"
+        );
+        let xpath_guarded_tpls = eval_linked_sink_templates(&files, xpath_guarded_fn, 9);
+        assert!(
+            xpath_guarded_tpls
                 .iter()
-                .any(|(g, h)| *g == fid("xpath_single_quote_guarded") && h.rule_id == 9),
-            "Single-quoted XPath guarded by `if \"'\" in user: return` must be proven safe; hits = {hits:?}"
+                .any(|t| t == "//account[@name='__MAPLE_H0__']"),
+            "Single-quoted XPath must reconstruct exact quoted slot template via IR; tpls = {xpath_guarded_tpls:?}"
         );
         assert!(
             hits.iter()
                 .any(|(g, h)| *g == fid("xpath_single_quote_unguarded") && h.rule_id == 9),
             "Unguarded single-quoted XPath must fire rule 9; hits = {hits:?}"
         );
+        let xpath_unquoted_fn =
+            &files[0].functions[fid("xpath_unquoted_guarded_quote_only") as usize];
         assert!(
             hits.iter()
-                .any(|(g, h)| *g == fid("xpath_unquoted_guarded_quote_only") && h.rule_id == 9),
+                .any(|(g, h)| *g == xpath_unquoted_fn.func_id && h.rule_id == 9),
             "Unquoted XPath slot with only `'` blocked must still fire rule 9; hits = {hits:?}"
         );
+        let xpath_unquoted_tpls = eval_linked_sink_templates(&files, xpath_unquoted_fn, 9);
         assert!(
-            !hits
+            xpath_unquoted_tpls
                 .iter()
-                .any(|(g, h)| *g == fid("codei_single_quote_guarded") && h.rule_id == 10),
-            "Single-quoted eval guarded by `'` and `\\` exclusion must be proven safe; hits = {hits:?}"
+                .any(|t| t == "//account[@id=__MAPLE_H0__]"),
+            "Unquoted XPath must reconstruct unquoted slot template via IR; tpls = {xpath_unquoted_tpls:?}"
+        );
+        let codei_guarded_fn = &files[0].functions[fid("codei_single_quote_guarded") as usize];
+        let codei_guarded_hit = hits
+            .iter()
+            .find(|(g, h)| *g == codei_guarded_fn.func_id && h.rule_id == 10)
+            .expect("raw solver records CodeI hit with narrowed charset for differential Python AST proof");
+        let codei_guarded_cs = MapleCharSet128 {
+            lo: codei_guarded_hit.1.charset_lo,
+            hi: codei_guarded_hit.1.charset_hi,
+        };
+        assert!(
+            !codei_guarded_cs.is_empty()
+                && !codei_guarded_cs.contains_byte(b'\'')
+                && !codei_guarded_cs.contains_byte(b'\\'),
+            "Single-quoted eval guarded by `'` and `\\` exclusion must narrow hit charset; cs = {codei_guarded_cs:?}"
+        );
+        let codei_guarded_tpls = eval_linked_sink_templates(&files, codei_guarded_fn, 10);
+        assert!(
+            codei_guarded_tpls
+                .iter()
+                .any(|t| t == "lookup('__MAPLE_H0__')"),
+            "Single-quoted eval must reconstruct exact quoted slot template via IR; tpls = {codei_guarded_tpls:?}"
         );
         assert!(
             hits.iter()
@@ -6641,17 +6777,19 @@ pub fn query_user(uid: &str) {
 }
 "#;
         let rs_file = parse_and_lower(0, "bridge.rs", "rust", rs_src);
-        let qfn = rs_file
+        let mut rs_files = vec![rs_file];
+        let _ = link_workspace(&mut rs_files);
+        let qfn = rs_files[0]
             .functions
             .iter()
             .find(|f| f.name == "query_user")
             .unwrap();
+        let bridge_tpls = eval_call_arg_templates(&rs_files, qfn, "raw_sql_bridge");
         assert!(
-            qfn.sink_templates
+            bridge_tpls
                 .iter()
-                .any(|t| t.secondary_lang == "sql" && t.template.contains("SELECT * FROM accounts")),
-            "Rust `q.as_ptr()` must forward SQL template to extern call; templates = {:?}",
-            qfn.sink_templates
+                .any(|t| t.contains("SELECT * FROM accounts") && t.contains("__MAPLE_H0__")),
+            "Rust `q.as_ptr()` must forward SQL symbolic template to extern call; templates = {bridge_tpls:?}"
         );
     }
 

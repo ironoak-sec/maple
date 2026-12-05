@@ -8,9 +8,9 @@
 use std::collections::{HashSet, VecDeque};
 
 use maple_abi::{
-    MAPLE_NO_BLOCK, MERGE_STR_CONCAT, MapleInst, OP_CALL_SUMMARY, OP_CHARSET_INTERSECT,
-    OP_CONST_BINOP, OP_COPY, OP_GUARD_SANITIZE, OP_KILL, OP_LOAD_KEY, OP_MERGE, OP_RETURN,
-    OP_SANITIZE, OP_SINK, OP_SOURCE, OP_STORE_KEY, param_tag_bit,
+    MAPLE_NO_BLOCK, MERGE_STR_CONCAT, MapleInst, OP_CALL_SUMMARY, OP_CHARSET_GUARD,
+    OP_CHARSET_INTERSECT, OP_CONST_BINOP, OP_COPY, OP_GUARD_SANITIZE, OP_KILL, OP_LOAD_KEY,
+    OP_MERGE, OP_RETURN, OP_SANITIZE, OP_SINK, OP_SOURCE, OP_STORE_KEY, param_tag_bit,
 };
 
 use crate::lower::{LoweredFile, LoweredFunction, PendingCallSite};
@@ -24,10 +24,10 @@ pub const MAX_TEMPLATE_PARTS: usize = 32;
 
 const MAX_DEPTH: usize = 10;
 const MAX_STEPS: usize = 128;
-const MAX_BOUNDARY_CALL_DEPTH: usize = 3;
+const MAX_BOUNDARY_CALL_DEPTH: usize = 5;
 const MAX_BOUNDARY_TARGETS_PER_CALL: usize = 2;
 const MAX_BOUNDARY_RESULTS: usize = 8;
-const MAX_BOUNDARY_VISITS: usize = 24;
+const MAX_BOUNDARY_VISITS: usize = 32;
 
 /// One sink/escaping-call site discovered inside a resolved callee chain while evaluating
 /// a caller's tainted call site (`caller_gid`, `cs`) with `caller_gid`'s frame pre-pushed.
@@ -505,8 +505,9 @@ impl<'a> EvalCtx<'a> {
                 }
             }
             OP_COPY => self.eval_var(cur_gid, inst.src1, def_inst_idx, def_block, depth + 1),
-            OP_SANITIZE | OP_CHARSET_INTERSECT | OP_GUARD_SANITIZE | OP_CONST_BINOP => {
-                // Keep `cur_var` (post-sanitized / non-string slot), never `src1`.
+            OP_SANITIZE | OP_CHARSET_INTERSECT | OP_CHARSET_GUARD | OP_GUARD_SANITIZE
+            | OP_CONST_BINOP => {
+                // Keep `cur_var` (post-sanitized / post-guarded / non-string slot), never `src1`.
                 Some(vec![self.make_hole(cur_gid, cur_var, hole_block)])
             }
             OP_MERGE => {
@@ -873,6 +874,9 @@ impl<'a> EvalCtx<'a> {
 }
 
 fn is_def_of(inst: &MapleInst, target_var: u16) -> bool {
+    if inst.op == OP_CHARSET_GUARD {
+        return inst.src1 == target_var || (inst.aux == 1 && inst.dst == target_var);
+    }
     inst.dst == target_var
         && matches!(
             inst.op,
