@@ -875,10 +875,6 @@ pub fn is_safe_server_config_env_var(var_name: &str) -> bool {
             | "PROGRAMDATA"
             | "USERPROFILE"
             | "HOMEPATH"
-            | "INIT_CWD"
-            | "CWD"
-            | "_CWD"
-            | "DJANGO_SETTINGS_MODULE"
             | "DATABASE_URL"
             | "REDIS_URL"
             | "LDAP_URL"
@@ -913,14 +909,6 @@ pub fn is_safe_server_config_env_var(var_name: &str) -> bool {
         "_BUCKET",
         "_REGION",
         "_ENV",
-        "_SETTINGS_MODULE",
-        "_TRACKING",
-        "_DISABLED",
-        "_ENABLED",
-        "_DEBUG",
-        "_MODE",
-        "_FLAG",
-        "_FLAGS",
     ];
     CONFIG_SUFFIXES.iter().any(|s| key.ends_with(s))
 }
@@ -928,8 +916,7 @@ pub fn is_safe_server_config_env_var(var_name: &str) -> bool {
 /// Classifies an environment variable lookup by its static key name:
 /// - CGI HTTP variables (`HTTP_*`, `QUERY_STRING`, `REQUEST_URI`, `PATH_INFO`, `CONTENT_TYPE`)
 ///   -> `Some(BIT_HTTP_HEADER | BIT_HTTP_PARAM | ALL_INJECTION_HAZ)`
-/// - Static server config keys (`*_URL`, `*_DN`, `*_PASS`, `*_HOST`, `*_PORT`, `*_ADDR`,
-///   `*_DIR`, `*_KEY`, `*_SECRET`, `*_TOKEN`, `PORT`, `HOME`, `PATH`, etc.) -> `None`
+/// - Standard POSIX/XDG OS directories and 12-factor static infra config keys -> `None`
 /// - All other environment variables -> `Some(BIT_ENV_VAR | ALL_INJECTION_HAZ)`
 pub fn classify_env_var_taint(var_name: &str) -> Option<u64> {
     if is_cgi_http_env_var(var_name) {
@@ -941,51 +928,50 @@ pub fn classify_env_var_taint(var_name: &str) -> Option<u64> {
     Some(BIT_ENV_VAR | ALL_INJECTION_HAZ)
 }
 
-/// Returns true if a PHP `$_SERVER[...]` key refers to server-configured filesystem/runtime
-/// metadata or static server configuration (RFC 3875) rather than attacker-controlled HTTP
-/// request input (`HTTP_*`, `REQUEST_URI`, `QUERY_STRING`, `PATH_INFO`, `PHP_SELF`,
-/// `CONTENT_TYPE`, `CONTENT_LENGTH`, `SERVER_NAME`, `ORIG_PATH_INFO`, `ARGV`, etc.).
-pub fn is_safe_php_server_key(key: &str) -> bool {
+/// Closed IETF RFC 3875 (CGI 1.1) HTTP-request-controlled `$_SERVER[...]` key set.
+///
+/// Per RFC 3875 §4.1, only HTTP request headers (`HTTP_*`), request target/routing metadata
+/// (`REQUEST_*`, `QUERY_STRING`, `PATH_INFO`, `PATH_TRANSLATED`, `ORIG_PATH_INFO`, `PHP_SELF`,
+/// `REDIRECT_*`, `SCRIPT_URL`, `SCRIPT_URI`), content headers (`CONTENT_TYPE`, `CONTENT_LENGTH`),
+/// client-supplied host/auth/remote identity (`SERVER_NAME`, `PHP_AUTH_*`, `AUTH_*`, `REMOTE_HOST`,
+/// `REMOTE_USER`), and CLI `ARGV` originate from untrusted request/client input. Every other
+/// static `$_SERVER[...]` entry (e.g. `DOCUMENT_ROOT`, `SCRIPT_FILENAME`, server runtime metadata,
+/// or dotenv process configuration) is server-controlled rather than an HTTP request header.
+pub fn is_rfc3875_http_server_key(key: &str) -> bool {
     let upper = key.trim().to_ascii_uppercase();
     if upper.is_empty() {
-        return false;
-    }
-    if matches!(
-        upper.as_str(),
-        "DOCUMENT_ROOT"
-            | "SCRIPT_FILENAME"
-            | "SCRIPT_NAME"
-            | "PHP_BINARY"
-            | "PWD"
-            | "SERVER_SOFTWARE"
-            | "SERVER_PROTOCOL"
-            | "SERVER_ADDR"
-            | "SERVER_PORT"
-            | "REMOTE_ADDR"
-            | "REMOTE_PORT"
-            | "REQUEST_TIME"
-            | "REQUEST_TIME_FLOAT"
-            | "ARGC"
-            | "GATEWAY_INTERFACE"
-            | "APP_ENV"
-            | "APP_DEBUG"
-            | "COMPOSER_BINARY"
-    ) {
         return true;
     }
-    if matches!(
-        upper.as_str(),
-        "PHP_SELF"
-            | "SERVER_NAME"
-            | "ORIG_PATH_INFO"
-            | "ARGV"
-            | "REDIRECT_URL"
-            | "SCRIPT_URL"
-            | "SCRIPT_URI"
-    ) {
+    if upper == "REQUEST_TIME" || upper == "REQUEST_TIME_FLOAT" {
         return false;
     }
-    is_safe_server_config_env_var(&upper)
+    upper.starts_with("HTTP_")
+        || upper.starts_with("REQUEST_")
+        || upper.starts_with("REDIRECT_")
+        || upper.starts_with("PHP_AUTH_")
+        || upper.starts_with("AUTH_")
+        || matches!(
+            upper.as_str(),
+            "QUERY_STRING"
+                | "PATH_INFO"
+                | "PATH_TRANSLATED"
+                | "ORIG_PATH_INFO"
+                | "PHP_SELF"
+                | "SERVER_NAME"
+                | "CONTENT_TYPE"
+                | "CONTENT_LENGTH"
+                | "SCRIPT_URL"
+                | "SCRIPT_URI"
+                | "ARGV"
+                | "REMOTE_HOST"
+                | "REMOTE_USER"
+        )
+}
+
+/// Complement of [`is_rfc3875_http_server_key`]: true iff a static PHP `$_SERVER[...]` key is
+/// server/runtime-configured rather than an RFC 3875 HTTP request field.
+pub fn is_safe_php_server_key(key: &str) -> bool {
+    !is_rfc3875_http_server_key(key)
 }
 
 /// Extracts a static key from an env subscript or member expression such as
@@ -1709,7 +1695,7 @@ pub fn classify_source_call_with_type(
 
 /// Maps a sanitizer function/method call to the exact hazard bitmask it clears.
 pub fn classify_sanitizer(
-    _language: &str,
+    language: &str,
     callee_raw: &str,
     method: &str,
     arg_texts: &[String],
@@ -1886,27 +1872,21 @@ pub fn classify_sanitizer(
         return Some(HAZ_PATH);
     }
 
-    // 5. SQL escaping / parameterized binding & SQL identifier quoting -> HAZ_SQLI
+    // 5. External C/npm/DB-driver SQL escaping primitives -> HAZ_SQLI
+    //    (Workspace/ORM identifier wrappers such as `wrapValue` / `escapeIdentifier` are proven
+    //    directly from their IR bodies via Closed-Delimiter Token Synthesis, NOT name lists!)
     if matches!(
         method_lower.as_str(),
         "escape_string"
             | "real_escape_string"
             | "mysqli_real_escape_string"
             | "pg_escape_string"
+            | "pg_escape_identifier"
             | "quote_ident"
             | "quote_literal"
-            | "quote_name"
-            | "quote_table_name"
-            | "quote_column_name"
-            | "quote_identifier"
-            | "quoteidentifier"
-            | "escape_identifier"
-            | "escapeid"
-            | "escapeidentifier"
-            | "escapeidentifiers"
             | "encodeforsql"
-    ) || raw_lower == "format.ident"
-        || raw_lower.ends_with(".format.ident")
+    ) || (matches!(language, "javascript" | "typescript")
+        && matches!(method_lower.as_str(), "escapeid" | "escapeidentifier"))
         || (method == "escape" && (raw_lower.contains("sql") || raw_lower.contains("mysql")))
     {
         return Some(HAZ_SQLI);
@@ -7957,31 +7937,21 @@ mod tests {
     fn sql_identifier_quoting_sanitizers_and_os_config_env_vars() {
         let s = |x: &str| x.to_string();
 
-        // SQL identifier-quoting sanitizers across ORMs/drivers
-        for (callee, method) in [
-            ("connection.ops.quote_name", "quote_name"),
-            (
-                "ActiveRecord::Base.connection.quote_table_name",
-                "quote_table_name",
-            ),
-            ("conn.quote_column_name", "quote_column_name"),
-            ("db.quote_identifier", "quote_identifier"),
-            ("conn.quoteIdentifier", "quoteIdentifier"),
-            ("pg.quote_ident", "quote_ident"),
-            ("client.escape_identifier", "escape_identifier"),
-            ("mysql.escapeId", "escapeId"),
-            ("sql.escapeIdentifiers", "escapeIdentifiers"),
-            ("format.ident", "ident"),
-            ("pg.format.ident", "ident"),
+        // External DB driver escaping primitives (in-repo ORM wrappers are proven from IR bodies)
+        for (lang, callee, method) in [
+            ("php", "pg_escape_identifier", "pg_escape_identifier"),
+            ("python", "pg.quote_ident", "quote_ident"),
+            ("javascript", "mysql.escapeId", "escapeId"),
+            ("javascript", "pg.escapeIdentifier", "escapeIdentifier"),
         ] {
             assert_eq!(
-                classify_sanitizer("python", callee, method, &[s("table")]),
+                classify_sanitizer(lang, callee, method, &[s("table")]),
                 Some(HAZ_SQLI),
                 "expected {callee} to clear HAZ_SQLI"
             );
         }
 
-        // Standard OS directory / local-config env vars
+        // Standard POSIX/XDG/Windows OS directory env vars
         for env_key in [
             "XDG_CACHE_HOME",
             "XDG_CONFIG_HOME",
@@ -7993,8 +7963,6 @@ mod tests {
             "PROGRAMDATA",
             "USERPROFILE",
             "HOMEPATH",
-            "DJANGO_SETTINGS_MODULE",
-            "APP_SETTINGS_MODULE",
         ] {
             assert!(
                 is_safe_server_config_env_var(env_key),

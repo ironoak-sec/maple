@@ -723,15 +723,23 @@ fn run_pipeline(
             }
         }
 
+        // Build O(1) global-ID function lookup view shared across Pass 1 & Pass 3.
+        let ws_funcs = WorkspaceFuncs::new(&lowered_files);
+
         // Pass 1a: Extract summaries for all leaf functions (zero outgoing call edges)
         // in parallel across `config.max_workers` threads. Every leaf reads zero entries
         // from `summaries` and writes exclusively to its own `summaries[gid]` slot.
         let p1_workers = effective_workers(config.max_workers, leaf_gids.len());
         if p1_workers <= 1 {
             for &gid in &leaf_gids {
-                if let Some(summary) =
-                    solve_pass1_summary(gid, &linked, &lowered_files, &summaries, &mut scratch)
-                {
+                if let Some(summary) = solve_pass1_summary(
+                    gid,
+                    &linked,
+                    &lowered_files,
+                    &ws_funcs,
+                    &summaries,
+                    &mut scratch,
+                ) {
                     summaries[gid] = summary;
                 }
             }
@@ -740,6 +748,7 @@ fn run_pipeline(
             let summaries_ref: &[MapleFuncSummary] = &summaries;
             let linked_ref = &linked;
             let lowered_ref = &lowered_files;
+            let ws_ref = &ws_funcs;
             let chunk_results: Vec<Vec<(usize, MapleFuncSummary)>> = std::thread::scope(|s| {
                 let handles: Vec<_> = leaf_gids
                     .chunks(chunk_size)
@@ -752,6 +761,7 @@ fn run_pipeline(
                                     gid,
                                     linked_ref,
                                     lowered_ref,
+                                    ws_ref,
                                     summaries_ref,
                                     &mut local_scratch,
                                 ) {
@@ -778,9 +788,14 @@ fn run_pipeline(
         // All leaf callees are already populated in `summaries`, and non-leaf functions
         // run sequentially in exact bottom-up `topo_order` (bit-for-bit identical).
         for &gid in &non_leaf_gids {
-            if let Some(summary) =
-                solve_pass1_summary(gid, &linked, &lowered_files, &summaries, &mut scratch)
-            {
+            if let Some(summary) = solve_pass1_summary(
+                gid,
+                &linked,
+                &lowered_files,
+                &ws_funcs,
+                &summaries,
+                &mut scratch,
+            ) {
                 summaries[gid] = summary;
             }
         }
@@ -934,7 +949,6 @@ fn run_pipeline(
             })
             .collect();
 
-        let ws_funcs = WorkspaceFuncs::new(&lowered_files);
         let p3_ctx = Pass3Context {
             linked: &linked,
             lowered_files: &lowered_files,
@@ -1118,6 +1132,7 @@ fn solve_pass1_summary(
     gid: usize,
     linked: &LinkedWorkspace,
     lowered_files: &[LoweredFile],
+    ws_funcs: &WorkspaceFuncs<'_>,
     summaries: &[MapleFuncSummary],
     scratch: &mut SolverScratch,
 ) -> Option<MapleFuncSummary> {
@@ -1142,7 +1157,188 @@ fn solve_pass1_summary(
         scratch,
         Some(&mut summary),
     );
+
+    // Theorem A: Body-Driven Closed-Delimiter Token Synthesis.
+    // If every `OP_RETURN` in `func` either already cleared `HAZ_SQLI` / narrowed to SQL-safe
+    // characters OR evaluates via `ValueGraph` to a closed quote/bracket pair (`"..."`, `'...'`,
+    // `` `...` ``, `[...]`) whose interior holes' `MapleCharSet128` all exclude the closing
+    // delimiter, then `func` is mathematically proven to return a closed quoted token -> clear
+    // `HAZ_SQLI` on `param_to_ret` and export atomic identifier charset (`alnum + '_'`).
+    synthesize_closed_delimiter_return_summary(gid, func, ws_funcs, scratch, &mut summary);
+
+    // Theorem B: Pure-IR File-Inclusion Path Containment Summary Proof.
+    // If every `OP_SINK(rule=10)` in `func` is a file-inclusion sink (paired with `OP_SINK(rule=4)`
+    // at the same variable & span, NOT `eval`) and every one proves `PathVerdict::PathInvariant`
+    // via `ValueGraph` + `prove_path_containment`, clear `HAZ_CODEI` from `param_to_sink`.
+    refine_file_include_codei_summary(gid, func, ws_funcs, summaries, scratch, &mut summary);
+
     Some(summary)
+}
+
+/// Returns true iff `inst_idx` in `func` is a file-inclusion `OP_SINK(rule=10)` paired in pure IR
+/// with an `OP_SINK(rule=4)` on the same variable and source span (e.g. PHP `require`/`include`).
+fn is_ir_file_include_sink(func: &LoweredFunction, inst_idx: usize) -> bool {
+    let Some(inst) = func.insts.get(inst_idx) else {
+        return false;
+    };
+    if inst.op != maple_abi::OP_SINK || inst.dst != 10 {
+        return false;
+    }
+    let span = func.inst_spans.get(inst_idx).copied();
+    inst_idx > 0
+        && func.insts.get(inst_idx - 1).is_some_and(|prev| {
+            prev.op == maple_abi::OP_SINK
+                && prev.dst == 4
+                && prev.src1 == inst.src1
+                && func.inst_spans.get(inst_idx - 1).copied() == span
+        })
+}
+
+fn block_idx_of_inst(func: &LoweredFunction, inst_idx: usize) -> Option<usize> {
+    func.blocks.iter().position(|b| {
+        let s = b.inst_start as usize;
+        let e = s + b.inst_len as usize;
+        inst_idx >= s && inst_idx < e
+    })
+}
+
+fn synthesize_closed_delimiter_return_summary(
+    gid: usize,
+    func: &LoweredFunction,
+    ws_funcs: &WorkspaceFuncs<'_>,
+    scratch: &SolverScratch,
+    summary: &mut MapleFuncSummary,
+) {
+    let n_params = (summary.num_params as usize).min(MAPLE_MAX_PARAMS);
+    if !summary.param_to_ret[..n_params]
+        .iter()
+        .any(|&m| (m & maple_abi::HAZ_SQLI) != 0)
+    {
+        return;
+    }
+    let sql_breakers = MapleCharSet128::from_bytes(b"'\"`; ()-=/*\\");
+    let mut saw_return = false;
+    let mut saw_closed_quote_return = false;
+
+    for (idx, inst) in func.insts.iter().enumerate() {
+        if inst.op != maple_abi::OP_RETURN {
+            continue;
+        }
+        saw_return = true;
+        let Some(blk) = block_idx_of_inst(func, idx) else {
+            return;
+        };
+        let slot = scratch.block_out_slot(blk, inst.src1).unwrap_or_default();
+        if (slot.taint & maple_abi::HAZ_SQLI) == 0
+            || (!slot.charset.is_empty() && slot.charset.intersect(sql_breakers).is_empty())
+        {
+            continue;
+        }
+        let Some(sym) = eval_symbolic_string(ws_funcs, gid as u32, inst.src1, idx as u32) else {
+            return;
+        };
+        let trimmed = sym.template.trim();
+        let delim_pair = if trimmed.starts_with('"') && trimmed.ends_with('"') {
+            Some((b'"', b'"'))
+        } else if trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+            Some((b'\'', b'\''))
+        } else if trimmed.starts_with('`') && trimmed.ends_with('`') {
+            Some((b'`', b'`'))
+        } else if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            Some((b'[', b']'))
+        } else {
+            None
+        };
+        let Some((_, close_q)) = delim_pair else {
+            return;
+        };
+        if trimmed.len() < 2 || sym.holes.is_empty() {
+            return;
+        }
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if inner.as_bytes().contains(&close_q) {
+            return;
+        }
+        // Every dynamic hole inside the quoted token must have a proven charset excluding `close_q`.
+        let all_holes_escape_close = sym.holes.iter().all(|h| {
+            let hslot = scratch
+                .block_out_slot(h.block_idx as usize, h.var_id)
+                .unwrap_or_default();
+            !hslot.charset.is_empty() && !hslot.charset.contains_byte(close_q)
+        });
+        if !all_holes_escape_close {
+            return;
+        }
+        saw_closed_quote_return = true;
+    }
+
+    if saw_return && saw_closed_quote_return {
+        let ident_cs = MapleCharSet128::alnum().with_byte(b'_');
+        for p in 0..n_params {
+            if (summary.param_to_ret[p] & maple_abi::HAZ_SQLI) != 0 {
+                summary.param_to_ret[p] &= !maple_abi::HAZ_SQLI;
+                summary.param_charset_out[p] = if summary.param_charset_out[p].is_empty() {
+                    ident_cs
+                } else {
+                    summary.param_charset_out[p].intersect(ident_cs)
+                };
+            }
+        }
+    }
+}
+
+fn refine_file_include_codei_summary(
+    gid: usize,
+    func: &LoweredFunction,
+    ws_funcs: &WorkspaceFuncs<'_>,
+    summaries: &[MapleFuncSummary],
+    scratch: &SolverScratch,
+    summary: &mut MapleFuncSummary,
+) {
+    let n_params = (summary.num_params as usize).min(MAPLE_MAX_PARAMS);
+    if !summary.param_to_sink[..n_params]
+        .iter()
+        .any(|&m| (m & maple_abi::HAZ_CODEI) != 0)
+    {
+        return;
+    }
+    let mut saw_codei_sink = false;
+    for (idx, inst) in func.insts.iter().enumerate() {
+        if inst.op == maple_abi::OP_CALL_SUMMARY {
+            let target = inst.imm as usize;
+            if let Some(callee_sum) = summaries.get(target)
+                && callee_sum
+                    .param_to_sink
+                    .iter()
+                    .any(|&m| (m & maple_abi::HAZ_CODEI) != 0)
+            {
+                return;
+            }
+            continue;
+        }
+        if inst.op != maple_abi::OP_SINK || inst.dst != 10 {
+            continue;
+        }
+        saw_codei_sink = true;
+        if !is_ir_file_include_sink(func, idx) {
+            return;
+        }
+        let Some(sym) = eval_symbolic_string(ws_funcs, gid as u32, inst.src1, idx as u32) else {
+            return;
+        };
+        let (holes, _, _) = build_hole_constraints(&sym, scratch, None, Some(maple_abi::HAZ_PATH));
+        if !matches!(
+            prove_path_containment(&sym.template, &holes),
+            PathVerdict::PathInvariant { .. }
+        ) {
+            return;
+        }
+    }
+    if saw_codei_sink {
+        for p in 0..n_params {
+            summary.param_to_sink[p] &= !maple_abi::HAZ_CODEI;
+        }
+    }
 }
 
 fn analyze_function_pass3(
@@ -1338,10 +1534,13 @@ fn analyze_function_pass3(
             diff_decided = true;
         }
 
-        // On-demand Path Traversal algebraic containment proof (rule 4):
+        // On-demand Path Traversal algebraic containment proof (rule 4, plus pure-IR file-inclusion
+        // sinks on rule 10 such as PHP `require`/`include` paired with `OP_SINK(rule=4)`):
         // proves directory containment over POSIX/Win32 path grammar + per-hole MapleCharSet128.
+        let is_path_or_include_sink =
+            hit.rule_id == 4 || is_ir_file_include_sink(func, hit.inst_idx as usize);
         if !diff_decided
-            && hit.rule_id == 4
+            && is_path_or_include_sink
             && !is_typestate_hit
             && let Some(sym) =
                 eval_symbolic_string(ctx.ws_funcs, gid as u32, hit.var_id as u16, hit.inst_idx)
@@ -2277,7 +2476,7 @@ fn build_hole_constraints(
                 slot.charset = fb;
             }
             if let Some(haz) = restore_narrowed_hazard
-                && (slot.taint & ALL_SOURCE_BITS) != 0
+                && (slot.taint & (ALL_SOURCE_BITS | PARAM_TAG_MASK)) != 0
                 && !slot.charset.is_empty()
                 && slot.charset != MapleCharSet128::ALL
             {

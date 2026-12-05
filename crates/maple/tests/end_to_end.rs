@@ -2115,17 +2115,38 @@ fn primitive1_polyglot_all_classes_and_compiler_laws_e2e() {
         ..ScanConfig::default()
     });
 
-    // 1. PHP: SQLi (`is_float`, `escapeIdentifier`), Deser (`allowed_classes => false`, MAC gate),
-    //    LFI (`dirname(__FILE__) . '/views/' . basename($p) . '.php'` vs raw `require`),
+    // 1. PHP: Body-Driven Closed-Delimiter Synthesis (concrete `'"'.str_replace('"','""',$x).'"'`
+    //    AND symbolic `$this->q . str_replace($this->q, $this->q . $this->q, $x) . $this->q`
+    //    under UNSEEN arbitrary function names, plus negative broken wrapper), `is_float`,
+    //    Deser (`allowed_classes => false`, MAC gate), pure-IR LFI path containment
+    //    (`dirname(__FILE__) . '/views/' . basename($p) . '.php'` vs raw `require`),
     //    RFC 3875 `$_SERVER['DOCUMENT_ROOT'] . '/index.php'`, and `assert(bool_expr)`.
     let php_src = r#"<?php
+class Quoter {
+    private string $q = '"';
+    public function xyzzy_wrap_concrete($v) {
+        if ($v !== '*') {
+            return '"' . str_replace('"', '""', $v) . '"';
+        }
+        return $v;
+    }
+    public function xyzzy_wrap_symbolic($v) {
+        return $this->q . str_replace($this->q, $this->q . $this->q, $v) . $this->q;
+    }
+    public function xyzzy_wrap_broken($v) {
+        return '"' . $v . '"';
+    }
+}
 function handle_request($db) {
+    $q = new Quoter();
     $raw = $_GET['q'];
     $seed = $_GET['seed'];
     if (is_float($seed)) {
         $db->query("SET SEED {$seed}");
     }
-    $db->query("ALTER DATABASE " . $db->escapeIdentifier($raw));
+    $db->query("ALTER DATABASE " . $q->xyzzy_wrap_concrete($raw));
+    $db->query("ALTER DATABASE " . $q->xyzzy_wrap_symbolic($raw));
+    $db->query("ALTER DATABASE " . $q->xyzzy_wrap_broken($raw));
     $db->query("SELECT * FROM users WHERE name = '" . $raw . "'");
 
     $blob = $_COOKIE['state'];
@@ -2154,18 +2175,28 @@ function handle_request($db) {
         .filter(|f| f.rule_id == "maple/sqli")
         .collect();
     assert!(
-        !php_sqli.iter().any(|f| f.location.start_line == 6),
-        "PHP is_float guard must suppress SQLi at line 6; got {:?}",
+        !php_sqli.iter().any(|f| f.location.start_line == 22),
+        "PHP is_float guard must suppress SQLi at line 22; got {:?}",
         php_sqli
     );
     assert!(
-        !php_sqli.iter().any(|f| f.location.start_line == 8),
-        "PHP escapeIdentifier must suppress SQLi at line 8; got {:?}",
+        !php_sqli.iter().any(|f| f.location.start_line == 24),
+        "Body-driven concrete closed-delimiter wrapper `xyzzy_wrap_concrete` must suppress SQLi at line 24; got {:?}",
         php_sqli
     );
     assert!(
-        php_sqli.iter().any(|f| f.location.start_line == 9),
-        "PHP raw SQL interpolation MUST fire at line 9; got {:?}",
+        !php_sqli.iter().any(|f| f.location.start_line == 25),
+        "Body-driven symbolic closed-delimiter wrapper `xyzzy_wrap_symbolic` must suppress SQLi at line 25; got {:?}",
+        php_sqli
+    );
+    assert!(
+        php_sqli.iter().any(|f| f.location.start_line == 26),
+        "Broken wrapper `xyzzy_wrap_broken` (missing str_replace) MUST still fire SQLi at line 26; got {:?}",
+        php_sqli
+    );
+    assert!(
+        php_sqli.iter().any(|f| f.location.start_line == 27),
+        "PHP raw SQL interpolation MUST fire at line 27; got {:?}",
         php_sqli
     );
     let php_deser: Vec<_> = rep_php
@@ -2174,18 +2205,18 @@ function handle_request($db) {
         .filter(|f| f.rule_id == "maple/unsafe-deserialization")
         .collect();
     assert!(
-        !php_deser.iter().any(|f| f.location.start_line == 13),
-        "PHP unserialize with allowed_classes => false must be safe at line 13; got {:?}",
+        !php_deser.iter().any(|f| f.location.start_line == 31),
+        "PHP unserialize with allowed_classes => false must be safe at line 31; got {:?}",
         php_deser
     );
     assert!(
-        !php_deser.iter().any(|f| f.location.start_line == 15),
-        "PHP MAC-verified unserialize must be safe at line 15; got {:?}",
+        !php_deser.iter().any(|f| f.location.start_line == 33),
+        "PHP MAC-verified unserialize must be safe at line 33; got {:?}",
         php_deser
     );
     assert!(
-        php_deser.iter().any(|f| f.location.start_line == 17),
-        "PHP raw unserialize MUST fire at line 17; got {:?}",
+        php_deser.iter().any(|f| f.location.start_line == 35),
+        "PHP raw unserialize MUST fire at line 35; got {:?}",
         php_deser
     );
     let php_codei: Vec<_> = rep_php
@@ -2194,23 +2225,23 @@ function handle_request($db) {
         .filter(|f| f.rule_id == "maple/code-injection")
         .collect();
     assert!(
-        !php_codei.iter().any(|f| f.location.start_line == 21),
-        "dirname(__FILE__) + basename() + .php require_once must be safe at line 21; got {:?}",
+        !php_codei.iter().any(|f| f.location.start_line == 39),
+        "Pure-IR path containment on dirname(__FILE__) + basename() + .php must suppress LFI at line 39; got {:?}",
         php_codei
     );
     assert!(
-        php_codei.iter().any(|f| f.location.start_line == 22),
-        "raw require_once $page MUST fire at line 22; got {:?}",
+        php_codei.iter().any(|f| f.location.start_line == 40),
+        "raw require_once $page MUST fire at line 40; got {:?}",
         php_codei
     );
     assert!(
-        !php_codei.iter().any(|f| f.location.start_line == 24),
-        "$_SERVER['DOCUMENT_ROOT'] . '/index.php' must be clean at line 24; got {:?}",
+        !php_codei.iter().any(|f| f.location.start_line == 42),
+        "RFC 3875 $_SERVER['DOCUMENT_ROOT'] . '/index.php' must be clean at line 42; got {:?}",
         php_codei
     );
     assert!(
-        !php_codei.iter().any(|f| f.location.start_line == 25),
-        "assert(bool_expr) must not fire CodeI at line 25; got {:?}",
+        !php_codei.iter().any(|f| f.location.start_line == 43),
+        "assert(bool_expr) must not fire CodeI at line 43; got {:?}",
         php_codei
     );
 

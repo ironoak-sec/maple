@@ -956,6 +956,12 @@ struct FlowSnapshot {
     c_uninit_vars: HashSet<u16>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EscapedDelim {
+    Byte(u8),
+    Symbolic(String),
+}
+
 struct FnBuilder<'s> {
     source: &'s str,
     file_ctx: &'s FileLowerCtx<'s>,
@@ -1014,6 +1020,13 @@ struct FnBuilder<'s> {
     var_nonneg_upper_bound: HashMap<u16, i64>,
     /// Cumulative ASCII bytes removed/escaped via chained `.replace(...)` calls.
     var_stripped_chars: HashMap<u16, MapleCharSet128>,
+    /// Delimiter byte or symbolic delimiter expression (e.g. `$this->escapeChar`) escaped via
+    /// doubling (`replace(D, D + D)`) or backslash-escaping on this variable.
+    var_escaped_delim: HashMap<u16, EscapedDelim>,
+    /// Variable formed by prepending an opening delimiter `D` to a `D`-escaped value
+    /// (`open_D + escape_D(x)`), awaiting its matching closing delimiter `close_D` to form
+    /// a mathematically closed, unbreakable quoted token.
+    var_open_delim: HashMap<u16, EscapedDelim>,
     /// Non-local `http://` URL / HTTP request variables (for CWE-319 cleartext credential transport).
     cleartext_http_vars: HashSet<u16>,
     /// Compiled regex variables with nested-quantifier / catastrophic backtracking patterns (CWE-1333).
@@ -1155,6 +1168,8 @@ impl<'s> FnBuilder<'s> {
             var_resolved_type: HashMap::new(),
             var_nonneg_upper_bound: HashMap::new(),
             var_stripped_chars: HashMap::new(),
+            var_escaped_delim: HashMap::new(),
+            var_open_delim: HashMap::new(),
             cleartext_http_vars: HashSet::new(),
             redos_regex_vars: HashSet::new(),
             var_json_schema_constrained: HashSet::new(),
@@ -1659,6 +1674,16 @@ impl<'s> FnBuilder<'s> {
             self.var_stripped_chars.insert(dst, sc);
         } else {
             self.var_stripped_chars.remove(&dst);
+        }
+        if let Some(ed) = self.var_escaped_delim.get(&src).cloned() {
+            self.var_escaped_delim.insert(dst, ed);
+        } else {
+            self.var_escaped_delim.remove(&dst);
+        }
+        if let Some(od) = self.var_open_delim.get(&src).cloned() {
+            self.var_open_delim.insert(dst, od);
+        } else {
+            self.var_open_delim.remove(&dst);
         }
         if self.cleartext_http_vars.contains(&src) {
             self.cleartext_http_vars.insert(dst);
@@ -10183,24 +10208,7 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
             if let Some(arg) = arg_node {
                 let av = lower_expr(fb, arg, depth + 1);
                 emit_sink_inst(fb, 4, HAZ_PATH, None, av, span);
-                // When a PHP `require`/`include` is anchored to a literal/compile-time base
-                // directory prefix AND a literal `.php` extension (e.g.
-                // `dirname(__FILE__).'/Diff/Engine/'.$engine.'.php'`), an attacker can only
-                // break out via path traversal (`HAZ_PATH`); `basename()` clearing `HAZ_PATH`
-                // proves confinement to that directory. Unprefixed `include $var` still requires
-                // `HAZ_CODEI`.
-                let arg_txt = node_text(arg).trim();
-                let arg_low = arg_txt.to_ascii_lowercase();
-                let is_dir_anchored_php_include = (arg_low.starts_with("__dir__")
-                    || arg_low.starts_with("dirname(__file__)")
-                    || arg_low.starts_with("dirname( __file__ )"))
-                    && (arg_low.ends_with(".php'") || arg_low.ends_with(".php\""));
-                let include_haz = if is_dir_anchored_php_include {
-                    HAZ_PATH
-                } else {
-                    HAZ_CODEI
-                };
-                emit_sink_inst(fb, 10, include_haz, None, av, span);
+                emit_sink_inst(fb, 10, HAZ_CODEI, None, av, span);
                 return av;
             }
             return fb.emit_unknown_clean(span);
@@ -10561,6 +10569,13 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
 
     // 11. Simple identifier
     if is_ident_kind(kind) || is_simple_ident(txt.trim_start_matches('$')) {
+        // Compile-time static directory/file anchors (`__DIR__`, `__FILE__`, `__dirname`)
+        if (matches!(fb.language, "php" | "php_only") && matches!(txt, "__DIR__" | "__FILE__"))
+            || (matches!(fb.language, "javascript" | "typescript")
+                && matches!(txt, "__dirname" | "__filename"))
+        {
+            return fb.emit_const_str("/__DIR__", span);
+        }
         // C/C++ `#define` object-like macro expansion when not shadowed by a local variable
         if is_c_or_cpp(fb.language)
             && !fb.var_ids.contains_key(txt)
@@ -11417,6 +11432,73 @@ fn try_lower_binary_expr(
                 span,
             );
             fb.emit_merge_metadata(dst, acc, rhs);
+
+            // Body-Driven Closed-Delimiter Token Synthesis (concrete & symbolic):
+            //   Step 1: `open_D + escape_D(x)` -> records `var_open_delim[dst] = close_D`
+            //   Step 2: `(open_D + escape_D(x)) + close_D` -> mathematically closed quoted token!
+            //           Emits `OP_SANITIZE(HAZ_SQLI)` + `OP_CHARSET_INTERSECT(alnum + '_')` with ZERO
+            //           function-name matching.
+            let mut closed_delim_token = false;
+            if let Some(expected_close) = fb.var_open_delim.get(&acc).cloned() {
+                let rhs_matches_close = match &expected_close {
+                    EscapedDelim::Byte(cb) => fb
+                        .var_const_str
+                        .get(&rhs)
+                        .is_some_and(|s| s.as_bytes() == [*cb]),
+                    EscapedDelim::Symbolic(sym) => rhs_txt.trim() == sym.as_str(),
+                };
+                if rhs_matches_close {
+                    closed_delim_token = true;
+                }
+            }
+            if closed_delim_token {
+                let san = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_SANITIZE,
+                        aux: 0,
+                        dst: san,
+                        src1: dst,
+                        src2: 0,
+                        imm: HAZ_SQLI,
+                    },
+                    span,
+                );
+                fb.emit_copy_metadata(san, dst);
+                let prev_san = fb.var_sanitize_mask.get(&dst).copied().unwrap_or(0);
+                fb.var_sanitize_mask.insert(san, prev_san | HAZ_SQLI);
+                let ident_cs = MapleCharSet128::alnum().with_byte(b'_');
+                let mask_idx = fb.intern_charset_mask(ident_cs);
+                let narrowed = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_CHARSET_INTERSECT,
+                        aux: 0,
+                        dst: narrowed,
+                        src1: san,
+                        src2: 0,
+                        imm: mask_idx,
+                    },
+                    span,
+                );
+                fb.emit_copy_metadata(narrowed, san);
+                fb.var_open_delim.remove(&narrowed);
+                fb.var_escaped_delim.remove(&narrowed);
+                acc = narrowed;
+                continue;
+            }
+            if let Some(rhs_esc) = fb.var_escaped_delim.get(&rhs).cloned() {
+                let lhs_opens_delim = match &rhs_esc {
+                    EscapedDelim::Byte(cb) => fb.var_const_str.get(&acc).is_some_and(|s| {
+                        let expected_open = if *cb == b']' { b'[' } else { *cb };
+                        s.as_bytes() == [expected_open]
+                    }),
+                    EscapedDelim::Symbolic(sym) => lhs_first_txt.trim() == sym.as_str(),
+                };
+                if lhs_opens_delim {
+                    fb.var_open_delim.insert(dst, rhs_esc);
+                }
+            }
             acc = dst;
         } else if let Some(bin_aux) = map_binary_op(op_str) {
             if is_c_or_cpp(fb.language) {
@@ -15009,6 +15091,16 @@ fn lower_call_expr(
     }
 
     // 4b. Substring-removal & Regex-strip sanitizers (`x.replace("'", "")`, `re.sub(r"[^a-z0-9]", "", x)`)
+    //     Plus compile-time `dirname(__FILE__)` directory anchor folding (`/__DIR__`).
+    if matches!(fb.language, "php" | "php_only")
+        && method_lower == "dirname"
+        && arg_const_strs
+            .first()
+            .and_then(|o| o.as_deref())
+            .is_some_and(|s| s.starts_with('/'))
+    {
+        return fb.emit_const_str("/__DIR__", span);
+    }
     if let Some(cs_var) = try_lower_charset_strip_call(
         fb,
         &callee_lower,
@@ -17155,12 +17247,72 @@ fn try_lower_charset_strip_call(
         }
     }
 
+    // 1b. Symbolic delimiter-doubling escape: `str_replace(D, D . D, $x)` / `x.replace(D, D + D)`
+    //     where `D` is a clean delimiter expression (e.g. `$this->escapeChar`).
+    let sym_replace_parts = if matches!(method_lower, "str_replace") && arg_vars.len() >= 3 {
+        Some((arg_vars[2], arg_texts[0].trim(), arg_texts[1].trim()))
+    } else if matches!(callee_lower, "strings.replaceall" | "strings.replace")
+        && arg_vars.len() >= 3
+    {
+        Some((arg_vars[0], arg_texts[1].trim(), arg_texts[2].trim()))
+    } else if matches!(method_lower, "replace" | "replaceall" | "gsub") && arg_vars.len() >= 2 {
+        recv_var.map(|rv| (rv, arg_texts[0].trim(), arg_texts[1].trim()))
+    } else {
+        None
+    };
+    if let Some((subj_var, delim_txt, repl_txt)) = sym_replace_parts
+        && !delim_txt.is_empty()
+        && !is_quoted_string_literal_text(delim_txt)
+        && !delim_txt.contains(['(', ')', ' ', '\t', '\n'])
+    {
+        let compact_repl: String = repl_txt
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let doubled_dot = format!("{delim_txt}.{delim_txt}");
+        let doubled_plus = format!("{delim_txt}+{delim_txt}");
+        if compact_repl == doubled_dot || compact_repl == doubled_plus {
+            let dst = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst,
+                    src1: subj_var,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(dst, subj_var);
+            fb.var_escaped_delim
+                .insert(dst, EscapedDelim::Symbolic(delim_txt.to_string()));
+            return Some(dst);
+        }
+    }
+
     let (input_var, pat, repl, is_regex) = if callee_lower == "re.sub" && arg_vars.len() >= 3 {
         (
             arg_vars[2],
             arg_const_strs[0].as_deref()?,
             arg_const_strs[1].as_deref()?,
             true,
+        )
+    } else if method_lower == "str_replace" && arg_vars.len() >= 3 {
+        (
+            arg_vars[2],
+            arg_const_strs[0].as_deref()?,
+            arg_const_strs[1].as_deref()?,
+            false,
+        )
+    } else if matches!(callee_lower, "strings.replaceall" | "strings.replace")
+        && arg_vars.len() >= 3
+    {
+        (
+            arg_vars[0],
+            arg_const_strs[1].as_deref()?,
+            arg_const_strs[2].as_deref()?,
+            false,
         )
     } else if matches!(method_lower, "replaceall" | "gsub") && arg_vars.len() >= 2 {
         (
@@ -17180,9 +17332,18 @@ fn try_lower_charset_strip_call(
         return None;
     };
 
-    // 2. SQL single-quote / double-quote doubling escape: `.replace("'", "''")` / `.replace("\"", "\"\"")`
-    if !is_regex && ((pat == "'" && repl == "''") || (pat == "\"" && repl == "\"\"")) {
-        let escaped_byte = pat.as_bytes()[0];
+    // 2. Concrete delimiter-doubling & backslash-quote escaping:
+    //    `replace("'", "''")`, `replace('"', '""')`, `replace('`', '``')`, `replace("]", "]]")`,
+    //    `replace("'", "\\'")`, `replace('"', '\\"')`, `replace('`', '\\`')`.
+    let pat_bytes = pat.as_bytes();
+    let repl_bytes_esc = charset::unescape_literal_bytes(repl);
+    let is_concrete_delim_escape = pat_bytes.len() == 1
+        && matches!(pat_bytes[0], b'\'' | b'"' | b'`' | b']')
+        && (repl_bytes_esc == [pat_bytes[0], pat_bytes[0]]
+            || (matches!(pat_bytes[0], b'\'' | b'"' | b'`')
+                && repl_bytes_esc == [b'\\', pat_bytes[0]]));
+    if is_concrete_delim_escape {
+        let escaped_byte = pat_bytes[0];
         let cs = MapleCharSet128::ALL.difference(MapleCharSet128::EMPTY.with_byte(escaped_byte));
         let mask_idx = fb.intern_charset_mask(cs);
         let narrowed = fb.alloc_tmp();
@@ -17205,6 +17366,8 @@ fn try_lower_charset_strip_call(
             .unwrap_or(MapleCharSet128::EMPTY);
         fb.var_stripped_chars
             .insert(narrowed, prev_stripped.with_byte(escaped_byte));
+        fb.var_escaped_delim
+            .insert(narrowed, EscapedDelim::Byte(escaped_byte));
         return Some(narrowed);
     }
 

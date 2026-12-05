@@ -873,30 +873,26 @@ pub fn charset_for_builtin_sanitizer(callee_lower: &str) -> Option<MapleCharSet1
         return Some(MapleCharSet128::after_sql_escape());
     }
 
-    // SQL identifier-quoting sanitizers (Django `quote_name`, ActiveRecord `quote_table_name`/
-    // `quote_column_name`, psycopg/pg `quote_ident`/`escape_identifier`, mysql2 `escapeId`,
-    // pg-format `format.ident`, etc.)
+    // External C/npm DB-driver SQL identifier-quoting primitives (`pg_escape_identifier`,
+    // `quote_ident`, `mysql2` `escapeId`, `pg` `escapeIdentifier`)
     if matches!(
         leaf,
-        "quote_name"
-            | "quote_table_name"
-            | "quote_column_name"
-            | "quote_identifier"
-            | "quoteidentifier"
-            | "quote_ident"
-            | "escape_identifier"
-            | "escapeid"
-            | "escapeidentifier"
-            | "escapeidentifiers"
-    ) || callee_lower == "format.ident"
-        || callee_lower.ends_with(".format.ident")
-    {
+        "pg_escape_identifier" | "quote_ident" | "escapeid" | "escapeidentifier"
+    ) {
         return Some(MapleCharSet128::alnum().with_byte(b'_'));
     }
 
     // Path / filename sanitizers
     if callee_lower == "secure_filename" || leaf == "secure_filename" {
         return Some(MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(b"_-")));
+    }
+    // POSIX / Win32 `basename(path)`: strips directory separators `/` and `\` and NUL byte.
+    if matches!(
+        callee_lower,
+        "basename" | "path.basename" | "os.path.basename" | "filepath.base" | "file.basename"
+    ) || leaf == "basename"
+    {
+        return Some(MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"/\\\0")));
     }
 
     // RFC 3986 percent/URL encoding
@@ -1192,17 +1188,10 @@ mod tests {
     fn sql_identifier_quoting_sanitizers_yield_ident_charset() {
         let expected = MapleCharSet128::alnum().with_byte(b'_');
         for callee in [
-            "connection.ops.quote_name",
-            "conn.quote_table_name",
-            "conn.quote_column_name",
-            "db.quote_identifier",
-            "db.quoteidentifier",
+            "pg_escape_identifier",
             "pg.quote_ident",
-            "client.escape_identifier",
             "mysql.escapeid",
-            "sql.escapeidentifiers",
-            "format.ident",
-            "pg.format.ident",
+            "pg.escapeidentifier",
         ] {
             let cs = charset_for_builtin_sanitizer(callee)
                 .unwrap_or_else(|| panic!("expected charset for {callee}"));
@@ -1212,5 +1201,10 @@ mod tests {
             assert!(!cs.contains_byte(b';'));
             assert!(!cs.contains_byte(b' '));
         }
+        let base_cs = charset_for_builtin_sanitizer("basename").expect("basename charset");
+        assert!(!base_cs.contains_byte(b'/'));
+        assert!(!base_cs.contains_byte(b'\\'));
+        assert!(!base_cs.contains_byte(0));
+        assert!(base_cs.contains_byte(b'.'));
     }
 }
