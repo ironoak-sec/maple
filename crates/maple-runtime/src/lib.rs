@@ -1724,8 +1724,14 @@ mod tests {
                 saw_nonfreed_mask |= !block_freed_mask;
             }
             let must_freed_mask = saw_freed_mask & !saw_nonfreed_mask;
-            for p in 0..MAPLE_MAX_PARAMS {
-                st.out_summary.param_typestate_out[p] = if (must_freed_mask & (1u8 << p)) != 0 {
+            for (p, slot) in st
+                .out_summary
+                .param_typestate_out
+                .iter_mut()
+                .enumerate()
+                .take(MAPLE_MAX_PARAMS)
+            {
+                *slot = if (must_freed_mask & (1u8 << p)) != 0 {
                     TS_FREED
                 } else {
                     0
@@ -5248,8 +5254,13 @@ mod tests {
         .expect("callee summary ok");
         assert_eq!(callee_sum.num_params, 1, "num_params must be preserved");
         assert_eq!(callee_sum.param_typestate_out[0], TS_FREED);
-        for p in 1..MAPLE_MAX_PARAMS {
-            assert_eq!(callee_sum.param_typestate_out[p], 0);
+        for &slot in callee_sum
+            .param_typestate_out
+            .iter()
+            .take(MAPLE_MAX_PARAMS)
+            .skip(1)
+        {
+            assert_eq!(slot, 0);
         }
 
         // 2. Caller across 2 CFG blocks:
@@ -6672,9 +6683,14 @@ mod tests {
         )
         .expect("pass-by-value isolation ok");
 
-        for p in 0..MAPLE_MAX_PARAMS {
+        for (p, &slot) in summary
+            .param_typestate_out
+            .iter()
+            .enumerate()
+            .take(MAPLE_MAX_PARAMS)
+        {
             assert_eq!(
-                summary.param_typestate_out[p], 0,
+                slot, 0,
                 "param {p} must NOT leak non-TS_FREED typestate bits"
             );
         }

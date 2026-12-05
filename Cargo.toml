@@ -13,8 +13,6 @@ version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/ironoak-sec/maple"
-keywords = ["sast", "security", "assembly", "sarif", "ironoak"]
-categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
 ironoak = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "0258c9aa11c7e1f794535933715394546b571cd0" }

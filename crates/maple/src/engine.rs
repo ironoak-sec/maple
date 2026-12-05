@@ -1335,8 +1335,8 @@ fn refine_file_include_codei_summary(
         }
     }
     if saw_codei_sink {
-        for p in 0..n_params {
-            summary.param_to_sink[p] &= !maple_abi::HAZ_CODEI;
+        for slot in &mut summary.param_to_sink[..n_params] {
+            *slot &= !maple_abi::HAZ_CODEI;
         }
     }
 }
