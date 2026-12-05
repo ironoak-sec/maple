@@ -44,10 +44,10 @@ use maple_runtime::{
     solve_cfg_with_masks,
 };
 use maple_verify::{
-    DifferentialVerdict, EmbeddedLang, HoleConstraint, IacFinding, all_iac_rules,
-    all_polyglot_static_rules, analyze_iac_file, analyze_polyglot_static_file,
+    DifferentialVerdict, EmbeddedLang, HoleConstraint, IacFinding, PathVerdict, UrlVerdict,
+    all_iac_rules, all_polyglot_static_rules, analyze_iac_file, analyze_polyglot_static_file,
     default_required_charset_for_rule, detect_and_prove_embedded_shape, format_witness_chars,
-    prove_differential_ast,
+    prove_differential_ast, prove_path_containment, prove_url_origin_invariance,
 };
 
 use crate::ioq::evaluate_ioq_rules;
@@ -1169,8 +1169,10 @@ fn analyze_function_pass3(
 
     let allow_library_root_param_hits = !ctx.file_has_explicit_entrypoint[file_idx]
         && !called
+        && !func.is_non_public
         && func.num_params > 0
-        && is_public_library_api_name(&func.name);
+        && is_public_library_api_name(&func.name)
+        && !is_unit_test_function(path, &func.name, func.class_name.as_deref());
 
     let Ok(_) = solve_cfg_with_growth(
         &func.blocks,
@@ -1336,21 +1338,112 @@ fn analyze_function_pass3(
             diff_decided = true;
         }
 
-        // On-demand RFC 3986 URL authority/origin invariance proof for SSRF (rule 5):
-        // when the reconstructed URL has a compile-time static authority (all holes sit
-        // strictly after `/`, `?`, or `#`) or a static loopback host with non-authority-
-        // breaking port holes (excluding `@`, `/`, `\`, `?`, `#`), attacker input cannot
-        // redirect the request to an attacker-controlled host -> suppress.
+        // On-demand Path Traversal algebraic containment proof (rule 4):
+        // proves directory containment over POSIX/Win32 path grammar + per-hole MapleCharSet128.
         if !diff_decided
-            && hit.rule_id == 5
+            && hit.rule_id == 4
             && !is_typestate_hit
             && let Some(sym) =
                 eval_symbolic_string(ctx.ws_funcs, gid as u32, hit.var_id as u16, hit.inst_idx)
-            && is_ssrf_authority_invariant(&sym, scratch, hit_charset)
         {
-            *sec_suppressed += 1;
-            suppressed = true;
-            diff_decided = true;
+            let fb_cs = (!hit_charset.is_empty()).then_some(hit_charset);
+            let (holes, _, _) =
+                build_hole_constraints(&sym, scratch, fb_cs, Some(maple_abi::HAZ_PATH));
+            match prove_path_containment(&sym.template, &holes) {
+                PathVerdict::PathInvariant { .. } => {
+                    *sec_suppressed += 1;
+                    suppressed = true;
+                    diff_decided = true;
+                }
+                PathVerdict::PathEscapable {
+                    witness_chars,
+                    detail,
+                    ..
+                } => {
+                    *sec_verified += 1;
+                    let d = if !witness_chars.is_empty() {
+                        format!("{detail}; witness chars {witness_chars:?}")
+                    } else {
+                        detail
+                    };
+                    verified_ctx = Some(("path", d));
+                    diff_decided = true;
+                }
+                PathVerdict::Inconclusive => {}
+            }
+        }
+
+        // On-demand RFC 3986 / WHATWG URL authority & origin invariance proof for SSRF (rule 5)
+        // and Open Redirect (rule 11).
+        if !diff_decided
+            && matches!(hit.rule_id, 5 | 11)
+            && !is_typestate_hit
+            && let Some(sym) =
+                eval_symbolic_string(ctx.ws_funcs, gid as u32, hit.var_id as u16, hit.inst_idx)
+        {
+            let fb_cs = (!hit_charset.is_empty()).then_some(hit_charset);
+            let haz = if hit.rule_id == 5 {
+                maple_abi::HAZ_SSRF
+            } else {
+                maple_abi::HAZ_REDIRECT
+            };
+            let (holes, _, _) = build_hole_constraints(&sym, scratch, fb_cs, Some(haz));
+            match prove_url_origin_invariance(&sym.template, &holes, hit.rule_id) {
+                UrlVerdict::OriginInvariant { .. } => {
+                    // Raw HTTP header setters (`AddHeader("Location", "/path?x=" + data)`) remain
+                    // vulnerable to CRLF Response Splitting (CWE-113) even when the URL prefix is
+                    // origin-invariant, unless `\r` and `\n` have been stripped from `hit_charset`.
+                    let is_raw_header_crlf = hit.rule_id == 11
+                        && (hit_charset.is_empty()
+                            || hit_charset.contains_byte(b'\r')
+                            || hit_charset.contains_byte(b'\n'))
+                        && func
+                            .inst_spans
+                            .get(hit.inst_idx as usize)
+                            .and_then(|&(s, e)| src.get(s as usize..e as usize))
+                            .is_some_and(|snippet| {
+                                let low = snippet.to_ascii_lowercase();
+                                low.contains("addheader")
+                                    || low.contains("setheader")
+                                    || low.contains("putheader")
+                                    || low.contains("appendheader")
+                                    || low.contains("header(")
+                                    || low.contains("headers.add(")
+                                    || low.contains("headers.set(")
+                            });
+                    if !is_raw_header_crlf {
+                        *sec_suppressed += 1;
+                        suppressed = true;
+                        diff_decided = true;
+                    }
+                }
+                UrlVerdict::OriginMutable {
+                    witness_chars,
+                    detail,
+                    ..
+                } => {
+                    if hit.rule_id == 5 && is_ssrf_authority_invariant(&sym, scratch, hit_charset) {
+                        *sec_suppressed += 1;
+                        suppressed = true;
+                    } else {
+                        *sec_verified += 1;
+                        let d = if !witness_chars.is_empty() {
+                            format!("{detail}; witness chars {witness_chars:?}")
+                        } else {
+                            detail
+                        };
+                        verified_ctx = Some(("url", d));
+                    }
+                    diff_decided = true;
+                }
+                UrlVerdict::Inconclusive => {
+                    if hit.rule_id == 5 && is_ssrf_authority_invariant(&sym, scratch, hit_charset) {
+                        *sec_suppressed += 1;
+                        suppressed = true;
+                        diff_decided = true;
+                    }
+                }
+            }
         }
 
         // CharSet128 grammar-slot fallback when differential AST proof was inconclusive or N/A.
@@ -1650,6 +1743,13 @@ fn analyze_function_pass3(
             tainted_receivers.insert(cs.ret_var);
         }
     }
+    if !tainted_receivers.is_empty() {
+        for inst in func_insts {
+            if inst.op == OP_COPY && tainted_receivers.contains(&inst.src1) {
+                tainted_receivers.insert(inst.dst);
+            }
+        }
+    }
 
     for cs in &func.call_sites {
         if hit_inst_indices.contains(&cs.inst_idx) {
@@ -1661,7 +1761,9 @@ fn analyze_function_pass3(
         }
 
         if cs.resolved_targets.is_empty() {
-            if is_non_execution_log_or_format_call(&cs.method_name) {
+            if is_non_execution_log_or_format_call(&cs.method_name)
+                || is_non_execution_builtin_or_predicate(&cs.method_name)
+            {
                 continue;
             }
             for &arg_var in &cs.arg_vars {
@@ -1670,7 +1772,8 @@ fn analyze_function_pass3(
                 };
                 let arg_has_ext = (arg_slot.taint & ALL_SOURCE_BITS) != 0;
                 let arg_has_param = (arg_slot.taint & PARAM_TAG_MASK) != 0;
-                if !arg_has_ext && !(allow_param_shape && arg_has_param) {
+                let arg_from_tainted_recv = tainted_receivers.contains(&arg_var);
+                if !arg_has_ext && !arg_from_tainted_recv && !(allow_param_shape && arg_has_param) {
                     continue;
                 }
                 let Some(sym) =
@@ -1748,7 +1851,8 @@ fn analyze_function_pass3(
                 .next()
                 .unwrap_or(&boundary.boundary_callee);
             if boundary.known_rule_id.is_none()
-                && is_non_execution_log_or_format_call(boundary_leaf)
+                && (is_non_execution_log_or_format_call(boundary_leaf)
+                    || is_non_execution_builtin_or_predicate(boundary_leaf))
             {
                 continue;
             }
@@ -1913,6 +2017,8 @@ fn embedded_lang_for_rule(rule_id: u32, host_lang: &str) -> Option<EmbeddedLang>
         10 => match host_lang {
             "python" => Some(EmbeddedLang::Python),
             "javascript" | "typescript" => Some(EmbeddedLang::JavaScript),
+            "php" | "php_only" => Some(EmbeddedLang::Php),
+            "ruby" => Some(EmbeddedLang::Ruby),
             _ => None,
         },
         _ => None,
@@ -1972,13 +2078,29 @@ fn is_param_only_pass_through_wrapper(
         .get(hit.inst_idx as usize)
         .and_then(|&(s, e)| src.get(s as usize..e as usize))
         .unwrap_or("");
-    let sink_callee = sink_text
-        .split('(')
-        .next()
-        .unwrap_or("")
-        .rsplit(['.', ':', '>', ' '])
+    let sink_trimmed = sink_text.trim_start();
+    let sink_after_ret = sink_trimmed
+        .strip_prefix("return")
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '('))
+        .map_or(sink_trimmed, str::trim_start);
+    let leading_kw = sink_after_ret
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .next()
         .unwrap_or("");
+    let sink_callee = if matches!(
+        leading_kw.to_ascii_lowercase().as_str(),
+        "require" | "require_once" | "include" | "include_once" | "eval" | "exec"
+    ) {
+        leading_kw
+    } else {
+        sink_text
+            .split('(')
+            .next()
+            .unwrap_or("")
+            .rsplit(['.', ':', '>', ' '])
+            .next()
+            .unwrap_or("")
+    };
     let sink_tokens = split_ident(sink_callee);
     fn_tokens
         .iter()
@@ -1986,7 +2108,7 @@ fn is_param_only_pass_through_wrapper(
 }
 
 fn is_non_execution_log_or_format_call(method_name: &str) -> bool {
-    let lower = method_name.to_ascii_lowercase();
+    let lower = method_name.trim_start_matches('\\').to_ascii_lowercase();
     matches!(
         lower.as_str(),
         "log"
@@ -2015,6 +2137,114 @@ fn is_non_execution_log_or_format_call(method_name: &str) -> bool {
             | "repr"
             | "to_string"
             | "tostring"
+    )
+}
+
+/// Pure language type/null/emptiness predicates and length/string/regex/encoding inspection
+/// builtins that never execute SQL, Bash, HTML, or Code. Used only to suppress speculative
+/// unresolved call-boundary shape warnings when `known_rule_id.is_none()`.
+fn is_non_execution_builtin_or_predicate(method_name: &str) -> bool {
+    let lower = method_name.trim_start_matches('\\').to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        // Null / type / emptiness / existence / membership predicates
+        "is_null"
+            | "isset"
+            | "empty"
+            | "unset"
+            | "is_string"
+            | "is_array"
+            | "is_int"
+            | "is_integer"
+            | "is_float"
+            | "is_bool"
+            | "is_numeric"
+            | "is_object"
+            | "is_scalar"
+            | "is_callable"
+            | "is_iterable"
+            | "isinstance"
+            | "issubclass"
+            | "hasattr"
+            | "getattr"
+            | "callable"
+            | "typeof"
+            | "isarray"
+            | "isnan"
+            | "isfinite"
+            | "is_a"
+            | "gettype"
+            | "get_class"
+            | "class_exists"
+            | "method_exists"
+            | "function_exists"
+            | "property_exists"
+            | "defined"
+            | "in_array"
+            | "array_key_exists"
+            | "key_exists"
+            // Pure length / string / regex / encoding / formatting inspection builtins
+            | "len"
+            | "strlen"
+            | "mb_strlen"
+            | "count"
+            | "sizeof"
+            | "trim"
+            | "ltrim"
+            | "rtrim"
+            | "strpos"
+            | "stripos"
+            | "strrpos"
+            | "substr"
+            | "mb_substr"
+            | "str_contains"
+            | "str_starts_with"
+            | "str_ends_with"
+            | "strtolower"
+            | "strtoupper"
+            | "str_replace"
+            | "str_ireplace"
+            | "preg_match"
+            | "preg_match_all"
+            | "preg_replace"
+            | "explode"
+            | "implode"
+            | "join"
+            | "split"
+            | "startswith"
+            | "endswith"
+            | "strip"
+            | "lstrip"
+            | "rstrip"
+            | "lower"
+            | "upper"
+            | "replace"
+            | "match"
+            | "search"
+            | "indexof"
+            | "includes"
+            | "slice"
+            | "substring"
+            | "charat"
+            | "charcodeat"
+            | "encode"
+            | "decode"
+            | "json_encode"
+            | "json_decode"
+            | "base64_encode"
+            | "base64_decode"
+            | "urlencode"
+            | "rawurlencode"
+            | "md5"
+            | "sha1"
+            | "hash"
+            | "bin2hex"
+            | "hex2bin"
+            | "sprintf"
+            | "vsprintf"
+            | "printf"
+            | "snprintf"
+            | "format"
     )
 }
 
@@ -2622,6 +2852,24 @@ fn is_public_library_api_name(name: &str) -> bool {
             name,
             "<top_level>" | "init" | "constructor" | "new" | "main"
         )
+}
+
+/// Returns `true` when a function is clearly a unit test harness method (`test_*`, `testFoo` in a
+/// `*Test` class, or inside a `/Tests/` / `/__tests__/` unit-test directory) so uncalled test
+/// methods are never promoted as speculative public library roots (`allow_library_root_param_hits`).
+/// Functions with explicit attacker sources (`has_explicit_source`) are unaffected.
+fn is_unit_test_function(path: &str, name: &str, class_name: Option<&str>) -> bool {
+    let in_tests_dir = path.split(['/', '\\']).any(|seg| {
+        let sl = seg.to_ascii_lowercase();
+        matches!(sl.as_str(), "tests" | "__tests__" | "spec" | "specs")
+    });
+    if in_tests_dir {
+        return true;
+    }
+    let is_test_method_name = name.starts_with("test_")
+        || (name.starts_with("test") && name.as_bytes().get(4).is_some_and(u8::is_ascii_uppercase));
+    let is_test_class = class_name.is_some_and(|c| c.ends_with("Test") || c.ends_with("Tests"));
+    is_test_method_name && is_test_class
 }
 
 fn limits_for_source(len: usize) -> Limits {
@@ -3974,6 +4222,11 @@ fn is_explicit_nullable_stdlib(name: &str) -> bool {
             | "strdup"
             | "strndup"
             | "aligned_alloc"
+            | "match"
+            | "exec"
+            | "search"
+            | "querySelector"
+            | "getElementById"
     )
 }
 
@@ -4538,6 +4791,7 @@ fn is_null_deref_from_nonnull_contract(
             .unwrap_or(&line_txt);
         let bytes = rhs.as_bytes();
         let mut i = 0usize;
+        let mut matched_contract = false;
         while i < bytes.len() {
             if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
                 let start = i;
@@ -4549,18 +4803,71 @@ fn is_null_deref_from_nonnull_contract(
                 while k < bytes.len() && bytes[k].is_ascii_whitespace() {
                     k += 1;
                 }
-                if k < bytes.len()
-                    && bytes[k] == b'('
-                    && contracts.contains(ident)
-                    && !is_explicit_nullable_stdlib(ident)
-                {
-                    return true;
+                if k < bytes.len() && bytes[k] == b'(' {
+                    // If ANY call on this RHS expression is an explicitly nullable stdlib
+                    // producer (e.g. `String(data).match(...)` where `String` is non-null but
+                    // `.match(...)` can return `null`), never suppress the null-deref!
+                    if is_explicit_nullable_stdlib(ident) {
+                        return false;
+                    }
+                    if contracts.contains(ident) {
+                        matched_contract = true;
+                    }
                 }
                 continue;
             }
             i += 1;
         }
+        if matched_contract {
+            return true;
+        }
     }
 
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_execution_builtin_predicates_and_string_inspectors_excluded() {
+        for name in [
+            "is_null",
+            "\\is_null",
+            "isset",
+            "empty",
+            "is_string",
+            "isinstance",
+            "typeof",
+            "strlen",
+            "mb_strlen",
+            "preg_match",
+            "str_replace",
+            "json_encode",
+            "base64_encode",
+            "vsprintf",
+            "sprintf",
+        ] {
+            assert!(
+                is_non_execution_builtin_or_predicate(name),
+                "expected {name} to be recognized as non-execution inspection builtin"
+            );
+        }
+        for exec_sink in [
+            "query",
+            "execute",
+            "exec",
+            "eval",
+            "system",
+            "unserialize",
+            "shell_exec",
+            "prepare",
+        ] {
+            assert!(
+                !is_non_execution_builtin_or_predicate(exec_sink),
+                "execution/query callee {exec_sink} must NOT be excluded"
+            );
+        }
+    }
 }

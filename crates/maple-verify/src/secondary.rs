@@ -150,6 +150,8 @@ thread_local! {
     static BASH_PARSER: RefCell<Parser<'static>> = RefCell::new(Parser::new(Language::bash()));
     static JS_PARSER: RefCell<Parser<'static>> = RefCell::new(Parser::new(Language::javascript()));
     static PY_PARSER: RefCell<Parser<'static>> = RefCell::new(Parser::new(Language::python()));
+    static PHP_PARSER: RefCell<Parser<'static>> = RefCell::new(Parser::new(Language::php_only()));
+    static RUBY_PARSER: RefCell<Parser<'static>> = RefCell::new(Parser::new(Language::ruby()));
 }
 
 fn parse_with_cached(
@@ -978,7 +980,7 @@ fn is_in_bash_comment(src: &str, byte_pos: usize) -> bool {
 }
 
 // =============================================================================
-// Two-Compiler Differential AST-Invariance Prover (SQL / HTML / Bash / JS / Python)
+// Two-Compiler Differential AST-Invariance Prover (SQL / HTML / Bash / JS / Python / PHP / Ruby)
 // =============================================================================
 
 /// Maximum number of distinct tainted hole sentinels (`__MAPLE_H0__` .. `__MAPLE_H7__`)
@@ -1008,6 +1010,8 @@ pub enum EmbeddedLang {
     Bash,
     JavaScript,
     Python,
+    Php,
+    Ruby,
 }
 
 impl EmbeddedLang {
@@ -1016,7 +1020,7 @@ impl EmbeddedLang {
             Self::Sql => 1,
             Self::Bash => 2,
             Self::Html => 3,
-            Self::JavaScript | Self::Python => 10,
+            Self::JavaScript | Self::Python | Self::Php | Self::Ruby => 10,
         }
     }
 
@@ -1025,7 +1029,7 @@ impl EmbeddedLang {
             Self::Sql => maple_abi::HAZ_SQLI,
             Self::Bash => maple_abi::HAZ_CMDI,
             Self::Html => maple_abi::HAZ_XSS,
-            Self::JavaScript | Self::Python => maple_abi::HAZ_CODEI,
+            Self::JavaScript | Self::Python | Self::Php | Self::Ruby => maple_abi::HAZ_CODEI,
         }
     }
 
@@ -1036,6 +1040,8 @@ impl EmbeddedLang {
             Self::Bash => "bash",
             Self::JavaScript => "javascript",
             Self::Python => "python",
+            Self::Php => "php",
+            Self::Ruby => "ruby",
         }
     }
 
@@ -1046,6 +1052,8 @@ impl EmbeddedLang {
             "bash" => Some(Self::Bash),
             "javascript" | "typescript" | "js" | "ts" => Some(Self::JavaScript),
             "python" | "py" => Some(Self::Python),
+            "php" | "php_only" => Some(Self::Php),
+            "ruby" | "rb" => Some(Self::Ruby),
             _ => None,
         }
     }
@@ -1163,6 +1171,8 @@ enum ProbeParser {
     Bash,
     JavaScript,
     Python,
+    Php,
+    Ruby,
 }
 
 impl ProbeParser {
@@ -1173,6 +1183,8 @@ impl ProbeParser {
             EmbeddedLang::Bash => Self::Bash,
             EmbeddedLang::JavaScript => Self::JavaScript,
             EmbeddedLang::Python => Self::Python,
+            EmbeddedLang::Php => Self::Php,
+            EmbeddedLang::Ruby => Self::Ruby,
         }
     }
 
@@ -1183,6 +1195,8 @@ impl ProbeParser {
             Self::Bash => parse_with_cached(&BASH_PARSER, Language::bash, source),
             Self::JavaScript => parse_with_cached(&JS_PARSER, Language::javascript, source),
             Self::Python => parse_with_cached(&PY_PARSER, Language::python, source),
+            Self::Php => parse_with_cached(&PHP_PARSER, Language::php_only, source),
+            Self::Ruby => parse_with_cached(&RUBY_PARSER, Language::ruby, source),
         }
     }
 }
@@ -1334,7 +1348,10 @@ fn is_valid_baseline(lang: EmbeddedLang, tree: &Tree<'static>) -> bool {
                 )
             })
         }
-        EmbeddedLang::JavaScript | EmbeddedLang::Python => {
+        EmbeddedLang::JavaScript
+        | EmbeddedLang::Python
+        | EmbeddedLang::Php
+        | EmbeddedLang::Ruby => {
             if root.has_error() {
                 return false;
             }
@@ -1386,6 +1403,42 @@ fn build_candidate_probes(
                 probe: "${maplep}".to_string(),
                 witness_chars: MapleCharSet128::from_bytes(b"${}"),
             });
+        }
+
+        // For PHP, emit crisp `{$maplep}` and `${maplep}` interpolation probes right at `$`
+        // when `{` and `}` also survive inside double-quoted / heredoc string literals.
+        if parser == ProbeParser::Php && b == b'$' && all_bytes_in_charset(charset, b"{$}") {
+            probes.push(CandidateProbe {
+                probe: "{$maplep}".to_string(),
+                witness_chars: MapleCharSet128::from_bytes(b"{$}"),
+            });
+            probes.push(CandidateProbe {
+                probe: "${maplep}".to_string(),
+                witness_chars: MapleCharSet128::from_bytes(b"${}"),
+            });
+        }
+
+        // For Ruby, emit crisp `#{maplep}`, `#@maplep`, and `#$maplep` interpolation probes
+        // right at `#` for double-quoted, backtick, regex, and heredoc literals.
+        if parser == ProbeParser::Ruby && b == b'#' {
+            if all_bytes_in_charset(charset, b"#{}") {
+                probes.push(CandidateProbe {
+                    probe: "#{maplep}".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"#{}"),
+                });
+            }
+            if all_bytes_in_charset(charset, b"#@") {
+                probes.push(CandidateProbe {
+                    probe: "#@maplep".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"#@"),
+                });
+            }
+            if all_bytes_in_charset(charset, b"#$") {
+                probes.push(CandidateProbe {
+                    probe: "#$maplep".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"#$"),
+                });
+            }
         }
 
         // Trailing escape probe for `\` (tests escaping a closing quote `'...'` or `"..."`).
@@ -1541,6 +1594,58 @@ fn build_candidate_probes(
                 });
             }
         }
+        ProbeParser::Php => {
+            // Keyword probes built strictly from surviving lowercase ASCII letters:
+            // inert inside quoted string literals, but mutate the PHP AST in
+            // unquoted code expressions where arbitrary identifiers/constructs are executable.
+            if all_bytes_in_charset(charset, b"return") {
+                probes.push(CandidateProbe {
+                    probe: "return".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"return"),
+                });
+            }
+            if all_bytes_in_charset(charset, b"eval") {
+                probes.push(CandidateProbe {
+                    probe: "eval".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"eval"),
+                });
+            }
+            if all_bytes_in_charset(charset, b"function") {
+                probes.push(CandidateProbe {
+                    probe: "function".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"function"),
+                });
+            }
+            if all_bytes_in_charset(charset, b"*/") {
+                probes.push(CandidateProbe {
+                    probe: "*/maplep".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"*/"),
+                });
+            }
+        }
+        ProbeParser::Ruby => {
+            // Keyword probes built strictly from surviving lowercase ASCII letters:
+            // inert inside quoted string literals, but mutate the Ruby AST in
+            // unquoted code expressions where arbitrary identifiers/methods are executable.
+            if all_bytes_in_charset(charset, b"return") {
+                probes.push(CandidateProbe {
+                    probe: "return".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"return"),
+                });
+            }
+            if all_bytes_in_charset(charset, b"end") {
+                probes.push(CandidateProbe {
+                    probe: "end".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"end"),
+                });
+            }
+            if all_bytes_in_charset(charset, b"eval") {
+                probes.push(CandidateProbe {
+                    probe: "eval".to_string(),
+                    witness_chars: MapleCharSet128::from_bytes(b"eval"),
+                });
+            }
+        }
     }
 
     probes
@@ -1559,6 +1664,9 @@ fn describe_node_slot(prefix: &str, tree: &Tree<'static>, start: usize, end: usi
             "string_literal"
                 | "single_quoted_string"
                 | "double_quoted_string"
+                | "single_string"
+                | "double_string"
+                | "shell_command_expression"
                 | "quoted_identifier"
                 | "attribute_value"
                 | "attribute_name"
@@ -1863,6 +1971,8 @@ pub fn prove_differential_ast(
         EmbeddedLang::Bash => "Bash",
         EmbeddedLang::JavaScript => "JavaScript",
         EmbeddedLang::Python => "Python",
+        EmbeddedLang::Php => "PHP",
+        EmbeddedLang::Ruby => "Ruby",
     };
 
     let mut slots_checked = 0usize;
@@ -2422,6 +2532,503 @@ pub fn detect_and_prove_embedded_shape(
     None
 }
 
+// =============================================================================
+// Formal Path Traversal Algebraic Containment Prover (`rule_id = 4`)
+// =============================================================================
+
+/// Verdict produced by the formal POSIX/Win32 path traversal algebraic containment prover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathVerdict {
+    /// Proven path-contained: no substitution drawn from any tainted hole's
+    /// surviving [`MapleCharSet128`] can inject a directory separator, NUL byte,
+    /// drive-letter prefix, or bare `..` parent-traversal segment.
+    PathInvariant { detail: String },
+    /// Proven path-escapable: surviving characters in `var_id`'s charset allow
+    /// escaping the intended base directory or segment.
+    PathEscapable {
+        var_id: u16,
+        witness_chars: Vec<char>,
+        detail: String,
+    },
+    /// Template lacks a verifiable hole/base-directory structure or has an empty charset.
+    Inconclusive,
+}
+
+/// Scans `template` for `__MAPLE_H0__`..`__MAPLE_H7__` placeholders and returns
+/// their exact byte spans in `template`, sorted by ascending byte offset.
+fn find_raw_hole_occurrences(template: &str) -> Vec<HoleOccurrence> {
+    let mut occs = Vec::new();
+    let bytes = template.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let Some(rel) = template[i..].find(HOLE_SENTINEL_PREFIX) else {
+            break;
+        };
+        let pos = i + rel;
+        if pos + HOLE_SENTINEL_LEN <= bytes.len()
+            && (b'0'..=b'7').contains(&bytes[pos + 9])
+            && bytes[pos + 10] == b'_'
+            && bytes[pos + 11] == b'_'
+        {
+            let hole_id = bytes[pos + 9] - b'0';
+            occs.push(HoleOccurrence {
+                hole_id,
+                start: pos,
+                end: pos + HOLE_SENTINEL_LEN,
+            });
+            i = pos + HOLE_SENTINEL_LEN;
+        } else {
+            i = pos + HOLE_SENTINEL_PREFIX.len();
+        }
+    }
+
+    occs
+}
+
+/// Collects characters from `candidates` that are present in `cs`, preserving order.
+fn collect_witness_chars(cs: MapleCharSet128, candidates: &[u8]) -> Vec<char> {
+    candidates
+        .iter()
+        .copied()
+        .filter(|&b| cs.contains_byte(b))
+        .map(|b| b as char)
+        .collect()
+}
+
+/// Formal POSIX/Win32 path traversal algebraic containment prover (`rule_id = 4`).
+///
+/// Proves whether every active `HAZ_PATH` hole in `template` is algebraically confined
+/// to a single path segment under a non-empty literal prefix given its surviving
+/// [`MapleCharSet128`].
+pub fn prove_path_containment(template: &str, holes: &[HoleConstraint]) -> PathVerdict {
+    if holes.is_empty() {
+        return PathVerdict::Inconclusive;
+    }
+
+    let raw_occs = find_raw_hole_occurrences(template);
+    if raw_occs.is_empty() {
+        return PathVerdict::Inconclusive;
+    }
+
+    let matching_holes: Vec<HoleConstraint> = holes
+        .iter()
+        .copied()
+        .filter(|h| {
+            (h.hole_id as usize) < MAX_MULTI_HOLES
+                && raw_occs.iter().any(|o| o.hole_id == h.hole_id)
+        })
+        .collect();
+    if matching_holes.is_empty() {
+        return PathVerdict::Inconclusive;
+    }
+
+    let active_holes: Vec<HoleConstraint> = matching_holes
+        .iter()
+        .copied()
+        .filter(|h| (h.taint_mask & maple_abi::HAZ_PATH) != 0)
+        .collect();
+    if active_holes.is_empty() {
+        // Only prove PathInvariant when at least one matched hole actually carried taint/param
+        // provenance whose HAZ_PATH bit was explicitly cleared. If all matched holes have
+        // `taint_mask == 0` (e.g. a clean prefix var while a tainted var came from another
+        // CFG branch not reconstructed in `template`), stay conservative (`Inconclusive`).
+        if matching_holes.iter().any(|h| h.taint_mask != 0) {
+            return PathVerdict::PathInvariant {
+                detail: "all path holes already cleared HAZ_PATH".to_string(),
+            };
+        }
+        return PathVerdict::Inconclusive;
+    }
+
+    let mut any_inconclusive = false;
+    let mut holes_checked = 0usize;
+
+    for hole in active_holes {
+        let cs = hole.charset;
+        if cs.is_empty() {
+            any_inconclusive = true;
+            continue;
+        }
+        holes_checked += 1;
+
+        // 1. Directory separator or NUL byte allows arbitrary path escape anywhere.
+        if cs.contains_byte(b'/') || cs.contains_byte(b'\\') || cs.contains_byte(0) {
+            let witness_chars = collect_witness_chars(cs, &[b'/', b'\\', 0]);
+            return PathVerdict::PathEscapable {
+                var_id: hole.var_id,
+                witness_chars,
+                detail: "path hole retains directory separator or NUL byte".to_string(),
+            };
+        }
+
+        // Inspect every occurrence of this hole in `template`.
+        for occ in raw_occs.iter().filter(|o| o.hole_id == hole.hole_id) {
+            // 2. Unprefixed hole at index 0 (no literal base directory prefix).
+            if occ.start == 0 {
+                if cs.contains_byte(b':') || cs.contains_byte(b'.') {
+                    let witness_chars = collect_witness_chars(cs, b":.");
+                    return PathVerdict::PathEscapable {
+                        var_id: hole.var_id,
+                        witness_chars,
+                        detail: "unprefixed path hole allows drive letter or relative traversal"
+                            .to_string(),
+                    };
+                }
+                // Even alnum-only at index 0 can open arbitrary filenames in CWD.
+                any_inconclusive = true;
+                continue;
+            }
+
+            // 3. Non-empty literal prefix before this hole, and `/`, `\`, `\0` are absent.
+            //    Extract the enclosing path segment between the nearest `/` or `\` boundaries
+            //    and inspect all literal bytes outside hole placeholders in that segment.
+            let seg_start = template[..occ.start]
+                .rfind(['/', '\\'])
+                .map_or(0, |idx| idx + 1);
+            let seg_end = template[occ.end..]
+                .find(['/', '\\'])
+                .map_or(template.len(), |rel| occ.end + rel);
+
+            let mut has_non_dot_literal = false;
+            let mut literal_dot_count = 0usize;
+            let mut cursor = seg_start;
+            for seg_occ in raw_occs
+                .iter()
+                .filter(|o| o.start >= seg_start && o.end <= seg_end)
+            {
+                if seg_occ.start > cursor {
+                    for b in template.as_bytes()[cursor..seg_occ.start].iter().copied() {
+                        if b == b'.' {
+                            literal_dot_count += 1;
+                        } else {
+                            has_non_dot_literal = true;
+                        }
+                    }
+                }
+                cursor = seg_occ.end;
+            }
+            if cursor < seg_end {
+                for b in template.as_bytes()[cursor..seg_end].iter().copied() {
+                    if b == b'.' {
+                        literal_dot_count += 1;
+                    } else {
+                        has_non_dot_literal = true;
+                    }
+                }
+            }
+
+            // If any literal character in this segment is not `.`, no separator-free
+            // substitution can ever produce the bare `..` parent-traversal segment.
+            if !has_non_dot_literal {
+                if literal_dot_count <= 2 && cs.contains_byte(b'.') {
+                    return PathVerdict::PathEscapable {
+                        var_id: hole.var_id,
+                        witness_chars: vec!['.'],
+                        detail: "path segment allows '..' parent traversal".to_string(),
+                    };
+                }
+                if literal_dot_count == 2 {
+                    any_inconclusive = true;
+                }
+            }
+        }
+    }
+
+    if any_inconclusive {
+        return PathVerdict::Inconclusive;
+    }
+
+    PathVerdict::PathInvariant {
+        detail: format!(
+            "proven path-contained across {holes_checked} tainted hole(s) under literal prefix"
+        ),
+    }
+}
+
+// =============================================================================
+// Unified RFC 3986 / WHATWG URL Origin & Authority-Invariance Prover
+// (`rule_id = 5` SSRF & `rule_id = 11` Open Redirect)
+// =============================================================================
+
+/// Verdict produced by the RFC 3986 / WHATWG URL origin/authority-invariance prover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UrlVerdict {
+    /// Proven origin/authority-invariant: attacker-controlled holes cannot alter
+    /// the URL's scheme or authority/host.
+    OriginInvariant { detail: String },
+    /// Proven origin/authority-mutable: surviving characters in `var_id`'s charset
+    /// allow redirecting or mutating the URL's scheme or authority/host.
+    OriginMutable {
+        var_id: u16,
+        witness_chars: Vec<char>,
+        detail: String,
+    },
+    /// URL template shape or charset could not be classified with confidence.
+    Inconclusive,
+}
+
+fn first_surviving_witness_char(cs: MapleCharSet128) -> Option<char> {
+    for &b in b"a0" {
+        if cs.contains_byte(b) {
+            return Some(b as char);
+        }
+    }
+    for b in 0x21u8..=0x7Eu8 {
+        if cs.contains_byte(b) {
+            return Some(b as char);
+        }
+    }
+    for b in 0u8..128u8 {
+        if cs.contains_byte(b) {
+            return Some(b as char);
+        }
+    }
+    None
+}
+
+fn url_authority_witness_chars(cs: MapleCharSet128, preferred: &[u8]) -> Vec<char> {
+    let mut chars = collect_witness_chars(cs, preferred);
+    if chars.is_empty()
+        && let Some(ch) = first_surviving_witness_char(cs)
+    {
+        chars.push(ch);
+    }
+    chars
+}
+
+/// Unified RFC 3986 / WHATWG URL origin & authority-invariance prover for
+/// SSRF (`rule_id = 5`) and Open Redirect (`rule_id = 11`).
+pub fn prove_url_origin_invariance(
+    template: &str,
+    holes: &[HoleConstraint],
+    rule_id: u32,
+) -> UrlVerdict {
+    let hazard = match rule_id {
+        5 => maple_abi::HAZ_SSRF,
+        11 => maple_abi::HAZ_REDIRECT,
+        _ => return UrlVerdict::Inconclusive,
+    };
+
+    if holes.is_empty() {
+        return UrlVerdict::Inconclusive;
+    }
+
+    let trimmed = template.trim_start();
+    let raw_occs = find_raw_hole_occurrences(trimmed);
+    if raw_occs.is_empty() {
+        return UrlVerdict::Inconclusive;
+    }
+
+    let matching_holes: Vec<HoleConstraint> = holes
+        .iter()
+        .copied()
+        .filter(|h| {
+            (h.hole_id as usize) < MAX_MULTI_HOLES
+                && raw_occs.iter().any(|o| o.hole_id == h.hole_id)
+        })
+        .collect();
+    if matching_holes.is_empty() {
+        return UrlVerdict::Inconclusive;
+    }
+
+    let active_holes: Vec<HoleConstraint> = matching_holes
+        .iter()
+        .copied()
+        .filter(|h| (h.taint_mask & hazard) != 0)
+        .collect();
+    if active_holes.is_empty() {
+        if matching_holes.iter().any(|h| h.taint_mask != 0) {
+            return UrlVerdict::OriginInvariant {
+                detail: "all URL holes already cleared origin/authority hazard".to_string(),
+            };
+        }
+        return UrlVerdict::Inconclusive;
+    }
+
+    let active_for_id = |hole_id: u8| -> Option<HoleConstraint> {
+        active_holes.iter().copied().find(|h| h.hole_id == hole_id)
+    };
+
+    // Case 1: Full URL with fixed HTTP(S)/WS(S) scheme (`scheme://...`).
+    let lower_prefix: String = trimmed
+        .chars()
+        .take(8)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let scheme_end = if lower_prefix.starts_with("https://") {
+        Some(8)
+    } else if lower_prefix.starts_with("http://") {
+        Some(7)
+    } else if lower_prefix.starts_with("wss://") {
+        Some(6)
+    } else if lower_prefix.starts_with("ws://") {
+        Some(5)
+    } else {
+        None
+    };
+
+    if let Some(scheme_end) = scheme_end {
+        let after_scheme = &trimmed[scheme_end..];
+        let auth_rel_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let auth_abs_end = scheme_end + auth_rel_end;
+        let authority = &after_scheme[..auth_rel_end];
+
+        // If any active hole sits inside the authority (`scheme://...` before `/`, `?`, `#`),
+        // the attacker can mutate the host/authority (or inject `@evil.com` / `.evil.com` / `:port`).
+        for occ in &raw_occs {
+            if occ.start < auth_abs_end
+                && let Some(h) = active_for_id(occ.hole_id)
+            {
+                if h.charset.is_empty() {
+                    return UrlVerdict::Inconclusive;
+                }
+                let witness_chars = url_authority_witness_chars(h.charset, b"@/\\.:?#");
+                return UrlVerdict::OriginMutable {
+                    var_id: h.var_id,
+                    witness_chars,
+                    detail: "URL hole sits inside scheme/authority before path delimiter"
+                        .to_string(),
+                };
+            }
+        }
+
+        // Static non-empty host with no `@`, `\`, whitespace, or holes before `/`, `?`, `#`:
+        // every hole sits strictly in the path/query/fragment under a fixed `scheme://host`.
+        if !authority.is_empty()
+            && !authority.contains("__MAPLE_H")
+            && !authority.contains(['@', '\\'])
+            && !authority.bytes().any(|b| b <= 0x20)
+            && auth_rel_end < after_scheme.len()
+        {
+            return UrlVerdict::OriginInvariant {
+                detail: format!(
+                    "RFC 3986 authority locked to `{}` (all holes follow path/query/fragment delimiter)",
+                    &trimmed[..auth_abs_end]
+                ),
+            };
+        }
+
+        return UrlVerdict::Inconclusive;
+    }
+
+    // Case 2: Relative URL path (Open Redirect `rule_id == 11` only; relative paths are
+    // inconclusive for SSRF since the base origin is not known from the template alone).
+    if trimmed.starts_with('/') {
+        // Protocol-relative `//...` or WHATWG backslash authority `/\...`.
+        if trimmed.starts_with("//") || trimmed.starts_with("/\\") {
+            let after_prefix = &trimmed[2..];
+            let auth_rel_end = after_prefix
+                .find(['/', '?', '#'])
+                .unwrap_or(after_prefix.len());
+            let auth_abs_end = 2 + auth_rel_end;
+            for occ in &raw_occs {
+                if occ.start < auth_abs_end
+                    && let Some(h) = active_for_id(occ.hole_id)
+                {
+                    if h.charset.is_empty() {
+                        return UrlVerdict::Inconclusive;
+                    }
+                    let witness_chars = url_authority_witness_chars(h.charset, b"@/\\.:?#");
+                    return UrlVerdict::OriginMutable {
+                        var_id: h.var_id,
+                        witness_chars,
+                        detail: "protocol-relative URL hole sits inside authority".to_string(),
+                    };
+                }
+            }
+            return UrlVerdict::Inconclusive;
+        }
+
+        if rule_id != 11 {
+            return UrlVerdict::Inconclusive;
+        }
+
+        let first_occ = raw_occs[0];
+        // Subcase 2a: Leading `/` followed by a non-`/`, non-`\`, non-control/whitespace
+        // literal character before any hole (e.g. `/users/__MAPLE_H0__`, `/dashboard?next=__MAPLE_H0__`).
+        if first_occ.start > 1 {
+            let between = &trimmed[1..first_occ.start];
+            let first_non_ignorable = between
+                .bytes()
+                .find(|&b| !matches!(b, b'\t' | b'\n' | b'\r'));
+            if let Some(b) = first_non_ignorable
+                && b > 0x20
+                && b != b'/'
+                && b != b'\\'
+            {
+                return UrlVerdict::OriginInvariant {
+                    detail: "same-origin relative URL locked by static leading path segment"
+                        .to_string(),
+                };
+            }
+        }
+
+        // Subcase 2b: Leading `/` immediately followed by a hole (`/__MAPLE_H0__...`).
+        if first_occ.start == 1
+            && let Some(h) = active_for_id(first_occ.hole_id)
+        {
+            if h.charset.is_empty() {
+                return UrlVerdict::Inconclusive;
+            }
+            if h.charset.contains_byte(b'/') || h.charset.contains_byte(b'\\') {
+                let witness_chars = collect_witness_chars(h.charset, b"/\\");
+                return UrlVerdict::OriginMutable {
+                    var_id: h.var_id,
+                    witness_chars,
+                    detail:
+                        "leading '/' followed by hole retaining '/' or '\\' allows protocol-relative redirect"
+                            .to_string(),
+                };
+            }
+            return UrlVerdict::OriginInvariant {
+                detail: "leading '/' followed by hole excluding '/' and '\\' stays same-origin"
+                    .to_string(),
+            };
+        }
+
+        return UrlVerdict::Inconclusive;
+    }
+
+    // Case 3: Unprefixed hole (`__MAPLE_H0__...`) — attacker controls entire scheme + host.
+    if raw_occs[0].start == 0
+        && let Some(h) = active_for_id(raw_occs[0].hole_id)
+    {
+        if h.charset.is_empty() {
+            return UrlVerdict::Inconclusive;
+        }
+        let witness_chars = url_authority_witness_chars(h.charset, b":/\\@.");
+        return UrlVerdict::OriginMutable {
+            var_id: h.var_id,
+            witness_chars,
+            detail: "unprefixed URL hole controls entire scheme and authority".to_string(),
+        };
+    }
+
+    // Partial scheme/authority before `://` with an active hole (e.g. `http__MAPLE_H0__://host`).
+    if let Some(sep_pos) = trimmed.find("://") {
+        for occ in &raw_occs {
+            if occ.start < sep_pos
+                && let Some(h) = active_for_id(occ.hole_id)
+            {
+                if h.charset.is_empty() {
+                    return UrlVerdict::Inconclusive;
+                }
+                let witness_chars = url_authority_witness_chars(h.charset, b":/\\@.");
+                return UrlVerdict::OriginMutable {
+                    var_id: h.var_id,
+                    witness_chars,
+                    detail: "URL hole sits inside scheme prefix".to_string(),
+                };
+            }
+        }
+    }
+
+    UrlVerdict::Inconclusive
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2442,16 +3049,28 @@ mod tests {
         }];
 
         let expected = (
-            verify_sql_sink(sql_vuln),
-            verify_sql_sink(sql_safe),
-            verify_bash_sink(bash_vuln),
-            verify_bash_sink(bash_safe),
-            verify_html_sink(html_bypass, true),
-            verify_html_sink(html_safe, true),
-            prove_differential_ast(EmbeddedLang::Python, "lookup('__MAPLE_H0__')", &py_hole),
-            prove_differential_ast(EmbeddedLang::Python, "calc(__MAPLE_H0__)", &py_hole),
-            prove_differential_ast(EmbeddedLang::JavaScript, "lookup(`__MAPLE_H0__`)", &py_hole),
-            prove_differential_ast(EmbeddedLang::JavaScript, "calc(__MAPLE_H0__)", &py_hole),
+            [
+                verify_sql_sink(sql_vuln),
+                verify_sql_sink(sql_safe),
+                verify_bash_sink(bash_vuln),
+                verify_bash_sink(bash_safe),
+                verify_html_sink(html_bypass, true),
+                verify_html_sink(html_safe, true),
+            ],
+            [
+                prove_differential_ast(EmbeddedLang::Python, "lookup('__MAPLE_H0__')", &py_hole),
+                prove_differential_ast(EmbeddedLang::Python, "calc(__MAPLE_H0__)", &py_hole),
+                prove_differential_ast(
+                    EmbeddedLang::JavaScript,
+                    "lookup(`__MAPLE_H0__`)",
+                    &py_hole,
+                ),
+                prove_differential_ast(EmbeddedLang::JavaScript, "calc(__MAPLE_H0__)", &py_hole),
+                prove_differential_ast(EmbeddedLang::Php, "lookup('__MAPLE_H0__');", &py_hole),
+                prove_differential_ast(EmbeddedLang::Php, "calc(__MAPLE_H0__);", &py_hole),
+                prove_differential_ast(EmbeddedLang::Ruby, "lookup('__MAPLE_H0__')", &py_hole),
+                prove_differential_ast(EmbeddedLang::Ruby, "calc(__MAPLE_H0__)", &py_hole),
+            ],
         );
 
         std::thread::scope(|s| {
@@ -2460,32 +3079,56 @@ mod tests {
                     s.spawn(|| {
                         for _ in 0..16 {
                             let got = (
-                                verify_sql_sink(sql_vuln),
-                                verify_sql_sink(sql_safe),
-                                verify_bash_sink(bash_vuln),
-                                verify_bash_sink(bash_safe),
-                                verify_html_sink(html_bypass, true),
-                                verify_html_sink(html_safe, true),
-                                prove_differential_ast(
-                                    EmbeddedLang::Python,
-                                    "lookup('__MAPLE_H0__')",
-                                    &py_hole,
-                                ),
-                                prove_differential_ast(
-                                    EmbeddedLang::Python,
-                                    "calc(__MAPLE_H0__)",
-                                    &py_hole,
-                                ),
-                                prove_differential_ast(
-                                    EmbeddedLang::JavaScript,
-                                    "lookup(`__MAPLE_H0__`)",
-                                    &py_hole,
-                                ),
-                                prove_differential_ast(
-                                    EmbeddedLang::JavaScript,
-                                    "calc(__MAPLE_H0__)",
-                                    &py_hole,
-                                ),
+                                [
+                                    verify_sql_sink(sql_vuln),
+                                    verify_sql_sink(sql_safe),
+                                    verify_bash_sink(bash_vuln),
+                                    verify_bash_sink(bash_safe),
+                                    verify_html_sink(html_bypass, true),
+                                    verify_html_sink(html_safe, true),
+                                ],
+                                [
+                                    prove_differential_ast(
+                                        EmbeddedLang::Python,
+                                        "lookup('__MAPLE_H0__')",
+                                        &py_hole,
+                                    ),
+                                    prove_differential_ast(
+                                        EmbeddedLang::Python,
+                                        "calc(__MAPLE_H0__)",
+                                        &py_hole,
+                                    ),
+                                    prove_differential_ast(
+                                        EmbeddedLang::JavaScript,
+                                        "lookup(`__MAPLE_H0__`)",
+                                        &py_hole,
+                                    ),
+                                    prove_differential_ast(
+                                        EmbeddedLang::JavaScript,
+                                        "calc(__MAPLE_H0__)",
+                                        &py_hole,
+                                    ),
+                                    prove_differential_ast(
+                                        EmbeddedLang::Php,
+                                        "lookup('__MAPLE_H0__');",
+                                        &py_hole,
+                                    ),
+                                    prove_differential_ast(
+                                        EmbeddedLang::Php,
+                                        "calc(__MAPLE_H0__);",
+                                        &py_hole,
+                                    ),
+                                    prove_differential_ast(
+                                        EmbeddedLang::Ruby,
+                                        "lookup('__MAPLE_H0__')",
+                                        &py_hole,
+                                    ),
+                                    prove_differential_ast(
+                                        EmbeddedLang::Ruby,
+                                        "calc(__MAPLE_H0__)",
+                                        &py_hole,
+                                    ),
+                                ],
                             );
                             assert_eq!(got, expected);
                         }

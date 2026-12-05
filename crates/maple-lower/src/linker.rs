@@ -12,9 +12,12 @@
 //! for `maple_compose_summaries`, and computes an iterative Tarjan SCC bottom-up
 //! topological order so leaf callees are solved before callers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
-use maple_abi::{MAPLE_NO_BLOCK, MapleSummaryEdge, OP_CALL_SUMMARY, OP_NOP, OP_RETURN};
+use maple_abi::{
+    MAPLE_ARG_NONE, MAPLE_MAX_PARAMS, MAPLE_NO_BLOCK, MapleSummaryEdge, OP_ARG, OP_CALL_SUMMARY,
+    OP_NOP, OP_RETURN, OP_SINK, OP_SOURCE,
+};
 
 use crate::lower::{FileImport, LoweredFile, PendingCallSite};
 
@@ -68,6 +71,8 @@ struct WorkspaceIndex {
     by_global_name: HashMap<String, Vec<u32>>,
     /// Class hierarchy graph (`parent -> [children...]`) for CHA dispatch
     parent_to_children: HashMap<String, Vec<String>>,
+    /// Reverse class hierarchy graph (`child -> [parents...]`) for inherited `self`/`super` lookup
+    child_to_parents: HashMap<String, Vec<String>>,
     /// Set of concrete classes instantiated & returned by factory functions across the workspace
     workspace_factory_types: HashSet<String>,
 }
@@ -77,6 +82,7 @@ struct WorkspaceIndex {
 pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
     // 1. Assign contiguous global function IDs and build workspace indexes.
     let mut func_locations = Vec::new();
+    let mut func_param_names: Vec<Vec<String>> = Vec::new();
     let mut by_file_name: HashMap<(usize, String), Vec<u32>> = HashMap::new();
     let mut by_file_class_method: HashMap<(usize, String, String), u32> = HashMap::new();
     let mut module_to_files: HashMap<String, Vec<usize>> = HashMap::new();
@@ -93,6 +99,7 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
     let mut by_class_method: HashMap<(String, String), Vec<u32>> = HashMap::new();
     let mut by_global_name: HashMap<String, Vec<u32>> = HashMap::new();
     let mut parent_to_children: HashMap<String, Vec<String>> = HashMap::new();
+    let mut child_to_parents: HashMap<String, Vec<String>> = HashMap::new();
     let mut workspace_factory_types: HashSet<String> = HashSet::new();
 
     for (file_idx, file) in files.iter_mut().enumerate() {
@@ -110,6 +117,10 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
             if !entry.contains(&h.child) {
                 entry.push(h.child.clone());
             }
+            let pentry = child_to_parents.entry(h.child.clone()).or_default();
+            if !pentry.contains(&h.parent) {
+                pentry.push(h.parent.clone());
+            }
         }
 
         for mkey in module_keys_for_path(&file.path, file.package_or_module.as_deref()) {
@@ -123,6 +134,7 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
             let gid = func_locations.len() as u32;
             func.func_id = gid;
             func_locations.push((file_idx, local_idx));
+            func_param_names.push(func.param_names.clone());
             func_languages.push(file.language);
             func_files.push(file_idx);
             func_has_body.push(func.has_body);
@@ -207,6 +219,7 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
         by_class_method,
         by_global_name,
         parent_to_children,
+        child_to_parents,
         workspace_factory_types,
     };
 
@@ -252,6 +265,59 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                     {
                         inst.imm = primary_gid as u64;
                     }
+                    // Keyword-argument-to-parameter binding: remap `OP_ARG.aux` and
+                    // `arg_param_map` from syntactic argument position to the callee's true
+                    // formal parameter index, neutralizing unknown kwargs (`**kwargs`) to
+                    // `OP_NOP` so they never falsely bind to `param 0`.
+                    if func.call_sites[cs_idx]
+                        .arg_kw_names
+                        .iter()
+                        .any(Option::is_some)
+                    {
+                        let callee_param_names = &func_param_names[primary_gid as usize];
+                        let arg_kw_names = &func.call_sites[cs_idx].arg_kw_names;
+                        let old_param_map = func.call_sites[cs_idx].arg_param_map;
+                        let mut new_arg_param_map = [MAPLE_ARG_NONE; MAPLE_MAX_PARAMS];
+                        let block_start = func
+                            .blocks
+                            .get(func.call_sites[cs_idx].block_idx as usize)
+                            .map_or(0, |b| b.inst_start as usize);
+                        let mut i = (cs_inst_idx as usize).min(func.insts.len());
+                        while i > block_start {
+                            i -= 1;
+                            let inst = &mut func.insts[i];
+                            if inst.op != OP_ARG {
+                                break;
+                            }
+                            let pos = inst.aux as usize;
+                            if let Some(Some(kw)) = arg_kw_names.get(pos) {
+                                let kw_norm = kw.trim_start_matches('$');
+                                let target_p = callee_param_names
+                                    .iter()
+                                    .position(|p| p.trim_start_matches('$') == kw_norm);
+                                if let Some(tp) = target_p
+                                    && tp < MAPLE_MAX_PARAMS
+                                {
+                                    inst.aux = tp as u8;
+                                    if pos < MAPLE_MAX_PARAMS
+                                        && old_param_map[pos] != MAPLE_ARG_NONE
+                                    {
+                                        new_arg_param_map[tp] = old_param_map[pos];
+                                    }
+                                } else {
+                                    inst.op = OP_NOP;
+                                    inst.aux = 0;
+                                    inst.dst = 0;
+                                    inst.src1 = 0;
+                                    inst.src2 = 0;
+                                    inst.imm = 0;
+                                }
+                            } else if pos < MAPLE_MAX_PARAMS {
+                                new_arg_param_map[pos] = old_param_map[pos];
+                            }
+                        }
+                        func.call_sites[cs_idx].arg_param_map = new_arg_param_map;
+                    }
                     // Resolved workspace calls rely on true inter-procedural summaries rather than
                     // speculative external secondary-sink / MNET instructions.
                     for &sink_idx in &func.call_sites[cs_idx].speculative_sink_insts {
@@ -267,6 +333,25 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                 } else {
                     func.call_sites[cs_idx].resolved_targets.clear();
                     unresolved_calls += 1;
+                    // Workspace-internal OOP / polymorphic calls (self/this/super receivers or
+                    // methods concretely implemented by >= 2 classes in the same language family)
+                    // are internal dispatch sites, not unseen external library APIs: neutralize
+                    // speculative MNET `OP_SINK` / `OP_SOURCE` while keeping `OP_COPY` / `OP_MERGE`
+                    // receiver-chain propagation intact.
+                    if is_workspace_internal_oop_call(&index, file_idx, &func.call_sites[cs_idx]) {
+                        for &sink_idx in &func.call_sites[cs_idx].speculative_sink_insts {
+                            if let Some(sinst) = func.insts.get_mut(sink_idx as usize)
+                                && matches!(sinst.op, OP_SINK | OP_SOURCE)
+                            {
+                                sinst.op = OP_NOP;
+                                sinst.aux = 0;
+                                sinst.dst = 0;
+                                sinst.src1 = 0;
+                                sinst.src2 = 0;
+                                sinst.imm = 0;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -732,16 +817,49 @@ fn resolve_call_site(
         }};
     }
 
+    // When calling `other_obj.method(...)` on a receiver that is neither `self`/`this`/`$this`/
+    // `cls`/`static`, nor the enclosing class name, nor an inline `new CallerClass()`, nor typed
+    // as `caller_class`, never falsely resolve to an instance method of `caller_class`.
+    let exclude_caller_class = recv.and_then(|r| {
+        caller_class.filter(|&cls| {
+            !matches!(r, "self" | "this" | "$this" | "cls" | "static")
+                && r != cls
+                && extract_inline_new_class(r) != Some(cls)
+                && recv_type != Some(cls)
+        })
+    });
+
     // -------------------------------------------------------------------------
-    // Layer 1: Same-file function or `self`/`this` method in same class
+    // Layer 1: Same-file function or `self`/`this`/`super` method in same class / hierarchy
     // -------------------------------------------------------------------------
+    let caller_lang = index.file_languages[file_idx];
     if let Some(r) = recv {
-        if matches!(r, "self" | "this" | "$this" | "cls")
+        if matches!(r, "self" | "this" | "$this" | "cls" | "static")
             && let Some(cls) = caller_class
-            && let Some(&gid) =
+        {
+            if let Some(&gid) =
                 index
                     .by_file_class_method
                     .get(&(file_idx, cls.to_string(), method.to_string()))
+            {
+                accept_or_defer!(gid);
+            }
+            if let Some(gid) =
+                resolve_ancestor_method(index, file_idx, caller_lang, caller_gid, cls, method, true)
+            {
+                accept_or_defer!(gid);
+            }
+        } else if is_super_receiver(r)
+            && let Some(cls) = caller_class
+            && let Some(gid) = resolve_ancestor_method(
+                index,
+                file_idx,
+                caller_lang,
+                caller_gid,
+                cls,
+                method,
+                false,
+            )
         {
             accept_or_defer!(gid);
         }
@@ -787,7 +905,16 @@ fn resolve_call_site(
             && !recv_matches_any_import(imports, r, recv_type)
             && let Some(cands) = index.by_file_name.get(&(file_idx, method.to_string()))
         {
-            let non_self: Vec<u32> = cands.iter().copied().filter(|&g| g != caller_gid).collect();
+            let non_self: Vec<u32> = cands
+                .iter()
+                .copied()
+                .filter(|&g| {
+                    g != caller_gid
+                        && exclude_caller_class.is_none_or(|cls| {
+                            index.func_class_names[g as usize].as_deref() != Some(cls)
+                        })
+                })
+                .collect();
             if let Some(gid) = pick_preferred_candidate(index, &non_self, false) {
                 accept_or_defer!(gid);
             }
@@ -905,8 +1032,6 @@ fn resolve_call_site(
         }
     }
 
-    let caller_lang = index.file_languages[file_idx];
-
     // -------------------------------------------------------------------------
     // Layer 3: Same-package / same-directory symbol match (same language family)
     // -------------------------------------------------------------------------
@@ -966,6 +1091,9 @@ fn resolve_call_site(
             .filter(|&g| {
                 g != caller_gid
                     && same_language_family(caller_lang, index.func_languages[g as usize])
+                    && exclude_caller_class.is_none_or(|cls| {
+                        index.func_class_names[g as usize].as_deref() != Some(cls)
+                    })
             })
             .collect();
         if (recv.is_none() || !is_generic_method_name(method))
@@ -1013,6 +1141,31 @@ fn resolve_call_site(
                 .collect();
             if let Some(gid) = pick_preferred_candidate(index, &same_lang, false) {
                 accept_or_defer!(gid);
+            }
+        }
+        // Unique-Concrete-Method Static Devirtualization (RTA): when a non-generic receiver
+        // method name (len >= 4) has EXACTLY 1 concrete workspace class implementation in the
+        // same language family, resolve directly to it for sound inter-procedural summaries
+        // (e.g. `wrapped.get_form_parameter(...)` -> `request_wrapper.get_form_parameter`).
+        if !is_generic_method_name(method)
+            && method.len() >= 4
+            && let Some(cands) = index.by_global_name.get(method)
+        {
+            let concrete_class_methods: Vec<u32> = cands
+                .iter()
+                .copied()
+                .filter(|&g| {
+                    g != caller_gid
+                        && index.func_has_body[g as usize]
+                        && index.func_class_names[g as usize].is_some()
+                        && same_language_family(caller_lang, index.func_languages[g as usize])
+                        && exclude_caller_class.is_none_or(|cls| {
+                            index.func_class_names[g as usize].as_deref() != Some(cls)
+                        })
+                })
+                .collect();
+            if concrete_class_methods.len() == 1 {
+                accept_or_defer!(concrete_class_methods[0]);
             }
         }
         return fallback_proto;
@@ -1405,4 +1558,670 @@ fn tarjan_scc_bottom_up(num_nodes: usize, adj: &[Vec<usize>]) -> Vec<usize> {
     }
 
     topo_order
+}
+
+fn is_super_receiver(r: &str) -> bool {
+    matches!(r, "super" | "super()" | "parent") || r.starts_with("super(")
+}
+
+fn is_internal_self_receiver(r: &str) -> bool {
+    matches!(r, "self" | "this" | "$this" | "cls" | "static") || is_super_receiver(r)
+}
+
+/// Returns true when an unresolved call site is a workspace-internal OOP / polymorphic dispatch:
+/// - its receiver is an internal self/hierarchy receiver (`self`, `this`, `$this`, `cls`, `super`,
+///   `super()`, `parent`, `static`), OR
+/// - it is a receiver-qualified method call (`receiver_name.is_some()`, or `callee_raw` contains
+///   `.` / `->`) whose method name has `>= 2` concrete class implementations in the same language
+///   family within the workspace (true polymorphic/interface dispatch).
+fn is_workspace_internal_oop_call(
+    index: &WorkspaceIndex,
+    file_idx: usize,
+    cs: &PendingCallSite,
+) -> bool {
+    if let Some(recv) = cs.receiver_name.as_deref() {
+        if is_internal_self_receiver(recv) {
+            return true;
+        }
+    } else if let Some((recv_prefix, _)) = cs
+        .callee_raw
+        .rsplit_once('.')
+        .or_else(|| cs.callee_raw.rsplit_once("->"))
+    {
+        if is_internal_self_receiver(recv_prefix.trim()) {
+            return true;
+        }
+    } else {
+        return false;
+    }
+    let caller_lang = index.file_languages[file_idx];
+    index
+        .by_global_name
+        .get(&cs.method_name)
+        .is_some_and(|cands| {
+            cands
+                .iter()
+                .filter(|&&g| {
+                    index.func_has_body[g as usize]
+                        && index.func_class_names[g as usize].is_some()
+                        && same_language_family(caller_lang, index.func_languages[g as usize])
+                })
+                .take(2)
+                .count()
+                >= 2
+        })
+}
+
+/// Walks declared inheritance edges (`child_to_parents`) in BFS order to resolve inherited
+/// `self`/`this`/`super` methods cleanly without linking unrelated classes.
+fn resolve_ancestor_method(
+    index: &WorkspaceIndex,
+    file_idx: usize,
+    caller_lang: &str,
+    caller_gid: u32,
+    start_class: &str,
+    method: &str,
+    include_start: bool,
+) -> Option<u32> {
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut queue: VecDeque<&str> = VecDeque::new();
+    visited.insert(start_class);
+    if include_start {
+        queue.push_back(start_class);
+    } else if let Some(parents) = index.child_to_parents.get(start_class) {
+        for p in parents {
+            if visited.insert(p.as_str()) {
+                queue.push_back(p.as_str());
+            }
+        }
+    }
+
+    let mut fallback_proto: Option<u32> = None;
+    while let Some(cur) = queue.pop_front() {
+        if let Some(&gid) =
+            index
+                .by_file_class_method
+                .get(&(file_idx, cur.to_string(), method.to_string()))
+            && gid != caller_gid
+        {
+            if index.func_has_body[gid as usize] {
+                return Some(gid);
+            }
+            fallback_proto.get_or_insert(gid);
+        }
+        if let Some(cands) = index
+            .by_class_method
+            .get(&(cur.to_string(), method.to_string()))
+        {
+            let same_lang: Vec<u32> = cands
+                .iter()
+                .copied()
+                .filter(|&g| {
+                    g != caller_gid
+                        && same_language_family(caller_lang, index.func_languages[g as usize])
+                })
+                .collect();
+            if let Some(gid) = pick_preferred_candidate(index, &same_lang, false) {
+                if index.func_has_body[gid as usize] {
+                    return Some(gid);
+                }
+                fallback_proto.get_or_insert(gid);
+            }
+        }
+        if let Some(parents) = index.child_to_parents.get(cur) {
+            for p in parents {
+                if visited.insert(p.as_str()) {
+                    queue.push_back(p.as_str());
+                }
+            }
+        }
+    }
+    fallback_proto
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lower::{LoweredFunction, TypeHierarchy};
+    use maple_abi::{HAZ_DESER, MapleBlock, MapleInst, OP_COPY, OP_MERGE};
+
+    fn dummy_func(
+        name: &str,
+        class_name: Option<&str>,
+        has_body: bool,
+        insts: Vec<MapleInst>,
+        call_sites: Vec<PendingCallSite>,
+    ) -> LoweredFunction {
+        let len = insts.len() as u32;
+        LoweredFunction {
+            func_id: 0,
+            file_id: 0,
+            name: name.to_string(),
+            qualified_name: match class_name {
+                Some(c) => format!("{c}.{name}"),
+                None => name.to_string(),
+            },
+            class_name: class_name.map(str::to_string),
+            start_byte: 0,
+            end_byte: 0,
+            param_names: vec!["x".to_string()],
+            param_vars: vec![0],
+            num_params: 1,
+            num_vars: 4,
+            is_entrypoint: false,
+            is_non_public: false,
+            has_body,
+            factory_returns: Vec::new(),
+            decorators: Vec::new(),
+            blocks: vec![MapleBlock {
+                inst_start: 0,
+                inst_len: len,
+                succ_true: MAPLE_NO_BLOCK,
+                succ_false: MAPLE_NO_BLOCK,
+            }],
+            insts,
+            inst_spans: vec![(0, 0); len as usize],
+            const_strs: Vec::new(),
+            call_sites,
+            charset_masks: Vec::new(),
+            noreturn_blocks: Vec::new(),
+        }
+    }
+
+    fn dummy_call_site(
+        inst_idx: u32,
+        receiver_name: Option<&str>,
+        method_name: &str,
+        speculative_sink_insts: Vec<u32>,
+    ) -> PendingCallSite {
+        PendingCallSite {
+            inst_idx,
+            block_idx: 0,
+            callee_raw: match receiver_name {
+                Some(r) => format!("{r}.{method_name}"),
+                None => method_name.to_string(),
+            },
+            receiver_name: receiver_name.map(str::to_string),
+            receiver_type: None,
+            method_name: method_name.to_string(),
+            receiver_var: receiver_name.map(|_| 1),
+            arg_vars: vec![0],
+            arg_kw_names: Vec::new(),
+            ret_var: 2,
+            arg_param_map: [MAPLE_ARG_NONE; MAPLE_MAX_PARAMS],
+            arg_sanitize_mask: 0,
+            ret_reaches_caller_ret: false,
+            start_byte: 0,
+            end_byte: 0,
+            resolved_targets: Vec::new(),
+            receiver_source_call: None,
+            speculative_sink_insts,
+        }
+    }
+
+    fn dummy_file(
+        file_id: u32,
+        path: &str,
+        language: &'static str,
+        hierarchies: Vec<TypeHierarchy>,
+        functions: Vec<LoweredFunction>,
+    ) -> LoweredFile {
+        LoweredFile {
+            file_id,
+            path: path.to_string(),
+            language,
+            package_or_module: None,
+            imports: Vec::new(),
+            classes: Vec::new(),
+            class_fields: HashMap::new(),
+            hierarchies,
+            functions,
+            direct_findings: Vec::new(),
+        }
+    }
+
+    fn mnet_speculative_insts() -> Vec<MapleInst> {
+        vec![
+            MapleInst {
+                op: OP_CALL_SUMMARY,
+                aux: 1,
+                dst: 2,
+                src1: 1,
+                src2: 0,
+                imm: u32::MAX as u64,
+            },
+            MapleInst {
+                op: OP_SINK,
+                aux: 0,
+                dst: 6,
+                src1: 0,
+                src2: 0,
+                imm: HAZ_DESER,
+            },
+            MapleInst {
+                op: OP_SOURCE,
+                aux: 0,
+                dst: 2,
+                src1: 0,
+                src2: 0,
+                imm: 1,
+            },
+            MapleInst {
+                op: OP_MERGE,
+                aux: 0,
+                dst: 2,
+                src1: 1,
+                src2: 0,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_COPY,
+                aux: 0,
+                dst: 3,
+                src1: 2,
+                src2: 0,
+                imm: 0,
+            },
+        ]
+    }
+
+    #[test]
+    fn polymorphic_and_self_calls_neutralize_speculative_mnet_sink_and_source_only() {
+        // Two concrete workspace classes implementing `deserialize`
+        let f_impls = dummy_file(
+            0,
+            "models/types.py",
+            "python",
+            Vec::new(),
+            vec![
+                dummy_func(
+                    "deserialize",
+                    Some("JsonType"),
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                dummy_func("deserialize", Some("XmlType"), true, Vec::new(), Vec::new()),
+            ],
+        );
+
+        // Caller with:
+        // 1. Polymorphic unresolved call `cast_type.deserialize(v)` (>=2 concrete class defs)
+        // 2. Unresolved `self.process_lhs(v)` (internal self receiver)
+        // 3. Unresolved external library call `third_party.magic_exec(v)` (0 workspace defs)
+        let poly_fn = dummy_func(
+            "decode_poly",
+            Some("Field"),
+            true,
+            mnet_speculative_insts(),
+            vec![dummy_call_site(
+                0,
+                Some("cast_type"),
+                "deserialize",
+                vec![1, 2, 3, 4],
+            )],
+        );
+        let self_fn = dummy_func(
+            "compile_lhs",
+            Some("Lookup"),
+            true,
+            mnet_speculative_insts(),
+            vec![dummy_call_site(
+                0,
+                Some("self"),
+                "process_lhs",
+                vec![1, 2, 3, 4],
+            )],
+        );
+        let ext_fn = dummy_func(
+            "call_external",
+            Some("Service"),
+            true,
+            mnet_speculative_insts(),
+            vec![dummy_call_site(
+                0,
+                Some("third_party"),
+                "magic_exec",
+                vec![1, 2, 3, 4],
+            )],
+        );
+        let f_caller = dummy_file(
+            1,
+            "app/service.py",
+            "python",
+            Vec::new(),
+            vec![poly_fn, self_fn, ext_fn],
+        );
+
+        let mut files = vec![f_impls, f_caller];
+        link_workspace(&mut files);
+
+        // 1. Polymorphic call: OP_SINK and OP_SOURCE -> OP_NOP; OP_MERGE and OP_COPY preserved
+        let poly = &files[1].functions[0];
+        assert!(poly.call_sites[0].resolved_targets.is_empty());
+        assert_eq!(poly.insts[1].op, OP_NOP);
+        assert_eq!(poly.insts[2].op, OP_NOP);
+        assert_eq!(poly.insts[3].op, OP_MERGE);
+        assert_eq!(poly.insts[4].op, OP_COPY);
+
+        // 2. Internal self call: OP_SINK and OP_SOURCE -> OP_NOP; OP_MERGE and OP_COPY preserved
+        let self_f = &files[1].functions[1];
+        assert!(self_f.call_sites[0].resolved_targets.is_empty());
+        assert_eq!(self_f.insts[1].op, OP_NOP);
+        assert_eq!(self_f.insts[2].op, OP_NOP);
+        assert_eq!(self_f.insts[3].op, OP_MERGE);
+        assert_eq!(self_f.insts[4].op, OP_COPY);
+
+        // 3. Unseen external API: MNET OP_SINK and OP_SOURCE remain active
+        let ext = &files[1].functions[2];
+        assert!(ext.call_sites[0].resolved_targets.is_empty());
+        assert_eq!(ext.insts[1].op, OP_SINK);
+        assert_eq!(ext.insts[2].op, OP_SOURCE);
+        assert_eq!(ext.insts[3].op, OP_MERGE);
+        assert_eq!(ext.insts[4].op, OP_COPY);
+    }
+
+    #[test]
+    fn inherited_self_and_super_calls_resolve_across_files() {
+        let base_file = dummy_file(
+            0,
+            "base/compiler.py",
+            "python",
+            Vec::new(),
+            vec![dummy_func(
+                "process_lhs",
+                Some("BaseLookup"),
+                true,
+                Vec::new(),
+                Vec::new(),
+            )],
+        );
+        let child_file = dummy_file(
+            1,
+            "sub/exact.py",
+            "python",
+            vec![TypeHierarchy {
+                child: "ExactLookup".to_string(),
+                parent: "BaseLookup".to_string(),
+            }],
+            vec![
+                dummy_func(
+                    "as_sql",
+                    Some("ExactLookup"),
+                    true,
+                    mnet_speculative_insts(),
+                    vec![dummy_call_site(
+                        0,
+                        Some("self"),
+                        "process_lhs",
+                        vec![1, 2, 3, 4],
+                    )],
+                ),
+                dummy_func(
+                    "process_lhs",
+                    Some("ExactLookup"),
+                    true,
+                    mnet_speculative_insts(),
+                    vec![dummy_call_site(
+                        0,
+                        Some("super()"),
+                        "process_lhs",
+                        vec![1, 2, 3, 4],
+                    )],
+                ),
+            ],
+        );
+
+        let mut files = vec![base_file, child_file];
+        link_workspace(&mut files);
+
+        let base_gid = files[0].functions[0].func_id;
+        // `self.process_lhs` in `ExactLookup.as_sql` hits same-file override `ExactLookup.process_lhs`
+        let exact_override_gid = files[1].functions[1].func_id;
+        assert_eq!(
+            files[1].functions[0].call_sites[0].resolved_targets,
+            vec![exact_override_gid]
+        );
+        // `super().process_lhs` in `ExactLookup.process_lhs` resolves to `BaseLookup.process_lhs`
+        assert_eq!(
+            files[1].functions[1].call_sites[0].resolved_targets,
+            vec![base_gid]
+        );
+    }
+
+    #[test]
+    fn keyword_args_remap_op_arg_and_param_map_and_drop_unknown_kwargs() {
+        // Callee: `def get_connection(backend=None, fail_silently=False)`
+        let mut callee = dummy_func("get_connection", None, true, Vec::new(), Vec::new());
+        callee.param_names = vec!["backend".to_string(), "fail_silently".to_string()];
+        callee.param_vars = vec![0, 1];
+        callee.num_params = 2;
+
+        let mail_file = dummy_file(0, "django/core/mail.py", "python", Vec::new(), vec![callee]);
+
+        // Caller: `mail.get_connection(fail_silently=tainted, extra=other)`
+        // Syntactic arg 0 (`fail_silently`) comes from caller param 0; syntactic arg 1 (`extra`)
+        // is an unmatched kwarg (`**kwds`) coming from caller param 1.
+        let mut cs = dummy_call_site(2, Some("mail"), "get_connection", Vec::new());
+        cs.arg_vars = vec![0, 1];
+        cs.arg_kw_names = vec![Some("fail_silently".to_string()), Some("extra".to_string())];
+        cs.arg_param_map[0] = 0;
+        cs.arg_param_map[1] = 1;
+
+        let insts = vec![
+            MapleInst {
+                op: OP_ARG,
+                aux: 0,
+                dst: 0,
+                src1: 0,
+                src2: 0,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_ARG,
+                aux: 1,
+                dst: 0,
+                src1: 1,
+                src2: 0,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_CALL_SUMMARY,
+                aux: 2,
+                dst: 2,
+                src1: 1,
+                src2: 0,
+                imm: u32::MAX as u64,
+            },
+        ];
+        let caller = dummy_func("send_mail", None, true, insts, vec![cs]);
+        let mut caller_file = dummy_file(1, "app/views.py", "python", Vec::new(), vec![caller]);
+        caller_file.imports.push(FileImport {
+            module_path: "django.core.mail".to_string(),
+            imported_names: vec![("mail".to_string(), None)],
+            is_wildcard: false,
+            start_byte: 0,
+            end_byte: 0,
+        });
+
+        let mut files = vec![mail_file, caller_file];
+        let linked = link_workspace(&mut files);
+
+        let caller_fn = &files[1].functions[0];
+        let callee_gid = files[0].functions[0].func_id;
+        assert_eq!(caller_fn.call_sites[0].resolved_targets, vec![callee_gid]);
+
+        // Arg 0 (`fail_silently=tainted`) must remap to formal param 1, NOT param 0 (`backend`)!
+        assert_eq!(caller_fn.insts[0].op, OP_ARG);
+        assert_eq!(caller_fn.insts[0].aux, 1);
+        assert_eq!(caller_fn.insts[0].src1, 0);
+
+        // Unmatched kwarg (`extra=other`) must be neutralized to OP_NOP.
+        assert_eq!(caller_fn.insts[1].op, OP_NOP);
+
+        // `arg_param_map` must map param 1 -> caller param 0, leaving param 0 unmapped.
+        assert_eq!(caller_fn.call_sites[0].arg_param_map[0], MAPLE_ARG_NONE);
+        assert_eq!(caller_fn.call_sites[0].arg_param_map[1], 0);
+        assert_eq!(linked.summary_edges.len(), 1);
+        assert_eq!(linked.summary_edges[0].arg_param_map[0], MAPLE_ARG_NONE);
+        assert_eq!(linked.summary_edges[0].arg_param_map[1], 0);
+    }
+
+    #[test]
+    fn same_file_non_self_receiver_does_not_resolve_to_caller_class_method() {
+        // Mirrors Rails `EncryptedAttributeType`: defines `decrypt(value)` and calls
+        // `encryptor.decrypt(value)` from `decrypt_as_text(value)`.
+        let decrypt_fn = dummy_func(
+            "decrypt",
+            Some("EncryptedAttributeType"),
+            true,
+            Vec::new(),
+            Vec::new(),
+        );
+        let decrypt_as_text = dummy_func(
+            "decrypt_as_text",
+            Some("EncryptedAttributeType"),
+            true,
+            mnet_speculative_insts(),
+            vec![dummy_call_site(
+                0,
+                Some("encryptor"),
+                "decrypt",
+                vec![1, 2, 3, 4],
+            )],
+        );
+        let self_decrypt = dummy_func(
+            "decrypt_via_self",
+            Some("EncryptedAttributeType"),
+            true,
+            mnet_speculative_insts(),
+            vec![dummy_call_site(
+                0,
+                Some("self"),
+                "decrypt",
+                vec![1, 2, 3, 4],
+            )],
+        );
+        let mut typed_cs = dummy_call_site(0, Some("other"), "decrypt", vec![1, 2, 3, 4]);
+        typed_cs.receiver_type = Some("EncryptedAttributeType".to_string());
+        let typed_decrypt = dummy_func(
+            "decrypt_via_typed",
+            Some("EncryptedAttributeType"),
+            true,
+            mnet_speculative_insts(),
+            vec![typed_cs],
+        );
+
+        let file = dummy_file(
+            0,
+            "active_record/encryption/encrypted_attribute_type.rb",
+            "ruby",
+            Vec::new(),
+            vec![decrypt_fn, decrypt_as_text, self_decrypt, typed_decrypt],
+        );
+        let mut files = vec![file];
+        link_workspace(&mut files);
+
+        let decrypt_gid = files[0].functions[0].func_id;
+        // `encryptor.decrypt(value)` must NOT falsely resolve to `EncryptedAttributeType.decrypt`
+        // (and since `decrypt` only has 1 class — the excluded caller class — it is not
+        // falsely treated as a multi-class polymorphic dispatch).
+        let other_fn = &files[0].functions[1];
+        assert!(other_fn.call_sites[0].resolved_targets.is_empty());
+
+        // `self.decrypt(value)` and typed `other: EncryptedAttributeType` DO resolve to `decrypt`
+        assert_eq!(
+            files[0].functions[2].call_sites[0].resolved_targets,
+            vec![decrypt_gid]
+        );
+        assert_eq!(
+            files[0].functions[3].call_sites[0].resolved_targets,
+            vec![decrypt_gid]
+        );
+    }
+
+    #[test]
+    fn single_class_method_and_dotted_callee_raw_neutralize_speculative_mnet() {
+        // 1. Only 1 concrete class defines `decode_attr` in Ruby (receiver_name = Some(...))
+        let f_impl = dummy_file(
+            0,
+            "models/type.rb",
+            "ruby",
+            Vec::new(),
+            vec![
+                dummy_func(
+                    "decode_attr",
+                    Some("CastType"),
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                dummy_func(
+                    "deserialize",
+                    Some("CastType"),
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                dummy_func(
+                    "deserialize",
+                    Some("JsonType"),
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            ],
+        );
+
+        let single_cls_caller = dummy_func(
+            "read_single",
+            Some("Record"),
+            true,
+            mnet_speculative_insts(),
+            vec![dummy_call_site(
+                0,
+                Some("cast_type"),
+                "decode_attr",
+                vec![1, 2, 3, 4],
+            )],
+        );
+        // 2. Ruby parenthesized / chained call where `receiver_name` is None but `callee_raw` has `.`
+        let mut dotted_cs = dummy_call_site(0, None, "deserialize", vec![1, 2, 3, 4]);
+        dotted_cs.callee_raw = "cast_type.deserialize".to_string();
+        let dotted_caller = dummy_func(
+            "read_dotted",
+            Some("Record"),
+            true,
+            mnet_speculative_insts(),
+            vec![dotted_cs],
+        );
+        let f_caller = dummy_file(
+            1,
+            "other/record.rb",
+            "ruby",
+            Vec::new(),
+            vec![single_cls_caller, dotted_caller],
+        );
+
+        let mut files = vec![f_impl, f_caller];
+        link_workspace(&mut files);
+
+        let decode_gid = files[0].functions[0].func_id;
+        // Unique concrete workspace class method (`== 1`, non-generic, len >= 4) devirtualizes
+        // directly to `CastType.decode_attr` so true inter-procedural summaries run (neutralizing
+        // speculative MNET instructions).
+        let single_fn = &files[1].functions[0];
+        assert_eq!(single_fn.call_sites[0].resolved_targets, vec![decode_gid]);
+        assert_eq!(single_fn.insts[1].op, OP_NOP);
+        assert_eq!(single_fn.insts[2].op, OP_NOP);
+
+        // Dotted `callee_raw` with `receiver_name == None` and `>= 2` concrete class implementations
+        // (`CastType.deserialize`, `JsonType.deserialize`) neutralizes MNET OP_SINK/OP_SOURCE only.
+        let dotted_fn = &files[1].functions[1];
+        assert!(dotted_fn.call_sites[0].resolved_targets.is_empty());
+        assert_eq!(dotted_fn.insts[1].op, OP_NOP);
+        assert_eq!(dotted_fn.insts[2].op, OP_NOP);
+        assert_eq!(dotted_fn.insts[3].op, OP_MERGE);
+        assert_eq!(dotted_fn.insts[4].op, OP_COPY);
+    }
 }

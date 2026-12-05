@@ -865,6 +865,20 @@ pub fn is_safe_server_config_env_var(var_name: &str) -> bool {
             | "JAVA_HOME"
             | "PYTHONPATH"
             | "VIRTUAL_ENV"
+            | "XDG_CACHE_HOME"
+            | "XDG_CONFIG_HOME"
+            | "XDG_DATA_HOME"
+            | "XDG_STATE_HOME"
+            | "XDG_RUNTIME_DIR"
+            | "LOCALAPPDATA"
+            | "APPDATA"
+            | "PROGRAMDATA"
+            | "USERPROFILE"
+            | "HOMEPATH"
+            | "INIT_CWD"
+            | "CWD"
+            | "_CWD"
+            | "DJANGO_SETTINGS_MODULE"
             | "DATABASE_URL"
             | "REDIS_URL"
             | "LDAP_URL"
@@ -899,6 +913,14 @@ pub fn is_safe_server_config_env_var(var_name: &str) -> bool {
         "_BUCKET",
         "_REGION",
         "_ENV",
+        "_SETTINGS_MODULE",
+        "_TRACKING",
+        "_DISABLED",
+        "_ENABLED",
+        "_DEBUG",
+        "_MODE",
+        "_FLAG",
+        "_FLAGS",
     ];
     CONFIG_SUFFIXES.iter().any(|s| key.ends_with(s))
 }
@@ -919,6 +941,53 @@ pub fn classify_env_var_taint(var_name: &str) -> Option<u64> {
     Some(BIT_ENV_VAR | ALL_INJECTION_HAZ)
 }
 
+/// Returns true if a PHP `$_SERVER[...]` key refers to server-configured filesystem/runtime
+/// metadata or static server configuration (RFC 3875) rather than attacker-controlled HTTP
+/// request input (`HTTP_*`, `REQUEST_URI`, `QUERY_STRING`, `PATH_INFO`, `PHP_SELF`,
+/// `CONTENT_TYPE`, `CONTENT_LENGTH`, `SERVER_NAME`, `ORIG_PATH_INFO`, `ARGV`, etc.).
+pub fn is_safe_php_server_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return false;
+    }
+    if matches!(
+        upper.as_str(),
+        "DOCUMENT_ROOT"
+            | "SCRIPT_FILENAME"
+            | "SCRIPT_NAME"
+            | "PHP_BINARY"
+            | "PWD"
+            | "SERVER_SOFTWARE"
+            | "SERVER_PROTOCOL"
+            | "SERVER_ADDR"
+            | "SERVER_PORT"
+            | "REMOTE_ADDR"
+            | "REMOTE_PORT"
+            | "REQUEST_TIME"
+            | "REQUEST_TIME_FLOAT"
+            | "ARGC"
+            | "GATEWAY_INTERFACE"
+            | "APP_ENV"
+            | "APP_DEBUG"
+            | "COMPOSER_BINARY"
+    ) {
+        return true;
+    }
+    if matches!(
+        upper.as_str(),
+        "PHP_SELF"
+            | "SERVER_NAME"
+            | "ORIG_PATH_INFO"
+            | "ARGV"
+            | "REDIRECT_URL"
+            | "SCRIPT_URL"
+            | "SCRIPT_URI"
+    ) {
+        return false;
+    }
+    is_safe_server_config_env_var(&upper)
+}
+
 /// Extracts a static key from an env subscript or member expression such as
 /// `$_ENV['LDAP_URL']`, `os.environ["DB_HOST"]`, `ENV['PORT']`, `process.env.LDAP_URL`,
 /// or `process.env['QUERY_STRING']`.
@@ -930,7 +999,7 @@ fn extract_static_env_key(expr: &str, prefix_len: usize) -> Option<&str> {
             .next()?;
         return (!key.is_empty()).then_some(key);
     }
-    if let Some(inner) = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+    if let Some((inner, _)) = rest.strip_prefix('[').and_then(|s| s.split_once(']')) {
         let trimmed = inner.trim();
         let unquoted = trimmed
             .strip_prefix('"')
@@ -969,6 +1038,11 @@ pub fn classify_source_expr(language: &str, expr_text: &str) -> Option<u64> {
             return Some(BIT_HTTP_COOKIE | ALL_INJECTION_HAZ);
         }
         if t.starts_with("$_SERVER") {
+            if let Some(key) = extract_static_env_key(t, "$_SERVER".len())
+                && is_safe_php_server_key(key)
+            {
+                return None;
+            }
             return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
         }
         if t.starts_with("$_ENV") {
@@ -1812,7 +1886,7 @@ pub fn classify_sanitizer(
         return Some(HAZ_PATH);
     }
 
-    // 5. SQL escaping / parameterized binding -> HAZ_SQLI
+    // 5. SQL escaping / parameterized binding & SQL identifier quoting -> HAZ_SQLI
     if matches!(
         method_lower.as_str(),
         "escape_string"
@@ -1821,8 +1895,19 @@ pub fn classify_sanitizer(
             | "pg_escape_string"
             | "quote_ident"
             | "quote_literal"
+            | "quote_name"
+            | "quote_table_name"
+            | "quote_column_name"
+            | "quote_identifier"
+            | "quoteidentifier"
+            | "escape_identifier"
+            | "escapeid"
+            | "escapeidentifier"
+            | "escapeidentifiers"
             | "encodeforsql"
-    ) || (method == "escape" && (raw_lower.contains("sql") || raw_lower.contains("mysql")))
+    ) || raw_lower == "format.ident"
+        || raw_lower.ends_with(".format.ident")
+        || (method == "escape" && (raw_lower.contains("sql") || raw_lower.contains("mysql")))
     {
         return Some(HAZ_SQLI);
     }
@@ -2509,12 +2594,74 @@ pub fn is_in_memory_writer(callee_lower: &str) -> bool {
         || compact.contains("strings.builder")
 }
 
+/// Returns true for calls whose language semantics are strictly non-execution / non-eval
+/// in the given syntactic form so lowering short-circuits BEFORE MNET speculative inference:
+/// - Ruby `instance_eval(&block)` / `class_eval(&block)` / `module_eval(&block)` / `*_exec(&block)`:
+///   evaluating a Ruby `&block` (`Proc`) is never string-eval code injection.
+/// - PHP global `assert(bool_expr)`: asserting a boolean comparison, logical expression, or type
+///   predicate (`==`, `===`, `!=`, `<=`, `>=`, `&&`, `||`, `instanceof`, `!`, `is_*`, `isset`,
+///   `empty`, `in_array`, `array_key_exists`) is never string-eval code injection.
+pub fn is_safe_non_sink_call(
+    lang: &str,
+    callee_lower: &str,
+    method: &str,
+    arg_texts: &[String],
+) -> bool {
+    if lang == "ruby"
+        && matches!(
+            method,
+            "instance_eval"
+                | "class_eval"
+                | "module_eval"
+                | "instance_exec"
+                | "class_exec"
+                | "module_exec"
+        )
+        && !arg_texts.is_empty()
+        && arg_texts.iter().all(|a| a.trim_start().starts_with('&'))
+    {
+        return true;
+    }
+    if matches!(lang, "php" | "php_only") {
+        let php_has_receiver = callee_lower.contains("->")
+            || callee_lower.contains("::")
+            || callee_lower.contains('.');
+        let raw_php_global = callee_lower.trim_start_matches('\\');
+        if !php_has_receiver && raw_php_global == "assert" {
+            return arg_texts.first().is_some_and(|a| {
+                let trimmed = a.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                let inner = lower.trim_start_matches('(').trim_start();
+                trimmed.contains("==")
+                    || trimmed.contains("!=")
+                    || trimmed.contains("===")
+                    || trimmed.contains("!==")
+                    || trimmed.contains("<=")
+                    || trimmed.contains(">=")
+                    || trimmed.contains("&&")
+                    || trimmed.contains("||")
+                    || lower.contains("instanceof")
+                    || inner.starts_with('!')
+                    || inner.starts_with("is_")
+                    || inner.starts_with("\\is_")
+                    || inner.starts_with("isset(")
+                    || inner.starts_with("empty(")
+                    || inner.starts_with("in_array(")
+                    || inner.starts_with("\\in_array(")
+                    || inner.starts_with("array_key_exists(")
+                    || inner.starts_with("\\array_key_exists(")
+            });
+        }
+    }
+    false
+}
+
 /// Returns true if an XML parsing or YAML/object deserialization call is explicitly configured
 /// in a safe/hardened mode so callers (and lowering before speculative inference) can
 /// short-circuit it cleanly without false positives.
 pub fn is_safe_xml_or_deser_call(lang: &str, callee_lower: &str, arg_texts: &[String]) -> bool {
     let leaf = callee_lower
-        .rsplit(['.', ':', '>'])
+        .rsplit(['.', ':', '>', '\\'])
         .next()
         .unwrap_or(callee_lower);
     let compact_args = arg_texts
@@ -2577,7 +2724,8 @@ pub fn is_safe_xml_or_deser_call(lang: &str, callee_lower: &str, arg_texts: &[St
     }
 
     // PHP `simplexml_load_string` / `DOMDocument::loadXML` with `LIBXML_NONET` and without
-    // `LIBXML_NOENT` / `LIBXML_DTDLOAD`, and `Yaml::parse` without `PARSE_OBJECT`
+    // `LIBXML_NOENT` / `LIBXML_DTDLOAD`, `Yaml::parse` without `PARSE_OBJECT`, and
+    // `unserialize($x, ['allowed_classes' => false])`
     if matches!(lang, "php" | "php_only") {
         if matches!(leaf, "simplexml_load_string" | "loadxml")
             && compact_args.contains("libxml_nonet")
@@ -2587,6 +2735,12 @@ pub fn is_safe_xml_or_deser_call(lang: &str, callee_lower: &str, arg_texts: &[St
             return true;
         }
         if callee_lower.contains("yaml::parse") && !compact_args.contains("parse_object") {
+            return true;
+        }
+        if leaf == "unserialize"
+            && (compact_args.contains("'allowed_classes'=>false")
+                || compact_args.contains("\"allowed_classes\"=>false"))
+        {
             return true;
         }
     }
@@ -2761,6 +2915,43 @@ pub fn classify_sink(
     )
 }
 
+/// Matches a lowercase pattern `pat` against an identifier, receiver expression, or type
+/// name `haystack` (preserving original casing for camelCase splitting).
+///
+/// - For `pat.len() >= 4`, performs case-insensitive substring matching so compound identifiers
+///   such as `JdbcTemplate`, `PreparedStatement`, `ProcessBuilder`, `FileManager`, `URLSession`,
+///   `DirContext`, `OutputStream`, `TcpStream`, `UdpSocket`, and `RequestBuilder` match cleanly.
+/// - For short tokens (`pat.len() <= 3`), splits `haystack` on non-alphanumeric separators and
+///   camelCase boundaries (stripping trailing digits from each token) so short abbreviations
+///   (`"tx"`, `"cur"`, `"cp"`, `"res"`, `"dir"`, `"ctx"`, etc.) only match on identifier/segment
+///   boundaries and cannot falsely match inside unrelated words (`"ctx"` != `"tx"`, `"current"`
+///   != `"cur"`, `"result"` != `"res"`, `"http"`/`"tcp"` != `"cp"`, `"redirect"` != `"dir"`).
+fn ident_contains_token(haystack: &str, pat: &str) -> bool {
+    if haystack.is_empty() || pat.is_empty() {
+        return false;
+    }
+    if pat.len() >= 4 {
+        return haystack.to_ascii_lowercase().contains(pat);
+    }
+    crate::mnet::split_ident(haystack).into_iter().any(|tok| {
+        let base = tok.trim_end_matches(|c: char| c.is_ascii_digit());
+        match pat {
+            "sql" | "xml" => base.contains(pat),
+            "db" | "pdo" | "url" | "uri" | "sax" => {
+                base == pat || base.starts_with(pat) || base.ends_with(pat)
+            }
+            "log" => {
+                base == "log"
+                    || base.starts_with("logg")
+                    || base.starts_with("log4")
+                    || base.ends_with("log")
+                    || base.ends_with("logger")
+            }
+            _ => base == pat,
+        }
+    })
+}
+
 /// Type-aware variant of [`classify_sink`] that also matches against the receiver's declared
 /// or inferred type name (e.g. `InitialDirContext`, `XPath`, `JdbcTemplate`, `ProcessBuilder`).
 pub fn classify_sink_with_type(
@@ -2773,10 +2964,24 @@ pub fn classify_sink_with_type(
     arg_const_strs: &[Option<String>],
 ) -> Option<SinkSpec> {
     let raw_lower = callee_raw.to_ascii_lowercase();
-    let recv_lower = receiver.unwrap_or("").to_ascii_lowercase();
-    let recv_type_lower = receiver_type.unwrap_or("").to_ascii_lowercase();
+    let recv_raw = receiver.unwrap_or("");
+    let recv_type_raw = receiver_type.unwrap_or("");
+    let recv_lower = recv_raw.to_ascii_lowercase();
+    let recv_type_lower = recv_type_raw.to_ascii_lowercase();
     let mlower = method.to_ascii_lowercase();
-    let recv_or_type = |pat: &str| recv_lower.contains(pat) || recv_type_lower.contains(pat);
+    let recv_or_type = |pat: &str| {
+        if pat.len() >= 4 {
+            recv_lower.contains(pat) || recv_type_lower.contains(pat)
+        } else {
+            ident_contains_token(recv_raw, pat) || ident_contains_token(recv_type_raw, pat)
+        }
+    };
+    let is_php = matches!(language, "php" | "php_only");
+    let php_has_receiver = !recv_lower.trim().is_empty()
+        || callee_raw.contains("->")
+        || callee_raw.contains("::")
+        || callee_raw.contains('.');
+    let raw_php_global = raw_lower.trim_start_matches('\\');
 
     // C POSIX Free-Function Law: C has no member methods — `obj->unlink(...)`,
     // `conf.rename(...)`, `ops->open(...)`, `vtable->stat(...)`, `ctx->remove(...)`,
@@ -2963,28 +3168,29 @@ pub fn classify_sink_with_type(
             || (matches!(
                 method,
                 "execute" | "query" | "Query" | "Exec" | "raw" | "Raw" | "update"
-            ) && (recv_or_type("db")
-                || recv_or_type("gorm")
-                || recv_or_type("conn")
-                || recv_or_type("cur")
-                || recv_or_type("cursor")
-                || recv_or_type("stmt")
-                || recv_or_type("statement")
-                || recv_or_type("pool")
-                || recv_or_type("sql")
-                || recv_or_type("tx")
-                || recv_or_type("session")
-                || recv_or_type("entity")
-                || recv_or_type("knex")
-                || recv_or_type("sequelize")
-                || recv_or_type("prisma")
-                || recv_or_type("client")
-                || recv_or_type("pdo")
-                || recv_or_type("repo")
-                || recv_or_type("jdbc")
-                || recv_or_type("jdbctemplate")
-                || recv_or_type("database")
-                || recv_lower.is_empty() && matches!(language, "php" | "php_only"))))
+            ) && !(mlower == "execute" && arg_texts.is_empty())
+                && (recv_or_type("db")
+                    || recv_or_type("gorm")
+                    || recv_or_type("conn")
+                    || recv_or_type("cur")
+                    || recv_or_type("cursor")
+                    || recv_or_type("stmt")
+                    || recv_or_type("statement")
+                    || recv_or_type("pool")
+                    || recv_or_type("sql")
+                    || recv_or_type("tx")
+                    || recv_or_type("session")
+                    || recv_or_type("entity")
+                    || recv_or_type("knex")
+                    || recv_or_type("sequelize")
+                    || recv_or_type("prisma")
+                    || recv_or_type("client")
+                    || recv_or_type("pdo")
+                    || recv_or_type("repo")
+                    || recv_or_type("jdbc")
+                    || recv_or_type("jdbctemplate")
+                    || recv_or_type("database")
+                    || recv_lower.is_empty() && matches!(language, "php" | "php_only"))))
     {
         // Spring JdbcTemplate `queryForObject(sql, new Object[] {}, ...)` with an empty bind
         // array is NOT parameterized — never suppress SQLi on it.
@@ -3046,6 +3252,19 @@ pub fn classify_sink_with_type(
             || recv_lower.contains("process")
             || recv_lower.contains("task"));
 
+    // PHP Free-Function Law: global PHP command built-ins (`shell_exec`, `passthru`,
+    // `proc_open`, `\passthru`, etc.) only match when called as free/global functions with
+    // no class or object receiver (`self::passthru(...)`, `$obj->passthru(...)` are methods).
+    let is_php_global_cmd_builtin = !php_has_receiver
+        && if is_php {
+            matches!(
+                raw_php_global,
+                "shell_exec" | "passthru" | "proc_open" | "system" | "popen"
+            )
+        } else {
+            matches!(raw_lower.as_str(), "shell_exec" | "passthru" | "proc_open")
+        };
+
     if matches!(
         raw_lower.as_str(),
         "os.system"
@@ -3074,17 +3293,13 @@ pub fn classify_sink_with_type(
             | "open3.popen3"
             | "kernel.system"
             | "kernel.exec"
-            | "shell_exec"
-            | "passthru"
-            | "proc_open"
             | "popen"
             | "std::popen"
             | "system"
             | "std::system"
-    ) || matches!(
-        method,
-        "execSync" | "spawnSync" | "shell_exec" | "passthru" | "proc_open" | "ProcessBuilder"
-    ) || is_java_process_builder
+    ) || is_php_global_cmd_builtin
+        || matches!(method, "execSync" | "spawnSync" | "ProcessBuilder")
+        || is_java_process_builder
         || is_csharp_process_start
         || is_rust_command_new
         || is_rust_command_method
@@ -3092,7 +3307,7 @@ pub fn classify_sink_with_type(
         || (method == "exec"
             && (recv_or_type("runtime")
                 || recv_lower.contains("child_process")
-                || recv_lower.contains("cp")
+                || recv_or_type("cp")
                 || recv_lower.is_empty()
                     && matches!(language, "php" | "php_only" | "c" | "cpp" | "ruby")))
         || (matches!(method, "Command" | "CommandContext") && recv_lower.contains("exec"))
@@ -3190,7 +3405,7 @@ pub fn classify_sink_with_type(
             t.starts_with("to:") || t.starts_with("toFile:")
         });
     let is_cpp_set_content_xss = method == "set_content"
-        && (recv_or_type("res") || recv_or_type("response"))
+        && (recv_or_type("res") || recv_or_type("response") || recv_lower == "resp")
         && !arg_const_strs
             .get(1)
             .and_then(|o| o.as_deref())
@@ -3273,6 +3488,7 @@ pub fn classify_sink_with_type(
             ) && (recv_or_type("writer")
                 || recv_or_type("response")
                 || recv_or_type("res")
+                || recv_lower == "resp"
                 || recv_lower == "out"
                 || recv_lower == "w"
                 || recv_lower == "c"
@@ -3644,10 +3860,10 @@ pub fn classify_sink_with_type(
         && (args_joined_nospace.contains("create_additions:true")
             || args_joined_nospace.contains("create_additions=>true")))
         || (language == "ruby" && raw_lower == "json.load");
-    let is_php_yaml_parse_object = matches!(language, "php" | "php_only")
-        && raw_lower.contains("yaml::parse")
-        && args_joined_nospace.contains("parse_object");
+    let is_php_yaml_parse_object =
+        is_php && raw_lower.contains("yaml::parse") && args_joined_nospace.contains("parse_object");
     let is_yaml_unsafe_load = !is_safe_xml_deser
+        && !is_php
         && (raw_lower == "yaml.load" || (method == "load" && recv_or_type("yaml")))
         && !arg_texts.iter().any(|a| {
             a.contains("SafeLoader")
@@ -3655,6 +3871,13 @@ pub fn classify_sink_with_type(
                 || a.contains("CSafeLoader")
                 || a.contains("SafeConstructor")
         });
+    let is_php_unserialize_unsafe = !is_safe_xml_deser
+        && !php_has_receiver
+        && if is_php {
+            raw_php_global == "unserialize"
+        } else {
+            raw_lower == "unserialize"
+        };
     if matches!(
         raw_lower.as_str(),
         "pickle.loads"
@@ -3664,11 +3887,11 @@ pub fn classify_sink_with_type(
             | "marshal.loads"
             | "shelve.open"
             | "marshal.load"
-            | "unserialize"
             | "binaryformatter.deserialize"
             | "soapformatter.deserialize"
             | "netdatacontractserializer.deserialize"
-    ) || is_yaml_unsafe_load
+    ) || is_php_unserialize_unsafe
+        || is_yaml_unsafe_load
         || is_ruby_json_unsafe
         || is_php_yaml_parse_object
         || matches!(
@@ -3799,6 +4022,54 @@ pub fn classify_sink_with_type(
     }
 
     // 11. Code Injection / Eval (rule_id = 10)
+    // Ruby `instance_eval(&block)` Law: evaluating a Ruby `&block` (`Proc`) is never string eval.
+    if language == "ruby"
+        && matches!(
+            method,
+            "instance_eval"
+                | "class_eval"
+                | "module_eval"
+                | "instance_exec"
+                | "class_exec"
+                | "module_exec"
+        )
+        && !arg_texts.is_empty()
+        && arg_texts.iter().all(|a| a.trim_start().starts_with('&'))
+    {
+        return None;
+    }
+    // PHP `assert(bool_expr)` Law: PHP global `assert($code)` can evaluate a string expression
+    // (CWE-94), whereas `assert(bool_expr)` with a boolean comparison/logic/predicate expression
+    // is never string-eval code injection.
+    if is_php && !php_has_receiver && raw_php_global == "assert" {
+        let is_bool_expr = arg_texts.first().is_some_and(|a| {
+            let trimmed = a.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            let inner = lower.trim_start_matches('(').trim_start();
+            trimmed.contains("==")
+                || trimmed.contains("!=")
+                || trimmed.contains("===")
+                || trimmed.contains("!==")
+                || trimmed.contains("<=")
+                || trimmed.contains(">=")
+                || trimmed.contains("&&")
+                || trimmed.contains("||")
+                || lower.contains("instanceof")
+                || inner.starts_with('!')
+                || inner.starts_with("is_")
+                || inner.starts_with("\\is_")
+                || inner.starts_with("isset(")
+                || inner.starts_with("empty(")
+                || inner.starts_with("in_array(")
+                || inner.starts_with("\\in_array(")
+                || inner.starts_with("array_key_exists(")
+                || inner.starts_with("\\array_key_exists(")
+        });
+        if is_bool_expr {
+            return None;
+        }
+        return Some(sink_spec(10, Some(0)));
+    }
     if method == "CompileAssemblyFromSource" {
         return Some(sink_spec(10, None));
     }
@@ -7060,5 +7331,676 @@ mod tests {
             .map(|x| x.rule_id),
             Some(14)
         );
+    }
+
+    #[test]
+    fn word_boundary_short_token_receiver_matching() {
+        // Direct helper unit assertions
+        assert!(ident_contains_token("tx", "tx"));
+        assert!(ident_contains_token("sql_tx", "tx"));
+        assert!(ident_contains_token("dbTx", "tx"));
+        assert!(ident_contains_token("tx1", "tx"));
+        assert!(ident_contains_token("*sql.Tx", "tx"));
+        assert!(!ident_contains_token("ctx", "tx"));
+        assert!(!ident_contains_token("context", "tx"));
+        assert!(!ident_contains_token("text", "tx"));
+        assert!(!ident_contains_token("syntax", "tx"));
+        assert!(!ident_contains_token("matrix", "tx"));
+
+        assert!(ident_contains_token("cur", "cur"));
+        assert!(ident_contains_token("db_cur", "cur"));
+        assert!(ident_contains_token("myCur", "cur"));
+        assert!(ident_contains_token("cur1", "cur"));
+        assert!(!ident_contains_token("current", "cur"));
+        assert!(!ident_contains_token("secure", "cur"));
+
+        assert!(ident_contains_token("cp", "cp"));
+        assert!(!ident_contains_token("tcp", "cp"));
+        assert!(!ident_contains_token("http", "cp"));
+        assert!(!ident_contains_token("script", "cp"));
+        assert!(!ident_contains_token("copy", "cp"));
+
+        assert!(ident_contains_token("res", "res"));
+        assert!(ident_contains_token("httpRes", "res"));
+        assert!(!ident_contains_token("result", "res"));
+        assert!(!ident_contains_token("resource", "res"));
+        assert!(!ident_contains_token("reset", "res"));
+        assert!(!ident_contains_token("resolve", "res"));
+        assert!(!ident_contains_token("address", "res"));
+        assert!(!ident_contains_token("compress", "res"));
+
+        assert!(ident_contains_token("wpdb", "db"));
+        assert!(ident_contains_token("$this->wpdb", "db"));
+        assert!(ident_contains_token("mydb", "db"));
+        assert!(ident_contains_token("dbpool", "db"));
+        assert!(ident_contains_token("dbConn", "db"));
+        assert!(!ident_contains_token("addbook", "db"));
+        assert!(!ident_contains_token("feedback", "db"));
+        assert!(!ident_contains_token("sandbox", "db"));
+
+        assert!(ident_contains_token("dir", "dir"));
+        assert!(ident_contains_token("ldapDir", "dir"));
+        assert!(!ident_contains_token("redirect", "dir"));
+        assert!(!ident_contains_token("direct", "dir"));
+        assert!(!ident_contains_token("dirty", "dir"));
+
+        // End-to-end sink classification: `ctx.update(...)` (e.g. hashlib) is NOT SQLi
+        assert_eq!(
+            classify_sink(
+                "python",
+                "ctx.update",
+                Some("ctx"),
+                "update",
+                &[s("payload")],
+                &[None]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "python",
+                "dbTx.update",
+                Some("dbTx"),
+                "update",
+                &[s("sql")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(1)
+        );
+        assert_eq!(
+            classify_sink(
+                "python",
+                "current.execute",
+                Some("current"),
+                "execute",
+                &[s("x")],
+                &[None]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "python",
+                "cur.execute",
+                Some("cur"),
+                "execute",
+                &[s("sql")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(1)
+        );
+        assert_eq!(
+            classify_sink(
+                "php",
+                "$wpdb->query",
+                Some("$wpdb"),
+                "query",
+                &[s("$sql")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(1)
+        );
+        assert_eq!(
+            classify_sink(
+                "php",
+                "$mysqli->query",
+                Some("$mysqli"),
+                "query",
+                &[s("$sql")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(1)
+        );
+        assert_eq!(
+            classify_sink(
+                "javascript",
+                "tcp.exec",
+                Some("tcp"),
+                "exec",
+                &[s("cmd")],
+                &[None]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "javascript",
+                "cp.exec",
+                Some("cp"),
+                "exec",
+                &[s("cmd")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(2)
+        );
+        assert_eq!(
+            classify_sink(
+                "javascript",
+                "result.write",
+                Some("result"),
+                "write",
+                &[s("data")],
+                &[None]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "javascript",
+                "httpRes.write",
+                Some("httpRes"),
+                "write",
+                &[s("html")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(3)
+        );
+        assert_eq!(
+            classify_sink(
+                "java",
+                "redirect.search",
+                Some("redirect"),
+                "search",
+                &[s("q")],
+                &[None]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "java",
+                "ldapDir.search",
+                Some("ldapDir"),
+                "search",
+                &[s("base"), s("filter")],
+                &[None, None]
+            )
+            .map(|x| x.rule_id),
+            Some(8)
+        );
+    }
+
+    #[test]
+    fn php_free_function_law_zero_arg_execute_unserialize_and_yaml_load() {
+        // PHP Free-Function Law: class/object methods are NOT PHP global CMDi built-ins
+        assert_eq!(
+            classify_sink(
+                "php",
+                "self::passthru",
+                Some("self"),
+                "passthru",
+                &[s("$cmd")],
+                &[None]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "php",
+                "static::passthru",
+                Some("static"),
+                "passthru",
+                &[s("$cmd")],
+                &[None]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "php",
+                "$obj->passthru",
+                Some("$obj"),
+                "passthru",
+                &[s("$cmd")],
+                &[None]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "php",
+                "$this->shell_exec",
+                Some("$this"),
+                "shell_exec",
+                &[s("$cmd")],
+                &[None]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "php",
+                "$proc->proc_open",
+                Some("$proc"),
+                "proc_open",
+                &[s("$cmd")],
+                &[None]
+            ),
+            None
+        );
+        // Global/root-namespace PHP built-ins ARE CMDi sinks
+        assert_eq!(
+            classify_sink("php", "\\passthru", None, "passthru", &[s("$cmd")], &[None])
+                .map(|x| x.rule_id),
+            Some(2)
+        );
+        assert_eq!(
+            classify_sink(
+                "php",
+                "\\passthru",
+                None,
+                "\\passthru",
+                &[s("$cmd")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(2)
+        );
+        assert_eq!(
+            classify_sink("php", "passthru", None, "passthru", &[s("$cmd")], &[None])
+                .map(|x| x.rule_id),
+            Some(2)
+        );
+        assert_eq!(
+            classify_sink(
+                "php_only",
+                "\\shell_exec",
+                None,
+                "shell_exec",
+                &[s("$cmd")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(2)
+        );
+
+        // 0-arg prepared-statement `execute()` is NOT SQLi; 1-arg `execute(sql)` IS SQLi
+        assert_eq!(
+            classify_sink(
+                "php",
+                "$statement->execute",
+                Some("$statement"),
+                "execute",
+                &[],
+                &[]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink_with_type(
+                "java",
+                "stmt.execute",
+                Some("stmt"),
+                Some("Statement"),
+                "execute",
+                &[],
+                &[]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink_with_type(
+                "java",
+                "ps.execute",
+                Some("ps"),
+                Some("Statement"),
+                "execute",
+                &[],
+                &[]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "php",
+                "$statement->execute",
+                Some("$statement"),
+                "execute",
+                &[s("$sql")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(1)
+        );
+
+        // PHP `unserialize`: free-function law + `allowed_classes => false` hardening
+        assert_eq!(
+            classify_sink(
+                "php",
+                "$this->unserialize",
+                Some("$this"),
+                "unserialize",
+                &[s("$x")],
+                &[None]
+            ),
+            None
+        );
+        assert!(is_safe_xml_or_deser_call(
+            "php",
+            "unserialize",
+            &[s("$x"), s("['allowed_classes' => false]")]
+        ));
+        assert!(is_safe_xml_or_deser_call(
+            "php",
+            "\\unserialize",
+            &[s("$x"), s("[\"allowed_classes\" => false]")]
+        ));
+        assert_eq!(
+            classify_sink(
+                "php",
+                "unserialize",
+                None,
+                "unserialize",
+                &[s("$x"), s("['allowed_classes' => false]")],
+                &[None, None]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "php",
+                "unserialize",
+                None,
+                "unserialize",
+                &[s("$x")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(6)
+        );
+        assert_eq!(
+            classify_sink(
+                "php",
+                "\\unserialize",
+                None,
+                "\\unserialize",
+                &[s("$x")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(6)
+        );
+
+        // Language-scoped `yaml.load`: PHP Symfony `YamlFileLoader::load` is NOT unsafe deser
+        assert_eq!(
+            classify_sink(
+                "php",
+                "YamlFileLoader->load",
+                Some("YamlFileLoader"),
+                "load",
+                &[s("$file")],
+                &[None]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink_with_type(
+                "php_only",
+                "$loader->load",
+                Some("$loader"),
+                Some("YamlFileLoader"),
+                "load",
+                &[s("$file")],
+                &[None]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "python",
+                "yaml.load",
+                Some("yaml"),
+                "load",
+                &[s("data")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(6)
+        );
+        assert_eq!(
+            classify_sink(
+                "ruby",
+                "YAML.load",
+                Some("YAML"),
+                "load",
+                &[s("data")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(6)
+        );
+    }
+
+    #[test]
+    fn php_server_rfc3875_trust_boundary() {
+        // Safe server-configured filesystem / runtime metadata keys
+        for safe_expr in [
+            "$_SERVER['DOCUMENT_ROOT']",
+            "$_SERVER[\"DOCUMENT_ROOT\"]",
+            "$_SERVER['document_root']",
+            "$_SERVER['SCRIPT_FILENAME']",
+            "$_SERVER['SCRIPT_NAME']",
+            "$_SERVER['PHP_BINARY']",
+            "$_SERVER['PWD']",
+            "$_SERVER['SERVER_SOFTWARE']",
+            "$_SERVER['SERVER_PROTOCOL']",
+            "$_SERVER['SERVER_ADDR']",
+            "$_SERVER['SERVER_PORT']",
+            "$_SERVER['REMOTE_ADDR']",
+            "$_SERVER['REMOTE_PORT']",
+            "$_SERVER['REQUEST_TIME']",
+            "$_SERVER['REQUEST_TIME_FLOAT']",
+            "$_SERVER['ARGC']",
+            "$_SERVER['GATEWAY_INTERFACE']",
+            "$_SERVER['APP_ENV']",
+            "$_SERVER['APP_DEBUG']",
+            "$_SERVER['COMPOSER_BINARY']",
+            "$_SERVER['DATABASE_URL']",
+        ] {
+            assert_eq!(
+                classify_source_expr("php", safe_expr),
+                None,
+                "expected {safe_expr} to be safe server metadata"
+            );
+        }
+
+        // Attacker-controlled HTTP / CGI / dynamic `$_SERVER` keys remain tainted
+        for tainted_expr in [
+            "$_SERVER['HTTP_HOST']",
+            "$_SERVER['HTTP_USER_AGENT']",
+            "$_SERVER['HTTP_X_FORWARDED_FOR']",
+            "$_SERVER['REQUEST_URI']",
+            "$_SERVER['QUERY_STRING']",
+            "$_SERVER['PATH_INFO']",
+            "$_SERVER['PHP_SELF']",
+            "$_SERVER['CONTENT_TYPE']",
+            "$_SERVER['CONTENT_LENGTH']",
+            "$_SERVER['SERVER_NAME']",
+            "$_SERVER['ORIG_PATH_INFO']",
+            "$_SERVER['ARGV']",
+            "$_SERVER[$key]",
+            "$_SERVER",
+        ] {
+            assert_eq!(
+                classify_source_expr("php", tainted_expr),
+                Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ),
+                "expected {tainted_expr} to be tainted"
+            );
+        }
+    }
+
+    #[test]
+    fn ruby_instance_eval_block_and_php_assert_bool_laws() {
+        let s = |x: &str| x.to_string();
+
+        // Ruby `instance_eval(&block)` Law: &block Proc args are safe; string eval args are CWE-94
+        for m in [
+            "instance_eval",
+            "class_eval",
+            "module_eval",
+            "instance_exec",
+            "class_exec",
+            "module_exec",
+        ] {
+            assert_eq!(
+                classify_sink(
+                    "ruby",
+                    &format!("obj.{m}"),
+                    Some("obj"),
+                    m,
+                    &[s("&block")],
+                    &[None]
+                ),
+                None,
+                "ruby {m}(&block) must not be classified as CWE-94"
+            );
+        }
+        assert_eq!(
+            classify_sink(
+                "ruby",
+                "obj.instance_eval",
+                Some("obj"),
+                "instance_eval",
+                &[s("user_str")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(10)
+        );
+        assert_eq!(
+            classify_sink(
+                "ruby",
+                "klass.class_eval",
+                Some("klass"),
+                "class_eval",
+                &[s("user_code")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(10)
+        );
+
+        // PHP `assert(bool_expr)` Law: boolean expressions are safe; dynamic code strings are CWE-94
+        for safe_arg in [
+            "count($a) == count($b)",
+            "$x === $y",
+            "$x !== null",
+            "$a != $b",
+            "$n <= 10",
+            "$n >= 0",
+            "$a && $b",
+            "$a || $b",
+            "$obj instanceof Foo",
+            "!$flag",
+            "is_string($val)",
+            "isset($arr['k'])",
+            "empty($list)",
+            "in_array($x, $allowed)",
+            "array_key_exists($k, $map)",
+        ] {
+            assert_eq!(
+                classify_sink("php", "assert", None, "assert", &[s(safe_arg)], &[None]),
+                None,
+                "php assert({safe_arg}) must not be classified as CWE-94"
+            );
+            assert_eq!(
+                classify_sink(
+                    "php_only",
+                    "\\assert",
+                    None,
+                    "assert",
+                    &[s(safe_arg)],
+                    &[None]
+                ),
+                None,
+                "php_only \\assert({safe_arg}) must not be classified as CWE-94"
+            );
+        }
+        assert_eq!(
+            classify_sink("php", "assert", None, "assert", &[s("$user_code")], &[None])
+                .map(|x| x.rule_id),
+            Some(10)
+        );
+        assert_eq!(
+            classify_sink(
+                "php_only",
+                "\\assert",
+                None,
+                "assert",
+                &[s("$user_code")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(10)
+        );
+        // Receiver-qualified method `$this->assert(...)` is not PHP global assert
+        assert_eq!(
+            classify_sink(
+                "php",
+                "$this->assert",
+                Some("$this"),
+                "assert",
+                &[s("$user_code")],
+                &[None]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn sql_identifier_quoting_sanitizers_and_os_config_env_vars() {
+        let s = |x: &str| x.to_string();
+
+        // SQL identifier-quoting sanitizers across ORMs/drivers
+        for (callee, method) in [
+            ("connection.ops.quote_name", "quote_name"),
+            (
+                "ActiveRecord::Base.connection.quote_table_name",
+                "quote_table_name",
+            ),
+            ("conn.quote_column_name", "quote_column_name"),
+            ("db.quote_identifier", "quote_identifier"),
+            ("conn.quoteIdentifier", "quoteIdentifier"),
+            ("pg.quote_ident", "quote_ident"),
+            ("client.escape_identifier", "escape_identifier"),
+            ("mysql.escapeId", "escapeId"),
+            ("sql.escapeIdentifiers", "escapeIdentifiers"),
+            ("format.ident", "ident"),
+            ("pg.format.ident", "ident"),
+        ] {
+            assert_eq!(
+                classify_sanitizer("python", callee, method, &[s("table")]),
+                Some(HAZ_SQLI),
+                "expected {callee} to clear HAZ_SQLI"
+            );
+        }
+
+        // Standard OS directory / local-config env vars
+        for env_key in [
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_RUNTIME_DIR",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "PROGRAMDATA",
+            "USERPROFILE",
+            "HOMEPATH",
+            "DJANGO_SETTINGS_MODULE",
+            "APP_SETTINGS_MODULE",
+        ] {
+            assert!(
+                is_safe_server_config_env_var(env_key),
+                "expected {env_key} to be safe server/OS config env var"
+            );
+            assert_eq!(classify_env_var_taint(env_key), None);
+        }
     }
 }

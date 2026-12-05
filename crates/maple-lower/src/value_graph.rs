@@ -417,6 +417,7 @@ impl<'a> EvalCtx<'a> {
             return Some(vec![self.make_hole(cur_gid, cur_var, use_block)]);
         }
 
+        let multi_def = reaching.defs.len() > 1 || reaching.reached_entry_undef;
         let mut best: Option<Vec<EvalPart>> = None;
         for (def_inst_idx, def_block) in reaching.defs {
             let cand = self.eval_def(
@@ -443,6 +444,19 @@ impl<'a> EvalCtx<'a> {
                 None => param_parts,
                 Some(prev) => pick_best_parts(prev, param_parts),
             });
+        }
+
+        // Phi-Node Multi-Branch Soundness: when `cur_var` has multiple reaching definitions across
+        // distinct CFG branches (e.g. `try { data = int(u) } catch { data = u }`) and none of the
+        // reaching definitions constructed a compile-time string template (`Const` chunks), never
+        // drop the other branch by picking a single branch's sub-variable — keep `cur_var` at
+        // `use_block` so the prover reads the sound CFG lattice join from `SolverScratch`!
+        if multi_def
+            && best
+                .as_ref()
+                .is_some_and(|parts| !parts.iter().any(|p| matches!(p, EvalPart::Const(_))))
+        {
+            return Some(vec![self.make_hole(cur_gid, cur_var, use_block)]);
         }
 
         best

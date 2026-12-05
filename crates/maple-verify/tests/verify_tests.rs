@@ -1,13 +1,16 @@
 #![forbid(unsafe_code)]
 
 use ironoak::{Language, Parser};
-use maple_abi::{HAZ_CMDI, HAZ_CODEI, HAZ_SQLI, HAZ_XSS, MapleCharSet128};
+use maple_abi::{
+    HAZ_CMDI, HAZ_CODEI, HAZ_PATH, HAZ_REDIRECT, HAZ_SQLI, HAZ_SSRF, HAZ_XSS, MapleCharSet128,
+};
 use maple_verify::{
-    DifferentialVerdict, EmbeddedLang, HoleConstraint, IacFinding, MAX_MULTI_HOLES, SinkVerdict,
-    TAINT_SENTINEL, all_iac_rules, all_polyglot_static_rules, analyze_iac_file,
-    analyze_polyglot_static_file, default_required_charset_for_rule,
+    DifferentialVerdict, EmbeddedLang, HoleConstraint, IacFinding, MAX_MULTI_HOLES, PathVerdict,
+    SinkVerdict, TAINT_SENTINEL, UrlVerdict, all_iac_rules, all_polyglot_static_rules,
+    analyze_iac_file, analyze_polyglot_static_file, default_required_charset_for_rule,
     detect_and_prove_embedded_shape, format_witness_chars, lower_to_resource_graph,
-    prove_differential_ast, verify_bash_sink, verify_html_sink, verify_sql_sink,
+    prove_differential_ast, prove_path_containment, prove_url_origin_invariance, verify_bash_sink,
+    verify_html_sink, verify_sql_sink,
 };
 
 fn scan(lang_name: &str, source: &str) -> Vec<IacFinding> {
@@ -5181,16 +5184,22 @@ fn differential_prover_embedded_lang_metadata_and_constants() {
     assert_eq!(EmbeddedLang::Html.rule_id(), 3);
     assert_eq!(EmbeddedLang::JavaScript.rule_id(), 10);
     assert_eq!(EmbeddedLang::Python.rule_id(), 10);
+    assert_eq!(EmbeddedLang::Php.rule_id(), 10);
+    assert_eq!(EmbeddedLang::Ruby.rule_id(), 10);
     assert_eq!(EmbeddedLang::Sql.hazard_bit(), HAZ_SQLI);
     assert_eq!(EmbeddedLang::Bash.hazard_bit(), HAZ_CMDI);
     assert_eq!(EmbeddedLang::Html.hazard_bit(), HAZ_XSS);
     assert_eq!(EmbeddedLang::JavaScript.hazard_bit(), HAZ_CODEI);
     assert_eq!(EmbeddedLang::Python.hazard_bit(), HAZ_CODEI);
+    assert_eq!(EmbeddedLang::Php.hazard_bit(), HAZ_CODEI);
+    assert_eq!(EmbeddedLang::Ruby.hazard_bit(), HAZ_CODEI);
     assert_eq!(EmbeddedLang::Sql.lang_name(), "sql");
     assert_eq!(EmbeddedLang::Html.lang_name(), "html");
     assert_eq!(EmbeddedLang::Bash.lang_name(), "bash");
     assert_eq!(EmbeddedLang::JavaScript.lang_name(), "javascript");
     assert_eq!(EmbeddedLang::Python.lang_name(), "python");
+    assert_eq!(EmbeddedLang::Php.lang_name(), "php");
+    assert_eq!(EmbeddedLang::Ruby.lang_name(), "ruby");
     assert_eq!(EmbeddedLang::from_name("sql"), Some(EmbeddedLang::Sql));
     assert_eq!(EmbeddedLang::from_name("html"), Some(EmbeddedLang::Html));
     assert_eq!(EmbeddedLang::from_name("bash"), Some(EmbeddedLang::Bash));
@@ -5215,6 +5224,10 @@ fn differential_prover_embedded_lang_metadata_and_constants() {
         Some(EmbeddedLang::Python)
     );
     assert_eq!(EmbeddedLang::from_name("py"), Some(EmbeddedLang::Python));
+    assert_eq!(EmbeddedLang::from_name("php"), Some(EmbeddedLang::Php));
+    assert_eq!(EmbeddedLang::from_name("php_only"), Some(EmbeddedLang::Php));
+    assert_eq!(EmbeddedLang::from_name("ruby"), Some(EmbeddedLang::Ruby));
+    assert_eq!(EmbeddedLang::from_name("rb"), Some(EmbeddedLang::Ruby));
     assert_eq!(EmbeddedLang::from_name("xpath"), None);
     assert_eq!(EmbeddedLang::from_name("ldap"), None);
 }
@@ -6495,4 +6508,951 @@ fn differential_sql_escape_safe_in_quoted_vs_bypass_in_unquoted() {
         ),
         "expected AstMutated for SQL quote escape in unquoted ORDER BY clause, got {unquoted_order:?}"
     );
+}
+
+#[test]
+fn differential_php_code_eval_quoted_interpolated_unquoted_and_digits() {
+    let word = MapleCharSet128::word();
+
+    // 1. Single-quoted PHP string argument (tagless `php_only`, no `<?php` required):
+    //    `lookup('__MAPLE_H0__');`
+    let sq_tpl = "lookup('__MAPLE_H0__');";
+
+    // Raw input -> AstMutated with `'` witness
+    let sq_raw = prove_differential_ast(
+        EmbeddedLang::Php,
+        sq_tpl,
+        &[hole(0, 401, HAZ_CODEI, MapleCharSet128::ALL)],
+    );
+    match &sq_raw {
+        DifferentialVerdict::AstMutated {
+            hole_id,
+            var_id,
+            rule_id,
+            lang,
+            witness_chars,
+            ..
+        } => {
+            assert_eq!(*hole_id, 0);
+            assert_eq!(*var_id, 401);
+            assert_eq!(*rule_id, 10);
+            assert_eq!(*lang, EmbeddedLang::Php);
+            assert!(
+                witness_chars.contains_byte(b'\''),
+                "expected single-quote witness for raw PHP string, got {sq_raw:?}"
+            );
+        }
+        other => panic!("expected AstMutated for raw PHP single-quoted eval, got {other:?}"),
+    }
+
+    // Properly escaped / `[a-zA-Z0-9_]` -> AstInvariant (even `$` / `{` / `}` stay literal in `'...'`)
+    let sq_safe = prove_differential_ast(
+        EmbeddedLang::Php,
+        sq_tpl,
+        &[hole(
+            0,
+            401,
+            HAZ_CODEI,
+            word.union(MapleCharSet128::from_bytes(b"${}")),
+        )],
+    );
+    assert!(
+        matches!(
+            sq_safe,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Php,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for word+`$`/`{{}}` inside PHP single-quoted string, got {sq_safe:?}"
+    );
+
+    // Backslash surviving inside `'...'` -> AstMutated (trailing `\` escapes closing quote)
+    let sq_bs = prove_differential_ast(
+        EmbeddedLang::Php,
+        sq_tpl,
+        &[hole(0, 401, HAZ_CODEI, word.with_byte(b'\\'))],
+    );
+    match &sq_bs {
+        DifferentialVerdict::AstMutated {
+            lang: EmbeddedLang::Php,
+            rule_id: 10,
+            witness_chars,
+            ..
+        } => assert!(
+            witness_chars.contains_byte(b'\\'),
+            "expected backslash witness in PHP single-quoted string, got {sq_bs:?}"
+        ),
+        other => panic!("expected AstMutated for `\\` in PHP single-quoted string, got {other:?}"),
+    }
+
+    // Properly quote+backslash escaped (`ALL - {'\'', '\\'}`) in PHP `'...'` -> AstInvariant
+    let php_sq_escaped = MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"'\\"));
+    assert!(
+        matches!(
+            prove_differential_ast(
+                EmbeddedLang::Php,
+                sq_tpl,
+                &[hole(0, 401, HAZ_CODEI, php_sq_escaped)],
+            ),
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Php,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for quote+backslash-escaped PHP single-quoted string"
+    );
+
+    // 2. Double-quoted PHP string: `lookup("__MAPLE_H0__");`
+    let dq_tpl = r#"lookup("__MAPLE_H0__");"#;
+
+    // `{$}` surviving inside PHP `"..."` -> AstMutated with `{$maplep}` interpolation witness!
+    let interp_cs = word.union(MapleCharSet128::from_bytes(b"{$}"));
+    let dq_interp = prove_differential_ast(
+        EmbeddedLang::Php,
+        dq_tpl,
+        &[hole(0, 402, HAZ_CODEI, interp_cs)],
+    );
+    match &dq_interp {
+        DifferentialVerdict::AstMutated {
+            hole_id,
+            var_id,
+            rule_id,
+            lang,
+            witness_probe,
+            witness_chars,
+            ..
+        } => {
+            assert_eq!(*hole_id, 0);
+            assert_eq!(*var_id, 402);
+            assert_eq!(*rule_id, 10);
+            assert_eq!(*lang, EmbeddedLang::Php);
+            assert_eq!(witness_probe, "{$maplep}");
+            assert_eq!(*witness_chars, MapleCharSet128::from_bytes(b"{$}"));
+        }
+        other => panic!(
+            "expected AstMutated with `{{$maplep}}` witness in PHP double-quoted string, got {other:?}"
+        ),
+    }
+
+    // `[a-zA-Z0-9_]` in double-quoted PHP string -> AstInvariant
+    let dq_safe =
+        prove_differential_ast(EmbeddedLang::Php, dq_tpl, &[hole(0, 402, HAZ_CODEI, word)]);
+    assert!(
+        matches!(
+            dq_safe,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Php,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for [a-zA-Z0-9_] in PHP double-quoted string, got {dq_safe:?}"
+    );
+
+    // Bare `$` alone in PHP `"..."` triggers `$var` interpolation -> AstMutated
+    assert!(matches!(
+        prove_differential_ast(
+            EmbeddedLang::Php,
+            dq_tpl,
+            &[hole(0, 402, HAZ_CODEI, word.with_byte(b'$'))],
+        ),
+        DifferentialVerdict::AstMutated {
+            lang: EmbeddedLang::Php,
+            rule_id: 10,
+            ..
+        }
+    ));
+
+    // 3. Unquoted PHP expression: `calc(__MAPLE_H0__);`
+    let unquoted_tpl = "calc(__MAPLE_H0__);";
+
+    // `[0-9]` -> AstInvariant
+    let digits_safe = prove_differential_ast(
+        EmbeddedLang::Php,
+        unquoted_tpl,
+        &[hole(0, 403, HAZ_CODEI, MapleCharSet128::digits())],
+    );
+    assert!(
+        matches!(
+            digits_safe,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Php,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for [0-9] in unquoted PHP calc(), got {digits_safe:?}"
+    );
+
+    // `[a-zA-Z0-9_]` -> AstMutated (keyword probe `return` mutates unquoted PHP expression!)
+    let ident_mutated = prove_differential_ast(
+        EmbeddedLang::Php,
+        unquoted_tpl,
+        &[hole(0, 403, HAZ_CODEI, word)],
+    );
+    match &ident_mutated {
+        DifferentialVerdict::AstMutated {
+            hole_id,
+            var_id,
+            rule_id,
+            lang,
+            witness_probe,
+            ..
+        } => {
+            assert_eq!(*hole_id, 0);
+            assert_eq!(*var_id, 403);
+            assert_eq!(*rule_id, 10);
+            assert_eq!(*lang, EmbeddedLang::Php);
+            assert_eq!(witness_probe, "return");
+        }
+        other => panic!(
+            "expected AstMutated via keyword probe for [a-zA-Z0-9_] in unquoted PHP, got {other:?}"
+        ),
+    }
+
+    // Structural operators `(`, `)`, `;`, `+`, `,` individually mutate unquoted PHP expression
+    for op in *b"();+," {
+        let cs = MapleCharSet128::digits().with_byte(op);
+        let verdict = prove_differential_ast(
+            EmbeddedLang::Php,
+            unquoted_tpl,
+            &[hole(0, 403, HAZ_CODEI, cs)],
+        );
+        assert!(
+            matches!(
+                verdict,
+                DifferentialVerdict::AstMutated {
+                    lang: EmbeddedLang::Php,
+                    rule_id: 10,
+                    ..
+                }
+            ),
+            "expected AstMutated for '{}' in unquoted PHP calc(), got {verdict:?}",
+            op as char
+        );
+    }
+
+    // 3b. Bare PHP statement `__MAPLE_H0__;`: word -> AstMutated, digits -> AstInvariant
+    assert!(matches!(
+        prove_differential_ast(
+            EmbeddedLang::Php,
+            "__MAPLE_H0__;",
+            &[hole(0, 406, HAZ_CODEI, word)],
+        ),
+        DifferentialVerdict::AstMutated {
+            lang: EmbeddedLang::Php,
+            rule_id: 10,
+            ..
+        }
+    ));
+    assert!(matches!(
+        prove_differential_ast(
+            EmbeddedLang::Php,
+            "__MAPLE_H0__;",
+            &[hole(0, 406, HAZ_CODEI, MapleCharSet128::digits())],
+        ),
+        DifferentialVerdict::AstInvariant {
+            lang: EmbeddedLang::Php,
+            slots_checked: 1,
+            ..
+        }
+    ));
+
+    // 4. Malformed / comment-only PHP templates -> Inconclusive
+    for bad in [
+        "lookup('__MAPLE_H0__",
+        "function ( __MAPLE_H0__",
+        "// __MAPLE_H0__",
+    ] {
+        assert_eq!(
+            prove_differential_ast(
+                EmbeddedLang::Php,
+                bad,
+                &[hole(0, 404, HAZ_CODEI, MapleCharSet128::ALL)],
+            ),
+            DifferentialVerdict::Inconclusive,
+            "expected Inconclusive for malformed/comment PHP template `{bad}`"
+        );
+    }
+
+    // 5. Zero-catalog `detect_and_prove_embedded_shape` never auto-detects PHP
+    let code_hole = [hole(0, 405, HAZ_CODEI, MapleCharSet128::ALL)];
+    assert_eq!(
+        detect_and_prove_embedded_shape(
+            "$x = lookup('__MAPLE_H0__');",
+            "$x = lookup('');",
+            &code_hole
+        ),
+        None
+    );
+}
+
+#[test]
+fn differential_ruby_code_eval_quoted_interpolated_unquoted_and_digits() {
+    let word = MapleCharSet128::word();
+
+    // 1. Single-quoted Ruby string argument: `lookup('__MAPLE_H0__')`
+    let sq_tpl = "lookup('__MAPLE_H0__')";
+
+    // Raw input -> AstMutated with `'` witness
+    let sq_raw = prove_differential_ast(
+        EmbeddedLang::Ruby,
+        sq_tpl,
+        &[hole(0, 501, HAZ_CODEI, MapleCharSet128::ALL)],
+    );
+    match &sq_raw {
+        DifferentialVerdict::AstMutated {
+            hole_id,
+            var_id,
+            rule_id,
+            lang,
+            witness_chars,
+            ..
+        } => {
+            assert_eq!(*hole_id, 0);
+            assert_eq!(*var_id, 501);
+            assert_eq!(*rule_id, 10);
+            assert_eq!(*lang, EmbeddedLang::Ruby);
+            assert!(
+                witness_chars.contains_byte(b'\''),
+                "expected single-quote witness for raw Ruby string, got {sq_raw:?}"
+            );
+        }
+        other => panic!("expected AstMutated for raw Ruby single-quoted eval, got {other:?}"),
+    }
+
+    // `[a-zA-Z0-9_]` + `#{}` inside single-quoted Ruby string -> AstInvariant (no interpolation in `'...'`)
+    let sq_safe = prove_differential_ast(
+        EmbeddedLang::Ruby,
+        sq_tpl,
+        &[hole(
+            0,
+            501,
+            HAZ_CODEI,
+            word.union(MapleCharSet128::from_bytes(b"#{}")),
+        )],
+    );
+    assert!(
+        matches!(
+            sq_safe,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Ruby,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for word+`#{{}}` inside Ruby single-quoted string, got {sq_safe:?}"
+    );
+
+    // Backslash surviving inside `'...'` -> AstMutated
+    let sq_bs = prove_differential_ast(
+        EmbeddedLang::Ruby,
+        sq_tpl,
+        &[hole(0, 501, HAZ_CODEI, word.with_byte(b'\\'))],
+    );
+    match &sq_bs {
+        DifferentialVerdict::AstMutated {
+            lang: EmbeddedLang::Ruby,
+            rule_id: 10,
+            witness_chars,
+            ..
+        } => assert!(
+            witness_chars.contains_byte(b'\\'),
+            "expected backslash witness in Ruby single-quoted string, got {sq_bs:?}"
+        ),
+        other => panic!("expected AstMutated for `\\` in Ruby single-quoted string, got {other:?}"),
+    }
+
+    // Properly quote+backslash escaped (`ALL - {'\'', '\\'}`) in Ruby `'...'` -> AstInvariant
+    let ruby_sq_escaped = MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"'\\"));
+    assert!(
+        matches!(
+            prove_differential_ast(
+                EmbeddedLang::Ruby,
+                sq_tpl,
+                &[hole(0, 501, HAZ_CODEI, ruby_sq_escaped)],
+            ),
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Ruby,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for quote+backslash-escaped Ruby single-quoted string"
+    );
+
+    // 2. Double-quoted Ruby string: `lookup("__MAPLE_H0__")`
+    let dq_tpl = r#"lookup("__MAPLE_H0__")"#;
+
+    // `#{}` surviving inside Ruby `"..."` -> AstMutated with `#{maplep}` interpolation witness!
+    let interp_cs = word.union(MapleCharSet128::from_bytes(b"#{}"));
+    let dq_interp = prove_differential_ast(
+        EmbeddedLang::Ruby,
+        dq_tpl,
+        &[hole(0, 502, HAZ_CODEI, interp_cs)],
+    );
+    match &dq_interp {
+        DifferentialVerdict::AstMutated {
+            hole_id,
+            var_id,
+            rule_id,
+            lang,
+            witness_probe,
+            witness_chars,
+            ..
+        } => {
+            assert_eq!(*hole_id, 0);
+            assert_eq!(*var_id, 502);
+            assert_eq!(*rule_id, 10);
+            assert_eq!(*lang, EmbeddedLang::Ruby);
+            assert_eq!(witness_probe, "#{maplep}");
+            assert_eq!(*witness_chars, MapleCharSet128::from_bytes(b"#{}"));
+        }
+        other => panic!(
+            "expected AstMutated with `#{{maplep}}` witness in Ruby double-quoted string, got {other:?}"
+        ),
+    }
+
+    // `[a-zA-Z0-9_]` in double-quoted Ruby string -> AstInvariant
+    let dq_safe =
+        prove_differential_ast(EmbeddedLang::Ruby, dq_tpl, &[hole(0, 502, HAZ_CODEI, word)]);
+    assert!(
+        matches!(
+            dq_safe,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Ruby,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for [a-zA-Z0-9_] in Ruby double-quoted string, got {dq_safe:?}"
+    );
+
+    // 3. Unquoted Ruby expression: `calc(__MAPLE_H0__)`
+    let unquoted_tpl = "calc(__MAPLE_H0__)";
+
+    // `[0-9]` -> AstInvariant
+    let digits_safe = prove_differential_ast(
+        EmbeddedLang::Ruby,
+        unquoted_tpl,
+        &[hole(0, 503, HAZ_CODEI, MapleCharSet128::digits())],
+    );
+    assert!(
+        matches!(
+            digits_safe,
+            DifferentialVerdict::AstInvariant {
+                lang: EmbeddedLang::Ruby,
+                slots_checked: 1,
+                ..
+            }
+        ),
+        "expected AstInvariant for [0-9] in unquoted Ruby calc(), got {digits_safe:?}"
+    );
+
+    // `[a-zA-Z0-9_]` -> AstMutated (keyword probe `return` or `end` mutates unquoted Ruby!)
+    let ident_mutated = prove_differential_ast(
+        EmbeddedLang::Ruby,
+        unquoted_tpl,
+        &[hole(0, 503, HAZ_CODEI, word)],
+    );
+    match &ident_mutated {
+        DifferentialVerdict::AstMutated {
+            hole_id,
+            var_id,
+            rule_id,
+            lang,
+            witness_probe,
+            ..
+        } => {
+            assert_eq!(*hole_id, 0);
+            assert_eq!(*var_id, 503);
+            assert_eq!(*rule_id, 10);
+            assert_eq!(*lang, EmbeddedLang::Ruby);
+            assert!(
+                matches!(witness_probe.as_str(), "return" | "end"),
+                "expected Ruby keyword probe, got {witness_probe:?}"
+            );
+        }
+        other => panic!(
+            "expected AstMutated via keyword probe for [a-zA-Z0-9_] in unquoted Ruby, got {other:?}"
+        ),
+    }
+
+    // Structural operators `(`, `)`, `;`, `+`, `,` individually mutate unquoted Ruby expression
+    for op in *b"();+," {
+        let cs = MapleCharSet128::digits().with_byte(op);
+        let verdict = prove_differential_ast(
+            EmbeddedLang::Ruby,
+            unquoted_tpl,
+            &[hole(0, 503, HAZ_CODEI, cs)],
+        );
+        assert!(
+            matches!(
+                verdict,
+                DifferentialVerdict::AstMutated {
+                    lang: EmbeddedLang::Ruby,
+                    rule_id: 10,
+                    ..
+                }
+            ),
+            "expected AstMutated for '{}' in unquoted Ruby calc(), got {verdict:?}",
+            op as char
+        );
+    }
+
+    // 3b. Bare Ruby expression `__MAPLE_H0__`: word -> AstMutated, digits -> AstInvariant
+    assert!(matches!(
+        prove_differential_ast(
+            EmbeddedLang::Ruby,
+            "__MAPLE_H0__",
+            &[hole(0, 506, HAZ_CODEI, word)],
+        ),
+        DifferentialVerdict::AstMutated {
+            lang: EmbeddedLang::Ruby,
+            rule_id: 10,
+            ..
+        }
+    ));
+    assert!(matches!(
+        prove_differential_ast(
+            EmbeddedLang::Ruby,
+            "__MAPLE_H0__",
+            &[hole(0, 506, HAZ_CODEI, MapleCharSet128::digits())],
+        ),
+        DifferentialVerdict::AstInvariant {
+            lang: EmbeddedLang::Ruby,
+            slots_checked: 1,
+            ..
+        }
+    ));
+
+    // 4. Malformed / comment-only Ruby templates -> Inconclusive
+    for bad in [
+        "lookup('__MAPLE_H0__",
+        "def f( __MAPLE_H0__",
+        "# __MAPLE_H0__",
+    ] {
+        assert_eq!(
+            prove_differential_ast(
+                EmbeddedLang::Ruby,
+                bad,
+                &[hole(0, 504, HAZ_CODEI, MapleCharSet128::ALL)],
+            ),
+            DifferentialVerdict::Inconclusive,
+            "expected Inconclusive for malformed/comment Ruby template `{bad}`"
+        );
+    }
+
+    // 5. Zero-catalog `detect_and_prove_embedded_shape` never auto-detects Ruby
+    let code_hole = [hole(0, 505, HAZ_CODEI, MapleCharSet128::ALL)];
+    assert_eq!(
+        detect_and_prove_embedded_shape(
+            "puts lookup('__MAPLE_H0__')",
+            "puts lookup('')",
+            &code_hole
+        ),
+        None
+    );
+}
+
+#[test]
+fn path_containment_prover_algebraic_cases() {
+    let alnum = MapleCharSet128::alnum();
+    let basename_with_dots = MapleCharSet128::word().with_byte(b'.').with_byte(b'-');
+
+    // 1. Safe: `"/uploads/file_" + alnum + ".pdf"` -> PathInvariant
+    assert!(matches!(
+        prove_path_containment(
+            "/uploads/file___MAPLE_H0__.pdf",
+            &[hole(0, 601, HAZ_PATH, alnum)],
+        ),
+        PathVerdict::PathInvariant { .. }
+    ));
+
+    // 2. Safe: `"/uploads/" + basename_with_dots + ".pdf"` -> PathInvariant
+    //    Even though `.` survives, literal `.pdf` contains non-dot chars (`p`, `d`, `f`),
+    //    so the segment can NEVER equal bare `..`!
+    assert!(matches!(
+        prove_path_containment(
+            "/uploads/__MAPLE_H0__.pdf",
+            &[hole(0, 602, HAZ_PATH, basename_with_dots)],
+        ),
+        PathVerdict::PathInvariant { .. }
+    ));
+
+    // 3. Safe: `"/uploads/" + alnum` (no `/`, `\`, `\0`, `.`) -> PathInvariant
+    assert!(matches!(
+        prove_path_containment("/uploads/__MAPLE_H0__", &[hole(0, 603, HAZ_PATH, alnum)]),
+        PathVerdict::PathInvariant { .. }
+    ));
+
+    // 4. Escapable: `"/uploads/" + basename_with_dots` (entire segment, `.` survives -> `..`)
+    assert_eq!(
+        prove_path_containment(
+            "/uploads/__MAPLE_H0__",
+            &[hole(0, 604, HAZ_PATH, basename_with_dots)],
+        ),
+        PathVerdict::PathEscapable {
+            var_id: 604,
+            witness_chars: vec!['.'],
+            detail: "path segment allows '..' parent traversal".to_string(),
+        }
+    );
+
+    // 5. Escapable: `"/uploads/" + basename_with_dots + "/profile.json"` (middle segment allows `..`)
+    assert_eq!(
+        prove_path_containment(
+            "/uploads/__MAPLE_H0__/profile.json",
+            &[hole(0, 605, HAZ_PATH, basename_with_dots)],
+        ),
+        PathVerdict::PathEscapable {
+            var_id: 605,
+            witness_chars: vec!['.'],
+            detail: "path segment allows '..' parent traversal".to_string(),
+        }
+    );
+
+    // 6. Escapable: `"/uploads/" + raw` (`/` & `\` & `\0` survive)
+    match prove_path_containment(
+        "/uploads/__MAPLE_H0__",
+        &[hole(0, 606, HAZ_PATH, MapleCharSet128::ALL)],
+    ) {
+        PathVerdict::PathEscapable {
+            var_id,
+            witness_chars,
+            ..
+        } => {
+            assert_eq!(var_id, 606);
+            assert!(witness_chars.contains(&'/'));
+            assert!(witness_chars.contains(&'\\'));
+            assert!(witness_chars.contains(&'\0'));
+        }
+        other => panic!("expected PathEscapable for raw path hole, got {other:?}"),
+    }
+
+    // 7. Escapable: only `/` survives in `"/uploads/file___MAPLE_H0__.pdf"`
+    match prove_path_containment(
+        "/uploads/file___MAPLE_H0__.pdf",
+        &[hole(0, 607, HAZ_PATH, alnum.with_byte(b'/'))],
+    ) {
+        PathVerdict::PathEscapable {
+            var_id,
+            witness_chars,
+            ..
+        } => {
+            assert_eq!(var_id, 607);
+            assert_eq!(witness_chars, vec!['/']);
+        }
+        other => panic!("expected PathEscapable for `/` witness, got {other:?}"),
+    }
+
+    // 8. Unprefixed hole:
+    //    - raw -> PathEscapable (`/` / `\` / `\0`)
+    //    - `:` or `.` at index 0 -> PathEscapable (Win32 drive letter `C:` or relative `..`)
+    //    - alnum-only at index 0 -> Inconclusive (can open arbitrary file in CWD)
+    assert!(matches!(
+        prove_path_containment(
+            "__MAPLE_H0__",
+            &[hole(0, 608, HAZ_PATH, MapleCharSet128::ALL)],
+        ),
+        PathVerdict::PathEscapable { var_id: 608, .. }
+    ));
+    assert_eq!(
+        prove_path_containment(
+            "__MAPLE_H0__",
+            &[hole(0, 609, HAZ_PATH, alnum.with_byte(b':'))],
+        ),
+        PathVerdict::PathEscapable {
+            var_id: 609,
+            witness_chars: vec![':'],
+            detail: "unprefixed path hole allows drive letter or relative traversal".to_string(),
+        }
+    );
+    assert_eq!(
+        prove_path_containment("__MAPLE_H0__", &[hole(0, 610, HAZ_PATH, alnum)]),
+        PathVerdict::Inconclusive
+    );
+
+    // 9. Already sanitized (`HAZ_PATH` cleared) -> PathInvariant
+    assert!(matches!(
+        prove_path_containment(
+            "/uploads/__MAPLE_H0__",
+            &[hole(0, 611, HAZ_XSS, MapleCharSet128::ALL)],
+        ),
+        PathVerdict::PathInvariant { .. }
+    ));
+
+    // 10. Empty holes / no placeholder / empty charset -> Inconclusive
+    assert_eq!(
+        prove_path_containment("/uploads/__MAPLE_H0__", &[]),
+        PathVerdict::Inconclusive
+    );
+    assert_eq!(
+        prove_path_containment("/uploads/static.txt", &[hole(0, 612, HAZ_PATH, alnum)]),
+        PathVerdict::Inconclusive
+    );
+    assert_eq!(
+        prove_path_containment(
+            "/uploads/__MAPLE_H0__",
+            &[hole(0, 613, HAZ_PATH, MapleCharSet128::EMPTY)],
+        ),
+        PathVerdict::Inconclusive
+    );
+
+    // 11. Multi-hole, Win32 backslash prefix, and dot-prefixed segment cases
+    assert!(matches!(
+        prove_path_containment(
+            "/uploads/__MAPLE_H0__/__MAPLE_H1__.pdf",
+            &[
+                hole(0, 614, HAZ_PATH, alnum),
+                hole(1, 615, HAZ_PATH, basename_with_dots),
+            ],
+        ),
+        PathVerdict::PathInvariant { .. }
+    ));
+    assert_eq!(
+        prove_path_containment(
+            "/uploads/__MAPLE_H0__/__MAPLE_H1__",
+            &[
+                hole(0, 614, HAZ_PATH, alnum),
+                hole(1, 615, HAZ_PATH, basename_with_dots),
+            ],
+        ),
+        PathVerdict::PathEscapable {
+            var_id: 615,
+            witness_chars: vec!['.'],
+            detail: "path segment allows '..' parent traversal".to_string(),
+        }
+    );
+    assert!(matches!(
+        prove_path_containment(r"C:\uploads\__MAPLE_H0__", &[hole(0, 616, HAZ_PATH, alnum)],),
+        PathVerdict::PathInvariant { .. }
+    ));
+    assert_eq!(
+        prove_path_containment(
+            "/uploads/.__MAPLE_H0__",
+            &[hole(0, 617, HAZ_PATH, basename_with_dots)],
+        ),
+        PathVerdict::PathEscapable {
+            var_id: 617,
+            witness_chars: vec!['.'],
+            detail: "path segment allows '..' parent traversal".to_string(),
+        }
+    );
+}
+
+#[test]
+fn url_origin_invariance_prover_ssrf_and_redirect_cases() {
+    let raw = MapleCharSet128::ALL;
+    let urlenc = MapleCharSet128::urlencoded_alphabet();
+    let alnum = MapleCharSet128::alnum();
+
+    // --- SSRF (rule_id = 5) ---
+    // 1. Static scheme + authority + `/`, hole in path/query -> OriginInvariant
+    assert!(matches!(
+        prove_url_origin_invariance(
+            "https://api.internal/v1/__MAPLE_H0__",
+            &[hole(0, 701, HAZ_SSRF, raw)],
+            5,
+        ),
+        UrlVerdict::OriginInvariant { .. }
+    ));
+    assert!(matches!(
+        prove_url_origin_invariance(
+            "https://api.internal?id=__MAPLE_H0__",
+            &[hole(0, 702, HAZ_SSRF, raw)],
+            5,
+        ),
+        UrlVerdict::OriginInvariant { .. }
+    ));
+
+    // 2. Hole in host (`https://__MAPLE_H0__/v1`) -> OriginMutable
+    match prove_url_origin_invariance("https://__MAPLE_H0__/v1", &[hole(0, 703, HAZ_SSRF, raw)], 5)
+    {
+        UrlVerdict::OriginMutable {
+            var_id,
+            witness_chars,
+            ..
+        } => {
+            assert_eq!(var_id, 703);
+            assert!(witness_chars.contains(&'@'));
+            assert!(witness_chars.contains(&'.'));
+        }
+        other => panic!("expected OriginMutable for SSRF host hole, got {other:?}"),
+    }
+
+    // 3. Hole directly appended to host without `/` (`https://api.internal__MAPLE_H0__`) -> OriginMutable
+    match prove_url_origin_invariance(
+        "https://api.internal__MAPLE_H0__",
+        &[hole(0, 704, HAZ_SSRF, raw)],
+        5,
+    ) {
+        UrlVerdict::OriginMutable {
+            var_id,
+            witness_chars,
+            ..
+        } => {
+            assert_eq!(var_id, 704);
+            assert!(witness_chars.contains(&'@'));
+            assert!(witness_chars.contains(&'.'));
+            assert!(witness_chars.contains(&':'));
+        }
+        other => panic!("expected OriginMutable for SSRF suffix on host, got {other:?}"),
+    }
+
+    // 4. Subdomain hole (`https://api.__MAPLE_H0__.com/v1`) and userinfo hole -> OriginMutable
+    assert!(matches!(
+        prove_url_origin_invariance(
+            "https://api.__MAPLE_H0__.com/v1",
+            &[hole(0, 705, HAZ_SSRF, alnum)],
+            5,
+        ),
+        UrlVerdict::OriginMutable { var_id: 705, .. }
+    ));
+    assert!(matches!(
+        prove_url_origin_invariance(
+            "https://user:__MAPLE_H0__@api.internal/v1",
+            &[hole(0, 706, HAZ_SSRF, raw)],
+            5,
+        ),
+        UrlVerdict::OriginMutable { var_id: 706, .. }
+    ));
+
+    // 5. Relative path for SSRF -> Inconclusive (base origin unknown)
+    assert_eq!(
+        prove_url_origin_invariance("/users/__MAPLE_H0__", &[hole(0, 707, HAZ_SSRF, raw)], 5,),
+        UrlVerdict::Inconclusive
+    );
+
+    // 6. Unprefixed hole for SSRF -> OriginMutable
+    assert!(matches!(
+        prove_url_origin_invariance("__MAPLE_H0__", &[hole(0, 708, HAZ_SSRF, raw)], 5),
+        UrlVerdict::OriginMutable { var_id: 708, .. }
+    ));
+
+    // --- Open Redirect (rule_id = 11) ---
+    // 7. Full URL locked to fixed origin -> OriginInvariant
+    assert!(matches!(
+        prove_url_origin_invariance(
+            "https://app.example.com/dashboard?next=__MAPLE_H0__",
+            &[hole(0, 710, HAZ_REDIRECT, raw)],
+            11,
+        ),
+        UrlVerdict::OriginInvariant { .. }
+    ));
+
+    // 8. Relative path with static leading segment (`"/users/" + raw`, `"/dashboard?next=" + raw`) -> OriginInvariant
+    assert!(matches!(
+        prove_url_origin_invariance(
+            "/users/__MAPLE_H0__",
+            &[hole(0, 711, HAZ_REDIRECT, raw)],
+            11,
+        ),
+        UrlVerdict::OriginInvariant { .. }
+    ));
+    assert!(matches!(
+        prove_url_origin_invariance(
+            "/dashboard?next=__MAPLE_H0__",
+            &[hole(0, 712, HAZ_REDIRECT, raw)],
+            11,
+        ),
+        UrlVerdict::OriginInvariant { .. }
+    ));
+
+    // 9. Leading `/` immediately followed by raw hole (`"/" + raw`) -> OriginMutable on `/` & `\`
+    match prove_url_origin_invariance("/__MAPLE_H0__", &[hole(0, 713, HAZ_REDIRECT, raw)], 11) {
+        UrlVerdict::OriginMutable {
+            var_id,
+            witness_chars,
+            ..
+        } => {
+            assert_eq!(var_id, 713);
+            assert_eq!(witness_chars, vec!['/', '\\']);
+        }
+        other => panic!("expected OriginMutable for `/__MAPLE_H0__` raw redirect, got {other:?}"),
+    }
+
+    // 10. Leading `/` immediately followed by hole retaining only `\` -> OriginMutable on `\`
+    match prove_url_origin_invariance(
+        "/__MAPLE_H0__",
+        &[hole(0, 714, HAZ_REDIRECT, alnum.with_byte(b'\\'))],
+        11,
+    ) {
+        UrlVerdict::OriginMutable {
+            var_id,
+            witness_chars,
+            ..
+        } => {
+            assert_eq!(var_id, 714);
+            assert_eq!(witness_chars, vec!['\\']);
+        }
+        other => panic!("expected OriginMutable for backslash bypass in redirect, got {other:?}"),
+    }
+
+    // 11. Leading `/` immediately followed by `urlencode(raw)` (strips both `/` and `\`) -> OriginInvariant
+    assert!(matches!(
+        prove_url_origin_invariance("/__MAPLE_H0__", &[hole(0, 715, HAZ_REDIRECT, urlenc)], 11,),
+        UrlVerdict::OriginInvariant { .. }
+    ));
+
+    // 12. Protocol-relative `//__MAPLE_H0__` and unprefixed `__MAPLE_H0__` -> OriginMutable
+    assert!(matches!(
+        prove_url_origin_invariance(
+            "//__MAPLE_H0__/login",
+            &[hole(0, 716, HAZ_REDIRECT, raw)],
+            11,
+        ),
+        UrlVerdict::OriginMutable { var_id: 716, .. }
+    ));
+    assert!(matches!(
+        prove_url_origin_invariance("__MAPLE_H0__", &[hole(0, 717, HAZ_REDIRECT, raw)], 11),
+        UrlVerdict::OriginMutable { var_id: 717, .. }
+    ));
+
+    // 13. Empty holes / empty charset / unsupported rule_id -> Inconclusive
+    assert_eq!(
+        prove_url_origin_invariance("https://api.internal/__MAPLE_H0__", &[], 5),
+        UrlVerdict::Inconclusive
+    );
+    assert_eq!(
+        prove_url_origin_invariance(
+            "__MAPLE_H0__",
+            &[hole(0, 718, HAZ_REDIRECT, MapleCharSet128::EMPTY)],
+            11,
+        ),
+        UrlVerdict::Inconclusive
+    );
+    assert_eq!(
+        prove_url_origin_invariance(
+            "https://api.internal/__MAPLE_H0__",
+            &[hole(0, 719, HAZ_SSRF, raw)],
+            1,
+        ),
+        UrlVerdict::Inconclusive
+    );
+
+    // 14. Case-insensitive scheme, fixed host:port, multi-hole path/query, and dynamic port
+    assert!(matches!(
+        prove_url_origin_invariance(
+            "HTTPS://API.INTERNAL:8443/v1/__MAPLE_H0__?q=__MAPLE_H1__",
+            &[hole(0, 720, HAZ_SSRF, raw), hole(1, 721, HAZ_SSRF, raw),],
+            5,
+        ),
+        UrlVerdict::OriginInvariant { .. }
+    ));
+    assert!(matches!(
+        prove_url_origin_invariance(
+            "https://api.internal:__MAPLE_H0__/v1",
+            &[hole(0, 722, HAZ_SSRF, MapleCharSet128::digits())],
+            5,
+        ),
+        UrlVerdict::OriginMutable { var_id: 722, .. }
+    ));
+    assert!(matches!(
+        prove_url_origin_invariance("https://__MAPLE_H0__/v1", &[hole(0, 723, HAZ_XSS, raw)], 5,),
+        UrlVerdict::OriginInvariant { .. }
+    ));
 }

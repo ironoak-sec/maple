@@ -2107,3 +2107,236 @@ def ssrf_cases(request):
         rep_ssrf.stats
     );
 }
+
+#[test]
+fn primitive1_polyglot_all_classes_and_compiler_laws_e2e() {
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+
+    // 1. PHP: SQLi (`is_float`, `escapeIdentifier`), Deser (`allowed_classes => false`, MAC gate),
+    //    LFI (`dirname(__FILE__) . '/views/' . basename($p) . '.php'` vs raw `require`),
+    //    RFC 3875 `$_SERVER['DOCUMENT_ROOT'] . '/index.php'`, and `assert(bool_expr)`.
+    let php_src = r#"<?php
+function handle_request($db) {
+    $raw = $_GET['q'];
+    $seed = $_GET['seed'];
+    if (is_float($seed)) {
+        $db->query("SET SEED {$seed}");
+    }
+    $db->query("ALTER DATABASE " . $db->escapeIdentifier($raw));
+    $db->query("SELECT * FROM users WHERE name = '" . $raw . "'");
+
+    $blob = $_COOKIE['state'];
+    $sig = $_COOKIE['sig'];
+    $safe_obj = unserialize($blob, ['allowed_classes' => false]);
+    if (hash_equals(hash_hmac('sha256', $blob, $secret), $sig)) {
+        $verified = unserialize($blob);
+    }
+    $bad_obj = unserialize($blob);
+
+    $page = $_GET['page'];
+    $safe_page = basename($page);
+    require_once dirname(__FILE__) . '/views/' . $safe_page . '.php';
+    require_once $page;
+
+    require_once $_SERVER['DOCUMENT_ROOT'] . '/index.php';
+    assert(count($raw) == count($page));
+}
+"#;
+    let rep_php = scanner
+        .scan_in_memory(&[("handler.php".to_string(), "php", php_src.into())])
+        .expect("scan handler.php");
+    let php_sqli: Vec<_> = rep_php
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/sqli")
+        .collect();
+    assert!(
+        !php_sqli.iter().any(|f| f.location.start_line == 6),
+        "PHP is_float guard must suppress SQLi at line 6; got {:?}",
+        php_sqli
+    );
+    assert!(
+        !php_sqli.iter().any(|f| f.location.start_line == 8),
+        "PHP escapeIdentifier must suppress SQLi at line 8; got {:?}",
+        php_sqli
+    );
+    assert!(
+        php_sqli.iter().any(|f| f.location.start_line == 9),
+        "PHP raw SQL interpolation MUST fire at line 9; got {:?}",
+        php_sqli
+    );
+    let php_deser: Vec<_> = rep_php
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/unsafe-deserialization")
+        .collect();
+    assert!(
+        !php_deser.iter().any(|f| f.location.start_line == 13),
+        "PHP unserialize with allowed_classes => false must be safe at line 13; got {:?}",
+        php_deser
+    );
+    assert!(
+        !php_deser.iter().any(|f| f.location.start_line == 15),
+        "PHP MAC-verified unserialize must be safe at line 15; got {:?}",
+        php_deser
+    );
+    assert!(
+        php_deser.iter().any(|f| f.location.start_line == 17),
+        "PHP raw unserialize MUST fire at line 17; got {:?}",
+        php_deser
+    );
+    let php_codei: Vec<_> = rep_php
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/code-injection")
+        .collect();
+    assert!(
+        !php_codei.iter().any(|f| f.location.start_line == 21),
+        "dirname(__FILE__) + basename() + .php require_once must be safe at line 21; got {:?}",
+        php_codei
+    );
+    assert!(
+        php_codei.iter().any(|f| f.location.start_line == 22),
+        "raw require_once $page MUST fire at line 22; got {:?}",
+        php_codei
+    );
+    assert!(
+        !php_codei.iter().any(|f| f.location.start_line == 24),
+        "$_SERVER['DOCUMENT_ROOT'] . '/index.php' must be clean at line 24; got {:?}",
+        php_codei
+    );
+    assert!(
+        !php_codei.iter().any(|f| f.location.start_line == 25),
+        "assert(bool_expr) must not fire CodeI at line 25; got {:?}",
+        php_codei
+    );
+
+    // 2. Ruby: `instance_eval(&block)` safe, nested parentheseless polymorphic `cast_type.deserialize decrypt(v)`
+    //    clean, and raw `eval("puts '" + params[:x] + "'")` caught!
+    let rb_types = r#"class TypeA
+  def deserialize(v)
+    v.to_s
+  end
+end
+class TypeB
+  def deserialize(v)
+    v.to_i
+  end
+end
+"#;
+    let rb_src = r#"class Controller
+  def run_block(&block)
+    instance_eval(&block)
+  end
+
+  def decode_col(cast_type, value)
+    cast_type.deserialize decrypt(value)
+  end
+
+  def bad_eval
+    x = params[:code]
+    eval("puts '" + x + "'")
+  end
+end
+"#;
+    let rep_rb = scanner
+        .scan_in_memory(&[
+            ("types.rb".to_string(), "ruby", rb_types.into()),
+            ("controller.rb".to_string(), "ruby", rb_src.into()),
+        ])
+        .expect("scan ruby");
+    let rb_crits: Vec<_> = rep_rb
+        .findings
+        .iter()
+        .filter(|f| f.location.path == "controller.rb")
+        .collect();
+    assert!(
+        !rb_crits.iter().any(|f| f.location.start_line == 3),
+        "Ruby instance_eval(&block) must be safe at line 3; got {:?}",
+        rb_crits
+    );
+    assert!(
+        !rb_crits.iter().any(|f| f.location.start_line == 7),
+        "Ruby polymorphic cast_type.deserialize decrypt(value) must not forge Deser at line 7; got {:?}",
+        rb_crits
+    );
+    assert!(
+        rb_crits
+            .iter()
+            .any(|f| f.rule_id == "maple/code-injection" && f.location.start_line == 12),
+        "Ruby raw eval interpolation MUST fire CodeI at line 12; got {:?}",
+        rb_crits
+    );
+
+    // 3. Java Path Traversal: algebraic containment (`^[a-zA-Z0-9_-]+$` under `/var/uploads/` -> safe)
+    //    AND Phi-Node Multi-Branch Soundness (`try { int } catch { raw }` -> STILL CAUGHT!).
+    let java_path_src = r#"import java.nio.file.*;
+import javax.servlet.http.*;
+public class UploadController {
+    public void handle(HttpServletRequest req) throws Exception {
+        String raw = req.getHeader("X-File");
+        String safe = req.getParameter("slug");
+        if (safe.matches("^[a-zA-Z0-9_-]+$")) {
+            Files.readAllBytes(Paths.get("/var/uploads/" + safe + ".txt"));
+        }
+        String data;
+        try { data = String.valueOf(Integer.parseInt(raw)); }
+        catch (NumberFormatException e) { data = raw; }
+        Files.write(Paths.get("/var/uploads/" + data), "ok".getBytes());
+    }
+}
+"#;
+    let rep_java = scanner
+        .scan_in_memory(&[(
+            "UploadController.java".to_string(),
+            "java",
+            java_path_src.into(),
+        )])
+        .expect("scan UploadController.java");
+    let java_paths: Vec<_> = rep_java
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/path-traversal")
+        .collect();
+    assert!(
+        !java_paths.iter().any(|f| f.location.start_line == 8),
+        "regex-confined /var/uploads/ + slug + .txt must be proven path-invariant at line 8; got {:?}",
+        java_paths
+    );
+    assert!(
+        java_paths.iter().any(|f| f.location.start_line == 13),
+        "try/catch phi-node path traversal MUST still fire at line 13; got {:?}",
+        java_paths
+    );
+
+    // 4. C `#ifdef`/`#elif`/`#else`/`#endif` mutually exclusive CFG arms: zero UAF / Double-Free FP!
+    let c_preproc_src = r#"#include <stdlib.h>
+void custom_free(void *ptr) {
+    if (ptr == NULL) return;
+#ifdef HAVE_CUSTOM_FREE
+    free_custom(ptr);
+#elif HAVE_MALLOC_SIZE
+    free(ptr);
+#else
+    char *realptr = (char *)ptr - 8;
+    size_t sz = *(size_t *)realptr;
+    (void)sz;
+    free(realptr);
+#endif
+}
+"#;
+    let rep_c = scanner
+        .scan_in_memory(&[("alloc.c".to_string(), "c", c_preproc_src.into())])
+        .expect("scan alloc.c");
+    assert!(
+        !rep_c.findings.iter().any(|f| matches!(
+            f.rule_id.as_str(),
+            "maple/use-after-free" | "maple/double-free"
+        )),
+        "mutually exclusive #ifdef/#elif/#else arms must never produce UAF/DF; got {:?}",
+        rep_c.findings
+    );
+}

@@ -222,8 +222,14 @@ pub fn compile_regex_charset(pattern: &str) -> Option<MapleCharSet128> {
                     b'1'..=b'9' => {
                         i += 2;
                     }
-                    // Unicode property escapes `\p{...}` / `\P{...}` -> conservative None
-                    b'p' | b'P' | b'u' | b'U' => return None,
+                    // Unicode property escapes `\p{...}` (ASCII subset for MapleCharSet128)
+                    b'p' => {
+                        let (ucs, next_i) = parse_unicode_property_escape(bytes, i)?;
+                        acc = acc.union(ucs);
+                        saw_content = true;
+                        i = next_i;
+                    }
+                    b'P' | b'u' | b'U' => return None,
                     b'd' => {
                         acc = acc.union(MapleCharSet128::digits());
                         saw_content = true;
@@ -403,6 +409,37 @@ fn skip_balanced_group(bytes: &[u8], start: usize) -> Option<usize> {
     if depth == 0 { Some(k) } else { None }
 }
 
+/// Parses a Unicode property escape `\p{...}` starting at `pos` (`bytes[pos] == b'\\'`),
+/// returning its exact ASCII 0..127 projection (`MapleCharSet128`) and the next index.
+///
+/// Non-ASCII code points (>= 128) cannot match any ASCII breakout metacharacter, so mapping
+/// `\p{L}` -> `[A-Za-z]` and `\p{N}` -> `[0-9]` is 100% sound for ASCII breakout analysis.
+fn parse_unicode_property_escape(bytes: &[u8], pos: usize) -> Option<(MapleCharSet128, usize)> {
+    if pos + 3 >= bytes.len()
+        || bytes[pos] != b'\\'
+        || bytes[pos + 1] != b'p'
+        || bytes[pos + 2] != b'{'
+    {
+        return None;
+    }
+    let close = bytes[pos + 3..]
+        .iter()
+        .position(|&b| b == b'}')
+        .map(|off| pos + 3 + off)?;
+    let prop = std::str::from_utf8(&bytes[pos + 3..close]).ok()?.trim();
+    let cs = match prop {
+        "L" | "Letter" | "LC" | "Cased_Letter" => MapleCharSet128::alpha(),
+        "Lu" | "Uppercase_Letter" => MapleCharSet128::from_range(b'A', b'Z'),
+        "Ll" | "Lowercase_Letter" => MapleCharSet128::from_range(b'a', b'z'),
+        "N" | "Number" | "Nd" | "Decimal_Number" => MapleCharSet128::digits(),
+        "ASCII_Hex_Digit" | "Hex_Digit" => MapleCharSet128::digits()
+            .union(MapleCharSet128::from_range(b'A', b'F'))
+            .union(MapleCharSet128::from_range(b'a', b'f')),
+        _ => return None,
+    };
+    Some((cs, close + 1))
+}
+
 /// Parses a single escape sequence starting at `pos` (`bytes[pos] == b'\\'`).
 /// Returns `(Option<ascii_byte>, next_index)`.
 fn parse_escaped_byte(bytes: &[u8], pos: usize) -> Option<(Option<u8>, usize)> {
@@ -512,6 +549,12 @@ fn parse_char_class(
                 return None;
             }
             match bytes[k + 1] {
+                b'p' => {
+                    let (ucs, next_k) = parse_unicode_property_escape(bytes, k)?;
+                    inner = inner.union(ucs);
+                    prev_single = None;
+                    k = next_k;
+                }
                 b'd' => {
                     inner = inner.union(MapleCharSet128::digits());
                     prev_single = None;
@@ -543,7 +586,7 @@ fn parse_char_class(
                     prev_single = None;
                     k += 2;
                 }
-                b'p' | b'P' | b'u' | b'U' => return None,
+                b'P' | b'u' | b'U' => return None,
                 _ => {
                     let (lit, next_k) = parse_escaped_byte(bytes, k)?;
                     if let Some(ch) = lit {
@@ -828,6 +871,27 @@ pub fn charset_for_builtin_sanitizer(callee_lower: &str) -> Option<MapleCharSet1
             || callee_lower.contains("cursor")))
     {
         return Some(MapleCharSet128::after_sql_escape());
+    }
+
+    // SQL identifier-quoting sanitizers (Django `quote_name`, ActiveRecord `quote_table_name`/
+    // `quote_column_name`, psycopg/pg `quote_ident`/`escape_identifier`, mysql2 `escapeId`,
+    // pg-format `format.ident`, etc.)
+    if matches!(
+        leaf,
+        "quote_name"
+            | "quote_table_name"
+            | "quote_column_name"
+            | "quote_identifier"
+            | "quoteidentifier"
+            | "quote_ident"
+            | "escape_identifier"
+            | "escapeid"
+            | "escapeidentifier"
+            | "escapeidentifiers"
+    ) || callee_lower == "format.ident"
+        || callee_lower.ends_with(".format.ident")
+    {
+        return Some(MapleCharSet128::alnum().with_byte(b'_'));
     }
 
     // Path / filename sanitizers
@@ -1122,5 +1186,31 @@ mod tests {
         assert!(compile_anchored_regex_charset(r"^[a-z]+\$", true, true).is_none());
         // Escaped `\\` before `$` IS a valid end anchor
         assert!(compile_anchored_regex_charset(r"^[a-z]+\\$", true, true).is_some());
+    }
+
+    #[test]
+    fn sql_identifier_quoting_sanitizers_yield_ident_charset() {
+        let expected = MapleCharSet128::alnum().with_byte(b'_');
+        for callee in [
+            "connection.ops.quote_name",
+            "conn.quote_table_name",
+            "conn.quote_column_name",
+            "db.quote_identifier",
+            "db.quoteidentifier",
+            "pg.quote_ident",
+            "client.escape_identifier",
+            "mysql.escapeid",
+            "sql.escapeidentifiers",
+            "format.ident",
+            "pg.format.ident",
+        ] {
+            let cs = charset_for_builtin_sanitizer(callee)
+                .unwrap_or_else(|| panic!("expected charset for {callee}"));
+            assert_eq!(cs, expected, "unexpected charset for {callee}");
+            assert_ne!(hazards_cleared_by_charset(cs) & HAZ_SQLI, 0);
+            assert!(!cs.contains_byte(b'\''));
+            assert!(!cs.contains_byte(b';'));
+            assert!(!cs.contains_byte(b' '));
+        }
     }
 }
