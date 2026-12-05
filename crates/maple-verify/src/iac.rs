@@ -888,10 +888,7 @@ fn is_plaintext_secret_literal(val: &PropVal) -> bool {
         "xxxx",
         "****",
     ];
-    if PLACEHOLDERS.iter().any(|p| lower.contains(p)) {
-        return false;
-    }
-    true
+    !PLACEHOLDERS.iter().any(|p| lower.contains(p))
 }
 
 fn is_dangerous_host_path(path: &str) -> bool {
@@ -5483,10 +5480,7 @@ fn is_relative_docker_workdir(path: &str) -> bool {
         return false;
     }
     let bytes = t.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return false;
-    }
-    true
+    !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
 }
 
 fn is_sensitive_dockerfile_path(path: &str) -> bool {

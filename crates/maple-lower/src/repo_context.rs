@@ -1288,10 +1288,7 @@ fn is_null_cmp_or_pred_arg(arg0: &str, allow_bare_ident: bool) -> bool {
         }
         i += 1;
     }
-    if allow_bare_ident && is_simple_ident_or_deref(s) {
-        return true;
-    }
-    false
+    allow_bare_ident && is_simple_ident_or_deref(s)
 }
 
 fn strip_outer_parens(mut s: &str) -> &str {

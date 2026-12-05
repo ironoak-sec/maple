@@ -2455,10 +2455,7 @@ fn is_pure_js_static_literal(expr: &str) -> bool {
         }
         return true;
     }
-    if t.len() >= 2 && t.starts_with('`') && t.ends_with('`') && !t.contains("${") {
-        return true;
-    }
-    false
+    t.len() >= 2 && t.starts_with('`') && t.ends_with('`') && !t.contains("${")
 }
 
 // =============================================================================

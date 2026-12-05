@@ -3106,7 +3106,7 @@ fn collect_files(path: &Path, config: &ScanConfig, out: &mut Vec<PathBuf>) -> Re
 ///   clean workspace-relative paths.
 /// - If `target` is an absolute single file, uses its filename.
 pub fn format_display_path(target: &Path, file_path: &Path) -> String {
-    let raw = if target.is_relative() {
+    let raw = if !target.is_absolute() && !target.has_root() {
         file_path.to_string_lossy().into_owned()
     } else if let Ok(rel) = file_path.strip_prefix(target)
         && !rel.as_os_str().is_empty()

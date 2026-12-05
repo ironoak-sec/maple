@@ -2743,18 +2743,13 @@ pub fn is_safe_xml_or_deser_call(lang: &str, callee_lower: &str, arg_texts: &[St
     }
 
     // Swift `NSKeyedUnarchiver.unarchivedObject(ofClass:from:)` enforces NSSecureCoding
-    if lang == "swift"
+    lang == "swift"
         && callee_lower.contains("nskeyedunarchiver")
         && matches!(
             leaf,
             "unarchivedobject" | "unarchivedarrayofobjects" | "unarchiveddictionary"
         )
         && (compact_args.contains("ofclass:") || compact_args.contains("ofclasses:"))
-    {
-        return true;
-    }
-
-    false
 }
 
 fn extract_quoted_arg<'a>(

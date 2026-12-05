@@ -8984,10 +8984,7 @@ fn lower_assignment_or_decl(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth
                     return true;
                 }
             }
-            if !kids.is_empty() && try_register_c_stack_array(fb, kids[0], None, span).is_some() {
-                return true;
-            }
-            false
+            !kids.is_empty() && try_register_c_stack_array(fb, kids[0], None, span).is_some()
         }
         "for_init" | "for_initializer" | "for_declarator_list" => {
             let kids: Vec<_> = node
@@ -9036,10 +9033,7 @@ fn lower_assignment_or_decl(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth
                 try_register_c_stack_array(fb, kids[0], Some(rhs), span);
                 return true;
             }
-            if try_register_c_stack_array(fb, node, None, span).is_some() {
-                return true;
-            }
-            false
+            try_register_c_stack_array(fb, node, None, span).is_some()
         }
         "variable_assignment" => {
             let raw = node_text(node).trim();
@@ -26605,10 +26599,7 @@ fn is_abstract_or_stub_body(language: &str, body: NodeRef<'_, '_>) -> bool {
             return true;
         }
     }
-    if t.starts_with('{') && t.ends_with('}') && t[1..t.len() - 1].trim().is_empty() {
-        return true;
-    }
-    false
+    t.starts_with('{') && t.ends_with('}') && t[1..t.len() - 1].trim().is_empty()
 }
 
 fn is_non_factory_builtin_type(ty: &str) -> bool {
