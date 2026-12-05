@@ -1147,6 +1147,120 @@ fn thresholds_for_role_class(cls: usize) -> Option<(i32, i32)> {
     }
 }
 
+fn has_network_receiver_stem(receiver_raw: &str, receiver_type: &str) -> bool {
+    const STEMS: &[&str] = &[
+        "http",
+        "url",
+        "net",
+        "fetch",
+        "axios",
+        "client",
+        "request",
+        "req",
+        "api",
+        "rest",
+        "sock",
+        "conn",
+        "session",
+        "agent",
+        "got",
+        "ky",
+        "web",
+        "curl",
+        "transport",
+        "proxy",
+        "endpoint",
+        "service",
+    ];
+    let r_raw = receiver_raw.to_ascii_lowercase();
+    let r_type = receiver_type.to_ascii_lowercase();
+    STEMS
+        .iter()
+        .any(|s| r_raw.contains(s) || r_type.contains(s))
+}
+
+fn is_terminal_std_stream_receiver(receiver_raw: &str) -> bool {
+    let recv_lower = receiver_raw.trim().to_ascii_lowercase();
+    let recv_norm = recv_lower.trim_end_matches("()");
+    matches!(
+        recv_norm,
+        "stdout"
+            | "stderr"
+            | "sys.stdout"
+            | "sys.stderr"
+            | "process.stdout"
+            | "process.stderr"
+            | "os.stdout"
+            | "os.stderr"
+            | "io.stdout"
+            | "io.stderr"
+    ) || recv_norm.ends_with(".stdout")
+        || recv_norm.ends_with(".stderr")
+        || recv_norm.ends_with("::stdout")
+        || recv_norm.ends_with("::stderr")
+}
+
+fn is_suppressed_mnet_sink(ctx: &CallFeatureInput<'_>, cls: usize) -> bool {
+    let leaf = ctx
+        .callee_name
+        .rsplit(['.', ':', '>'])
+        .next()
+        .unwrap_or(ctx.callee_name)
+        .to_ascii_lowercase();
+
+    // Generic collection/container accessor guard for speculative SSRF:
+    // bare `.get`/`.set`/`.put`/`.delete`/etc. without a URL argument and without
+    // a network/HTTP client receiver stem are in-memory map/DOM lookups, not SSRF.
+    if cls == MNET_CLS_SINK_SSRF
+        && matches!(
+            leaf.as_str(),
+            "get" | "set" | "put" | "delete" | "has" | "add" | "push" | "pop" | "find" | "lookup"
+        )
+        && !ctx.has_url_arg
+        && !has_network_receiver_stem(ctx.receiver_raw, ctx.receiver_type)
+    {
+        return true;
+    }
+
+    // C POSIX Free-Function Law: C struct function-pointer callbacks (`mt->unlink`,
+    // `conf.rename`, `ops->open`, `mod->system`, etc.) are never POSIX libc free functions.
+    if ctx.lang == "c"
+        && !ctx.receiver_raw.trim().is_empty()
+        && (cls == MNET_CLS_SINK_PATH
+            || (matches!(cls, MNET_CLS_SINK_CMDI | MNET_CLS_SINK_CODEI)
+                && matches!(
+                    leaf.as_str(),
+                    "system"
+                        | "popen"
+                        | "execl"
+                        | "execlp"
+                        | "execle"
+                        | "execv"
+                        | "execvp"
+                        | "execve"
+                        | "dlopen"
+                        | "dlsym"
+                        | "eval"
+                        | "exec"
+                )))
+    {
+        return true;
+    }
+
+    // Terminal stdout/stderr stream separation: writing to stdout/stderr is not HTML XSS.
+    if cls == MNET_CLS_SINK_XSS
+        && is_terminal_std_stream_receiver(ctx.receiver_raw)
+        && matches!(
+            leaf.as_str(),
+            "write" | "writeln" | "write_all" | "print" | "println" | "printf" | "format"
+        )
+    {
+        return true;
+    }
+
+    false
+}
+
 /// Classifies an unseen external API callsite using Maple's hand-written NEON / SSE2
 /// `maple_runtime::infer_int8` assembly kernel with strict high-precision confidence margins.
 ///
@@ -1167,6 +1281,9 @@ pub fn infer_unseen_api(ctx: &CallFeatureInput<'_>) -> Option<InferredApiRole> {
     let (min_logit, min_margin) = thresholds_for_role_class(top1_cls)?;
     let margin = top1_logit.saturating_sub(top2_logit);
     if top1_logit < min_logit || margin < min_margin {
+        return None;
+    }
+    if is_suppressed_mnet_sink(ctx, top1_cls) {
         return None;
     }
     map_api_role_class(top1_cls)
@@ -1210,7 +1327,13 @@ pub fn infer_graph_role_with_model(
         MNET_CLS_NONNULL_CONTRACT if model.num_classes >= MAPLE_MNET_V3_NUM_CLASSES => {
             Some(InferredGraphRole::NonnullContract)
         }
-        cls => map_api_role_class(cls).map(InferredGraphRole::Api),
+        cls => {
+            if is_suppressed_mnet_sink(call, cls) {
+                None
+            } else {
+                map_api_role_class(cls).map(InferredGraphRole::Api)
+            }
+        }
     }
 }
 

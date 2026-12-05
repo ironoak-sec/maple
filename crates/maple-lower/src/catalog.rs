@@ -2778,6 +2778,58 @@ pub fn classify_sink_with_type(
     let mlower = method.to_ascii_lowercase();
     let recv_or_type = |pat: &str| recv_lower.contains(pat) || recv_type_lower.contains(pat);
 
+    // C POSIX Free-Function Law: C has no member methods — `obj->unlink(...)`,
+    // `conf.rename(...)`, `ops->open(...)`, `vtable->stat(...)`, `ctx->remove(...)`,
+    // `mod->system(...)`, etc. are struct function-pointer fields, never POSIX libc
+    // free functions. In `language == "c"`, POSIX free-function sinks ONLY match when
+    // `receiver.is_none()`.
+    if language == "c"
+        && (receiver.is_some_and(|r| !r.trim().is_empty())
+            || callee_raw.contains("->")
+            || callee_raw.contains('.'))
+        && matches!(
+            mlower.as_str(),
+            "open"
+                | "fopen"
+                | "freopen"
+                | "unlink"
+                | "remove"
+                | "rename"
+                | "stat"
+                | "lstat"
+                | "access"
+                | "mkdir"
+                | "rmdir"
+                | "chdir"
+                | "opendir"
+                | "chmod"
+                | "chown"
+                | "symlink"
+                | "link"
+                | "system"
+                | "popen"
+                | "execl"
+                | "execlp"
+                | "execle"
+                | "execv"
+                | "execvp"
+                | "execve"
+                | "dlopen"
+                | "dlsym"
+                | "eval"
+                | "exec"
+                | "strcpy"
+                | "strcat"
+                | "sprintf"
+                | "vsprintf"
+                | "gets"
+                | "memcpy"
+                | "memmove"
+        )
+    {
+        return None;
+    }
+
     // 1. SQL Injection (rule_id = 1)
     // PreparedStatement / CallableStatement / Go `*sql.Stmt` / PDOStatement bind-value executions
     // are parameterized (SAFE); `prepareStatement(sql)` / `prepareCall(sql)` / `db.Prepare(sql)`
@@ -3162,7 +3214,30 @@ pub fn classify_sink_with_type(
     let is_mem_writer = is_in_memory_writer(&raw_lower)
         || is_in_memory_writer(&recv_lower)
         || is_in_memory_writer(&recv_type_lower);
+    let recv_norm = recv_lower.trim().trim_end_matches("()");
+    let is_terminal_std_stream = matches!(
+        recv_norm,
+        "stdout"
+            | "stderr"
+            | "sys.stdout"
+            | "sys.stderr"
+            | "process.stdout"
+            | "process.stderr"
+            | "os.stdout"
+            | "os.stderr"
+            | "io.stdout"
+            | "io.stderr"
+    ) || recv_norm.ends_with(".stdout")
+        || recv_norm.ends_with(".stderr")
+        || recv_norm.ends_with("::stdout")
+        || recv_norm.ends_with("::stderr");
+    let is_terminal_std_write = is_terminal_std_stream
+        && matches!(
+            mlower.as_str(),
+            "write" | "writeln" | "write_all" | "print" | "println" | "printf" | "format"
+        );
     if !is_swift_write_to_file
+        && !is_terminal_std_write
         && (matches!(
             raw_lower.as_str(),
             "document.write"
@@ -3285,6 +3360,10 @@ pub fn classify_sink_with_type(
     let is_c_remove_file = matches!(language, "c" | "cpp")
         && matches!(raw_lower.as_str(), "std::remove" | "remove")
         && arg_texts.len() == 1;
+    let is_c_posix_unlink = matches!(language, "c" | "cpp")
+        && receiver.is_none()
+        && raw_lower == "unlink"
+        && !arg_texts.is_empty();
     let is_csharp_stream_reader_path = method == "StreamReader"
         && !arg_texts.first().is_some_and(|a| {
             let l = a.to_ascii_lowercase();
@@ -3414,6 +3493,7 @@ pub fn classify_sink_with_type(
         || is_swift_path_sink
         || is_cpp_fstream
         || is_c_remove_file
+        || is_c_posix_unlink
         || is_csharp_stream_reader_path
         || is_java_files_io
     {

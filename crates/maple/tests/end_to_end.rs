@@ -1939,3 +1939,171 @@ pub fn lookup(name: String) {
         rep_rs.findings
     );
 }
+
+#[test]
+fn compiler_laws_posix_free_fn_stdout_map_get_and_ssrf_authority() {
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+
+    // 1. C POSIX Free-Function Law:
+    //    `mt->unlink(key, val)` is a struct function-pointer callback (NOT POSIX unlink),
+    //    while free `unlink(user_path)` IS a POSIX path-traversal sink.
+    let c_src = r#"
+#include <unistd.h>
+
+typedef struct ModuleType {
+    void (*unlink)(const char *key, void *val);
+} ModuleType;
+
+int main(int argc, char **argv) {
+    ModuleType *mt = get_module_type();
+    char *user_path = argv[1];
+    mt->unlink(user_path, 0);
+    unlink(user_path);
+    return 0;
+}
+"#;
+    let rep_c = scanner
+        .scan_in_memory(&[("module.c".to_string(), "c", c_src.into())])
+        .expect("scan module.c");
+    let c_path_hits: Vec<_> = rep_c
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/path-traversal")
+        .collect();
+    assert!(
+        !c_path_hits.iter().any(|f| f.location.start_line == 11),
+        "C struct callback mt->unlink(user_path, 0) must NOT fire path-traversal; got {:?}",
+        c_path_hits
+    );
+    assert!(
+        c_path_hits.iter().any(|f| f.location.start_line == 12),
+        "C free POSIX unlink(user_path) MUST fire path-traversal; got {:?}",
+        c_path_hits
+    );
+
+    // 2. Terminal stdout/stderr Stream Separation:
+    //    `self.stdout.write(user_msg)` is CLI output (NOT HTTP XSS),
+    //    while `response.write(user_msg)` IS an HTTP XSS sink.
+    let py_stdout_src = r#"
+class Command:
+    @app.get("/cli-and-http")
+    def handle(self, request, response):
+        user_msg = request.args.get("msg")
+        self.stdout.write(user_msg)
+        response.write(user_msg)
+"#;
+    let rep_stdout = scanner
+        .scan_in_memory(&[("cmd.py".to_string(), "python", py_stdout_src.into())])
+        .expect("scan cmd.py");
+    let xss_hits: Vec<_> = rep_stdout
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/xss")
+        .collect();
+    assert!(
+        !xss_hits.iter().any(|f| f.location.start_line == 6),
+        "self.stdout.write(user_msg) must NOT fire maple/xss; got {:?}",
+        xss_hits
+    );
+    assert!(
+        xss_hits.iter().any(|f| f.location.start_line == 7),
+        "response.write(user_msg) MUST fire maple/xss; got {:?}",
+        xss_hits
+    );
+
+    // 3. MNET Generic Accessor Guard:
+    //    `renderState.styles.get(user_key)` is an in-memory Map/DOM lookup (NOT SSRF),
+    //    while `fetch(user_url)` IS an SSRF sink.
+    let js_src = r#"
+export function handle(req, res) {
+    const user_key = req.query.key;
+    const user_url = req.query.url;
+    const style = renderState.styles.get(user_key);
+    fetch(user_url);
+    return style;
+}
+"#;
+    let rep_js = scanner
+        .scan_in_memory(&[("render.js".to_string(), "javascript", js_src.into())])
+        .expect("scan render.js");
+    let js_ssrf_hits: Vec<_> = rep_js
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/ssrf")
+        .collect();
+    assert!(
+        !js_ssrf_hits.iter().any(|f| f.location.start_line == 5),
+        "renderState.styles.get(user_key) must NOT fire maple/ssrf; got {:?}",
+        js_ssrf_hits
+    );
+    assert!(
+        js_ssrf_hits.iter().any(|f| f.location.start_line == 6),
+        "fetch(user_url) MUST fire maple/ssrf; got {:?}",
+        js_ssrf_hits
+    );
+
+    // 4. RFC 3986 URL Authority/Origin Invariance for SSRF:
+    //    - dynamic host `https://{host}/api` -> CAUGHT
+    //    - static authority `https://api.example.com/v1/users/{uid}` -> SUPPRESSED (Case A)
+    //    - static loopback + numeric port `http://127.0.0.1:{int(port)}/mcp` -> SUPPRESSED
+    //    - static loopback + authority-breaker-excluded port -> SUPPRESSED (Case B)
+    //    - static loopback + raw port `http://127.0.0.1:{raw_port}/mcp` -> CAUGHT (`@` host override)
+    let py_ssrf_src = r##"
+@app.get("/ssrf-cases")
+def ssrf_cases(request):
+    host = request.args.get("host")
+    uid = request.args.get("uid")
+    port = request.args.get("port")
+    guarded_port = request.args.get("guarded_port")
+    raw_port = request.args.get("raw_port")
+
+    fetch(f"https://{host}/api")
+    fetch(f"https://api.example.com/v1/users/{uid}")
+    fetch(f"http://127.0.0.1:{int(port)}/mcp")
+    fetch(f"http://127.0.0.1:{raw_port}/mcp")
+    if "@" in guarded_port or "/" in guarded_port or "\\" in guarded_port or "?" in guarded_port or "#" in guarded_port:
+        return
+    fetch(f"http://127.0.0.1:{guarded_port}/mcp")
+"##;
+    let rep_ssrf = scanner
+        .scan_in_memory(&[("ssrf.py".to_string(), "python", py_ssrf_src.into())])
+        .expect("scan ssrf.py");
+    let py_ssrf_hits: Vec<_> = rep_ssrf
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/ssrf")
+        .collect();
+    assert!(
+        py_ssrf_hits.iter().any(|f| f.location.start_line == 10),
+        "fetch(f\"https://{{host}}/api\") MUST fire maple/ssrf (line 10); got {:?}",
+        py_ssrf_hits
+    );
+    assert!(
+        !py_ssrf_hits.iter().any(|f| f.location.start_line == 11),
+        "fetch(f\"https://api.example.com/v1/users/{{uid}}\") must be suppressed by static authority (line 11); got {:?}",
+        py_ssrf_hits
+    );
+    assert!(
+        !py_ssrf_hits.iter().any(|f| f.location.start_line == 12),
+        "fetch(f\"http://127.0.0.1:{{int(port)}}/mcp\") must be suppressed (line 12); got {:?}",
+        py_ssrf_hits
+    );
+    assert!(
+        py_ssrf_hits.iter().any(|f| f.location.start_line == 13),
+        "fetch(f\"http://127.0.0.1:{{raw_port}}/mcp\") MUST fire maple/ssrf because `@` can override host (line 13); got {:?}",
+        py_ssrf_hits
+    );
+    assert!(
+        !py_ssrf_hits.iter().any(|f| f.location.start_line == 16),
+        "fetch(f\"http://127.0.0.1:{{guarded_port}}/mcp\") excluding @/\\?# must be suppressed (line 16); got {:?}",
+        py_ssrf_hits
+    );
+    assert!(
+        rep_ssrf.stats.secondary_suppressed >= 2,
+        "expected both Case A (static authority) and Case B (loopback guarded port) SSRF hits to be suppressed; stats = {:?}",
+        rep_ssrf.stats
+    );
+}

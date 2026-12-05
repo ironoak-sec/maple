@@ -1336,6 +1336,23 @@ fn analyze_function_pass3(
             diff_decided = true;
         }
 
+        // On-demand RFC 3986 URL authority/origin invariance proof for SSRF (rule 5):
+        // when the reconstructed URL has a compile-time static authority (all holes sit
+        // strictly after `/`, `?`, or `#`) or a static loopback host with non-authority-
+        // breaking port holes (excluding `@`, `/`, `\`, `?`, `#`), attacker input cannot
+        // redirect the request to an attacker-controlled host -> suppress.
+        if !diff_decided
+            && hit.rule_id == 5
+            && !is_typestate_hit
+            && let Some(sym) =
+                eval_symbolic_string(ctx.ws_funcs, gid as u32, hit.var_id as u16, hit.inst_idx)
+            && is_ssrf_authority_invariant(&sym, scratch, hit_charset)
+        {
+            *sec_suppressed += 1;
+            suppressed = true;
+            diff_decided = true;
+        }
+
         // CharSet128 grammar-slot fallback when differential AST proof was inconclusive or N/A.
         if !diff_decided
             && !is_typestate_hit
@@ -2245,6 +2262,99 @@ fn xpath_quoted_slot_breakout_charset(template: &str) -> Option<MapleCharSet128>
     } else {
         None
     }
+}
+
+/// Proves RFC 3986 URL authority/origin invariance for an SSRF (`rule_id == 5`) sink template.
+///
+/// Returns `true` (safe to suppress SSRF) when:
+/// - **Case A (Static Authority):** the URL starts with an explicit HTTP(S)/WS(S) scheme and
+///   its non-empty authority section (everything up to the first `/`, `?`, or `#`) contains no
+///   dynamic `__MAPLE_H` hole, so attacker input only influences the path/query/fragment.
+/// - **Case B (Static Loopback Host + Non-Authority-Breaking Port):** the authority has a
+///   compile-time static loopback host (`127.0.0.1`, `localhost`, or `[::1]`) and every
+///   dynamic hole inside the port section excludes RFC 3986 authority-breaking characters
+///   (`@`, `/`, `\`, `?`, `#`), preventing `@evil.com` userinfo host override.
+fn is_ssrf_authority_invariant(
+    sym: &maple_lower::SymbolicTemplate,
+    scratch: &SolverScratch,
+    hit_charset: MapleCharSet128,
+) -> bool {
+    let trimmed = sym.template.trim_start();
+    let lower_prefix: String = trimmed
+        .chars()
+        .take(8)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let scheme_len = if lower_prefix.starts_with("https://") {
+        8
+    } else if lower_prefix.starts_with("http://") {
+        7
+    } else if lower_prefix.starts_with("wss://") {
+        6
+    } else if lower_prefix.starts_with("ws://") {
+        5
+    } else {
+        return false;
+    };
+
+    let after_scheme = &trimmed[scheme_len..];
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    if authority.is_empty() {
+        return false;
+    }
+
+    // Case A: 100% static authority — all holes sit strictly after `/`, `?`, or `#`.
+    if !authority.contains("__MAPLE_H") {
+        return true;
+    }
+
+    // Case B: static loopback host (`127.0.0.1`, `localhost`, `[::1]`) with a port hole
+    // whose charset strictly excludes `@`, `/`, `\`, `?`, `#`.
+    let host_port = if let Some(rest) = authority.strip_prefix("[::1]:") {
+        Some(("[::1]", rest))
+    } else {
+        authority.split_once(':')
+    };
+    if let Some((host_part, port_part)) = host_port
+        && matches!(
+            host_part.to_ascii_lowercase().as_str(),
+            "127.0.0.1" | "localhost" | "[::1]"
+        )
+        && !port_part.is_empty()
+        && !port_part.contains(['@', '\\'])
+    {
+        let authority_breakers = MapleCharSet128::from_bytes(b"@/\\?#");
+        let mut matched_any_hole = false;
+        for h in &sym.holes {
+            let sentinel = format!("__MAPLE_H{}__", h.hole_id);
+            if !port_part.contains(&sentinel) {
+                continue;
+            }
+            matched_any_hole = true;
+            let slot = scratch
+                .block_out_slot(h.block_idx as usize, h.var_id)
+                .unwrap_or_default();
+            let cs = if !slot.charset.is_empty() {
+                slot.charset
+            } else if (slot.taint & (ALL_SOURCE_BITS | PARAM_TAG_MASK)) == 0 {
+                // Hole is untainted (e.g. already sanitized via `int(port)`): safe.
+                continue;
+            } else {
+                hit_charset
+            };
+            if cs.is_empty() || !cs.intersect(authority_breakers).is_empty() {
+                return false;
+            }
+        }
+        if matched_any_hole {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn append_callee_trace_step(

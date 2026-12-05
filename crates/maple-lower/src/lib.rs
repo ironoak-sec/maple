@@ -9185,4 +9185,192 @@ def format_html(fmt, args):
             func.charset_masks
         );
     }
+
+    #[test]
+    fn c_noreturn_oom_handler_fn_ptr_proves_zmalloc_nonnull() {
+        let src = r#"
+static void my_oom(size_t n) {
+    abort();
+}
+
+static void (*oom_fn)(size_t) = my_oom;
+
+void *my_alloc(size_t n) {
+    void *p = malloc(n);
+    if (!p) oom_fn(n);
+    return p;
+}
+"#;
+        let mut files = vec![parse_and_lower(0, "zmalloc.c", "c", src)];
+        let linked = link_workspace(&mut files);
+
+        let my_oom = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "my_oom")
+            .expect("my_oom lowered");
+        assert!(
+            !my_oom.noreturn_blocks.is_empty(),
+            "my_oom calling abort() must record a noreturn block"
+        );
+        let my_oom_gid = my_oom.func_id;
+
+        let my_alloc = files[0]
+            .functions
+            .iter()
+            .find(|f| f.name == "my_alloc")
+            .expect("my_alloc lowered");
+        let oom_cs = my_alloc
+            .call_sites
+            .iter()
+            .find(|c| c.resolved_targets == vec![my_oom_gid])
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected oom_fn(n) aliased and linked to my_oom ({my_oom_gid}); call_sites = {:?}",
+                    my_alloc.call_sites
+                )
+            });
+        let oom_blk = my_alloc.blocks[oom_cs.block_idx as usize];
+        assert_eq!(
+            oom_blk.succ_true, MAPLE_NO_BLOCK,
+            "if (!p) noreturn branch must have succ_true == MAPLE_NO_BLOCK"
+        );
+        assert_eq!(
+            oom_blk.succ_false, MAPLE_NO_BLOCK,
+            "if (!p) noreturn branch must have succ_false == MAPLE_NO_BLOCK"
+        );
+
+        // Solve CFG bottom-up via the assembly runtime to prove `my_alloc` returns NON-NULL.
+        let mut summaries = vec![maple_abi::MapleFuncSummary::default(); linked.total_functions];
+        let mut scratch = maple_runtime::SolverScratch::new();
+        for &gid in &linked.topo_order {
+            let (fi, li) = linked.func_locations[gid];
+            let func = &files[fi].functions[li];
+            if func.blocks.is_empty() {
+                continue;
+            }
+            let mut out_sum = maple_abi::MapleFuncSummary::default();
+            let _ = maple_runtime::solve_cfg_with_masks(
+                &func.blocks,
+                &func.insts,
+                func.num_vars as usize,
+                &summaries,
+                &func.charset_masks,
+                64,
+                &mut scratch,
+                Some(&mut out_sum),
+            )
+            .expect("solve_cfg_with_masks succeeded");
+            summaries[gid] = out_sum;
+        }
+
+        let alloc_sum = summaries[my_alloc.func_id as usize];
+        assert_eq!(
+            alloc_sum.ret_sources & TS_MAYBE_NULL,
+            0,
+            "my_alloc must return NON-NULL (TS_MAYBE_NULL cleared via noreturn CFG dominance); ret_sources = {:#x}",
+            alloc_sum.ret_sources
+        );
+    }
+
+    #[test]
+    fn c_do_while_initializes_var_before_cond_and_after_loop() {
+        let src = r#"
+int f(int fd) {
+    int r;
+    do {
+        r = fcntl(fd, 1);
+    } while (r == -1);
+    return r;
+}
+"#;
+        let lf = parse_and_lower(0, "do_while.c", "c", src);
+        let uninit: Vec<_> = lf
+            .direct_findings
+            .iter()
+            .filter(|d| d.rule_id == 38)
+            .collect();
+        assert!(
+            uninit.is_empty(),
+            "do-while initializes `r` before condition and after loop; got unexpected findings: {:?}",
+            uninit
+        );
+    }
+
+    #[test]
+    fn c_exhaustive_switch_with_default_clears_uninit() {
+        let with_default = r#"
+void g(int x) {
+    char *s;
+    switch (x) {
+        case 1:
+            s = "a";
+            break;
+        default:
+            s = "b";
+            break;
+    }
+    use(s);
+}
+"#;
+        let lf_ok = parse_and_lower(0, "sw_ok.c", "c", with_default);
+        let uninit_ok: Vec<_> = lf_ok
+            .direct_findings
+            .iter()
+            .filter(|d| d.rule_id == 38)
+            .collect();
+        assert!(
+            uninit_ok.is_empty(),
+            "exhaustive switch with default must clear uninitialized-var; got {:?}",
+            uninit_ok
+        );
+
+        let without_default = r#"
+void g_no_def(int x) {
+    char *s;
+    switch (x) {
+        case 1:
+            s = "a";
+            break;
+    }
+    use(s);
+}
+"#;
+        let lf_bad = parse_and_lower(0, "sw_bad.c", "c", without_default);
+        let uninit_bad: Vec<_> = lf_bad
+            .direct_findings
+            .iter()
+            .filter(|d| d.rule_id == 38)
+            .collect();
+        assert!(
+            !uninit_bad.is_empty(),
+            "switch without default must still flag `s` as uninitialized"
+        );
+    }
+
+    #[test]
+    fn c_va_start_and_va_copy_initialize_va_list() {
+        let src = r#"
+void log_fmt(const char *fmt, ...) {
+    va_list ap;
+    va_list ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    vprintf(fmt, ap2);
+    va_end(ap2);
+    va_end(ap);
+}
+"#;
+        let lf = parse_and_lower(0, "va.c", "c", src);
+        let uninit: Vec<_> = lf
+            .direct_findings
+            .iter()
+            .filter(|d| d.rule_id == 38)
+            .collect();
+        assert!(
+            uninit.is_empty(),
+            "va_start / va_copy must initialize va_list without flagging uninitialized-var; got {:?}",
+            uninit
+        );
+    }
 }

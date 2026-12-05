@@ -130,6 +130,8 @@ pub struct LoweredFunction {
     pub call_sites: Vec<PendingCallSite>,
     /// Deduplicated 128-bit ASCII character-set masks referenced by `OP_CHARSET_*` instructions.
     pub charset_masks: Vec<MapleCharSet128>,
+    /// Basic block indices directly terminated by a built-in `noreturn` call (`abort`, `exit`, etc.).
+    pub noreturn_blocks: Vec<u16>,
 }
 
 /// Call site emitted with `OP_CALL_SUMMARY.imm = u32::MAX` pending cross-file linking.
@@ -186,6 +188,7 @@ struct FileLowerCtx<'s> {
     c_freeing_fns: HashSet<String>,
     c_obj_macros: HashMap<String, String>,
     c_fn_macros: HashMap<String, (String, String)>,
+    c_fn_ptr_aliases: HashMap<String, String>,
     file_global_vars: HashSet<String>,
     go_imports_math_rand: bool,
 }
@@ -309,6 +312,7 @@ fn prescan_file_lower_ctx<'s>(
     let mut c_freeing_fns = HashSet::new();
     let mut c_obj_macros = HashMap::new();
     let mut c_fn_macros = HashMap::new();
+    let mut c_fn_ptr_aliases = HashMap::new();
     let mut file_global_vars = HashSet::new();
     let mut go_imports_math_rand = false;
 
@@ -354,16 +358,38 @@ fn prescan_file_lower_ctx<'s>(
             && cur.parent().is_some_and(|p| {
                 matches!(
                     p.kind(),
-                    "translation_unit" | "external_declarations" | "declaration_list"
+                    "source_file"
+                        | "top_item"
+                        | "top_items"
+                        | "translation_unit"
+                        | "external_declaration"
+                        | "external_declarations"
+                        | "declaration_list"
+                        | "declaration_seq"
+                        | "preproc_conditional"
+                        | "linkage_specification"
+                        | "namespace_body"
                 )
             })
         {
+            let mut matched_fn_ptr = false;
             for ch in cur.children() {
-                if matches!(ch.kind(), "init_declarator" | "init_declarator_list") {
+                if matches!(
+                    ch.kind(),
+                    "init_declarator" | "init_declarator_list" | "unresolved_init_declarator"
+                ) {
+                    if let Some((alias, target)) = extract_c_fn_ptr_alias(node_text(ch)) {
+                        c_fn_ptr_aliases.insert(alias, target);
+                        matched_fn_ptr = true;
+                    }
                     for id in collect_identifiers_vec(ch) {
                         file_global_vars.insert(id);
                     }
                 }
+            }
+            if !matched_fn_ptr && let Some((alias, target)) = extract_c_fn_ptr_alias(node_text(cur))
+            {
+                c_fn_ptr_aliases.insert(alias, target);
             }
         }
         if language == "go"
@@ -383,9 +409,48 @@ fn prescan_file_lower_ctx<'s>(
         c_freeing_fns,
         c_obj_macros,
         c_fn_macros,
+        c_fn_ptr_aliases,
         file_global_vars,
         go_imports_math_rand,
     }
+}
+
+/// Extracts `(fn_ptr_ident, target_fn_ident)` from a file-scope C/C++ function-pointer
+/// initializer such as `static void (*zmalloc_oom_handler)(size_t) = zmalloc_default_oom;`.
+fn extract_c_fn_ptr_alias(decl_text: &str) -> Option<(String, String)> {
+    let trimmed = decl_text.trim().trim_end_matches(';').trim();
+    let (lhs, rhs_raw) = trimmed.split_once('=')?;
+    let rhs = rhs_raw.trim().trim_start_matches('&').trim();
+    if !is_simple_ident(rhs) || matches!(rhs, "NULL" | "nullptr") {
+        return None;
+    }
+    let bytes = lhs.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'*' {
+                j += 1;
+                if let Some(rel_close) = lhs[j..].find(')') {
+                    let inside = lhs[j..j + rel_close].trim();
+                    let ident = inside
+                        .split_whitespace()
+                        .last()
+                        .unwrap_or("")
+                        .trim_start_matches('*');
+                    let after_close = lhs[j + rel_close + 1..].trim_start();
+                    if is_simple_ident(ident) && after_close.starts_with('(') {
+                        return Some((ident.to_string(), rhs.to_string()));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Parses lightweight top-level C/C++ `#define NAME VALUE` and 1-parameter `#define NAME(x) BODY`
@@ -848,6 +913,7 @@ struct FlowSnapshot {
     var_const_int: HashMap<u16, i64>,
     var_list_items: HashMap<u16, Vec<u16>>,
     var_str_flags: HashMap<u16, u8>,
+    c_uninit_vars: HashSet<u16>,
 }
 
 struct FnBuilder<'s> {
@@ -964,7 +1030,9 @@ struct FnBuilder<'s> {
     charset_masks: Vec<MapleCharSet128>,
     charset_mask_map: HashMap<MapleCharSet128, u64>,
     break_targets: Vec<u32>,
+    break_exit_uninit: Vec<Vec<HashSet<u16>>>,
     continue_targets: Vec<u32>,
+    noreturn_blocks: HashSet<u32>,
     next_var: u16,
     call_sites: Vec<PendingCallSite>,
     direct_findings: Vec<DirectFinding>,
@@ -1076,7 +1144,9 @@ impl<'s> FnBuilder<'s> {
             charset_masks: Vec::new(),
             charset_mask_map: HashMap::new(),
             break_targets: Vec::new(),
+            break_exit_uninit: Vec::new(),
             continue_targets: Vec::new(),
+            noreturn_blocks: HashSet::new(),
             next_var: 0,
             call_sites: Vec::new(),
             direct_findings: Vec::new(),
@@ -1155,6 +1225,7 @@ impl<'s> FnBuilder<'s> {
             var_const_int: self.var_const_int.clone(),
             var_list_items: self.var_list_items.clone(),
             var_str_flags: self.var_str_flags.clone(),
+            c_uninit_vars: self.c_uninit_vars.clone(),
         }
     }
 
@@ -1163,6 +1234,7 @@ impl<'s> FnBuilder<'s> {
         self.var_const_int = snap.var_const_int.clone();
         self.var_list_items = snap.var_list_items.clone();
         self.var_str_flags = snap.var_str_flags.clone();
+        self.c_uninit_vars = snap.c_uninit_vars.clone();
     }
 
     fn join_flow_states(&mut self, a: &FlowSnapshot, b: &FlowSnapshot) {
@@ -1194,10 +1266,13 @@ impl<'s> FnBuilder<'s> {
                 }
             }
         }
+        let mut uninit = a.c_uninit_vars.clone();
+        uninit.extend(b.c_uninit_vars.iter().copied());
         self.var_const_str = strs;
         self.var_const_int = ints;
         self.var_list_items = lists;
         self.var_str_flags = sflags;
+        self.c_uninit_vars = uninit;
     }
 
     fn lookup_allowlist_charset(&self, raw_name: &str) -> Option<MapleCharSet128> {
@@ -1892,6 +1967,13 @@ impl<'s> FnBuilder<'s> {
         let num_vars = (self.next_var as u32).max(1);
         let num_params = self.param_names.len() as u32;
 
+        let mut noreturn_blocks: Vec<u16> = self
+            .noreturn_blocks
+            .into_iter()
+            .filter_map(|b| u16::try_from(b).ok())
+            .collect();
+        noreturn_blocks.sort_unstable();
+
         let func = LoweredFunction {
             func_id,
             file_id: self.file_id,
@@ -1914,6 +1996,7 @@ impl<'s> FnBuilder<'s> {
             const_strs,
             call_sites: self.call_sites,
             charset_masks: self.charset_masks,
+            noreturn_blocks,
         };
         (func, self.nested_functions, self.direct_findings)
     }
@@ -3131,6 +3214,7 @@ fn is_executable_statement_kind(language: &str, kind: &str) -> bool {
         | "unmatched_if_statement"
         | "selection_statement"
         | "switch_statement"
+        | "unmatched_switch_statement"
         | "switch_expression"
         | "match_expression"
         | "while_statement"
@@ -3141,6 +3225,7 @@ fn is_executable_statement_kind(language: &str, kind: &str) -> bool {
         | "foreach_statement"
         | "iteration_statement"
         | "do_statement"
+        | "do_while_statement"
         | "loop_expression"
         | "return_statement"
         | "return_stmt"
@@ -4617,6 +4702,66 @@ fn emit_return_inst(fb: &mut FnBuilder<'_>, ret_var: u16, span: (u32, u32)) {
     fb.mark_terminated();
 }
 
+fn is_builtin_noreturn_call(language: &str, callee_lower: &str, method_lower: &str) -> bool {
+    match language {
+        "c" | "cpp" => matches!(
+            callee_lower,
+            "abort"
+                | "exit"
+                | "_exit"
+                | "quick_exit"
+                | "thrd_exit"
+                | "__assert_fail"
+                | "_wassert"
+                | "__assert_rtn"
+                | "__builtin_trap"
+                | "longjmp"
+                | "siglongjmp"
+                | "std::abort"
+                | "std::exit"
+                | "std::terminate"
+                | "err"
+                | "errx"
+                | "verr"
+                | "verrx"
+        ),
+        "go" => matches!(
+            callee_lower,
+            "os.exit" | "panic" | "log.fatal" | "log.fatalf" | "log.fatalln"
+        ),
+        "python" => matches!(callee_lower, "sys.exit" | "os._exit"),
+        "javascript" | "typescript" => callee_lower == "process.exit",
+        "rust" => {
+            let c = callee_lower.trim_end_matches('!');
+            let m = method_lower.trim_end_matches('!');
+            matches!(
+                c,
+                "panic"
+                    | "std::process::exit"
+                    | "std::process::abort"
+                    | "core::panic"
+                    | "std::panic"
+                    | "unreachable"
+                    | "todo"
+                    | "unimplemented"
+            ) || (matches!(m, "panic" | "unreachable" | "todo" | "unimplemented")
+                && (c == m || c.starts_with("std::") || c.starts_with("core::")))
+        }
+        "php" | "php_only" => matches!(callee_lower, "exit" | "die"),
+        "java" | "kotlin" => {
+            callee_lower == "system.exit" || callee_lower == "java.lang.system.exit"
+        }
+        "csharp" => matches!(
+            callee_lower,
+            "environment.exit"
+                | "system.environment.exit"
+                | "environment.failfast"
+                | "system.environment.failfast"
+        ),
+        _ => false,
+    }
+}
+
 fn is_terminating_callee(callee_raw: &str) -> bool {
     let lower = callee_raw.trim().to_ascii_lowercase();
     let leaf = lower.rsplit(['.', ':', '>']).next().unwrap_or(&lower);
@@ -4678,6 +4823,9 @@ fn lower_terminating_jump(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: 
         if let Some(&target) = fb.break_targets.last() {
             let cur = fb.cur_block;
             fb.connect_fallthrough(cur, target);
+        }
+        if let Some(exits) = fb.break_exit_uninit.last_mut() {
+            exits.push(fb.c_uninit_vars.clone());
         }
         fb.mark_terminated();
         return;
@@ -5103,13 +5251,17 @@ fn collect_switch_label_patterns<'t, 'g>(
 
 fn lower_switch(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
     let span = node_span(node);
-    // Find scrutinee expression and case clauses/groups/arms in source order.
+    // Find scrutinee expression, switch body container, and case clauses/groups/arms in source order.
     let mut scrut_node = None;
+    let mut switch_body_node = None;
     let mut cases = Vec::new();
 
     let mut stack = vec![node];
     while let Some(cur) = stack.pop() {
         let ck = cur.kind();
+        if cur.byte_range() != node.byte_range() && is_switch_node(cur) {
+            continue;
+        }
         if matches!(
             ck,
             "switch_clause"
@@ -5140,6 +5292,9 @@ fn lower_switch(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
                 {
                     scrut_node = Some(ch);
                 } else {
+                    if switch_body_node.is_none() {
+                        switch_body_node = Some(ch);
+                    }
                     to_push.push(ch);
                 }
             }
@@ -5155,16 +5310,6 @@ fn lower_switch(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
         Some(s) => lower_expr(fb, s, depth + 1),
         None => fb.emit_unknown_clean(span),
     };
-
-    if cases.is_empty() {
-        return;
-    }
-
-    let merge_blk = fb.new_block();
-    fb.break_targets.push(merge_blk);
-    let pre_snap = fb.snapshot_flow_state();
-    let scrut_const_str = fb.var_const_str.get(&scrut_var).cloned();
-    let scrut_const_int = fb.var_const_int.get(&scrut_var).copied();
 
     struct ParsedSwitchCase<'t, 'g> {
         cspan: (u32, u32),
@@ -5208,65 +5353,214 @@ fn lower_switch(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
     let mut parsed_cases: Vec<ParsedSwitchCase<'_, '_>> = Vec::with_capacity(cases.len());
     let mut default_idx: Option<usize> = None;
 
-    for (idx, case_node) in cases.into_iter().enumerate() {
-        let cspan = node_span(case_node);
-        let ct = node_text(case_node).trim();
-        let mut is_default = ct.starts_with("default")
-            || ct.starts_with("_ =>")
-            || ct.starts_with("_=>")
-            || ct.starts_with("case _:")
-            || ct.starts_with("case _ ");
-        let mut is_arrow = false;
-        let mut pat_nodes = Vec::new();
-        let mut body_nodes = Vec::new();
-        let mut saw_sep = false;
+    if cases.is_empty()
+        && is_c_or_cpp(fb.language)
+        && let Some(mut bnode) = switch_body_node
+    {
+        // Ironoak's C grammar parses `switch (x) { case 1: stmt1; stmt2; break; default: ... }`
+        // as flat `block_items` inside `compound_statement`, where each `case_statement` wraps
+        // only the first statement after `:` and subsequent statements (`break;`, etc.) are
+        // direct siblings in `compound_statement` wrapped in statement wrapper nonterminals.
+        fn unwrap_c_stmt_wrapper<'t, 'g>(mut n: NodeRef<'t, 'g>) -> NodeRef<'t, 'g> {
+            for _ in 0..16 {
+                if !matches!(
+                    n.kind(),
+                    "statement"
+                        | "matched_statement"
+                        | "unmatched_statement"
+                        | "unconditional_matched_statement"
+                        | "unconditional_unmatched_statement"
+                        | "non_if_statement"
+                        | "unlabeled_statement"
+                        | "terminal_label"
+                ) {
+                    break;
+                }
+                let mut non_empty = n.children().filter(|c| !node_text(*c).trim().is_empty());
+                if let Some(first) = non_empty.next()
+                    && non_empty.next().is_none()
+                {
+                    n = first;
+                } else {
+                    break;
+                }
+            }
+            n
+        }
 
-        for ch in case_node.children() {
-            let ck = ch.kind();
-            let t = node_text(ch).trim();
-            if t.is_empty() {
+        bnode = unwrap_c_stmt_wrapper(bnode);
+        let mut items: Vec<NodeRef<'_, '_>> = Vec::new();
+        let mut bstack = vec![bnode];
+        while let Some(cur) = bstack.pop() {
+            let ck = cur.kind();
+            let ct = node_text(cur).trim();
+            if matches!(ct, "" | "{" | "}") {
                 continue;
             }
-            if ck == "switch_label" {
-                collect_switch_label_patterns(ch, &mut pat_nodes, &mut is_default);
-                saw_sep = t.ends_with(':');
+            if (cur.byte_range() == bnode.byte_range()
+                && matches!(
+                    ck,
+                    "compound_statement"
+                        | "conditional_compound"
+                        | "conditional_if_compound"
+                        | "conditional_plain_compound"
+                ))
+                || matches!(
+                    ck,
+                    "conditional_compound"
+                        | "conditional_if_compound"
+                        | "conditional_plain_compound"
+                        | "block_items"
+                        | "statement_sequence"
+                        | "terminal_labels"
+                )
+            {
+                push_children_rev(&mut bstack, cur);
                 continue;
             }
-            if matches!(t, "case" | "when" | "default") {
-                if t == "default" {
-                    is_default = true;
+            items.push(unwrap_c_stmt_wrapper(cur));
+        }
+
+        let mut pre_case_decls: Vec<NodeRef<'_, '_>> = Vec::new();
+        for item in items {
+            if matches!(
+                item.kind(),
+                "case_statement" | "unmatched_case_statement" | "terminal_case_label"
+            ) {
+                let cspan = node_span(item);
+                let mut pat_nodes = Vec::new();
+                let mut is_default = false;
+                let mut first_body = None;
+                let mut cur_case = item;
+                loop {
+                    let mut saw_colon = false;
+                    let mut next_stmt = None;
+                    for ch in cur_case.children() {
+                        let t = node_text(ch).trim();
+                        if t.is_empty() || t == "case" {
+                            continue;
+                        }
+                        if t == "default" {
+                            is_default = true;
+                            continue;
+                        }
+                        if t == ":" {
+                            saw_colon = true;
+                            continue;
+                        }
+                        if !saw_colon {
+                            pat_nodes.push(ch);
+                        } else if next_stmt.is_none() {
+                            next_stmt = Some(ch);
+                        }
+                    }
+                    if let Some(ns) = next_stmt {
+                        let unwrapped_ns = unwrap_c_stmt_wrapper(ns);
+                        if matches!(
+                            unwrapped_ns.kind(),
+                            "case_statement" | "unmatched_case_statement"
+                        ) {
+                            cur_case = unwrapped_ns;
+                            continue;
+                        }
+                        first_body = Some(unwrapped_ns);
+                    }
+                    break;
                 }
-                saw_sep = false;
-                continue;
-            }
-            if matches!(t, ":" | "=>" | "->") {
-                if matches!(t, "=>" | "->") {
-                    is_arrow = true;
+                if is_default && default_idx.is_none() {
+                    default_idx = Some(parsed_cases.len());
                 }
-                saw_sep = true;
-                continue;
-            }
-            if !saw_sep {
-                push_flattened_pat(ch, &mut pat_nodes, &mut is_default);
+                let body_blk = fb.new_block();
+                parsed_cases.push(ParsedSwitchCase {
+                    cspan,
+                    is_default,
+                    is_arrow: false,
+                    pat_nodes,
+                    body_nodes: first_body.into_iter().collect(),
+                    body_blk,
+                    const_charset: None,
+                });
+            } else if let Some(last_arm) = parsed_cases.last_mut() {
+                last_arm.body_nodes.push(item);
             } else {
-                body_nodes.push(ch);
+                pre_case_decls.push(item);
             }
         }
-
-        if is_default && default_idx.is_none() {
-            default_idx = Some(idx);
+        for d in pre_case_decls {
+            lower_stmt(fb, d, depth + 1);
         }
-        let body_blk = fb.new_block();
-        parsed_cases.push(ParsedSwitchCase {
-            cspan,
-            is_default,
-            is_arrow,
-            pat_nodes,
-            body_nodes,
-            body_blk,
-            const_charset: None,
-        });
+    } else {
+        for (idx, case_node) in cases.into_iter().enumerate() {
+            let cspan = node_span(case_node);
+            let ct = node_text(case_node).trim();
+            let mut is_default = ct.starts_with("default")
+                || ct.starts_with("_ =>")
+                || ct.starts_with("_=>")
+                || ct.starts_with("case _:")
+                || ct.starts_with("case _ ");
+            let mut is_arrow = false;
+            let mut pat_nodes = Vec::new();
+            let mut body_nodes = Vec::new();
+            let mut saw_sep = false;
+
+            for ch in case_node.children() {
+                let ck = ch.kind();
+                let t = node_text(ch).trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if ck == "switch_label" {
+                    collect_switch_label_patterns(ch, &mut pat_nodes, &mut is_default);
+                    saw_sep = t.ends_with(':');
+                    continue;
+                }
+                if matches!(t, "case" | "when" | "default") {
+                    if t == "default" {
+                        is_default = true;
+                    }
+                    saw_sep = false;
+                    continue;
+                }
+                if matches!(t, ":" | "=>" | "->") {
+                    if matches!(t, "=>" | "->") {
+                        is_arrow = true;
+                    }
+                    saw_sep = true;
+                    continue;
+                }
+                if !saw_sep {
+                    push_flattened_pat(ch, &mut pat_nodes, &mut is_default);
+                } else {
+                    body_nodes.push(ch);
+                }
+            }
+
+            if is_default && default_idx.is_none() {
+                default_idx = Some(idx);
+            }
+            let body_blk = fb.new_block();
+            parsed_cases.push(ParsedSwitchCase {
+                cspan,
+                is_default,
+                is_arrow,
+                pat_nodes,
+                body_nodes,
+                body_blk,
+                const_charset: None,
+            });
+        }
     }
+
+    if parsed_cases.is_empty() {
+        return;
+    }
+
+    let merge_blk = fb.new_block();
+    fb.break_targets.push(merge_blk);
+    fb.break_exit_uninit.push(Vec::new());
+    let pre_snap = fb.snapshot_flow_state();
+    let scrut_const_str = fb.var_const_str.get(&scrut_var).cloned();
+    let scrut_const_int = fb.var_const_int.get(&scrut_var).copied();
 
     // 1. Emit dispatch chain for all case labels (OR'ing multiple labels to the same `body_blk`)
     //    and compute the exact `MapleCharSet128` union whenever all labels of a case are constant
@@ -5346,6 +5640,7 @@ fn lower_switch(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
     let mut matched_snap: Option<FlowSnapshot> = None;
     let mut in_matched_fallthrough = false;
     let mut prev_fallthrough_snap: Option<FlowSnapshot> = None;
+    let mut exiting_uninit: Vec<HashSet<u16>> = Vec::new();
     // Tracks the accumulated `MapleCharSet128` from falling-through predecessor cases:
     // `None` = no fallthrough predecessor; `Some(Some(cs))` = all falling-through preds were constant;
     // `Some(None)` = at least one falling-through pred was non-constant or default.
@@ -5404,6 +5699,9 @@ fn lower_switch(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
             prev_fallthrough_snap = Some(fb.snapshot_flow_state());
             prev_fallthrough_cs = Some(eff_cs);
         } else {
+            if !terminated {
+                exiting_uninit.push(fb.c_uninit_vars.clone());
+            }
             if in_matched_fallthrough {
                 matched_snap = Some(fb.snapshot_flow_state());
                 in_matched_fallthrough = false;
@@ -5416,12 +5714,25 @@ fn lower_switch(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
     }
 
     fb.break_targets.pop();
+    let break_exits = fb.break_exit_uninit.pop().unwrap_or_default();
+    exiting_uninit.extend(break_exits);
+    let has_default = default_idx.is_some();
+
     if let Some(ms) = matched_snap {
         fb.restore_flow_state(&ms);
     } else {
         // Conservative: keep only constants unchanged across switch
         let cur_snap = fb.snapshot_flow_state();
         fb.join_flow_states(&pre_snap, &cur_snap);
+        if has_default && !exiting_uninit.is_empty() {
+            let mut union_uninit = HashSet::new();
+            for u in &exiting_uninit {
+                union_uninit.extend(u.iter().copied());
+            }
+            fb.c_uninit_vars = union_uninit;
+        } else {
+            fb.c_uninit_vars = pre_snap.c_uninit_vars.clone();
+        }
     }
     fb.switch_to(merge_blk);
 }
@@ -5716,16 +6027,10 @@ fn lower_loop(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
         .filter(|c| !node_text(*c).trim().is_empty())
         .collect();
 
-    // Locate loop body (the last block container or final child).
-    let body_idx = kids
-        .iter()
-        .rposition(|c| is_block_container(c.kind()))
-        .or_else(|| (kids.len() >= 2).then_some(kids.len() - 1));
-    let body_node = body_idx.map(|idx| kids[idx]);
-    let header_nodes: Vec<NodeRef<'_, '_>> = match body_idx {
-        Some(idx) => kids[..idx].to_vec(),
-        None => kids.clone(),
-    };
+    let loop_txt_start = node_text(node).trim_start();
+    let is_do_while = matches!(node.kind(), "do_statement" | "do_while_statement")
+        || (loop_txt_start.starts_with("do")
+            && !loop_txt_start[2..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'));
 
     // Detect for-each loops (`for target in iterable`, `for (T target : iterable)`,
     // `for (const target of iterable)`, `foreach ($arr as $item)`).
@@ -5734,91 +6039,136 @@ fn lower_loop(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
     let mut init_nodes: Vec<NodeRef<'_, '_>> = Vec::new();
     let mut cond_node: Option<NodeRef<'_, '_>> = None;
     let mut update_node: Option<NodeRef<'_, '_>> = None;
+    let body_node: Option<NodeRef<'_, '_>>;
 
-    // Flatten a single parenthesized header group or PHP `foreach_head`
-    let mut flat_hdr = Vec::new();
-    for h in &header_nodes {
-        let hk = h.kind();
-        let ht = node_text(*h).trim();
-        if matches!(
-            ht,
-            "while" | "for" | "foreach" | "do" | "loop" | "(" | ")" | ":"
-        ) {
-            continue;
-        }
-        if matches!(
-            hk,
-            "foreach_head" | "for_header" | "for_init" | "for_initializer"
-        ) || (ht.starts_with('(') && ht.ends_with(')') && h.children().count() > 2)
-        {
-            for ch in h.children() {
-                let ct = node_text(ch).trim();
-                if !ct.is_empty() && !matches!(ct, "foreach" | "(" | ")") {
-                    flat_hdr.push(ch);
-                }
+    if is_do_while {
+        let while_pos = kids.iter().position(|c| {
+            let t = node_text(*c).trim();
+            t == "while"
+                || (t.starts_with("while")
+                    && !t[5..].starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_'))
+        });
+        body_node = if let Some(wp) = while_pos {
+            kids[..wp]
+                .iter()
+                .copied()
+                .find(|c| !matches!(node_text(*c).trim(), "do" | ""))
+        } else {
+            kids.iter()
+                .copied()
+                .find(|c| !matches!(node_text(*c).trim(), "do" | ";" | ""))
+        };
+        cond_node = if let Some(wp) = while_pos {
+            if node_text(kids[wp]).trim() == "while" {
+                kids[wp + 1..]
+                    .iter()
+                    .copied()
+                    .find(|c| !matches!(node_text(*c).trim(), "(" | ")" | ";" | ""))
+            } else {
+                kids[wp]
+                    .children()
+                    .find(|c| !matches!(node_text(*c).trim(), "while" | "(" | ")" | ";" | ""))
             }
         } else {
-            flat_hdr.push(*h);
-        }
-    }
+            None
+        };
+    } else {
+        // Locate loop body (the last block container or final child).
+        let body_idx = kids
+            .iter()
+            .rposition(|c| is_block_container(c.kind()))
+            .or_else(|| (kids.len() >= 2).then_some(kids.len() - 1));
+        body_node = body_idx.map(|idx| kids[idx]);
+        let header_nodes: Vec<NodeRef<'_, '_>> = match body_idx {
+            Some(idx) => kids[..idx].to_vec(),
+            None => kids.clone(),
+        };
 
-    if let Some(sep_pos) = flat_hdr
-        .iter()
-        .position(|n| matches!(node_text(*n).trim(), "in" | "of" | ":" | "as"))
-    {
-        let sep_tok = node_text(flat_hdr[sep_pos]).trim();
-        if sep_tok == "as" {
-            // PHP `foreach ($iterable as $item)` or `foreach ($iterable as $k => $v)`
-            if sep_pos > 0 {
-                foreach_iter = Some(flat_hdr[sep_pos - 1]);
+        // Flatten a single parenthesized header group or PHP `foreach_head`
+        let mut flat_hdr = Vec::new();
+        for h in &header_nodes {
+            let hk = h.kind();
+            let ht = node_text(*h).trim();
+            if matches!(
+                ht,
+                "while" | "for" | "foreach" | "do" | "loop" | "(" | ")" | ":"
+            ) {
+                continue;
             }
-            for &tgt in &flat_hdr[sep_pos + 1..] {
-                for id in collect_identifiers_vec(tgt) {
-                    if !foreach_targets.contains(&id) {
-                        foreach_targets.push(id);
+            if matches!(
+                hk,
+                "foreach_head" | "for_header" | "for_init" | "for_initializer"
+            ) || (ht.starts_with('(') && ht.ends_with(')') && h.children().count() > 2)
+            {
+                for ch in h.children() {
+                    let ct = node_text(ch).trim();
+                    if !ct.is_empty() && !matches!(ct, "foreach" | "(" | ")") {
+                        flat_hdr.push(ch);
                     }
                 }
+            } else {
+                flat_hdr.push(*h);
             }
-        } else {
-            // Python / Rust / JS / Java / C# `for item in/: /of iterable`
-            if sep_pos > 0 {
-                let ids = collect_identifiers_vec(flat_hdr[sep_pos - 1]);
-                if fb.language == "python" || fb.language == "rust" {
-                    // Support multi-target destructuring `for k, v in request.form.items():`
-                    for id in &ids {
-                        if id != "_" && !foreach_targets.contains(id) {
-                            foreach_targets.push(id.clone());
+        }
+
+        if let Some(sep_pos) = flat_hdr
+            .iter()
+            .position(|n| matches!(node_text(*n).trim(), "in" | "of" | ":" | "as"))
+        {
+            let sep_tok = node_text(flat_hdr[sep_pos]).trim();
+            if sep_tok == "as" {
+                // PHP `foreach ($iterable as $item)` or `foreach ($iterable as $k => $v)`
+                if sep_pos > 0 {
+                    foreach_iter = Some(flat_hdr[sep_pos - 1]);
+                }
+                for &tgt in &flat_hdr[sep_pos + 1..] {
+                    for id in collect_identifiers_vec(tgt) {
+                        if !foreach_targets.contains(&id) {
+                            foreach_targets.push(id);
                         }
                     }
-                } else if let Some(tgt) = ids.last().cloned() {
-                    if ids.len() >= 2 {
-                        fb.record_var_type(&tgt, &ids[ids.len() - 2]);
-                    } else if sep_pos >= 2 {
-                        fb.record_var_type(&tgt, node_text(flat_hdr[sep_pos - 2]));
+                }
+            } else {
+                // Python / Rust / JS / Java / C# `for item in/: /of iterable`
+                if sep_pos > 0 {
+                    let ids = collect_identifiers_vec(flat_hdr[sep_pos - 1]);
+                    if fb.language == "python" || fb.language == "rust" {
+                        // Support multi-target destructuring `for k, v in request.form.items():`
+                        for id in &ids {
+                            if id != "_" && !foreach_targets.contains(id) {
+                                foreach_targets.push(id.clone());
+                            }
+                        }
+                    } else if let Some(tgt) = ids.last().cloned() {
+                        if ids.len() >= 2 {
+                            fb.record_var_type(&tgt, &ids[ids.len() - 2]);
+                        } else if sep_pos >= 2 {
+                            fb.record_var_type(&tgt, node_text(flat_hdr[sep_pos - 2]));
+                        }
+                        foreach_targets.push(tgt);
                     }
-                    foreach_targets.push(tgt);
+                }
+                if let Some(&it) = flat_hdr.get(sep_pos + 1) {
+                    foreach_iter = Some(it);
                 }
             }
-            if let Some(&it) = flat_hdr.get(sep_pos + 1) {
-                foreach_iter = Some(it);
+        } else if flat_hdr.iter().any(|n| node_text(*n).trim() == ";") {
+            // C-style 3-part `for (init; cond; update)`
+            let mut parts: Vec<Vec<NodeRef<'_, '_>>> = vec![Vec::new()];
+            for n in flat_hdr {
+                if node_text(n).trim() == ";" {
+                    parts.push(Vec::new());
+                } else {
+                    parts.last_mut().unwrap().push(n);
+                }
             }
+            init_nodes = parts.first().cloned().unwrap_or_default();
+            cond_node = parts.get(1).and_then(|p| p.first().copied());
+            update_node = parts.get(2).and_then(|p| p.first().copied());
+        } else {
+            // `while (cond)` or single-condition `for cond`
+            cond_node = flat_hdr.first().copied();
         }
-    } else if flat_hdr.iter().any(|n| node_text(*n).trim() == ";") {
-        // C-style 3-part `for (init; cond; update)`
-        let mut parts: Vec<Vec<NodeRef<'_, '_>>> = vec![Vec::new()];
-        for n in flat_hdr {
-            if node_text(n).trim() == ";" {
-                parts.push(Vec::new());
-            } else {
-                parts.last_mut().unwrap().push(n);
-            }
-        }
-        init_nodes = parts.first().cloned().unwrap_or_default();
-        cond_node = parts.get(1).and_then(|p| p.first().copied());
-        update_node = parts.get(2).and_then(|p| p.first().copied());
-    } else {
-        // `while (cond)` or single-condition `for cond`
-        cond_node = flat_hdr.first().copied();
     }
 
     // Lower `init` statement or `iterable` expression BEFORE entering loop header.
@@ -5943,15 +6293,82 @@ fn lower_loop(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
     let body_blk = fb.new_block();
     let exit_blk = fb.new_block();
 
-    fb.connect_fallthrough(entry_tail, hdr_blk);
+    if is_do_while {
+        // `do { body } while (cond)`: execute `body` unconditionally FIRST so variables
+        // initialized inside `body` are initialized before evaluating `cond` and after the loop!
+        fb.connect_fallthrough(entry_tail, body_blk);
+        fb.break_targets.push(exit_blk);
+        fb.break_exit_uninit.push(Vec::new());
+        fb.continue_targets.push(hdr_blk);
 
-    fb.switch_to(hdr_blk);
-    let mut while_let_bindings: Vec<(String, u16)> = Vec::new();
-    let mut loop_guards: Vec<GuardSpec> = Vec::new();
-    if let Some(c) = cond_node {
-        let mut extract_guards = false;
-        let cond_var =
-            if fb.language == "bash" && find_first(c, |n| n.kind() == "simple_command").is_some() {
+        fb.switch_to(body_blk);
+        if let Some(b) = body_node {
+            lower_stmt(fb, b, depth + 1);
+        }
+        let body_tail = fb.cur_block;
+        let body_term = fb.is_cur_terminated();
+        fb.connect_fallthrough(body_tail, hdr_blk);
+
+        fb.break_targets.pop();
+        fb.continue_targets.pop();
+        let break_exits = fb.break_exit_uninit.pop().unwrap_or_default();
+
+        fb.switch_to(hdr_blk);
+        if let Some(c) = cond_node {
+            let prev_cond = fb.in_condition;
+            fb.in_condition = true;
+            let cond_var = lower_expr(fb, c, depth + 1);
+            fb.in_condition = prev_cond;
+            fb.emit(
+                MapleInst {
+                    op: OP_BRANCH_CONST,
+                    aux: 0,
+                    dst: 0,
+                    src1: cond_var,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+        } else {
+            fb.emit(
+                MapleInst {
+                    op: OP_NOP,
+                    aux: 0,
+                    dst: 0,
+                    src1: 0,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+        }
+        let hdr_tail = fb.cur_block;
+        fb.set_branch_edges(hdr_tail, body_blk, exit_blk);
+
+        let post_snap = fb.snapshot_flow_state();
+        fb.join_flow_states(&pre_snap, &post_snap);
+        let mut exit_uninit = if !body_term || break_exits.is_empty() {
+            post_snap.c_uninit_vars.clone()
+        } else {
+            HashSet::new()
+        };
+        for bu in &break_exits {
+            exit_uninit.extend(bu.iter().copied());
+        }
+        fb.c_uninit_vars = exit_uninit;
+        fb.switch_to(exit_blk);
+    } else {
+        fb.connect_fallthrough(entry_tail, hdr_blk);
+
+        fb.switch_to(hdr_blk);
+        let mut while_let_bindings: Vec<(String, u16)> = Vec::new();
+        let mut loop_guards: Vec<GuardSpec> = Vec::new();
+        if let Some(c) = cond_node {
+            let mut extract_guards = false;
+            let cond_var = if fb.language == "bash"
+                && find_first(c, |n| n.kind() == "simple_command").is_some()
+            {
                 // Lower Bash `while IFS= read -r line; do ... done` condition command(s) directly!
                 let mut sc_stack = vec![c];
                 while let Some(cur) = sc_stack.pop() {
@@ -5977,195 +6394,198 @@ fn lower_loop(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
                 fb.in_condition = prev_cond;
                 v
             };
-        if extract_guards {
-            loop_guards = extract_guard_sanitizers(fb, c);
-        }
-        fb.emit(
-            MapleInst {
-                op: OP_BRANCH_CONST,
-                aux: 0,
-                dst: 0,
-                src1: cond_var,
-                src2: 0,
-                imm: 0,
-            },
-            span,
-        );
-    } else {
-        fb.emit(
-            MapleInst {
-                op: OP_NOP,
-                aux: 0,
-                dst: 0,
-                src1: 0,
-                src2: 0,
-                imm: 0,
-            },
-            span,
-        );
-    }
-    let hdr_tail = fb.cur_block;
-    fb.set_branch_edges(hdr_tail, body_blk, exit_blk);
-
-    fb.break_targets.push(exit_blk);
-    fb.continue_targets.push(hdr_blk);
-    fb.switch_to(body_blk);
-    for g in &loop_guards {
-        if g.on_true {
-            emit_guard_spec(fb, g, span);
-        }
-    }
-    // Propagate iterable taint into loop variables (`for item in iterable`, `while let Some(x) = e`)!
-    if let Some(iv) = iter_var {
-        for tgt_name in &foreach_targets {
-            let tgt_var = fb.get_or_alloc_var(tgt_name);
+            if extract_guards {
+                loop_guards = extract_guard_sanitizers(fb, c);
+            }
             fb.emit(
                 MapleInst {
-                    op: OP_COPY,
+                    op: OP_BRANCH_CONST,
                     aux: 0,
-                    dst: tgt_var,
-                    src1: iv,
+                    dst: 0,
+                    src1: cond_var,
                     src2: 0,
                     imm: 0,
                 },
                 span,
             );
-            fb.emit_copy_metadata(tgt_var, iv);
-        }
-    }
-    for (bn, rhs_v) in &while_let_bindings {
-        let dst = fb.get_or_alloc_var(bn);
-        fb.emit(
-            MapleInst {
-                op: OP_COPY,
-                aux: 0,
-                dst,
-                src1: *rhs_v,
-                src2: 0,
-                imm: 0,
-            },
-            span,
-        );
-        fb.emit_copy_metadata(dst, *rhs_v);
-    }
-    let prev_loop_max = c_for_max
-        .or_else(|| c_for_desc.and_then(|(iv, _, omax)| omax.map(|m| (iv, m))))
-        .map(|(ivar, max_v)| {
-            let old = fb.loop_var_max_const.insert(ivar, max_v);
-            (ivar, old)
-        });
-    let prev_loop_min = c_for_desc.map(|(ivar, min_v, _)| {
-        let old = fb.loop_var_min_const.insert(ivar, min_v);
-        (ivar, old)
-    });
-    if let Some(b) = body_node {
-        lower_stmt(fb, b, depth + 1);
-    }
-    if let Some((ivar, old)) = prev_loop_max {
-        if let Some(prev_v) = old {
-            fb.loop_var_max_const.insert(ivar, prev_v);
         } else {
-            fb.loop_var_max_const.remove(&ivar);
+            fb.emit(
+                MapleInst {
+                    op: OP_NOP,
+                    aux: 0,
+                    dst: 0,
+                    src1: 0,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
         }
-    }
-    if let Some((ivar, old)) = prev_loop_min {
-        if let Some(prev_v) = old {
-            fb.loop_var_min_const.insert(ivar, prev_v);
-        } else {
-            fb.loop_var_min_const.remove(&ivar);
-        }
-    }
-    if let Some(upd) = update_node
-        && !fb.is_cur_terminated()
-    {
-        // In C/C++ `for (int i = 0; ...; i++)`, mutate `i` via `OP_CONST_BINOP(BIN_ADD, i, i, 1)`
-        // so the CFG fixed point widens `i.val` to `CONST_TOP_VAL` instead of freezing it at `0`.
-        // If incrementing/decrementing a pointer `p++`/`p--`, also set `TS_PTR_OFFSET` (CWE-761)!
-        let upd_t = node_text(upd).trim();
-        let mut handled_inc = false;
-        if is_c_or_cpp(fb.language) {
-            let compact: String = upd_t.chars().filter(|c| !c.is_whitespace()).collect();
-            let inc_var = compact
-                .strip_suffix("++")
-                .or_else(|| compact.strip_prefix("++"));
-            let dec_var = compact
-                .strip_suffix("--")
-                .or_else(|| compact.strip_prefix("--"));
-            if let Some(vn) = inc_var.filter(|s| is_simple_ident(s)) {
-                let v = fb.get_or_alloc_var(vn);
-                if fb.heap_alloc_vars.contains(&v) || fb.c_ptr_vars.contains(&v) {
-                    fb.emit(
-                        MapleInst {
-                            op: OP_TYPESTATE,
-                            aux: TS_OP_SET,
-                            dst: v,
-                            src1: 0,
-                            src2: 0,
-                            imm: TS_PTR_OFFSET,
-                        },
-                        node_span(upd),
-                    );
-                } else {
-                    let one = fb.emit_const_int(1, node_span(upd));
-                    fb.emit(
-                        MapleInst {
-                            op: OP_CONST_BINOP,
-                            aux: BIN_ADD,
-                            dst: v,
-                            src1: v,
-                            src2: one,
-                            imm: 0,
-                        },
-                        node_span(upd),
-                    );
-                    fb.var_const_int.remove(&v);
-                }
-                handled_inc = true;
-            } else if let Some(vn) = dec_var.filter(|s| is_simple_ident(s)) {
-                let v = fb.get_or_alloc_var(vn);
-                if fb.heap_alloc_vars.contains(&v) || fb.c_ptr_vars.contains(&v) {
-                    fb.emit(
-                        MapleInst {
-                            op: OP_TYPESTATE,
-                            aux: TS_OP_SET,
-                            dst: v,
-                            src1: 0,
-                            src2: 0,
-                            imm: TS_PTR_OFFSET,
-                        },
-                        node_span(upd),
-                    );
-                } else {
-                    let one = fb.emit_const_int(1, node_span(upd));
-                    fb.emit(
-                        MapleInst {
-                            op: OP_CONST_BINOP,
-                            aux: BIN_SUB,
-                            dst: v,
-                            src1: v,
-                            src2: one,
-                            imm: 0,
-                        },
-                        node_span(upd),
-                    );
-                    fb.var_const_int.remove(&v);
-                }
-                handled_inc = true;
+        let hdr_tail = fb.cur_block;
+        fb.set_branch_edges(hdr_tail, body_blk, exit_blk);
+
+        fb.break_targets.push(exit_blk);
+        fb.break_exit_uninit.push(Vec::new());
+        fb.continue_targets.push(hdr_blk);
+        fb.switch_to(body_blk);
+        for g in &loop_guards {
+            if g.on_true {
+                emit_guard_spec(fb, g, span);
             }
         }
-        if !handled_inc {
-            lower_stmt(fb, upd, depth + 1);
+        // Propagate iterable taint into loop variables (`for item in iterable`, `while let Some(x) = e`)!
+        if let Some(iv) = iter_var {
+            for tgt_name in &foreach_targets {
+                let tgt_var = fb.get_or_alloc_var(tgt_name);
+                fb.emit(
+                    MapleInst {
+                        op: OP_COPY,
+                        aux: 0,
+                        dst: tgt_var,
+                        src1: iv,
+                        src2: 0,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_copy_metadata(tgt_var, iv);
+            }
         }
-    }
-    let body_tail = fb.cur_block;
-    // Back-edge to loop header!
-    fb.connect_fallthrough(body_tail, hdr_blk);
-    fb.break_targets.pop();
-    fb.continue_targets.pop();
+        for (bn, rhs_v) in &while_let_bindings {
+            let dst = fb.get_or_alloc_var(bn);
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst,
+                    src1: *rhs_v,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(dst, *rhs_v);
+        }
+        let prev_loop_max = c_for_max
+            .or_else(|| c_for_desc.and_then(|(iv, _, omax)| omax.map(|m| (iv, m))))
+            .map(|(ivar, max_v)| {
+                let old = fb.loop_var_max_const.insert(ivar, max_v);
+                (ivar, old)
+            });
+        let prev_loop_min = c_for_desc.map(|(ivar, min_v, _)| {
+            let old = fb.loop_var_min_const.insert(ivar, min_v);
+            (ivar, old)
+        });
+        if let Some(b) = body_node {
+            lower_stmt(fb, b, depth + 1);
+        }
+        if let Some((ivar, old)) = prev_loop_max {
+            if let Some(prev_v) = old {
+                fb.loop_var_max_const.insert(ivar, prev_v);
+            } else {
+                fb.loop_var_max_const.remove(&ivar);
+            }
+        }
+        if let Some((ivar, old)) = prev_loop_min {
+            if let Some(prev_v) = old {
+                fb.loop_var_min_const.insert(ivar, prev_v);
+            } else {
+                fb.loop_var_min_const.remove(&ivar);
+            }
+        }
+        if let Some(upd) = update_node
+            && !fb.is_cur_terminated()
+        {
+            // In C/C++ `for (int i = 0; ...; i++)`, mutate `i` via `OP_CONST_BINOP(BIN_ADD, i, i, 1)`
+            // so the CFG fixed point widens `i.val` to `CONST_TOP_VAL` instead of freezing it at `0`.
+            // If incrementing/decrementing a pointer `p++`/`p--`, also set `TS_PTR_OFFSET` (CWE-761)!
+            let upd_t = node_text(upd).trim();
+            let mut handled_inc = false;
+            if is_c_or_cpp(fb.language) {
+                let compact: String = upd_t.chars().filter(|c| !c.is_whitespace()).collect();
+                let inc_var = compact
+                    .strip_suffix("++")
+                    .or_else(|| compact.strip_prefix("++"));
+                let dec_var = compact
+                    .strip_suffix("--")
+                    .or_else(|| compact.strip_prefix("--"));
+                if let Some(vn) = inc_var.filter(|s| is_simple_ident(s)) {
+                    let v = fb.get_or_alloc_var(vn);
+                    if fb.heap_alloc_vars.contains(&v) || fb.c_ptr_vars.contains(&v) {
+                        fb.emit(
+                            MapleInst {
+                                op: OP_TYPESTATE,
+                                aux: TS_OP_SET,
+                                dst: v,
+                                src1: 0,
+                                src2: 0,
+                                imm: TS_PTR_OFFSET,
+                            },
+                            node_span(upd),
+                        );
+                    } else {
+                        let one = fb.emit_const_int(1, node_span(upd));
+                        fb.emit(
+                            MapleInst {
+                                op: OP_CONST_BINOP,
+                                aux: BIN_ADD,
+                                dst: v,
+                                src1: v,
+                                src2: one,
+                                imm: 0,
+                            },
+                            node_span(upd),
+                        );
+                        fb.var_const_int.remove(&v);
+                    }
+                    handled_inc = true;
+                } else if let Some(vn) = dec_var.filter(|s| is_simple_ident(s)) {
+                    let v = fb.get_or_alloc_var(vn);
+                    if fb.heap_alloc_vars.contains(&v) || fb.c_ptr_vars.contains(&v) {
+                        fb.emit(
+                            MapleInst {
+                                op: OP_TYPESTATE,
+                                aux: TS_OP_SET,
+                                dst: v,
+                                src1: 0,
+                                src2: 0,
+                                imm: TS_PTR_OFFSET,
+                            },
+                            node_span(upd),
+                        );
+                    } else {
+                        let one = fb.emit_const_int(1, node_span(upd));
+                        fb.emit(
+                            MapleInst {
+                                op: OP_CONST_BINOP,
+                                aux: BIN_SUB,
+                                dst: v,
+                                src1: v,
+                                src2: one,
+                                imm: 0,
+                            },
+                            node_span(upd),
+                        );
+                        fb.var_const_int.remove(&v);
+                    }
+                    handled_inc = true;
+                }
+            }
+            if !handled_inc {
+                lower_stmt(fb, upd, depth + 1);
+            }
+        }
+        let body_tail = fb.cur_block;
+        // Back-edge to loop header!
+        fb.connect_fallthrough(body_tail, hdr_blk);
+        fb.break_targets.pop();
+        fb.break_exit_uninit.pop();
+        fb.continue_targets.pop();
 
-    let post_snap = fb.snapshot_flow_state();
-    fb.join_flow_states(&pre_snap, &post_snap);
-    fb.switch_to(exit_blk);
+        let post_snap = fb.snapshot_flow_state();
+        fb.join_flow_states(&pre_snap, &post_snap);
+        fb.switch_to(exit_blk);
+    }
 
     // C/C++ char-class validation loop guard (`for (...) { if (!isalpha(s[i]) ...) return; }`):
     // emit exact `OP_CHARSET_GUARD` on `s` in the post-loop exit block!
@@ -11885,6 +12305,25 @@ fn lower_call_expr(
 
     let is_route_reg = catalog::is_route_registration_call(&callee_raw);
 
+    // C/C++ variadic initializers `va_start(ap, ...)` / `va_copy(dst, src)`: initialize arg 0
+    // BEFORE lowering arg expressions so `ap` / `dst` is never flagged as read-before-initialized!
+    if is_c_or_cpp(fb.language)
+        && receiver_opt.is_none()
+        && matches!(
+            method_name.as_str(),
+            "va_start" | "va_copy" | "__builtin_va_start" | "__builtin_va_copy"
+        )
+        && let Some(&first_arg) = arg_nodes.first()
+    {
+        let arg0_txt = node_text(first_arg).trim().trim_matches(['(', ')']).trim();
+        if is_simple_ident(arg0_txt) {
+            let norm = normalize_var_name(fb.language, arg0_txt);
+            if let Some(&v) = fb.var_ids.get(&norm) {
+                fb.c_uninit_vars.remove(&v);
+            }
+        }
+    }
+
     // Lower all argument expressions (handling Rust macro token-group slices and inline lambdas).
     let mut arg_vars = Vec::new();
     let mut arg_texts = Vec::new();
@@ -12013,6 +12452,18 @@ fn lower_call_expr(
             }
         }
         let norm = normalize_var_name(fb.language, &callee_raw);
+        let c_fn_ptr_target = if is_c_or_cpp(fb.language) {
+            let fn_ptr_key = callee_raw
+                .trim()
+                .trim_start_matches('(')
+                .trim_end_matches(')')
+                .trim()
+                .trim_start_matches('*')
+                .trim();
+            fb.file_ctx.c_fn_ptr_aliases.get(fn_ptr_key).cloned()
+        } else {
+            None
+        };
         if let Some(lname) = fb.var_lambda_fn.get(&norm).cloned() {
             callee_raw = lname.clone();
             method_name = lname;
@@ -12022,6 +12473,9 @@ fn lower_call_expr(
             dynamic_class_ctor = Some(cname.clone());
             callee_raw = cname.clone();
             method_name = cname;
+        } else if let Some(target) = c_fn_ptr_target {
+            callee_raw = target.clone();
+            method_name = target;
         }
     }
 
@@ -12031,6 +12485,13 @@ fn lower_call_expr(
         .or_else(|| recv_str.and_then(infer_type_from_rhs_text));
     let callee_lower = callee_raw.to_ascii_lowercase();
     let method_lower = method_name.to_ascii_lowercase();
+
+    // Direct `NORETURN` call termination: mark block as a noreturn terminator so fallthrough
+    // edges are suppressed and the inter-procedural linker can propagate `is_noreturn` transitively.
+    if is_builtin_noreturn_call(fb.language, &callee_lower, &method_lower) {
+        fb.noreturn_blocks.insert(fb.cur_block);
+        fb.mark_terminated();
+    }
 
     // Resolve concrete receiver variable if receiver is a simple identifier, expression var,
     // or `this.field` / `self.field` with tracked constructor/setter provenance.
@@ -17198,6 +17659,17 @@ fn extract_guard_sanitizers_rec(
             cond = kids[1];
             continue;
         }
+        if is_c_or_cpp(fb.language)
+            && let Some(parts) = decompose_call(cond)
+            && matches!(
+                parts.callee_raw.trim(),
+                "likely" | "unlikely" | "__builtin_expect"
+            )
+            && let Some(&inner) = parts.args.first()
+        {
+            cond = inner;
+            continue;
+        }
         break;
     }
 
@@ -21844,6 +22316,10 @@ fn lower_flat_call(
     if let Some(m) = catalog::check_direct_call(callee_raw, &method, &arg_texts, &arg_const_strs) {
         fb.push_direct(m.rule_id, span, m.message, callee_raw);
     }
+    if is_builtin_noreturn_call(fb.language, &callee_lower, &method_lower) {
+        fb.noreturn_blocks.insert(fb.cur_block);
+        fb.mark_terminated();
+    }
 
     // 1. Unified Typestate Machine (XML parsers & SnakeYAML SafeConstructor)
     if matches!(
@@ -24134,6 +24610,7 @@ fn is_switch_node(node: NodeRef<'_, '_>) -> bool {
     if matches!(
         kind,
         "switch_statement"
+            | "unmatched_switch_statement"
             | "switch_expression"
             | "match_statement"
             | "match_expression"
@@ -24159,6 +24636,7 @@ fn is_loop_node(node: NodeRef<'_, '_>) -> bool {
             | "foreach_statement"
             | "iteration_statement"
             | "do_statement"
+            | "do_while_statement"
             | "loop_expression"
     ) {
         return true;

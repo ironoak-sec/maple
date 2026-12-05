@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use maple_abi::{MapleSummaryEdge, OP_CALL_SUMMARY, OP_NOP};
+use maple_abi::{MAPLE_NO_BLOCK, MapleSummaryEdge, OP_CALL_SUMMARY, OP_NOP, OP_RETURN};
 
 use crate::lower::{FileImport, LoweredFile, PendingCallSite};
 
@@ -264,25 +264,157 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                             sinst.imm = 0;
                         }
                     }
-                    let arg_param_map = func.call_sites[cs_idx].arg_param_map;
-                    let ret_reaches = u32::from(func.call_sites[cs_idx].ret_reaches_caller_ret);
-                    let arg_sanitize_mask = func.call_sites[cs_idx].arg_sanitize_mask;
-                    for target_gid in targets {
-                        summary_edges.push(MapleSummaryEdge {
-                            caller_idx: caller_gid,
-                            callee_idx: target_gid,
-                            arg_param_map,
-                            ret_reaches_caller_ret: ret_reaches,
-                            pad: 0,
-                            arg_sanitize_mask,
-                        });
-                        if seen_edges.insert((caller_gid, target_gid)) {
-                            adj[caller_gid as usize].push(target_gid as usize);
-                        }
-                    }
                 } else {
                     func.call_sites[cs_idx].resolved_targets.clear();
                     unresolved_calls += 1;
+                }
+            }
+        }
+    }
+
+    // 2b. Transitive `is_noreturn` fixed-point propagation (bounded to 8 iterations) and
+    //     CFG termination/pruning at call sites whose resolved targets are all `noreturn`.
+    let has_return: Vec<bool> = func_locations
+        .iter()
+        .map(|&(fi, li)| {
+            files[fi].functions[li]
+                .insts
+                .iter()
+                .any(|i| i.op == OP_RETURN)
+        })
+        .collect();
+    let mut is_noreturn = vec![false; total_functions];
+    for _ in 0..8 {
+        let mut changed = false;
+        for (gid, &(fi, li)) in func_locations.iter().enumerate() {
+            if is_noreturn[gid] || has_return[gid] {
+                continue;
+            }
+            let func = &files[fi].functions[li];
+            if !func.has_body || func.blocks.is_empty() || func.name == "<top_level>" {
+                continue;
+            }
+            let nblocks = func.blocks.len();
+            let mut block_is_nr = vec![false; nblocks];
+            for &nb in &func.noreturn_blocks {
+                if (nb as usize) < nblocks {
+                    block_is_nr[nb as usize] = true;
+                }
+            }
+            for cs in &func.call_sites {
+                let bidx = cs.block_idx as usize;
+                if bidx < nblocks
+                    && !cs.resolved_targets.is_empty()
+                    && cs
+                        .resolved_targets
+                        .iter()
+                        .all(|&tgid| is_noreturn.get(tgid as usize).copied().unwrap_or(false))
+                {
+                    block_is_nr[bidx] = true;
+                }
+            }
+            let mut visited = vec![false; nblocks];
+            let mut work = vec![0usize];
+            visited[0] = true;
+            let mut has_exit = false;
+            let mut all_exits_nr = true;
+            while let Some(b) = work.pop() {
+                if block_is_nr[b] {
+                    has_exit = true;
+                    continue;
+                }
+                let blk = func.blocks[b];
+                if blk.succ_true == MAPLE_NO_BLOCK && blk.succ_false == MAPLE_NO_BLOCK {
+                    has_exit = true;
+                    all_exits_nr = false;
+                    break;
+                }
+                for succ in [blk.succ_true, blk.succ_false] {
+                    if succ != MAPLE_NO_BLOCK {
+                        let sidx = succ as usize;
+                        if sidx < nblocks && !visited[sidx] {
+                            visited[sidx] = true;
+                            work.push(sidx);
+                        }
+                    }
+                }
+            }
+            if has_exit && all_exits_nr {
+                is_noreturn[gid] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    if is_noreturn.iter().any(|&v| v) {
+        for file in files.iter_mut() {
+            for func in &mut file.functions {
+                let mut earliest_nr: HashMap<usize, u32> = HashMap::new();
+                for cs in &func.call_sites {
+                    if !cs.resolved_targets.is_empty()
+                        && cs
+                            .resolved_targets
+                            .iter()
+                            .all(|&tgid| is_noreturn.get(tgid as usize).copied().unwrap_or(false))
+                    {
+                        let bidx = cs.block_idx as usize;
+                        earliest_nr
+                            .entry(bidx)
+                            .and_modify(|e| {
+                                if cs.inst_idx < *e {
+                                    *e = cs.inst_idx;
+                                }
+                            })
+                            .or_insert(cs.inst_idx);
+                    }
+                }
+                for (bidx, nr_inst_idx) in earliest_nr {
+                    if let Some(blk) = func.blocks.get_mut(bidx) {
+                        blk.succ_true = MAPLE_NO_BLOCK;
+                        blk.succ_false = MAPLE_NO_BLOCK;
+                        if nr_inst_idx >= blk.inst_start {
+                            let new_len = nr_inst_idx - blk.inst_start + 1;
+                            if new_len < blk.inst_len {
+                                blk.inst_len = new_len;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2c. Emit `MapleSummaryEdge`s and call-graph adjacency for active resolved call sites.
+    for file in files.iter() {
+        for func in &file.functions {
+            let caller_gid = func.func_id;
+            for cs in &func.call_sites {
+                if cs.resolved_targets.is_empty() {
+                    continue;
+                }
+                if let Some(blk) = func.blocks.get(cs.block_idx as usize)
+                    && cs.inst_idx >= blk.inst_start.saturating_add(blk.inst_len)
+                {
+                    continue;
+                }
+                let arg_param_map = cs.arg_param_map;
+                let ret_reaches = u32::from(cs.ret_reaches_caller_ret);
+                let arg_sanitize_mask = cs.arg_sanitize_mask;
+                for &target_gid in &cs.resolved_targets {
+                    summary_edges.push(MapleSummaryEdge {
+                        caller_idx: caller_gid,
+                        callee_idx: target_gid,
+                        arg_param_map,
+                        ret_reaches_caller_ret: ret_reaches,
+                        pad: 0,
+                        arg_sanitize_mask,
+                    });
+                    if seen_edges.insert((caller_gid, target_gid)) {
+                        adj[caller_gid as usize].push(target_gid as usize);
+                    }
                 }
             }
         }
