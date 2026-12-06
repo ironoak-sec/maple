@@ -4391,3 +4391,523 @@ end
         rep_utf8.findings
     );
 }
+
+#[test]
+fn wave8_rust_compiler_theorems_and_red_team_bypasses_e2e() {
+    let scanner = Scanner::new(ScanConfig::default());
+
+    // 1. Adversarial Red-Team Rust bypasses: EVERY ONE MUST FIRE!
+    let vuln_rs = r#"
+use axum::http::HeaderMap;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use tokio::process::Command;
+
+pub async fn bypass_parse_unwrap_or_else(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-id").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let data: String = raw.parse::<i64>().map(|n| n.to_string()).unwrap_or_else(|_| raw.clone());
+    if let Ok(pkg) = sxd_document::parser::parse("<u/>") {
+        let _ = sxd_xpath::evaluate_xpath(&pkg.as_document(), &format!("//u[@id='{}']", data));
+    }
+    StatusCode::OK
+}
+
+pub async fn bypass_bash_stdin_pipe(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-cmd").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    if let Ok(mut interp) = Command::new("bash").arg("-s").stdin(std::process::Stdio::piped()).spawn() {
+        if let Some(mut script) = interp.stdin.take() {
+            script.write_all(format!("echo {}\n", raw).as_bytes()).await.ok();
+        }
+        interp.wait().await.ok();
+    }
+    StatusCode::OK
+}
+
+pub async fn bypass_command_new_tainted(headers: HeaderMap) -> impl IntoResponse {
+    let bin = headers.get("x-bin").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    Command::new(&bin).arg("x").output().await.ok();
+    StatusCode::OK
+}
+
+pub async fn bypass_file_name_into_sqli(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-file").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let base = std::path::Path::new(&raw).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let _ = diesel::sql_query(format!("SELECT * FROM docs WHERE name = '{}'", base));
+    StatusCode::OK
+}
+
+pub async fn bypass_unanchored_regex(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-q").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    static RE_WEAK: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"[a-z]+").unwrap());
+    if !RE_WEAK.is_match(&raw) { return StatusCode::BAD_REQUEST; }
+    let _ = diesel::sql_query(format!("SELECT * FROM docs WHERE name = '{}'", raw));
+    StatusCode::OK
+}
+
+pub async fn bypass_minijinja_safe_filter(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-bio").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let mut env = minijinja::Environment::new();
+    env.add_template("bio.html", "<div>{{ bio|safe }}</div>").ok();
+    let page = env.get_template("bio.html").and_then(|t| t.render(minijinja::context! { bio => raw })).unwrap_or_default();
+    ([("content-type", "text/html")], page).into_response()
+}
+
+pub async fn bypass_weak_validator_derive(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-u").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    fn weak_check(v: &str) -> Result<(), validator::ValidationError> {
+        static RE_WEAK: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new("[a-z]+").unwrap());
+        if RE_WEAK.is_match(v) { Ok(()) } else { Err(validator::ValidationError::new("e")) }
+    }
+    #[derive(validator::Validate)]
+    struct WeakIn<'a> { #[validate(custom(function = "weak_check"))] value: &'a str }
+    if (WeakIn { value: &raw }).validate().is_err() { return StatusCode::BAD_REQUEST; }
+    if let Ok((_c, mut ldap)) = ldap3::LdapConnAsync::new("ldap://dir:1389").await {
+        let _ = ldap.search("dc=ex,dc=com", ldap3::Scope::Subtree, &format!("(uid={})", raw), vec!["cn"]).await;
+    }
+    StatusCode::OK
+}
+
+pub async fn bypass_axum_redirect_temporary(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-next").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    axum::response::Redirect::temporary(raw.as_str()).into_response()
+}
+"#;
+    let rep_vuln = scanner
+        .scan_in_memory(&[("wave8_vuln.rs".to_string(), "rust", vuln_rs.into())])
+        .expect("scan wave8_vuln.rs");
+    for (rule, label) in [
+        ("maple/xpathi", "parse::<i64>().unwrap_or_else(|_| raw)"),
+        ("maple/cmdi", "bash -s stdin pipe + Command::new(tainted)"),
+        (
+            "maple/sqli",
+            "Path::file_name() into SQLi + unanchored regex",
+        ),
+        ("maple/xss", "minijinja |safe + Axum HTML tuple response"),
+        ("maple/ldapi", "unanchored validator::Validate bypass"),
+        ("maple/open-redirect", "axum::response::Redirect::temporary"),
+    ] {
+        assert!(
+            rep_vuln.findings.iter().any(|f| f.rule_id == rule),
+            "Wave 8 Red-Team bypass ({label}) MUST fire `{rule}`; got {:?}",
+            rep_vuln.findings
+        );
+    }
+    let cmdi_count = rep_vuln
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/cmdi")
+        .count();
+    assert_eq!(
+        cmdi_count, 2,
+        "Both bash-stdin pipe AND Command::new(tainted) MUST fire maple/cmdi; got {:?}",
+        rep_vuln.findings
+    );
+    let sqli_count = rep_vuln
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/sqli")
+        .count();
+    assert_eq!(
+        sqli_count, 2,
+        "Both Path::file_name() into SQLi AND unanchored regex MUST fire maple/sqli; got {:?}",
+        rep_vuln.findings
+    );
+
+    // 2. Provably Safe Rust cases: EVERY ONE MUST BE SUPPRESSED (0 findings)!
+    let safe_rs = r#"
+use axum::http::HeaderMap;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use tokio::process::Command;
+
+pub async fn safe_parse_f64_clean_fallback(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-id").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let coerced = raw.parse::<f64>().unwrap_or(0.0);
+    let processed = coerced.to_string();
+    if let Ok(pkg) = sxd_document::parser::parse("<u/>") {
+        let _ = sxd_xpath::evaluate_xpath(&pkg.as_document(), &format!("//u[@id='{}']", processed));
+    }
+    StatusCode::OK
+}
+
+pub async fn safe_path_file_name_read(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-file").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let checked = format!(
+        "/var/app/data/{}",
+        std::path::Path::new(&raw).file_name().and_then(|n| n.to_str()).unwrap_or("")
+    );
+    let _ = tokio::fs::read_to_string(&checked).await;
+    StatusCode::OK
+}
+
+pub async fn safe_direct_execve_echo(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-msg").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    Command::new("echo").arg(&raw).output().await.ok();
+    StatusCode::OK
+}
+
+pub async fn safe_parameterized_sqlx(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-id").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    if let Ok(pool) = sqlx::PgPool::connect("postgres://app:app@localhost/db").await {
+        let _ = sqlx::query("SELECT * FROM users WHERE id = $1").bind(&raw).execute(&pool).await;
+    }
+    StatusCode::OK
+}
+
+pub async fn safe_minijinja_autoescaped(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-bio").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let mut env = minijinja::Environment::new();
+    env.add_template("bio.html", "<div>{{ bio }}</div>").ok();
+    let page = env.get_template("bio.html").and_then(|t| t.render(minijinja::context! { bio => raw })).unwrap_or_default();
+    ([("content-type", "text/html")], page).into_response()
+}
+
+pub async fn safe_anchored_regex_and_canonical_path(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-name").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    static RE_SAFE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new("^[a-zA-Z0-9_-]+$").unwrap());
+    if !RE_SAFE.is_match(&raw) { return StatusCode::BAD_REQUEST; }
+    let _ = diesel::sql_query(format!("SELECT * FROM docs WHERE name = '{}'", raw));
+    let base = std::path::Path::new("/var/app/data");
+    let cand = tokio::fs::canonicalize(base.join(&raw)).await.unwrap_or_default();
+    if !cand.starts_with(base) { return StatusCode::FORBIDDEN; }
+    let _ = tokio::fs::read_to_string(cand.to_string_lossy().to_string()).await;
+    StatusCode::OK
+}
+
+pub async fn safe_body_proven_validator_derive(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-u").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    fn strict_check(v: &str) -> Result<(), validator::ValidationError> {
+        static RE_STRICT: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new("^[a-zA-Z0-9_-]+$").unwrap());
+        if RE_STRICT.is_match(v) { Ok(()) } else { Err(validator::ValidationError::new("e")) }
+    }
+    #[derive(validator::Validate)]
+    struct StrictIn<'a> { #[validate(custom(function = "strict_check"))] value: &'a str }
+    if (StrictIn { value: &raw }).validate().is_err() { return StatusCode::BAD_REQUEST; }
+    if let Ok((_c, mut ldap)) = ldap3::LdapConnAsync::new("ldap://dir:1389").await {
+        let _ = ldap.search("dc=ex,dc=com", ldap3::Scope::Subtree, &format!("(uid={})", raw), vec!["cn"]).await;
+    }
+    StatusCode::OK
+}
+"#;
+    let rep_safe = scanner
+        .scan_in_memory(&[("wave8_safe.rs".to_string(), "rust", safe_rs.into())])
+        .expect("scan wave8_safe.rs");
+    assert!(
+        rep_safe.findings.is_empty(),
+        "All 7 provably safe Wave 8 Rust cases MUST emit 0 findings; got {:?}",
+        rep_safe.findings
+    );
+
+    // 3. Cross-file Rust `crate::db_helpers::*` with `std::thread::spawn(move || ...)` + `rusqlite::Connection::query_row`
+    let db_helpers_rs = r#"
+pub fn fetch_user() -> String {
+    std::thread::spawn(move || {
+        if let Ok(conn) = rusqlite::Connection::open("/var/lib/app/app.db") {
+            conn.query_row("SELECT name FROM users LIMIT 1", [], |row| row.get::<_, String>(0))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        }
+    })
+    .join()
+    .unwrap_or_default()
+}
+"#;
+    let route_rs = r#"
+pub async fn cross_file_route() {
+    let name = crate::db_helpers::fetch_user();
+    let _ = diesel::sql_query(format!("SELECT * FROM audit WHERE actor = '{}'", name));
+}
+"#;
+    let rep_xfile = scanner
+        .scan_in_memory(&[
+            (
+                "svc/db_helpers.rs".to_string(),
+                "rust",
+                db_helpers_rs.into(),
+            ),
+            ("svc/routes/audit.rs".to_string(), "rust", route_rs.into()),
+        ])
+        .expect("scan cross-file Rust");
+    assert!(
+        rep_xfile.findings.iter().any(|f| f.rule_id == "maple/sqli"),
+        "Cross-file crate::db_helpers::fetch_user() -> diesel::sql_query MUST fire maple/sqli; got {:?}",
+        rep_xfile.findings
+    );
+}
+
+#[test]
+fn wave8_rust_red_team_audit_bypasses_e2e() {
+    let scanner = Scanner::new(ScanConfig::default());
+
+    // Bypass 1a-1h: EVERY minijinja autoescape bypass & closure raw-concat bypass MUST fire `maple/xss`!
+    let minijinja_bypasses: &[(&str, &str)] = &[
+        (
+            "mj_two_space_safe.rs",
+            r#"
+use axum::http::HeaderMap;
+use axum::response::IntoResponse;
+pub async fn h(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-bio").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let mut env = minijinja::Environment::new();
+    env.add_template("p.html", "<div>{{ bio |  safe }}</div>").ok();
+    let page = env.get_template("p.html").and_then(|t| t.render(minijinja::context! { bio => raw })).unwrap_or_default();
+    ([("content-type", "text/html")], page).into_response()
+}
+"#,
+        ),
+        (
+            "mj_two_space_autoescape_false.rs",
+            r#"
+use axum::http::HeaderMap;
+use axum::response::IntoResponse;
+pub async fn h(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-bio").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let mut env = minijinja::Environment::new();
+    env.add_template("p.html", "{% autoescape  false %}<div>{{ bio }}</div>{% endautoescape %}").ok();
+    let page = env.get_template("p.html").and_then(|t| t.render(minijinja::context! { bio => raw })).unwrap_or_default();
+    ([("content-type", "text/html")], page).into_response()
+}
+"#,
+        ),
+        (
+            "mj_href_leading_space.rs",
+            r##"
+use axum::http::HeaderMap;
+use axum::response::IntoResponse;
+pub async fn h(headers: HeaderMap) -> impl IntoResponse {
+    let url = headers.get("x-url").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let mut env = minijinja::Environment::new();
+    env.add_template("p.html", r#"<a href=" {{ url }}">link</a>"#).ok();
+    let page = env.get_template("p.html").and_then(|t| t.render(minijinja::context! { url => url })).unwrap_or_default();
+    ([("content-type", "text/html")], page).into_response()
+}
+"##,
+        ),
+        (
+            "mj_unquoted_attr.rs",
+            r#"
+use axum::http::HeaderMap;
+use axum::response::IntoResponse;
+pub async fn h(headers: HeaderMap) -> impl IntoResponse {
+    let url = headers.get("x-url").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let mut env = minijinja::Environment::new();
+    env.add_template("p.html", "<a href={{ url }}>link</a>").ok();
+    let page = env.get_template("p.html").and_then(|t| t.render(minijinja::context! { url => url })).unwrap_or_default();
+    ([("content-type", "text/html")], page).into_response()
+}
+"#,
+        ),
+        (
+            "mj_onclick_event_attr.rs",
+            r##"
+use axum::http::HeaderMap;
+use axum::response::IntoResponse;
+pub async fn h(headers: HeaderMap) -> impl IntoResponse {
+    let x = headers.get("x-ev").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let mut env = minijinja::Environment::new();
+    env.add_template("p.html", r#"<div onclick="{{ x }}">hi</div>"#).ok();
+    let page = env.get_template("p.html").and_then(|t| t.render(minijinja::context! { x => x })).unwrap_or_default();
+    ([("content-type", "text/html")], page).into_response()
+}
+"##,
+        ),
+        (
+            "mj_style_raw_tag.rs",
+            r#"
+use axum::http::HeaderMap;
+use axum::response::IntoResponse;
+pub async fn h(headers: HeaderMap) -> impl IntoResponse {
+    let css = headers.get("x-css").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let mut env = minijinja::Environment::new();
+    env.add_template("p.html", "<style>{{ css }}</style>").ok();
+    let page = env.get_template("p.html").and_then(|t| t.render(minijinja::context! { css => css })).unwrap_or_default();
+    ([("content-type", "text/html")], page).into_response()
+}
+"#,
+        ),
+        (
+            "mj_set_auto_escape_callback.rs",
+            r#"
+use axum::http::HeaderMap;
+use axum::response::IntoResponse;
+pub async fn h(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-bio").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let mut env = minijinja::Environment::new();
+    env.add_template("p.html", "<div>{{ bio }}</div>").ok();
+    env.set_auto_escape_callback(|_| minijinja::AutoEscape::None);
+    let page = env.get_template("p.html").and_then(|t| t.render(minijinja::context! { bio => raw })).unwrap_or_default();
+    ([("content-type", "text/html")], page).into_response()
+}
+"#,
+        ),
+        (
+            "mj_closure_concat_raw_sibling.rs",
+            r#"
+use axum::http::HeaderMap;
+use axum::response::IntoResponse;
+pub async fn h(headers: HeaderMap) -> impl IntoResponse {
+    let safe_bio = headers.get("x-bio").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let raw_user = headers.get("x-raw").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let mut env = minijinja::Environment::new();
+    env.add_template("p.html", "<div>{{ bio }}</div>").ok();
+    let page = env
+        .get_template("p.html")
+        .map(|t| format!("{}<p>{}</p>", t.render(minijinja::context! { bio => safe_bio }).unwrap_or_default(), raw_user))
+        .unwrap_or_default();
+    ([("content-type", "text/html")], page).into_response()
+}
+"#,
+        ),
+    ];
+    for (fname, src) in minijinja_bypasses {
+        let rep = scanner
+            .scan_in_memory(&[((*fname).to_string(), "rust", (*src).into())])
+            .expect("scan minijinja bypass");
+        assert!(
+            rep.findings.iter().any(|f| f.rule_id == "maple/xss"),
+            "MiniJinja Red-Team bypass `{fname}` MUST fire `maple/xss`; got {:?}",
+            rep.findings
+        );
+    }
+
+    // Bypass 2a & 2b: validator::Validate early `return Ok(())` AND param shadowing MUST fire `maple/sqli`!
+    let validator_bypasses: &[(&str, &str)] = &[
+        (
+            "val_early_return_ok.rs",
+            r#"
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+pub async fn h(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-u").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    fn buggy_check(v: &str) -> Result<(), validator::ValidationError> {
+        if v.starts_with("admin:") { return Ok(()); }
+        static RE: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"^[a-z]+$").unwrap());
+        if RE.is_match(v) { Ok(()) } else { Err(validator::ValidationError::new("bad")) }
+    }
+    #[derive(validator::Validate)]
+    struct In<'a> { #[validate(custom(function = "buggy_check"))] value: &'a str }
+    if (In { value: &raw }).validate().is_err() { return StatusCode::BAD_REQUEST; }
+    let _ = diesel::sql_query(format!("SELECT * FROM users WHERE name = '{}'", raw));
+    StatusCode::OK
+}
+"#,
+        ),
+        (
+            "val_param_shadowing.rs",
+            r#"
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+pub async fn h(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-u").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    fn shadow_check(v: &str) -> Result<(), validator::ValidationError> {
+        static RE: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"^[a-z]+$").unwrap());
+        let v = "abc";
+        if RE.is_match(v) { Ok(()) } else { Err(validator::ValidationError::new("bad")) }
+    }
+    #[derive(validator::Validate)]
+    struct In<'a> { #[validate(custom(function = "shadow_check"))] value: &'a str }
+    if (In { value: &raw }).validate().is_err() { return StatusCode::BAD_REQUEST; }
+    let _ = diesel::sql_query(format!("SELECT * FROM users WHERE name = '{}'", raw));
+    StatusCode::OK
+}
+"#,
+        ),
+    ];
+    for (fname, src) in validator_bypasses {
+        let rep = scanner
+            .scan_in_memory(&[((*fname).to_string(), "rust", (*src).into())])
+            .expect("scan validator bypass");
+        assert!(
+            rep.findings.iter().any(|f| f.rule_id == "maple/sqli"),
+            "Validator Red-Team bypass `{fname}` MUST fire `maple/sqli`; got {:?}",
+            rep.findings
+        );
+    }
+
+    // Bypass 3a & 3b: `canon.to_string_lossy().starts_with("/var/app/uploads")` (inline & bound) MUST fire `maple/path-traversal`!
+    let path_prefix_bypasses: &[(&str, &str)] = &[
+        (
+            "path_to_string_lossy_inline.rs",
+            r#"
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+pub async fn h(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-f").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let base = std::path::Path::new("/var/app/uploads");
+    let canon = tokio::fs::canonicalize(base.join(&raw)).await.unwrap_or_default();
+    if !canon.to_string_lossy().starts_with("/var/app/uploads") {
+        return StatusCode::FORBIDDEN;
+    }
+    let _ = tokio::fs::read_to_string(&canon).await;
+    StatusCode::OK
+}
+"#,
+        ),
+        (
+            "path_to_string_lossy_bound.rs",
+            r#"
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+pub async fn h(headers: HeaderMap) -> impl IntoResponse {
+    let raw = headers.get("x-f").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let base = std::path::Path::new("/var/app/uploads");
+    let canon = tokio::fs::canonicalize(base.join(&raw)).await.unwrap_or_default();
+    let s = canon.to_string_lossy();
+    if !s.starts_with("/var/app/uploads") {
+        return StatusCode::FORBIDDEN;
+    }
+    let _ = tokio::fs::read_to_string(&canon).await;
+    StatusCode::OK
+}
+"#,
+        ),
+    ];
+    for (fname, src) in path_prefix_bypasses {
+        let rep = scanner
+            .scan_in_memory(&[((*fname).to_string(), "rust", (*src).into())])
+            .expect("scan path prefix bypass");
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.rule_id == "maple/path-traversal"),
+            "Path prefix-boundary bypass `{fname}` MUST fire `maple/path-traversal`; got {:?}",
+            rep.findings
+        );
+    }
+
+    // Bypass 4: Multipart field named `upload_path` calling `.file_name()` returns untrusted HTTP filename header -> MUST fire `maple/path-traversal`!
+    let multipart_bypass_rs = r#"
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+pub async fn h(mut multipart: axum::extract::Multipart) -> impl IntoResponse {
+    if let Ok(Some(upload_path)) = multipart.next_field().await {
+        if let Some(fname) = upload_path.file_name() {
+            let _ = tokio::fs::read_to_string(format!("/var/app/data/{}", fname)).await;
+        }
+    }
+    StatusCode::OK
+}
+"#;
+    let rep_mp = scanner
+        .scan_in_memory(&[(
+            "multipart_upload_path_filename.rs".to_string(),
+            "rust",
+            multipart_bypass_rs.into(),
+        )])
+        .expect("scan multipart upload_path bypass");
+    assert!(
+        rep_mp
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/path-traversal"),
+        "Multipart `upload_path.file_name()` Red-Team bypass MUST fire `maple/path-traversal`; got {:?}",
+        rep_mp.findings
+    );
+}

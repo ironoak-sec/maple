@@ -1581,6 +1581,12 @@ pub fn classify_source_call_with_args(
             return Some(BIT_CLI_ARG | BIT_IPC_NET | ALL_INJECTION_HAZ);
         }
     }
+    if language == "rust"
+        && method == "query_row"
+        && arg_const_strs.first().and_then(|o| o.as_ref()).is_some()
+    {
+        return Some(BIT_DB_DATA | ALL_INJECTION_HAZ);
+    }
 
     classify_source_call_with_type(language, callee_raw, receiver, receiver_type, method)
 }
@@ -1639,7 +1645,7 @@ pub fn classify_source_call_with_type(
         }
     }
 
-    // Rust Axum `HeaderMap::get` / `get_all` and `Multipart::next_field`
+    // Rust Axum/Actix/Redis/SQLite/AMQP/S3 standard sources
     if language == "rust" {
         if matches!(method, "get" | "get_all")
             && (recv_type_lower == "headermap" || recv_type_lower.ends_with("::headermap"))
@@ -1648,6 +1654,15 @@ pub fn classify_source_call_with_type(
         }
         if method == "next_field" {
             return Some(BIT_HTTP_BODY | ALL_INJECTION_HAZ);
+        }
+        if raw_lower == "redis::cmd"
+            || (method == "query"
+                && (recv_norm.contains("redis") || recv_type_lower.contains("redis")))
+        {
+            return Some(BIT_DB_DATA | ALL_INJECTION_HAZ);
+        }
+        if matches!(method, "basic_get" | "get_object") {
+            return Some(BIT_DB_DATA | ALL_INJECTION_HAZ);
         }
     }
 
@@ -2031,6 +2046,11 @@ pub fn classify_sanitizer(
             | "bleach.clean"
             | "nh3::clean"
             | "ammonia::clean"
+            | "html_escape::encode_text"
+            | "html_escape::encode_safe"
+            | "html_escape::encode_double_quoted_attribute"
+            | "html_escape::encode_single_quoted_attribute"
+            | "html_escape::encode_unquoted_attribute"
             | "htmlutils.htmlescape"
             | "stringescapeutils.escapehtml4"
             | "stringescapeutils.escapehtml"
@@ -2319,6 +2339,25 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
             | "io.readall"
             | "ioutil.readall"
             | "json.newdecoder"
+            | "serde_json::from_slice"
+            | "serde_json::from_str"
+            | "serde_json::from_reader"
+            | "serde_json::from_value"
+            | "std::ffi::cstring::new"
+            | "cstring::new"
+            | "sqlx::assertsqlsafe"
+            | "assertsqlsafe"
+            | "web::bytes::from"
+            | "bytes::from"
+            | "string::from"
+            | "futures_util::stream::once"
+            | "axum::body::body::from_stream"
+            | "body::from_stream"
+            | "pulldown_cmark::parser::new"
+            | "minijinja::context!"
+            | "context!"
+            | "format_args!"
+            | "vec!"
     ) {
         return true;
     }
@@ -2395,6 +2434,8 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
             | "trimend"
             | "trim_start"
             | "trim_end"
+            | "trim_start_matches"
+            | "trim_end_matches"
             | "strip"
             | "lstrip"
             | "rstrip"
@@ -2412,14 +2453,19 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
             | "string"
             | "tostring"
             | "to_string"
+            | "to_string_lossy"
             | "to_str"
             | "to_owned"
             | "into_owned"
+            | "into"
+            | "from"
             | "as_str"
+            | "as_deref"
             | "as_bytes"
             | "as_ptr"
             | "as_mut_ptr"
             | "as_c_str"
+            | "as_mut"
             | "into_bytes"
             | "bytes"
             | "chunk"
@@ -2433,8 +2479,18 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
             | "data"
             | "from_utf8"
             | "from_utf8_lossy"
+            | "from_slice"
+            | "from_str"
+            | "from_reader"
+            | "from_value"
+            | "from_stream"
             | "getvalue"
             | "getname"
+            | "get_filename"
+            | "file_name"
+            | "content_disposition"
+            | "value"
+            | "text"
             | "chars"
             | "explode"
             | "implode"
@@ -2451,6 +2507,15 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
             | "stringreader"
             | "newdecoder"
             | "xmlparser"
+            | "render"
+            | "block_on"
+            | "into_response"
+            | "map_into_boxed_body"
+            | "respond_to"
+            | "once"
+            | "some"
+            | "ok"
+            | "arg"
             // Path / URL / File wrappers
             | "url"
             | "uri"
@@ -2475,16 +2540,22 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
             | "and_then"
             | "map"
             | "filter"
+            | "filter_map"
+            | "find"
+            | "inspect"
             | "take"
             | "skip"
             | "flat_map"
             | "unwrap"
             | "unwrap_or"
+            | "unwrap_or_else"
             | "unwrap_or_default"
+            | "or_else"
+            | "ok_or"
+            | "ok_or_else"
             | "expect"
             | "cloned"
             | "copied"
-            | "ok"
             | "into_inner"
             | "orelse"
             | "orelseget"
@@ -2569,6 +2640,15 @@ pub fn classify_out_param_call(callee_lower: &str, method_lower: &str) -> Option
         return Some(OutParamKind::DirectSource {
             target_arg: 0,
             mask: BIT_CLI_ARG | ALL_INJECTION_HAZ,
+        });
+    }
+    if matches!(
+        callee_lower,
+        "pulldown_cmark::html::push_html" | "html::push_html"
+    ) {
+        return Some(OutParamKind::PropagateFromArg {
+            src_arg: 1,
+            dst_arg: 0,
         });
     }
     if method_lower == "unmarshal"
@@ -5332,8 +5412,10 @@ pub fn classify_sink_with_types(
             | "kernel.exec"
             | "popen"
             | "std::popen"
+            | "libc::popen"
             | "system"
             | "std::system"
+            | "libc::system"
     ) || is_php_global_cmd_builtin
         || is_js_node_spawn
         || matches!(method, "execSync" | "spawnSync" | "ProcessBuilder")
@@ -5931,12 +6013,14 @@ pub fn classify_sink_with_types(
     let is_rust_http_client = language == "rust"
         && matches!(
             method,
-            "get" | "post" | "put" | "delete" | "patch" | "head" | "request"
+            "get" | "post" | "put" | "delete" | "patch" | "head" | "request" | "execute"
         )
         && (recv_or_type("client")
             || recv_or_type("reqwest")
             || recv_or_type("ureq")
             || recv_or_type("surf"));
+    let is_rust_reqwest_new = language == "rust"
+        && (raw_lower == "reqwest::request::new" || raw_lower == "reqwest::blocking::request::new");
     let is_c_curl_url = raw_lower == "curl_easy_setopt"
         && arg_texts
             .get(1)
@@ -6060,6 +6144,7 @@ pub fn classify_sink_with_types(
         || is_swift_vapor_client
         || is_rust_socket_connect
         || is_rust_http_client
+        || is_rust_reqwest_new
         || is_c_curl_url
         || is_okhttp_builder_url
         || is_http_builder_uri
@@ -6081,6 +6166,7 @@ pub fn classify_sink_with_types(
             // `url.openConnection()` takes 0 arguments; `client.request(method, url)` carries URL in arg 1 (or arg 0).
             None
         } else if is_php_psr7_request
+            || is_rust_reqwest_new
             || matches!(
                 raw_lower.as_str(),
                 "http.newrequest" | "net.dial" | "net.dialtimeout"
@@ -6260,6 +6346,9 @@ pub fn classify_sink_with_types(
     let is_ruby_rexml_xpath =
         raw_lower.starts_with("rexml::xpath.") && matches!(method, "first" | "each" | "match");
     let is_rust_sxd_xpath = raw_lower == "sxd_xpath::evaluate_xpath" || method == "evaluate_xpath";
+    let is_rust_sxd_factory_build = language == "rust"
+        && method == "build"
+        && (recv_or_type("factory") || recv_or_type("xpath") || recv_lower.contains("sxd_xpath"));
     if is_py_elementpath || is_go_xmlquery {
         return Some(sink_spec(9, Some(1)));
     }
@@ -6272,7 +6361,15 @@ pub fn classify_sink_with_types(
         return Some(sink_spec(9, primary));
     }
     if is_rust_sxd_xpath {
-        return Some(sink_spec(9, None));
+        let primary = if arg_texts.len() >= 2 {
+            Some(1)
+        } else {
+            Some(0)
+        };
+        return Some(sink_spec(9, primary));
+    }
+    if is_rust_sxd_factory_build {
+        return Some(sink_spec(9, Some(0)));
     }
     if matches!(
         method,
@@ -6368,6 +6465,8 @@ pub fn classify_sink_with_types(
         raw_lower.as_str(),
         "redirect::to" | "redirect::permanent" | "redirect::temporary" | "http.redirecthandler"
     ) || raw_lower.ends_with("::redirect::to")
+        || raw_lower.ends_with("::redirect::temporary")
+        || raw_lower.ends_with("::redirect::permanent")
         || (language == "swift"
             && method == "open"
             && (recv_or_type("uiapplication")

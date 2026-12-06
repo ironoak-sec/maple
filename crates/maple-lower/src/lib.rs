@@ -13736,4 +13736,197 @@ struct Wave7Swift {
             "Wave 7 Swift `if let url = URL(string: raw)` AND bypassable 2-part redirect guard MUST fire (2 hits), while 3-part guard MUST be safe; hits = {sw_hits:?}"
         );
     }
+
+    #[test]
+    fn wave8_rust_compiler_combinators_blocks_turbofish_and_nearest_crate_linker() {
+        // 1. Rust combinators, `.parse::<T>()`, `unwrap_or` vs `unwrap_or_else(|_| orig)` soundness,
+        //    `Path::file_name()` scoped to `HAZ_PATH` only, `block_tail` + `block_continuation`,
+        //    `write!(&mut dst, ...)`, shell-stdin piping vs `Command::new("echo")`, and
+        //    `minijinja` auto-escape vs `|safe`.
+        let rust_src = r#"
+use actix_web::{HttpRequest, HttpResponse, web};
+use tokio::process::Command;
+
+#[actix_web::post("/parse_fallback_bypass")]
+pub async fn parse_fallback_bypass(req: HttpRequest) -> HttpResponse {
+    let raw = req.headers().get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let data: String = raw.parse::<i64>().map(|n| n.to_string()).unwrap_or_else(|_| raw.clone());
+    if let Ok(pkg) = sxd_document::parser::parse("<u/>") {
+        let _ = sxd_xpath::evaluate_xpath(&pkg.as_document(), &format!("//u[@id='{}']", data));
+    }
+    HttpResponse::Ok().finish()
+}
+
+#[actix_web::post("/parse_clean_const_safe")]
+pub async fn parse_clean_const_safe(req: HttpRequest) -> HttpResponse {
+    let raw = req.headers().get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let coerced = raw.parse::<f64>().unwrap_or(0.0);
+    let processed = coerced.to_string();
+    if let Ok(pkg) = sxd_document::parser::parse("<u/>") {
+        let _ = sxd_xpath::evaluate_xpath(&pkg.as_document(), &format!("//u[@id='{}']", processed));
+    }
+    HttpResponse::Ok().finish()
+}
+
+#[actix_web::post("/file_name_path_safe")]
+pub async fn file_name_path_safe(req: HttpRequest) -> HttpResponse {
+    let raw = req.headers().get("x-file").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let checked = format!("/var/app/data/{}", std::path::Path::new(&raw).file_name().and_then(|n| n.to_str()).unwrap_or(""));
+    let _ = tokio::fs::read_to_string(&checked).await;
+    HttpResponse::Ok().finish()
+}
+
+#[actix_web::post("/file_name_sqli_bypass")]
+pub async fn file_name_sqli_bypass(req: HttpRequest) -> HttpResponse {
+    let raw = req.headers().get("x-file").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let base = std::path::Path::new(&raw).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let _ = diesel::sql_query(format!("SELECT * FROM files WHERE name = '{}'", base));
+    HttpResponse::Ok().finish()
+}
+
+#[actix_web::post("/file_name_tainted_fallback_bypass")]
+pub async fn file_name_tainted_fallback_bypass(req: HttpRequest) -> HttpResponse {
+    let raw = req.headers().get("x-file").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let checked = format!("/var/app/data/{}", std::path::Path::new(&raw).file_name().and_then(|n| n.to_str()).unwrap_or(&raw));
+    let _ = tokio::fs::read_to_string(&checked).await;
+    HttpResponse::Ok().finish()
+}
+
+#[actix_web::post("/shell_stdin_pipe_vuln")]
+pub async fn shell_stdin_pipe_vuln(req: HttpRequest) -> HttpResponse {
+    let raw = req.headers().get("x-arg").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    if let Ok(mut interp) = Command::new("bash").arg("-s").stdin(std::process::Stdio::piped()).spawn() {
+        if let Some(mut script) = interp.stdin.take() {
+            script.write_all(format!("echo {}\n", raw).as_bytes()).await.ok();
+        }
+        interp.wait().await.ok();
+    }
+    HttpResponse::Ok().finish()
+}
+
+#[actix_web::post("/direct_execve_echo_safe")]
+pub async fn direct_execve_echo_safe(req: HttpRequest) -> HttpResponse {
+    let raw = req.headers().get("x-arg").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    Command::new("echo").arg(&raw).output().await.ok();
+    HttpResponse::Ok().finish()
+}
+
+#[actix_web::post("/for_block_continuation_and_write_macro")]
+pub async fn for_block_continuation_and_write_macro(body: web::Bytes) -> HttpResponse {
+    let parsed = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v.get("k").and_then(|p| p.as_str()).map(|s| s.to_string())).unwrap_or_default();
+    let mut tok = String::new();
+    for part in parsed.split(',') { tok = part.to_string(); }
+    let mut data = String::new();
+    write!(&mut data, "{}", tok).ok();
+    let cmd = std::ffi::CString::new(format!("grep {} /var/log/a.log", data)).unwrap_or_default();
+    unsafe { libc::system(cmd.as_ptr()) };
+    HttpResponse::Ok().finish()
+}
+"#;
+        let mut files = vec![parse_and_lower(0, "wave8_rust.rs", "rust", rust_src)];
+        let (_, hits) = solve_linked_workspace(&mut files);
+        let fid = |n: &str| {
+            files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap()
+                .func_id
+        };
+        assert!(
+            hits.iter()
+                .any(|(g, h)| *g == fid("parse_fallback_bypass") && h.rule_id == 9),
+            "parse::<i64>().unwrap_or_else(|_| raw) MUST still fire XPathi; hits = {hits:?}"
+        );
+        assert!(
+            !hits
+                .iter()
+                .any(|(g, h)| *g == fid("parse_clean_const_safe") && h.rule_id == 9),
+            "parse::<f64>().unwrap_or(0.0) MUST be safe; hits = {hits:?}"
+        );
+        assert!(
+            !hits
+                .iter()
+                .any(|(g, h)| *g == fid("file_name_path_safe") && h.rule_id == 4),
+            "Path::new(&raw).file_name() MUST clear HAZ_PATH; hits = {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(g, h)| *g == fid("file_name_sqli_bypass") && h.rule_id == 1),
+            "Path::file_name() MUST NOT clear SQLi; hits = {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(g, h)| *g == fid("file_name_tainted_fallback_bypass") && h.rule_id == 4),
+            "Path::file_name().unwrap_or(&raw) with tainted fallback MUST still fire Path Traversal; hits = {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(g, h)| *g == fid("shell_stdin_pipe_vuln") && h.rule_id == 2),
+            "Command::new(\"bash\").arg(\"-s\") + stdin.write_all(tainted) MUST fire CMDi; hits = {hits:?}"
+        );
+        assert!(
+            !hits
+                .iter()
+                .any(|(g, h)| *g == fid("direct_execve_echo_safe") && h.rule_id == 2),
+            "Command::new(\"echo\").arg(&raw) MUST stay safe; hits = {hits:?}"
+        );
+        assert!(
+            hits.iter().any(|(g, h)| {
+                *g == fid("for_block_continuation_and_write_macro") && h.rule_id == 2
+            }),
+            "serde_json turbofish + for block_continuation + write!(&mut data) + libc::system MUST fire CMDi; hits = {hits:?}"
+        );
+
+        // 2. Nearest-ancestor Rust `crate::mod::fn` resolution across sibling crates in a workspace
+        let app_a_helpers = r#"
+pub fn read_item() -> String {
+    std::env::var("APP_A_ITEM").unwrap_or_default()
+}
+"#;
+        let app_b_helpers = r#"
+pub fn read_item() -> String {
+    "constant_safe_value".to_string()
+}
+"#;
+        let app_a_route = r#"
+pub async fn handler_a() {
+    let v = crate::helpers::read_item();
+    let _ = diesel::sql_query(format!("SELECT * FROM t WHERE k = '{}'", v));
+}
+"#;
+        let app_b_route = r#"
+pub async fn handler_b() {
+    let v = crate::helpers::read_item();
+    let _ = diesel::sql_query(format!("SELECT * FROM t WHERE k = '{}'", v));
+}
+"#;
+        let mut mono_files = vec![
+            parse_and_lower(0, "app_a/helpers.rs", "rust", app_a_helpers),
+            parse_and_lower(1, "app_b/helpers.rs", "rust", app_b_helpers),
+            parse_and_lower(2, "app_a/routes/a.rs", "rust", app_a_route),
+            parse_and_lower(3, "app_b/routes/b.rs", "rust", app_b_route),
+        ];
+        let (_, mono_hits) = solve_linked_workspace(&mut mono_files);
+        let fid_a = mono_files[2]
+            .functions
+            .iter()
+            .find(|f| f.name == "handler_a")
+            .unwrap()
+            .func_id;
+        let fid_b = mono_files[3]
+            .functions
+            .iter()
+            .find(|f| f.name == "handler_b")
+            .unwrap()
+            .func_id;
+        assert!(
+            mono_hits.iter().any(|(g, h)| *g == fid_a && h.rule_id == 1),
+            "app_a::handler_a MUST link nearest crate::helpers (tainted) and fire SQLi; hits = {mono_hits:?}"
+        );
+        assert!(
+            !mono_hits.iter().any(|(g, h)| *g == fid_b && h.rule_id == 1),
+            "app_b::handler_b MUST link nearest crate::helpers (clean constant) and NOT collide with app_a; hits = {mono_hits:?}"
+        );
+    }
 }

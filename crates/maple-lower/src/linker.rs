@@ -1207,6 +1207,93 @@ fn resolve_call_site(
         }
     }
 
+    // Layer 2d: Rust direct module-qualified path calls (`crate::mod::fn(...)`, `super::mod::fn(...)`,
+    //           `self::mod::fn(...)`) without an explicit `use` statement!
+    //           Walks up ancestor directories from `caller_dir` (nearest first) so monorepos /
+    //           multi-crate workspaces resolve to the exact enclosing crate's module file.
+    if caller_lang == "rust"
+        && let Some(r) = recv
+        && (r.starts_with("crate::") || r.starts_with("super::") || r.starts_with("self::"))
+    {
+        let (is_crate, is_super, rel_raw) = if let Some(rest) = r.strip_prefix("crate::") {
+            (true, false, rest)
+        } else if let Some(rest) = r.strip_prefix("super::") {
+            (false, true, rest)
+        } else {
+            (false, false, r.strip_prefix("self::").unwrap_or(""))
+        };
+        let rel_slash = rel_raw.replace("::", "/");
+        if !rel_slash.is_empty() {
+            let mut search_dirs: Vec<String> = Vec::new();
+            let norm_dir = caller_dir.replace('\\', "/");
+            let mut cur_dir = norm_dir.trim_end_matches('/').to_string();
+            if is_super {
+                if let Some((parent, _)) = cur_dir.rsplit_once('/') {
+                    search_dirs.push(parent.to_string());
+                } else {
+                    search_dirs.push(String::new());
+                }
+            } else if is_crate {
+                for _ in 0..8 {
+                    search_dirs.push(cur_dir.clone());
+                    if let Some((parent, _)) = cur_dir.rsplit_once('/') {
+                        cur_dir = parent.to_string();
+                    } else if !cur_dir.is_empty() {
+                        cur_dir.clear();
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                search_dirs.push(cur_dir);
+            }
+            for anc in &search_dirs {
+                let cand_key = if anc.is_empty() {
+                    rel_slash.clone()
+                } else {
+                    format!("{anc}/{rel_slash}")
+                };
+                if let Some(tfs) = index
+                    .exact_module_to_files
+                    .get(&cand_key)
+                    .or_else(|| index.module_to_files.get(&cand_key))
+                {
+                    for &tf in tfs {
+                        if let Some(cands) = index.by_file_name.get(&(tf, method.to_string()))
+                            && let Some(gid) = pick_preferred_candidate(index, cands, true)
+                        {
+                            let exact = index.func_class_names[gid as usize].is_none();
+                            accept_or_defer!(gid, exact);
+                        }
+                    }
+                }
+                // Also handle `crate::mod_a::Type::method(...)` where final segment is a type name
+                if let Some((mod_part, type_part)) = rel_slash.rsplit_once('/') {
+                    let mod_key = if anc.is_empty() {
+                        mod_part.to_string()
+                    } else {
+                        format!("{anc}/{mod_part}")
+                    };
+                    if let Some(tfs) = index
+                        .exact_module_to_files
+                        .get(&mod_key)
+                        .or_else(|| index.module_to_files.get(&mod_key))
+                    {
+                        for &tf in tfs {
+                            if let Some(&gid) = index.by_file_class_method.get(&(
+                                tf,
+                                type_part.to_string(),
+                                method.to_string(),
+                            )) {
+                                accept_or_defer!(gid, true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Layer 3: Same-package / same-directory symbol match (same language family)
     // -------------------------------------------------------------------------

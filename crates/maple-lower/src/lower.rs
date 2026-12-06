@@ -1224,6 +1224,28 @@ struct FnBuilder<'s> {
     var_validator_field_charsets: HashMap<u16, Vec<(String, MapleCharSet128)>>,
     /// True inside a Ruby route handler that declared `content_type :html`.
     ruby_html_content_type: bool,
+    /// Rust `Command::new(<shell>)` builder/child process vars (e.g. `sh`/`bash`/`cmd`/`powershell`).
+    rust_shell_child_vars: HashSet<u16>,
+    /// Rust `child.stdin` / `child.stdin.take()` handles belonging to a shell interpreter process.
+    rust_shell_stdin_vars: HashSet<u16>,
+    /// Rust `HttpResponse` builder vars configured with an HTML `content_type("text/html...")`.
+    rust_html_response_vars: HashSet<u16>,
+    /// Rust `minijinja::Environment` vars -> template names proven HTML auto-escaped (no `|safe`).
+    rust_autoescaped_templates: HashMap<u16, HashSet<String>>,
+    /// Rust `minijinja::Environment` vars whose auto-escape callback was overridden (`set_auto_escape_callback`).
+    rust_autoescape_disabled_envs: HashSet<u16>,
+    /// Rust template handles returned by `env.get_template(safe_name)` proven HTML auto-escaped.
+    rust_autoescaped_template_vars: HashSet<u16>,
+    /// Body-proven local Rust validator functions (`fn check(v: &str) -> Result<_, _>` whose body
+    /// returns `Ok(...)` ONLY when an anchored regex `RE.is_match(v)` holds) -> proven charset.
+    rust_validator_fn_charsets: HashMap<String, MapleCharSet128>,
+    /// Rust `#[derive(...Validate...)]` struct fields `(StructName, field_name)` decorated with
+    /// `#[validate(custom(function = "fn_name"))]` where `fn_name` is body-proven in
+    /// `rust_validator_fn_charsets` -> proven charset.
+    rust_validate_struct_fields: HashMap<(String, String), MapleCharSet128>,
+    /// Tracks struct literal field bindings (`StructName { field: expr }`) -> `(StructName, [(field, val_var)])`
+    /// so body-driven `.validate().is_err()` / `.validate().is_ok()` guards narrow exact field vars!
+    rust_struct_lit_bindings: HashMap<u16, (String, Vec<(String, u16)>)>,
     /// Constant-value allowlist maps/dicts/arrays whose every entry is a clean constant literal.
     const_value_maps: HashSet<u16>,
     /// Proven numeric scalar variables (PHP `(int)`/`(float)` casts, numeric literals, arithmetic).
@@ -1411,6 +1433,15 @@ impl<'s> FnBuilder<'s> {
             safe_deser_filter_vars: HashSet::new(),
             var_validator_field_charsets: HashMap::new(),
             ruby_html_content_type: false,
+            rust_shell_child_vars: HashSet::new(),
+            rust_shell_stdin_vars: HashSet::new(),
+            rust_html_response_vars: HashSet::new(),
+            rust_autoescaped_templates: HashMap::new(),
+            rust_autoescape_disabled_envs: HashSet::new(),
+            rust_autoescaped_template_vars: HashSet::new(),
+            rust_validator_fn_charsets: HashMap::new(),
+            rust_validate_struct_fields: HashMap::new(),
+            rust_struct_lit_bindings: HashMap::new(),
             const_value_maps: HashSet::new(),
             var_numeric_scalar: HashSet::new(),
             var_resolved_type: HashMap::new(),
@@ -2121,6 +2152,31 @@ impl<'s> FnBuilder<'s> {
             self.var_validator_field_charsets.insert(dst, vf);
         } else {
             self.var_validator_field_charsets.remove(&dst);
+        }
+        if self.rust_shell_child_vars.contains(&src) {
+            self.rust_shell_child_vars.insert(dst);
+        } else {
+            self.rust_shell_child_vars.remove(&dst);
+        }
+        if self.rust_shell_stdin_vars.contains(&src) {
+            self.rust_shell_stdin_vars.insert(dst);
+        } else {
+            self.rust_shell_stdin_vars.remove(&dst);
+        }
+        if self.rust_html_response_vars.contains(&src) {
+            self.rust_html_response_vars.insert(dst);
+        } else {
+            self.rust_html_response_vars.remove(&dst);
+        }
+        if self.rust_autoescaped_template_vars.contains(&src) {
+            self.rust_autoescaped_template_vars.insert(dst);
+        } else {
+            self.rust_autoescaped_template_vars.remove(&dst);
+        }
+        if let Some(sb) = self.rust_struct_lit_bindings.get(&src).cloned() {
+            self.rust_struct_lit_bindings.insert(dst, sb);
+        } else {
+            self.rust_struct_lit_bindings.remove(&dst);
         }
         if self.const_value_maps.contains(&src) {
             self.const_value_maps.insert(dst);
@@ -4350,23 +4406,88 @@ fn extract_pattern_kwarg(text: &str) -> Option<String> {
     None
 }
 
+/// Flattens a Rust `block` (`"{" statements block_tail "}"`) into `(leading_stmts, trailing_expr)`
+/// in exact source order, properly preserving all `block_continuation` and `bare_match_continuation`
+/// items following `if`/`for`/`while`/`loop`/`match`/`unsafe`/`const`/`try`/`gen` expressions.
+fn flatten_rust_block_items<'t, 'g>(
+    body: NodeRef<'t, 'g>,
+) -> (Vec<NodeRef<'t, 'g>>, Option<NodeRef<'t, 'g>>) {
+    let mut items: Vec<NodeRef<'t, 'g>> = Vec::new();
+    let mut stack: Vec<NodeRef<'t, 'g>> = Vec::new();
+    let body_kids: Vec<_> = body
+        .children()
+        .filter(|c| !matches!(node_text(*c).trim(), "{" | "}" | ""))
+        .collect();
+    for ch in body_kids.into_iter().rev() {
+        stack.push(ch);
+    }
+    while let Some(cur) = stack.pop() {
+        let ck = cur.kind();
+        let ct = node_text(cur).trim();
+        if ct.is_empty() || matches!(ct, "{" | "}" | ";") {
+            continue;
+        }
+        if matches!(
+            ck,
+            "statements" | "block_tail" | "block_continuation" | "bare_match_continuation"
+        ) {
+            let kids: Vec<_> = cur
+                .children()
+                .filter(|c| !node_text(*c).trim().is_empty())
+                .collect();
+            for ch in kids.into_iter().rev() {
+                stack.push(ch);
+            }
+            continue;
+        }
+        if ck == "statement_attributes" {
+            continue;
+        }
+        items.push(cur);
+    }
+
+    let trailing = if let Some(&last) = items.last() {
+        let lk = last.kind();
+        let is_non_value_stmt = matches!(
+            lk,
+            "statement"
+                | "nonempty_statement"
+                | "empty_statement"
+                | "let_statement"
+                | "use_item"
+                | "struct_item"
+                | "enum_item"
+                | "trait_item"
+                | "impl_item"
+                | "static_item"
+                | "const_item"
+                | "type_item"
+                | "alias_item"
+                | "module_item"
+                | "extern_crate_item"
+                | "extern_block_item"
+                | "block_function_item"
+                | "function_item"
+                | "macro_rules_definition"
+                | "attributed_stmt"
+                | "attributed_statement"
+        ) || node_text(last).trim_end().ends_with(';');
+        if is_non_value_stmt { None } else { items.pop() }
+    } else {
+        None
+    };
+
+    (items, trailing)
+}
+
 /// Lowers a Rust function body block, emitting an implicit `OP_RETURN` for a trailing
 /// expression (`block_tail` or final semicolon-less expression) if the block did not
 /// already terminate with `return`.
 fn lower_rust_fn_body(fb: &mut FnBuilder<'_>, body: NodeRef<'_, '_>, depth: u32) {
-    let mut tail_node = None;
-    for child in body.children() {
+    let (leading_stmts, tail_node) = flatten_rust_block_items(body);
+    for child in leading_stmts {
         if fb.is_cur_terminated() {
             break;
-        }
-        let ck = child.kind();
-        let ct = node_text(child).trim();
-        if matches!(ct, "{" | "}" | "") {
-            continue;
-        }
-        if ck == "block_tail" {
-            tail_node = Some(child);
-            continue;
         }
         lower_stmt(fb, child, depth + 1);
     }
@@ -4374,13 +4495,20 @@ fn lower_rust_fn_body(fb: &mut FnBuilder<'_>, body: NodeRef<'_, '_>, depth: u32)
         && let Some(tail) = tail_node
     {
         let inner_tail = unwrap_transparent_expr(tail);
-        if is_if_node(inner_tail)
-            || is_switch_node(inner_tail)
+        if is_return_node(inner_tail)
+            || is_terminating_jump_node(inner_tail)
             || is_loop_node(inner_tail)
-            || is_return_node(inner_tail)
-            || is_block_container(inner_tail.kind())
         {
             lower_stmt(fb, inner_tail, depth + 1);
+        } else if is_if_node(inner_tail)
+            || is_switch_node(inner_tail)
+            || is_block_container(inner_tail.kind())
+        {
+            if let Some(rv) = lower_rust_block_value(fb, inner_tail, depth + 1)
+                && !fb.is_cur_terminated()
+            {
+                emit_return_inst(fb, rv, node_span(tail));
+            }
         } else {
             let span = node_span(tail);
             record_factory_return_from_expr(fb, tail);
@@ -4625,7 +4753,32 @@ fn extract_function_parts<'t, 'g>(
                 let mut stack = vec![pnode];
                 while let Some(cur) = stack.pop() {
                     if matches!(cur.kind(), "parameter" | "self_parameter" | "param") {
-                        let pt = node_text(cur).trim().to_string();
+                        // Extract the exact Rust type annotation (`type` child of `parameter`)
+                        // rather than the full `name: Type` text, so `headers: HeaderMap` yields
+                        // type `"HeaderMap"` and `body: Bytes` yields type `"Bytes"`.
+                        let pt = child_of_kind(cur, "type")
+                            .map(|t| node_text(t).trim().to_string())
+                            .unwrap_or_else(|| {
+                                let raw = node_text(cur).trim();
+                                // Fallback: split at first single `:` (not `::`)
+                                let bytes = raw.as_bytes();
+                                let mut i = 0usize;
+                                while i < bytes.len() {
+                                    if bytes[i] == b':' {
+                                        if i + 1 < bytes.len() && bytes[i + 1] == b':' {
+                                            i += 2;
+                                            continue;
+                                        }
+                                        let rhs = raw[i + 1..].trim();
+                                        if !rhs.is_empty() {
+                                            return rhs.to_string();
+                                        }
+                                        break;
+                                    }
+                                    i += 1;
+                                }
+                                raw.to_string()
+                            });
                         // Handle destructuring extractor params like `Form(form): Form<Login>`,
                         // `Query(q): Query<Params>`, `Path(p): Path<String>`, `Json(body): Json<T>`:
                         // extract the inner bound variable name (`form`, `q`, `p`, `body`), NOT the
@@ -5188,8 +5341,32 @@ fn lower_stmt(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
     // Nested functions / decorated nested functions (e.g. Flask `@app.route` inside `create_app`):
     // lower into their own `LoweredFunction` so their `return` NEVER terminates the enclosing function!
     if is_function_node(fb.language, node) {
+        if fb.language == "rust"
+            && let Some((vfn_name, vcs)) = prove_rust_regex_validator_fn(node)
+        {
+            fb.rust_validator_fn_charsets.insert(vfn_name, vcs);
+        }
         lower_nested_function(fb, node, &[]);
         return;
+    }
+    // Rust local `#[derive(...Validate...)] struct S { #[validate(custom(function = "f"))] field: ... }`:
+    // bind `(S, field) -> proven_cs` STRICTLY when `f` was body-proven in `rust_validator_fn_charsets`!
+    if fb.language == "rust"
+        && matches!(
+            kind,
+            "attributed_stmt" | "attributed_statement" | "struct_item"
+        )
+    {
+        let stxt = node_text(node);
+        if stxt.contains("validate(")
+            && let Some(sitem) = if kind == "struct_item" {
+                Some(node)
+            } else {
+                find_first(node, |n| n.kind() == "struct_item")
+            }
+        {
+            record_rust_validate_struct_fields(fb, sitem);
+        }
     }
     if kind == "decorated_definition" {
         let decs = extract_decorators_from_wrapper(node);
@@ -5199,9 +5376,9 @@ fn lower_stmt(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
         }
     }
 
-    // Nested classes inside method bodies (e.g. Java local `class Test { ... }`):
+    // Nested classes / Rust local `impl` blocks inside method bodies:
     // lower their methods as nested functions with `class_name = Some(local_cname)`.
-    if matches!(kind, "class_declaration" | "class_definition")
+    if matches!(kind, "class_declaration" | "class_definition" | "impl_item")
         && let Some(local_cname) = extract_type_name(fb.language, node)
     {
         let prev_class = fb.class_name.replace(local_cname);
@@ -5214,6 +5391,54 @@ fn lower_stmt(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
             push_children_rev(&mut stack, cur);
         }
         fb.class_name = prev_class;
+        return;
+    }
+
+    // Rust local `static` / `const` items inside function bodies (e.g.
+    // `static _RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new("...").unwrap());`
+    // or `const BASE: &str = "/var/app";`): bind the declared identifier to its initializer!
+    if fb.language == "rust" && matches!(kind, "static_item" | "const_item") {
+        let kids: Vec<_> = node
+            .children()
+            .filter(|c| !node_text(*c).trim().is_empty())
+            .collect();
+        if let Some(eq_pos) = kids.iter().position(|c| node_text(*c).trim() == "=")
+            && let Some(&rhs_node) = kids.get(eq_pos + 1)
+            && let Some(name_node) = kids[..eq_pos]
+                .iter()
+                .copied()
+                .find(|c| c.kind() == "ident_name" || is_ident_kind(c.kind()))
+        {
+            let name = node_text(name_node).trim().to_string();
+            if !name.is_empty() && name != "_" {
+                let span = node_span(node);
+                let rhs_v = lower_expr(fb, rhs_node, depth + 1);
+                let dst = fb.get_or_alloc_var(&name);
+                fb.emit(
+                    MapleInst {
+                        op: OP_COPY,
+                        aux: 0,
+                        dst,
+                        src1: rhs_v,
+                        src2: 0,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_copy_metadata(dst, rhs_v);
+                // Extract anchored regex pattern inside `LazyLock::new(|| Regex::new(pat)...)` /
+                // `Lazy::new(|| Regex::new(pat)...)` / `Regex::new(pat)` initializers!
+                let rhs_txt = node_text(rhs_node);
+                if (rhs_txt.contains("Regex::new") || rhs_txt.contains("RegexBuilder::new"))
+                    && let Some(pat_str) = extract_rust_regex_new_pattern(rhs_node)
+                    && let Some(cs) = charset::compile_anchored_regex_charset_for_lang(
+                        &pat_str, "rust", true, true,
+                    )
+                {
+                    fb.var_regex_charset.insert(dst, cs);
+                }
+            }
+        }
         return;
     }
 
@@ -5262,6 +5487,7 @@ fn lower_stmt(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
                     receiver_node: None,
                     callee_expr_node: None,
                     macro_arg_slices: Vec::new(),
+                    turbofish_type: None,
                 },
                 node_span(node),
                 depth + 1,
@@ -5718,6 +5944,7 @@ fn is_terminating_jump_node(node: NodeRef<'_, '_>) -> bool {
             | "continue_statement"
             | "break_expression"
             | "continue_expression"
+            | "block_tail_break_expression"
     ) {
         return true;
     }
@@ -6259,11 +6486,19 @@ fn extract_rust_pattern_idents(pat: NodeRef<'_, '_>) -> Vec<String> {
     while let Some(cur) = stack.pop() {
         let ck = cur.kind();
         if ck == "tuple_struct_pattern" {
-            // Only recurse into the inner `tuple_pattern_tail` / `pattern_list`, skipping the variant path
+            // Recurse into all children EXCEPT the leading variant `path` (handles nested
+            // `Some(Ok(mut _field))`, `Ok(Some(_field))`, `Ok((_conn, mut _ldap))`, etc.).
+            let mut skipped_path = false;
+            let mut kids = Vec::new();
             for ch in cur.children() {
-                if matches!(ch.kind(), "tuple_pattern_tail" | "pattern_list" | "pattern") {
-                    stack.push(ch);
+                if !skipped_path && ch.kind() == "path" {
+                    skipped_path = true;
+                    continue;
                 }
+                kids.push(ch);
+            }
+            for ch in kids.into_iter().rev() {
+                stack.push(ch);
             }
             continue;
         }
@@ -9931,6 +10166,7 @@ fn lower_assignment_or_decl(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth
                                 receiver_node: None,
                                 callee_expr_node: None,
                                 macro_arg_slices: Vec::new(),
+                                turbofish_type: None,
                             },
                             span,
                             depth + 1,
@@ -11597,7 +11833,16 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
     }
 
     // 4. Inline Arrow Function / Java / Python / Rust / Go / PHP Closure Expression
-    if fb.language == "rust" && matches!(kind, "unsafe_block_expression" | "block_expression") {
+    if fb.language == "rust"
+        && matches!(
+            kind,
+            "unsafe_block_expression"
+                | "block_expression"
+                | "async_block_expression"
+                | "block"
+                | "block_initializer"
+        )
+    {
         let target = node
             .children()
             .find(|c| is_block_container(c.kind()))
@@ -11616,7 +11861,7 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
             | "func_literal"
             | "anonymous_function"
     ) {
-        let (lambda_name, _captured_vars) = lower_inline_lambda(fb, node, false);
+        let (lambda_name, _captured_vars) = lower_inline_lambda(fb, node, false, false);
         let tmp = fb.emit_unknown_clean(span);
         fb.tmp_lambda_fn.insert(tmp, lambda_name);
         return tmp;
@@ -11839,6 +12084,105 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
         return res;
     }
 
+    // 9a. Rust struct construction literal (`FormData { payload: x, .. }`):
+    //     allocate fresh object tmp, store each field key via `OP_STORE_KEY` + `OP_MERGE`,
+    //     and record the struct type name so both `FormData { payload: x }.payload` and
+    //     `let f = FormData { payload: x }; f.payload` propagate field taint cleanly!
+    if fb.language == "rust" && kind == "struct_expression" {
+        let obj_var = fb.emit_unknown_clean(span);
+        let mut struct_leaf = String::new();
+        if let Some(path_n) = child_of_kind(node, "path") {
+            let ty_name = node_text(path_n).trim();
+            if !ty_name.is_empty() {
+                let leaf = ty_name.rsplit("::").next().unwrap_or(ty_name).trim();
+                struct_leaf = leaf.to_string();
+                fb.var_resolved_type.insert(obj_var, struct_leaf.clone());
+            }
+        }
+        let mut field_bindings: Vec<(String, u16)> = Vec::new();
+        let mut fstack = vec![node];
+        while let Some(cur) = fstack.pop() {
+            if cur.kind() == "struct_expression_field" {
+                let fkids: Vec<_> = cur
+                    .children()
+                    .filter(|c| !node_text(*c).trim().is_empty())
+                    .collect();
+                if let Some(colon_pos) = fkids.iter().position(|c| node_text(*c).trim() == ":") {
+                    if let Some(&fname_n) = fkids.first()
+                        && let Some(&fval_n) = fkids.get(colon_pos + 1)
+                    {
+                        let fname = node_text(fname_n).trim();
+                        let fv = lower_expr(fb, fval_n, depth + 1);
+                        let raw_field_var = resolve_guarded_target(fb, fval_n)
+                            .map(|(v, _, _)| v)
+                            .unwrap_or(fv);
+                        field_bindings.push((fname.to_string(), raw_field_var));
+                        fb.emit(
+                            MapleInst {
+                                op: OP_STORE_KEY,
+                                aux: 1,
+                                dst: obj_var,
+                                src1: 0,
+                                src2: fv,
+                                imm: fnv1a_56(fname.as_bytes()),
+                            },
+                            span,
+                        );
+                        fb.emit(
+                            MapleInst {
+                                op: OP_MERGE,
+                                aux: 0,
+                                dst: obj_var,
+                                src1: obj_var,
+                                src2: fv,
+                                imm: 0,
+                            },
+                            span,
+                        );
+                        fb.emit_merge_metadata(obj_var, obj_var, fv);
+                    }
+                } else if let Some(&shorthand_n) = fkids.first() {
+                    // Shorthand field init: `FormData { payload }` -> key `"payload"` from var `payload`
+                    let fname = node_text(shorthand_n).trim();
+                    if is_simple_ident(fname) {
+                        let fv = fb.get_or_alloc_var(fname);
+                        field_bindings.push((fname.to_string(), fv));
+                        fb.emit(
+                            MapleInst {
+                                op: OP_STORE_KEY,
+                                aux: 1,
+                                dst: obj_var,
+                                src1: 0,
+                                src2: fv,
+                                imm: fnv1a_56(fname.as_bytes()),
+                            },
+                            span,
+                        );
+                        fb.emit(
+                            MapleInst {
+                                op: OP_MERGE,
+                                aux: 0,
+                                dst: obj_var,
+                                src1: obj_var,
+                                src2: fv,
+                                imm: 0,
+                            },
+                            span,
+                        );
+                        fb.emit_merge_metadata(obj_var, obj_var, fv);
+                    }
+                }
+                continue;
+            }
+            push_children_rev(&mut fstack, cur);
+        }
+        if !struct_leaf.is_empty() && !field_bindings.is_empty() {
+            fb.rust_struct_lit_bindings
+                .insert(obj_var, (struct_leaf, field_bindings));
+        }
+        return obj_var;
+    }
+
     // 9. Dictionary / Object / Go Map / PHP Associative Array literal (`{"a": x}`, `['a' => 'safe']`, `map[string]bool{...}`)
     if matches!(
         kind,
@@ -11911,6 +12255,62 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
             );
         }
         return v;
+    }
+
+    // 11b. Rust compound postfix field / tuple-index access (`FormData { payload: x }.payload`,
+    //      `wrapper.0`, `get_pair().0`): lower the receiver expression first and emit `OP_LOAD_KEY`!
+    if fb.language == "rust"
+        && matches!(
+            kind,
+            "postfix_expression" | "statement_postfix_expression" | "condition_postfix_expression"
+        )
+    {
+        let pkids: Vec<_> = node
+            .children()
+            .filter(|c| !node_text(*c).trim().is_empty())
+            .collect();
+        if pkids.len() == 3 && node_text(pkids[1]).trim() == "." {
+            let field_txt = node_text(pkids[2]).trim();
+            if !field_txt.is_empty() && field_txt != "await" {
+                let obj_var = lower_expr(fb, pkids[0], depth + 1);
+                if let Ok(tidx) = field_txt.parse::<usize>()
+                    && let Some(items) = fb.var_list_items.get(&obj_var)
+                    && let Some(&elem_v) = items.get(tidx)
+                {
+                    let dst = fb.alloc_tmp();
+                    fb.emit(
+                        MapleInst {
+                            op: OP_COPY,
+                            aux: 0,
+                            dst,
+                            src1: elem_v,
+                            src2: 0,
+                            imm: 0,
+                        },
+                        span,
+                    );
+                    fb.emit_copy_metadata(dst, elem_v);
+                    return dst;
+                }
+                let dst = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_LOAD_KEY,
+                        aux: 1,
+                        dst,
+                        src1: obj_var,
+                        src2: 0,
+                        imm: fnv1a_56(field_txt.as_bytes()),
+                    },
+                    span,
+                );
+                // Preserve shell-stdin provenance when accessing `child.stdin`!
+                if field_txt == "stdin" && fb.rust_shell_child_vars.contains(&obj_var) {
+                    fb.rust_shell_stdin_vars.insert(dst);
+                }
+                return dst;
+            }
+        }
     }
 
     // 12. Field / Member read (`obj.field`, `p->field`, `self.field`, `this.field`, `u.netloc`, `u.hostname`)
@@ -12303,26 +12703,17 @@ fn lower_rust_block_value(
         return Some(lower_expr(fb, node, depth + 1));
     }
 
-    let mut tail_node = None;
-    for child in node.children() {
+    let (leading_stmts, tail_node) = flatten_rust_block_items(node);
+    for child in leading_stmts {
         if fb.is_cur_terminated() {
             break;
-        }
-        let ck = child.kind();
-        let ct = node_text(child).trim();
-        if matches!(ct, "{" | "}" | "") {
-            continue;
-        }
-        if ck == "block_tail" {
-            tail_node = Some(child);
-            continue;
         }
         lower_stmt(fb, child, depth + 1);
     }
     if fb.is_cur_terminated() {
         return None;
     }
-    tail_node.map(|t| lower_expr(fb, t, depth + 1))
+    tail_node.and_then(|t| lower_rust_block_value(fb, t, depth + 1))
 }
 
 /// Lowers a Rust value-returning `if cond { a } else { b }` expression branch-sensitively,
@@ -14147,6 +14538,7 @@ fn lower_inline_lambda(
     parent_fb: &mut FnBuilder<'_>,
     node: NodeRef<'_, '_>,
     is_route_handler: bool,
+    param0_autoescaped_template: bool,
 ) -> (String, Vec<u16>) {
     let idx = parent_fb.nested_functions.len();
     let lambda_name = format!("__lambda_{}_{idx}", parent_fb.name);
@@ -14354,6 +14746,9 @@ fn lower_inline_lambda(
     child_fb.module_allowlists = parent_fb.collect_named_allowlists();
     child_fb.module_regexes = parent_fb.collect_named_regexes();
     child_fb.seed_params(&params, is_route_handler);
+    if param0_autoescaped_template && let Some(&p0) = child_fb.param_vars.first() {
+        child_fb.rust_autoescaped_template_vars.insert(p0);
+    }
     if !is_entry && !captured_names.is_empty() {
         seed_lifted_captures(&mut child_fb, params.len(), &captured_names, span);
         parent_fb.lifted_lambdas.insert(
@@ -14375,10 +14770,18 @@ fn lower_inline_lambda(
         {
             first
         } else {
-            body
+            unwrap_transparent_expr(body)
         };
         if is_block_container(inner.kind()) {
-            lower_stmt(&mut child_fb, inner, 0);
+            if parent_fb.language == "rust" {
+                let target_blk = inner
+                    .children()
+                    .find(|c| c.kind() == "block")
+                    .unwrap_or(inner);
+                lower_rust_fn_body(&mut child_fb, target_blk, 0);
+            } else {
+                lower_stmt(&mut child_fb, inner, 0);
+            }
         } else {
             // Expression-bodied lambda `(s) -> s.trim()` or `x => db.query(x)` or `lambda: raw`
             let rv = lower_expr(&mut child_fb, inner, 0);
@@ -14409,6 +14812,7 @@ fn lower_call_expr(
         receiver_node,
         callee_expr_node,
         macro_arg_slices,
+        turbofish_type,
     } = parts;
     let (mut receiver_opt, mut method_name) = split_callee(&callee_raw);
 
@@ -14572,7 +14976,21 @@ fn lower_call_expr(
                     | "func_literal"
                     | "anonymous_function"
             ) {
-                let (lname, _caps) = lower_inline_lambda(fb, unwrapped, is_route_reg);
+                let pass_autoescaped_template = fb.language == "rust"
+                    && matches!(
+                        method_name.as_str(),
+                        "and_then" | "map" | "flat_map" | "filter_map"
+                    )
+                    && (recv_expr_var
+                        .is_some_and(|rv| fb.rust_autoescaped_template_vars.contains(&rv))
+                        || receiver_opt.as_deref().is_some_and(|r| {
+                            let norm = normalize_var_name(fb.language, r);
+                            fb.var_ids
+                                .get(&norm)
+                                .is_some_and(|v| fb.rust_autoescaped_template_vars.contains(v))
+                        }));
+                let (lname, _caps) =
+                    lower_inline_lambda(fb, unwrapped, is_route_reg, pass_autoescaped_template);
                 let tmp = fb.emit_unknown_clean(node_span(arg_node));
                 fb.tmp_lambda_fn.insert(tmp, lname);
                 arg_texts.push(node_text(arg_node).trim().to_string());
@@ -16778,6 +17196,741 @@ fn lower_call_expr(
         }
     }
 
+    // 3d. Rust First-Principles Compiler, Stdlib & Combinator Theorems:
+    if fb.language == "rust" {
+        // (i) `matches!(expr, pat)` macro ALWAYS evaluates to a Rust `bool` (clean scalar).
+        if matches!(
+            callee_lower.as_str(),
+            "matches!" | "std::matches!" | "core::matches!"
+        ) {
+            return fb.emit_unknown_clean(span);
+        }
+
+        // (ii) `write!(&mut dst, fmt, args...)` / `writeln!(&mut dst, fmt, args...)`:
+        //      per Rust `core::write!` / `std::fmt::Write` / `std::io::Write`, formats `args[1..]`
+        //      and mutates arg 0 (`dst`). If `dst` is a tracked shell-interpreter stdin handle,
+        //      emit a CMDi sink (`rule_id = 2`); otherwise merge formatted args into `dst`.
+        if matches!(
+            callee_lower.as_str(),
+            "write!"
+                | "writeln!"
+                | "std::write!"
+                | "std::writeln!"
+                | "core::write!"
+                | "core::writeln!"
+        ) && arg_vars.len() >= 2
+        {
+            let mut merged_payload = arg_vars[1];
+            for &av in &arg_vars[2..] {
+                let tmp = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_MERGE,
+                        aux: MERGE_STR_CONCAT,
+                        dst: tmp,
+                        src1: merged_payload,
+                        src2: av,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_merge_metadata(tmp, merged_payload, av);
+                merged_payload = tmp;
+            }
+            let target_var = macro_arg_slices
+                .first()
+                .and_then(|sl| {
+                    sl.iter()
+                        .rev()
+                        .map(|n| node_text(*n).trim())
+                        .find(|t| !t.is_empty() && !matches!(*t, "&" | "mut" | "ref" | "*"))
+                        .filter(|t| is_simple_ident(t))
+                        .map(|t| fb.get_or_alloc_var(t))
+                })
+                .or_else(|| {
+                    arg_texts
+                        .first()
+                        .and_then(|t| extract_out_param_var(t))
+                        .map(|n| fb.get_or_alloc_var(&n))
+                })
+                .unwrap_or(arg_vars[0]);
+            if fb.rust_shell_stdin_vars.contains(&target_var)
+                || fb.rust_shell_stdin_vars.contains(&arg_vars[0])
+            {
+                fb.emit(
+                    MapleInst {
+                        op: OP_SINK,
+                        aux: 0,
+                        dst: 2,
+                        src1: merged_payload,
+                        src2: 0,
+                        imm: HAZ_CMDI,
+                    },
+                    span,
+                );
+            } else {
+                fb.emit(
+                    MapleInst {
+                        op: OP_MERGE,
+                        aux: MERGE_STR_CONCAT,
+                        dst: target_var,
+                        src1: target_var,
+                        src2: merged_payload,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_merge_metadata(target_var, target_var, merged_payload);
+            }
+            return target_var;
+        }
+
+        // (iii) Numeric / boolean `.parse::<T>()` stdlib contract:
+        //       `str::parse::<i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|f32|f64|bool>()`
+        //       yields `Result<NumericOrBool, ParseErr>`. Clear `ALL_INJECTION_HAZ` + narrow charset
+        //       on the parsed value ONLY — downstream `.unwrap_or(fallback)` / `.unwrap_or_else(|_| orig)`
+        //       soundly merges `rv ⊔ fallback` so tainted fallbacks STILL FIRE!
+        if method_lower == "parse"
+            && arg_vars.is_empty()
+            && let Some(rv) = resolved_recv_var
+            && let Some(ref tf) = turbofish_type
+        {
+            let tf_clean: String = tf.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            let numeric_cs = match tf_clean.as_str() {
+                "i8" | "i16" | "i32" | "i64" | "i128" | "isize" => {
+                    Some(MapleCharSet128::digits().union(MapleCharSet128::from_bytes(b"-+")))
+                }
+                "u8" | "u16" | "u32" | "u64" | "u128" | "usize" => Some(MapleCharSet128::digits()),
+                "f32" | "f64" => {
+                    Some(MapleCharSet128::digits().union(MapleCharSet128::from_bytes(b"-+.eE")))
+                }
+                "bool" => Some(MapleCharSet128::alpha()),
+                _ => None,
+            };
+            if let Some(cs) = numeric_cs {
+                let san = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_SANITIZE,
+                        aux: 0,
+                        dst: san,
+                        src1: rv,
+                        src2: 0,
+                        imm: ALL_INJECTION_HAZ,
+                    },
+                    span,
+                );
+                if let Some(&p) = fb.var_param_origin.get(&rv) {
+                    fb.var_param_origin.insert(san, p);
+                }
+                let prev = fb.var_sanitize_mask.get(&rv).copied().unwrap_or(0);
+                fb.var_sanitize_mask.insert(san, prev | ALL_INJECTION_HAZ);
+                let mask_idx = fb.intern_charset_mask(cs);
+                let narrowed = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_CHARSET_INTERSECT,
+                        aux: 0,
+                        dst: narrowed,
+                        src1: san,
+                        src2: 0,
+                        imm: mask_idx,
+                    },
+                    span,
+                );
+                fb.emit_copy_metadata(narrowed, san);
+                return narrowed;
+            }
+        }
+
+        // (iv) `std::path::Path::file_name(&self) -> Option<&OsStr>`:
+        //      per Rust stdlib, returns the final normal component (never `..`, `.`, `/`, or `\`).
+        //      Clears `HAZ_PATH` ONLY — NEVER clears SQLi, XSS, CMDi, LDAPi, XPathi, or SSRF!
+        //      SOUNDNESS (Law 3): NEVER match receiver variable-name substrings (e.g. `upload_path`,
+        //      which can be an `axum::extract::multipart::Field` whose `.file_name()` is the
+        //      untrusted HTTP `filename="../../etc/passwd"` header!). Require `rv` to be proven in
+        //      `fb.path_vars` OR have an exact Rust stdlib `Path` / `PathBuf` type!
+        if method_lower == "file_name"
+            && arg_vars.is_empty()
+            && let Some(rv) = resolved_recv_var
+            && (fb.path_vars.contains(&rv)
+                || recv_type_opt
+                    .as_deref()
+                    .is_some_and(is_exact_rust_path_type)
+                || fb
+                    .var_resolved_type
+                    .get(&rv)
+                    .is_some_and(|t| is_exact_rust_path_type(t)))
+        {
+            let san = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_SANITIZE,
+                    aux: 0,
+                    dst: san,
+                    src1: rv,
+                    src2: 0,
+                    imm: HAZ_PATH,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(san, rv);
+            let prev = fb.var_sanitize_mask.get(&rv).copied().unwrap_or(0);
+            fb.var_sanitize_mask.insert(san, prev | HAZ_PATH);
+            return san;
+        }
+
+        // (v) `std::path::Path::new(p)` / `PathBuf::from(p)` + `tokio::fs::canonicalize` / `std::fs::canonicalize`:
+        //     preserve exact `path_vars`, `var_const_str`, `trusted_non_root_dir_vars`, `derived_from`,
+        //     and `canonicalized_path_vars` so Rust's component-wise `candidate.starts_with(base)` works!
+        if matches!(
+            callee_lower.as_str(),
+            "path::new" | "std::path::path::new" | "pathbuf::from" | "std::path::pathbuf::from"
+        ) && let Some(&a0) = arg_vars.first()
+        {
+            let dst = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst,
+                    src1: a0,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(dst, a0);
+            fb.path_vars.insert(dst);
+            fb.var_resolved_type.insert(dst, "Path".to_string());
+            fb.record_derived_from(dst, a0);
+            if fb.var_source_mask.get(&a0).copied().unwrap_or(0) == 0
+                && !fb.var_param_origin.contains_key(&a0)
+                && let Some(cs) = arg_const_strs.first().and_then(|o| o.as_deref())
+                && is_non_root_path_bytes(&charset::unescape_literal_bytes(cs))
+            {
+                fb.var_const_str.insert(dst, cs.to_string());
+                fb.trusted_non_root_dir_vars.insert(dst);
+            }
+            return dst;
+        }
+        if matches!(
+            callee_lower.as_str(),
+            "tokio::fs::canonicalize" | "std::fs::canonicalize" | "fs::canonicalize"
+        ) && let Some(&a0) = arg_vars.first()
+        {
+            let dst = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst,
+                    src1: a0,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(dst, a0);
+            fb.canonicalized_path_vars.insert(dst);
+            fb.path_vars.insert(dst);
+            fb.var_resolved_type.insert(dst, "PathBuf".to_string());
+            fb.record_derived_from(dst, a0);
+            return dst;
+        }
+
+        // (vi) `url::Url::parse(&data)` / `reqwest::Url::parse(&data)` + `.host_str()`:
+        //      track `url_derived_vars` / `url_host_vars` and `derived_from` so anchored host regex
+        //      guards on `parsed.host_str()` clear `HAZ_SSRF | HAZ_REDIRECT` cleanly!
+        if matches!(
+            callee_lower.as_str(),
+            "url::parse" | "url::url::parse" | "reqwest::url::parse"
+        ) && let Some(&a0) = arg_vars.first()
+        {
+            let dst = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst,
+                    src1: a0,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(dst, a0);
+            fb.url_derived_vars.insert(dst);
+            fb.record_derived_from(dst, a0);
+            return dst;
+        }
+        if method_lower == "host_str"
+            && arg_vars.is_empty()
+            && let Some(rv) = resolved_recv_var
+        {
+            let dst = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst,
+                    src1: rv,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(dst, rv);
+            fb.url_host_vars.insert(dst);
+            fb.record_derived_from(dst, rv);
+            return dst;
+        }
+
+        // (vii) Rust `minijinja::Environment` auto-escape contract:
+        //       `env.add_template(name, src)` enables HTML auto-escaping for `.html`/`.htm`/`.xml`
+        //       templates UNLESS `set_auto_escape_callback` was called OR `is_jinja_html_template_safe`
+        //       detects `| safe` / `autoescape false` / `<script>` / `<style>` / unquoted attrs /
+        //       dangerous URI or `on*` event-handler attributes!
+        //       Sanitization applies ONLY to the direct `t.render(...)` call result (NEVER over-broadly
+        //       to an entire `.map(...)` / `.and_then(...)` closure return!).
+        if method_lower == "set_auto_escape_callback"
+            && let Some(rv) = resolved_recv_var
+        {
+            fb.rust_autoescaped_templates.remove(&rv);
+            fb.rust_autoescape_disabled_envs.insert(rv);
+            return fb.emit_unknown_clean(span);
+        }
+        if method_lower == "add_template"
+            && let Some(rv) = resolved_recv_var
+            && let Some(Some(tname)) = arg_const_strs.first()
+            && let Some(Some(tsrc)) = arg_const_strs.get(1)
+        {
+            if !fb.rust_autoescape_disabled_envs.contains(&rv)
+                && is_jinja_html_template_safe(tname, tsrc)
+            {
+                fb.rust_autoescaped_templates
+                    .entry(rv)
+                    .or_default()
+                    .insert(tname.clone());
+            } else if let Some(set) = fb.rust_autoescaped_templates.get_mut(&rv) {
+                set.remove(tname);
+            }
+            return fb.emit_unknown_clean(span);
+        }
+        if method_lower == "get_template"
+            && let Some(rv) = resolved_recv_var
+            && let Some(Some(tname)) = arg_const_strs.first()
+        {
+            let dst = fb.emit_unknown_clean(span);
+            if !fb.rust_autoescape_disabled_envs.contains(&rv)
+                && fb
+                    .rust_autoescaped_templates
+                    .get(&rv)
+                    .is_some_and(|set| set.contains(tname))
+            {
+                fb.rust_autoescaped_template_vars.insert(dst);
+            }
+            return dst;
+        }
+        if method_lower == "render"
+            && let Some(rv) = resolved_recv_var
+            && fb.rust_autoescaped_template_vars.contains(&rv)
+        {
+            let mut acc_opt: Option<u16> = None;
+            for &av in &arg_vars {
+                acc_opt = Some(match acc_opt {
+                    None => av,
+                    Some(prev) => {
+                        let tmp = fb.alloc_tmp();
+                        fb.emit(
+                            MapleInst {
+                                op: OP_MERGE,
+                                aux: 0,
+                                dst: tmp,
+                                src1: prev,
+                                src2: av,
+                                imm: 0,
+                            },
+                            span,
+                        );
+                        fb.emit_merge_metadata(tmp, prev, av);
+                        tmp
+                    }
+                });
+            }
+            let input_v = acc_opt.unwrap_or_else(|| fb.emit_unknown_clean(span));
+            let san = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_SANITIZE,
+                    aux: 0,
+                    dst: san,
+                    src1: input_v,
+                    src2: 0,
+                    imm: HAZ_XSS,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(san, input_v);
+            let prev = fb.var_sanitize_mask.get(&input_v).copied().unwrap_or(0);
+            fb.var_sanitize_mask.insert(san, prev | HAZ_XSS);
+            return san;
+        }
+
+        // (viii) Rust `Option`/`Result`/Iterator combinators & fallback soundness:
+        //        - `unwrap_or(fallback)` / `or(fallback)` -> `OP_MERGE(rv, fallback)`!
+        //        - `unwrap_or_else(cb)` / `or_else(cb)` -> invoke `cb` -> `OP_MERGE(rv, cb_ret)`!
+        //        - `and_then(cb)` / `map(cb)` / `flat_map(cb)` / `filter_map(cb)` -> invoke `cb(rv)`!
+        //        - `std::thread::spawn(cb)` -> invoke `cb()` and return its result on `JoinHandle`!
+        if matches!(method_lower.as_str(), "unwrap_or" | "or")
+            && let (Some(rv), Some(&fb_v)) = (resolved_recv_var, arg_vars.first())
+        {
+            let dst = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_MERGE,
+                    aux: 0,
+                    dst,
+                    src1: rv,
+                    src2: fb_v,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_merge_metadata(dst, rv, fb_v);
+            if fb.url_derived_vars.contains(&rv) {
+                fb.url_derived_vars.insert(dst);
+            }
+            if fb.url_host_vars.contains(&rv) {
+                fb.url_host_vars.insert(dst);
+            }
+            if fb.path_vars.contains(&rv) {
+                fb.path_vars.insert(dst);
+            }
+            if fb.canonicalized_path_vars.contains(&rv) {
+                fb.canonicalized_path_vars.insert(dst);
+            }
+            fb.record_derived_from(dst, rv);
+            return dst;
+        }
+        if matches!(method_lower.as_str(), "unwrap_or_else" | "or_else")
+            && let (Some(rv), Some(&a0)) = (resolved_recv_var, arg_vars.first())
+        {
+            let cb_ret = if let Some(lname) = fb.tmp_lambda_fn.get(&a0).cloned().or_else(|| {
+                arg_texts.first().and_then(|t| {
+                    fb.var_lambda_fn
+                        .get(&normalize_var_name(fb.language, t.trim()))
+                        .cloned()
+                })
+            }) {
+                emit_direct_callback_call(fb, &lname, &[rv], span)
+            } else {
+                a0
+            };
+            let dst = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_MERGE,
+                    aux: 0,
+                    dst,
+                    src1: rv,
+                    src2: cb_ret,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_merge_metadata(dst, rv, cb_ret);
+            if fb.url_derived_vars.contains(&rv) {
+                fb.url_derived_vars.insert(dst);
+            }
+            if fb.url_host_vars.contains(&rv) {
+                fb.url_host_vars.insert(dst);
+            }
+            if fb.path_vars.contains(&rv) {
+                fb.path_vars.insert(dst);
+            }
+            fb.record_derived_from(dst, rv);
+            return dst;
+        }
+        if matches!(
+            method_lower.as_str(),
+            "and_then" | "map" | "flat_map" | "filter_map"
+        ) && let (Some(rv), Some(&a0)) = (resolved_recv_var, arg_vars.first())
+        {
+            let cb_opt = fb.tmp_lambda_fn.get(&a0).cloned().or_else(|| {
+                arg_texts.first().and_then(|t| {
+                    let tn = normalize_var_name(fb.language, t.trim());
+                    fb.var_lambda_fn.get(&tn).cloned()
+                })
+            });
+            if let Some(lname) = cb_opt {
+                return emit_direct_callback_call(fb, &lname, &[rv], span);
+            }
+        }
+        if matches!(
+            callee_lower.as_str(),
+            "std::thread::spawn" | "thread::spawn" | "tokio::spawn" | "tokio::task::spawn"
+        ) && let Some(&a0) = arg_vars.first()
+            && let Some(lname) = fb.tmp_lambda_fn.get(&a0).cloned().or_else(|| {
+                arg_texts.first().and_then(|t| {
+                    fb.var_lambda_fn
+                        .get(&normalize_var_name(fb.language, t.trim()))
+                        .cloned()
+                })
+            })
+        {
+            return emit_direct_callback_call(fb, &lname, &[], span);
+        }
+
+        // (ix) Rust Process-Stdin Shell Execution Theorem:
+        //      `Command::new("bash"|"sh"|"zsh"|"dash"|"ksh"|"cmd"|"powershell").arg("-s")...spawn()`
+        //      -> `child.stdin.take()` -> `stdin.write_all(tainted)` fires CMDi (`rule_id = 2`),
+        //      while non-shell `Command::new("echo").arg(tainted)` stays 100% SAFE!
+        if (callee_lower == "command::new" || callee_lower.ends_with("::command::new"))
+            && arg_const_strs
+                .first()
+                .and_then(|o| o.as_deref())
+                .is_some_and(is_rust_shell_binary)
+        {
+            let dst = fb.emit_unknown_clean(span);
+            fb.rust_shell_child_vars.insert(dst);
+            fb.var_resolved_type.insert(dst, "Command".to_string());
+            return dst;
+        }
+        if matches!(
+            method_lower.as_str(),
+            "arg" | "args" | "stdin" | "stdout" | "stderr" | "env" | "current_dir" | "spawn"
+        ) && let Some(rv) = resolved_recv_var
+            && fb.rust_shell_child_vars.contains(&rv)
+        {
+            // Keep shell-child provenance through chained builder calls and `.spawn()`,
+            // while still letting `.arg(tainted)` hit Step 5 CMDi sink check below!
+            if matches!(
+                method_lower.as_str(),
+                "stdin" | "stdout" | "stderr" | "env" | "current_dir" | "spawn"
+            ) || (method_lower == "arg"
+                && arg_const_strs.first().and_then(|o| o.as_deref()).is_some())
+            {
+                let dst = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_COPY,
+                        aux: 0,
+                        dst,
+                        src1: rv,
+                        src2: 0,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_copy_metadata(dst, rv);
+                fb.rust_shell_child_vars.insert(dst);
+                return dst;
+            }
+        }
+        let is_shell_stdin_take = method_lower == "take"
+            && arg_vars.is_empty()
+            && (resolved_recv_var.is_some_and(|rv| fb.rust_shell_stdin_vars.contains(&rv))
+                || recv_str
+                    .and_then(decompose_field_lhs)
+                    .is_some_and(|(obj_name, field_name)| {
+                        field_name == "stdin"
+                            && fb
+                                .var_ids
+                                .get(&normalize_var_name(fb.language, &obj_name))
+                                .is_some_and(|v| fb.rust_shell_child_vars.contains(v))
+                    }));
+        if is_shell_stdin_take {
+            let dst = fb.emit_unknown_clean(span);
+            fb.rust_shell_stdin_vars.insert(dst);
+            return dst;
+        }
+        if matches!(method_lower.as_str(), "write_all" | "write")
+            && let Some(rv) = resolved_recv_var
+            && fb.rust_shell_stdin_vars.contains(&rv)
+            && let Some(&payload) = arg_vars.first()
+        {
+            fb.emit(
+                MapleInst {
+                    op: OP_SINK,
+                    aux: 0,
+                    dst: 2,
+                    src1: payload,
+                    src2: 0,
+                    imm: HAZ_CMDI,
+                },
+                span,
+            );
+            return fb.emit_unknown_clean(span);
+        }
+
+        // (x) Rust HTTP HTML Response tracking (`HttpResponse::Ok().content_type("text/html...")` +
+        //     `.body(x)` / `.streaming(x)`) AND Axum tuple responses (`([("content-type", "text/html")], body).into_response()`,
+        //     `(StatusCode::FOUND, [(header::LOCATION, target)]).into_response()`)!
+        if method_lower == "content_type"
+            && let Some(rv) = resolved_recv_var
+            && arg_const_strs
+                .first()
+                .and_then(|o| o.as_deref())
+                .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"))
+        {
+            fb.rust_html_response_vars.insert(rv);
+            let dst = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst,
+                    src1: rv,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(dst, rv);
+            fb.rust_html_response_vars.insert(dst);
+            return dst;
+        }
+        if matches!(method_lower.as_str(), "body" | "streaming")
+            && let Some(rv) = resolved_recv_var
+            && (fb.rust_html_response_vars.contains(&rv)
+                || recv_str.is_some_and(|r| r.to_ascii_lowercase().contains("text/html")))
+            && let Some(&payload) = arg_vars.first()
+        {
+            fb.emit(
+                MapleInst {
+                    op: OP_SINK,
+                    aux: 0,
+                    dst: 3,
+                    src1: payload,
+                    src2: 0,
+                    imm: HAZ_XSS,
+                },
+                span,
+            );
+            return fb.emit_unknown_clean(span);
+        }
+        if method_lower == "into_response"
+            && arg_vars.is_empty()
+            && let Some(rn) = receiver_node
+        {
+            let rtxt_low = node_text(rn).to_ascii_lowercase();
+            if rtxt_low.contains("content-type") && rtxt_low.contains("text/html") {
+                if let Some(rv) = recv_expr_var {
+                    let body_v = fb
+                        .var_list_items
+                        .get(&rv)
+                        .and_then(|items| items.last().copied())
+                        .unwrap_or(rv);
+                    fb.emit(
+                        MapleInst {
+                            op: OP_SINK,
+                            aux: 0,
+                            dst: 3,
+                            src1: body_v,
+                            src2: 0,
+                            imm: HAZ_XSS,
+                        },
+                        span,
+                    );
+                }
+            } else if (rtxt_low.contains("header::location") || rtxt_low.contains("\"location\""))
+                && let Some(rv) = recv_expr_var
+            {
+                fb.emit(
+                    MapleInst {
+                        op: OP_SINK,
+                        aux: 0,
+                        dst: 11,
+                        src1: rv,
+                        src2: 0,
+                        imm: HAZ_REDIRECT,
+                    },
+                    span,
+                );
+            }
+        }
+
+        // (xii) Rust `rusqlite::Connection::query_row(sql, params, mapper)` Dual Contract:
+        //       - If arg 0 (`sql`) is non-constant, emit SQLi sink (`rule_id = 1`, `HAZ_SQLI`) on arg 0.
+        //       - Return a DB-sourced value (`BIT_DB_DATA | ALL_INJECTION_HAZ`) for 2nd-order taint!
+        if method_lower == "query_row" && !arg_vars.is_empty() {
+            if arg_const_strs.first().and_then(|o| o.as_ref()).is_none() {
+                fb.emit(
+                    MapleInst {
+                        op: OP_SINK,
+                        aux: 0,
+                        dst: 1,
+                        src1: arg_vars[0],
+                        src2: 0,
+                        imm: HAZ_SQLI,
+                    },
+                    span,
+                );
+            }
+            let mask = maple_abi::BIT_DB_DATA | ALL_INJECTION_HAZ;
+            let dst = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_SOURCE,
+                    aux: 0,
+                    dst,
+                    src1: 0,
+                    src2: 0,
+                    imm: mask,
+                },
+                span,
+            );
+            fb.var_source_mask.insert(dst, mask);
+            return dst;
+        }
+
+        // (xiii) Rust `#[derive(validator::Validate)]` `.validate()` preserves struct field bindings
+        //        so `.validate().is_err()` / `.validate().is_ok()` guards narrow proven fields!
+        if method_lower == "validate"
+            && arg_vars.is_empty()
+            && let Some(rv) = resolved_recv_var
+            && let Some(sb) = fb.rust_struct_lit_bindings.get(&rv).cloned()
+        {
+            let dst = fb.emit_unknown_clean(span);
+            fb.rust_struct_lit_bindings.insert(dst, sb);
+            return dst;
+        }
+
+        // (xi) Rust `tokio::fs::read_to_string` / `std::fs::read_to_string` / `read` Dual Contract:
+        //      - When arg 0 is a clean static constant path (e.g. `"/tmp/data"`), emit `BIT_FILE_READ` source!
+        //      - When arg 0 is dynamic/tainted, fall through to Step 5 Path Traversal sink!
+        if matches!(
+            callee_lower.as_str(),
+            "tokio::fs::read_to_string"
+                | "tokio::fs::read"
+                | "std::fs::read_to_string"
+                | "std::fs::read"
+                | "fs::read_to_string"
+                | "fs::read"
+        ) && let Some(&a0) = arg_vars.first()
+            && arg_const_strs.first().and_then(|o| o.as_ref()).is_some()
+            && fb.var_source_mask.get(&a0).copied().unwrap_or(0) == 0
+            && !fb.var_param_origin.contains_key(&a0)
+        {
+            let mask = maple_abi::BIT_FILE_INPUT | ALL_INJECTION_HAZ;
+            let dst = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_SOURCE,
+                    aux: 0,
+                    dst,
+                    src1: 0,
+                    src2: 0,
+                    imm: mask,
+                },
+                span,
+            );
+            fb.var_source_mask.insert(dst, mask);
+            return dst;
+        }
+    }
+
     // 4. Bitmask Sanitizers & Plane-1 Charset Narrowing (`html.escape`, `html.EscapeString`, `int`, etc.)
     if let Some(clear_mask) =
         catalog::classify_sanitizer(fb.language, &callee_raw, &method_name, &arg_texts)
@@ -17900,6 +19053,7 @@ fn lower_call_expr(
                 | "offer"
                 | "update"
                 | "extend"
+                | "extend_from_slice"
                 | "merge"
                 | "putAll"
                 | "splice"
@@ -18255,6 +19409,14 @@ fn lower_call_expr(
             }
             "getcanonicalpath" | "canonicalpath" | "getabsolutepath" | "absolutepath" => {
                 fb.path_vars.insert(res);
+                fb.var_resolved_type.insert(res, "String".to_string());
+            }
+            "to_string_lossy" | "to_str" | "to_string" | "as_str" | "display"
+                if fb.language == "rust" =>
+            {
+                // Stringifying a Rust `Path`/`PathBuf` yields a `String`/`&str`, NOT a `Path`!
+                // Component-wise `Path::starts_with` MUST NEVER apply to stringified paths!
+                fb.path_vars.remove(&res);
                 fb.var_resolved_type.insert(res, "String".to_string());
             }
             "standardizedfileurl" | "standardized" => {
@@ -20926,8 +22088,17 @@ fn resolve_guarded_target(
                 continue;
             }
         }
-        // Unwrap JS/Python/Java string/path accessor calls: `String(data)`, `str(data)`,
-        // `data.toString()`, `data.trim()`, `canon.getPath()`, `canon.getAbsolutePath()`
+        // Unwrap Rust borrow `&expr` / `&mut expr`
+        if fb.language == "rust"
+            && !kids.is_empty()
+            && node_text(kids[0]).trim() == "&"
+            && let Some(&last) = kids.last()
+        {
+            expr = last;
+            continue;
+        }
+        // Unwrap JS/Python/Java/Rust string/path accessor calls: `String(data)`, `str(data)`,
+        // `data.toString()`, `data.trim()`, `canon.getPath()`, `data.as_str()`
         if let Some(parts) = decompose_call(expr) {
             let cl = parts.callee_raw.to_ascii_lowercase();
             let (recv_opt, m) = split_callee(&parts.callee_raw);
@@ -20938,7 +22109,17 @@ fn resolve_guarded_target(
             }
             if matches!(
                 ml.as_str(),
-                "tostring" | "trim" | "strip" | "getpath" | "getabsolutepath"
+                "tostring"
+                    | "to_string"
+                    | "to_str"
+                    | "to_string_lossy"
+                    | "as_str"
+                    | "as_ref"
+                    | "as_deref"
+                    | "trim"
+                    | "strip"
+                    | "getpath"
+                    | "getabsolutepath"
             ) && parts.args.is_empty()
             {
                 if let Some(rn) = parts.receiver_node {
@@ -22841,11 +24022,36 @@ fn extract_guard_sanitizers_rec(
                                 .is_some_and(|ty| ty.eq_ignore_ascii_case("Path"))
                     })
                     && is_clean_base_path_expr(fb, base_txt);
-                let base_ok = if is_rel_to || is_java_nio_path_starts_with {
-                    is_clean_base_path_expr(fb, base_txt)
-                } else {
-                    is_clean_base_path_with_trailing_sep(fb, base_txt)
-                };
+                let is_rust_path_starts_with = fb.language == "rust"
+                    && method_lower == "starts_with"
+                    && recv_opt.as_deref().is_some_and(|r| {
+                        let rl = r.to_ascii_lowercase();
+                        !rl.contains(".to_string")
+                            && !rl.contains(".to_str")
+                            && !rl.contains(".as_str")
+                            && !rl.contains(".display")
+                            && fb.path_vars.contains(&v)
+                            && fb
+                                .var_resolved_type
+                                .get(&v)
+                                .cloned()
+                                .or_else(|| fb.lookup_var_type(Some(r)))
+                                .is_some_and(|ty| is_exact_rust_path_type(&ty))
+                    })
+                    && parts.receiver_node.is_none_or(|rn| {
+                        let rnl = node_text(rn).to_ascii_lowercase();
+                        !rnl.contains(".to_string")
+                            && !rnl.contains(".to_str")
+                            && !rnl.contains(".as_str")
+                            && !rnl.contains(".display")
+                    })
+                    && is_clean_base_path_expr(fb, base_txt);
+                let base_ok =
+                    if is_rel_to || is_java_nio_path_starts_with || is_rust_path_starts_with {
+                        is_clean_base_path_expr(fb, base_txt)
+                    } else {
+                        is_clean_base_path_with_trailing_sep(fb, base_txt)
+                    };
                 if is_canonicalized && !is_url && !fb.url_derived_vars.contains(&v) && base_ok {
                     let remerge_base_var = resolve_typed_dir_param_base_var(fb, base_txt);
                     guards.push(GuardSpec {
@@ -22857,6 +24063,77 @@ fn extract_guard_sanitizers_rec(
                         remerge_base_var,
                         on_true: !negated,
                     });
+                }
+            }
+            return;
+        }
+
+        // 1e. Rust body-driven `#[derive(validator::Validate)]` guard:
+        //     `if (Struct { field: &data }).validate().is_err() { return ...; }` or `.validate().is_ok()`.
+        //     ONLY fires when the struct's `#[validate(custom(function = "f"))]` validator function `f`
+        //     was body-proven in `fb.rust_validator_fn_charsets` (NEVER name-based!).
+        if fb.language == "rust"
+            && matches!(method_lower.as_str(), "is_err" | "is_ok")
+            && args.is_empty()
+            && let Some(rn) = parts.receiver_node
+            && let Some(val_call) = decompose_call(unwrap_transparent_expr(rn))
+            && split_callee(&val_call.callee_raw)
+                .1
+                .eq_ignore_ascii_case("validate")
+        {
+            let on_true_valid = if method_lower == "is_ok" {
+                !negated
+            } else {
+                negated
+            };
+            if let Some(struct_rn) = val_call.receiver_node {
+                let struct_unwrapped = unwrap_transparent_expr(struct_rn);
+                if struct_unwrapped.kind() == "struct_expression"
+                    && let Some(path_n) = child_of_kind(struct_unwrapped, "path")
+                {
+                    let ty_raw = node_text(path_n).trim();
+                    let sname = ty_raw.rsplit("::").next().unwrap_or(ty_raw).trim();
+                    let mut fstack = vec![struct_unwrapped];
+                    while let Some(cur) = fstack.pop() {
+                        if cur.kind() == "struct_expression_field" {
+                            let fkids: Vec<_> = cur
+                                .children()
+                                .filter(|c| !node_text(*c).trim().is_empty())
+                                .collect();
+                            let (fname_opt, fval_opt) = if let Some(cp) =
+                                fkids.iter().position(|c| node_text(*c).trim() == ":")
+                            {
+                                (
+                                    fkids.first().map(|n| node_text(*n).trim()),
+                                    fkids.get(cp + 1).copied(),
+                                )
+                            } else {
+                                (
+                                    fkids.first().map(|n| node_text(*n).trim()),
+                                    fkids.first().copied(),
+                                )
+                            };
+                            if let (Some(fname), Some(fval)) = (fname_opt, fval_opt)
+                                && let Some(&cs) = fb
+                                    .rust_validate_struct_fields
+                                    .get(&(sname.to_string(), fname.to_string()))
+                                && let Some((v, pvar, _)) = resolve_guarded_target(fb, fval)
+                            {
+                                let clear_mask = charset::hazards_cleared_by_charset(cs);
+                                guards.push(GuardSpec {
+                                    var_id: v,
+                                    parent_var: pvar,
+                                    clear_mask,
+                                    charset_mask: Some(cs),
+                                    clear_typestate: 0,
+                                    remerge_base_var: None,
+                                    on_true: on_true_valid,
+                                });
+                            }
+                            continue;
+                        }
+                        push_children_rev(&mut fstack, cur);
+                    }
                 }
             }
             return;
@@ -31361,6 +32638,47 @@ struct CallParts<'t, 'g> {
     callee_expr_node: Option<NodeRef<'t, 'g>>,
     /// Comma-separated token slices for Rust `macro_token_group` invocations (e.g. `format!(...)`).
     macro_arg_slices: Vec<Vec<NodeRef<'t, 'g>>>,
+    /// Trailing Rust turbofish generic type argument (`parse::<f64>()` -> `Some("f64")`).
+    turbofish_type: Option<String>,
+}
+
+/// Strips a trailing Rust turbofish `::<TypeArgs>` from `callee` (e.g.
+/// `serde_json::from_slice::<serde_json::Value>` -> `("serde_json::from_slice", Some("serde_json::Value"))`,
+/// `data.parse::<f64>` -> `("data.parse", Some("f64"))`).
+fn strip_rust_turbofish(raw: &str) -> (&str, Option<String>) {
+    let trimmed = raw.trim();
+    if !trimmed.ends_with('>') {
+        return (trimmed, None);
+    }
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0i32;
+    let mut open_idx = None;
+    for i in (0..bytes.len()).rev() {
+        match bytes[i] {
+            b'>' => depth += 1,
+            b'<' => {
+                depth -= 1;
+                if depth == 0 {
+                    open_idx = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(open) = open_idx else {
+        return (trimmed, None);
+    };
+    let prefix = trimmed[..open].trim_end();
+    let Some(base) = prefix.strip_suffix("::") else {
+        return (trimmed, None);
+    };
+    let base = base.trim_end();
+    if base.is_empty() {
+        return (trimmed, None);
+    }
+    let inner = trimmed[open + 1..bytes.len() - 1].trim().to_string();
+    (base, Some(inner))
 }
 
 fn decompose_call<'t, 'g>(mut node: NodeRef<'t, 'g>) -> Option<CallParts<'t, 'g>> {
@@ -31421,6 +32739,7 @@ fn decompose_call<'t, 'g>(mut node: NodeRef<'t, 'g>) -> Option<CallParts<'t, 'g>
             receiver_node,
             callee_expr_node,
             macro_arg_slices: Vec::new(),
+            turbofish_type: None,
         });
     }
 
@@ -31448,6 +32767,7 @@ fn decompose_call<'t, 'g>(mut node: NodeRef<'t, 'g>) -> Option<CallParts<'t, 'g>
                 receiver_node: None,
                 callee_expr_node: None,
                 macro_arg_slices,
+                turbofish_type: None,
             });
         }
     }
@@ -31465,6 +32785,7 @@ fn decompose_call<'t, 'g>(mut node: NodeRef<'t, 'g>) -> Option<CallParts<'t, 'g>
             receiver_node: None,
             callee_expr_node: None,
             macro_arg_slices: Vec::new(),
+            turbofish_type: None,
         });
     }
 
@@ -31522,6 +32843,7 @@ fn decompose_call<'t, 'g>(mut node: NodeRef<'t, 'g>) -> Option<CallParts<'t, 'g>
             receiver_node: None,
             callee_expr_node: None,
             macro_arg_slices: Vec::new(),
+            turbofish_type: None,
         });
     }
 
@@ -31548,6 +32870,7 @@ fn decompose_call<'t, 'g>(mut node: NodeRef<'t, 'g>) -> Option<CallParts<'t, 'g>
             "arguments" | "argument_list" | "call_arguments"
         ) {
             let mut callee_slice = &kids[..kids.len() - 1];
+            let mut turbofish_type: Option<String> = None;
             // Strip Rust turbofish `["::", type_arguments]` (e.g. `.collect::<String>()`)
             if callee_slice.len() >= 5
                 && node_text(callee_slice[callee_slice.len() - 2]).trim() == "::"
@@ -31555,10 +32878,22 @@ fn decompose_call<'t, 'g>(mut node: NodeRef<'t, 'g>) -> Option<CallParts<'t, 'g>
                     .trim()
                     .starts_with('<')
             {
+                let tf_txt = node_text(callee_slice[callee_slice.len() - 1]).trim();
+                turbofish_type = Some(
+                    tf_txt
+                        .trim_start_matches('<')
+                        .trim_end_matches('>')
+                        .trim()
+                        .to_string(),
+                );
                 callee_slice = &callee_slice[..callee_slice.len() - 2];
             }
-            let callee_raw: String = callee_slice.iter().map(|k| node_text(*k)).collect();
-            let callee_raw = callee_raw.trim().to_string();
+            let callee_raw_full: String = callee_slice.iter().map(|k| node_text(*k)).collect();
+            let (callee_stripped, extra_tf) = strip_rust_turbofish(&callee_raw_full);
+            if turbofish_type.is_none() {
+                turbofish_type = extra_tf;
+            }
+            let callee_raw = callee_stripped.trim().to_string();
             if !callee_raw.is_empty() {
                 let receiver_node = extract_compound_receiver(callee_slice);
                 let callee_expr_node = if receiver_node.is_none() {
@@ -31572,6 +32907,7 @@ fn decompose_call<'t, 'g>(mut node: NodeRef<'t, 'g>) -> Option<CallParts<'t, 'g>
                     receiver_node,
                     callee_expr_node,
                     macro_arg_slices: Vec::new(),
+                    turbofish_type,
                 });
             }
         }
@@ -31581,8 +32917,9 @@ fn decompose_call<'t, 'g>(mut node: NodeRef<'t, 'g>) -> Option<CallParts<'t, 'g>
             && open_idx > 0
         {
             let callee_slice = &kids[..open_idx];
-            let callee_raw: String = callee_slice.iter().map(|k| node_text(*k)).collect();
-            let callee_raw = callee_raw.trim().to_string();
+            let callee_raw_full: String = callee_slice.iter().map(|k| node_text(*k)).collect();
+            let (callee_stripped, turbofish_type) = strip_rust_turbofish(&callee_raw_full);
+            let callee_raw = callee_stripped.trim().to_string();
             if !callee_raw.is_empty() {
                 let mut args = Vec::new();
                 for &mid in &kids[open_idx + 1..kids.len() - 1] {
@@ -31600,6 +32937,7 @@ fn decompose_call<'t, 'g>(mut node: NodeRef<'t, 'g>) -> Option<CallParts<'t, 'g>
                     receiver_node,
                     callee_expr_node,
                     macro_arg_slices: Vec::new(),
+                    turbofish_type,
                 });
             }
         }
@@ -31662,13 +33000,21 @@ fn extract_compound_receiver<'t, 'g>(callee_slice: &[NodeRef<'t, 'g>]) -> Option
                 cur = kids[0];
                 continue;
             }
-            if kids.len() >= 3
-                && let Some(sep_idx) = kids
+            let eff_kids = if kids.len() >= 5
+                && node_text(kids[kids.len() - 2]).trim() == "::"
+                && node_text(kids[kids.len() - 1]).trim().starts_with('<')
+            {
+                &kids[..kids.len() - 2]
+            } else {
+                &kids[..]
+            };
+            if eff_kids.len() >= 3
+                && let Some(sep_idx) = eff_kids
                     .iter()
                     .rposition(|k| matches!(node_text(*k).trim(), "." | "?." | "->" | "::"))
                 && sep_idx == 1
             {
-                let recv = kids[0];
+                let recv = eff_kids[0];
                 if is_compound_receiver_node(recv) {
                     return Some(recv);
                 }
@@ -31696,6 +33042,7 @@ fn is_compound_receiver_node(node: NodeRef<'_, '_>) -> bool {
             | "condition_closure_expression"
             | "function_literal"
             | "func_literal"
+            | "struct_expression"
             | "string"
             | "string_literal"
             | "formatted_string"
@@ -31751,10 +33098,28 @@ fn lower_macro_arg_slice(
     if slice.is_empty() {
         return fb.emit_unknown_clean(span);
     }
-    if slice.len() == 1 {
-        return lower_expr(fb, slice[0], depth + 1);
+    // Handle `key => val` macro map entries (e.g. `minijinja::context! { bio => data }`):
+    // lower ONLY the value slice after `=>`!
+    let eff_slice = if let Some(arrow_pos) = slice.iter().position(|n| node_text(*n).trim() == "=>")
+        && arrow_pos + 1 < slice.len()
+    {
+        &slice[arrow_pos + 1..]
+    } else {
+        slice
+    };
+    if eff_slice.len() == 1 {
+        return lower_expr(fb, eff_slice[0], depth + 1);
     }
-    let joined: String = slice.iter().map(|n| node_text(*n).trim()).collect();
+    // Fast-path `&x` / `&mut x` simple borrow in macros
+    let non_borrow: Vec<NodeRef<'_, '_>> = eff_slice
+        .iter()
+        .copied()
+        .filter(|n| !matches!(node_text(*n).trim(), "&" | "mut" | "ref"))
+        .collect();
+    if non_borrow.len() == 1 {
+        return lower_expr(fb, non_borrow[0], depth + 1);
+    }
+    let joined: String = eff_slice.iter().map(|n| node_text(*n).trim()).collect();
     if let Some((obj_t, field_n)) = decompose_field_lhs(&joined) {
         let obj_v = fb.get_or_alloc_var(&obj_t);
         let dst = fb.alloc_tmp();
@@ -31771,10 +33136,44 @@ fn lower_macro_arg_slice(
         );
         return dst;
     }
+    // For complex Rust expressions inside macros (`format!("/var/app/{}", Path::new(&data).file_name()...)`,
+    // `write!(&mut s, "{}", expr)`, etc.), re-parse the exact slice with Ironoak's Rust parser and
+    // lower the real CST so sanitizers, combinators, and turbofish work identically inside macros!
+    if fb.language == "rust" && depth < 64 {
+        let expr_src: String = if !fb.source.is_empty() {
+            let start = eff_slice[0].byte_range().start;
+            let end = eff_slice[eff_slice.len() - 1].byte_range().end;
+            if start < end
+                && end <= fb.source.len()
+                && fb.source.is_char_boundary(start)
+                && fb.source.is_char_boundary(end)
+            {
+                fb.source[start..end].to_string()
+            } else {
+                eff_slice
+                    .iter()
+                    .map(|n| node_text(*n))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
+        } else {
+            eff_slice
+                .iter()
+                .map(|n| node_text(*n))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        if let Some(parsed_v) = lower_reparsed_rust_macro_expr(fb, &expr_src, depth + 1) {
+            return parsed_v;
+        }
+    }
     let mut acc: Option<u16> = None;
-    for &tok in slice {
+    for &tok in eff_slice {
         let tt = node_text(tok).trim();
-        if matches!(tt, "&" | "mut" | "." | "::" | "(" | ")" | "*" | "ref") {
+        if matches!(
+            tt,
+            "&" | "mut" | "." | "::" | "(" | ")" | "*" | "ref" | "=>"
+        ) {
             continue;
         }
         let v = lower_expr(fb, tok, depth + 1);
@@ -31799,6 +33198,616 @@ fn lower_macro_arg_slice(
         });
     }
     acc.unwrap_or_else(|| fb.emit_unknown_clean(span))
+}
+
+/// Re-parses a complex Rust expression slice inside a macro token group (`format!`, `write!`, etc.)
+/// using a thread-local Ironoak Rust `Parser` and lowers the resulting expression CST directly.
+fn lower_reparsed_rust_macro_expr(
+    fb: &mut FnBuilder<'_>,
+    expr_src: &str,
+    depth: u32,
+) -> Option<u16> {
+    use std::cell::RefCell;
+    thread_local! {
+        static RUST_MACRO_PARSER: RefCell<Option<ironoak::Parser>> = const { RefCell::new(None) };
+    }
+    let wrapped = format!("fn __m() {{ {expr_src} }}");
+    let tree = RUST_MACRO_PARSER.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let parser =
+                guard.get_or_insert_with(|| ironoak::Parser::new(ironoak::Language::rust()));
+            parser.parse(&wrapped).ok()
+        } else {
+            let mut parser = ironoak::Parser::new(ironoak::Language::rust());
+            parser.parse(&wrapped).ok()
+        }
+    })?;
+    let root = tree.root();
+    if root.has_error() {
+        return None;
+    }
+    let block = find_first(root, |n| n.kind() == "block")?;
+    let (stmts, tail) = flatten_rust_block_items(block);
+    if !stmts.is_empty() {
+        return None;
+    }
+    let expr_node = tail?;
+    Some(lower_expr(fb, expr_node, depth + 1))
+}
+
+/// Extracts the constant regex pattern string inside a Rust `Regex::new("...")` / `Regex::new(r"...")`
+/// call (including inside `LazyLock::new(|| Regex::new(pat).unwrap())` / `Lazy::new(...)`).
+fn extract_rust_regex_new_pattern(node: NodeRef<'_, '_>) -> Option<String> {
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        if let Some(parts) = decompose_call(cur) {
+            let cl = parts.callee_raw.to_ascii_lowercase();
+            if (cl.ends_with("regex::new") || cl.ends_with("regexbuilder::new"))
+                && let Some(&a0) = parts.args.first()
+            {
+                let raw = node_text(a0).trim();
+                if is_quoted_string_literal_text(raw) {
+                    return Some(unquote_regex_literal_for_lang("rust", raw));
+                }
+            }
+        }
+        push_children_rev(&mut stack, cur);
+    }
+    None
+}
+
+/// Returns true if a Rust `Command::new(bin)` executable literal names a command shell interpreter.
+fn is_rust_shell_binary(bin: &str) -> bool {
+    let leaf = bin
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(bin)
+        .to_ascii_lowercase();
+    let base = leaf.strip_suffix(".exe").unwrap_or(&leaf);
+    matches!(
+        base,
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "ksh"
+            | "ash"
+            | "csh"
+            | "tcsh"
+            | "fish"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+    )
+}
+
+/// Returns true ONLY if `ty` is an exact Rust stdlib `Path` / `PathBuf` type (ignoring leading
+/// `&`, `&mut`, lifetimes, and whitespace) — NEVER `String`, `&str`, `Field`, or arbitrary types.
+fn is_exact_rust_path_type(ty: &str) -> bool {
+    let mut t = ty.trim();
+    loop {
+        if let Some(rest) = t.strip_prefix('&') {
+            t = rest.trim_start();
+            if t.starts_with('\'') {
+                t = t
+                    .split_once(char::is_whitespace)
+                    .map(|(_, r)| r.trim_start())
+                    .unwrap_or("");
+            }
+            if let Some(m) = t.strip_prefix("mut")
+                && m.starts_with(char::is_whitespace)
+            {
+                t = m.trim_start();
+            }
+            continue;
+        }
+        break;
+    }
+    matches!(
+        t,
+        "Path"
+            | "PathBuf"
+            | "std::path::Path"
+            | "std::path::PathBuf"
+            | "path::Path"
+            | "path::PathBuf"
+    )
+}
+
+/// Token-level HTML + Jinja/MiniJinja auto-escape safety prover.
+///
+/// Returns `true` ONLY when:
+/// 1. `template_name` has an HTML/XML extension (`.html`, `.htm`, `.xml`) so MiniJinja enables
+///    HTML auto-escaping by default.
+/// 2. No `{% ... %}` directive disables auto-escaping (`autoescape false` / `autoescape none`,
+///    with arbitrary whitespace/trim markers `{%- ... -%}`).
+/// 3. Every `{{ ... }}` expression is properly closed, is NOT triple-braced `{{{`, has NO
+///    whitespace-normalized `| safe` / `| raw` filter, and appears strictly in HTML body text or
+///    a quoted non-dangerous HTML attribute (NEVER inside `<script>`/`<style>`, NEVER unquoted
+///    attribute/tag position, NEVER `href`/`src`/`action`/`formaction`/`style`/`srcdoc`/`data`/
+///    `xlink:href`/`poster`/`background`/`on*` event-handler attributes).
+fn is_jinja_html_template_safe(template_name: &str, template_src: &str) -> bool {
+    let tn_low = template_name.trim().to_ascii_lowercase();
+    if !(tn_low.ends_with(".html") || tn_low.ends_with(".htm") || tn_low.ends_with(".xml")) {
+        return false;
+    }
+    let bytes = template_src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_open_tag = false;
+    let mut in_quote: Option<u8> = None;
+    let mut reading_tag_name = false;
+    let mut cur_tag_name: Vec<u8> = Vec::new();
+    let mut cur_attr_name: Vec<u8> = Vec::new();
+    let mut reading_attr_name = false;
+    let mut in_raw_tag: Option<&'static [u8]> = None; // Some(b"script") | Some(b"style")
+
+    while i < len {
+        // 1. Jinja block tag `{% ... %}`
+        if i + 1 < len && bytes[i] == b'{' && bytes[i + 1] == b'%' {
+            let start = i + 2;
+            let mut end = None;
+            let mut k = start;
+            while k + 1 < len {
+                if bytes[k] == b'%' && bytes[k + 1] == b'}' {
+                    end = Some(k);
+                    break;
+                }
+                k += 1;
+            }
+            let Some(end_idx) = end else {
+                return false;
+            };
+            let inner_bytes = &bytes[start..end_idx];
+            // Normalize trim markers (`-`, `+`) and split on ASCII whitespace
+            let trimmed_inner = inner_bytes
+                .strip_prefix(b"-")
+                .or_else(|| inner_bytes.strip_prefix(b"+"))
+                .unwrap_or(inner_bytes);
+            let trimmed_inner = trimmed_inner
+                .strip_suffix(b"-")
+                .or_else(|| trimmed_inner.strip_suffix(b"+"))
+                .unwrap_or(trimmed_inner);
+            let tokens: Vec<String> = trimmed_inner
+                .split(|b| b.is_ascii_whitespace())
+                .filter(|t| !t.is_empty())
+                .map(|t| String::from_utf8_lossy(t).to_ascii_lowercase())
+                .collect();
+            for w in tokens.windows(2) {
+                if w[0] == "autoescape" && matches!(w[1].as_str(), "false" | "none" | "0") {
+                    return false;
+                }
+            }
+            i = end_idx + 2;
+            continue;
+        }
+
+        // 2. Jinja comment `{# ... #}`
+        if i + 1 < len && bytes[i] == b'{' && bytes[i + 1] == b'#' {
+            let mut k = i + 2;
+            let mut closed = false;
+            while k + 1 < len {
+                if bytes[k] == b'#' && bytes[k + 1] == b'}' {
+                    i = k + 2;
+                    closed = true;
+                    break;
+                }
+                k += 1;
+            }
+            if !closed {
+                return false;
+            }
+            continue;
+        }
+
+        // 3. Jinja output expression `{{ ... }}`
+        if i + 1 < len && bytes[i] == b'{' && bytes[i + 1] == b'{' {
+            // Reject triple-brace raw output `{{{`
+            if i + 2 < len && bytes[i + 2] == b'{' {
+                return false;
+            }
+            let start = i + 2;
+            let mut end = None;
+            let mut k = start;
+            let mut expr_quote: Option<u8> = None;
+            while k + 1 < len {
+                let b = bytes[k];
+                if let Some(q) = expr_quote {
+                    if b == b'\\' {
+                        k += 2;
+                        continue;
+                    }
+                    if b == q {
+                        expr_quote = None;
+                    }
+                    k += 1;
+                    continue;
+                }
+                if b == b'"' || b == b'\'' {
+                    expr_quote = Some(b);
+                    k += 1;
+                    continue;
+                }
+                if b == b'}' && bytes[k + 1] == b'}' {
+                    end = Some(k);
+                    break;
+                }
+                k += 1;
+            }
+            let Some(end_idx) = end else {
+                return false;
+            };
+            // Context check: NEVER safe inside `<script>` / `<style>`
+            if in_raw_tag.is_some() {
+                return false;
+            }
+            // Context check: inside an HTML tag `<tag ...>`
+            if in_open_tag {
+                // Unquoted attribute or tag/attr name position (`<a href={{ x }}>`, `<div {{ x }}>`) is UNSAFE!
+                if in_quote.is_none() {
+                    return false;
+                }
+                let attr_low = String::from_utf8_lossy(&cur_attr_name).to_ascii_lowercase();
+                if attr_low.is_empty()
+                    || attr_low.starts_with("on")
+                    || (cur_tag_name == b"meta" && attr_low == "content")
+                    || matches!(
+                        attr_low.as_str(),
+                        "href"
+                            | "src"
+                            | "action"
+                            | "formaction"
+                            | "style"
+                            | "srcdoc"
+                            | "data"
+                            | "xlink:href"
+                            | "poster"
+                            | "background"
+                            | "dynsrc"
+                            | "lowsrc"
+                    )
+                {
+                    return false;
+                }
+            }
+            // Filter check: inspect every `| <filter>` pipe outside string literals (whitespace-insensitive!)
+            let expr_bytes = &bytes[start..end_idx];
+            let mut p = 0usize;
+            let mut qst: Option<u8> = None;
+            while p < expr_bytes.len() {
+                let eb = expr_bytes[p];
+                if let Some(q) = qst {
+                    if eb == b'\\' {
+                        p += 2;
+                        continue;
+                    }
+                    if eb == q {
+                        qst = None;
+                    }
+                    p += 1;
+                    continue;
+                }
+                if eb == b'"' || eb == b'\'' {
+                    qst = Some(eb);
+                    p += 1;
+                    continue;
+                }
+                if eb == b'|' {
+                    let mut f = p + 1;
+                    while f < expr_bytes.len() && expr_bytes[f].is_ascii_whitespace() {
+                        f += 1;
+                    }
+                    let fstart = f;
+                    while f < expr_bytes.len()
+                        && (expr_bytes[f].is_ascii_alphanumeric() || expr_bytes[f] == b'_')
+                    {
+                        f += 1;
+                    }
+                    let fname =
+                        String::from_utf8_lossy(&expr_bytes[fstart..f]).to_ascii_lowercase();
+                    if matches!(fname.as_str(), "safe" | "raw") {
+                        return false;
+                    }
+                    p = f;
+                    continue;
+                }
+                p += 1;
+            }
+            i = end_idx + 2;
+            continue;
+        }
+
+        // 4. HTML state transitions (outside Jinja tags)
+        let b = bytes[i];
+        if let Some(raw_t) = in_raw_tag {
+            if b == b'<' && i + 2 + raw_t.len() <= len && bytes[i + 1] == b'/' {
+                let cand = &bytes[i + 2..i + 2 + raw_t.len()];
+                if cand.eq_ignore_ascii_case(raw_t)
+                    && (i + 2 + raw_t.len() == len
+                        || bytes[i + 2 + raw_t.len()].is_ascii_whitespace()
+                        || bytes[i + 2 + raw_t.len()] == b'>')
+                {
+                    in_raw_tag = None;
+                    in_open_tag = true;
+                    in_quote = None;
+                    reading_tag_name = false;
+                    reading_attr_name = false;
+                    cur_attr_name.clear();
+                    i += 2 + raw_t.len();
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        if !in_open_tag {
+            if b == b'<' {
+                if i + 3 < len && &bytes[i..i + 4] == b"<!--" {
+                    // Skip HTML comment `<!-- ... -->`
+                    let mut k = i + 4;
+                    while k + 2 < len && &bytes[k..k + 3] != b"-->" {
+                        k += 1;
+                    }
+                    i = (k + 3).min(len);
+                    continue;
+                }
+                in_open_tag = true;
+                in_quote = None;
+                reading_tag_name = true;
+                cur_tag_name.clear();
+                cur_attr_name.clear();
+                reading_attr_name = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Inside an open HTML tag `<...>`
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+                cur_attr_name.clear();
+                reading_attr_name = false;
+            }
+            i += 1;
+            continue;
+        }
+        if reading_tag_name {
+            if b == b'/' && cur_tag_name.is_empty() {
+                cur_tag_name.push(b);
+            } else if b.is_ascii_alphanumeric() || b == b'-' || b == b':' || b == b'_' {
+                cur_tag_name.push(b.to_ascii_lowercase());
+            } else {
+                reading_tag_name = false;
+                if b == b'>' {
+                    in_open_tag = false;
+                    if cur_tag_name == b"script" {
+                        in_raw_tag = Some(b"script");
+                    } else if cur_tag_name == b"style" {
+                        in_raw_tag = Some(b"style");
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'>' => {
+                in_open_tag = false;
+                cur_attr_name.clear();
+                reading_attr_name = false;
+                if cur_tag_name == b"script" {
+                    in_raw_tag = Some(b"script");
+                } else if cur_tag_name == b"style" {
+                    in_raw_tag = Some(b"style");
+                }
+            }
+            b'"' | b'\'' => {
+                in_quote = Some(b);
+                reading_attr_name = false;
+            }
+            b'=' => {
+                reading_attr_name = false;
+            }
+            c if c.is_ascii_whitespace() || c == b'/' => {
+                reading_attr_name = false;
+            }
+            c if c.is_ascii_alphanumeric() || c == b'-' || c == b':' || c == b'_' => {
+                if !reading_attr_name {
+                    cur_attr_name.clear();
+                    reading_attr_name = true;
+                }
+                cur_attr_name.push(c.to_ascii_lowercase());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Body-driven proof for a local Rust validator function of the shape:
+///   `fn check(v: &str) -> Result<(), E> { static RE = LazyLock::new(|| Regex::new(pat).unwrap()); if RE.is_match(v) { Ok(()) } else { Err(...) } }`
+///
+/// SOUNDNESS (Anti-Whack-a-Mole Law 2):
+/// - NEVER trusts function names; inspects EVERY statement in the CST body!
+/// - Rejects ANY early-exit / control-flow / `Ok(` statement in `stmts` (e.g.
+///   `if v.starts_with("admin:") { return Ok(()); }` BEFORE `RE.is_match(v)`!).
+/// - Compiles `pat` via `charset::compile_anchored_regex_charset_for_lang(pat, "rust", true, true)`
+///   (rejecting unanchored patterns, `(?m)`, `(?x)`, top-level `^a|b$`, `.` wildcard!).
+/// - Verifies that the function returns `Ok(...)` ONLY in the `RE.is_match(param)` true branch
+///   and `Err(...)` in the false branch!
+fn prove_rust_regex_validator_fn(fn_node: NodeRef<'_, '_>) -> Option<(String, MapleCharSet128)> {
+    let (fn_name, params, body_opt) = extract_function_parts("rust", fn_node)?;
+    if params.len() != 1 {
+        return None;
+    }
+    let param_name = params[0].0.trim();
+    if param_name.is_empty() {
+        return None;
+    }
+    let body = body_opt?;
+    let (stmts, tail) = flatten_rust_block_items(body);
+
+    // Inspect EVERY leading statement: ONLY pure `use`/`type`/`empty` items or pure
+    // `static`/`const`/`let` regex declarations with NO control-flow or `Ok`/`return` are allowed!
+    let mut local_regexes: HashMap<String, MapleCharSet128> = HashMap::new();
+    for &st in &stmts {
+        let unwrapped_st = if st.kind() == "statement" {
+            st.children()
+                .find(|c| !node_text(*c).trim().is_empty())
+                .unwrap_or(st)
+        } else {
+            st
+        };
+        let sk = unwrapped_st.kind();
+        if matches!(
+            sk,
+            "use_item" | "type_item" | "alias_item" | "empty_statement"
+        ) {
+            continue;
+        }
+        if !matches!(sk, "static_item" | "const_item" | "let_statement") {
+            // Reject ANY `if`, `match`, loop, `return`, or arbitrary expression statement!
+            return None;
+        }
+        let st_txt = node_text(unwrapped_st);
+        if st_txt.contains("return") || st_txt.contains("Ok(") {
+            return None;
+        }
+        // Reject arbitrary `let`/`const`/`static` statements (e.g. `let v = "safe";` shadowing the param!):
+        // ONLY pure `Regex::new` / `RegexBuilder::new` declarations are permitted before the branch.
+        if !(st_txt.contains("Regex::new") || st_txt.contains("RegexBuilder::new")) {
+            return None;
+        }
+        let pat_str = extract_rust_regex_new_pattern(unwrapped_st)?;
+        let cs = charset::compile_anchored_regex_charset_for_lang(&pat_str, "rust", true, true)?;
+        let ikids: Vec<_> = unwrapped_st
+            .children()
+            .filter(|c| !node_text(*c).trim().is_empty())
+            .collect();
+        let eq_pos = ikids.iter().position(|c| node_text(*c).trim() == "=")?;
+        let id_n = ikids[..eq_pos]
+            .iter()
+            .copied()
+            .find_map(|c| find_first(c, |n| n.kind() == "ident_name" || is_ident_kind(n.kind())))?;
+        let rname = node_text(id_n).trim().to_string();
+        if rname.is_empty() || rname == "_" || rname == param_name {
+            return None;
+        }
+        local_regexes.insert(rname, cs);
+    }
+    if local_regexes.is_empty() {
+        return None;
+    }
+
+    // Verify trailing expression is `if RE.is_match(param) { Ok(()) } else { Err(...) }`
+    // with NO `else if` chain and strictly `Ok(...)` on the matching arm / `Err(...)` on the other.
+    let tail_node = tail?;
+    let tail_unwrapped = unwrap_transparent_expr(tail_node);
+    if is_if_node(tail_unwrapped) {
+        let kids: Vec<_> = tail_unwrapped
+            .children()
+            .filter(|c| !node_text(*c).trim().is_empty())
+            .collect();
+        let mut cond_n = None;
+        let mut then_n = None;
+        let mut else_n = None;
+        let mut saw_else = false;
+        for &ch in &kids {
+            let ct = node_text(ch).trim();
+            if matches!(ct, "if" | "(" | ")" | "") {
+                continue;
+            }
+            if ct == "else" {
+                saw_else = true;
+                continue;
+            }
+            if saw_else {
+                else_n = Some(ch);
+                break;
+            }
+            if cond_n.is_none() {
+                cond_n = Some(ch);
+            } else if then_n.is_none() {
+                then_n = Some(ch);
+            }
+        }
+        let then_node = then_n?;
+        let else_node = else_n?;
+        // Reject `else if ...` chains!
+        if !is_block_container(then_node.kind()) || !is_block_container(else_node.kind()) {
+            return None;
+        }
+        let cond_txt = node_text(cond_n?).trim();
+        let then_txt = node_text(then_node).trim();
+        let else_txt = node_text(else_node).trim();
+        let is_neg = cond_txt.starts_with('!');
+        let clean_cond = cond_txt.trim_start_matches('!').trim();
+        for (rname, &cs) in &local_regexes {
+            let expected_call_a = format!("{rname}.is_match({param_name})");
+            let expected_call_b = format!("{rname}.is_match(&{param_name})");
+            if clean_cond == expected_call_a || clean_cond == expected_call_b {
+                let ok_branch = if is_neg { else_txt } else { then_txt };
+                let err_branch = if is_neg { then_txt } else { else_txt };
+                if ok_branch.contains("Ok(")
+                    && !ok_branch.contains("Err(")
+                    && err_branch.contains("Err(")
+                    && !err_branch.contains("Ok(")
+                {
+                    return Some((fn_name, cs));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Inspects a Rust `struct_item` decorated with `#[derive(...Validate...)]` and records
+/// `(StructName, field_name) -> proven_cs` for fields whose `#[validate(custom(function = "f"))]`
+/// points to a body-proven validator function `f` in `fb.rust_validator_fn_charsets`.
+fn record_rust_validate_struct_fields(fb: &mut FnBuilder<'_>, struct_node: NodeRef<'_, '_>) {
+    let Some(sname_n) = struct_node
+        .children()
+        .find(|c| c.kind() == "ident_name" || is_ident_kind(c.kind()))
+    else {
+        return;
+    };
+    let sname = node_text(sname_n).trim().to_string();
+    if sname.is_empty() {
+        return;
+    }
+    let mut stack = vec![struct_node];
+    while let Some(cur) = stack.pop() {
+        if cur.kind() == "field" {
+            let ftxt = node_text(cur);
+            if let Some(fn_idx) = ftxt.find("function") {
+                let after = &ftxt[fn_idx + "function".len()..];
+                if let Some(eq_idx) = after.find('=') {
+                    let rhs = after[eq_idx + 1..].trim_start();
+                    if let Some(after_q) = rhs.strip_prefix('"')
+                        && let Some(end_q) = after_q.find('"')
+                    {
+                        let target_fn = after_q[..end_q].trim();
+                        if let Some(&cs) = fb.rust_validator_fn_charsets.get(target_fn) {
+                            // Extract the struct field identifier (child `member_ident` before `:`)
+                            if let Some(mnode) = cur.children().find(|c| c.kind() == "member_ident")
+                            {
+                                let fname = node_text(mnode).trim().to_string();
+                                if !fname.is_empty() {
+                                    fb.rust_validate_struct_fields
+                                        .insert((sname.clone(), fname), cs);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        push_children_rev(&mut stack, cur);
+    }
 }
 
 fn collect_arg_nodes<'t, 'g>(container: NodeRef<'t, 'g>) -> Vec<NodeRef<'t, 'g>> {
@@ -32105,7 +34114,7 @@ fn map_binary_op(op: &str) -> Option<u8> {
 }
 
 pub(crate) fn split_callee(callee: &str) -> (Option<String>, String) {
-    let trimmed = callee.trim();
+    let (trimmed, _) = strip_rust_turbofish(callee);
     let bytes = trimmed.as_bytes();
     let mut depth = 0i32;
     let mut in_quote: Option<u8> = None;
@@ -32131,6 +34140,17 @@ pub(crate) fn split_callee(callee: &str) -> (Option<String>, String) {
                 (b':', b':') | (b'-', b'>') | (b'?', b'.')
             )
         {
+            // Skip Rust turbofish `::<TypeArgs>` — NOT a member/path separator!
+            if b == b':' && bytes[i + 1] == b':' {
+                let mut k = i + 2;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'<' {
+                    i += 2;
+                    continue;
+                }
+            }
             best = Some((i, 2));
             i += 2;
             continue;
@@ -32413,7 +34433,7 @@ fn is_return_node(node: NodeRef<'_, '_>) -> bool {
     let kind = node.kind();
     if matches!(
         kind,
-        "return_statement" | "return_stmt" | "return_expression"
+        "return_statement" | "return_stmt" | "return_expression" | "block_tail_return_expression"
     ) {
         return true;
     }
@@ -32479,6 +34499,7 @@ fn is_stmt_wrapper_kind(kind: &str) -> bool {
                 | "statement_node"
                 | "block_tail"
                 | "block_continuation"
+                | "bare_match_continuation"
         )
 }
 
@@ -32548,6 +34569,7 @@ fn is_list_spine(kind: &str) -> bool {
             | "body_tail"
             | "small_statements"
             | "block_continuation"
+            | "bare_match_continuation"
             | "block_item_list"
     )
 }
