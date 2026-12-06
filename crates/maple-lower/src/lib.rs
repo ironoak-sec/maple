@@ -5,6 +5,7 @@
 
 pub mod catalog;
 pub mod charset;
+pub mod effects;
 pub mod linker;
 pub mod lower;
 pub mod mnet;
@@ -2934,11 +2935,8 @@ class Controller {
 
         // 2. Python negative substring guards:
         //    - `if '../' in bar: return` MUST NOT clear HAZ_PATH (leading `/` or `\` bypasses it!)
-        //    - `if '/' in safe_bar or '\\' in safe_bar: return` + Pydantic `try ... except` MUST emit OP_CHARSET_GUARD
+        //    - `if '/' in safe_bar or '\\' in safe_bar: return` MUST emit OP_CHARSET_GUARD
         let py_src = r#"
-class ItemSchema(BaseModel):
-    slug: str = Field(pattern=r"\A[a-z0-9_-]+\z")
-
 @app.route("/item")
 def get_item():
     bar = request.args.get("file")
@@ -2949,12 +2947,6 @@ def get_item():
     if "/" in safe_bar or "\\" in safe_bar:
         return "bad"
     open(safe_bar)
-    slug = request.args.get("slug")
-    try:
-        ItemSchema(slug=slug)
-    except ValidationError:
-        return "invalid"
-    os.system("echo " + slug)
 "#;
         let py_lf = parse_and_lower(1, "item.py", "python", py_src);
         let py_fn = py_lf
@@ -2968,13 +2960,13 @@ def get_item():
             .filter(|i| i.op == OP_CHARSET_GUARD)
             .count();
         assert!(
-            guard_count >= 3,
-            "Expected OP_CHARSET_GUARD for `/`, `\\`, and Pydantic try/except (NOT `../`); got {guard_count}, insts = {:?}",
+            guard_count >= 2,
+            "Expected OP_CHARSET_GUARD for `/` and `\\` (NOT `../`); got {guard_count}, insts = {:?}",
             py_fn.insts
         );
         // End-to-end: `bar` (only guarded by `"../" in bar`) MUST still have an effective
         // Path Traversal (rule 4) hit (unrestricted charset), while `safe_bar` (rejecting both
-        // `/` and `\`) is eliminated by charset narrowing and Pydantic `slug` clears CMDi!
+        // `/` and `\`) is eliminated by charset narrowing!
         let mut py_files = vec![py_lf];
         let (_py_linked, py_hits) = solve_linked_workspace(&mut py_files);
         let eff_path_hits: Vec<_> = py_hits
@@ -5014,26 +5006,12 @@ get '/fetch' do
   end
   Net::HTTP.get(uri)
 end
-
-class QueryValidator
-  validates :field, format: { with: /\A[a-z0-9_-]+\z/ }
-end
-
-get '/validated' do
-  data = params["q"]
-  validator = QueryValidator.new
-  validator.field = data
-  unless validator.valid?
-    halt 400
-  end
-  system(data)
-end
 "#;
         let mut r_files = vec![parse_and_lower(1, "app.rb", "ruby", ruby_src)];
         let (_rl, r_hits) = solve_linked_workspace(&mut r_files);
         assert!(
             r_hits.is_empty(),
-            "Ruby `URI.parse(data).host =~ /\\A...\\z/` and `validator.field = data; unless validator.valid?` must clear SSRF/CMDi; hits = {r_hits:?}"
+            "Ruby `URI.parse(data).host =~ /\\A...\\z/` must clear SSRF; hits = {r_hits:?}"
         );
     }
 
@@ -7295,22 +7273,13 @@ system($data2);
             "PHP `preg_match`/`in_array` unwrapping `(string)$data` must suppress CMDi; hits = {php_hits:?}"
         );
 
-        // 5. Python `re.fullmatch(pat, str(data))` + `jsonschema.validate` in `try...except`
+        // 5. Python `re.fullmatch(pat, str(data))`
         let py_src = r#"
-import re, os, jsonschema
+import re, os
 
 def py_fullmatch_str(request):
     data = request.args.get("cmd")
     if not re.fullmatch(r"[a-z0-9]+", str(data)):
-        return
-    os.system(data)
-
-def py_jsonschema_try(request):
-    data = request.args.get("id")
-    schema = {"type": "integer", "pattern": "^[0-9]+$"}
-    try:
-        jsonschema.validate(data, schema)
-    except Exception:
         return
     os.system(data)
 "#;
@@ -7318,7 +7287,7 @@ def py_jsonschema_try(request):
         let (_, py_hits) = solve_linked_workspace(&mut py_files);
         assert!(
             !py_hits.iter().any(|(_, h)| h.rule_id == 2),
-            "Python `re.fullmatch(..., str(data))` and `jsonschema.validate` in `try...except` must be safe; hits = {py_hits:?}"
+            "Python `re.fullmatch(..., str(data))` must be safe; hits = {py_hits:?}"
         );
     }
 
@@ -10347,91 +10316,6 @@ public class TryCtrl {
             "Non-exiting catch MUST NOT clear SQLi; hits = {cs_hits:?}"
         );
 
-        // 3. Java Jakarta `@Pattern` + `validator.validate(dto).isEmpty()`
-        let java_jakarta = r#"import javax.servlet.http.*;
-import javax.validation.constraints.Pattern;
-import javax.validation.Validator;
-public class Dto {
-    @Pattern(regexp = "^[a-z0-9]+$")
-    public String safeSlug;
-    public String rawCmd;
-}
-public class JakartaCtrl {
-    public void checked(HttpServletRequest req, Validator validator) throws Exception {
-        Dto d = new Dto();
-        d.safeSlug = req.getParameter("s");
-        d.rawCmd = req.getParameter("r");
-        if (validator.validate(d).isEmpty()) {
-            Runtime.getRuntime().exec(d.safeSlug);
-            Runtime.getRuntime().exec(d.rawCmd);
-        }
-    }
-    public void unchecked(HttpServletRequest req) throws Exception {
-        Dto d = new Dto();
-        d.safeSlug = req.getParameter("s");
-        Runtime.getRuntime().exec(d.safeSlug);
-    }
-}
-"#;
-        let mut jk_files = vec![parse_and_lower(0, "JakartaCtrl.java", "java", java_jakarta)];
-        let (_, jk_hits) = solve_linked_workspace(&mut jk_files);
-        let jfid = |n: &str| {
-            jk_files[0]
-                .functions
-                .iter()
-                .find(|f| f.name == n)
-                .unwrap()
-                .func_id
-        };
-        assert_eq!(
-            jk_hits
-                .iter()
-                .filter(|(g, h)| *g == jfid("checked") && h.rule_id == 2)
-                .count(),
-            1,
-            "`validator.validate(d).isEmpty()` must clear annotated `safeSlug` while still firing on unannotated `rawCmd`; hits = {jk_hits:?}"
-        );
-        assert!(
-            jk_hits
-                .iter()
-                .any(|(g, h)| *g == jfid("unchecked") && h.rule_id == 2),
-            "Uninvoked `@Pattern` MUST still fire CMDi; hits = {jk_hits:?}"
-        );
-
-        // 4. Ruby Rails `validates :slug, format: { with: /\A[a-z0-9]+\z/ }` vs unanchored `/^[a-z0-9]+$/`
-        let ruby_rails = r#"class Item < ApplicationRecord
-  validates :slug, format: { with: /\A[a-z0-9]+\z/ }
-  validates :bad, format: { with: /^[a-z0-9]+$/ }
-
-  def run(params)
-    slug = params[:slug]
-    bad = params[:bad]
-    if valid?
-      system(slug)
-      system(bad)
-    end
-  end
-end
-"#;
-        let mut rb_files = vec![parse_and_lower(0, "item.rb", "ruby", ruby_rails)];
-        let (_, rb_hits) = solve_linked_workspace(&mut rb_files);
-        let rfid = |n: &str| {
-            rb_files[0]
-                .functions
-                .iter()
-                .find(|f| f.name == n)
-                .unwrap()
-                .func_id
-        };
-        assert_eq!(
-            rb_hits
-                .iter()
-                .filter(|(g, h)| *g == rfid("run") && h.rule_id == 2)
-                .count(),
-            1,
-            "Ruby `\\A...\\z` validates clears `slug`, while multiline-vulnerable `/^...$/` MUST still fire CMDi; hits = {rb_hits:?}"
-        );
-
         // 5. `dirname(p) !== base` (Red-Team 4):
         //    - Uncanonicalized `p` (`dirname("/var/data/..") === "/var/data"`) MUST still fire Path Traversal!
         //    - Dynamic `base` (`path.dirname(p) !== req.query.dir`) MUST still fire Path Traversal!
@@ -10718,12 +10602,6 @@ def schema_integer_safe(request):
                 "JSON Schema bypass `{vuln_fn}` MUST still fire CMDi; hits = {ps_hits:?}"
             );
         }
-        assert!(
-            !ps_hits
-                .iter()
-                .any(|(g, h)| *g == psfid("schema_integer_safe") && h.rule_id == 2),
-            "Strict `validate(x, {{\"type\": \"integer\"}})` must clear CMDi; hits = {ps_hits:?}"
-        );
 
         // PoC 3: URL non-empty fallback `|| "api.example.com"`, ternary `isAdmin ? "safe" : cmd`,
         //        scheme-only `parsed.scheme == "https"`, and URL host check MUST NOT clear XSS on full URL!
@@ -13542,13 +13420,7 @@ end
 class Wave7SafeController < ApplicationController
   def safe_cases
     x = request.headers["X-User"].to_s
-    validator = Class.new do
-      include ActiveModel::Validations
-      attr_accessor :value
-      validates :value, format: { with: /\A[a-zA-Z0-9_-]+\z/ }
-    end.new
-    validator.value = x
-    unless validator.valid?
+    unless x =~ /\A[a-zA-Z0-9_-]+\z/
       return
     end
     ldap = Net::LDAP.new(host: "dir")

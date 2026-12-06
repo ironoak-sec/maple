@@ -5525,7 +5525,6 @@ import javax.servlet.http.HttpServletRequest;
 import javax.xml.xpath.*;
 import java.net.Socket;
 class C {
-    record User(@NotNull @Pattern(regexp = "^[a-z]+$") String groups) { String f() { return foo(); } }
     void handleBool(HttpServletRequest req) throws Exception {
         String data = req.getParameter("flag");
         if (!("true".equals(data) || "false".equals(data))) { return; }
@@ -5537,12 +5536,6 @@ class C {
         String parsedHost = parsed.getHost() == null ? "" : parsed.getHost();
         if (!parsedHost.matches("^(api\\.example\\.com|cdn\\.example\\.com)$")) { return; }
         new Socket(parsedHost, 80).close();
-    }
-    void handleRecord(HttpServletRequest req) throws Exception {
-        String data = req.getParameter("u");
-        jakarta.validation.Validator v = jakarta.validation.Validation.buildDefaultValidatorFactory().getValidator();
-        if (!v.validate(new User(data)).isEmpty()) { return; }
-        XPathFactory.newInstance().newXPath().compile("/u[@name='" + data + "']");
     }
 }
 "#,
@@ -7251,91 +7244,6 @@ def handler():
     // 2. Provably Safe Cases (MUST produce 0 findings!)
     let safe_cases: &[(&str, &str, &str)] = &[
         (
-            "w13_py_pydantic_basemodel_safe.py",
-            "python",
-            r#"
-import ldap
-from typing import Literal
-from pydantic import BaseModel, Field
-from flask import request, session
-
-class SafeModel(BaseModel):
-    uid: str = Field(pattern=r"^[a-zA-Z0-9_]+$")
-    sort: Literal["asc", "desc"]
-
-def handler():
-    raw_u = request.args.get("u", "")
-    raw_s = request.args.get("s", "")
-    m = SafeModel(uid=raw_u, sort=raw_s)
-    conn = ldap.initialize("ldap://directory:1389")
-    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + m.uid + ")")
-    session["sort"] = m.sort
-"#,
-        ),
-        (
-            "w13_py_pydantic_create_model_and_type_adapter_safe.py",
-            "python",
-            r#"
-import ldap
-from typing import Annotated
-from pydantic import create_model, Field, TypeAdapter, StringConstraints, ValidationError
-from flask import request
-
-def handler():
-    raw = request.args.get("u", "")
-    try:
-        create_model("M", value=(str, Field(pattern=r"^[a-zA-Z0-9 _.#%\-]+$")))(value=str(raw))
-    except ValidationError:
-        return "bad"
-    conn = ldap.initialize("ldap://directory:1389")
-    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + str(raw) + ")")
-
-    raw2 = request.args.get("u2", "")
-    adapter = TypeAdapter(Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_]+$")])
-    clean2 = adapter.validate_python(raw2)
-    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + clean2 + ")")
-"#,
-        ),
-        (
-            "w13_py_drf_marshmallow_jsonschema_safe.py",
-            "python",
-            r#"
-import ldap
-import jsonschema
-from rest_framework import serializers
-from marshmallow import Schema, fields, validate, ValidationError
-
-class SafeSer(serializers.Serializer):
-    value = serializers.RegexField(r"^[a-zA-Z0-9 _.#%\-]+$")
-
-def handler_drf(request):
-    raw = request.GET.get("u", "")
-    ser = SafeSer(data={"value": str(raw)})
-    if not ser.is_valid():
-        return "bad"
-    conn = ldap.initialize("ldap://directory:1389")
-    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + str(raw) + ")")
-
-def handler_marshmallow(request):
-    raw = request.GET.get("u", "")
-    try:
-        Schema.from_dict({"value": fields.Str(validate=validate.Regexp(r"^[a-zA-Z0-9 _.#%\-]+$"))})().load({"value": str(raw)})
-    except ValidationError:
-        return "bad"
-    conn = ldap.initialize("ldap://directory:1389")
-    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + str(raw) + ")")
-
-def handler_jsonschema(request):
-    raw = request.GET.get("u", "")
-    try:
-        jsonschema.validate(str(raw), {"type": "string", "pattern": r"^[a-zA-Z0-9 _.#%\-]+$"})
-    except jsonschema.ValidationError:
-        return "bad"
-    conn = ldap.initialize("ldap://directory:1389")
-    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + str(raw) + ")")
-"#,
-        ),
-        (
             "w13_py_enum_fullmatch_defusedxml_jinja_safe.py",
             "python",
             r#"
@@ -7363,31 +7271,14 @@ def handler(request: Request):
 "#,
         ),
         (
-            "w13_php_laravel_symfony_parsedown_safe.php",
+            "w13_php_parsedown_safe.php",
             "php",
             r#"<?php
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Validator;
-use Symfony\Component\Validator\Validation;
-use Symfony\Component\Validator\Constraints as Assert;
 use Symfony\Component\HttpFoundation\Response;
 
 class SafeCtrl {
-    public function handleLaravel(Request $request) {
-        $data = $request->header('X-Input', '');
-        $v = Validator::make(['value' => (string)$data], ['value' => ['regex:' . '#^[a-z0-9_]+$#D']]);
-        if ($v->fails()) { return response()->json(['err' => 1], 400); }
-        exec('echo ' . (string)$data);
-        $validated = $request->validate(['code' => ['required', 'alpha_num']]);
-        exec('echo ' . $validated['code']);
-    }
-
-    public function handleSymfony(Request $request) {
-        $data = $request->header('X-Input', '');
-        $violations = Validation::createValidator()->validate((string)$data, [new Assert\Regex(pattern: '#^[a-zA-Z0-9 _.\#%\-]+$#')]);
-        if (count($violations) > 0) { return new Response('bad', 400); }
-        $ldap = ldap_connect('ldap://dir:1389');
-        ldap_read($ldap, 'uid=' . $data . ',dc=example,dc=com', '(objectClass=*)');
+    public function handleMarkdown(Request $request) {
         $md = \Parsedown::instance()->setSafeMode(true)->text($request->getContent());
         return new Response('<div>' . $md . '</div>', 200, ['Content-Type' => 'text/html']);
     }
@@ -7395,48 +7286,21 @@ class SafeCtrl {
 "#,
         ),
         (
-            "w13_ts_zod_class_validator_ldap_pg_safe.ts",
+            "w13_ts_parameterized_pg_safe.ts",
             "typescript",
             r#"
-import { z } from "zod";
-import * as cp from "child_process";
-import * as ldapjs from "ldapjs";
-import { Matches, validateSync } from "class-validator";
-
 export async function handle(req: any, db: any) {
-    const raw1 = String(req.query.a || "");
-    const clean1 = z.string().regex(/^[a-z0-9_]+$/).parse(raw1);
-    cp.execSync("echo " + clean1);
-
-    const raw2 = String(req.query.b || "");
-    const res = z.object({ id: z.string().regex(/^[a-z0-9_]+$/) }).safeParse({ id: raw2 });
-    if (res.success) {
-        cp.execSync("echo " + res.data.id);
-    }
-
-    const raw3 = String(req.query.c || "");
-    class Rules {
-        @Matches(/^[a-zA-Z0-9 _.#%\-]+$/)
-        value!: string;
-    }
-    const r = new Rules();
-    r.value = raw3;
-    const violations = validateSync(r);
-    if (violations.length > 0) { return; }
-    const client = ldapjs.createClient({ url: "ldap://dir:1389" });
-    client.bind("uid=" + r.value + ",dc=example,dc=com", String(req.body.password || ""), () => {});
-
     await db.query({ name: "user-by-id", text: "SELECT * FROM users WHERE id = $1", values: [String(req.query.id || "")] });
 }
 "#,
         ),
         (
-            "W13JavaSafeSchemaAndProcessBuilder.java",
+            "W13JavaSafeProcessBuilderAndCookie.java",
             "java",
             r#"
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
-public class W13JavaSafeSchemaAndProcessBuilder {
+public class W13JavaSafeProcessBuilderAndCookie {
     public void handle(HttpServletRequest req, HttpServletResponse response) throws Exception {
         String data = req.getParameter("x");
         new ProcessBuilder("echo", data).start().waitFor();
@@ -7446,14 +7310,6 @@ public class W13JavaSafeSchemaAndProcessBuilder {
         c.setHttpOnly(true);
         response.addCookie(c);
         response.setHeader("Set-Cookie", response.getHeader("Set-Cookie") + "; SameSite=Strict");
-
-        class SchemaInput {
-            @javax.validation.constraints.Pattern(regexp = "^[a-zA-Z0-9_]+$") final String value;
-            SchemaInput(String value) { this.value = value; }
-        }
-        javax.validation.Validator v = javax.validation.Validation.buildDefaultValidatorFactory().getValidator();
-        if (!v.validate(new SchemaInput(data)).isEmpty()) { return; }
-        Runtime.getRuntime().exec(new String[]{"sh", "-c", "echo " + data});
     }
 }
 "#,

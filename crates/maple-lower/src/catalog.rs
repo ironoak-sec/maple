@@ -2851,8 +2851,10 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
     }
 
     // Non-numeric / non-XML `parse` (sanitizers and XXE sinks run before this check).
-    if method_lower == "parse"
-        && !callee_lower.contains("int")
+    if matches!(
+        method_lower,
+        "parse" | "parseasync" | "safeparse" | "safeparseasync"
+    ) && !callee_lower.contains("int")
         && !callee_lower.contains("float")
         && !callee_lower.contains("double")
         && !callee_lower.contains("long")
