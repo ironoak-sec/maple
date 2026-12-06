@@ -4293,11 +4293,187 @@ pub fn is_php_expat_unsafe_config(callee_lower: &str) -> bool {
     !has_recv && callee_lower.trim_start_matches('\\') == "xml_set_external_entity_ref_handler"
 }
 
-/// Returns true iff `arg` is a provably non-shell inline JS/TS options object literal for Node.js
-/// `child_process.spawn` / `spawnSync` (no `...` spread, no computed keys, no comments, no getters,
-/// and either no `shell` key or literal `shell: false`).
-fn is_safe_node_spawn_options(arg: &str) -> bool {
+/// Strips compile-time TypeScript `as Type` / `satisfies Type` assertions from a complete inline
+/// `{ ... }` object literal or `null`/`undefined` literal (zero runtime effect per TS spec).
+/// Strictly ignores binary operators (`{ ... } + x`), spreads, or non-object expressions.
+fn strip_ts_type_assertion<'a>(lang: &str, arg: &'a str) -> &'a str {
+    let mut cur = strip_balanced_parens(arg);
+    if lang != "typescript" {
+        return cur;
+    }
+    for _ in 0..4 {
+        let trimmed = strip_balanced_parens(cur);
+        if trimmed.starts_with('{')
+            && let Some(close_idx) = matching_close_delim(trimmed, 0)
+            && close_idx + 1 < trimmed.len()
+        {
+            let tail = trimmed[close_idx + 1..].trim_start();
+            if tail
+                .strip_prefix("as")
+                .is_some_and(|r| r.starts_with(char::is_whitespace))
+                || tail
+                    .strip_prefix("satisfies")
+                    .is_some_and(|r| r.starts_with(char::is_whitespace))
+            {
+                cur = &trimmed[..=close_idx];
+                continue;
+            }
+        }
+        cur = trimmed;
+        break;
+    }
+    cur
+}
+
+/// Returns true iff `arg` is a syntactic JS/TS inline function or arrow callback expression
+/// (strictly rejecting IIFEs `function(){...}()` / `(() => ...)()`, calls like
+/// `getOpts(() => ...)` / `asyncGetOpts(() => ...)`, object literals `{ ... }`, and opaque vars).
+fn is_inline_js_callback(arg: &str) -> bool {
     let t = strip_balanced_parens(arg);
+    if t.starts_with('{') || t.starts_with('[') {
+        return false;
+    }
+    // Strip leading `async` ONLY when followed by ASCII whitespace (rejects `asyncGetOpts(...)`).
+    let body = t
+        .strip_prefix("async")
+        .filter(|r| r.starts_with(char::is_whitespace))
+        .map_or(t, str::trim_start);
+
+    // 1. Function expression: `[async] function[*] [name](params)[: RetType] { ... }`
+    //    Strictly require balanced `{ ... }` ending at the VERY END of `body` (rejecting IIFEs!).
+    if let Some(after_fn) = body.strip_prefix("function")
+        && (after_fn.starts_with('(')
+            || after_fn.starts_with('*')
+            || after_fn.starts_with(char::is_whitespace))
+    {
+        let rest = after_fn.trim_start();
+        let rest = rest.strip_prefix('*').map_or(rest, str::trim_start);
+        let open_p_rel = rest
+            .bytes()
+            .position(|b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'$'))
+            .unwrap_or(rest.len());
+        let after_name = rest[open_p_rel..].trim_start();
+        if !after_name.starts_with('(') {
+            return false;
+        }
+        let Some(close_p) = matching_close_delim(after_name, 0) else {
+            return false;
+        };
+        let after_params = after_name[close_p + 1..].trim_start();
+        let body_brace = if let Some(after_colon) = after_params.strip_prefix(':') {
+            let Some(brace_pos) = after_colon.find('{') else {
+                return false;
+            };
+            let ret_ty = &after_colon[..brace_pos];
+            if ret_ty.bytes().any(|b| matches!(b, b'(' | b'=' | b';')) {
+                return false;
+            }
+            &after_colon[brace_pos..]
+        } else {
+            after_params
+        };
+        if !body_brace.starts_with('{') {
+            return false;
+        }
+        let Some(close_brace) = matching_close_delim(body_brace, 0) else {
+            return false;
+        };
+        return body_brace[close_brace + 1..].trim().is_empty();
+    }
+
+    // 2. Top-level arrow function:
+    //    (a) `(...) [: RetType] => ...` (balanced parens starting at byte 0, immediately followed
+    //        by optional TS `: RetType` and `=>` — rejects `(() => ...)()` IIFEs and `f(() => ...)`!)
+    if body.starts_with('(') {
+        let Some(close_p) = matching_close_delim(body, 0) else {
+            return false;
+        };
+        let after_params = body[close_p + 1..].trim_start();
+        if after_params.starts_with("=>") {
+            return true;
+        }
+        if let Some(after_colon) = after_params.strip_prefix(':')
+            && let Some(arrow_pos) = after_colon.find("=>")
+        {
+            let ret_ty = &after_colon[..arrow_pos];
+            return !ret_ty
+                .bytes()
+                .any(|b| matches!(b, b'(' | b'{' | b'=' | b';'));
+        }
+        return false;
+    }
+
+    //    (b) Single unparenthesized parameter arrow: `ident => ...`
+    let b = body.as_bytes();
+    if b.first()
+        .is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_' || c == b'$')
+    {
+        let mut i = 1usize;
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
+            i += 1;
+        }
+        return body[i..].trim_start().starts_with("=>");
+    }
+
+    false
+}
+
+/// Shared Node.js `spawn` / `spawnSync` / `execFile` / `execFileSync` Direct `execve` Non-Shell Law:
+/// returns `true` ONLY when `arg 0` is a static literal non-shell executable AND options/args
+/// provably do not enable `shell: true` (no opaque options variable, no spread, no dynamic flag).
+fn is_safe_node_direct_execve_call(
+    language: &str,
+    method_lower: &str,
+    arg_const_strs: &[Option<String>],
+    arg_texts: &[String],
+) -> bool {
+    if !matches!(language, "javascript" | "typescript")
+        || !matches!(
+            method_lower,
+            "spawn" | "spawnsync" | "execfile" | "execfilesync"
+        )
+    {
+        return false;
+    }
+    let Some(bin) = extract_quoted_arg(arg_const_strs, arg_texts, 0) else {
+        return false;
+    };
+    if is_shell_binary(bin) {
+        return false;
+    }
+    let is_exec_file_async = method_lower == "execfile";
+    let is_inline_array = |raw: &str| {
+        let a = strip_balanced_parens(raw);
+        a.starts_with('[') && a.ends_with(']') && matching_close_delim(a, 0) == Some(a.len() - 1)
+    };
+    match arg_texts.len() {
+        0 | 1 => true,
+        2 => {
+            let a1 = &arg_texts[1];
+            is_inline_array(a1)
+                || is_safe_node_spawn_options(language, a1)
+                || (is_exec_file_async && is_inline_js_callback(a1))
+        }
+        3 => {
+            let a1 = &arg_texts[1];
+            let a2 = &arg_texts[2];
+            if is_exec_file_async {
+                (is_inline_array(a1)
+                    && (is_safe_node_spawn_options(language, a2) || is_inline_js_callback(a2)))
+                    || (is_safe_node_spawn_options(language, a1) && is_inline_js_callback(a2))
+            } else {
+                is_safe_node_spawn_options(language, a2)
+            }
+        }
+        _ => is_safe_node_spawn_options(language, &arg_texts[2]),
+    }
+}
+
+/// Returns true iff `arg` is a provably non-shell inline JS/TS options object literal for Node.js
+/// `child_process.spawn` / `spawnSync` / `execFile` / `execFileSync` (no `...` spread, no computed
+/// keys, no comments, no getters, and either no `shell` key or literal `shell: false`).
+fn is_safe_node_spawn_options(lang: &str, arg: &str) -> bool {
+    let t = strip_ts_type_assertion(lang, arg);
     if matches!(t, "undefined" | "null") {
         return true;
     }
@@ -4403,6 +4579,9 @@ pub fn is_safe_non_sink_call(
     method: &str,
     arg_texts: &[String],
 ) -> bool {
+    if is_safe_node_direct_execve_call(lang, &method.to_ascii_lowercase(), &[], arg_texts) {
+        return true;
+    }
     if lang == "ruby"
         && matches!(
             method,
@@ -4488,7 +4667,7 @@ pub fn is_safe_xml_or_deser_call(lang: &str, callee_lower: &str, arg_texts: &[St
         if arg_texts.len() <= 1 {
             return true;
         }
-        let opt_arg = arg_texts[1].trim();
+        let opt_arg = strip_ts_type_assertion(lang, &arg_texts[1]);
         if matches!(opt_arg, "null" | "undefined") {
             return true;
         }
@@ -5398,8 +5577,11 @@ pub fn classify_sink_with_types(
         };
 
     let is_js_node_spawn = matches!(language, "javascript" | "typescript")
-        && matches!(method, "spawn" | "spawnSync")
-        && (recv_lower.is_empty() || recv_lower.contains("child_process") || recv_or_type("cp"));
+        && matches!(method, "spawn" | "spawnSync" | "execFile" | "execFileSync")
+        && (recv_lower.is_empty()
+            || recv_lower.contains("child_process")
+            || recv_lower.contains("childprocess")
+            || recv_or_type("cp"));
 
     // POSIX `execl`/`execle`/`execlp` & `posix_spawn`/`posix_spawnp`:
     // Direct `execve` with a static literal non-shell binary (e.g., `execl("/bin/echo", "echo", data, NULL)`)
@@ -5546,31 +5728,14 @@ pub fn classify_sink_with_types(
         {
             return None;
         }
-        // Node.js `spawn` / `spawnSync` Direct `execve` Non-Shell Law:
-        // suppress ONLY when `arg 0` is a static literal non-shell binary AND:
-        // - 1-arg `spawn("ls")`: safe (no options, `shell` defaults to `false`).
-        // - 2-arg `spawn("ls", a1)`: `a1` MUST be an inline `[...]` array literal OR a provably
-        //   safe inline options object (NEVER assume an opaque variable `opts` is an args array!).
-        // - 3+-arg `spawn("ls", args, opts)`: `arg 2` MUST be a provably safe inline options object.
-        if matches!(language, "javascript" | "typescript")
-            && matches!(method, "spawn" | "spawnSync")
-            && let Some(bin) = extract_quoted_arg(arg_const_strs, arg_texts, 0)
-            && !is_shell_binary(bin)
-        {
-            let opts_ok = match arg_texts.len() {
-                0 | 1 => true,
-                2 => {
-                    let a1 = strip_balanced_parens(&arg_texts[1]);
-                    let is_single_array_lit = a1.starts_with('[')
-                        && a1.ends_with(']')
-                        && matching_close_delim(a1, 0) == Some(a1.len() - 1);
-                    is_single_array_lit || is_safe_node_spawn_options(a1)
-                }
-                _ => is_safe_node_spawn_options(&arg_texts[2]),
-            };
-            if opts_ok {
-                return None;
-            }
+        // Node.js `spawn` / `spawnSync` / `execFile` / `execFileSync` Direct `execve` Non-Shell Law
+        if is_safe_node_direct_execve_call(
+            language,
+            &method.to_ascii_lowercase(),
+            arg_const_strs,
+            arg_texts,
+        ) {
+            return None;
         }
         // Go `exec.Command("ls", user)` (arg 0) & `exec.CommandContext(ctx, "ls", user)` (arg 1):
         // direct execve with a literal non-shell binary cannot suffer shell command injection.
@@ -12273,5 +12438,110 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn wave10_node_execfile_callback_and_ts_assertion_soundness() {
+        let s = |v: &str| v.to_string();
+        // Safe inline callbacks & TS assertions MUST be accepted
+        for safe_args in [
+            vec![
+                s("\"echo\""),
+                s("[user]"),
+                s("(_err, out) => console.log(out)"),
+            ],
+            vec![
+                s("\"echo\""),
+                s("[user]"),
+                s("async (_err: Error | null, out: string): Promise<void> => {}"),
+            ],
+            vec![
+                s("\"echo\""),
+                s("[user]"),
+                s("function(err, out) { return out; }"),
+            ],
+            vec![s("\"echo\""), s("[user]"), s("err => console.log(err)")],
+            vec![
+                s("\"echo\""),
+                s("[user]"),
+                s("{ shell: false } as ExecFileOptions"),
+            ],
+        ] {
+            assert_eq!(
+                classify_sink(
+                    "typescript",
+                    "child_process.execFile",
+                    Some("child_process"),
+                    "execFile",
+                    &safe_args,
+                    &vec![None; safe_args.len()],
+                ),
+                None,
+                "Safe execFile({safe_args:?}) must not fire"
+            );
+            assert!(
+                is_safe_non_sink_call(
+                    "typescript",
+                    "child_process.execfile",
+                    "execfile",
+                    &safe_args,
+                ),
+                "Safe execFile({safe_args:?}) must be recognized by is_safe_non_sink_call"
+            );
+        }
+
+        // Exploitable bypasses (`getOpts(() => ...)`, `asyncGetOpts(() => ...)`, IIFEs) MUST FIRE CMDi (rule 2)!
+        for unsafe_args in [
+            vec![
+                s("\"ls\""),
+                s("[user]"),
+                s("getOpts(() => ({ shell: true }))"),
+            ],
+            vec![s("\"ls\""), s("asyncGetOpts(() => ({ shell: true }))")],
+            vec![
+                s("\"ls\""),
+                s("[user]"),
+                s("asyncGetOpts(() => ({ shell: true }))"),
+            ],
+            vec![
+                s("\"ls\""),
+                s("[user]"),
+                s("(function(){ return { shell: true }; })()"),
+            ],
+            vec![
+                s("\"ls\""),
+                s("[user]"),
+                s("function(){ return { shell: true }; }()"),
+            ],
+            vec![s("\"ls\""), s("[user]"), s("(() => ({ shell: true }))()")],
+            vec![
+                s("\"ls\""),
+                s("[user]"),
+                s("{ shell: true } as ExecFileOptions"),
+            ],
+        ] {
+            assert_eq!(
+                classify_sink(
+                    "typescript",
+                    "child_process.execFile",
+                    Some("child_process"),
+                    "execFile",
+                    &unsafe_args,
+                    &vec![None; unsafe_args.len()],
+                )
+                .map(|x| x.rule_id),
+                Some(2),
+                "Unsafe execFile({unsafe_args:?}) MUST fire CMDi (rule 2)"
+            );
+            assert!(
+                !is_safe_non_sink_call(
+                    "typescript",
+                    "child_process.execfile",
+                    "execfile",
+                    &unsafe_args,
+                ),
+                "Unsafe execFile({unsafe_args:?}) MUST NOT be marked safe"
+            );
+        }
     }
 }

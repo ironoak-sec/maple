@@ -40,6 +40,7 @@ struct ParsedRegexDelim<'a> {
     extended: bool,
     dollar_endonly: bool,
     global: bool,
+    anchored_or_sticky: bool,
 }
 
 /// Unescapes escaped occurrences of the active outer delimiter `\<delim>` -> `<delim>` while
@@ -146,6 +147,7 @@ fn parse_regex_delimiters(pattern: &str) -> Option<ParsedRegexDelim<'_>> {
                     extended: fb.contains(&b'x'),
                     dollar_endonly: fb.contains(&b'D'),
                     global: fb.contains(&b'g'),
+                    anchored_or_sticky: fb.contains(&b'y') || fb.contains(&b'A'),
                 });
             }
 
@@ -170,6 +172,7 @@ fn parse_regex_delimiters(pattern: &str) -> Option<ParsedRegexDelim<'_>> {
         extended: false,
         dollar_endonly: false,
         global: false,
+        anchored_or_sticky: false,
     })
 }
 
@@ -603,7 +606,7 @@ pub fn compile_anchored_regex_charset_for_lang(
     require_end: bool,
 ) -> Option<MapleCharSet128> {
     let parsed = parse_regex_delimiters(pattern)?;
-    if parsed.extended {
+    if parsed.extended || parsed.anchored_or_sticky {
         return None;
     }
 
@@ -671,19 +674,174 @@ pub fn compile_anchored_regex_charset_for_lang(
 
     let mut cs = compile_regex_charset_parsed(&parsed, ruby_always_multiline)?;
 
-    // Sound trailing-newline modeling: `\Z`, Python/Perl `$`, and PHP PCRE `$` without `/D`
-    // (`PCRE_DOLLAR_ENDONLY`) match immediately before a trailing `\n`. Union `b'\n'` so CMDi
-    // and CRLF Header/Log sinks remain flagged unless `/D` or `\z` is used (while SQLi/XSS/Path
-    // remain unaffected).
-    let allows_trailing_newline = has_upper_z_end
+    // Sound trailing-newline modeling: `\Z`, Python/Perl `$` (when NOT implicit fullmatch), and
+    // PHP PCRE `$` without `/D` (`PCRE_DOLLAR_ENDONLY`) match immediately before a trailing `\n`.
+    // Note: in Python `re.fullmatch` (`require_end == false`), the entire string MUST be consumed,
+    // so `re.fullmatch("^[a-z]+$", "abc\n")` returns `None` (no unconsumed trailing `\n` allowed!).
+    // Union `b'\n'` for `re.match`/`re.search` and PHP `$` without `/D` so CMDi and CRLF
+    // Header/Log sinks remain flagged unless `/D` or `\z` is used (while SQLi/XSS/Path remain unaffected).
+    let allows_trailing_newline = (has_upper_z_end && require_end)
         || (has_dollar_end
-            && (matches!(lang_lower.as_str(), "python" | "perl")
+            && ((require_end && matches!(lang_lower.as_str(), "python" | "perl"))
                 || (matches!(lang_lower.as_str(), "php" | "php_only") && !parsed.dollar_endonly)));
     if allows_trailing_newline {
         cs = cs.with_byte(b'\n');
     }
 
     Some(cs)
+}
+
+/// In POSIX ERE (Bash `[[ ... =~ ... ]]`), backslash `\` inside a bracket expression `[...]`
+/// is a literal character per IEEE 1003.1 §9.3.5 (NOT an escape). Escapes each literal `\` inside
+/// `[...]` (outside `[:...:]`) into `\\` so `parse_char_class` parses POSIX `[^[:space:]\]`
+/// identically to Bash's ERE engine.
+fn normalize_posix_ere_bracket_backslashes(body: &str) -> Cow<'_, str> {
+    if !body.contains('[') || !body.contains('\\') {
+        return Cow::Borrowed(body);
+    }
+    let bytes = body.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() + 8);
+    let mut i = 0usize;
+    let mut in_class = false;
+    let mut class_first = false;
+    let mut class_start = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_class {
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(b'\\');
+                out.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'[' {
+                in_class = true;
+                class_first = true;
+                class_start = i;
+            }
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        // Inside POSIX bracket expression `[...]`
+        if b == b'^' && class_first && i == class_start + 1 {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b']' && !class_first {
+            in_class = false;
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b'['
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b':'
+            && let Some((_, next_i)) = parse_posix_class(bytes, i)
+        {
+            out.extend_from_slice(&bytes[i..next_i]);
+            class_first = false;
+            i = next_i;
+            continue;
+        }
+        if b == b'\\' {
+            // Literal `\` in POSIX bracket expression -> escaped `\\` for `parse_char_class`.
+            out.push(b'\\');
+            out.push(b'\\');
+            class_first = false;
+            i += 1;
+            continue;
+        }
+        out.push(b);
+        class_first = false;
+        i += 1;
+    }
+    Cow::Owned(String::from_utf8(out).unwrap_or_else(|_| body.to_string()))
+}
+
+/// Returns `true` iff `pattern` is an anchored single-line regex that strictly requires an
+/// `http://` or `https://` scheme prefix AND whose tail body between `://` and `$`/`\z`
+/// provably excludes backslash `\` and ASCII whitespace/control (` `, `\t`, `\r`, `\n`, and `\0`
+/// for non-NUL-terminated languages), with no `/m`, no `/x`, no top-level `|`, and no `.` wildcard.
+pub fn is_anchored_http_scheme_regex(pattern: &str) -> bool {
+    is_anchored_http_scheme_regex_for_lang(pattern, "bash")
+}
+
+/// Language-aware variant of [`is_anchored_http_scheme_regex`].
+pub fn is_anchored_http_scheme_regex_for_lang(pattern: &str, lang: &str) -> bool {
+    let Some(parsed) = parse_regex_delimiters(pattern) else {
+        return false;
+    };
+    if parsed.multiline || parsed.extended {
+        return false;
+    }
+    let body = parsed.body.as_ref();
+    let b = body.as_bytes();
+    if has_top_level_alternation(b) {
+        return false;
+    }
+    let rest = if let Some(r) = body.strip_prefix('^') {
+        r
+    } else if let Some(r) = body.strip_prefix("\\A") {
+        r
+    } else {
+        return false;
+    };
+    let tail_with_end = rest
+        .strip_prefix("https?://")
+        .or_else(|| rest.strip_prefix("https://"))
+        .or_else(|| rest.strip_prefix("http://"))
+        .or_else(|| rest.strip_prefix("(http|https)://"))
+        .or_else(|| rest.strip_prefix("(https|http)://"))
+        .or_else(|| rest.strip_prefix("(?:http|https)://"))
+        .or_else(|| rest.strip_prefix("(?:https|http)://"));
+    let Some(tail_with_end) = tail_with_end else {
+        return false;
+    };
+    let tb = tail_with_end.as_bytes();
+    let tail_body = if tb.len() >= 2 && tb[tb.len() - 1] == b'z' && is_escaped_at(tb, tb.len() - 1)
+    {
+        &tail_with_end[..tb.len() - 2]
+    } else if !tb.is_empty() && tb[tb.len() - 1] == b'$' && !is_escaped_at(tb, tb.len() - 1) {
+        &tail_with_end[..tb.len() - 1]
+    } else {
+        return false;
+    };
+    if tail_body.is_empty() {
+        return false;
+    }
+    let is_bash = lang.eq_ignore_ascii_case("bash");
+    let norm_tail = if is_bash {
+        normalize_posix_ere_bracket_backslashes(tail_body)
+    } else {
+        Cow::Borrowed(tail_body)
+    };
+    let tail_parsed = ParsedRegexDelim {
+        body: norm_tail,
+        delim: None,
+        case_insensitive: parsed.case_insensitive,
+        multiline: false,
+        extended: false,
+        dollar_endonly: true,
+        global: false,
+        anchored_or_sticky: false,
+    };
+    let Some(tail_cs) = compile_regex_charset_parsed(&tail_parsed, false) else {
+        return false;
+    };
+    // Backslash, whitespace, and newlines MUST be excluded (rejects `^https?://.*$` and `\\` WHATWG bypasses!).
+    if !tail_cs
+        .intersect(MapleCharSet128::from_bytes(b"\\ \t\r\n"))
+        .is_empty()
+    {
+        return false;
+    }
+    // Bash shell variables are C strings and cannot contain NUL; non-Bash strings MUST also exclude NUL.
+    if !is_bash && tail_cs.contains_byte(0) {
+        return false;
+    }
+    true
 }
 
 /// Parses a bounded quantifier `{m}`, `{m,}`, `{m,n}` starting at `start` (`bytes[start] == b'{'`).
@@ -1233,7 +1391,7 @@ pub fn charset_for_regex_strip_for_lang(
     require_global_slash: bool,
 ) -> Option<MapleCharSet128> {
     let parsed = parse_regex_delimiters(pattern)?;
-    if parsed.extended {
+    if parsed.extended || parsed.anchored_or_sticky {
         return None;
     }
     let is_js_ts = matches!(
@@ -2055,5 +2213,72 @@ mod tests {
         );
         assert_eq!(unescape_literal_bytes(r"\074\012"), vec![b'<', b'\n']);
         assert_eq!(unescape_literal_bytes(r"\u003c\u000a"), vec![b'<', b'\n']);
+    }
+
+    #[test]
+    fn wave10_python_fullmatch_vs_match_and_http_scheme_regex() {
+        // Python `re.fullmatch` (`require_start = false, require_end = false`) consumes the ENTIRE
+        // string, so `re.fullmatch("^[a-z0-9]+$", "abc\n")` returns None — NO trailing `\n`!
+        let cs_py_full = compile_anchored_regex_charset_for_lang(
+            "^(asc|desc|name|created)$",
+            "python",
+            false,
+            false,
+        )
+        .expect("Python re.fullmatch must compile");
+        assert!(!cs_py_full.contains_byte(b'\n'));
+        assert_ne!(hazards_cleared_by_charset(cs_py_full) & HAZ_SQLI, 0);
+        assert_ne!(hazards_cleared_by_charset(cs_py_full) & HAZ_CMDI, 0);
+        assert_ne!(hazards_cleared_by_charset(cs_py_full) & HAZ_HEADER, 0);
+
+        // Python `re.match` (`require_end = true`) STILL matches before trailing `\n` -> MUST keep `\n`!
+        let cs_py_match =
+            compile_anchored_regex_charset_for_lang("^[a-z0-9]+$", "python", false, true)
+                .expect("Python re.match must compile");
+        assert!(cs_py_match.contains_byte(b'\n'));
+        assert_eq!(hazards_cleared_by_charset(cs_py_match) & HAZ_CMDI, 0);
+        assert_eq!(hazards_cleared_by_charset(cs_py_match) & HAZ_HEADER, 0);
+
+        // PHP PCRE `#...#`, `~...~`, `%...%`, `!...!` WITHOUT `/D` MUST still union `\n`!
+        for pat in [
+            r"#^[a-z0-9]+$#",
+            r"~^[a-z0-9]+$~",
+            r"%^[a-z0-9]+$%",
+            r"!^[a-z0-9]+$!",
+        ] {
+            let cs = compile_anchored_regex_charset_for_lang(pat, "php", true, true)
+                .unwrap_or_else(|| panic!("PHP pattern {pat} should compile"));
+            assert!(cs.contains_byte(b'\n'), "{pat} without /D must include \\n");
+            assert_eq!(hazards_cleared_by_charset(cs) & HAZ_CMDI, 0);
+            assert_eq!(hazards_cleared_by_charset(cs) & HAZ_HEADER, 0);
+        }
+        // PHP PCRE WITH `/D` or `\A...\z` excludes `\n`!
+        for pat in [
+            r"#^[a-z0-9]+$#D",
+            r"~^[a-z0-9]+$~D",
+            r"#\A[a-z0-9]+\z#",
+            r"~\A[a-z0-9]+\z~",
+        ] {
+            let cs = compile_anchored_regex_charset_for_lang(pat, "php", true, true)
+                .unwrap_or_else(|| panic!("PHP strict pattern {pat} should compile"));
+            assert!(!cs.contains_byte(b'\n'), "{pat} must exclude \\n");
+            assert_ne!(hazards_cleared_by_charset(cs) & HAZ_CMDI, 0);
+            assert_ne!(hazards_cleared_by_charset(cs) & HAZ_HEADER, 0);
+        }
+
+        // Anchored HTTP scheme regex helper: accepts anchored backslash-/whitespace-free http(s)://,
+        // rejects wildcards (`^https?://.*$`), unanchored, top-level alt, multiline, or missing `\\` exclusion.
+        assert!(is_anchored_http_scheme_regex(r"^https?://[^[:space:]\]+$"));
+        assert!(is_anchored_http_scheme_regex(r"^https://[a-z0-9./-]+$"));
+        assert!(!is_anchored_http_scheme_regex(r"^https?://.*$"));
+        assert!(!is_anchored_http_scheme_regex(r"^https?://[^[:space:]]+$"));
+        assert!(!is_anchored_http_scheme_regex(r"https?://[^[:space:]]+"));
+        assert!(!is_anchored_http_scheme_regex(r"^https?://foo|file://bar$"));
+        assert!(!is_anchored_http_scheme_regex(r"/^https?:\/\/foo$/m"));
+
+        // Negative denylist strip MUST reject `/y` (JS sticky) and `/A` (PHP PCRE_ANCHORED)
+        assert!(charset_for_regex_strip_for_lang(r"/[\r\n]/A", "php", false).is_none());
+        assert!(charset_for_regex_strip_for_lang(r"/[\r\n]/y", "javascript", false).is_none());
+        assert!(charset_for_regex_strip_for_lang(r"/[\r\n]/", "php", false).is_some());
     }
 }

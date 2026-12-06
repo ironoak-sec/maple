@@ -5393,3 +5393,535 @@ void f(CURL *c) {
         );
     }
 }
+
+#[test]
+fn wave10_derived_parse_pcre_bash_and_cross_language_guards_e2e() {
+    let scanner = Scanner::new(ScanConfig::default());
+
+    // -------------------------------------------------------------------------
+    // A. Provably safe cases across C#, Java, Python, Go, PHP, Bash, JS, TS
+    // -------------------------------------------------------------------------
+    let safe_cases: &[(&str, &str, &str)] = &[
+        (
+            "safe_cs_try_parse_null_guard.cs",
+            "csharp",
+            r#"
+using System;
+using System.CodeDom.Compiler;
+using System.Web;
+class C {
+    void Handle(HttpRequest req) {
+        string data = req.QueryString["n"];
+        int? parsedNum = null;
+        try {
+            parsedNum = int.Parse(data);
+        } catch (FormatException) {}
+        if (parsedNum != null) {
+            CodeDomProvider.CreateProvider("CSharp").CompileAssemblyFromSource(null, "return (1 + " + data + ");");
+        }
+    }
+}
+"#,
+        ),
+        (
+            "safe_java_try_valueof_null_guard.java",
+            "java",
+            r#"
+import javax.servlet.http.HttpServletRequest;
+import javax.xml.xpath.*;
+class C {
+    void handle(HttpServletRequest req) throws Exception {
+        String data = req.getParameter("id");
+        Integer parsed = null;
+        try {
+            parsed = Integer.valueOf(data);
+        } catch (NumberFormatException e) {}
+        if (parsed != null) {
+            XPathFactory.newInstance().newXPath().compile("/u[@id='" + data + "']");
+        }
+    }
+}
+"#,
+        ),
+        (
+            "safe_python_try_int_none_guard.py",
+            "python",
+            r#"
+import sqlite3
+def handle(request):
+    data = request.GET.get("id", "")
+    parsed = None
+    try:
+        parsed = int(data)
+    except ValueError:
+        pass
+    if parsed is not None:
+        sqlite3.connect(":memory:").execute("SELECT * FROM t WHERE id = '" + data + "'")
+"#,
+        ),
+        (
+            "safe_go_strconv_atoi_err_nil.go",
+            "go",
+            r#"
+package main
+import (
+    "database/sql"
+    "net/http"
+    "strconv"
+)
+func handle(w http.ResponseWriter, r *http.Request, db *sql.DB) {
+    data := r.URL.Query().Get("id")
+    if _, err := strconv.Atoi(data); err == nil {
+        db.Query("SELECT * FROM users WHERE id = '" + data + "'")
+    }
+}
+"#,
+        ),
+        (
+            "safe_python_set_allowlist_and_fullmatch.py",
+            "python",
+            r#"
+import re
+from pathlib import Path
+import sqlite3
+def handle(request):
+    data = request.GET.get("f", "")
+    allowed = {'config.json', 'index.html', 'readme.md'}
+    if data not in allowed:
+        return
+    Path('/var/app/data/' + data).write_text('ok')
+def handle_order(request):
+    col = request.GET.get("col", "")
+    if not re.fullmatch("^(asc|desc|name|created)$", str(col)):
+        return
+    sqlite3.connect(":memory:").execute("SELECT * FROM users ORDER BY " + str(col))
+"#,
+        ),
+        (
+            "safe_php_pcre_delim_d_and_elvis_url.php",
+            "php",
+            r#"<?php
+function handle_cmd() {
+    $data = $_GET['id'];
+    if (!preg_match('#^[a-z0-9]+$#D', $data)) { return; }
+    exec('echo ' . $data);
+}
+function handle_url() {
+    $data = $_GET['url'];
+    $scheme = strtolower((string) parse_url($data, PHP_URL_SCHEME));
+    $host = parse_url($data, PHP_URL_HOST) ?: '';
+    if (!in_array($scheme, ['http', 'https'], true) || preg_match('/[\x00-\x20\\\\]/', (string) $data) || !preg_match('#^(api\\.example\\.com|cdn\\.example\\.com)$#', $host)) {
+        return;
+    }
+    file_get_contents((string) $data);
+}
+"#,
+        ),
+        (
+            "safe_java_equals_demorgan_and_uri_create.java",
+            "java",
+            r#"
+import javax.servlet.http.HttpServletRequest;
+import javax.xml.xpath.*;
+import java.net.Socket;
+class C {
+    record User(@NotNull @Pattern(regexp = "^[a-z]+$") String groups) { String f() { return foo(); } }
+    void handleBool(HttpServletRequest req) throws Exception {
+        String data = req.getParameter("flag");
+        if (!("true".equals(data) || "false".equals(data))) { return; }
+        XPathFactory.newInstance().newXPath().compile("/u[@flag='" + data + "']");
+    }
+    void handleUri(HttpServletRequest req) throws Exception {
+        String data = req.getParameter("u");
+        java.net.URI parsed = java.net.URI.create(data);
+        String parsedHost = parsed.getHost() == null ? "" : parsed.getHost();
+        if (!parsedHost.matches("^(api\\.example\\.com|cdn\\.example\\.com)$")) { return; }
+        new Socket(parsedHost, 80).close();
+    }
+    void handleRecord(HttpServletRequest req) throws Exception {
+        String data = req.getParameter("u");
+        jakarta.validation.Validator v = jakarta.validation.Validation.buildDefaultValidatorFactory().getValidator();
+        if (!v.validate(new User(data)).isEmpty()) { return; }
+        XPathFactory.newInstance().newXPath().compile("/u[@name='" + data + "']");
+    }
+}
+"#,
+        ),
+        (
+            "safe_ts_replace_g_execfile_and_libxml_as.ts",
+            "typescript",
+            r#"
+import { Request, Response } from "express";
+import * as childProcess from "child_process";
+import * as libxmljs from "libxmljs";
+export function handle(req: Request, res: Response) {
+    const data = String(req.query.q || "");
+    const safeHtml = data.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#x27;");
+    res.send("<section>" + safeHtml + "</section>");
+    childProcess.execFile("echo", [String(data)], (_err, stdout) => console.log(stdout));
+    libxmljs.parseXml(data, { noent: false, dtdload: false, nonet: true } as libxmljs.XMLParseOptions);
+}
+"#,
+        ),
+    ];
+
+    for &(fname, lang, src) in safe_cases {
+        let rep = scanner
+            .scan_in_memory(&[(fname.to_string(), lang, src.into())])
+            .unwrap_or_else(|e| panic!("scan {fname}: {e}"));
+        let p1: Vec<_> = rep
+            .findings
+            .iter()
+            .filter(|f| {
+                !matches!(
+                    f.rule_id.as_str(),
+                    "maple/weak-hash" | "maple/weak-cipher" | "maple/insecure-cookie"
+                )
+            })
+            .collect();
+        assert!(
+            p1.is_empty(),
+            "Provably safe `{fname}` must have 0 P1 findings; got {p1:?}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // B. Adversarial Red-Team Bypasses (EVERY SINGLE ONE MUST STILL FIRE!)
+    // -------------------------------------------------------------------------
+    let bypass_cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "rt10_cs_non_null_before_try.cs",
+            "csharp",
+            r#"
+using System;
+using System.CodeDom.Compiler;
+using System.Web;
+class C {
+    void Handle(HttpRequest req) {
+        string data = req.QueryString["n"];
+        int? parsedNum = 0;
+        try { parsedNum = int.Parse(data); } catch (FormatException) {}
+        if (parsedNum != null) {
+            CodeDomProvider.CreateProvider("CSharp").CompileAssemblyFromSource(null, "return (1 + " + data + ");");
+        }
+    }
+}
+"#,
+            "maple/code-injection",
+        ),
+        (
+            "rt10_cs_catch_sets_default.cs",
+            "csharp",
+            r#"
+using System;
+using System.CodeDom.Compiler;
+using System.Web;
+class C {
+    void Handle(HttpRequest req) {
+        string data = req.QueryString["n"];
+        int? parsedNum = null;
+        try { parsedNum = int.Parse(data); } catch (FormatException) { parsedNum = 0; }
+        if (parsedNum != null) {
+            CodeDomProvider.CreateProvider("CSharp").CompileAssemblyFromSource(null, "return (1 + " + data + ");");
+        }
+    }
+}
+"#,
+            "maple/code-injection",
+        ),
+        (
+            "rt10_cs_data_mutated_after_parse.cs",
+            "csharp",
+            r#"
+using System;
+using System.CodeDom.Compiler;
+using System.Web;
+class C {
+    void Handle(HttpRequest req) {
+        string data = req.QueryString["n"];
+        string evil = req.QueryString["evil"];
+        int? parsedNum = null;
+        try { parsedNum = int.Parse(data); } catch (FormatException) {}
+        data = evil;
+        if (parsedNum != null) {
+            CodeDomProvider.CreateProvider("CSharp").CompileAssemblyFromSource(null, "return (1 + " + data + ");");
+        }
+    }
+}
+"#,
+            "maple/code-injection",
+        ),
+        (
+            "rt10_php_pcre_no_d_modifier_cmdi.php",
+            "php",
+            r#"<?php
+function f() {
+    $data = $_GET['id'];
+    if (!preg_match('#^[a-z0-9]+$#', $data)) { return; }
+    exec('echo ' . $data);
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "rt10_php_multibyte_crlf_regex.php",
+            "php",
+            r#"<?php
+function f() {
+    $data = $_GET['h'];
+    if (preg_match('/\r\n/', $data)) { return; }
+    header('X-Test: ' . $data);
+}
+"#,
+            "maple/header-injection",
+        ),
+        (
+            "rt10_bash_quoted_regex_rhs.sh",
+            "bash",
+            r#"#!/bin/bash
+f() {
+    data="$QUERY_STRING"
+    _re='^[a-z0-9]+$'
+    if [[ ! "$data" =~ "$_re" ]]; then exit 1; fi
+    eval echo "$data"
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "rt10_js_replace_missing_g_flag.js",
+            "javascript",
+            r#"
+function handle(req, res) {
+    const data = String(req.query.q || "");
+    const broken = data.replace(/</, "&lt;").replace(/>/, "&gt;").replace(/"/, "&quot;").replace(/'/, "&#x27;");
+    res.send("<section>" + broken + "</section>");
+}
+"#,
+            "maple/xss",
+        ),
+        (
+            "rt10_ts_execfile_shell_true.ts",
+            "typescript",
+            r#"
+import { Request } from "express";
+import * as childProcess from "child_process";
+export function handle(req: Request) {
+    const data = String(req.query.q || "");
+    childProcess.execFile("echo", [data], { shell: true }, () => {});
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "rt10_ts_libxml_noent_true_as.ts",
+            "typescript",
+            r#"
+import { Request } from "express";
+import * as libxmljs from "libxmljs";
+export function handle(req: Request) {
+    const data = String(req.body.xml || "");
+    libxmljs.parseXml(data, { noent: true, nonet: true } as libxmljs.XMLParseOptions);
+}
+"#,
+            "maple/xxe",
+        ),
+        (
+            "rt10_java_demorgan_partial_equals.java",
+            "java",
+            r#"
+import javax.servlet.http.HttpServletRequest;
+import javax.xml.xpath.*;
+class C {
+    void handle(HttpServletRequest req, boolean isAdmin) throws Exception {
+        String data = req.getParameter("flag");
+        if (!("true".equals(data) || isAdmin)) { return; }
+        XPathFactory.newInstance().newXPath().compile("/u[@flag='" + data + "']");
+    }
+}
+"#,
+            "maple/xpathi",
+        ),
+        // Audit #1: `is_inline_js_callback` bypasses (`getOpts(() => ...)`, `asyncGetOpts(() => ...)`, IIFEs)
+        (
+            "rt10_js_execfile_getopts_arrow.js",
+            "javascript",
+            r#"
+const child_process = require("child_process");
+function handle(req) {
+    const user = String(req.query.q || "");
+    child_process.execFile("ls", [user], getOpts(() => ({ shell: true })));
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "rt10_js_execfile_asyncgetopts_arrow.js",
+            "javascript",
+            r#"
+const child_process = require("child_process");
+function handle(req) {
+    const user = String(req.query.q || "");
+    child_process.execFile("ls", [user], asyncGetOpts(() => ({ shell: true })));
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "rt10_js_execfile_fn_iife.js",
+            "javascript",
+            r#"
+const child_process = require("child_process");
+function handle(req) {
+    const user = String(req.query.q || "");
+    child_process.execFile("ls", [user], (function(){ return { shell: true }; })());
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "rt10_js_execfile_unwrapped_fn_iife.js",
+            "javascript",
+            r#"
+const child_process = require("child_process");
+function handle(req) {
+    const user = String(req.query.q || "");
+    child_process.execFile("ls", [user], function(){ return { shell: true }; }());
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "rt10_js_execfile_arrow_iife.js",
+            "javascript",
+            r#"
+const child_process = require("child_process");
+function handle(req) {
+    const user = String(req.query.q || "");
+    child_process.execFile("ls", [user], (() => ({ shell: true }))());
+}
+"#,
+            "maple/cmdi",
+        ),
+        // Audit #2: Negative denylist `/A` (PHP PCRE_ANCHORED), `/y` (JS sticky), and 5-arg `preg_match(..., $off)`
+        (
+            "rt10_php_denylist_pcre_anchored_flag.php",
+            "php",
+            r#"<?php
+function f() {
+    $x = $_GET['h'];
+    if (preg_match('/[\r\n]/A', $x)) { return; }
+    header('X-Val: ' . $x);
+}
+"#,
+            "maple/header-injection",
+        ),
+        (
+            "rt10_js_denylist_sticky_y_flag.js",
+            "javascript",
+            r#"
+function f(req, res) {
+    const x = String(req.query.h || "");
+    if (/[\r\n]/y.test(x)) { return; }
+    res.setHeader("X-Val", x);
+}
+"#,
+            "maple/header-injection",
+        ),
+        (
+            "rt10_php_denylist_5arg_offset.php",
+            "php",
+            r#"<?php
+function f() {
+    $x = $_GET['h'];
+    $off = 4;
+    if (preg_match('/[\r\n]/', $x, $m, 0, $off)) { return; }
+    header('X-Val: ' . $x);
+}
+"#,
+            "maple/header-injection",
+        ),
+        // Audit #3: Bash RFC 3986 URL origin bypasses (`^https?://.*$`, quoted `"*@*"`, broken `sed`)
+        (
+            "rt10_bash_ssrf_wildcard_url_re.sh",
+            "bash",
+            r#"#!/bin/bash
+f() {
+    data="$HTTP_HOST"
+    _url_re='^https?://.*$'
+    if [[ ! "$data" =~ $_url_re ]]; then exit 1; fi
+    _authority=$(printf '%s' "$data" | sed -E 's|^[a-zA-Z]+://||; s|[/?#].*||')
+    _host="${_authority%%:*}"
+    _host_re='^(api\.example\.com|cdn\.example\.com)$'
+    if [[ "$_authority" == *@* || ! "$_host" =~ $_host_re ]]; then exit 1; fi
+    curl -s -- "$data"
+}
+"#,
+            "maple/ssrf",
+        ),
+        (
+            "rt10_bash_ssrf_quoted_at_glob.sh",
+            "bash",
+            r#"#!/bin/bash
+f() {
+    data="$HTTP_HOST"
+    _url_re='^https?://[^[:space:]\]+$'
+    if [[ ! "$data" =~ $_url_re ]]; then exit 1; fi
+    _authority=$(printf '%s' "$data" | sed -E 's|^[a-zA-Z]+://||; s|[/?#].*||')
+    _host="${_authority%%:*}"
+    _host_re='^(api\.example\.com|cdn\.example\.com)$'
+    if [[ "$_authority" == "*@*" || ! "$_host" =~ $_host_re ]]; then exit 1; fi
+    curl -s -- "$data"
+}
+"#,
+            "maple/ssrf",
+        ),
+        (
+            "rt10_bash_ssrf_broken_sed.sh",
+            "bash",
+            r#"#!/bin/bash
+f() {
+    data="$HTTP_HOST"
+    _url_re='^https?://[^[:space:]\]+$'
+    if [[ ! "$data" =~ $_url_re ]]; then exit 1; fi
+    _authority=$(printf '%s' "$data" | sed 's|://||; s|[/?#]|_|')
+    _host="${_authority%%:*}"
+    _host_re='^(api\.example\.com|cdn\.example\.com)$'
+    if [[ "$_authority" == *@* || ! "$_host" =~ $_host_re ]]; then exit 1; fi
+    curl -s -- "$data"
+}
+"#,
+            "maple/ssrf",
+        ),
+        // Audit #4: Java record `@Pattern` with `groups = ...` MUST still fire!
+        (
+            "rt10_java_record_pattern_groups.java",
+            "java",
+            r#"
+import javax.servlet.http.HttpServletRequest;
+import javax.xml.xpath.*;
+class C {
+    record Bad(@Pattern(regexp = "^[a-z]+$", groups = MyGroup.class) String name) {}
+    void handle(HttpServletRequest req) throws Exception {
+        String data = req.getParameter("u");
+        jakarta.validation.Validator v = jakarta.validation.Validation.buildDefaultValidatorFactory().getValidator();
+        if (!v.validate(new Bad(data)).isEmpty()) { return; }
+        XPathFactory.newInstance().newXPath().compile("/u[@name='" + data + "']");
+    }
+}
+"#,
+            "maple/xpathi",
+        ),
+    ];
+
+    for &(fname, lang, src, expected_rule) in bypass_cases {
+        let rep = scanner
+            .scan_in_memory(&[(fname.to_string(), lang, src.into())])
+            .unwrap_or_else(|e| panic!("scan {fname}: {e}"));
+        assert!(
+            rep.findings.iter().any(|f| f.rule_id == expected_rule),
+            "Wave 10 Red-Team bypass `{fname}` MUST fire `{expected_rule}`; got {:?}",
+            rep.findings
+        );
+    }
+}

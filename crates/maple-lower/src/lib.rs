@@ -14258,4 +14258,303 @@ void cpp_vuln_virtual_lambda_agg_ifstream_stl(const httplib::Request &req, httpl
             );
         }
     }
+
+    #[test]
+    fn wave10_derived_parse_bash_php_python_java_js_ts_theorems() {
+        // 1. C# Exception-Guarded Derived-Parse Proof Theorem (safe vs 5 adversarial bypasses)
+        let cs_src = r#"
+using System;
+using System.CodeDom.Compiler;
+using System.Web;
+
+class DerivedParseTest {
+    void SafeNullTryParseCheck(HttpRequest req) {
+        string data = req.QueryString["id"];
+        int? parsedNum = null;
+        try {
+            parsedNum = int.Parse(data);
+        } catch (FormatException) {
+            Console.WriteLine("invalid");
+        }
+        if (parsedNum != null) {
+            CodeDomProvider.CreateProvider("CSharp").CompileAssemblyFromSource(null, "return (10 + " + data + ");");
+        }
+    }
+
+    void SafeHasValueCheck(HttpRequest req) {
+        string data = req.QueryString["id"];
+        int? parsedNum = null;
+        try {
+            parsedNum = int.Parse(data);
+        } catch (FormatException) {}
+        if (parsedNum.HasValue) {
+            CodeDomProvider.CreateProvider("CSharp").CompileAssemblyFromSource(null, "return (10 + " + data + ");");
+        }
+    }
+
+    void SafeTryParseDirect(HttpRequest req) {
+        string data = req.QueryString["id"];
+        if (int.TryParse(data, out _)) {
+            CodeDomProvider.CreateProvider("CSharp").CompileAssemblyFromSource(null, "return (10 + " + data + ");");
+        }
+    }
+
+    void BypassInitNonNullBeforeTry(HttpRequest req) {
+        string data = req.QueryString["id"];
+        int? parsedNum = 0;
+        try {
+            parsedNum = int.Parse(data);
+        } catch (FormatException) {}
+        if (parsedNum != null) {
+            CodeDomProvider.CreateProvider("CSharp").CompileAssemblyFromSource(null, "return (10 + " + data + ");");
+        }
+    }
+
+    void BypassCatchAssignsNonNull(HttpRequest req) {
+        string data = req.QueryString["id"];
+        int? parsedNum = null;
+        try {
+            parsedNum = int.Parse(data);
+        } catch (FormatException) {
+            parsedNum = 0;
+        }
+        if (parsedNum != null) {
+            CodeDomProvider.CreateProvider("CSharp").CompileAssemblyFromSource(null, "return (10 + " + data + ");");
+        }
+    }
+
+    void BypassMutateDataAfterParse(HttpRequest req) {
+        string data = req.QueryString["id"];
+        string other = req.QueryString["payload"];
+        int? parsedNum = null;
+        try {
+            parsedNum = int.Parse(data);
+        } catch (FormatException) {}
+        data = other;
+        if (parsedNum != null) {
+            CodeDomProvider.CreateProvider("CSharp").CompileAssemblyFromSource(null, "return (10 + " + data + ");");
+        }
+    }
+
+    void BypassNonNullWriteInsideTryBeforeThrow(HttpRequest req) {
+        string data = req.QueryString["id"];
+        int? parsedNum = null;
+        try {
+            parsedNum = 0;
+            parsedNum = int.Parse(data);
+        } catch (FormatException) {}
+        if (parsedNum != null) {
+            CodeDomProvider.CreateProvider("CSharp").CompileAssemblyFromSource(null, "return (10 + " + data + ");");
+        }
+    }
+
+    void BypassCrlfHeaderAfterIntParse(HttpRequest req, HttpResponse resp) {
+        string data = req.QueryString["id"];
+        int? parsedNum = null;
+        try {
+            parsedNum = int.Parse(data);
+        } catch (FormatException) {}
+        if (parsedNum != null) {
+            resp.AddHeader("X-Id", data);
+        }
+    }
+}
+"#;
+        let mut cs_files = vec![parse_and_lower(0, "wave10.cs", "csharp", cs_src)];
+        let (_, cs_hits) = solve_linked_workspace(&mut cs_files);
+        let csfid = |name: &str| {
+            cs_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("missing C# fn {name}"))
+                .func_id
+        };
+        for safe_fn in [
+            "SafeNullTryParseCheck",
+            "SafeHasValueCheck",
+            "SafeTryParseDirect",
+        ] {
+            let gid = csfid(safe_fn);
+            assert!(
+                !cs_hits.iter().any(|(g, h)| *g == gid && h.rule_id == 10),
+                "Safe C# `{safe_fn}` must have 0 code-injection hits; hits = {:?}",
+                cs_hits
+                    .iter()
+                    .filter(|(g, _)| *g == gid)
+                    .collect::<Vec<_>>()
+            );
+        }
+        for vuln_fn in [
+            "BypassInitNonNullBeforeTry",
+            "BypassCatchAssignsNonNull",
+            "BypassMutateDataAfterParse",
+            "BypassNonNullWriteInsideTryBeforeThrow",
+        ] {
+            let gid = csfid(vuln_fn);
+            assert!(
+                cs_hits.iter().any(|(g, h)| *g == gid && h.rule_id == 10),
+                "Bypass C# `{vuln_fn}` MUST STILL fire code-injection (rule 10); hits = {:?}",
+                cs_hits
+                    .iter()
+                    .filter(|(g, _)| *g == gid)
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            cs_hits
+                .iter()
+                .any(|(g, h)| *g == csfid("BypassCrlfHeaderAfterIntParse") && h.rule_id == 12),
+            "C# int.Parse allows trailing CRLF whitespace -> Header Injection (rule 12) MUST STILL fire; hits = {cs_hits:?}"
+        );
+
+        // 2. Bash `=~` quoted-RHS rejection, copy-alias fallback, backtick basename, & RFC 3986 URL guard
+        let bash_src = r#"#!/bin/bash
+safe_fallback_copy_alias() {
+  data="$QUERY_STRING"
+  arg="$data"
+  _re='^[a-z0-9]+$'
+  if [[ ! "$data" =~ $_re ]]; then arg="safe"; fi
+  eval echo "$arg"
+}
+safe_backtick_basename() {
+  data="$HTTP_HOST"
+  checked="/var/app/data/`basename -- "$data"`"
+  cat "$checked"
+}
+safe_url_origin() {
+  data="$HTTP_HOST"
+  _url_re='^https?://[^[:space:]\]+$'
+  if [[ ! "$data" =~ $_url_re ]]; then exit 1; fi
+  _authority=$(printf '%s' "$data" | sed -E 's|^[a-zA-Z]+://||; s|[/?#].*||')
+  _host="${_authority%%:*}"
+  _host_re='^(api\.example\.com|cdn\.example\.com)$'
+  if [[ "$_authority" == *@* || ! "$_host" =~ $_host_re ]]; then exit 1; fi
+  curl -s -- "$data"
+}
+bypass_quoted_rhs_regex() {
+  data="$QUERY_STRING"
+  _re='^[a-z0-9]+$'
+  if [[ ! "$data" =~ "$_re" ]]; then exit 1; fi
+  eval echo "$data"
+}
+bypass_dynamic_rhs_regex() {
+  data="$QUERY_STRING"
+  _re="$HTTP_HOST"
+  if [[ ! "$data" =~ $_re ]]; then exit 1; fi
+  eval echo "$data"
+}
+bypass_unreassigned_data_after_fallback() {
+  data="$QUERY_STRING"
+  arg="$data"
+  _re='^[a-z0-9]+$'
+  if [[ ! "$data" =~ $_re ]]; then arg="safe"; fi
+  eval echo "$data"
+}
+bypass_ssrf_missing_userinfo_at_check() {
+  data="$HTTP_HOST"
+  _url_re='^https?://[^[:space:]\]+$'
+  if [[ ! "$data" =~ $_url_re ]]; then exit 1; fi
+  _authority=$(printf '%s' "$data" | sed -E 's|^[a-zA-Z]+://||; s|[/?#].*||')
+  _host="${_authority%%:*}"
+  _host_re='^(api\.example\.com|cdn\.example\.com)$'
+  if [[ ! "$_host" =~ $_host_re ]]; then exit 1; fi
+  curl -s -- "$data"
+}
+bypass_ssrf_missing_scheme_check() {
+  data="$HTTP_HOST"
+  _authority=$(printf '%s' "$data" | sed -E 's|^[a-zA-Z]+://||; s|[/?#].*||')
+  _host="${_authority%%:*}"
+  _host_re='^(api\.example\.com|cdn\.example\.com)$'
+  if [[ "$_authority" == *@* || ! "$_host" =~ $_host_re ]]; then exit 1; fi
+  curl -s -- "$data"
+}
+bypass_ssrf_wildcard_url_re() {
+  data="$HTTP_HOST"
+  _url_re='^https?://.*$'
+  if [[ ! "$data" =~ $_url_re ]]; then exit 1; fi
+  _authority=$(printf '%s' "$data" | sed -E 's|^[a-zA-Z]+://||; s|[/?#].*||')
+  _host="${_authority%%:*}"
+  _host_re='^(api\.example\.com|cdn\.example\.com)$'
+  if [[ "$_authority" == *@* || ! "$_host" =~ $_host_re ]]; then exit 1; fi
+  curl -s -- "$data"
+}
+bypass_ssrf_quoted_at_glob() {
+  data="$HTTP_HOST"
+  _url_re='^https?://[^[:space:]\]+$'
+  if [[ ! "$data" =~ $_url_re ]]; then exit 1; fi
+  _authority=$(printf '%s' "$data" | sed -E 's|^[a-zA-Z]+://||; s|[/?#].*||')
+  _host="${_authority%%:*}"
+  _host_re='^(api\.example\.com|cdn\.example\.com)$'
+  if [[ "$_authority" == "*@*" || ! "$_host" =~ $_host_re ]]; then exit 1; fi
+  curl -s -- "$data"
+}
+bypass_ssrf_broken_sed_script() {
+  data="$HTTP_HOST"
+  _url_re='^https?://[^[:space:]\]+$'
+  if [[ ! "$data" =~ $_url_re ]]; then exit 1; fi
+  _authority=$(printf '%s' "$data" | sed 's|://||; s|[/?#]|_|')
+  _host="${_authority%%:*}"
+  _host_re='^(api\.example\.com|cdn\.example\.com)$'
+  if [[ "$_authority" == *@* || ! "$_host" =~ $_host_re ]]; then exit 1; fi
+  curl -s -- "$data"
+}
+safe_url_origin_strict_charset() {
+  data="$HTTP_HOST"
+  _url_re='^https://[a-z0-9./-]+$'
+  if [[ ! "$data" =~ $_url_re ]]; then exit 1; fi
+  _authority=$(printf '%s' "$data" | sed -E 's|^[a-zA-Z]+://||; s|[/?#].*||')
+  _host="${_authority%%:*}"
+  _host_re='^(api\.example\.com|cdn\.example\.com)$'
+  if [[ "$_authority" == *@* || ! "$_host" =~ $_host_re ]]; then exit 1; fi
+  curl -s -- "$data"
+}
+"#;
+        let mut sh_files = vec![parse_and_lower(0, "wave10.sh", "bash", bash_src)];
+        let (_, sh_hits) = solve_linked_workspace(&mut sh_files);
+        let shfid = |name: &str| {
+            sh_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("missing bash fn {name}"))
+                .func_id
+        };
+        for safe_fn in [
+            "safe_fallback_copy_alias",
+            "safe_backtick_basename",
+            "safe_url_origin",
+            "safe_url_origin_strict_charset",
+        ] {
+            let gid = shfid(safe_fn);
+            assert!(
+                !sh_hits.iter().any(|(g, h)| *g == gid && h.rule_id <= 15),
+                "Safe bash `{safe_fn}` must have 0 injection hits; hits = {:?}",
+                sh_hits
+                    .iter()
+                    .filter(|(g, _)| *g == gid)
+                    .collect::<Vec<_>>()
+            );
+        }
+        for (vuln_fn, rule) in [
+            ("bypass_quoted_rhs_regex", 2u32),
+            ("bypass_dynamic_rhs_regex", 2),
+            ("bypass_unreassigned_data_after_fallback", 2),
+            ("bypass_ssrf_missing_userinfo_at_check", 5),
+            ("bypass_ssrf_missing_scheme_check", 5),
+            ("bypass_ssrf_wildcard_url_re", 5),
+            ("bypass_ssrf_quoted_at_glob", 5),
+            ("bypass_ssrf_broken_sed_script", 5),
+        ] {
+            let gid = shfid(vuln_fn);
+            assert!(
+                sh_hits.iter().any(|(g, h)| *g == gid && h.rule_id == rule),
+                "Bypass bash `{vuln_fn}` MUST fire rule {rule}; hits = {:?}",
+                sh_hits
+                    .iter()
+                    .filter(|(g, _)| *g == gid)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
 }
