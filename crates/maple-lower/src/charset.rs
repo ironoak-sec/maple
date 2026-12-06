@@ -605,6 +605,29 @@ pub fn compile_anchored_regex_charset_for_lang(
     require_start: bool,
     require_end: bool,
 ) -> Option<MapleCharSet128> {
+    compile_anchored_regex_charset_with_nl_info(pattern, lang, require_start, require_end)
+        .map(|(cs, _)| cs)
+}
+
+/// Returns `true` iff `pattern` compiles as an anchored regex whose ONLY permitted `\n` comes
+/// strictly from a trailing-newline end anchor (`$` without `/D` in PHP, `$` in Python/Perl, or
+/// `\Z`), meaning `\n` can NEVER appear in the interior of a matched string followed by another token.
+pub fn regex_newline_is_trailing_only_for_lang(
+    pattern: &str,
+    lang: &str,
+    require_start: bool,
+    require_end: bool,
+) -> bool {
+    compile_anchored_regex_charset_with_nl_info(pattern, lang, require_start, require_end)
+        .is_some_and(|(_, trailing_only_nl)| trailing_only_nl)
+}
+
+fn compile_anchored_regex_charset_with_nl_info(
+    pattern: &str,
+    lang: &str,
+    require_start: bool,
+    require_end: bool,
+) -> Option<(MapleCharSet128, bool)> {
     let parsed = parse_regex_delimiters(pattern)?;
     if parsed.extended || parsed.anchored_or_sticky {
         return None;
@@ -684,11 +707,12 @@ pub fn compile_anchored_regex_charset_for_lang(
         || (has_dollar_end
             && ((require_end && matches!(lang_lower.as_str(), "python" | "perl"))
                 || (matches!(lang_lower.as_str(), "php" | "php_only") && !parsed.dollar_endonly)));
+    let trailing_only_nl = allows_trailing_newline && !cs.contains_byte(b'\n');
     if allows_trailing_newline {
         cs = cs.with_byte(b'\n');
     }
 
-    Some(cs)
+    Some((cs, trailing_only_nl))
 }
 
 /// Returns `true` iff `pattern` compiles as a strictly anchored regex (with NO trailing `\n`

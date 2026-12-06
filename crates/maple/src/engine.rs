@@ -1321,8 +1321,15 @@ fn refine_file_include_codei_summary(
         let Some(sym) = eval_symbolic_string(ws_funcs, gid as u32, inst.src1, idx as u32) else {
             return;
         };
-        let (holes, _, _) =
-            build_hole_constraints(&sym, scratch, None, Some(maple_abi::HAZ_PATH), false);
+        let (holes, _, _) = build_hole_constraints(
+            &sym,
+            scratch,
+            None,
+            Some(maple_abi::HAZ_PATH),
+            false,
+            idx as u32,
+            &func.trailing_only_nl_sinks,
+        );
         if !matches!(
             prove_path_containment(&sym.template, &holes),
             PathVerdict::PathInvariant { .. }
@@ -1463,8 +1470,15 @@ fn analyze_function_pass3(
                     if b.known_rule_id.is_some() && b.known_rule_id != Some(hit.rule_id) {
                         continue;
                     }
-                    let (holes, _, _) =
-                        build_hole_constraints(&b.template, scratch, fb_cs, None, hit.rule_id == 1);
+                    let (holes, _, _) = build_hole_constraints(
+                        &b.template,
+                        scratch,
+                        fb_cs,
+                        None,
+                        hit.rule_id == 1,
+                        hit.inst_idx,
+                        &func.trailing_only_nl_sinks,
+                    );
                     match prove_differential_ast(embedded_lang, &b.template.template, &holes) {
                         DifferentialVerdict::AstInvariant { .. } => {
                             checked_any = true;
@@ -1501,8 +1515,15 @@ fn analyze_function_pass3(
             } else if let Some(sym) =
                 eval_symbolic_string(ctx.ws_funcs, gid as u32, hit.var_id as u16, hit.inst_idx)
             {
-                let (holes, _, _) =
-                    build_hole_constraints(&sym, scratch, fb_cs, None, hit.rule_id == 1);
+                let (holes, _, _) = build_hole_constraints(
+                    &sym,
+                    scratch,
+                    fb_cs,
+                    None,
+                    hit.rule_id == 1,
+                    hit.inst_idx,
+                    &func.trailing_only_nl_sinks,
+                );
                 match prove_differential_ast(embedded_lang, &sym.template, &holes) {
                     DifferentialVerdict::AstInvariant { .. } => {
                         *sec_suppressed += 1;
@@ -1560,8 +1581,15 @@ fn analyze_function_pass3(
                 eval_symbolic_string(ctx.ws_funcs, gid as u32, hit.var_id as u16, hit.inst_idx)
         {
             let fb_cs = (!hit_charset.is_empty()).then_some(hit_charset);
-            let (holes, _, _) =
-                build_hole_constraints(&sym, scratch, fb_cs, Some(maple_abi::HAZ_PATH), false);
+            let (holes, _, _) = build_hole_constraints(
+                &sym,
+                scratch,
+                fb_cs,
+                Some(maple_abi::HAZ_PATH),
+                false,
+                hit.inst_idx,
+                &func.trailing_only_nl_sinks,
+            );
             match prove_path_containment(&sym.template, &holes) {
                 PathVerdict::PathInvariant { .. } => {
                     *sec_suppressed += 1;
@@ -1600,7 +1628,15 @@ fn analyze_function_pass3(
             } else {
                 maple_abi::HAZ_REDIRECT
             };
-            let (holes, _, _) = build_hole_constraints(&sym, scratch, fb_cs, Some(haz), false);
+            let (holes, _, _) = build_hole_constraints(
+                &sym,
+                scratch,
+                fb_cs,
+                Some(haz),
+                false,
+                hit.inst_idx,
+                &func.trailing_only_nl_sinks,
+            );
             match prove_url_origin_invariance(&sym.template, &holes, hit.rule_id) {
                 UrlVerdict::OriginInvariant { .. } => {
                     // Raw HTTP header setters (`AddHeader("Location", "/path?x=" + data)`) remain
@@ -1876,6 +1912,8 @@ fn analyze_function_pass3(
                 None,
                 Some(embedded_lang.hazard_bit()),
                 rule_id == 1,
+                inst_idx,
+                &func.trailing_only_nl_sinks,
             );
             if !has_ext {
                 continue;
@@ -2000,8 +2038,15 @@ fn analyze_function_pass3(
                 else {
                     continue;
                 };
-                let (holes, has_ext, has_param) =
-                    build_hole_constraints(&sym, scratch, None, None, true);
+                let (holes, has_ext, has_param) = build_hole_constraints(
+                    &sym,
+                    scratch,
+                    None,
+                    None,
+                    true,
+                    cs.inst_idx,
+                    &func.trailing_only_nl_sinks,
+                );
                 if !has_ext && !(allow_param_shape && has_param) {
                     continue;
                 }
@@ -2098,6 +2143,8 @@ fn analyze_function_pass3(
                     None,
                     Some(el.hazard_bit()),
                     el == EmbeddedLang::Sql,
+                    cs.inst_idx,
+                    &func.trailing_only_nl_sinks,
                 );
                 if !has_ext && !(allow_param_shape && has_param) {
                     continue;
@@ -2107,8 +2154,15 @@ fn analyze_function_pass3(
                     _ => None,
                 }
             } else {
-                let (holes, has_ext, has_param) =
-                    build_hole_constraints(&boundary.template, scratch, None, None, true);
+                let (holes, has_ext, has_param) = build_hole_constraints(
+                    &boundary.template,
+                    scratch,
+                    None,
+                    None,
+                    true,
+                    cs.inst_idx,
+                    &func.trailing_only_nl_sinks,
+                );
                 if !has_ext && !(allow_param_shape && has_param) {
                     continue;
                 }
@@ -2174,8 +2228,24 @@ fn analyze_function_pass3(
     }
 
     // Primitive #1: Demand-driven HTML differential AST proof on HTTP entrypoint returns
-    // (zero shadow trackers in lower.rs/linker.rs — Ironoak HTML+JS parsers prove XSS directly).
-    if func.is_entrypoint {
+    // (and uncalled functions returning HTML built directly from an explicit HTTP source or
+    // request-handle parameter like `function renderBadge(array $req): string`).
+    let req_param_bits: u64 = if !called {
+        func.param_names
+            .iter()
+            .enumerate()
+            .fold(0u64, |acc, (idx, pn)| {
+                if idx < 16 && maple_lower::catalog::is_request_handle_param(pn, "") {
+                    acc | maple_abi::param_tag_bit(idx as u8)
+                } else {
+                    acc
+                }
+            })
+    } else {
+        0
+    };
+    let check_html_return = func.is_entrypoint || !called;
+    if check_html_return {
         for (blk_idx, blk) in func.blocks.iter().enumerate() {
             if scratch.block_reach().get(blk_idx).copied().unwrap_or(0) == 0 {
                 continue;
@@ -2196,16 +2266,26 @@ fn analyze_function_pass3(
                 let Some(ret_slot) = scratch.block_out_slot(blk_idx, ret_var) else {
                     continue;
                 };
-                if (ret_slot.taint & ALL_SOURCE_BITS) == 0 {
+                let ret_has_ext = (ret_slot.taint & ALL_SOURCE_BITS) != 0;
+                let ret_has_req_param =
+                    req_param_bits != 0 && (ret_slot.taint & req_param_bits) != 0;
+                if !ret_has_ext && !ret_has_req_param {
                     continue;
                 }
                 let Some(sym) = eval_symbolic_string(ctx.ws_funcs, gid as u32, ret_var, inst_idx)
                 else {
                     continue;
                 };
-                let (holes, has_ext, _) =
-                    build_hole_constraints(&sym, scratch, None, Some(HAZ_XSS), false);
-                if !has_ext {
+                let (holes, has_ext, has_param) = build_hole_constraints(
+                    &sym,
+                    scratch,
+                    None,
+                    Some(HAZ_XSS),
+                    false,
+                    inst_idx,
+                    &func.trailing_only_nl_sinks,
+                );
+                if !has_ext && !(ret_has_req_param && has_param) {
                     continue;
                 }
                 if let DifferentialVerdict::AstMutated {
@@ -2615,9 +2695,23 @@ fn is_non_execution_builtin_or_predicate(method_name: &str) -> bool {
             | "strtoupper"
             | "str_replace"
             | "str_ireplace"
+            | "substr_replace"
+            | "mb_str_replace"
+            | "strtr"
             | "preg_match"
             | "preg_match_all"
             | "preg_replace"
+            | "preg_replace_callback"
+            | "wordwrap"
+            | "chunk_split"
+            | "str_pad"
+            | "str_repeat"
+            | "ucfirst"
+            | "lcfirst"
+            | "ucwords"
+            | "nl2br"
+            | "addcslashes"
+            | "stripcslashes"
             | "explode"
             | "implode"
             | "join"
@@ -2680,6 +2774,8 @@ fn build_hole_constraints(
     fallback_charset: Option<MapleCharSet128>,
     restore_narrowed_hazard: Option<u64>,
     is_sql_sink: bool,
+    sink_inst_idx: u32,
+    trailing_only_nl_sinks: &[(u32, u16)],
 ) -> (Vec<HoleConstraint>, bool, bool) {
     let mut has_ext = false;
     let mut has_param = false;
@@ -2728,6 +2824,9 @@ fn build_hole_constraints(
                 var_id: h.var_id,
                 taint_mask: slot.taint,
                 charset: slot.charset,
+                trailing_only_nl: trailing_only_nl_sinks
+                    .binary_search(&(sink_inst_idx, h.var_id))
+                    .is_ok(),
             }
         })
         .collect();

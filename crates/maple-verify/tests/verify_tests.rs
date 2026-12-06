@@ -5173,6 +5173,7 @@ fn hole(hole_id: u8, var_id: u16, taint_mask: u64, charset: MapleCharSet128) -> 
         var_id,
         taint_mask,
         charset,
+        trailing_only_nl: false,
     }
 }
 
@@ -7465,6 +7466,7 @@ fn wave14_sql_dialect_lexical_fallback_and_probe_alphabet_soundness() {
         var_id,
         taint_mask,
         charset,
+        trailing_only_nl: false,
     };
 
     // 1. Dialect-extended SQL (MS Access `&` concat) with `after_sql_escape()`:

@@ -1066,6 +1066,11 @@ pub struct HoleConstraint {
     pub var_id: u16,
     pub taint_mask: u64,
     pub charset: MapleCharSet128,
+    /// True ONLY when `b'\n'` in `charset` comes strictly from a trailing-newline regex end
+    /// anchor (`$` without `/D` in PHP, Python `$`, or `\Z`) whose regex body itself forbids `\n`.
+    /// In that formal language, `\n` can ONLY appear as the final character (never followed by
+    /// another token), so SQL probes test trailing `"{token}\n"` instead of impossible `"{token}\nmaplep"`.
+    pub trailing_only_nl: bool,
 }
 
 /// Verdict produced by the two-compiler differential AST-invariance prover.
@@ -1372,6 +1377,7 @@ fn build_candidate_probes(
     parser: ProbeParser,
     hole_id: u8,
     charset: MapleCharSet128,
+    trailing_only_nl: bool,
 ) -> Vec<CandidateProbe> {
     let mut probes = Vec::new();
     let token = SAFE_HOLE_TOKENS[hole_id as usize];
@@ -1463,6 +1469,18 @@ fn build_candidate_probes(
         {
             probes.push(CandidateProbe {
                 probe: format!("{token}{ch}"),
+                witness_chars: single_cs,
+            });
+            continue;
+        }
+
+        // Trailing-newline-only regex theorem: when `b'\n'` is permitted strictly at end-of-string
+        // (e.g. PHP PCRE `^(asc|desc)$` without `/D`), NO character can follow `\n`. For SQL, test
+        // the exact reachable trailing probe `"{token}\n"` (which STILL catches `-- $hole UNION`
+        // comment breakouts while proving `ORDER BY asc\n` AST-invariant!).
+        if parser == ProbeParser::Sql && b == b'\n' && trailing_only_nl {
+            probes.push(CandidateProbe {
+                probe: format!("{token}\n"),
                 witness_chars: single_cs,
             });
             continue;
@@ -1744,7 +1762,7 @@ fn check_nested_js_differential(
     let safe_sig = AstShapeSig::from_tree(ProbeParser::JavaScript, &safe_tree);
     let slot_desc = describe_node_slot(context_label, &safe_tree, rel_ranges[0].0, rel_ranges[0].1);
 
-    let probes = build_candidate_probes(ProbeParser::JavaScript, hole.hole_id, hole.charset);
+    let probes = build_candidate_probes(ProbeParser::JavaScript, hole.hole_id, hole.charset, false);
     for cand in probes {
         let probe_src = splice_ranges(js_safe, rel_ranges, &cand.probe);
         let mutated = match ProbeParser::JavaScript.parse(&probe_src) {
@@ -2052,7 +2070,12 @@ pub fn prove_differential_ast(
             hole.charset
         };
 
-        let mut probes = build_candidate_probes(parser, hole.hole_id, effective_charset);
+        let mut probes = build_candidate_probes(
+            parser,
+            hole.hole_id,
+            effective_charset,
+            hole.trailing_only_nl,
+        );
 
         // For HTML tag-name slots (`<__MAPLE_H0__>`), check if lowercase `script`
         // mutates an ordinary `element` into a `script_element`.
@@ -3299,6 +3322,7 @@ mod tests {
             var_id: 1,
             taint_mask: maple_abi::HAZ_CODEI,
             charset: MapleCharSet128::word(),
+            trailing_only_nl: false,
         }];
 
         let expected = (
@@ -3510,6 +3534,7 @@ mod tests {
             var_id: 1,
             taint_mask: maple_abi::BIT_HTTP_PARAM | maple_abi::HAZ_PATH,
             charset: MapleCharSet128::ALL,
+            trailing_only_nl: false,
         }];
         assert!(matches!(
             prove_path_containment("/var/data/__MAPLE_H0__", &all_hole),
@@ -3523,6 +3548,7 @@ mod tests {
             var_id: 1,
             taint_mask: maple_abi::BIT_HTTP_PARAM | maple_abi::HAZ_PATH,
             charset: MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"/\\.\0")),
+            trailing_only_nl: false,
         }];
         assert!(matches!(
             prove_path_containment("/var/data/__MAPLE_H0__", &colon_hole),
@@ -3543,6 +3569,7 @@ mod tests {
             var_id: 1,
             taint_mask: maple_abi::BIT_HTTP_PARAM | maple_abi::HAZ_PATH,
             charset: MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(b"_-")),
+            trailing_only_nl: false,
         }];
         assert!(matches!(
             prove_path_containment("/var/data/__MAPLE_H0__", &safe_hole),
@@ -3561,12 +3588,14 @@ mod tests {
             var_id: 1,
             taint_mask: maple_abi::BIT_HTTP_PARAM | maple_abi::HAZ_SSRF,
             charset: MapleCharSet128::ALL,
+            trailing_only_nl: false,
         }];
         let ssrf_basename = [HoleConstraint {
             hole_id: 0,
             var_id: 1,
             taint_mask: maple_abi::BIT_HTTP_PARAM | maple_abi::HAZ_SSRF,
             charset: MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"/\\\0")),
+            trailing_only_nl: false,
         }];
 
         // Generic HTTP client SSRF (`prove_url_origin_invariance`, rule 5) MUST stay Inconclusive
@@ -3632,6 +3661,7 @@ mod tests {
             var_id: 1,
             taint_mask: maple_abi::BIT_HTTP_PARAM | maple_abi::HAZ_REDIRECT,
             charset: MapleCharSet128::alnum(),
+            trailing_only_nl: false,
         }];
         // `res.redirect("/" + h0 + "/evil.com")`: if `h0 == ""`, becomes `"//evil.com"` -> OriginMutable!
         assert!(matches!(
@@ -3644,6 +3674,7 @@ mod tests {
             var_id: 1,
             taint_mask: maple_abi::BIT_HTTP_PARAM | maple_abi::HAZ_REDIRECT,
             charset: MapleCharSet128::alnum().with_byte(b'\t'),
+            trailing_only_nl: false,
         }];
         assert!(matches!(
             prove_url_origin_invariance("/__MAPLE_H0__", &redir_with_tab, 11),

@@ -15541,4 +15541,210 @@ system("ls ' $tainted '");
             "OOP indexed constructor field `$this->input[1] = $_GET['UserData']` must fire CMDi; hits = {ahits:?}"
         );
     }
+
+    #[test]
+    fn wave16_ruby_endless_methods_rust_canonicalize_and_php_dataflow() {
+        // 1. Ruby 3.0 endless methods (top-level + class + nested): ZERO stack overflow and
+        //    exact taint propagation through `def passthrough(x) = x`, while `def bar = 42` stays clean!
+        let rb_src = r#"
+class Key
+  def all?(...) = @columns.all?(...)
+  def bar = 42
+  def passthrough(x) = x
+  def nested_host(v)
+    def inner(y) = y
+    system(inner(v))
+  end
+  def safe_host
+    system(bar)
+  end
+end
+"#;
+        let mut rb_files = vec![parse_and_lower(0, "endless.rb", "ruby", rb_src)];
+        let (_, rb_hits) = solve_linked_workspace(&mut rb_files);
+        let rbfn = |n: &str| {
+            rb_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing ruby fn {n}"))
+                .func_id
+        };
+        assert!(
+            rb_hits
+                .iter()
+                .any(|(g, h)| *g == rbfn("nested_host") && h.rule_id == 2),
+            "Ruby endless method `def inner(y) = y` MUST propagate taint into system(); hits = {rb_hits:?}"
+        );
+        assert!(
+            !rb_hits
+                .iter()
+                .any(|(g, h)| *g == rbfn("safe_host") && h.rule_id == 2),
+            "Ruby endless `def bar = 42` MUST stay clean; hits = {rb_hits:?}"
+        );
+
+        // 2. Rust `fs::canonicalize` relational confinement (Law 12):
+        //    - Safe `read_from_dir_safe` confines `rel` (param 1) under `root` (param 0),
+        //      recording param 0 in `guarded_dir_param_bits` while preserving param 0 taint!
+        //    - Missing `starts_with` guard STILL fires Path Traversal!
+        //    - Self-prefix `target.starts_with(&target)` STILL fires Path Traversal!
+        //    - Root base `fs::canonicalize("/")` STILL fires Path Traversal!
+        let rs_src = r#"
+use std::fs;
+use std::path::Path;
+
+pub fn read_from_dir_safe(base: &str, rel: &str) -> std::io::Result<String> {
+    let root = fs::canonicalize(base)?;
+    let target = fs::canonicalize(Path::new(&root).join(rel))?;
+    if !target.starts_with(&root) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "escape"));
+    }
+    fs::read_to_string(target)
+}
+
+pub fn read_from_dir_unguarded(base: &str, rel: &str) -> std::io::Result<String> {
+    let root = fs::canonicalize(base)?;
+    let target = fs::canonicalize(Path::new(&root).join(rel))?;
+    fs::read_to_string(target)
+}
+
+pub fn read_from_dir_self_prefix(base: &str, rel: &str) -> std::io::Result<String> {
+    let root = fs::canonicalize(base)?;
+    let target = fs::canonicalize(Path::new(&root).join(rel))?;
+    if !target.starts_with(&target) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "escape"));
+    }
+    fs::read_to_string(target)
+}
+
+pub fn read_from_root_base(rel: &str) -> std::io::Result<String> {
+    let root = fs::canonicalize("/")?;
+    let target = fs::canonicalize(Path::new(&root).join(rel))?;
+    if !target.starts_with(&root) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "escape"));
+    }
+    fs::read_to_string(target)
+}
+"#;
+        let mut rs_files = vec![parse_and_lower(0, "store.rs", "rust", rs_src)];
+        let (_, rs_hits) = solve_linked_workspace(&mut rs_files);
+        let rs_fn = |n: &str| {
+            rs_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing rust fn {n}"))
+        };
+        let safe_fn = rs_fn("read_from_dir_safe");
+        assert_eq!(
+            safe_fn.guarded_dir_param_bits,
+            maple_abi::param_tag_bit(0),
+            "read_from_dir_safe must record param 0 (`base`) in guarded_dir_param_bits"
+        );
+        let safe_path_hits: Vec<_> = rs_hits
+            .iter()
+            .filter(|(g, h)| *g == safe_fn.func_id && h.rule_id == 4)
+            .collect();
+        assert!(
+            safe_path_hits
+                .iter()
+                .all(|(_, h)| (h.taint_mask & maple_abi::param_tag_bit(1)) == 0),
+            "read_from_dir_safe MUST eliminate param 1 (`rel`) from CWE-22 sink; hits = {safe_path_hits:?}"
+        );
+        assert!(
+            safe_path_hits
+                .iter()
+                .any(|(_, h)| (h.taint_mask & maple_abi::param_tag_bit(0)) != 0),
+            "read_from_dir_safe MUST preserve param 0 (`base`) taint on CWE-22 sink; hits = {safe_path_hits:?}"
+        );
+        for vuln_name in [
+            "read_from_dir_unguarded",
+            "read_from_dir_self_prefix",
+            "read_from_root_base",
+        ] {
+            let vf = rs_fn(vuln_name);
+            let expected_param = if vuln_name == "read_from_root_base" {
+                maple_abi::param_tag_bit(0)
+            } else {
+                maple_abi::param_tag_bit(1)
+            };
+            assert!(
+                rs_hits.iter().any(|(g, h)| *g == vf.func_id
+                    && h.rule_id == 4
+                    && (h.taint_mask & expected_param) != 0),
+                "Rust `{vuln_name}` MUST STILL fire Path Traversal on `rel`; hits = {rs_hits:?}"
+            );
+        }
+
+        // 3. PHP array destructuring (exact per-index slot binding + skipped slots + `list(...)`),
+        //    `strtr`, `hex2bin`, `mb_convert_encoding`, nullsafe `?->`, and `trailing_only_nl_vars`.
+        let php_src = r##"<?php
+class PhpDataflow {
+    public function safeDestruct(Request $request) {
+        $raw = $request->header('X-Test', '');
+        [$safe, $tainted] = ['const', $raw];
+        system($safe);
+    }
+    public function vulnDestruct(Request $request) {
+        $raw = $request->header('X-Test', '');
+        [$safe, $tainted] = ['const', $raw];
+        system($tainted);
+    }
+    public function vulnListAndStrtr(Request $request) {
+        $raw = ($request->file('upload')?->getClientOriginalName() ?? '');
+        list($a, $b) = ['safe', $raw];
+        $c = strtr('{0}', ['{0}' => (string)$b]);
+        $d = mb_convert_encoding($c, 'UTF-8');
+        unlink('/var/app/data/' . $d);
+    }
+    public function trailingNlGuard(Request $request) {
+        $data = $request->header('Sort', '');
+        if (!preg_match('#^(asc|desc)$#', (string)$data)) { return; }
+        $processed = $data;
+        DB::select('SELECT * FROM users ORDER BY ' . $processed);
+    }
+    public function interiorNlGuard(Request $request) {
+        $data = $request->header('Sort', '');
+        if (!preg_match('#^[a-z\n]+$#', (string)$data)) { return; }
+        $processed = $data;
+        DB::select('SELECT * FROM users ORDER BY ' . $processed);
+    }
+}
+"##;
+        let mut php_files = vec![parse_and_lower(0, "df.php", "php", php_src)];
+        let (_, php_hits) = solve_linked_workspace(&mut php_files);
+        let php_fn = |n: &str| {
+            php_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing php fn {n}"))
+        };
+        assert!(
+            !php_hits
+                .iter()
+                .any(|(g, h)| *g == php_fn("safeDestruct").func_id && h.rule_id == 2),
+            "PHP `[$safe, $tainted] = ['const', $raw]; system($safe);` MUST stay clean; hits = {php_hits:?}"
+        );
+        assert!(
+            php_hits
+                .iter()
+                .any(|(g, h)| *g == php_fn("vulnDestruct").func_id && h.rule_id == 2),
+            "PHP `[, $tainted] = ['const', $raw]; system($tainted);` MUST fire CMDi; hits = {php_hits:?}"
+        );
+        assert!(
+            php_hits
+                .iter()
+                .any(|(g, h)| *g == php_fn("vulnListAndStrtr").func_id && h.rule_id == 4),
+            "PHP `?->getClientOriginalName()` + `list` + `strtr` + `mb_convert_encoding` -> `unlink` MUST fire Path Traversal; hits = {php_hits:?}"
+        );
+        assert!(
+            !php_fn("trailingNlGuard").trailing_only_nl_sinks.is_empty(),
+            "PHP `preg_match('#^(asc|desc)$#', ...)` must record trailing_only_nl_sinks at dominating sink"
+        );
+        assert!(
+            php_fn("interiorNlGuard").trailing_only_nl_sinks.is_empty(),
+            "PHP `preg_match('#^[a-z\\n]+$#', ...)` with interior newline MUST NOT record trailing_only_nl_sinks"
+        );
+    }
 }

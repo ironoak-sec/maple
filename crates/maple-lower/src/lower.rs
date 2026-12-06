@@ -141,6 +141,10 @@ pub struct LoweredFunction {
     /// `true` when this class method returns a member field of its enclosing class (`return v;` /
     /// `return this->v;`), so resolved zero-arg virtual/instance getters preserve receiver taint.
     pub returns_receiver_field: bool,
+    /// Sorted `(global_inst_idx, var_id)` pairs recording variables proven at that exact sink/call
+    /// program point to have `\n` ONLY from a trailing-newline regex end anchor (`$` without `/D`
+    /// in PHP, Python `$`, or `\Z`) whose regex body itself forbids `\n`.
+    pub trailing_only_nl_sinks: Vec<(u32, u16)>,
 }
 
 /// Call site emitted with `OP_CALL_SUMMARY.imm = u32::MAX` pending cross-file linking.
@@ -1322,6 +1326,9 @@ struct GuardSpec {
     /// True when this guard proves a Bash URL variable matches an anchored, backslash- and
     /// whitespace-free `^https?://...$` scheme regex (eliminating sticky builder side-channels).
     bash_http_scheme_checked: bool,
+    /// True ONLY when this guard's regex permits `\n` strictly via a trailing-newline end anchor
+    /// (`$` without `/D` in PHP, Python `$`, or `\Z`) while the regex body itself forbids `\n`.
+    trailing_only_nl: bool,
     on_true: bool,
 }
 
@@ -1343,6 +1350,8 @@ struct FlowSnapshot {
     var_parse_proof: HashMap<u16, (u16, MapleCharSet128)>,
     bash_url_scheme_checked: HashSet<u16>,
     bash_url_no_at: HashSet<u16>,
+    trailing_only_nl_vars: HashSet<u16>,
+    php_yaml_decode_php_enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1554,6 +1563,24 @@ struct FnBuilder<'s> {
     /// Tracks struct literal field bindings (`StructName { field: expr }`) -> `(StructName, [(field, val_var)])`
     /// so body-driven `.validate().is_err()` / `.validate().is_ok()` guards narrow exact field vars!
     rust_struct_lit_bindings: HashMap<u16, (String, Vec<(String, u16)>)>,
+    /// Flow-sensitive set of variables whose ONLY permitted `\n` at the current CFG program point
+    /// comes strictly from a dominating trailing-newline regex end anchor (`$` without `/D`, `\Z`).
+    /// Snapshotted in `FlowSnapshot` (intersected on joins) and recorded per-sink instruction!
+    trailing_only_nl_vars: HashSet<u16>,
+    /// Per-sink-site `(block_idx, local_inst_idx, vars)` snapshots of `trailing_only_nl_vars`
+    /// captured at `OP_SINK` / `OP_CALL_SUMMARY` / `OP_RETURN`, remapped to flat `inst_idx` in `finish()`.
+    trailing_only_nl_sinks_by_block: Vec<(u32, usize, Vec<u16>)>,
+    /// Variables constructed via concatenation with a non-URL local filesystem path prefix
+    /// (e.g. `'/var/app/data/' . $x`), distinguishing local file paths from unprefixed URLs.
+    local_path_prefix_vars: HashSet<u16>,
+    /// PHP HTTP response variables (`response($body, ...)` / `new Response($body, ...)`) mapped
+    /// to their body variable so chained `->header('Content-Type', 'text/html')` checks XSS on `$body`.
+    php_response_body_var: HashMap<u16, u16>,
+    /// PHP temp/file path variables written via `file_put_contents($path, $content)` mapped to
+    /// `$content`, so subsequent `include $path` / `require $path` checks Code Injection on `$content`.
+    php_file_content_var: HashMap<u16, u16>,
+    /// True when PHP `ini_set('yaml.decode_php', '1')` enabled PHP object unserialization in `yaml_parse()`.
+    php_yaml_decode_php_enabled: bool,
     /// Constant-value allowlist maps/dicts/arrays whose every entry is a clean constant literal.
     const_value_maps: HashSet<u16>,
     /// Proven numeric scalar variables (PHP `(int)`/`(float)` casts, numeric literals, arithmetic).
@@ -1789,6 +1816,12 @@ impl<'s> FnBuilder<'s> {
             rust_validator_fn_charsets: HashMap::new(),
             rust_validate_struct_fields: HashMap::new(),
             rust_struct_lit_bindings: HashMap::new(),
+            trailing_only_nl_vars: HashSet::new(),
+            trailing_only_nl_sinks_by_block: Vec::new(),
+            local_path_prefix_vars: HashSet::new(),
+            php_response_body_var: HashMap::new(),
+            php_file_content_var: HashMap::new(),
+            php_yaml_decode_php_enabled: false,
             const_value_maps: HashSet::new(),
             var_numeric_scalar: HashSet::new(),
             var_resolved_type: HashMap::new(),
@@ -1951,6 +1984,8 @@ impl<'s> FnBuilder<'s> {
             var_parse_proof: self.var_parse_proof.clone(),
             bash_url_scheme_checked: self.bash_url_scheme_checked.clone(),
             bash_url_no_at: self.bash_url_no_at.clone(),
+            trailing_only_nl_vars: self.trailing_only_nl_vars.clone(),
+            php_yaml_decode_php_enabled: self.php_yaml_decode_php_enabled,
         }
     }
 
@@ -1970,6 +2005,8 @@ impl<'s> FnBuilder<'s> {
         self.var_parse_proof = snap.var_parse_proof.clone();
         self.bash_url_scheme_checked = snap.bash_url_scheme_checked.clone();
         self.bash_url_no_at = snap.bash_url_no_at.clone();
+        self.trailing_only_nl_vars = snap.trailing_only_nl_vars.clone();
+        self.php_yaml_decode_php_enabled = snap.php_yaml_decode_php_enabled;
     }
 
     fn join_flow_states(&mut self, a: &FlowSnapshot, b: &FlowSnapshot) {
@@ -2082,6 +2119,11 @@ impl<'s> FnBuilder<'s> {
             .intersection(&b.bash_url_no_at)
             .copied()
             .collect();
+        let trailing_nl: HashSet<u16> = a
+            .trailing_only_nl_vars
+            .intersection(&b.trailing_only_nl_vars)
+            .copied()
+            .collect();
         self.var_const_str = strs;
         self.var_const_int = ints;
         self.var_list_items = lists;
@@ -2097,6 +2139,11 @@ impl<'s> FnBuilder<'s> {
         self.var_parse_proof = parse_proofs;
         self.bash_url_scheme_checked = bash_scheme;
         self.bash_url_no_at = bash_no_at;
+        self.trailing_only_nl_vars = trailing_nl;
+        // MAY-analysis join: if `ini_set('yaml.decode_php', '1')` is enabled on EITHER branch,
+        // `yaml_parse()` may still unserialize PHP objects after the join!
+        self.php_yaml_decode_php_enabled =
+            a.php_yaml_decode_php_enabled || b.php_yaml_decode_php_enabled;
     }
 
     fn lookup_allowlist_charset(&self, raw_name: &str) -> Option<MapleCharSet128> {
@@ -2366,6 +2413,15 @@ impl<'s> FnBuilder<'s> {
         let blk = self.cur_block;
         let list = &mut self.block_insts[blk as usize];
         let local_idx = list.len();
+        if matches!(inst.op, OP_SINK | OP_CALL_SUMMARY | OP_RETURN)
+            && !self.trailing_only_nl_vars.is_empty()
+        {
+            self.trailing_only_nl_sinks_by_block.push((
+                blk,
+                local_idx,
+                self.trailing_only_nl_vars.iter().copied().collect(),
+            ));
+        }
         list.push((inst, span));
         (blk, local_idx)
     }
@@ -2483,6 +2539,9 @@ impl<'s> FnBuilder<'s> {
         self.bash_url_host_auth.remove(&v);
         self.bash_url_host_auth
             .retain(|_, (auth_v, url_v)| *auth_v != v && *url_v != v);
+        self.trailing_only_nl_vars.remove(&v);
+        self.local_path_prefix_vars.remove(&v);
+        self.php_file_content_var.remove(&v);
     }
 
     fn emit_copy_metadata(&mut self, dst: u16, src: u16) {
@@ -2663,6 +2722,26 @@ impl<'s> FnBuilder<'s> {
             self.url_scheme_vars.insert(dst);
         } else {
             self.url_scheme_vars.remove(&dst);
+        }
+        if self.trailing_only_nl_vars.contains(&src) {
+            self.trailing_only_nl_vars.insert(dst);
+        } else {
+            self.trailing_only_nl_vars.remove(&dst);
+        }
+        if self.local_path_prefix_vars.contains(&src) {
+            self.local_path_prefix_vars.insert(dst);
+        } else {
+            self.local_path_prefix_vars.remove(&dst);
+        }
+        if let Some(&body_v) = self.php_response_body_var.get(&src) {
+            self.php_response_body_var.insert(dst, body_v);
+        } else {
+            self.php_response_body_var.remove(&dst);
+        }
+        if let Some(&content_v) = self.php_file_content_var.get(&src) {
+            self.php_file_content_var.insert(dst, content_v);
+        } else {
+            self.php_file_content_var.remove(&dst);
         }
         if self.bash_url_scheme_checked.contains(&src) {
             self.bash_url_scheme_checked.insert(dst);
@@ -2932,6 +3011,28 @@ impl<'s> FnBuilder<'s> {
         if self.url_derived_vars.contains(&lhs) || (lf & STR_FLAG_URL_PREFIX) != 0 {
             self.url_derived_vars.insert(dst);
         }
+        if self.local_path_prefix_vars.contains(&lhs)
+            || self.var_const_str.get(&lhs).is_some_and(|s| {
+                let bytes = s.as_bytes();
+                let is_proto_rel = bytes.starts_with(b"//") || bytes.starts_with(b"\\\\");
+                let is_url = s.to_ascii_lowercase().starts_with("http://")
+                    || s.to_ascii_lowercase().starts_with("https://")
+                    || s.contains("://");
+                let is_unix_or_rel = bytes.starts_with(b"/")
+                    || bytes.starts_with(b"./")
+                    || bytes.starts_with(b"../")
+                    || bytes.starts_with(b".\\")
+                    || bytes.starts_with(b"..\\");
+                let is_win_drive = bytes.len() >= 3
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && matches!(bytes[2], b'\\' | b'/');
+                !is_proto_rel && !is_url && (is_unix_or_rel || is_win_drive)
+            })
+        {
+            self.local_path_prefix_vars.insert(dst);
+        }
+        self.trailing_only_nl_vars.remove(&dst);
         if self.cgi_redirect_header_vars.contains(&lhs) {
             self.cgi_redirect_header_vars.insert(dst);
         }
@@ -3205,6 +3306,18 @@ impl<'s> FnBuilder<'s> {
             .collect();
         noreturn_blocks.sort_unstable();
 
+        let mut trailing_only_nl_sinks = Vec::new();
+        for (b_idx, local_idx, vars) in self.trailing_only_nl_sinks_by_block {
+            if let Some(&base) = block_offsets.get(b_idx as usize) {
+                let global_idx = (base + local_idx) as u32;
+                for v in vars {
+                    trailing_only_nl_sinks.push((global_idx, v));
+                }
+            }
+        }
+        trailing_only_nl_sinks.sort_unstable();
+        trailing_only_nl_sinks.dedup();
+
         let func = LoweredFunction {
             func_id,
             file_id: self.file_id,
@@ -3231,6 +3344,7 @@ impl<'s> FnBuilder<'s> {
             noreturn_blocks,
             guarded_dir_param_bits: self.guarded_dir_param_bits,
             returns_receiver_field: self.returns_receiver_field,
+            trailing_only_nl_sinks,
         };
         (func, self.nested_functions, self.direct_findings)
     }
@@ -3315,6 +3429,10 @@ fn emit_guard_spec(fb: &mut FnBuilder<'_>, g: &GuardSpec, span: (u32, u32)) {
             sanitize_targets.push(peer);
         }
     }
+    if let Some(base_var) = g.remerge_base_var {
+        let base_anc = fb.collect_ancestor_vars(base_var, None);
+        sanitize_targets.retain(|&v| v != base_var && !base_anc.contains(&v));
+    }
     if g.clear_mask != 0 {
         fb.emit(
             MapleInst {
@@ -3353,6 +3471,18 @@ fn emit_guard_spec(fb: &mut FnBuilder<'_>, g: &GuardSpec, span: (u32, u32)) {
             }
         }
     }
+    if is_scheme_only
+        && g.clear_mask != 0
+        && let Some(pvar) = g.parent_var
+    {
+        // Scheme allowlist (`in_array($scheme, ['http', 'https'], true)`) proves the parent URL
+        // carries a network scheme (NEVER clears `HAZ_SSRF`/`HAZ_REDIRECT`, only distinguishes
+        // network URLs from local filesystem paths in dual-purpose APIs like PHP `file_get_contents`).
+        fb.url_derived_vars.insert(pvar);
+        for peer in fb.collect_copy_alias_peers(pvar) {
+            fb.url_derived_vars.insert(peer);
+        }
+    }
     if let Some(cs) = g.charset_mask {
         let mask_idx = fb.intern_charset_mask(cs);
         // SOUNDNESS (Red-Team 3): NEVER back-propagate a URL component's `OP_CHARSET_GUARD`
@@ -3371,6 +3501,19 @@ fn emit_guard_spec(fb: &mut FnBuilder<'_>, g: &GuardSpec, span: (u32, u32)) {
         for &peer in &copy_peers {
             if !cs_targets.contains(&peer) {
                 cs_targets.push(peer);
+            }
+        }
+        if cs.contains_byte(b'\n') {
+            if g.trailing_only_nl {
+                fb.trailing_only_nl_vars.insert(g.var_id);
+                for &tv in &cs_targets {
+                    fb.trailing_only_nl_vars.insert(tv);
+                }
+            } else {
+                fb.trailing_only_nl_vars.remove(&g.var_id);
+                for &tv in &cs_targets {
+                    fb.trailing_only_nl_vars.remove(&tv);
+                }
             }
         }
         if let Some(&first_anc) = cs_targets.first() {
@@ -8110,6 +8253,7 @@ fn lower_switch(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: true,
                 },
                 parsed_cases[idx].cspan,
@@ -8528,6 +8672,7 @@ fn extract_try_validator_guards(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: true,
                     });
                 }
@@ -8549,6 +8694,7 @@ fn extract_try_validator_guards(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: true,
                     });
                 }
@@ -8564,6 +8710,7 @@ fn extract_try_validator_guards(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: true,
                     });
                 }
@@ -8621,6 +8768,7 @@ fn extract_try_validator_guards(
                                 clear_typestate: 0,
                                 remerge_base_var: None,
                                 bash_http_scheme_checked: false,
+                                trailing_only_nl: false,
                                 on_true: true,
                             });
                         } else if !field_cs.is_empty()
@@ -8636,6 +8784,7 @@ fn extract_try_validator_guards(
                                         clear_typestate: 0,
                                         remerge_base_var: None,
                                         bash_http_scheme_checked: false,
+                                        trailing_only_nl: false,
                                         on_true: true,
                                     });
                                 }
@@ -8655,6 +8804,7 @@ fn extract_try_validator_guards(
                                     clear_typestate: 0,
                                     remerge_base_var: None,
                                     bash_http_scheme_checked: false,
+                                    trailing_only_nl: false,
                                     on_true: true,
                                 });
                             }
@@ -9307,6 +9457,7 @@ fn lower_loop(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: true,
                 },
                 span,
@@ -12612,6 +12763,116 @@ fn lower_assign_pair(
         }
     }
 
+    // 2d. PHP array / `list(...)` destructuring (`[$data] = [$userInput, 'http'];`,
+    //     `[$safe, $tainted] = ['const', $raw];`, `list($a, $b) = $arr;`, `['k' => $v] = $map;`).
+    //     Uses exact per-index slot binding so clean slots remain 100% CLEAN!
+    if matches!(fb.language, "php" | "php_only") {
+        let destruct_inner: Option<&str> = lhs_text
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .or_else(|| {
+                let low = lhs_text.to_ascii_lowercase();
+                if low.starts_with("list(") && lhs_text.ends_with(')') {
+                    Some(&lhs_text[5..lhs_text.len() - 1])
+                } else {
+                    None
+                }
+            });
+        if let Some(inner) = destruct_inner {
+            let slots = split_php_destruct_slots(inner);
+            if !slots.is_empty()
+                && slots.iter().all(|s| {
+                    let st = s.trim();
+                    if st.is_empty() {
+                        return true;
+                    }
+                    let var_part = st.rsplit_once("=>").map(|(_, r)| r.trim()).unwrap_or(st);
+                    var_part.starts_with('$') && is_simple_ident(var_part.trim_start_matches('$'))
+                })
+            {
+                let list_items_opt = fb.var_list_items.get(&rhs_var).cloned();
+                for (idx, raw_slot) in slots.iter().enumerate() {
+                    let st = raw_slot.trim();
+                    if st.is_empty() {
+                        continue;
+                    }
+                    if let Some((key_part, var_part)) = st.rsplit_once("=>") {
+                        let k = unquote_string(key_part.trim());
+                        let dst_i = fb.get_or_alloc_var(var_part.trim());
+                        fb.invalidate_copy_aliases(dst_i);
+                        fb.emit(
+                            MapleInst {
+                                op: OP_LOAD_KEY,
+                                aux: 1,
+                                dst: dst_i,
+                                src1: rhs_var,
+                                src2: 0,
+                                imm: fnv1a_56(k.as_bytes()),
+                            },
+                            span,
+                        );
+                    } else {
+                        let dst_i = fb.get_or_alloc_var(st);
+                        fb.invalidate_copy_aliases(dst_i);
+                        if let Some(ref items) = list_items_opt {
+                            if let Some(&src_elem) = items.get(idx) {
+                                fb.emit(
+                                    MapleInst {
+                                        op: OP_COPY,
+                                        aux: 0,
+                                        dst: dst_i,
+                                        src1: src_elem,
+                                        src2: 0,
+                                        imm: 0,
+                                    },
+                                    span,
+                                );
+                                fb.emit_copy_metadata(dst_i, src_elem);
+                                if dst_i != src_elem {
+                                    let root = fb
+                                        .copy_alias_parent
+                                        .get(&src_elem)
+                                        .copied()
+                                        .unwrap_or(src_elem);
+                                    if root != dst_i {
+                                        fb.copy_alias_parent.insert(dst_i, root);
+                                    }
+                                }
+                            } else {
+                                let clean = fb.emit_unknown_clean(span);
+                                fb.emit(
+                                    MapleInst {
+                                        op: OP_COPY,
+                                        aux: 0,
+                                        dst: dst_i,
+                                        src1: clean,
+                                        src2: 0,
+                                        imm: 0,
+                                    },
+                                    span,
+                                );
+                                fb.emit_copy_metadata(dst_i, clean);
+                            }
+                        } else {
+                            fb.emit(
+                                MapleInst {
+                                    op: OP_LOAD_KEY,
+                                    aux: 1,
+                                    dst: dst_i,
+                                    src1: rhs_var,
+                                    src2: 0,
+                                    imm: fnv1a_56(idx.to_string().as_bytes()),
+                                },
+                                span,
+                            );
+                        }
+                    }
+                }
+                return rhs_var;
+            }
+        }
+    }
+
     // 3. Simple variable assignment (or augmented `+=`, `.=`)
     let (var_name, opt_ann_type) = match lhs_text.split_once(':') {
         Some((n, ty)) => (n.trim(), Some(ty.trim())),
@@ -13618,6 +13879,9 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
                 let av = lower_expr(fb, arg, depth + 1);
                 emit_sink_inst(fb, 4, HAZ_PATH, None, av, span);
                 emit_sink_inst(fb, 10, HAZ_CODEI, None, av, span);
+                if let Some(&content_var) = fb.php_file_content_var.get(&av) {
+                    emit_sink_inst(fb, 10, HAZ_CODEI, None, content_var, span);
+                }
                 return av;
             }
             return fb.emit_unknown_clean(span);
@@ -17867,6 +18131,7 @@ fn lower_call_expr(
                                 clear_typestate: 0,
                                 remerge_base_var: None,
                                 bash_http_scheme_checked: false,
+                                trailing_only_nl: false,
                                 on_true: true,
                             };
                             emit_guard_spec(fb, &g, span);
@@ -18667,6 +18932,364 @@ fn lower_call_expr(
                 fb.emit_merge_metadata(q_var, q_var, rep_v);
             }
             return q_var;
+        }
+        if php_callee == "strtr" && arg_vars.len() >= 2 {
+            let rhs_v = if arg_vars.len() >= 3 {
+                arg_vars[2]
+            } else {
+                arg_vars[1]
+            };
+            let mut acc = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_MERGE,
+                    aux: 0,
+                    dst: acc,
+                    src1: arg_vars[0],
+                    src2: rhs_v,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_merge_metadata(acc, arg_vars[0], rhs_v);
+            // In 2-arg `strtr($tpl, ['{0}' => $val, ...])`, `lower_dict_literal` stores entry
+            // values via `OP_STORE_KEY` rather than scalar `OP_MERGE`, so explicitly merge every
+            // replacement value from the literal array into the returned string!
+            if arg_vars.len() == 2
+                && let Some(&pairs_node) = arg_nodes.get(1)
+            {
+                for (_, val_node) in extract_php_assoc_literal_entries(pairs_node) {
+                    let vv = lower_expr(fb, val_node, depth + 1);
+                    let next = fb.alloc_tmp();
+                    fb.emit(
+                        MapleInst {
+                            op: OP_MERGE,
+                            aux: 0,
+                            dst: next,
+                            src1: acc,
+                            src2: vv,
+                            imm: 0,
+                        },
+                        span,
+                    );
+                    fb.emit_merge_metadata(next, acc, vv);
+                    acc = next;
+                }
+            }
+            return acc;
+        }
+        // PHP outbound HTTP fetch `file_get_contents('http://...')` / `'https://...'` with a
+        // clean constant URL returns untrusted remote HTTP response bytes (`BIT_HTTP_BODY`)!
+        if php_callee == "file_get_contents"
+            && let Some(&a0) = arg_vars.first()
+            && fb.var_source_mask.get(&a0).copied().unwrap_or(0) == 0
+            && !fb.var_param_origin.contains_key(&a0)
+            && arg_const_strs
+                .first()
+                .and_then(|o| o.as_deref())
+                .is_some_and(|u| {
+                    let ul = u.trim().to_ascii_lowercase();
+                    ul.starts_with("http://") || ul.starts_with("https://")
+                })
+        {
+            let dst = fb.alloc_tmp();
+            let mask = maple_abi::BIT_HTTP_BODY | ALL_INJECTION_HAZ;
+            fb.emit(
+                MapleInst {
+                    op: OP_SOURCE,
+                    aux: 0,
+                    dst,
+                    src1: 0,
+                    src2: 0,
+                    imm: mask,
+                },
+                span,
+            );
+            fb.var_source_mask.insert(dst, mask);
+            return dst;
+        }
+        // PHP PECL YAML `ini_set('yaml.decode_php', '1')` + `yaml_parse($data)`:
+        // `yaml.decode_php` defaults to `0` since yaml 2.0, so ONLY flag `yaml_parse` when
+        // `ini_set('yaml.decode_php', truthy)` explicitly enabled PHP object deserialization!
+        if php_callee == "ini_set"
+            && arg_const_strs
+                .first()
+                .and_then(|o| o.as_deref())
+                .is_some_and(|k| k.trim().eq_ignore_ascii_case("yaml.decode_php"))
+            && let Some(val_t) = arg_texts.get(1)
+        {
+            let vclean = unquote_string(val_t.trim()).trim().to_ascii_lowercase();
+            if matches!(vclean.as_str(), "1" | "true" | "on" | "yes") {
+                fb.php_yaml_decode_php_enabled = true;
+            } else if matches!(vclean.as_str(), "0" | "false" | "off" | "no" | "") {
+                fb.php_yaml_decode_php_enabled = false;
+            }
+            return fb.emit_unknown_clean(span);
+        }
+        if php_callee == "yaml_parse"
+            && let Some(&a0) = arg_vars.first()
+        {
+            if fb.php_yaml_decode_php_enabled {
+                emit_sink_inst(fb, 6, maple_abi::HAZ_DESER, None, a0, span);
+            }
+            let dst = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst,
+                    src1: a0,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(dst, a0);
+            return dst;
+        }
+        // PHP `file_put_contents($path, $content)`: track content written to local file path
+        // variable so subsequent `include $path` / `require $path` catches Code Injection (CWE-94)!
+        // Do NOT return early so Path Traversal checks on `$path` still run below.
+        if php_callee == "file_put_contents" && arg_vars.len() >= 2 {
+            let path_v = arg_vars[0];
+            let content_v = arg_vars[1];
+            let merged_content = if let Some(&prev_c) = fb.php_file_content_var.get(&path_v) {
+                let m = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_MERGE,
+                        aux: 0,
+                        dst: m,
+                        src1: prev_c,
+                        src2: content_v,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_merge_metadata(m, prev_c, content_v);
+                m
+            } else {
+                content_v
+            };
+            fb.php_file_content_var.insert(path_v, merged_content);
+        }
+        // PHP `Blade::render($template, $data)`:
+        // SOUNDNESS (Red-Team Pass 1):
+        // - ONLY treat `Blade::render($tpl, $data)` as safe when `tpl` has NO raw Blade `{!!`,
+        //   NO raw PHP tags/directives (`<?`, `@php`), AND passes `is_jinja_html_template_safe("blade.html", tpl)`
+        //   (rejecting `<a href="{{ $url }}">`, `<script>var x = {{ $x }};</script>`, unquoted attrs, etc.)!
+        // - Otherwise, lower every template interpolation in order:
+        //   - `{!! $v !!}` -> raw unescaped `$v`
+        //   - `{{ $v }}` -> `$v` narrowed to `MapleCharSet128::after_html_escape()` (keeping `HAZ_XSS`
+        //     active so Ironoak's HTML/JS Differential AST Prover catches URI & `<script>` breakouts!)
+        //   - `<? ... ?>` / `@php ... @endphp` -> raw unescaped `$v` + direct XSS sink (raw PHP execution/output!)
+        if method_lower == "render"
+            && (callee_lower.contains("blade::render")
+                || recv_str.is_some_and(|r| r.to_ascii_lowercase().ends_with("blade")))
+            && arg_vars.len() >= 2
+            && let Some(Some(tpl)) = arg_const_strs.first()
+        {
+            let tpl_low = tpl.to_ascii_lowercase();
+            let has_raw_php_or_blade =
+                tpl.contains("{!!") || tpl.contains("<?") || tpl_low.contains("@php");
+            if !has_raw_php_or_blade && is_jinja_html_template_safe("blade.html", tpl) {
+                return fb.emit_unknown_clean(span);
+            }
+            let data_entries: HashMap<String, u16> = arg_nodes
+                .get(1)
+                .map(|an| {
+                    extract_php_assoc_literal_entries(*an)
+                        .into_iter()
+                        .map(|(k, vn)| (k, lower_expr(fb, vn, depth + 1)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let esc_mask_idx = fb.intern_charset_mask(MapleCharSet128::after_html_escape());
+            let mut acc: Option<u16> = None;
+            let mut pos = 0usize;
+            while pos < tpl.len() {
+                let tail = &tpl[pos..];
+                let tail_low = &tpl_low[pos..];
+                let next_raw_blade = tail.find("{!!").map(|off| (off, 0u8));
+                let next_esc_blade = tail.find("{{").map(|off| (off, 1u8));
+                let next_php_tag = tail.find("<?").map(|off| (off, 2u8));
+                let next_at_php = tail_low.find("@php").map(|off| (off, 3u8));
+                let next_marker = [next_raw_blade, next_esc_blade, next_php_tag, next_at_php]
+                    .into_iter()
+                    .flatten()
+                    .min_by_key(|&(off, kind)| (off, kind));
+                let Some((rel_off, mkind)) = next_marker else {
+                    if !tail.is_empty() {
+                        let sv = fb.emit_const_str(tail, span);
+                        acc = Some(match acc {
+                            Some(prev) => emit_str_concat(fb, prev, sv, span),
+                            None => sv,
+                        });
+                    }
+                    break;
+                };
+                if rel_off > 0 {
+                    let prefix = &tail[..rel_off];
+                    let pv = fb.emit_const_str(prefix, span);
+                    acc = Some(match acc {
+                        Some(prev) => emit_str_concat(fb, prev, pv, span),
+                        None => pv,
+                    });
+                }
+                let mstart = pos + rel_off;
+                let (expr_inside, next_pos) = match mkind {
+                    0 => {
+                        let after = &tpl[mstart + 3..];
+                        match after.find("!!}") {
+                            Some(c) => (&after[..c], mstart + 3 + c + 3),
+                            None => (after, tpl.len()),
+                        }
+                    }
+                    1 => {
+                        let after = &tpl[mstart + 2..];
+                        match after.find("}}") {
+                            Some(c) => (&after[..c], mstart + 2 + c + 2),
+                            None => (after, tpl.len()),
+                        }
+                    }
+                    2 => {
+                        let after = &tpl[mstart + 2..];
+                        match after.find("?>") {
+                            Some(c) => (&after[..c], mstart + 2 + c + 2),
+                            None => (after, tpl.len()),
+                        }
+                    }
+                    _ => {
+                        let after = &tpl[mstart + 4..];
+                        let after_low = &tpl_low[mstart + 4..];
+                        match after_low.find("@endphp") {
+                            Some(c) => (&after[..c], mstart + 4 + c + 7),
+                            None => (after, tpl.len()),
+                        }
+                    }
+                };
+                let mut expr_vars = extract_php_dollar_idents(expr_inside);
+                if expr_vars.is_empty() && matches!(mkind, 2 | 3) {
+                    // Raw PHP block without explicit `$ident` match: conservatively bind data array
+                    let vv = arg_vars[1];
+                    emit_sink_inst(fb, 3, HAZ_XSS, Some("html"), vv, span);
+                    acc = Some(match acc {
+                        Some(prev) => emit_str_concat(fb, prev, vv, span),
+                        None => vv,
+                    });
+                } else {
+                    for vname in expr_vars.drain(..) {
+                        let raw_v = data_entries.get(&vname).copied().unwrap_or(arg_vars[1]);
+                        let slot_v = if mkind == 1 {
+                            let narrowed = fb.alloc_tmp();
+                            fb.emit(
+                                MapleInst {
+                                    op: OP_CHARSET_INTERSECT,
+                                    aux: 0,
+                                    dst: narrowed,
+                                    src1: raw_v,
+                                    src2: 0,
+                                    imm: esc_mask_idx,
+                                },
+                                span,
+                            );
+                            narrowed
+                        } else {
+                            if matches!(mkind, 2 | 3) {
+                                emit_sink_inst(fb, 3, HAZ_XSS, Some("html"), raw_v, span);
+                            }
+                            raw_v
+                        };
+                        acc = Some(match acc {
+                            Some(prev) => emit_str_concat(fb, prev, slot_v, span),
+                            None => slot_v,
+                        });
+                    }
+                }
+                pos = next_pos;
+            }
+            return acc.unwrap_or_else(|| fb.emit_unknown_clean(span));
+        }
+        // PHP `response()->stream($cb, ...)` and `new StreamedResponse($cb, ...)`:
+        // dispatch the streaming callback `$cb()` so sinks inside (`echo ...`) are analyzed!
+        if (method_name == "StreamedResponse"
+            || (method_lower == "stream"
+                && (recv_str.is_some_and(|r| r.to_ascii_lowercase().contains("response"))
+                    || recv_type_opt
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains("response")))))
+            && let Some(&cb_var) = arg_vars.first()
+        {
+            if let Some(lname) = fb.tmp_lambda_fn.get(&cb_var).cloned().or_else(|| {
+                arg_texts.first().and_then(|t| {
+                    fb.var_lambda_fn
+                        .get(&normalize_var_name(fb.language, t.trim()))
+                        .cloned()
+                })
+            }) {
+                let _ = emit_direct_callback_call(fb, &lname, &[], span);
+            }
+            return fb.emit_unknown_clean(span);
+        }
+        // PHP `response($body, $status, $headers)` & `new Response($body, $status, $headers)`:
+        // track `$body` on the returned response handle AND inspect inline `$headers` array for
+        // `'Location' => $url` (Open Redirect rule 11) and `'Content-Type' => 'text/html...'` (XSS rule 3)!
+        if (php_callee == "response" && receiver_opt.is_none())
+            || (method_name == "Response" && !callee_raw.contains("->"))
+        {
+            let resp_var = fb.emit_unknown_clean(span);
+            fb.var_resolved_type
+                .insert(resp_var, "Response".to_string());
+            if let Some(&body_v) = arg_vars.first() {
+                fb.php_response_body_var.insert(resp_var, body_v);
+            }
+            if let Some(&hdr_node) = arg_nodes.get(2) {
+                for (hkey, hval_node) in extract_php_assoc_literal_entries(hdr_node) {
+                    if hkey.eq_ignore_ascii_case("location") || hkey.eq_ignore_ascii_case("refresh")
+                    {
+                        let hv = lower_expr(fb, hval_node, depth + 1);
+                        emit_sink_inst(fb, 11, HAZ_REDIRECT, None, hv, span);
+                    } else if hkey.eq_ignore_ascii_case("content-type") {
+                        let hv = lower_expr(fb, hval_node, depth + 1);
+                        let ct = fb
+                            .var_const_str
+                            .get(&hv)
+                            .cloned()
+                            .unwrap_or_else(|| unquote_string(node_text(hval_node).trim()));
+                        let ctl = ct.to_ascii_lowercase();
+                        if (ctl.contains("text/html") || ctl.contains("application/xhtml"))
+                            && let Some(&body_v) = arg_vars.first()
+                        {
+                            emit_sink_inst(fb, 3, HAZ_XSS, Some("html"), body_v, span);
+                        }
+                    }
+                }
+            }
+            return resp_var;
+        }
+        // PHP chained `response($html)->header('Content-Type', 'text/html')`: emit XSS on `$html`
+        // when setting an HTML Content-Type header (while still letting `'Location'` fall through
+        // to the Open Redirect header sink below!).
+        if method_lower == "header"
+            && let Some(rv) = resolved_recv_var
+            && let Some(&body_v) = fb.php_response_body_var.get(&rv)
+            && arg_vars.len() >= 2
+            && arg_const_strs
+                .first()
+                .and_then(|o| o.as_deref())
+                .is_some_and(|k| k.trim().eq_ignore_ascii_case("content-type"))
+        {
+            let ct = arg_const_strs
+                .get(1)
+                .and_then(|o| o.as_deref())
+                .unwrap_or("");
+            let ctl = ct.to_ascii_lowercase();
+            if ctl.contains("text/html") || ctl.contains("application/xhtml") {
+                emit_sink_inst(fb, 3, HAZ_XSS, Some("html"), body_v, span);
+            }
+            let dst = fb.emit_unknown_clean(span);
+            fb.php_response_body_var.insert(dst, body_v);
+            return dst;
         }
         if method_lower == "settype"
             && arg_vars.len() >= 2
@@ -21087,11 +21710,17 @@ fn lower_call_expr(
             }
             return dst;
         }
-        if matches!(
+        let rust_canon_input = if matches!(
             callee_lower.as_str(),
             "tokio::fs::canonicalize" | "std::fs::canonicalize" | "fs::canonicalize"
-        ) && let Some(&a0) = arg_vars.first()
-        {
+        ) {
+            arg_vars.first().copied()
+        } else if fb.language == "rust" && method_lower == "canonicalize" && arg_vars.is_empty() {
+            resolved_recv_var
+        } else {
+            None
+        };
+        if let Some(a0) = rust_canon_input {
             let dst = fb.alloc_tmp();
             fb.emit(
                 MapleInst {
@@ -21109,6 +21738,24 @@ fn lower_call_expr(
             fb.path_vars.insert(dst);
             fb.var_resolved_type.insert(dst, "PathBuf".to_string());
             fb.record_derived_from(dst, a0);
+            let a0_src = fb.var_source_mask.get(&a0).copied().unwrap_or(0);
+            if a0_src == 0 {
+                if !fb.var_param_origin.contains_key(&a0) {
+                    if let Some(cs) = fb.var_const_str.get(&a0).cloned()
+                        && is_non_root_path_bytes(&charset::unescape_literal_bytes(&cs))
+                    {
+                        fb.var_const_str.insert(dst, cs);
+                        fb.trusted_non_root_dir_vars.insert(dst);
+                    } else if fb.trusted_non_root_dir_vars.contains(&a0) {
+                        fb.trusted_non_root_dir_vars.insert(dst);
+                    }
+                } else if !fb.var_const_str.contains_key(&a0) {
+                    // Relational Path Confinement (Law 12): canonicalizing an untainted single
+                    // parameter (`let root = fs::canonicalize(base)?;`) produces a canonicalized
+                    // directory base whose taint is re-merged onto confined targets at sinks!
+                    fb.typed_dir_param_vars.insert(dst);
+                }
+            }
             return dst;
         }
 
@@ -22069,14 +22716,37 @@ fn lower_call_expr(
             return fb.emit_unknown_clean(span);
         }
 
-        // Precision override 2b: PHP array-form `proc_open(['cmd', $arg], ...)` bypasses `/bin/sh` via `execve`!
+        // Precision override 2b: PHP array-form `proc_open(['cmd', $arg], ...)`:
+        // - `[PHP_BINARY | 'php', '-r', $code]` evaluates PHP code directly -> Code Injection (rule 10)!
+        // - Non-shell literal binary `['/usr/bin/pdftotext', $arg]` bypasses `/bin/sh` via `execve` -> SAFE!
         if matches!(fb.language, "php" | "php_only")
             && spec.rule_id == 2
             && callee_lower == "proc_open"
             && let Some(&a0) = arg_vars.first()
-            && is_safe_non_shell_argv(fb, a0)
         {
-            return fb.emit_unknown_clean(span);
+            if let Some(items) = fb.var_list_items.get(&a0).cloned()
+                && items.len() >= 3
+            {
+                let bin_is_php = fb.var_const_str.get(&items[0]).is_some_and(|b| {
+                    let leaf = b
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or(b)
+                        .to_ascii_lowercase();
+                    leaf == "php" || leaf == "php.exe"
+                }) || arg_texts.first().is_some_and(|t| t.contains("PHP_BINARY"));
+                let flag_is_eval = fb
+                    .var_const_str
+                    .get(&items[1])
+                    .is_some_and(|f| f.trim() == "-r");
+                if bin_is_php && flag_is_eval {
+                    emit_sink_inst(fb, 10, HAZ_CODEI, None, items[2], span);
+                    return fb.emit_unknown_clean(span);
+                }
+            }
+            if is_safe_non_shell_argv(fb, a0) {
+                return fb.emit_unknown_clean(span);
+            }
         }
 
         // Precision override 3: Non-shell argv array/list in Java `Runtime.exec(args)` / `ProcessBuilder(args)`.
@@ -22128,25 +22798,58 @@ fn lower_call_expr(
             return fb.emit_unknown_clean(span);
         }
 
-        // Precision override 3b: PHP `file_get_contents($url)` when arg 0 carries a URL scheme
-        // prefix (`http://...` / `https://...`) or URL-derived variable -> SSRF (rule 5).
-        let spec = if callee_lower == "file_get_contents"
+        // Precision override 3b: PHP `file_get_contents($url)` / `fopen($url, ...)`:
+        // - Proven URL (`url_derived_vars` or `STR_FLAG_URL_PREFIX`) -> SSRF (rule 5) ONLY!
+        // - Local filesystem path (`path_vars`, `canonicalized_path_vars`, or `local_path_prefix_vars`
+        //   such as `'/var/app/data/' . $x`) -> Path Traversal (rule 4) ONLY!
+        // - Unprefixed whole-argument string under PHP's `allow_url_fopen` -> BOTH Path Traversal (rule 4)
+        //   AND SSRF (rule 5)!
+        let mut php_dual_ssrf_arg: Option<u16> = None;
+        let php_raw_leaf = callee_lower.trim_start_matches('\\');
+        let spec = if matches!(fb.language, "php" | "php_only")
+            && matches!(php_raw_leaf, "file_get_contents" | "fopen")
             && spec.rule_id == 4
             && let Some(&a0) = arg_vars.first()
-            && (fb.url_derived_vars.contains(&a0)
-                || (fb.var_str_flags.get(&a0).copied().unwrap_or(0) & STR_FLAG_URL_PREFIX) != 0)
         {
-            catalog::SinkSpec {
-                rule_id: 5,
-                name: "Server-Side Request Forgery (SSRF)",
-                cwe: "CWE-918",
-                hazard_mask: HAZ_SSRF,
-                secondary_lang: None,
-                primary_arg: Some(0),
+            let is_url_arg = fb.url_derived_vars.contains(&a0)
+                || (fb.var_str_flags.get(&a0).copied().unwrap_or(0) & STR_FLAG_URL_PREFIX) != 0;
+            let is_local_fs_arg = fb.path_vars.contains(&a0)
+                || fb.canonicalized_path_vars.contains(&a0)
+                || fb.local_path_prefix_vars.contains(&a0);
+            if is_url_arg {
+                catalog::SinkSpec {
+                    rule_id: 5,
+                    name: "Server-Side Request Forgery (SSRF)",
+                    cwe: "CWE-918",
+                    hazard_mask: HAZ_SSRF,
+                    secondary_lang: None,
+                    primary_arg: Some(0),
+                }
+            } else {
+                // PHP `http://`/`https://` wrappers are read-only (`fopen($p, 'wb')` cannot SSRF),
+                // and uncalled library helpers taking a bare file `$path` param without an explicit
+                // attacker source (`var_source_mask == 0`) are already covered by Path Traversal!
+                let is_fopen_write_mode = php_raw_leaf == "fopen"
+                    && arg_const_strs
+                        .get(1)
+                        .and_then(|o| o.as_deref())
+                        .is_some_and(|m| {
+                            m.trim().as_bytes().first().is_some_and(|b| {
+                                matches!(b.to_ascii_lowercase(), b'w' | b'a' | b'x' | b'c')
+                            })
+                        });
+                let has_explicit_source = fb.var_source_mask.get(&a0).copied().unwrap_or(0) != 0;
+                if !is_local_fs_arg && !is_fopen_write_mode && has_explicit_source {
+                    php_dual_ssrf_arg = Some(a0);
+                }
+                spec
             }
         } else {
             spec
         };
+        if let Some(ssrf_a0) = php_dual_ssrf_arg {
+            emit_sink_inst(fb, 5, HAZ_SSRF, None, ssrf_a0, span);
+        }
 
         // Precision override 4: Suppress eager `OP_SINK` on Java/Kotlin `File(base, user)` /
         // `Paths.get(base, user)` when immediately chained with `.getCanonicalFile()` / `.normalize()`
@@ -26124,6 +26827,7 @@ fn try_extract_python_plain_string_literal_guard(
                 clear_typestate: 0,
                 remerge_base_var: None,
                 bash_http_scheme_checked: false,
+                trailing_only_nl: false,
                 on_true,
             });
         }
@@ -26409,6 +27113,7 @@ fn try_extract_c_zero_return_guard(
                 clear_typestate: 0,
                 remerge_base_var: None,
                 bash_http_scheme_checked: false,
+                trailing_only_nl: false,
                 on_true: match_on_true,
             });
             return true;
@@ -26448,6 +27153,7 @@ fn try_extract_c_zero_return_guard(
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: match_on_true,
                 });
                 return true;
@@ -26470,6 +27176,7 @@ fn try_extract_c_zero_return_guard(
                 clear_typestate: 0,
                 remerge_base_var: None,
                 bash_http_scheme_checked: false,
+                trailing_only_nl: false,
                 on_true: match_on_true,
             });
             return true;
@@ -26858,7 +27565,17 @@ fn is_non_root_dir_with_trailing_sep(s: &str) -> bool {
 /// directory parameter (`typed_dir_param_vars` with `var_source_mask == 0`), returns that base
 /// variable so `emit_guard_spec` preserves inter-procedural taint on the directory parameter.
 fn resolve_typed_dir_param_base_var(fb: &FnBuilder<'_>, expr_txt: &str) -> Option<u16> {
-    let t = expr_txt.trim();
+    let mut t = expr_txt.trim();
+    if fb.language == "rust" {
+        while let Some(rest) = t.strip_prefix('&') {
+            let r = rest.trim_start();
+            t = r
+                .strip_prefix("mut")
+                .filter(|m| m.starts_with(char::is_whitespace))
+                .map(str::trim_start)
+                .unwrap_or(r);
+        }
+    }
     if t.is_empty() || is_quoted_string_literal_text(t) {
         return None;
     }
@@ -26941,7 +27658,17 @@ fn resolve_typed_dir_param_base_var(fb: &FnBuilder<'_>, expr_txt: &str) -> Optio
 /// argument of `Path.is_relative_to(base)`, `Path.startsWith(base)`, or
 /// `canonicalized.starts_with(base + sep)`.
 fn is_clean_base_path_expr(fb: &FnBuilder<'_>, expr_txt: &str) -> bool {
-    let t = expr_txt.trim();
+    let mut t = expr_txt.trim();
+    if fb.language == "rust" {
+        while let Some(rest) = t.strip_prefix('&') {
+            let r = rest.trim_start();
+            t = r
+                .strip_prefix("mut")
+                .filter(|m| m.starts_with(char::is_whitespace))
+                .map(str::trim_start)
+                .unwrap_or(r);
+        }
+    }
     if t.is_empty() {
         return false;
     }
@@ -27318,6 +28045,7 @@ fn extract_guard_sanitizers_rec(
                                     remerge_base_var: combined_base,
                                     bash_http_scheme_checked: lg.bash_http_scheme_checked
                                         && rg.bash_http_scheme_checked,
+                                    trailing_only_nl: lg.trailing_only_nl && rg.trailing_only_nl,
                                     on_true: disj_on_true,
                                 });
                             }
@@ -27370,6 +28098,7 @@ fn extract_guard_sanitizers_rec(
                 clear_typestate: 0,
                 remerge_base_var: None,
                 bash_http_scheme_checked: false,
+                trailing_only_nl: false,
                 on_true: !negated,
             });
             return;
@@ -27399,6 +28128,7 @@ fn extract_guard_sanitizers_rec(
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: !negated,
                 });
             }
@@ -27411,6 +28141,7 @@ fn extract_guard_sanitizers_rec(
                     clear_typestate: TS_MAYBE_NULL,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: !negated,
                 });
                 if is_c_or_cpp(fb.language) {
@@ -27423,6 +28154,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: TS_ALLOCATED,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: negated,
                     });
                 }
@@ -27444,6 +28176,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: !negated,
                     });
                 }
@@ -27468,6 +28201,7 @@ fn extract_guard_sanitizers_rec(
                 clear_typestate: 0,
                 remerge_base_var: None,
                 bash_http_scheme_checked: false,
+                trailing_only_nl: false,
                 on_true: !negated,
             });
             return;
@@ -27530,6 +28264,7 @@ fn extract_guard_sanitizers_rec(
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: !negated,
                 });
                 return;
@@ -27561,6 +28296,7 @@ fn extract_guard_sanitizers_rec(
                     clear_typestate: TS_MAYBE_NULL,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: (method == "is_some") != negated,
                 });
                 return;
@@ -27636,6 +28372,7 @@ fn extract_guard_sanitizers_rec(
                 clear_typestate: 0,
                 remerge_base_var: None,
                 bash_http_scheme_checked: false,
+                trailing_only_nl: false,
                 on_true: !negated,
             });
             return;
@@ -27670,6 +28407,7 @@ fn extract_guard_sanitizers_rec(
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: !negated,
                 });
                 return;
@@ -27726,6 +28464,7 @@ fn extract_guard_sanitizers_rec(
                             clear_typestate: 0,
                             remerge_base_var: None,
                             bash_http_scheme_checked: false,
+                            trailing_only_nl: false,
                             on_true: !negated,
                         });
                         matched_any = true;
@@ -27764,6 +28503,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: !negated,
                     });
                     matched_any = true;
@@ -27857,6 +28597,7 @@ fn extract_guard_sanitizers_rec(
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: !negated,
                 });
                 return;
@@ -27894,6 +28635,7 @@ fn extract_guard_sanitizers_rec(
             // Determine `(compiled_charset, is_finite_enum, raw_const_pattern, target_arg_or_recv)`
             let mut regex_cs: Option<MapleCharSet128> = None;
             let mut regex_is_finite_enum = false;
+            let mut regex_trailing_only_nl = false;
             let mut const_pat_for_denylist: Option<String> = None;
             let mut target_info: Option<(u16, Option<u16>, bool)> = None;
 
@@ -27912,6 +28654,12 @@ fn extract_guard_sanitizers_rec(
                     );
                     if regex_cs.is_some() {
                         regex_is_finite_enum = charset::is_finite_literal_enum_regex_for_lang(
+                            &pat,
+                            fb.language,
+                            require_start,
+                            require_end,
+                        );
+                        regex_trailing_only_nl = charset::regex_newline_is_trailing_only_for_lang(
                             &pat,
                             fb.language,
                             require_start,
@@ -28126,6 +28874,7 @@ fn extract_guard_sanitizers_rec(
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: regex_trailing_only_nl,
                     on_true: !negated,
                 });
                 return;
@@ -28153,6 +28902,7 @@ fn extract_guard_sanitizers_rec(
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: negated,
                 });
                 return;
@@ -28186,6 +28936,7 @@ fn extract_guard_sanitizers_rec(
                                 clear_typestate: 0,
                                 remerge_base_var: None,
                                 bash_http_scheme_checked: false,
+                                trailing_only_nl: false,
                                 on_true: !negated,
                             });
                         }
@@ -28220,6 +28971,7 @@ fn extract_guard_sanitizers_rec(
                             clear_typestate: 0,
                             remerge_base_var: None,
                             bash_http_scheme_checked: false,
+                            trailing_only_nl: false,
                             on_true: negated,
                         });
                         return;
@@ -28244,6 +28996,7 @@ fn extract_guard_sanitizers_rec(
                 clear_typestate: 0,
                 remerge_base_var: None,
                 bash_http_scheme_checked: false,
+                trailing_only_nl: false,
                 on_true: !negated,
             });
             return;
@@ -28273,6 +29026,7 @@ fn extract_guard_sanitizers_rec(
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: negated,
                 });
                 return;
@@ -28300,6 +29054,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: negated,
                     });
                     return;
@@ -28345,6 +29100,7 @@ fn extract_guard_sanitizers_rec(
                             clear_typestate: 0,
                             remerge_base_var: None,
                             bash_http_scheme_checked: false,
+                            trailing_only_nl: false,
                             on_true: negated,
                         });
                     }
@@ -28398,6 +29154,7 @@ fn extract_guard_sanitizers_rec(
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: !negated,
                 });
                 return;
@@ -28440,6 +29197,7 @@ fn extract_guard_sanitizers_rec(
                 clear_typestate: 0,
                 remerge_base_var: None,
                 bash_http_scheme_checked: false,
+                trailing_only_nl: false,
                 on_true: !negated,
             });
             return;
@@ -28461,6 +29219,7 @@ fn extract_guard_sanitizers_rec(
                 clear_typestate: 0,
                 remerge_base_var: None,
                 bash_http_scheme_checked: false,
+                trailing_only_nl: false,
                 on_true: negated,
             });
             return;
@@ -28554,6 +29313,9 @@ fn extract_guard_sanitizers_rec(
                     };
                 if is_canonicalized && !is_url && !fb.url_derived_vars.contains(&v) && base_ok {
                     let remerge_base_var = resolve_typed_dir_param_base_var(fb, base_txt);
+                    if remerge_base_var == Some(v) {
+                        return;
+                    }
                     guards.push(GuardSpec {
                         var_id: v,
                         parent_var: pvar,
@@ -28562,6 +29324,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: !negated,
                     });
                 }
@@ -28629,6 +29392,7 @@ fn extract_guard_sanitizers_rec(
                                     clear_typestate: 0,
                                     remerge_base_var: None,
                                     bash_http_scheme_checked: false,
+                                    trailing_only_nl: false,
                                     on_true: on_true_valid,
                                 });
                             }
@@ -28671,6 +29435,7 @@ fn extract_guard_sanitizers_rec(
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: !negated,
                 });
                 return;
@@ -28753,6 +29518,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: !negated,
                     });
                     return;
@@ -28792,6 +29558,7 @@ fn extract_guard_sanitizers_rec(
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: !negated,
                 });
             }
@@ -28888,6 +29655,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: !negated,
                     });
                 }
@@ -28915,6 +29683,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: !negated,
                     });
                 }
@@ -28926,6 +29695,7 @@ fn extract_guard_sanitizers_rec(
                     clear_typestate: TS_MAYBE_NULL,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: !negated,
                 });
             }
@@ -28986,6 +29756,7 @@ fn extract_guard_sanitizers_rec(
                             clear_typestate: 0,
                             remerge_base_var: None,
                             bash_http_scheme_checked: is_http_scheme,
+                            trailing_only_nl: false,
                             on_true: !negated,
                         });
                     } else if is_http_scheme {
@@ -28997,6 +29768,7 @@ fn extract_guard_sanitizers_rec(
                             clear_typestate: 0,
                             remerge_base_var: None,
                             bash_http_scheme_checked: true,
+                            trailing_only_nl: false,
                             on_true: !negated,
                         });
                     }
@@ -29025,6 +29797,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: if is_eq { negated } else { !negated },
                     });
                 } else if rhs_unq.contains("..") {
@@ -29037,6 +29810,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: if is_eq { negated } else { !negated },
                     });
                 } else if rhs_unq.ends_with('*') && rhs_unq.starts_with('/') {
@@ -29049,6 +29823,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: if is_eq { !negated } else { negated },
                     });
                 } else if !rhs_unq.contains('*')
@@ -29064,6 +29839,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: if is_eq { !negated } else { negated },
                     });
                 }
@@ -29084,6 +29860,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: negated,
                     });
                 }
@@ -29095,6 +29872,7 @@ fn extract_guard_sanitizers_rec(
                     clear_typestate: TS_MAYBE_NULL,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: negated,
                 });
             }
@@ -29176,6 +29954,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: !effective_on_true,
                     });
                 }
@@ -29188,6 +29967,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: effective_on_true,
                     });
                 }
@@ -29199,6 +29979,7 @@ fn extract_guard_sanitizers_rec(
                     clear_typestate: TS_MAYBE_NULL,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: !effective_on_true,
                 });
                 if is_c_or_cpp(fb.language) {
@@ -29210,6 +29991,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: TS_ALLOCATED,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: effective_on_true,
                     });
                 }
@@ -29230,6 +30012,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: !effective_on_true,
                     });
                 }
@@ -29242,6 +30025,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: effective_on_true,
                     });
                 }
@@ -29253,6 +30037,7 @@ fn extract_guard_sanitizers_rec(
                     clear_typestate: TS_MAYBE_NULL,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: !effective_on_true,
                 });
                 if is_c_or_cpp(fb.language) {
@@ -29264,6 +30049,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: TS_ALLOCATED,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: effective_on_true,
                     });
                 }
@@ -29317,6 +30103,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: effective_on_true,
                     });
                 }
@@ -29356,6 +30143,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: effective_on_true,
                     });
                 }
@@ -29387,6 +30175,7 @@ fn extract_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: effective_on_true,
                     });
                 }
@@ -29453,6 +30242,7 @@ fn extract_guard_sanitizers_rec(
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: if bounded_on_true { !negated } else { negated },
                 });
             } else if lhs_is_bound_const && let Some(v) = resolve_len_or_var(fb, kids[2]) {
@@ -29466,6 +30256,7 @@ fn extract_guard_sanitizers_rec(
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: if bounded_on_true { !negated } else { negated },
                 });
             }
@@ -29501,6 +30292,7 @@ fn extract_in_guard(
                 clear_typestate: 0,
                 remerge_base_var: None,
                 bash_http_scheme_checked: false,
+                trailing_only_nl: false,
                 on_true: negated,
             });
         }
@@ -29565,6 +30357,7 @@ fn extract_in_guard(
             clear_typestate: 0,
             remerge_base_var: None,
             bash_http_scheme_checked: false,
+            trailing_only_nl: false,
             on_true: !negated,
         });
     }
@@ -30276,11 +31069,34 @@ fn flat_block_inner<'t, 'g>(node: NodeRef<'t, 'g>, lang: FlatLang) -> Vec<NodeRe
         FlatLang::Ruby => {
             if let Some(opt) = node.children().find(|c| c.kind() == "_body_opt") {
                 flatten_flat_items(opt, lang)
-            } else {
+            } else if matches!(
+                node.kind(),
+                "_body_opt" | "_body_items" | "_body_item" | "program" | "method_parameters"
+            ) {
                 flatten_flat_items(node, lang)
+            } else {
+                Vec::new()
             }
         }
     }
+}
+
+/// For Ruby 3.0 endless methods (`def foo(x) = expr`), Ironoak parses `[kw_def, def_header, endless_eq]`
+/// as `method_definition` with no `_body_opt` child, followed by the body expression tokens as siblings
+/// on the same line. Returns `(body_end, next_i)` where `next_i` skips any terminating `;`.
+fn find_ruby_endless_method_body_end(items: &[NodeRef<'_, '_>], def_idx: usize) -> (usize, usize) {
+    let end_row = items[def_idx].end_position().row;
+    let mut j = def_idx + 1;
+    while j < items.len() {
+        if node_text(items[j]).trim() == ";" {
+            return (j, j + 1);
+        }
+        if items[j].start_position().row != end_row {
+            return (j, j);
+        }
+        j += 1;
+    }
+    (j, j)
 }
 
 /// Strictly extracts a constant string-collection allowlist `(charset, has_empty)` from the RHS
@@ -30858,8 +31674,18 @@ fn lower_flat_top_items<'t, 'g>(
                     fb.seed_class_fields(class_fields);
                     fb.seed_inherited_immutable_bindings(top, &params);
                     fb.seed_params(&params, has_route);
-                    let inner = flat_block_inner(node, lang);
-                    lower_flat_fn_body(&mut fb, &inner, lang);
+                    let is_endless = !node.children().any(|c| c.kind() == "_body_opt");
+                    let (body_end, next_i) = if is_endless {
+                        find_ruby_endless_method_body_end(items, i)
+                    } else {
+                        (i + 1, i + 1)
+                    };
+                    if is_endless {
+                        lower_flat_fn_body(&mut fb, &items[i + 1..body_end], lang);
+                    } else {
+                        let inner = flat_block_inner(node, lang);
+                        lower_flat_fn_body(&mut fb, &inner, lang);
+                    }
                     if fb.is_constructor && !fb.is_cur_terminated() {
                         let self_var = fb.get_or_alloc_var("self");
                         emit_return_inst(&mut fb, self_var, node_span(node));
@@ -30872,6 +31698,8 @@ fn lower_flat_top_items<'t, 'g>(
                     file.direct_findings.extend(direct);
                     file.functions.push(func);
                     file.functions.extend(nested);
+                    i = next_i;
+                    continue;
                 }
                 i += 1;
                 continue;
@@ -31306,11 +32134,23 @@ fn lower_flat_top_items<'t, 'g>(
 /// Lowers a Kotlin/Swift/Ruby function body and emits an implicit `OP_RETURN` for the final
 /// tail expression statement if the function did not already terminate with `return`.
 fn lower_flat_fn_body(fb: &mut FnBuilder<'_>, items: &[NodeRef<'_, '_>], lang: FlatLang) {
+    lower_flat_fn_body_with_depth(fb, items, lang, 0);
+}
+
+fn lower_flat_fn_body_with_depth(
+    fb: &mut FnBuilder<'_>,
+    items: &[NodeRef<'_, '_>],
+    lang: FlatLang,
+    depth: u32,
+) {
+    if depth > 64 {
+        return;
+    }
     let mut i = 0;
     let mut last_expr: Option<(u16, (u32, u32))> = None;
     while i < items.len() && !fb.is_cur_terminated() {
         let span = node_span(items[i]);
-        let (consumed, expr_val) = lower_flat_one_stmt(fb, items, i, lang, 0);
+        let (consumed, expr_val) = lower_flat_one_stmt(fb, items, i, lang, depth);
         last_expr = expr_val.map(|v| (v, span));
         i += consumed.max(1);
     }
@@ -31385,12 +32225,35 @@ fn lower_flat_one_stmt(
             child_fb.module_regexes = fb.collect_named_regexes();
             child_fb.seed_inherited_immutable_bindings(fb, &params);
             child_fb.seed_params(&params, false);
-            let inner = flat_block_inner(node, lang);
-            lower_flat_fn_body(&mut child_fb, &inner, lang);
+            let is_endless = !node.children().any(|c| c.kind() == "_body_opt");
+            let (body_end, next_i) = if is_endless {
+                find_ruby_endless_method_body_end(items, i)
+            } else {
+                (i + 1, i + 1)
+            };
+            if depth < 64 {
+                if is_endless {
+                    lower_flat_fn_body_with_depth(
+                        &mut child_fb,
+                        &items[i + 1..body_end],
+                        lang,
+                        depth + 1,
+                    );
+                } else {
+                    let inner = flat_block_inner(node, lang);
+                    lower_flat_fn_body_with_depth(&mut child_fb, &inner, lang, depth + 1);
+                }
+            }
             let (func, nested, direct) = child_fb.finish(0);
             fb.direct_findings.extend(direct);
             fb.nested_functions.push(func);
             fb.nested_functions.extend(nested);
+            return (next_i.saturating_sub(i).max(1), None);
+        }
+        let is_endless = !node.children().any(|c| c.kind() == "_body_opt");
+        if is_endless {
+            let (_, next_i) = find_ruby_endless_method_body_end(items, i);
+            return (next_i.saturating_sub(i).max(1), None);
         }
         return (1, None);
     }
@@ -31527,6 +32390,7 @@ fn lower_flat_one_stmt(
                                 clear_typestate: 0,
                                 remerge_base_var: None,
                                 bash_http_scheme_checked: false,
+                                trailing_only_nl: false,
                                 on_true: true,
                             };
                             emit_guard_spec(fb, &g, span);
@@ -35114,6 +35978,7 @@ fn extract_flat_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: !negated,
                     });
                 }
@@ -35203,6 +36068,7 @@ fn extract_flat_guard_sanitizers_rec(
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: if is_not_nil { !negated } else { negated },
                 });
                 return;
@@ -35248,6 +36114,7 @@ fn extract_flat_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: if is_not_nil { !negated } else { negated },
                     });
                     return;
@@ -35290,6 +36157,7 @@ fn extract_flat_guard_sanitizers_rec(
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: !negated,
                 });
                 return;
@@ -35317,6 +36185,7 @@ fn extract_flat_guard_sanitizers_rec(
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: !negated,
                 });
                 return;
@@ -35380,6 +36249,7 @@ fn extract_flat_guard_sanitizers_rec(
                     clear_typestate: 0,
                     remerge_base_var,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: !negated,
                 });
             }
@@ -35430,6 +36300,7 @@ fn extract_flat_guard_sanitizers_rec(
                 clear_typestate: 0,
                 remerge_base_var: None,
                 bash_http_scheme_checked: false,
+                trailing_only_nl: false,
                 on_true: !negated,
             });
             return;
@@ -35480,6 +36351,7 @@ fn extract_flat_guard_sanitizers_rec(
                 clear_typestate: 0,
                 remerge_base_var: None,
                 bash_http_scheme_checked: false,
+                trailing_only_nl: false,
                 on_true: if is_not_in { negated } else { !negated },
             });
             return;
@@ -35508,6 +36380,7 @@ fn extract_flat_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: !negated,
                     });
                 }
@@ -35551,6 +36424,7 @@ fn extract_flat_guard_sanitizers_rec(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: !negated,
                     });
                 }
@@ -35578,6 +36452,7 @@ fn extract_flat_guard_sanitizers_rec(
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: !negated,
                 });
             }
@@ -35635,6 +36510,7 @@ fn extract_flat_guard_sanitizers_rec(
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: !negated,
                 });
             }
@@ -35685,6 +36561,7 @@ fn extract_flat_guard_sanitizers_rec(
                 clear_typestate: 0,
                 remerge_base_var: None,
                 bash_http_scheme_checked: false,
+                trailing_only_nl: false,
                 on_true: if is_not_match { negated } else { !negated },
             });
             return;
@@ -35744,6 +36621,7 @@ fn extract_flat_guard_sanitizers_rec(
                 clear_typestate: 0,
                 remerge_base_var: None,
                 bash_http_scheme_checked: false,
+                trailing_only_nl: false,
                 on_true: if is_eq { !negated } else { negated },
             });
             return;
@@ -35842,6 +36720,7 @@ fn extract_flat_guard_sanitizers_rec(
                             clear_typestate: 0,
                             remerge_base_var: None,
                             bash_http_scheme_checked: false,
+                            trailing_only_nl: false,
                             on_true: !negated,
                         });
                     }
@@ -38299,7 +39178,12 @@ fn decompose_call<'t, 'g>(mut node: NodeRef<'t, 'g>) -> Option<CallParts<'t, 'g>
             if turbofish_type.is_none() {
                 turbofish_type = extra_tf;
             }
-            let callee_raw = callee_stripped.trim().to_string();
+            let callee_trimmed = callee_stripped.trim();
+            let callee_raw = callee_trimmed
+                .strip_prefix("new ")
+                .map(str::trim)
+                .unwrap_or(callee_trimmed)
+                .to_string();
             if !callee_raw.is_empty() {
                 let receiver_node = extract_compound_receiver(callee_slice);
                 let callee_expr_node = if receiver_node.is_none() {
@@ -38325,7 +39209,12 @@ fn decompose_call<'t, 'g>(mut node: NodeRef<'t, 'g>) -> Option<CallParts<'t, 'g>
             let callee_slice = &kids[..open_idx];
             let callee_raw_full: String = callee_slice.iter().map(|k| node_text(*k)).collect();
             let (callee_stripped, turbofish_type) = strip_rust_turbofish(&callee_raw_full);
-            let callee_raw = callee_stripped.trim().to_string();
+            let callee_trimmed = callee_stripped.trim();
+            let callee_raw = callee_trimmed
+                .strip_prefix("new ")
+                .map(str::trim)
+                .unwrap_or(callee_trimmed)
+                .to_string();
             if !callee_raw.is_empty() {
                 let mut args = Vec::new();
                 for &mid in &kids[open_idx + 1..kids.len() - 1] {
@@ -38383,7 +39272,7 @@ fn extract_compound_receiver<'t, 'g>(callee_slice: &[NodeRef<'t, 'g>]) -> Option
     if callee_slice.len() >= 3
         && let Some(sep_idx) = callee_slice
             .iter()
-            .rposition(|k| matches!(node_text(*k).trim(), "." | "?." | "->" | "::"))
+            .rposition(|k| matches!(node_text(*k).trim(), "." | "?." | "->" | "?->" | "::"))
         && sep_idx == 1
     {
         let recv = callee_slice[0];
@@ -38417,7 +39306,7 @@ fn extract_compound_receiver<'t, 'g>(callee_slice: &[NodeRef<'t, 'g>]) -> Option
             if eff_kids.len() >= 3
                 && let Some(sep_idx) = eff_kids
                     .iter()
-                    .rposition(|k| matches!(node_text(*k).trim(), "." | "?." | "->" | "::"))
+                    .rposition(|k| matches!(node_text(*k).trim(), "." | "?." | "->" | "?->" | "::"))
                 && sep_idx == 1
             {
                 let recv = eff_kids[0];
@@ -39549,6 +40438,16 @@ pub(crate) fn split_callee(callee: &str) -> (Option<String>, String) {
             continue;
         }
         if depth == 0
+            && i + 2 < bytes.len()
+            && b == b'?'
+            && bytes[i + 1] == b'-'
+            && bytes[i + 2] == b'>'
+        {
+            best = Some((i, 3));
+            i += 3;
+            continue;
+        }
+        if depth == 0
             && i + 1 < bytes.len()
             && matches!(
                 (b, bytes[i + 1]),
@@ -39574,7 +40473,7 @@ pub(crate) fn split_callee(callee: &str) -> (Option<String>, String) {
             b'"' | b'\'' | b'`' => in_quote = Some(b),
             b'(' | b'[' | b'<' => depth += 1,
             b')' | b']' | b'>' => depth = (depth - 1).max(0),
-            b'.' if depth == 0 => best = Some((i, 1)),
+            b'.' | b'\\' if depth == 0 => best = Some((i, 1)),
             _ => {}
         }
         i += 1;
@@ -42852,6 +43751,7 @@ fn emit_pending_validation_guards(
                 clear_typestate: 0,
                 remerge_base_var: None,
                 bash_http_scheme_checked: false,
+                trailing_only_nl: false,
                 on_true,
             });
         }
@@ -42865,6 +43765,7 @@ fn emit_pending_validation_guards(
             clear_typestate: 0,
             remerge_base_var: None,
             bash_http_scheme_checked: false,
+            trailing_only_nl: false,
             on_true,
         });
     }
@@ -42955,6 +43856,7 @@ fn extract_throwing_schema_guards_from_call(
                             clear_typestate: 0,
                             remerge_base_var: None,
                             bash_http_scheme_checked: false,
+                            trailing_only_nl: false,
                             on_true: true,
                         });
                     }
@@ -42996,6 +43898,7 @@ fn extract_throwing_schema_guards_from_call(
                 clear_typestate: 0,
                 remerge_base_var: None,
                 bash_http_scheme_checked: false,
+                trailing_only_nl: false,
                 on_true: true,
             });
             return;
@@ -43063,6 +43966,7 @@ fn extract_throwing_schema_guards_from_call(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: true,
                     });
                 }
@@ -43080,6 +43984,7 @@ fn extract_throwing_schema_guards_from_call(
                             clear_typestate: 0,
                             remerge_base_var: None,
                             bash_http_scheme_checked: false,
+                            trailing_only_nl: false,
                             on_true: true,
                         });
                     }
@@ -43132,6 +44037,7 @@ fn extract_throwing_schema_guards_from_call(
                                     clear_typestate: 0,
                                     remerge_base_var: None,
                                     bash_http_scheme_checked: false,
+                                    trailing_only_nl: false,
                                     on_true: true,
                                 });
                             }
@@ -43149,6 +44055,7 @@ fn extract_throwing_schema_guards_from_call(
                                         clear_typestate: 0,
                                         remerge_base_var: None,
                                         bash_http_scheme_checked: false,
+                                        trailing_only_nl: false,
                                         on_true: true,
                                     });
                                 }
@@ -43171,6 +44078,7 @@ fn extract_throwing_schema_guards_from_call(
                                     clear_typestate: 0,
                                     remerge_base_var: None,
                                     bash_http_scheme_checked: false,
+                                    trailing_only_nl: false,
                                     on_true: true,
                                 });
                             }
@@ -43228,6 +44136,7 @@ fn extract_throwing_schema_guards_from_call(
                 clear_typestate: 0,
                 remerge_base_var: None,
                 bash_http_scheme_checked: false,
+                trailing_only_nl: false,
                 on_true: true,
             });
             return;
@@ -43245,6 +44154,7 @@ fn extract_throwing_schema_guards_from_call(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: true,
                     });
                 }
@@ -43262,6 +44172,7 @@ fn extract_throwing_schema_guards_from_call(
                             clear_typestate: 0,
                             remerge_base_var: None,
                             bash_http_scheme_checked: false,
+                            trailing_only_nl: false,
                             on_true: true,
                         });
                     }
@@ -43569,6 +44480,7 @@ fn try_lower_declarative_schema_or_safe_template_call(
                     clear_typestate: 0,
                     remerge_base_var: None,
                     bash_http_scheme_checked: false,
+                    trailing_only_nl: false,
                     on_true: true,
                 };
                 emit_guard_spec(fb, &g_in, span);
@@ -43631,6 +44543,7 @@ fn try_lower_declarative_schema_or_safe_template_call(
                                 clear_typestate: 0,
                                 remerge_base_var: None,
                                 bash_http_scheme_checked: false,
+                                trailing_only_nl: false,
                                 on_true: true,
                             };
                             emit_guard_spec(fb, &g, span);
@@ -43647,6 +44560,7 @@ fn try_lower_declarative_schema_or_safe_template_call(
                                     clear_typestate: 0,
                                     remerge_base_var: None,
                                     bash_http_scheme_checked: false,
+                                    trailing_only_nl: false,
                                     on_true: true,
                                 };
                                 emit_guard_spec(fb, &g, span);
@@ -43700,6 +44614,7 @@ fn try_lower_declarative_schema_or_safe_template_call(
                         clear_typestate: 0,
                         remerge_base_var: None,
                         bash_http_scheme_checked: false,
+                        trailing_only_nl: false,
                         on_true: true,
                     };
                     emit_guard_spec(fb, &g, span);
@@ -43716,6 +44631,7 @@ fn try_lower_declarative_schema_or_safe_template_call(
                                 clear_typestate: 0,
                                 remerge_base_var: None,
                                 bash_http_scheme_checked: false,
+                                trailing_only_nl: false,
                                 on_true: true,
                             };
                             emit_guard_spec(fb, &g, span);
@@ -43735,6 +44651,7 @@ fn try_lower_declarative_schema_or_safe_template_call(
                             clear_typestate: 0,
                             remerge_base_var: None,
                             bash_http_scheme_checked: false,
+                            trailing_only_nl: false,
                             on_true: true,
                         };
                         emit_guard_spec(fb, &g, span);
@@ -43829,6 +44746,7 @@ fn try_lower_declarative_schema_or_safe_template_call(
                                             clear_typestate: 0,
                                             remerge_base_var: None,
                                             bash_http_scheme_checked: false,
+                                            trailing_only_nl: false,
                                             on_true: true,
                                         };
                                         emit_guard_spec(fb, &g, span);
@@ -43877,6 +44795,7 @@ fn try_lower_declarative_schema_or_safe_template_call(
                                             clear_typestate: 0,
                                             remerge_base_var: None,
                                             bash_http_scheme_checked: false,
+                                            trailing_only_nl: false,
                                             on_true: true,
                                         };
                                         emit_guard_spec(fb, &g, span);
@@ -44236,6 +45155,7 @@ fn try_lower_declarative_schema_or_safe_template_call(
                             clear_typestate: 0,
                             remerge_base_var: None,
                             bash_http_scheme_checked: false,
+                            trailing_only_nl: false,
                             on_true: true,
                         };
                         emit_guard_spec(fb, &g_in, span);
@@ -44261,6 +45181,7 @@ fn try_lower_declarative_schema_or_safe_template_call(
                                 clear_typestate: 0,
                                 remerge_base_var: None,
                                 bash_http_scheme_checked: false,
+                                trailing_only_nl: false,
                                 on_true: true,
                             };
                             emit_guard_spec(fb, &g, span);
@@ -44277,6 +45198,7 @@ fn try_lower_declarative_schema_or_safe_template_call(
                                     clear_typestate: 0,
                                     remerge_base_var: None,
                                     bash_http_scheme_checked: false,
+                                    trailing_only_nl: false,
                                     on_true: true,
                                 };
                                 emit_guard_spec(fb, &g, span);
@@ -45923,6 +46845,113 @@ fn record_factory_return_from_expr(fb: &mut FnBuilder<'_>, expr: NodeRef<'_, '_>
     {
         fb.record_factory_return_type(&ty);
     }
+}
+
+fn split_php_destruct_slots(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => in_quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = (depth - 1).max(0),
+            b',' if depth == 0 => {
+                parts.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() || parts.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn extract_php_assoc_literal_entries<'t, 'g>(
+    node: NodeRef<'t, 'g>,
+) -> Vec<(String, NodeRef<'t, 'g>)> {
+    let mut entries = Vec::new();
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        let kids: Vec<_> = cur
+            .children()
+            .filter(|c| !node_text(*c).trim().is_empty())
+            .collect();
+        if let Some(sep_pos) = kids.iter().position(|k| node_text(*k).trim() == "=>")
+            && sep_pos > 0
+            && sep_pos + 1 < kids.len()
+        {
+            let key_raw = node_text(kids[sep_pos - 1]).trim();
+            if is_quoted_string_literal_text(key_raw) {
+                entries.push((unquote_string(key_raw), kids[sep_pos + 1]));
+            }
+            continue;
+        }
+        push_children_rev(&mut stack, cur);
+    }
+    entries
+}
+
+fn extract_php_dollar_idents(expr: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = expr.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$'
+            && i + 1 < bytes.len()
+            && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+        {
+            let start = i + 1;
+            let mut j = start + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let name = expr[start..j].to_string();
+            if !out.contains(&name) {
+                out.push(name);
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn emit_str_concat(fb: &mut FnBuilder<'_>, lhs: u16, rhs: u16, span: (u32, u32)) -> u16 {
+    let dst = fb.alloc_tmp();
+    fb.emit(
+        MapleInst {
+            op: OP_MERGE,
+            aux: MERGE_STR_CONCAT,
+            dst,
+            src1: lhs,
+            src2: rhs,
+            imm: 0,
+        },
+        span,
+    );
+    fb.emit_merge_metadata(dst, lhs, rhs);
+    dst
 }
 
 fn split_top_level_commas(s: &str) -> Vec<&str> {

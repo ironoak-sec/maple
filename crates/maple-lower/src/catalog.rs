@@ -1744,10 +1744,29 @@ pub fn classify_source_call_with_type(
                 return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
             }
         }
-        "getQueryString" | "getPathInfo" | "getRequestURI" | "getRequestURL" | "getPart"
-        | "getParts" | "FormValue" | "PostFormValue" | "FormFile" | "PathValue" | "QueryParam"
-        | "DefaultQuery" | "PostForm" | "get_json" | "get_data" | "getStringExtra" | "getData"
-        | "query_string" | "match_info" | "get_param_value" => {
+        "getQueryString"
+        | "getPathInfo"
+        | "getRequestURI"
+        | "getRequestURL"
+        | "getPart"
+        | "getParts"
+        | "FormValue"
+        | "PostFormValue"
+        | "FormFile"
+        | "PathValue"
+        | "QueryParam"
+        | "DefaultQuery"
+        | "PostForm"
+        | "get_json"
+        | "get_data"
+        | "getStringExtra"
+        | "getData"
+        | "query_string"
+        | "match_info"
+        | "get_param_value"
+        | "getClientOriginalName"
+        | "getClientOriginalExtension"
+        | "getClientMimeType" => {
             return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
         }
         "getContent" if is_req_recv => {
@@ -2164,6 +2183,8 @@ pub fn classify_sanitizer(
             | "pg_escape_identifier"
             | "quote_ident"
             | "quote_literal"
+            | "quotesingleidentifier"
+            | "quoteidentifier"
             | "encodeforsql"
     ) || (matches!(language, "javascript" | "typescript")
         && matches!(method_lower.as_str(), "escapeid" | "escapeidentifier"))
@@ -2313,6 +2334,7 @@ pub fn is_desanitizing_decoder(callee_lower: &str, method_lower: &str) -> bool {
             | "htmlunescape"
             | "html_entity_decode"
             | "htmlspecialchars_decode"
+            | "hex2bin"
             | "pack"
     ) {
         return true;
@@ -2587,6 +2609,18 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
             | "implode"
             | "sprintf"
             | "vsprintf"
+            | "strtr"
+            | "mb_convert_encoding"
+            | "iconv"
+            | "utf8_decode"
+            | "utf8_encode"
+            | "wordwrap"
+            | "chunk_split"
+            | "str_pad"
+            | "str_repeat"
+            | "ucfirst"
+            | "lcfirst"
+            | "ucwords"
             | "json_decode"
             | "json_encode"
             | "array_shift"
@@ -3898,13 +3932,17 @@ fn is_safe_php_libxml_flags(expr: &str) -> bool {
     if s.is_empty() {
         return false;
     }
-    let mut has_nonet = false;
+    let mut saw_term = false;
     for raw_part in s.split('|') {
         let part = strip_balanced_parens(raw_part)
             .trim()
             .trim_start_matches('\\');
         if part.is_empty() {
             return false;
+        }
+        saw_term = true;
+        if part == "0" {
+            continue;
         }
         let upper = part.to_ascii_uppercase();
         let is_valid_libxml = upper.starts_with("LIBXML_")
@@ -3924,15 +3962,13 @@ fn is_safe_php_libxml_flags(expr: &str) -> bool {
         ) {
             return false;
         }
-        if upper == "LIBXML_NONET" {
-            has_nonet = true;
-        }
     }
-    has_nonet
+    saw_term
 }
 
 /// Validates PHP Symfony `Yaml::parse($input, $flags)` flags expression: provably safe ONLY if
-/// every `|` term is literal `0` or an explicit `PARSE_*` constant other than `PARSE_OBJECT`.
+/// every `|` term is literal `0` or an explicit `PARSE_*` constant other than `PARSE_OBJECT` /
+/// `PARSE_OBJECT_FOR_MAP`.
 fn is_safe_php_yaml_parse_flags(expr: &str) -> bool {
     let mut t = expr.trim();
     if let Some((k, v)) = t.split_once(':')
@@ -3957,7 +3993,9 @@ fn is_safe_php_yaml_parse_flags(expr: &str) -> bool {
         let Some(leaf) = extract_ident_leaf_lower(part.trim_start_matches('\\')) else {
             return false;
         };
-        if !leaf.starts_with("parse_") || leaf == "parse_object" {
+        if !leaf.starts_with("parse_")
+            || matches!(leaf.as_str(), "parse_object" | "parse_object_for_map")
+        {
             return false;
         }
     }
@@ -4971,6 +5009,9 @@ pub fn is_safe_xml_or_deser_call(lang: &str, callee_lower: &str, arg_texts: &[St
         if !php_has_recv && matches!(raw_php_global, "xml_parse" | "xml_parse_into_struct") {
             return true;
         }
+        // Modern PHP 8+ / libxml2 >= 2.9 disables external entity expansion by default when
+        // `$options` is omitted (`0`); XXE requires explicit `LIBXML_NOENT` / `LIBXML_DTDLOAD`
+        // (or a dynamic `$flags` variable). Never scan `arg[0]` (Law 6)!
         if leaf == "loadxml" {
             let opt = arg_texts.get(1).or_else(|| {
                 arg_texts
@@ -4978,17 +5019,23 @@ pub fn is_safe_xml_or_deser_call(lang: &str, callee_lower: &str, arg_texts: &[St
                     .skip(1)
                     .find(|a| a.trim_start().to_ascii_lowercase().starts_with("options:"))
             });
-            return opt.is_some_and(|o| is_safe_php_libxml_flags(o));
+            return opt.is_none_or(|o| is_safe_php_libxml_flags(o));
         }
-        if leaf == "simplexml_load_string" {
+        if leaf == "simplexml_load_string" || leaf == "xml" {
             let opt = arg_texts
                 .iter()
                 .skip(1)
                 .find(|a| a.trim_start().to_ascii_lowercase().starts_with("options:"))
                 .or_else(|| arg_texts.get(2));
-            return opt.is_some_and(|o| is_safe_php_libxml_flags(o));
+            return opt.is_none_or(|o| is_safe_php_libxml_flags(o));
         }
-        if callee_lower.contains("yaml::parse") {
+        if callee_lower.contains("yaml::parse")
+            || (leaf == "parse"
+                && (callee_lower.contains("yaml")
+                    || arg_texts
+                        .get(1)
+                        .is_some_and(|a| a.to_ascii_lowercase().contains("parse_object"))))
+        {
             if arg_texts.len() <= 1 {
                 return true;
             }
@@ -5603,11 +5650,29 @@ pub fn classify_sink_with_types(
             | "diesel::sql_query"
     );
     let is_php_laravel_db = matches!(language, "php" | "php_only")
-        && (recv_or_type("db") || raw_lower.starts_with("db::"))
-        && matches!(
-            method,
-            "select" | "selectOne" | "statement" | "unprepared" | "insert" | "update" | "delete"
-        );
+        && ((recv_or_type("db") || raw_lower.starts_with("db::"))
+            && matches!(
+                method,
+                "select"
+                    | "selectOne"
+                    | "statement"
+                    | "unprepared"
+                    | "insert"
+                    | "update"
+                    | "delete"
+                    | "raw"
+            )
+            || matches!(
+                method,
+                "whereRaw"
+                    | "orWhereRaw"
+                    | "selectRaw"
+                    | "orderByRaw"
+                    | "havingRaw"
+                    | "orHavingRaw"
+                    | "groupByRaw"
+                    | "executeStatement"
+            ));
     let is_csharp_sql_cmd_exec = matches!(
         method,
         "ExecuteNonQuery"
@@ -6314,6 +6379,8 @@ pub fn classify_sink_with_types(
         && receiver.is_none()
         && raw_lower == "unlink"
         && !arg_texts.is_empty();
+    let is_php_unlink =
+        is_php && !php_has_receiver && raw_php_global == "unlink" && !arg_texts.is_empty();
     let is_csharp_stream_io_path = matches!(method, "StreamReader" | "StreamWriter")
         && !is_csharp_stream_instance(arg_texts.first().map(String::as_str), arg0_type);
     let is_java_files_io = matches!(
@@ -6449,6 +6516,7 @@ pub fn classify_sink_with_types(
         || is_cpp_fstream
         || is_c_remove_file
         || is_c_posix_unlink
+        || is_php_unlink
         || is_csharp_stream_io_path
         || is_java_files_io
     {
@@ -6694,8 +6762,15 @@ pub fn classify_sink_with_types(
         && (opt_args_nospace.contains("create_additions:true")
             || opt_args_nospace.contains("create_additions=>true")))
         || (language == "ruby" && raw_lower == "json.load");
-    let is_php_yaml_parse_object =
-        is_php && raw_lower.contains("yaml::parse") && !is_safe_xml_deser;
+    let is_php_yaml_parse_object = is_php
+        && !is_safe_xml_deser
+        && (raw_lower.contains("yaml::parse")
+            || (method == "parse"
+                && (recv_or_type("yaml")
+                    || recv_lower.contains("yaml")
+                    || arg_texts
+                        .get(1)
+                        .is_some_and(|a| a.to_ascii_lowercase().contains("parse_object")))));
     let is_yaml_unsafe_load = !is_safe_xml_deser
         && !is_php
         && (raw_lower == "yaml.load" || (method == "load" && recv_or_type("yaml")));
@@ -6763,6 +6838,14 @@ pub fn classify_sink_with_types(
             let l = a.trim_start().to_ascii_lowercase();
             !l.starts_with("data:") && l.contains("nodeloadexternalentitiesnever")
         });
+    let is_php_xmlreader_xml = is_php
+        && !is_safe_xml_deser
+        && mlower == "xml"
+        && (recv_or_type("xmlreader")
+            || recv_lower.contains("xmlreader")
+            || arg_texts
+                .get(2)
+                .is_some_and(|a| a.to_ascii_uppercase().contains("LIBXML_")));
     if (!is_safe_xml_deser
         && (matches!(
             raw_lower.as_str(),
@@ -6777,6 +6860,7 @@ pub fn classify_sink_with_types(
                 | "nokogiri::xml::document.parse"
                 | "nokogiri::xml::reader"
         ) || matches!(method, "loadXML" | "LoadXml")))
+        || is_php_xmlreader_xml
         || is_libxml_noent
         || is_c_libxml2_unsafe
         || is_swift_xml_doc
@@ -6909,7 +6993,7 @@ pub fn classify_sink_with_types(
     ) || matches!(
         raw_lower.as_str(),
         "lxml.etree.xpath" | "domxpath::query" | "domxpath::evaluate"
-    ) || (matches!(language, "python" | "ruby")
+    ) || (matches!(language, "python" | "ruby" | "php" | "php_only")
         && matches!(method, "XPath" | "xpath" | "at_xpath"))
         || (matches!(
             method,
@@ -6992,12 +7076,21 @@ pub fn classify_sink_with_types(
             | "LocalRedirect"
             | "RedirectPermanent"
             | "set_redirect"
+            | "setTargetUrl"
     ) || matches!(
         raw_lower.as_str(),
-        "redirect::to" | "redirect::permanent" | "redirect::temporary" | "http.redirecthandler"
+        "redirect::to"
+            | "redirect::away"
+            | "redirect::permanent"
+            | "redirect::temporary"
+            | "http.redirecthandler"
     ) || raw_lower.ends_with("::redirect::to")
+        || raw_lower.ends_with("::redirect::away")
         || raw_lower.ends_with("::redirect::temporary")
         || raw_lower.ends_with("::redirect::permanent")
+        || (is_php
+            && matches!(method, "to" | "away")
+            && (recv_or_type("redirect") || recv_lower.contains("redirect")))
         || (language == "swift"
             && method == "open"
             && (recv_or_type("uiapplication")
@@ -7025,6 +7118,18 @@ pub fn classify_sink_with_types(
         });
     if is_cpp_headers_emplace_redirect {
         return Some(sink_spec(11, Some(1)));
+    }
+    let is_php_headers_location_set = is_php
+        && matches!(method, "set" | "add")
+        && (recv_lower.contains("header") || recv_type_lower.contains("header"))
+        && is_location_header_arg(arg_texts, arg_const_strs);
+    if is_php_headers_location_set {
+        let primary = if arg_texts.len() >= 2 {
+            Some(1)
+        } else {
+            Some(0)
+        };
+        return Some(sink_spec(11, primary));
     }
     if is_header_setter_call(language, receiver, receiver_type, method) {
         if is_location_header_arg(arg_texts, arg_const_strs) {
@@ -11240,11 +11345,22 @@ mod tests {
             &[s("u"), s("{ |c| c.nonet.nodtdload }")],
         ));
 
-        // 6. PHP simplexml / DOMDocument / Yaml::parse / unserialize / Expat xml_parse
+        // 6. PHP simplexml / DOMDocument / XMLReader / Yaml::parse / unserialize / Expat xml_parse
+        //    PHP 8+ default (omitted `$options`) disables external entities, while `LIBXML_NOENT` /
+        //    `LIBXML_DTDLOAD` or dynamic `$flags` remain XXE — and `arg[0]` NEVER overrides `$flags` (Law 6)!
+        assert!(is_safe_xml_or_deser_call(
+            "php",
+            "simplexml_load_string",
+            &[s("$u")],
+        ));
         assert!(!is_safe_xml_or_deser_call(
             "php",
             "simplexml_load_string",
-            &[s("\"LIBXML_NONET\" . $u")],
+            &[
+                s("\"LIBXML_NONET\" . $u"),
+                s("'SimpleXMLElement'"),
+                s("$flags")
+            ],
         ));
         assert!(!is_safe_xml_or_deser_call(
             "php",

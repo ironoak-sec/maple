@@ -8045,3 +8045,625 @@ echo '<div title="' . $x . '">' . $x . '</div>';
         );
     }
 }
+
+#[test]
+fn wave16_p0_regressions_and_php_mastery_e2e() {
+    let scanner = Scanner::new(ScanConfig::default());
+
+    // -------------------------------------------------------------------------
+    // 1. Positive + Adversarial Bypass E2E Cases (MUST ALL FIRE!)
+    // -------------------------------------------------------------------------
+    let vuln_cases: &[(&str, &str, &str, &str)] = &[
+        // Ruby 3.0 endless method taint propagation (0 crash + fires CMDi)
+        (
+            "w16_ruby_endless_tp.rb",
+            "ruby",
+            "maple/cmdi",
+            r#"
+class Runner
+  def passthrough(x) = x
+  def run
+    system(passthrough(params[:q]))
+  end
+end
+"#,
+        ),
+        // Rust `fs::canonicalize` WITHOUT `starts_with` confinement -> MUST STILL fire Path Traversal!
+        (
+            "w16_rust_canon_unguarded_tp.rs",
+            "rust",
+            "maple/path-traversal",
+            r#"
+use std::fs;
+use std::path::Path;
+pub fn read_unguarded() -> std::io::Result<String> {
+    let rel = std::env::var("REPORT_FILE").unwrap_or_default();
+    let root = fs::canonicalize("/var/data/reports")?;
+    let target = fs::canonicalize(Path::new(&root).join(rel))?;
+    fs::read_to_string(target)
+}
+"#,
+        ),
+        // Rust `fs::canonicalize` cross-function with ATTACKER-CONTROLLED base -> MUST STILL fire!
+        (
+            "w16_rust_canon_tainted_base_tp.rs",
+            "rust",
+            "maple/path-traversal",
+            r#"
+use std::fs;
+use std::path::Path;
+pub fn read_from_dir_safe(base: &str, rel: &str) -> std::io::Result<String> {
+    let root = fs::canonicalize(base)?;
+    let target = fs::canonicalize(Path::new(&root).join(rel))?;
+    if !target.starts_with(&root) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "escape"));
+    }
+    fs::read_to_string(target)
+}
+pub fn endpoint(attacker_base: String) -> String {
+    read_from_dir_safe(&attacker_base, "report.txt").unwrap_or_default()
+}
+"#,
+        ),
+        // PHP array destructuring -> Open Redirect (`response()->header('Location', ...)`)
+        (
+            "w16_php_destruct_redirect_tp.php",
+            "php",
+            "maple/open-redirect",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $raw = $request->header('Origin', '');
+        [$safe, $data] = ['const', $raw];
+        return response('', 302)->header('Location', (string)$data);
+    }
+}
+"#,
+        ),
+        // PHP `$response->headers->set('Location', $raw)` -> Open Redirect
+        (
+            "w16_php_headers_set_redirect_tp.php",
+            "php",
+            "maple/open-redirect",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $raw = $request->query->get('next', '');
+        $response = new Response();
+        $response->headers->set('Location', (string)$raw);
+        return $response;
+    }
+}
+"#,
+        ),
+        // PHP `new Response('', 302, ['Location' => $raw])` -> Open Redirect
+        (
+            "w16_php_new_response_location_tp.php",
+            "php",
+            "maple/open-redirect",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $raw = $request->cookies->get('next', '');
+        return new Response('', 302, ['Location' => (string)$raw]);
+    }
+}
+"#,
+        ),
+        // PHP `DB::table('u')->whereRaw($sql)` -> SQLi
+        (
+            "w16_php_whereraw_sqli_tp.php",
+            "php",
+            "maple/sqli",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $raw = $request->header('Referer', '');
+        return DB::table('users')->whereRaw("id = '" . $raw . "'")->get();
+    }
+}
+"#,
+        ),
+        // PHP `response()->stream(function() use ($data) { echo ...; })` -> XSS
+        (
+            "w16_php_stream_xss_tp.php",
+            "php",
+            "maple/xss",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $data = $request->json('payload', '');
+        $stream = function () use ($data) {
+            echo '<div class="comment">' . $data . '</div>';
+        };
+        return response()->stream($stream, 200, ['Content-Type' => 'text/html']);
+    }
+}
+"#,
+        ),
+        // PHP `Blade::render('<div ...>{!! $c !!}</div>', ['c' => $raw])` -> XSS
+        (
+            "w16_php_blade_raw_xss_tp.php",
+            "php",
+            "maple/xss",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $raw = $request->json('payload', '');
+        $html = \Illuminate\Support\Facades\Blade::render('<div class="c">{!! $c !!}</div>', ['c' => $raw]);
+        return response($html)->header('Content-Type', 'text/html');
+    }
+}
+"#,
+        ),
+        // PHP `php_only` leaf HTML renderer with `$req` -> XSS
+        (
+            "w16_phpo_xss_render_tp.php",
+            "php_only",
+            "maple/xss",
+            r#"
+function renderBadge(array $req): string {
+    return '<span class="badge">' . (string)($req['label'] ?? '') . '</span>';
+}
+"#,
+        ),
+        // PHP Symfony `Yaml::parse($raw, Yaml::PARSE_OBJECT)` -> Unsafe Deserialization
+        (
+            "w16_php_yaml_parse_obj_tp.php",
+            "php",
+            "maple/unsafe-deserialization",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $raw = $request->header('Origin', '');
+        (new \Symfony\Component\Yaml\Parser())->parse($raw, \Symfony\Component\Yaml\Yaml::PARSE_OBJECT | \Symfony\Component\Yaml\Yaml::PARSE_OBJECT_FOR_MAP);
+    }
+}
+"#,
+        ),
+        // PHP PECL `ini_set('yaml.decode_php', '1'); yaml_parse($raw);` -> Unsafe Deserialization
+        (
+            "w16_php_pecl_yaml_tp.php",
+            "php",
+            "maple/unsafe-deserialization",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $raw = $request->getContent();
+        ini_set('yaml.decode_php', '1');
+        return yaml_parse((string)$raw);
+    }
+}
+"#,
+        ),
+        // PHP `simplexml_load_string($raw, 'SimpleXMLElement', LIBXML_NOENT)` -> XXE
+        (
+            "w16_php_simplexml_noent_tp.php",
+            "php",
+            "maple/xxe",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $raw = $request->getContent();
+        simplexml_load_string($raw, 'SimpleXMLElement', LIBXML_NOENT | LIBXML_DTDLOAD);
+    }
+}
+"#,
+        ),
+        // PHP `XMLReader::XML($raw, null, LIBXML_NOENT)` -> XXE
+        (
+            "w16_php_xmlreader_noent_tp.php",
+            "php",
+            "maple/xxe",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $raw = $request->getContent();
+        $reader = new \XMLReader();
+        $reader->XML((string)$raw, null, LIBXML_NOENT | LIBXML_DTDLOAD);
+    }
+}
+"#,
+        ),
+        // PHP `tempnam` + `file_put_contents($tmp, $raw)` + `include $tmp` -> Code Injection
+        (
+            "w16_php_tempnam_include_codei_tp.php",
+            "php",
+            "maple/code-injection",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $raw = $request->getContent();
+        $tmp = tempnam('/var/app/cache', 'rule_');
+        file_put_contents($tmp, '<?php return ' . $raw . ';');
+        $rule = include $tmp;
+    }
+}
+"#,
+        ),
+        // PHP `proc_open([PHP_BINARY, '-r', $raw], ...)` -> Code Injection
+        (
+            "w16_php_proc_open_php_r_codei_tp.php",
+            "php",
+            "maple/code-injection",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $raw = $request->input('expr', '');
+        $pipes = [];
+        proc_open([PHP_BINARY, '-r', (string)$raw], [1 => ['pipe', 'w']], $pipes);
+    }
+}
+"#,
+        ),
+        // PHP unprefixed `file_get_contents((string)$raw)` -> SSRF
+        (
+            "w16_php_fgc_ssrf_tp.php",
+            "php",
+            "maple/ssrf",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $raw = $request->json('url', '');
+        file_get_contents((string)$raw);
+    }
+}
+"#,
+        ),
+        // Adversarial bypass 1: PCRE `^(asc|desc)$` (no `/D` -> trailing `\n`) into CMDi MUST STILL FIRE!
+        (
+            "w16_php_pcre_trailing_nl_cmdi_bypass.php",
+            "php",
+            "maple/cmdi",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $data = $request->header('Sort', '');
+        if (!preg_match('#^(asc|desc)$#', (string)$data)) { return; }
+        exec('ls ' . $data);
+    }
+}
+"#,
+        ),
+        // Adversarial bypass 2: PCRE `^(asc|desc)$` (no `/D` -> trailing `\n`) inside SQL `--` comment MUST STILL FIRE!
+        (
+            "w16_php_pcre_trailing_nl_sql_comment_bypass.php",
+            "php",
+            "maple/sqli",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $data = $request->header('Sort', '');
+        if (!preg_match('#^(asc|desc)$#', (string)$data)) { return; }
+        DB::select('SELECT * FROM users WHERE 1=1 -- ' . $data . ' UNION SELECT 1');
+    }
+}
+"#,
+        ),
+        // Adversarial bypass 3: PCRE allowing interior `\n` (`#^[a-z\n]+$#`) into SQL ORDER BY MUST STILL FIRE!
+        (
+            "w16_php_pcre_interior_nl_sql_bypass.php",
+            "php",
+            "maple/sqli",
+            r##"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $data = $request->header('Sort', '');
+        if (!preg_match('#^[a-z\n]+$#', (string)$data)) { return; }
+        DB::select('SELECT * FROM users ORDER BY ' . $data);
+    }
+}
+"##,
+        ),
+        // Red-Team Bypass #1a: Blade `{{ $url }}` inside `href="..."` (`javascript:alert(1)`) MUST FIRE XSS!
+        (
+            "w16_rt_blade_href_xss_bypass.php",
+            "php",
+            "maple/xss",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $url = $_GET['u'];
+        $html = \Illuminate\Support\Facades\Blade::render('<a href="{{ $url }}">click</a>', ['url' => $url]);
+        return response($html)->header('Content-Type', 'text/html');
+    }
+}
+"#,
+        ),
+        // Red-Team Bypass #1b: Blade `{{ $x }}` inside `<script>` context MUST FIRE XSS!
+        (
+            "w16_rt_blade_script_xss_bypass.php",
+            "php",
+            "maple/xss",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $x = $_GET['x'];
+        $html = \Illuminate\Support\Facades\Blade::render('<script>var x = {{ $x }};</script>', ['x' => $x]);
+        return response($html)->header('Content-Type', 'text/html');
+    }
+}
+"#,
+        ),
+        // Red-Team Bypass #1c: Blade raw `<?php echo $x; ?>` tag MUST FIRE XSS!
+        (
+            "w16_rt_blade_raw_php_tag_xss_bypass.php",
+            "php",
+            "maple/xss",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $x = $_GET['x'];
+        $html = \Illuminate\Support\Facades\Blade::render('<?php echo $x; ?>', ['x' => $x]);
+        return response($html)->header('Content-Type', 'text/html');
+    }
+}
+"#,
+        ),
+        // Red-Team Bypass #1d: Blade `@php echo $x; @endphp` directive MUST FIRE XSS!
+        (
+            "w16_rt_blade_at_php_xss_bypass.php",
+            "php",
+            "maple/xss",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $x = $_GET['x'];
+        $html = \Illuminate\Support\Facades\Blade::render('@php echo $x; @endphp', ['x' => $x]);
+        return response($html)->header('Content-Type', 'text/html');
+    }
+}
+"#,
+        ),
+        // Red-Team Bypass #2a: Sink BEFORE trailing-`\n` regex guard (`preg_replace('/[^a-z\n]/', ...)`) MUST FIRE SQLi!
+        (
+            "w16_rt_sink_before_trailing_nl_guard_bypass.php",
+            "php",
+            "maple/sqli",
+            r##"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $data = preg_replace('/[^a-z\n]/', '', $_GET['sort']);
+        mysqli_query($conn, "SELECT * FROM items ORDER BY " . $data);
+        if (!preg_match('#^(asc|desc)$#', $data)) { return; }
+    }
+}
+"##,
+        ),
+        // Red-Team Bypass #2b: One-branch trailing-`\n` regex guard MUST NOT suppress join-point SQLi!
+        (
+            "w16_rt_one_branch_trailing_nl_guard_bypass.php",
+            "php",
+            "maple/sqli",
+            r##"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $data = preg_replace('/[^a-z\n]/', '', $_GET['sort']);
+        if ($_GET['flag']) {
+            if (!preg_match('#^(asc|desc)$#', $data)) { return; }
+        }
+        mysqli_query($conn, "SELECT * FROM items ORDER BY " . $data);
+    }
+}
+"##,
+        ),
+        // Red-Team Bypass #3: Conditional `ini_set('yaml.decode_php', '0')` after `'1'` MUST STILL FIRE Deser!
+        (
+            "w16_rt_conditional_yaml_decode_php_bypass.php",
+            "php",
+            "maple/unsafe-deserialization",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        ini_set('yaml.decode_php', '1');
+        if ($_GET['disable']) {
+            ini_set('yaml.decode_php', '0');
+        }
+        yaml_parse($_GET['y']);
+    }
+}
+"#,
+        ),
+    ];
+
+    for &(fname, lang, expected_rule, src) in vuln_cases {
+        let rep = scanner
+            .scan_in_memory(&[(fname.to_string(), lang, src.into())])
+            .unwrap_or_else(|e| panic!("scan {fname}: {e}"));
+        assert!(
+            rep.findings.iter().any(|f| f.rule_id == expected_rule),
+            "Wave 16 vulnerable/bypass E2E `{fname}` MUST fire `{expected_rule}`; got {:?}",
+            rep.findings
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Provably Safe Precision E2E Cases (MUST ALL PRODUCE 0 FINDINGS!)
+    // -------------------------------------------------------------------------
+    let safe_cases: &[(&str, &str, &str)] = &[
+        // Rust `fs::canonicalize` + `starts_with(&root)` cross-function safe wrapper
+        (
+            "w16_rust_canon_safe.rs",
+            "rust",
+            r#"
+use std::fs;
+use std::path::Path;
+pub fn read_from_dir_safe(base: &str, rel: &str) -> std::io::Result<String> {
+    let root = fs::canonicalize(base)?;
+    let target = fs::canonicalize(Path::new(&root).join(rel))?;
+    if !target.starts_with(&root) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "escape"));
+    }
+    fs::read_to_string(target)
+}
+pub fn get_report_endpoint(report_name: String) -> String {
+    read_from_dir_safe("/var/data/reports", &report_name).unwrap_or_default()
+}
+"#,
+        ),
+        // Ruby 3.0 endless method returning constant -> 0 findings & 0 crash
+        (
+            "w16_ruby_endless_safe.rb",
+            "ruby",
+            r#"
+class SafeKey
+  def bar = "safe_const"
+  def all?(...) = @columns.all?(...)
+  def run
+    system(bar)
+  end
+end
+"#,
+        ),
+        // Pure string replacement `substr_replace` on SQL grammar builder -> 0 findings!
+        (
+            "w16_php_substr_replace_sql_safe.php",
+            "php",
+            r#"<?php
+class QueryGrammar {
+    public function compileInsertOrIgnore(string $sql): string {
+        return substr_replace($sql, 'insert ignore', 0, 6);
+    }
+}
+"#,
+        ),
+        // PHP array destructuring: clean slot `$safe` MUST stay 100% CLEAN!
+        (
+            "w16_php_destruct_safe.php",
+            "php",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $raw = $request->header('X-Cmd', '');
+        [$safe, $tainted] = ['const', $raw];
+        system($safe);
+    }
+}
+"#,
+        ),
+        // PHP parameterized `DB::table('u')->whereRaw('id = ?', [$raw])` -> 0 findings!
+        (
+            "w16_php_whereraw_param_safe.php",
+            "php",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $raw = $request->header('X-Id', '');
+        return DB::table('users')->whereRaw('id = ?', [$raw])->get();
+    }
+}
+"#,
+        ),
+        // PHP `Yaml::parse($raw)` WITHOUT `PARSE_OBJECT` & `yaml_parse($raw)` WITHOUT `ini_set` -> 0 findings!
+        (
+            "w16_php_yaml_safe.php",
+            "php",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $raw = $request->getContent();
+        \Symfony\Component\Yaml\Yaml::parse($raw);
+        yaml_parse((string)$raw);
+    }
+}
+"#,
+        ),
+        // PHP 8 default `simplexml_load_string($raw)` / `loadXML($raw)` / `XMLReader::XML($raw)` WITHOUT `LIBXML_NOENT`/`LIBXML_DTDLOAD` -> 0 findings!
+        (
+            "w16_php_xml_default_safe.php",
+            "php",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $raw = $request->getContent();
+        simplexml_load_string($raw);
+        $doc = new \DOMDocument();
+        $doc->loadXML($raw);
+        $reader = new \XMLReader();
+        $reader->XML($raw);
+    }
+}
+"#,
+        ),
+        // PHP `preg_match('#^(asc|desc)$#', (string)$data)` into SQL `ORDER BY` -> 0 findings!
+        (
+            "w16_php_pcre_enum_orderby_safe.php",
+            "php",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $data = $request->header('Sort', '');
+        if (!preg_match('#^(asc|desc)$#', (string)$data)) { return; }
+        $processed = $data;
+        DB::select('SELECT * FROM users ORDER BY ' . $processed);
+    }
+}
+"#,
+        ),
+        // PHP `Blade::render('<div>{{ $c }}</div>', ['c' => $raw])` (auto-escaped) -> 0 findings!
+        (
+            "w16_php_blade_escaped_safe.php",
+            "php",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $raw = $request->json('payload', '');
+        $html = \Illuminate\Support\Facades\Blade::render('<div>{{ $c }}</div>', ['c' => $raw]);
+        return response($html)->header('Content-Type', 'text/html');
+    }
+}
+"#,
+        ),
+        // PHP `php_only` escaped HTML renderer -> 0 findings!
+        (
+            "w16_phpo_xss_render_safe.php",
+            "php_only",
+            r#"
+function renderBadgeSafe(array $req): string {
+    $clean = htmlspecialchars((string)($req['label'] ?? ''), ENT_QUOTES, 'UTF-8');
+    return '<span class="badge">' . $clean . '</span>';
+}
+"#,
+        ),
+        // PHP `file_put_contents($tmp, '<?php return 1;')` + `include $tmp` -> 0 findings!
+        (
+            "w16_php_tempnam_const_safe.php",
+            "php",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $tmp = tempnam('/var/app/cache', 'rule_');
+        file_put_contents($tmp, '<?php return 1;');
+        include $tmp;
+    }
+}
+"#,
+        ),
+        // Red-Team Fix #3b: Reassigning `$tmp = '/var/app/safe.php'` clears stale `php_file_content_var`!
+        (
+            "w16_rt_php_tempnam_reassigned_safe.php",
+            "php",
+            r#"<?php
+class Ctrl {
+    public function __invoke(Request $request) {
+        $tmp = tempnam('/var/app/cache', 'rule_');
+        file_put_contents($tmp, '<?php return ' . $_GET['x'] . ';');
+        $tmp = '/var/app/safe.php';
+        include $tmp;
+    }
+}
+"#,
+        ),
+    ];
+
+    for &(fname, lang, src) in safe_cases {
+        let rep = scanner
+            .scan_in_memory(&[(fname.to_string(), lang, src.into())])
+            .unwrap_or_else(|e| panic!("scan {fname}: {e}"));
+        assert!(
+            rep.findings.is_empty(),
+            "Wave 16 safe E2E `{fname}` MUST produce 0 findings; got {:?}",
+            rep.findings
+        );
+    }
+}

@@ -2248,6 +2248,7 @@ mod tests {
             noreturn_blocks: Vec::new(),
             guarded_dir_param_bits: 0,
             returns_receiver_field: false,
+            trailing_only_nl_sinks: Vec::new(),
         }
     }
 
