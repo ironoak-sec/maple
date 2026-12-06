@@ -731,6 +731,65 @@ pub fn is_request_handle_param(name: &str, ty: &str) -> bool {
         || tl.contains("applicationcall")
 }
 
+/// Returns true if `ty` explicitly names an HTTP request/context handle type (as opposed to a
+/// deserialized user DTO class such as `GraphQLRequest` or `UserInput`).
+fn is_explicit_request_handle_type(tl: &str) -> bool {
+    // Strip leading annotations (e.g. `@Context HttpServletRequest request`)
+    let mut s = tl.trim();
+    while s.starts_with('@') {
+        s = s.trim_start_matches('@');
+        if let Some(ws) = s.find(|c: char| c.is_whitespace() || c == '(') {
+            if s.as_bytes()[ws] == b'('
+                && let Some(close) = matching_close_delim(s, ws)
+            {
+                s = s[close + 1..].trim_start();
+                continue;
+            }
+            s = s[ws..].trim_start();
+        } else {
+            break;
+        }
+    }
+    let clean = s
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .split('<')
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c| matches!(c, '*' | '&' | '?' | '!'));
+    let leaf = clean.rsplit(['.', ':', '\\']).next().unwrap_or(clean);
+    matches!(
+        leaf,
+        "request"
+            | "httpservletrequest"
+            | "servletrequest"
+            | "httprequest"
+            | "serverhttprequest"
+            | "webrequest"
+            | "nativewebrequest"
+            | "containerrequestcontext"
+            | "routingcontext"
+            | "httpcontext"
+            | "applicationcall"
+            | "context"
+            | "ctx"
+            | "requestcontext"
+            | "httpserverrequest"
+            | "serverrequest"
+            | "exchange"
+            | "httpexchange"
+            | "serverwebexchange"
+    ) || tl.contains("vapor.request")
+        || tl.contains("httpservletrequest")
+        || tl.contains("http.request")
+        || tl.contains("httplib::request")
+        || tl.contains("gin.context")
+        || tl.contains("echo.context")
+        || tl.contains("fiber.ctx")
+        || tl.contains("applicationcall")
+}
+
 /// Computes the source taint bitmask for a parameter of an inferred entrypoint function.
 pub fn entrypoint_param_taint(
     language: &str,
@@ -743,6 +802,11 @@ pub fn entrypoint_param_taint(
         return BIT_CLI_ARG | ALL_INJECTION_HAZ;
     }
     let tl = param_type.to_ascii_lowercase();
+    // JAX-RS `@Context` injects container/framework handles (`HttpServletRequest`, `UriInfo`,
+    // `SecurityContext`, `HttpServletResponse`), never direct untrusted scalar/DTO payloads.
+    if tl.contains("@context") {
+        return 0;
+    }
     if tl.contains("consumerrecord")
         || tl.contains("sqsevent")
         || tl.contains("kinesisevent")
@@ -777,9 +841,11 @@ pub fn entrypoint_param_taint(
         return BIT_HTTP_COOKIE | ALL_INJECTION_HAZ;
     }
     if tl.contains("requestparam")
+        || tl.contains("requestpart")
         || tl.contains("pathvariable")
         || tl.contains("queryparam")
         || tl.contains("formparam")
+        || tl.contains("formdataparam")
         || tl.contains("pathparam")
         || tl.contains("matrixparam")
         || tl.contains("beanparam")
@@ -799,6 +865,18 @@ pub fn entrypoint_param_taint(
                 || (tl.contains("#[") && tl.contains("string"))))
     {
         return BIT_HTTP_PARAM | ALL_INJECTION_HAZ;
+    }
+    // JAX-RS / Bean Validation entity body DTO parameter (`@Valid UserInput req`,
+    // `GraphQLRequest req` in an `@POST`/`@GET` resource method): in statically typed JVM/C#
+    // route handlers, a parameter with an explicit non-request-handle type (not `HttpServletRequest`
+    // / `HttpContext` / `@Context`) is the deserialized HTTP request entity, even if named `req`!
+    if matches!(language, "java" | "kotlin" | "csharp")
+        && has_route_decorator
+        && !is_framework_param(param_name, param_type)
+        && !tl.trim().is_empty()
+        && !is_explicit_request_handle_type(&tl)
+    {
+        return BIT_HTTP_BODY | ALL_INJECTION_HAZ;
     }
     if is_framework_param(param_name, param_type) || is_request_handle_param(param_name, param_type)
     {
@@ -2670,6 +2748,18 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
             | "stringbuilder"
             | "stringbuffer"
             | "stringreader"
+            | "bytearrayinputstream"
+            | "objectinputstream"
+            | "inputstreamreader"
+            | "bufferedreader"
+            | "streamsource"
+            | "inputsource"
+            | "readtree"
+            | "astext"
+            | "textvalue"
+            | "getkey"
+            | "getfilename"
+            | "getoriginalfilename"
             | "newdecoder"
             | "xmlparser"
             | "render"
@@ -6241,6 +6331,18 @@ pub fn classify_sink_with_types(
         && method == "streaming"
         && (recv_or_type("response") || recv_or_type("res") || recv_lower == "resp")
         && !is_mem_writer;
+    let is_jaxrs_html_response_ok = matches!(language, "java" | "kotlin")
+        && method == "ok"
+        && recv_or_type("response")
+        && arg_texts.len() >= 2
+        && {
+            let ct = arg_const_strs
+                .get(1)
+                .and_then(|o| o.as_deref())
+                .unwrap_or(&arg_texts[1])
+                .to_ascii_lowercase();
+            ct.contains("text/html") || ct.contains("text_html")
+        };
     if !is_swift_write_to_file
         && !is_terminal_std_write
         && (matches!(
@@ -6264,6 +6366,7 @@ pub fn classify_sink_with_types(
             || is_ruby_render_html
             || is_ruby_sinatra_erb
             || is_rust_response_streaming
+            || is_jaxrs_html_response_ok
             || matches!(
                 method,
                 "insertAdjacentHTML"
@@ -6310,6 +6413,7 @@ pub fn classify_sink_with_types(
             || is_cpp_set_content_xss
             || is_ruby_send_data_html
             || is_rust_response_streaming
+            || is_jaxrs_html_response_ok
         {
             Some(0)
         } else {
@@ -6773,7 +6877,8 @@ pub fn classify_sink_with_types(
                         .is_some_and(|a| a.to_ascii_lowercase().contains("parse_object")))));
     let is_yaml_unsafe_load = !is_safe_xml_deser
         && !is_php
-        && (raw_lower == "yaml.load" || (method == "load" && recv_or_type("yaml")));
+        && (raw_lower == "yaml.load"
+            || (matches!(method, "load" | "loadAll" | "loadAs") && recv_or_type("yaml")));
     let is_php_unserialize_unsafe = !is_safe_xml_deser
         && !php_has_receiver
         && if is_php {
@@ -6783,8 +6888,13 @@ pub fn classify_sink_with_types(
         };
     let is_js_unserialize_unsafe =
         matches!(language, "javascript" | "typescript") && method == "unserialize";
+    // JVM stdlib deserialization contract: `ObjectInputStream.readObject()`,
+    // `ObjectInputStream.readUnshared()`, and `XMLDecoder.readObject()` are strictly 0-argument
+    // methods; arity >= 1 overloads such as JDBC `super.readObject(rs, index)` are NOT Java
+    // object deserialization!
     let is_jvm_unsafe_deser = matches!(language, "java" | "kotlin")
-        && matches!(method, "readObject" | "readUnshared" | "XMLDecoder");
+        && ((matches!(method, "readObject" | "readUnshared") && arg_texts.is_empty())
+            || method == "XMLDecoder");
     if matches!(
         raw_lower.as_str(),
         "pickle.loads"
@@ -6882,6 +6992,27 @@ pub fn classify_sink_with_types(
     let is_csharp_dir_searcher = method == "DirectorySearcher"
         || (matches!(method, "FindOne" | "FindAll")
             && (recv_or_type("searcher") || recv_or_type("directory") || language == "csharp"));
+    let is_jndi_dn_op = matches!(language, "java" | "kotlin")
+        && matches!(
+            method,
+            "list"
+                | "listBindings"
+                | "lookup"
+                | "lookupLink"
+                | "getAttributes"
+                | "getSchema"
+                | "getSchemaClassDefinition"
+                | "modifyAttributes"
+                | "rebind"
+                | "unbind"
+                | "rename"
+                | "createSubcontext"
+                | "destroySubcontext"
+        )
+        && (recv_or_type("dircontext")
+            || recv_or_type("ldap")
+            || recv_or_type("initialcontext")
+            || recv_or_type("namingcontext"));
     if matches!(
         method,
         "search_s"
@@ -6900,6 +7031,7 @@ pub fn classify_sink_with_types(
             | "ldap_read"
             | "NewSearchRequest"
     ) || is_csharp_dir_searcher
+        || is_jndi_dn_op
         || (matches!(method, "search" | "Search" | "SearchWithPaging")
             && (recv_or_type("ldap")
                 || recv_or_type("dir")
@@ -6923,7 +7055,7 @@ pub fn classify_sink_with_types(
         // RFC 4511 §4.2 LDAP BindRequest: `ldap.bind(dn, password, ...)` — arg 0 (`dn`) is the
         // Distinguished Name (CWE-90 sink); arg 1 (`password`) is an opaque octet-string credential
         // and is NEVER parsed as an LDAP DN or filter.
-        if matches!(method, "bind" | "Bind") {
+        if matches!(method, "bind" | "Bind") || is_jndi_dn_op {
             return Some(sink_spec(8, Some(0)));
         }
         // Ruby `Net::LDAP#bind_as(base:, filter:, password:)`: `password:` is the bind credential,
@@ -6997,7 +7129,13 @@ pub fn classify_sink_with_types(
         && matches!(method, "XPath" | "xpath" | "at_xpath"))
         || (matches!(
             method,
-            "evaluate" | "Evaluate" | "compile" | "Compile" | "query" | "Select"
+            "evaluate"
+                | "Evaluate"
+                | "evaluateExpression"
+                | "compile"
+                | "Compile"
+                | "query"
+                | "Select"
         ) && (recv_or_type("xpath") || recv_or_type("navigator")))
     {
         return Some(sink_spec(9, Some(0)));
@@ -7034,6 +7172,15 @@ pub fn classify_sink_with_types(
     if method == "CompileAssemblyFromSource" {
         return Some(sink_spec(10, None));
     }
+    // `javax.tools.JavaCompiler.getTask(out, fm, diag, options, classes, compilationUnits)`:
+    // arg 5 (`compilationUnits`) compiles untrusted Java source into executable bytecode (CWE-94).
+    if matches!(language, "java" | "kotlin")
+        && method == "getTask"
+        && arg_texts.len() >= 6
+        && (recv_or_type("javacompiler") || recv_or_type("compiler"))
+    {
+        return Some(sink_spec(10, Some(5)));
+    }
     if matches!(
         raw_lower.as_str(),
         "eval"
@@ -7043,6 +7190,7 @@ pub fn classify_sink_with_types(
             | "vm.runinthiscontext"
             | "create_function"
             | "ognl.getvalue"
+            | "ognl.parseexpression"
             | "mvel.eval"
             | "class.forname"
             | "rubyvm::instructionsequence.compile"
@@ -7058,12 +7206,24 @@ pub fn classify_sink_with_types(
         || (method == "forName" && recv_or_type("class"))
         || (raw_lower.contains("instructionsequence") && mlower == "compile")
         || (method == "eval"
-            && (recv_lower.is_empty() || recv_or_type("engine") || recv_or_type("script")))
+            && (recv_lower.is_empty()
+                || recv_or_type("engine")
+                || recv_or_type("script")
+                || recv_or_type("jshell")
+                || recv_or_type("elprocessor")
+                || (matches!(language, "java" | "kotlin") && recv_or_type("shell"))))
+        || (matches!(language, "java" | "kotlin")
+            && ((method == "getValue" && recv_or_type("elprocessor"))
+                || (matches!(method, "evaluate" | "parse") && recv_or_type("groovyshell"))
+                || (method == "parseExpression" && recv_or_type("ognl"))))
     {
         return Some(sink_spec(10, Some(0)));
     }
 
     // 12. Open Redirect (rule_id = 11)
+    let is_jvm_response_redirect = matches!(language, "java" | "kotlin")
+        && matches!(method, "seeOther" | "temporaryRedirect" | "location")
+        && (recv_or_type("response") || recv_or_type("builder") || recv_or_type("entity"));
     if matches!(
         method,
         "sendRedirect"
@@ -7073,18 +7233,21 @@ pub fn classify_sink_with_types(
             | "Redirect"
             | "RedirectHandler"
             | "RedirectResponse"
+            | "RedirectView"
             | "LocalRedirect"
             | "RedirectPermanent"
             | "set_redirect"
             | "setTargetUrl"
-    ) || matches!(
-        raw_lower.as_str(),
-        "redirect::to"
-            | "redirect::away"
-            | "redirect::permanent"
-            | "redirect::temporary"
-            | "http.redirecthandler"
-    ) || raw_lower.ends_with("::redirect::to")
+    ) || is_jvm_response_redirect
+        || matches!(
+            raw_lower.as_str(),
+            "redirect::to"
+                | "redirect::away"
+                | "redirect::permanent"
+                | "redirect::temporary"
+                | "http.redirecthandler"
+        )
+        || raw_lower.ends_with("::redirect::to")
         || raw_lower.ends_with("::redirect::away")
         || raw_lower.ends_with("::redirect::temporary")
         || raw_lower.ends_with("::redirect::permanent")
@@ -7109,6 +7272,18 @@ pub fn classify_sink_with_types(
     }
 
     // 13. HTTP Header / CRLF Injection (rule_id = 12) — or Open Redirect (rule_id = 11) for `Location` / `Refresh`
+    let is_jvm_response_header_location = matches!(language, "java" | "kotlin")
+        && method == "header"
+        && (recv_or_type("response") || recv_or_type("builder") || recv_or_type("entity"))
+        && is_location_header_arg(arg_texts, arg_const_strs);
+    if is_jvm_response_header_location {
+        let primary = if arg_texts.len() >= 2 {
+            Some(1)
+        } else {
+            Some(0)
+        };
+        return Some(sink_spec(11, primary));
+    }
     let is_cpp_headers_emplace_redirect = language == "cpp"
         && matches!(method, "emplace" | "insert")
         && recv_lower.ends_with("headers")

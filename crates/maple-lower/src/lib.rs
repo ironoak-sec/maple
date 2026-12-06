@@ -15747,4 +15747,376 @@ class PhpDataflow {
             "PHP `preg_match('#^[a-z\\n]+$#', ...)` with interior newline MUST NOT record trailing_only_nl_sinks"
         );
     }
+
+    #[test]
+    fn wave17_java_deep_mastery_and_adversarial_soundness() {
+        let java_src = r##"
+import java.io.*;
+import java.net.*;
+import java.util.*;
+import java.beans.XMLDecoder;
+import javax.naming.directory.*;
+import javax.xml.stream.*;
+import javax.xml.transform.*;
+import javax.xml.transform.stream.*;
+import javax.xml.xpath.*;
+import jakarta.servlet.http.*;
+import jakarta.ws.rs.*;
+import jakarta.ws.rs.core.*;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.constructor.SafeConstructor;
+import org.yaml.snakeyaml.LoaderOptions;
+import com.thoughtworks.xstream.XStream;
+import com.thoughtworks.xstream.security.NoTypePermission;
+import com.thoughtworks.xstream.security.AnyTypePermission;
+import jdk.jshell.JShell;
+import org.springframework.expression.spel.standard.SpelExpressionParser;
+
+@Path("/")
+public class Wave17Java {
+    // 1. StringWriter + PrintWriter.printf: `%s` vuln, `%d` safe numeric, literal safe
+    @GET @Path("/pw-vuln")
+    public Response pwPrintfStringVuln(@HeaderParam("X-In") String raw, @Context HttpServletResponse resp) throws Exception {
+        StringWriter sw = new StringWriter();
+        new PrintWriter(sw).printf("%s", raw);
+        return Response.ok("<div>" + sw.toString() + "</div>", MediaType.TEXT_HTML).build();
+    }
+
+    @GET @Path("/pw-num-safe")
+    public Response pwPrintfIntSafe(@HeaderParam("X-In") String raw, @Context HttpServletResponse resp) throws Exception {
+        StringWriter sw = new StringWriter();
+        new PrintWriter(sw).printf("%d", raw);
+        return Response.ok("<div>" + sw.toString() + "</div>", MediaType.TEXT_HTML).build();
+    }
+
+    @GET @Path("/pw-const-safe")
+    public Response pwPrintConstSafe(@HeaderParam("X-In") String raw, @Context HttpServletResponse resp) throws Exception {
+        StringWriter sw = new StringWriter();
+        new PrintWriter(sw).print("safe_literal");
+        return Response.ok("<div>" + sw.toString() + "</div>", MediaType.TEXT_HTML).build();
+    }
+
+    // 2. LDAP: concatenated filter/DN fires; 4-arg parameterized `{0}` filterArgs stays safe!
+    @GET @Path("/ldap-vuln")
+    public void ldapConcatVuln(@HeaderParam("X-User") String raw) throws Exception {
+        DirContext ctx = new InitialDirContext();
+        ctx.search("ou=users", "(uid=" + raw + ")", new SearchControls());
+    }
+
+    @GET @Path("/ldap-list-vuln")
+    public void ldapListVuln(@HeaderParam("X-Group") String raw) throws Exception {
+        DirContext ctx = new InitialDirContext();
+        ctx.list("cn=" + raw + ",ou=groups");
+    }
+
+    @GET @Path("/ldap-param-safe")
+    public void ldapParameterizedSafe(@HeaderParam("X-User") String raw) throws Exception {
+        DirContext ctx = new InitialDirContext();
+        ctx.search("ou=users", "(uid={0})", new Object[]{raw}, new SearchControls());
+    }
+
+    @GET @Path("/ldap-param-base-vuln")
+    public void ldapParameterizedBaseVuln(@HeaderParam("X-Base") String raw) throws Exception {
+        DirContext ctx = new InitialDirContext();
+        ctx.search("ou=" + raw, "(uid={0})", new Object[]{"alice"}, new SearchControls());
+    }
+
+    // 3. Jackson ObjectMapper: plain readValue SAFE; unconditional & conditional defaultTyping VULN!
+    @POST @Path("/jackson-safe")
+    public void jacksonPlainSafe(@HeaderParam("X-Body") String raw) throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        mapper.readValue(raw, Object.class);
+    }
+
+    @POST @Path("/jackson-cond-vuln")
+    public void jacksonConditionalDefaultTypingVuln(@HeaderParam("X-Body") String raw, @QueryParam("f") boolean flag) throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        if (flag) {
+            mapper.activateDefaultTyping(null, ObjectMapper.DefaultTyping.NON_FINAL);
+        }
+        mapper.readValue(raw, Object.class);
+    }
+
+    // 4. SnakeYAML: bare Yaml().load VULN; SafeConstructor SAFE!
+    @POST @Path("/yaml-vuln")
+    public void snakeYamlVuln(@HeaderParam("X-Body") String raw) throws Exception {
+        Yaml yaml = new Yaml();
+        yaml.load(raw);
+    }
+
+    @POST @Path("/yaml-safe")
+    public void snakeYamlSafe(@HeaderParam("X-Body") String raw) throws Exception {
+        Yaml yaml = new Yaml(new SafeConstructor(new LoaderOptions()));
+        yaml.load(raw);
+    }
+
+    // 5. XMLDecoder & ObjectInputStream (try-with-resources)
+    @POST @Path("/xmldecoder-vuln")
+    public void xmlDecoderVuln(@HeaderParam("X-Body") String raw) throws Exception {
+        try (XMLDecoder dec = new XMLDecoder(new ByteArrayInputStream(raw.getBytes()))) {
+            dec.readObject();
+        }
+    }
+
+    // 6. XStream: bare VULN; unconditional NoTypePermission.NONE SAFE; conditional STILL VULN!
+    @POST @Path("/xstream-vuln")
+    public void xstreamBareVuln(@HeaderParam("X-Body") String raw) throws Exception {
+        XStream xs = new XStream();
+        xs.fromXML(raw);
+    }
+
+    @POST @Path("/xstream-cond-vuln")
+    public void xstreamConditionalSecVuln(@HeaderParam("X-Body") String raw, @QueryParam("f") boolean cond) throws Exception {
+        XStream xs = new XStream();
+        if (cond) {
+            xs.addPermission(NoTypePermission.NONE);
+        }
+        xs.fromXML(raw);
+    }
+
+    @POST @Path("/xstream-safe")
+    public void xstreamHardenedSafe(@HeaderParam("X-Body") String raw) throws Exception {
+        XStream xs = new XStream();
+        xs.addPermission(NoTypePermission.NONE);
+        xs.fromXML(raw);
+    }
+
+    // 7. Code Injection: JShell (try-with-resources) & SpEL
+    @POST @Path("/jshell-vuln")
+    public void jshellVuln(@HeaderParam("X-Code") String raw) throws Exception {
+        try (JShell shell = JShell.create()) {
+            shell.eval(raw);
+        }
+    }
+
+    @POST @Path("/spel-vuln")
+    public void spelVuln(@HeaderParam("X-Expr") String raw) throws Exception {
+        new SpelExpressionParser().parseExpression(raw).getValue();
+    }
+
+    // 8. JAX-RS Open Redirect & StreamingOutput XSS
+    @GET @Path("/redir-header")
+    public Response redirHeaderVuln(@HeaderParam("X-Next") String raw) {
+        return Response.status(Response.Status.FOUND).header("Location", raw).build();
+    }
+
+    @GET @Path("/redir-seeother")
+    public Response redirSeeOtherVuln(@HeaderParam("X-Next") String raw) {
+        return Response.seeOther(URI.create(raw)).build();
+    }
+
+    @GET @Path("/stream-xss")
+    public Response streamXssVuln(@HeaderParam("X-Msg") String raw) {
+        String html = "<div>" + raw + "</div>";
+        StreamingOutput out = os -> os.write(html.getBytes());
+        return Response.ok(out, MediaType.TEXT_HTML).build();
+    }
+
+    // 9. XSLT Transformer: disable-output-escaping="yes" VULN; default auto-escaping SAFE!
+    @GET @Path("/xslt-vuln")
+    public Response xsltDisableEscapingVuln(@HeaderParam("X-Bio") String raw) throws Exception {
+        String xslt = "<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+            + "<xsl:output method=\"html\" omit-xml-declaration=\"yes\"/><xsl:param name=\"bio\"/>"
+            + "<xsl:template match=\"/\"><div class=\"bio\"><xsl:value-of select=\"$bio\" disable-output-escaping=\"yes\"/></div></xsl:template></xsl:stylesheet>";
+        TransformerFactory tf = TransformerFactory.newInstance();
+        tf.setAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_DTD, "");
+        Transformer t = tf.newTransformer(new javax.xml.transform.stream.StreamSource(new java.io.StringReader(xslt)));
+        t.setParameter("bio", raw);
+        StringWriter sw = new StringWriter();
+        t.transform(new javax.xml.transform.stream.StreamSource(new java.io.StringReader("<profile/>")), new javax.xml.transform.stream.StreamResult(sw));
+        return Response.ok(sw.toString(), MediaType.TEXT_HTML).build();
+    }
+
+    @GET @Path("/xslt-safe")
+    public Response xsltAutoEscapingSafe(@HeaderParam("X-Bio") String raw) throws Exception {
+        String xslt = "<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+            + "<xsl:output method=\"html\" omit-xml-declaration=\"yes\"/><xsl:param name=\"bio\"/>"
+            + "<xsl:template match=\"/\"><div class=\"bio\"><xsl:value-of select=\"$bio\"/></div></xsl:template></xsl:stylesheet>";
+        TransformerFactory tf = TransformerFactory.newInstance();
+        tf.setAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_DTD, "");
+        Transformer t = tf.newTransformer(new javax.xml.transform.stream.StreamSource(new java.io.StringReader(xslt)));
+        t.setParameter("bio", raw);
+        StringWriter sw = new StringWriter();
+        t.transform(new javax.xml.transform.stream.StreamSource(new java.io.StringReader("<profile/>")), new javax.xml.transform.stream.StreamResult(sw));
+        return Response.ok(sw.toString(), MediaType.TEXT_HTML).build();
+    }
+
+    // 10. Map.entry exact key/val precision + StAX XMLInputFactory XXE
+    @GET @Path("/mapentry-safe")
+    public Response mapEntrySafeKey(@HeaderParam("X-In") String raw) {
+        Map.Entry<String, String> e = Map.entry("safe", raw);
+        return Response.ok("<div>" + e.getKey() + "</div>", MediaType.TEXT_HTML).build();
+    }
+
+    @GET @Path("/mapentry-vuln")
+    public Response mapEntryVulnKey(@HeaderParam("X-In") String raw) {
+        Map.Entry<String, String> e = Map.entry(raw, "safe");
+        return Response.ok("<div>" + e.getKey() + "</div>", MediaType.TEXT_HTML).build();
+    }
+
+    @POST @Path("/stax-vuln")
+    public void staxXxeVuln(@HeaderParam("X-Xml") String raw) throws Exception {
+        XMLInputFactory f = XMLInputFactory.newInstance();
+        f.createXMLStreamReader(new StringReader(raw));
+    }
+
+    @POST @Path("/stax-safe")
+    public void staxXxeSafe(@HeaderParam("X-Xml") String raw) throws Exception {
+        XMLInputFactory f = XMLInputFactory.newInstance();
+        f.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+        f.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+        f.createXMLStreamReader(new StringReader(raw));
+    }
+
+    // 11. XPath.evaluateExpression + parenthesized concat .getBytes() XSS
+    @GET @Path("/xpath-evalexpr")
+    public void xpathEvalExprVuln(@HeaderParam("X-Name") String raw) throws Exception {
+        XPath xp = XPathFactory.newInstance().newXPath();
+        xp.evaluateExpression("//user[@name='" + raw + "']", new org.xml.sax.InputSource(new StringReader("<u/>")), Double.class);
+    }
+
+    @GET @Path("/paren-bytes-xss")
+    public void parenBytesXssVuln(@HeaderParam("X-Msg") String raw, @Context HttpServletResponse resp) throws Exception {
+        resp.getOutputStream().write(("<div>" + raw + "</div>").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+}
+"##;
+        let mut files = vec![parse_and_lower(0, "Wave17Java.java", "java", java_src)];
+        let (_, hits) = solve_linked_workspace(&mut files);
+        let fid = |n: &str| {
+            files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing fn {n}"))
+                .func_id
+        };
+        let has_hit = |n: &str, rule: u32| {
+            let id = fid(n);
+            hits.iter().any(|(g, h)| *g == id && h.rule_id == rule)
+        };
+
+        // Positive cases MUST fire
+        assert!(
+            has_hit("pwPrintfStringVuln", 3),
+            "PrintWriter(sw).printf(%s, raw) -> sw.toString() must fire XSS"
+        );
+        assert!(
+            has_hit("ldapConcatVuln", 8),
+            "DirContext.search concatenated filter must fire LDAPi"
+        );
+        assert!(
+            has_hit("ldapListVuln", 8),
+            "DirContext.list concatenated DN must fire LDAPi"
+        );
+        assert!(
+            has_hit("ldapParameterizedBaseVuln", 8),
+            "DirContext.search tainted base DN must still fire LDAPi"
+        );
+        assert!(
+            has_hit("jacksonConditionalDefaultTypingVuln", 6),
+            "Conditional Jackson activateDefaultTyping must fire Deser"
+        );
+        assert!(
+            has_hit("snakeYamlVuln", 6),
+            "Bare SnakeYAML load must fire Deser"
+        );
+        assert!(
+            has_hit("xmlDecoderVuln", 6),
+            "XMLDecoder.readObject() must fire Deser"
+        );
+        assert!(
+            has_hit("xstreamBareVuln", 6),
+            "Bare XStream.fromXML must fire Deser"
+        );
+        assert!(
+            has_hit("xstreamConditionalSecVuln", 6),
+            "Conditional XStream addPermission(NONE) must STILL fire Deser"
+        );
+        assert!(
+            has_hit("jshellVuln", 10),
+            "JShell.eval(raw) must fire Codei"
+        );
+        assert!(
+            has_hit("spelVuln", 10),
+            "SpelExpressionParser.parseExpression(raw) must fire Codei"
+        );
+        assert!(
+            has_hit("redirHeaderVuln", 11),
+            "Response.status(FOUND).header(Location, raw) must fire Redirect"
+        );
+        assert!(
+            has_hit("redirSeeOtherVuln", 11),
+            "Response.seeOther(URI.create(raw)) must fire Redirect"
+        );
+        assert!(
+            has_hit("streamXssVuln", 3),
+            "StreamingOutput + TEXT_HTML must fire XSS"
+        );
+        assert!(
+            has_hit("xsltDisableEscapingVuln", 3),
+            "XSLT disable-output-escaping=yes must fire XSS"
+        );
+        assert!(
+            has_hit("mapEntryVulnKey", 3),
+            "Map.entry(raw, safe).getKey() must fire XSS"
+        );
+        assert!(
+            has_hit("staxXxeVuln", 7),
+            "Unhardened StAX createXMLStreamReader must fire XXE"
+        );
+        assert!(
+            has_hit("xpathEvalExprVuln", 9),
+            "XPath.evaluateExpression must fire XPathi"
+        );
+        assert!(
+            has_hit("parenBytesXssVuln", 3),
+            "(\"<div>\" + raw + \"</div>\").getBytes() -> getOutputStream().write() must fire XSS"
+        );
+
+        // Negative (provably safe) cases MUST produce 0 findings
+        assert!(
+            !has_hit("pwPrintfIntSafe", 3),
+            "PrintWriter(sw).printf(%d, raw) must stay numeric-narrowed SAFE"
+        );
+        assert!(
+            !has_hit("pwPrintConstSafe", 3),
+            "PrintWriter(sw).print(const) must stay SAFE"
+        );
+        assert!(
+            !has_hit("ldapParameterizedSafe", 8),
+            "4-arg parameterized DirContext.search must stay SAFE"
+        );
+        assert!(
+            !has_hit("jacksonPlainSafe", 6),
+            "Plain ObjectMapper.readValue without defaultTyping must stay SAFE"
+        );
+        assert!(
+            !has_hit("snakeYamlSafe", 6),
+            "SnakeYAML SafeConstructor must stay SAFE"
+        );
+        assert!(
+            !has_hit("xstreamHardenedSafe", 6),
+            "Unconditionally hardened XStream must stay SAFE"
+        );
+        assert!(
+            !has_hit("xsltAutoEscapingSafe", 3),
+            "Constant XSLT without disable-output-escaping=yes must stay SAFE; insts={:?}",
+            files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == "xsltAutoEscapingSafe")
+                .unwrap()
+                .insts
+        );
+        assert!(
+            !has_hit("mapEntrySafeKey", 3),
+            "Map.entry(safe, raw).getKey() must stay SAFE"
+        );
+        assert!(
+            !has_hit("staxXxeSafe", 7),
+            "Hardened StAX XMLInputFactory must stay SAFE"
+        );
+    }
 }

@@ -23,7 +23,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use ironoak::{Language, Limits, ParallelConfig, Parser, parse_polyglot_map};
+use ironoak::{
+    Error as ParseError, Language, Limits, ParallelConfig, Parser, Tree, choose_workers_for_lengths,
+};
 use ironoak_ir::{FileId, FileIr, WorkspaceIr, lower_tree};
 use maple_abi::{
     ALL_SOURCE_BITS, ALL_TYPESTATE_BITS, BIN_AND, BIN_EQ, BIN_NE, BIN_OR, CONST_INT, HAZ_PATH,
@@ -235,7 +237,7 @@ pub fn scan_path(target: &Path, config: &ScanConfig) -> Result<ScanReport, Strin
             let handles: Vec<_> = candidates
                 .chunks(chunk_size)
                 .map(|chunk| {
-                    s.spawn(move || {
+                    spawn_worker_scoped(s, "maple-reader", move || {
                         let mut local = Vec::with_capacity(chunk.len());
                         for item in chunk {
                             if let Some(entry) = read_one(item) {
@@ -359,6 +361,127 @@ fn effective_workers(max_workers: usize, total_items: usize) -> usize {
     requested.max(1).min(total_items)
 }
 
+/// Explicit 8 MiB worker thread stack size matching macOS/Linux main-thread defaults,
+/// preventing stack overflow on deeply nested AST expressions in parallel worker pools.
+const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn spawn_worker_scoped<'scope, 'env, F, T>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    name: &str,
+    f: F,
+) -> std::thread::ScopedJoinHandle<'scope, T>
+where
+    F: FnOnce() -> T + Send + 'scope,
+    T: Send + 'scope,
+{
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .stack_size(WORKER_STACK_BYTES)
+        .spawn_scoped(scope, f)
+        .expect("spawn maple worker thread")
+}
+
+/// Parse a heterogeneous batch of `(lang_name, Language, source)` items in parallel on
+/// 8 MiB worker threads using LPT ordering, adaptive work stealing, and per-worker
+/// language parser reuse.
+fn parallel_parse_polyglot_map<T, F>(
+    inputs: &[(&'static str, Language<'static>, &str)],
+    config: ParallelConfig,
+    f: F,
+) -> Vec<T>
+where
+    T: Send,
+    F: Fn(usize, Result<Tree<'static>, ParseError>) -> T + Sync,
+{
+    if inputs.is_empty() {
+        return Vec::new();
+    }
+    let lengths: Vec<usize> = inputs.iter().map(|(_, _, s)| s.len()).collect();
+    let workers =
+        choose_workers_for_lengths(&lengths, config.max_workers, config.min_bytes_per_worker);
+
+    if workers <= 1 {
+        let mut cache: HashMap<&'static str, Parser<'static>> = HashMap::new();
+        return inputs
+            .iter()
+            .enumerate()
+            .map(|(idx, &(lang_name, lang, src))| {
+                let parser = cache
+                    .entry(lang_name)
+                    .or_insert_with(|| Parser::with_limits(lang, config.limits));
+                f(idx, parser.parse(src))
+            })
+            .collect();
+    }
+
+    const LARGE_FILE_BYTES: usize = 8 * 1024;
+    const MAX_SMALL_BATCH: usize = 4;
+
+    let mut order: Vec<usize> = (0..lengths.len()).collect();
+    order.sort_unstable_by(|&a, &b| lengths[b].cmp(&lengths[a]));
+    let cursor = std::sync::atomic::AtomicUsize::new(0);
+    let n = order.len();
+    let f_ref = &f;
+    let order_ref = &order;
+    let lengths_ref = &lengths;
+
+    let buckets: Vec<Vec<(usize, T)>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let cursor_ref = &cursor;
+            handles.push(spawn_worker_scoped(scope, "maple-parse-lower", move || {
+                let mut cache: HashMap<&'static str, Parser<'static>> = HashMap::new();
+                let mut local = Vec::with_capacity(n / workers + 4);
+                loop {
+                    let cur = cursor_ref.load(std::sync::atomic::Ordering::Relaxed);
+                    if cur >= n {
+                        break;
+                    }
+                    let head_len = lengths_ref[order_ref[cur]];
+                    let remaining = n - cur;
+                    let batch = if head_len > LARGE_FILE_BYTES {
+                        1
+                    } else {
+                        (remaining / (workers * 4)).clamp(1, MAX_SMALL_BATCH)
+                    };
+                    let start = cursor_ref.fetch_add(batch, std::sync::atomic::Ordering::Relaxed);
+                    if start >= n {
+                        break;
+                    }
+                    let end = (start + batch).min(n);
+                    for &orig_idx in &order_ref[start..end] {
+                        let (lang_name, lang, src) = inputs[orig_idx];
+                        let parser = cache
+                            .entry(lang_name)
+                            .or_insert_with(|| Parser::with_limits(lang, config.limits));
+                        let res = parser.parse(src);
+                        local.push((orig_idx, f_ref(orig_idx, res)));
+                    }
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(bucket) => bucket,
+                Err(payload) => std::panic::resume_unwind(payload),
+            })
+            .collect()
+    });
+
+    let mut slots: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    for bucket in buckets {
+        for (idx, val) in bucket {
+            slots[idx] = Some(val);
+        }
+    }
+    slots
+        .into_iter()
+        .map(|slot| slot.expect("every input index processed exactly once"))
+        .collect()
+}
+
 fn run_pipeline(
     target_label: &str,
     target_disk_path: Option<&Path>,
@@ -418,11 +541,12 @@ fn run_pipeline(
     // -------------------------------------------------------------------------
     let parsed_items: Vec<ParsedFileWork> = {
         let props_opt = (!resource_properties.is_empty()).then_some(&resource_properties.0);
-        let jobs: Vec<(Language<'static>, &str)> = all_inputs
+        let jobs: Vec<(&'static str, Language<'static>, &str)> = all_inputs
             .iter()
             .enumerate()
             .map(|(idx, (_, lang_name, src))| {
                 (
+                    *lang_name,
                     Language::by_name(lang_name).expect("validated Ironoak language"),
                     effective_source(src, &expanded_sources[idx]),
                 )
@@ -435,7 +559,7 @@ fn run_pipeline(
             ..ParallelConfig::default()
         };
 
-        parse_polyglot_map(&jobs, parallel_cfg, |idx, res| {
+        parallel_parse_polyglot_map(&jobs, parallel_cfg, |idx, res| {
             let (ref path, lang_name, ref orig_src) = all_inputs[idx];
             let src = effective_source(orig_src, &expanded_sources[idx]);
 
@@ -741,7 +865,7 @@ fn run_pipeline(
                 let handles: Vec<_> = leaf_gids
                     .chunks(chunk_size)
                     .map(|chunk| {
-                        s.spawn(move || {
+                        spawn_worker_scoped(s, "maple-pass1", move || {
                             let mut local_scratch = SolverScratch::new();
                             let mut local_out = Vec::with_capacity(chunk.len());
                             for &gid in chunk {
@@ -961,7 +1085,7 @@ fn run_pipeline(
                 let handles: Vec<_> = pass3_gids
                     .chunks(chunk_size)
                     .map(|chunk| {
-                        s.spawn(move || {
+                        spawn_worker_scoped(s, "maple-pass3", move || {
                             let mut local_scratch = SolverScratch::new();
                             let mut local_findings = Vec::new();
                             let mut local_sec_verified = 0usize;
@@ -2635,7 +2759,11 @@ fn is_non_execution_log_or_format_call(method_name: &str) -> bool {
 /// builtins that never execute SQL, Bash, HTML, or Code. Used only to suppress speculative
 /// unresolved call-boundary shape warnings when `known_rule_id.is_none()`.
 fn is_non_execution_builtin_or_predicate(method_name: &str) -> bool {
-    let lower = method_name.trim_start_matches('\\').to_ascii_lowercase();
+    let trimmed = method_name
+        .trim()
+        .trim_start_matches(['\\', '?', ':', '.', '!'])
+        .trim();
+    let lower = trimmed.to_ascii_lowercase();
     matches!(
         lower.as_str(),
         // Null / type / emptiness / existence / membership predicates
@@ -2733,6 +2861,14 @@ fn is_non_execution_builtin_or_predicate(method_name: &str) -> bool {
             | "charat"
             | "charcodeat"
             | "encode"
+            // Pure in-memory string/buffer builder methods never execute SQL/HTML/shell
+            | "append"
+            | "appendline"
+            | "appendcodepoint"
+            | "push_str"
+            | "extend_from_slice"
+            | "copy_from_slice"
+            | "append_bytes"
             | "decode"
             | "json_encode"
             | "json_decode"
@@ -4612,10 +4748,12 @@ fn parse_and_lower_sibling_batch(
         .unwrap_or(0);
 
     let sib_parsed: Vec<ParsedSiblingWork> = {
-        let sib_jobs: Vec<(Language<'static>, &str)> = (sib_start..sib_start + sib_count)
+        let sib_jobs: Vec<(&'static str, Language<'static>, &str)> = (sib_start
+            ..sib_start + sib_count)
             .map(|idx| {
                 let (_, lang_name, ref orig_src) = all_inputs[idx];
                 (
+                    lang_name,
                     Language::by_name(lang_name).expect("validated Ironoak language"),
                     effective_source(orig_src, &expanded_sources[idx]),
                 )
@@ -4628,7 +4766,7 @@ fn parse_and_lower_sibling_batch(
             ..ParallelConfig::default()
         };
 
-        parse_polyglot_map(&sib_jobs, sib_parallel_cfg, |rel_idx, res| {
+        parallel_parse_polyglot_map(&sib_jobs, sib_parallel_cfg, |rel_idx, res| {
             let idx = sib_start + rel_idx;
             let (ref path, lang_name, ref orig_src) = all_inputs[idx];
             let src = effective_source(orig_src, &expanded_sources[idx]);

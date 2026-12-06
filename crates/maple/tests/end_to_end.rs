@@ -8667,3 +8667,651 @@ class Ctrl {
         );
     }
 }
+
+#[test]
+fn wave17_java_mastery_and_jvm_framework_precision_e2e() {
+    let scanner = Scanner::new(ScanConfig::default());
+
+    // 1. Positive (vulnerable & adversarial bypass) E2E cases — EVERY ONE MUST FIRE!
+    let vuln_cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "w17_pw_sw_printf_sqli.java",
+            "java",
+            "maple/sqli",
+            r#"
+import java.io.*;
+import java.sql.*;
+import jakarta.ws.rs.*;
+@Path("/")
+public class Ctrl {
+    @GET @Path("/q")
+    public void q(@HeaderParam("X-U") String raw, Connection conn) throws Exception {
+        StringWriter sw = new StringWriter();
+        new PrintWriter(sw).printf("%s", raw);
+        conn.createStatement().executeQuery("SELECT * FROM users WHERE name = '" + sw.toString() + "'");
+    }
+}
+"#,
+        ),
+        (
+            "w17_ldap_concat_search.java",
+            "java",
+            "maple/ldapi",
+            r#"
+import javax.naming.directory.*;
+import jakarta.ws.rs.*;
+@Path("/")
+public class Ctrl {
+    @GET @Path("/l")
+    public void l(@HeaderParam("X-U") String raw) throws Exception {
+        DirContext ctx = new InitialDirContext();
+        ctx.search("ou=users", "(uid=" + raw + ")", new SearchControls());
+    }
+}
+"#,
+        ),
+        (
+            "w17_jackson_cond_default_typing.java",
+            "java",
+            "maple/unsafe-deserialization",
+            r#"
+import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.ws.rs.*;
+@Path("/")
+public class Ctrl {
+    @POST @Path("/j")
+    public void j(@HeaderParam("X-Body") String raw, @QueryParam("f") boolean flag) throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        if (flag) {
+            mapper.activateDefaultTyping(null, ObjectMapper.DefaultTyping.NON_FINAL);
+        }
+        mapper.readValue(raw, Object.class);
+    }
+}
+"#,
+        ),
+        (
+            "w17_snakeyaml_bare.java",
+            "java",
+            "maple/unsafe-deserialization",
+            r#"
+import org.yaml.snakeyaml.Yaml;
+import jakarta.ws.rs.*;
+@Path("/")
+public class Ctrl {
+    @POST @Path("/y")
+    public void y(@HeaderParam("X-Body") String raw) {
+        new Yaml().load(raw);
+    }
+}
+"#,
+        ),
+        (
+            "w17_xmldecoder_twr.java",
+            "java",
+            "maple/unsafe-deserialization",
+            r#"
+import java.beans.XMLDecoder;
+import java.io.ByteArrayInputStream;
+import jakarta.ws.rs.*;
+@Path("/")
+public class Ctrl {
+    @POST @Path("/x")
+    public void x(@HeaderParam("X-Body") String raw) {
+        try (XMLDecoder dec = new XMLDecoder(new ByteArrayInputStream(raw.getBytes()))) {
+            dec.readObject();
+        }
+    }
+}
+"#,
+        ),
+        (
+            "w17_xstream_cond_security_bypass.java",
+            "java",
+            "maple/unsafe-deserialization",
+            r#"
+import com.thoughtworks.xstream.XStream;
+import com.thoughtworks.xstream.security.NoTypePermission;
+import jakarta.ws.rs.*;
+@Path("/")
+public class Ctrl {
+    @POST @Path("/xs")
+    public void xs(@HeaderParam("X-Body") String raw, @QueryParam("c") boolean cond) {
+        XStream xs = new XStream();
+        if (cond) {
+            xs.addPermission(NoTypePermission.NONE);
+        }
+        xs.fromXML(raw);
+    }
+}
+"#,
+        ),
+        (
+            "w17_jshell_eval.java",
+            "java",
+            "maple/code-injection",
+            r#"
+import jdk.jshell.JShell;
+import jakarta.ws.rs.*;
+@Path("/")
+public class Ctrl {
+    @POST @Path("/e")
+    public void e(@HeaderParam("X-Code") String raw) {
+        try (JShell shell = JShell.create()) {
+            shell.eval(raw);
+        }
+    }
+}
+"#,
+        ),
+        (
+            "w17_spel_eval.java",
+            "java",
+            "maple/code-injection",
+            r#"
+import org.springframework.expression.spel.standard.SpelExpressionParser;
+import org.springframework.web.bind.annotation.*;
+@RestController
+public class Ctrl {
+    @PostMapping("/s")
+    public Object s(@RequestHeader("X-Expr") String raw) {
+        return new SpelExpressionParser().parseExpression(raw).getValue();
+    }
+}
+"#,
+        ),
+        (
+            "w17_jaxrs_location_redirect.java",
+            "java",
+            "maple/open-redirect",
+            r#"
+import jakarta.ws.rs.*;
+import jakarta.ws.rs.core.Response;
+@Path("/")
+public class Ctrl {
+    @GET @Path("/r")
+    public Response r(@HeaderParam("X-Next") String raw) {
+        return Response.status(302).header("Location", raw).build();
+    }
+}
+"#,
+        ),
+        (
+            "w17_jaxrs_seeother_redirect.java",
+            "java",
+            "maple/open-redirect",
+            r#"
+import java.net.URI;
+import jakarta.ws.rs.*;
+import jakarta.ws.rs.core.Response;
+@Path("/")
+public class Ctrl {
+    @GET @Path("/r")
+    public Response r(@HeaderParam("X-Next") String raw) {
+        return Response.seeOther(URI.create(raw)).build();
+    }
+}
+"#,
+        ),
+        (
+            "w17_jaxrs_streamingoutput_xss.java",
+            "java",
+            "maple/xss",
+            r#"
+import jakarta.ws.rs.*;
+import jakarta.ws.rs.core.*;
+@Path("/")
+public class Ctrl {
+    @GET @Path("/s")
+    public Response s(@FormParam("msg") String raw) {
+        String html = "<div class=\"c\">" + raw + "</div>";
+        StreamingOutput stream = out -> out.write(html.getBytes());
+        return Response.ok(stream, MediaType.TEXT_HTML).build();
+    }
+}
+"#,
+        ),
+        (
+            "w17_javacompiler_anon_codei.java",
+            "java",
+            "maple/code-injection",
+            r#"
+import java.net.URI;
+import java.util.*;
+import javax.tools.*;
+import jakarta.ws.rs.*;
+@Path("/")
+public class Ctrl {
+    private static class GraphQLRequest {
+        public Map<String, Object> variables;
+    }
+    @POST @Path("/gql")
+    public void gql(GraphQLRequest req) throws Exception {
+        String data = String.valueOf(req.variables.get("payload"));
+        String src = "public class F { public Object get() { return " + data + "; } }";
+        JavaFileObject unit = new SimpleJavaFileObject(URI.create("string:///F.java"), JavaFileObject.Kind.SOURCE) {
+            @Override public CharSequence getCharContent(boolean ignore) { return src; }
+        };
+        JavaCompiler c = ToolProvider.getSystemJavaCompiler();
+        c.getTask(null, null, null, List.of(), null, List.of(unit)).call();
+    }
+}
+"#,
+        ),
+        // Pass 2 Adversarial Red-Team #1: XSLT context-blind XSS bypasses (NO disable-output-escaping!)
+        (
+            "w17_xslt_href_xss_bypass.java",
+            "java",
+            "maple/xss",
+            r##"
+import java.io.*;
+import javax.xml.transform.*;
+import javax.xml.transform.stream.*;
+import jakarta.ws.rs.*;
+import jakarta.ws.rs.core.*;
+@Path("/")
+public class Ctrl {
+    @GET @Path("/x1")
+    public Response x1(@HeaderParam("X-Url") String raw) throws Exception {
+        String xslt = "<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+            + "<xsl:param name=\"url\"/>"
+            + "<xsl:template match=\"/\"><a href=\"{$url}\">Visit</a></xsl:template></xsl:stylesheet>";
+        TransformerFactory tf = TransformerFactory.newInstance();
+        tf.setAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_DTD, "");
+        Transformer t = tf.newTransformer(new StreamSource(new StringReader(xslt)));
+        t.setParameter("url", raw);
+        StringWriter sw = new StringWriter();
+        t.transform(new StreamSource(new StringReader("<doc/>")), new StreamResult(sw));
+        return Response.ok(sw.toString(), MediaType.TEXT_HTML).build();
+    }
+}
+"##,
+        ),
+        (
+            "w17_xslt_script_xss_bypass.java",
+            "java",
+            "maple/xss",
+            r##"
+import java.io.*;
+import javax.xml.transform.*;
+import javax.xml.transform.stream.*;
+import jakarta.ws.rs.*;
+import jakarta.ws.rs.core.*;
+@Path("/")
+public class Ctrl {
+    @GET @Path("/x2")
+    public Response x2(@HeaderParam("X-Val") String raw) throws Exception {
+        String xslt = "<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+            + "<xsl:param name=\"x\"/>"
+            + "<xsl:template match=\"/\"><script><xsl:value-of select=\"$x\"/></script></xsl:template></xsl:stylesheet>";
+        TransformerFactory tf = TransformerFactory.newInstance();
+        tf.setAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_DTD, "");
+        Transformer t = tf.newTransformer(new StreamSource(new StringReader(xslt)));
+        t.setParameter("x", raw);
+        StringWriter sw = new StringWriter();
+        t.transform(new StreamSource(new StringReader("<doc/>")), new StreamResult(sw));
+        return Response.ok(sw.toString(), MediaType.TEXT_HTML).build();
+    }
+}
+"##,
+        ),
+        (
+            "w17_xslt_attribute_href_xss_bypass.java",
+            "java",
+            "maple/xss",
+            r##"
+import java.io.*;
+import javax.xml.transform.*;
+import javax.xml.transform.stream.*;
+import jakarta.ws.rs.*;
+import jakarta.ws.rs.core.*;
+@Path("/")
+public class Ctrl {
+    @GET @Path("/x3")
+    public Response x3(@HeaderParam("X-Url") String raw) throws Exception {
+        String xslt = "<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+            + "<xsl:param name=\"url\"/>"
+            + "<xsl:template match=\"/\"><a><xsl:attribute name=\"href\"><xsl:value-of select=\"$url\"/></xsl:attribute>Go</a></xsl:template></xsl:stylesheet>";
+        TransformerFactory tf = TransformerFactory.newInstance();
+        tf.setAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_DTD, "");
+        Transformer t = tf.newTransformer(new StreamSource(new StringReader(xslt)));
+        t.setParameter("url", raw);
+        StringWriter sw = new StringWriter();
+        t.transform(new StreamSource(new StringReader("<doc/>")), new StreamResult(sw));
+        return Response.ok(sw.toString(), MediaType.TEXT_HTML).build();
+    }
+}
+"##,
+        ),
+        (
+            "w17_xslt_event_handler_xss_bypass.java",
+            "java",
+            "maple/xss",
+            r##"
+import java.io.*;
+import javax.xml.transform.*;
+import javax.xml.transform.stream.*;
+import jakarta.ws.rs.*;
+import jakarta.ws.rs.core.*;
+@Path("/")
+public class Ctrl {
+    @GET @Path("/x4")
+    public Response x4(@HeaderParam("X-Cb") String raw) throws Exception {
+        String xslt = "<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+            + "<xsl:param name=\"cb\"/>"
+            + "<xsl:template match=\"/\"><div ONCLICK = \"{$cb}\">Click</div></xsl:template></xsl:stylesheet>";
+        TransformerFactory tf = TransformerFactory.newInstance();
+        tf.setAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_DTD, "");
+        Transformer t = tf.newTransformer(new StreamSource(new StringReader(xslt)));
+        t.setParameter("cb", raw);
+        StringWriter sw = new StringWriter();
+        t.transform(new StreamSource(new StringReader("<doc/>")), new StreamResult(sw));
+        return Response.ok(sw.toString(), MediaType.TEXT_HTML).build();
+    }
+}
+"##,
+        ),
+        // Pass 2 Adversarial Red-Team #2: XStream wildcard / regex / dynamic re-enable bypasses
+        (
+            "w17_xstream_wildcard_starstar_bypass.java",
+            "java",
+            "maple/unsafe-deserialization",
+            r#"
+import com.thoughtworks.xstream.XStream;
+import jakarta.ws.rs.*;
+@Path("/")
+public class Ctrl {
+    @POST @Path("/xs1")
+    public void xs1(@HeaderParam("X-Body") String req) {
+        XStream xs = new XStream();
+        XStream.setupDefaultSecurity(xs);
+        xs.allowTypesByWildcard(new String[]{"**"});
+        xs.fromXML(req);
+    }
+}
+"#,
+        ),
+        (
+            "w17_xstream_regexp_dotstar_bypass.java",
+            "java",
+            "maple/unsafe-deserialization",
+            r#"
+import com.thoughtworks.xstream.XStream;
+import com.thoughtworks.xstream.security.NoTypePermission;
+import jakarta.ws.rs.*;
+@Path("/")
+public class Ctrl {
+    @POST @Path("/xs2")
+    public void xs2(@HeaderParam("X-Body") String req) {
+        XStream xs = new XStream();
+        xs.addPermission(NoTypePermission.NONE);
+        xs.allowTypesByRegExp(new String[]{".*"});
+        xs.fromXML(req);
+    }
+}
+"#,
+        ),
+        (
+            "w17_xstream_wildcard_dynamic_bypass.java",
+            "java",
+            "maple/unsafe-deserialization",
+            r#"
+import com.thoughtworks.xstream.XStream;
+import com.thoughtworks.xstream.security.NoTypePermission;
+import jakarta.ws.rs.*;
+@Path("/")
+public class Ctrl {
+    @POST @Path("/xs3")
+    public void xs3(@HeaderParam("X-Body") String req, String[] patterns) {
+        XStream xs = new XStream();
+        xs.addPermission(NoTypePermission.NONE);
+        xs.allowTypesByWildcard(patterns);
+        xs.fromXML(req);
+    }
+}
+"#,
+        ),
+    ];
+
+    for &(fname, lang, expected_rule, src) in vuln_cases {
+        let rep = scanner
+            .scan_in_memory(&[(fname.to_string(), lang, src.into())])
+            .unwrap_or_else(|e| panic!("scan {fname}: {e}"));
+        assert!(
+            rep.findings.iter().any(|f| f.rule_id == expected_rule),
+            "Wave 17 vuln E2E `{fname}` MUST fire `{expected_rule}`; got {:?}",
+            rep.findings
+        );
+    }
+
+    // 2. Provably safe & real-world JVM framework precision E2E cases — EVERY ONE MUST BE 0 FINDINGS!
+    let safe_cases: &[(&str, &str, &str)] = &[
+        (
+            "w17_pw_sw_printf_int_safe.java",
+            "java",
+            r#"
+import java.io.*;
+import java.sql.*;
+import jakarta.ws.rs.*;
+import jakarta.ws.rs.core.*;
+@Path("/")
+public class Ctrl {
+    @GET @Path("/q")
+    public Response q(@HeaderParam("X-N") String raw, Connection conn) throws Exception {
+        StringWriter sw = new StringWriter();
+        new PrintWriter(sw).printf("%d", raw);
+        String num = sw.toString();
+        conn.createStatement().executeQuery("SELECT * FROM users WHERE id = " + num);
+        return Response.ok("<div>" + num + "</div>", MediaType.TEXT_HTML).build();
+    }
+}
+"#,
+        ),
+        (
+            "w17_jackson_plain_safe.java",
+            "java",
+            r#"
+import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.ws.rs.*;
+@Path("/")
+public class Ctrl {
+    static class MyDto { public String name; }
+    @POST @Path("/j")
+    public void j(@HeaderParam("X-Body") String raw) throws Exception {
+        new ObjectMapper().readValue(raw, MyDto.class);
+    }
+}
+"#,
+        ),
+        (
+            "w17_snakeyaml_safe_ctor.java",
+            "java",
+            r#"
+import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.LoaderOptions;
+import org.yaml.snakeyaml.constructor.SafeConstructor;
+import jakarta.ws.rs.*;
+@Path("/")
+public class Ctrl {
+    @POST @Path("/y")
+    public void y(@HeaderParam("X-Body") String raw) {
+        new Yaml(new SafeConstructor(new LoaderOptions())).load(raw);
+    }
+}
+"#,
+        ),
+        (
+            "w17_ldap_parameterized_safe.java",
+            "java",
+            r#"
+import javax.naming.directory.*;
+import jakarta.ws.rs.*;
+@Path("/")
+public class Ctrl {
+    @GET @Path("/l")
+    public void l(@HeaderParam("X-U") String raw) throws Exception {
+        DirContext ctx = new InitialDirContext();
+        ctx.search("ou=users", "(uid={0})", new Object[]{raw}, new SearchControls());
+    }
+}
+"#,
+        ),
+        (
+            "w17_xslt_autoescaped_safe.java",
+            "java",
+            r##"
+import java.io.*;
+import javax.xml.transform.*;
+import javax.xml.transform.stream.*;
+import jakarta.ws.rs.*;
+import jakarta.ws.rs.core.*;
+@Path("/")
+public class Ctrl {
+    @GET @Path("/x")
+    public Response x(@HeaderParam("X-Bio") String raw) throws Exception {
+        String xslt = "<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+            + "<xsl:output method=\"html\" omit-xml-declaration=\"yes\"/><xsl:param name=\"bio\"/>"
+            + "<xsl:template match=\"/\"><div class=\"bio\"><xsl:value-of select=\"$bio\"/></div></xsl:template></xsl:stylesheet>";
+        TransformerFactory tf = TransformerFactory.newInstance();
+        tf.setAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_DTD, "");
+        Transformer t = tf.newTransformer(new javax.xml.transform.stream.StreamSource(new java.io.StringReader(xslt)));
+        t.setParameter("bio", raw);
+        StringWriter sw = new StringWriter();
+        t.transform(new javax.xml.transform.stream.StreamSource(new java.io.StringReader("<profile/>")), new javax.xml.transform.stream.StreamResult(sw));
+        return Response.ok(sw.toString(), MediaType.TEXT_HTML).build();
+    }
+}
+"##,
+        ),
+        // Exposed-Core Regression 1: arity-2 JDBC `super.readObject(rs, index)` is NEVER CWE-502!
+        (
+            "w17_exposed_jdbc_readobject_safe.kt",
+            "kotlin",
+            r#"
+open class BaseColumnType {
+    open fun readObject(rs: RowApi, index: Int): Any? = null
+}
+class OffsetDateTimeColumnType : BaseColumnType() {
+    override fun readObject(rs: RowApi, index: Int): Any? = when (currentDialect) {
+        is SQLiteDialect -> super.readObject(rs, index)
+        else -> rs.getObject(index)
+    }
+}
+"#,
+        ),
+        // Exposed-Core Regression 2: `StringBuilder.append(...)` / Kotlin `buildString { ... ?: append(...) }` is NEVER SQLi!
+        (
+            "w17_exposed_stringbuilder_append_safe.kt",
+            "kotlin",
+            r#"
+class SqlDialect {
+    fun modifyColumn(tableName: String, colName: String, defaultVal: String?): String {
+        val alterTablePart = "ALTER TABLE $tableName "
+        val dropConstraint = "DROP CONSTRAINT IF EXISTS DF_$colName"
+        return buildString {
+            defaultVal?.let {
+                append(alterTablePart + dropConstraint)
+            } ?: append(alterTablePart + dropConstraint)
+        }
+    }
+}
+"#,
+        ),
+        // Java StringBuilder.append(x) is NEVER SQL execution!
+        (
+            "w17_java_stringbuilder_append_safe.java",
+            "java",
+            r#"
+import jakarta.ws.rs.*;
+@Path("/")
+public class Ctrl {
+    @GET @Path("/sb")
+    public String sb(@HeaderParam("X-U") String raw) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("SELECT * FROM users WHERE name = '" + raw + "'");
+        return "ok";
+    }
+}
+"#,
+        ),
+        // Pass 2 Negative: Plain HTML text XSLT `<p><xsl:value-of select="$x"/></p>` stays suppressed
+        (
+            "w17_xslt_plain_p_text_safe.java",
+            "java",
+            r##"
+import java.io.*;
+import javax.xml.transform.*;
+import javax.xml.transform.stream.*;
+import jakarta.ws.rs.*;
+import jakarta.ws.rs.core.*;
+@Path("/")
+public class Ctrl {
+    @GET @Path("/xp")
+    public Response xp(@HeaderParam("X-Msg") String raw) throws Exception {
+        String xslt = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            + "<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+            + "<xsl:output method=\"html\" omit-xml-declaration=\"yes\"/><xsl:param name=\"x\"/>"
+            + "<xsl:template match=\"/\"><p><xsl:value-of select=\"$x\"/></p></xsl:template></xsl:stylesheet>";
+        TransformerFactory tf = TransformerFactory.newInstance();
+        tf.setAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_DTD, "");
+        Transformer t = tf.newTransformer(new StreamSource(new StringReader(xslt)));
+        t.setParameter("x", raw);
+        StringWriter sw = new StringWriter();
+        t.transform(new StreamSource(new StringReader("<doc/>")), new StreamResult(sw));
+        return Response.ok(sw.toString(), MediaType.TEXT_HTML).build();
+    }
+}
+"##,
+        ),
+        // Pass 2 Negative: XStream with NoTypePermission.NONE + restrictive DTO package allowlist stays suppressed
+        (
+            "w17_xstream_wildcard_restrictive_safe.java",
+            "java",
+            r#"
+import com.thoughtworks.xstream.XStream;
+import com.thoughtworks.xstream.security.NoTypePermission;
+import jakarta.ws.rs.*;
+@Path("/")
+public class Ctrl {
+    @POST @Path("/xs-ok1")
+    public void xsOk1(@HeaderParam("X-Body") String req) {
+        XStream xs = new XStream();
+        xs.addPermission(NoTypePermission.NONE);
+        xs.allowTypesByWildcard(new String[]{"com.example.dto.**"});
+        xs.fromXML(req);
+    }
+}
+"#,
+        ),
+        (
+            "w17_xstream_regexp_restrictive_safe.java",
+            "java",
+            r#"
+import com.thoughtworks.xstream.XStream;
+import com.thoughtworks.xstream.security.NoTypePermission;
+import jakarta.ws.rs.*;
+@Path("/")
+public class Ctrl {
+    @POST @Path("/xs-ok2")
+    public void xsOk2(@HeaderParam("X-Body") String req) {
+        XStream xs = new XStream();
+        xs.addPermission(NoTypePermission.NONE);
+        xs.allowTypesByRegExp(new String[]{"com\\.example\\.dto\\..*"});
+        xs.fromXML(req);
+    }
+}
+"#,
+        ),
+    ];
+
+    for &(fname, lang, src) in safe_cases {
+        let rep = scanner
+            .scan_in_memory(&[(fname.to_string(), lang, src.into())])
+            .unwrap_or_else(|e| panic!("scan {fname}: {e}"));
+        assert!(
+            rep.findings.is_empty(),
+            "Wave 17 safe E2E `{fname}` MUST produce 0 findings; got {:?}",
+            rep.findings
+        );
+    }
+}

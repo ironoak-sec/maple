@@ -1495,6 +1495,34 @@ fn is_suppressed_mnet_sink(ctx: &CallFeatureInput<'_>, cls: usize) -> bool {
         return true;
     }
 
+    // Pure in-memory string/buffer builder methods (`StringBuilder.append`, `StringBuffer.append`,
+    // Kotlin `buildString { append(...) }`, `appendLine`, `appendCodePoint`, `push_str`, etc.)
+    // construct strings in memory and NEVER execute SQL queries (any SQLi fires when the built
+    // string actually reaches a database execution sink).
+    if cls == MNET_CLS_SINK_SQLI {
+        let rtype_lower = ctx.receiver_type.to_ascii_lowercase();
+        let is_str_builder_type = rtype_lower.contains("stringbuilder")
+            || rtype_lower.contains("stringbuffer")
+            || rtype_lower.contains("stringwriter")
+            || rtype_lower.contains("chararraywriter")
+            || rtype_lower.contains("strings.builder")
+            || rtype_lower.contains("bytes.buffer");
+        if is_str_builder_type
+            || matches!(
+                leaf.as_str(),
+                "append"
+                    | "appendline"
+                    | "appendcodepoint"
+                    | "push_str"
+                    | "extend_from_slice"
+                    | "copy_from_slice"
+                    | "append_bytes"
+            )
+        {
+            return true;
+        }
+    }
+
     false
 }
 
