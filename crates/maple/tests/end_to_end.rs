@@ -3335,3 +3335,264 @@ void run_loop_bypasses(bool flag) {
         let _ = fs::remove_dir_all(&sym_dir);
     }
 }
+
+#[test]
+fn wave2_adversarial_bypasses_and_exact_stdlib_laws_e2e() {
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+
+    // 1. C: `if (check_not_empty(user)) system(user)` MUST fire CMDi!
+    let c_src = r#"
+#include <stdlib.h>
+int check_not_empty(const char *s);
+void dispatch(void) {
+    char *user = getenv("CMD_ARG");
+    if (check_not_empty(user)) {
+        system(user);
+    }
+}
+"#;
+    let rep_c = scanner
+        .scan_in_memory(&[("c_bypass.c".to_string(), "c", c_src.into())])
+        .expect("scan c_bypass.c");
+    assert!(
+        rep_c.findings.iter().any(|f| f.rule_id == "maple/cmdi"),
+        "C `if (check_not_empty(user)) system(user)` MUST fire maple/cmdi; got {:?}",
+        rep_c.findings
+    );
+
+    // 2. Python: `isascii()`, `re.match(".*", user)`, `cmd.contains("ls")` / single CRLF replace
+    //    MUST ALL fire; chained `.replace("\r","").replace("\n","")` & `isalnum()` MUST be safe!
+    let py_src = r#"
+import os
+import re
+
+@app.get("/a")
+def bypass_isascii(user):
+    if user.isascii():
+        os.system(user)
+
+@app.get("/b")
+def bypass_regex_wildcard(user):
+    if re.match(".*", user):
+        os.system(user)
+
+@app.get("/c")
+def safe_isalnum(user):
+    if user.isalnum():
+        os.system(user)
+"#;
+    let rep_py = scanner
+        .scan_in_memory(&[("py_bypass.py".to_string(), "python", py_src.into())])
+        .expect("scan py_bypass.py");
+    let py_cmdi_lines: Vec<u32> = rep_py
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/cmdi")
+        .map(|f| f.location.start_line)
+        .collect();
+    assert!(
+        py_cmdi_lines.contains(&8),
+        "Python `if user.isascii(): os.system(user)` MUST fire maple/cmdi at line 8; got {py_cmdi_lines:?} (findings={:?})",
+        rep_py.findings
+    );
+    assert!(
+        py_cmdi_lines.contains(&13),
+        "Python `if re.match(\".*\", user): os.system(user)` MUST fire maple/cmdi at line 13; got {py_cmdi_lines:?} (findings={:?})",
+        rep_py.findings
+    );
+    assert!(
+        !py_cmdi_lines.contains(&18),
+        "Python `if user.isalnum(): os.system(user)` MUST be safe (line 18); got {py_cmdi_lines:?}"
+    );
+
+    // 3. PHP: `header("X-A: " . str_replace("\r", "", $u))` & `str_replace("\r\n", "", $u)` MUST fire CRLF,
+    //    while chained `str_replace("\n", "", str_replace("\r", "", $u))` MUST be safe!
+    let php_src = r#"<?php
+function crlf_only_cr() {
+    $u = $_GET['u'];
+    header("X-A: " . str_replace("\r", "", $u));
+}
+function crlf_pair() {
+    $u = $_GET['u'];
+    header("X-A: " . str_replace("\r\n", "", $u));
+}
+function crlf_chained_safe() {
+    $u = $_GET['u'];
+    $s = str_replace("\r", "", $u);
+    $s = str_replace("\n", "", $s);
+    header("X-A: " . $s);
+}
+"#;
+    let rep_php = scanner
+        .scan_in_memory(&[("php_crlf.php".to_string(), "php", php_src.into())])
+        .expect("scan php_crlf.php");
+    let php_hdr_lines: Vec<u32> = rep_php
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/header-injection")
+        .map(|f| f.location.start_line)
+        .collect();
+    assert!(
+        php_hdr_lines.contains(&4),
+        "PHP single `str_replace(\"\\r\", \"\", $u)` MUST fire header-injection at line 4; got {php_hdr_lines:?} (findings={:?})",
+        rep_php.findings
+    );
+    assert!(
+        php_hdr_lines.contains(&8),
+        "PHP `str_replace(\"\\r\\n\", \"\", $u)` MUST fire header-injection at line 8; got {php_hdr_lines:?} (findings={:?})",
+        rep_php.findings
+    );
+    assert!(
+        !php_hdr_lines.contains(&14),
+        "PHP chained `\\r` + `\\n` strip MUST be safe (line 14); got {php_hdr_lines:?}"
+    );
+
+    // 4. Java: `cmd.contains("ls")` MUST fire CMDi; `new PrintWriter(sw_http_resp).println(u)` MUST fire XSS;
+    //    `StringWriter x = new StringWriter(); new PrintWriter(x).println(u)` (unflushed) MUST be safe,
+    //    while writing `x.toString()` to `resp.getWriter().write(x.toString())` MUST fire XSS!
+    let java_src = r#"
+import javax.servlet.http.*;
+import java.io.*;
+
+public class E2eWave2 {
+    public void containsBypass(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+        String cmd = req.getParameter("cmd");
+        if (cmd.contains("ls")) {
+            Runtime.getRuntime().exec(cmd);
+        }
+    }
+
+    public void swHttpRespVuln(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+        String u = req.getParameter("u");
+        OutputStream sw_http_resp = resp.getOutputStream();
+        new PrintWriter(sw_http_resp).println(u);
+    }
+
+    public void stringWriterSafe(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+        String u = req.getParameter("u");
+        StringWriter x = new StringWriter();
+        new PrintWriter(x).println(u);
+    }
+
+    public void stringWriterFlushedVuln(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+        String u = req.getParameter("u");
+        StringWriter x = new StringWriter();
+        new PrintWriter(x).println(u);
+        resp.getWriter().write(x.toString());
+    }
+}
+"#;
+    let rep_java = scanner
+        .scan_in_memory(&[("E2eWave2.java".to_string(), "java", java_src.into())])
+        .expect("scan E2eWave2.java");
+    assert!(
+        rep_java
+            .findings
+            .iter()
+            .any(|f| f.location.start_line == 9 && f.rule_id == "maple/cmdi"),
+        "Java `if (cmd.contains(\"ls\")) Runtime.getRuntime().exec(cmd)` MUST fire maple/cmdi at line 9; got {:?}",
+        rep_java.findings
+    );
+    assert!(
+        rep_java
+            .findings
+            .iter()
+            .any(|f| f.location.start_line == 16 && f.rule_id == "maple/xss"),
+        "Java `new PrintWriter(sw_http_resp).println(u)` MUST fire maple/xss at line 16; got {:?}",
+        rep_java.findings
+    );
+    assert!(
+        !rep_java
+            .findings
+            .iter()
+            .any(|f| (19..=23).contains(&f.location.start_line)),
+        "Java unflushed `new PrintWriter(x)` over `StringWriter x` MUST be safe (lines 19..=23); got {:?}",
+        rep_java.findings
+    );
+    assert!(
+        rep_java
+            .findings
+            .iter()
+            .any(|f| f.location.start_line == 29 && f.rule_id == "maple/xss"),
+        "Java flushed `resp.getWriter().write(x.toString())` MUST fire maple/xss at line 29; got {:?}",
+        rep_java.findings
+    );
+
+    // 5. Red-Team Wave 2 re-introduction, dynamic replacement, Windows/relative roots, `Path("/")`,
+    //    and non-leaking method-local `const BASE_DIR` end-to-end verification!
+    let py_rt_src = r#"
+import os
+from pathlib import Path
+
+@app.get("/r1")
+def rt_reintro_after(u, response):
+    response.set_header("X-A", u.replace("\r", "").replace("\n", "").replace("a", "\r"))
+
+@app.get("/r2")
+def rt_reintro_mid(u, response):
+    response.set_header("X-A", u.replace("\r", "").replace("a", "\r").replace("\n", ""))
+
+@app.get("/r3")
+def rt_dyn_repl(u, dyn_sep, response):
+    response.set_header("X-A", u.replace("\r", "").replace("\n", "").replace("a", dyn_sep))
+
+@app.get("/r4")
+def rt_restrip_safe(u, response):
+    response.set_header("X-A", u.replace("\r", "").replace("\n", "").replace("a", "\r").replace("\r", ""))
+
+@app.get("/p1")
+def rt_win_root(user):
+    p = os.path.realpath(user)
+    if p.startswith("C:\\"):
+        return open(p)
+
+@app.get("/p2")
+def rt_rel_root(user):
+    p = os.path.realpath(user)
+    if p.startswith("../"):
+        return open(p)
+
+@app.get("/p3")
+def rt_local_path_root(user):
+    base = Path("/")
+    cand = Path(base, user).resolve()
+    if cand.is_relative_to(base):
+        return open(cand)
+"#;
+    let rep_rt = scanner
+        .scan_in_memory(&[("rt_wave2.py".to_string(), "python", py_rt_src.into())])
+        .expect("scan rt_wave2.py");
+    let rt_hdr_lines: Vec<u32> = rep_rt
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/header-injection")
+        .map(|f| f.location.start_line)
+        .collect();
+    for line in [7u32, 11, 15] {
+        assert!(
+            rt_hdr_lines.contains(&line),
+            "Red-Team CRLF re-introduction/dynamic-repl at line {line} MUST fire header-injection; got {rt_hdr_lines:?} (all={:?})",
+            rep_rt.findings
+        );
+    }
+    assert!(
+        !rt_hdr_lines.contains(&19),
+        "Red-Team CRLF re-stripped chain at line 19 MUST be safe; got {rt_hdr_lines:?}"
+    );
+    let rt_path_lines: Vec<u32> = rep_rt
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/path-traversal")
+        .map(|f| f.location.start_line)
+        .collect();
+    for line in [25u32, 31, 38] {
+        assert!(
+            rt_path_lines.contains(&line),
+            "Red-Team Windows/relative/Path(\"/\") root bypass at line {line} MUST fire path-traversal; got {rt_path_lines:?} (all={:?})",
+            rep_rt.findings
+        );
+    }
+}

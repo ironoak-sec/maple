@@ -1386,19 +1386,23 @@ pub fn charset_for_builtin_sanitizer(callee_lower: &str) -> Option<MapleCharSet1
             | "isnumeric"
             | "isdecimal"
             | "is_numeric"
+            | "is_ascii_digit"
     ) {
         return Some(MapleCharSet128::digits().with_byte(b'-').with_byte(b'.'));
     }
 
-    // Alphanumeric / alphabetic predicates
+    // Alphanumeric / alphabetic / hex-digit predicates
     if matches!(
         leaf,
         "isalnum" | "is_alphanumeric" | "is_ascii_alphanumeric"
     ) {
         return Some(MapleCharSet128::alnum());
     }
-    if matches!(leaf, "isalpha" | "is_alphabetic") {
+    if matches!(leaf, "isalpha" | "is_alphabetic" | "is_ascii_alphabetic") {
         return Some(MapleCharSet128::alpha());
+    }
+    if leaf == "is_ascii_hexdigit" {
+        return Some(MapleCharSet128::hex());
     }
 
     // UUID / GUID parsers

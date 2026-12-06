@@ -4784,8 +4784,18 @@ class KotlinHandlers {
     fun pathSafe(userPath: String) {
         val baseDir = File("/var/app/uploads")
         val candidate = File(baseDir, userPath).canonicalFile
-        if (!candidate.path.startsWith(baseDir.canonicalPath)) {
+        if (!candidate.path.startsWith(baseDir.canonicalPath + File.separator)) {
             return@pathSafe
+        }
+        candidate.readText()
+    }
+
+    @GetMapping("/path-prefix-bypass")
+    fun pathPrefixBypass(userPath: String) {
+        val baseDir = File("/var/app/uploads")
+        val candidate = File(baseDir, userPath).canonicalFile
+        if (!candidate.path.startsWith(baseDir.canonicalPath)) {
+            return@pathPrefixBypass
         }
         candidate.readText()
     }
@@ -4839,7 +4849,12 @@ class KotlinHandlers {
         );
         assert!(
             !hits.iter().any(|(gid, _)| *gid == by_name("pathSafe")),
-            "Kotlin `File(baseDir, userPath).canonicalFile` + `startsWith` guard + `return@label` must have 0 hits; hits = {hits:?}"
+            "Kotlin `File(baseDir, userPath).canonicalFile` + `startsWith(base + File.separator)` guard + `return@label` must have 0 hits; hits = {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|(gid, h)| *gid == by_name("pathPrefixBypass") && h.rule_id == 4),
+            "Kotlin `startsWith(baseDir.canonicalPath)` WITHOUT trailing separator must STILL fire Path Traversal (prefix-boundary bypass); hits = {hits:?}"
         );
         assert!(
             hits.iter()
@@ -4871,6 +4886,16 @@ func ssrfVuln(req: Request) async throws {
 }
 
 func pathGuardSafe(req: Request) throws {
+    let name = req.query["file"]
+    let base = "/var/app/uploads/"
+    let candidate = URL(fileURLWithPath: base).appendingPathComponent(name).standardizedFileURL
+    guard candidate.path.hasPrefix(base) else {
+        throw Abort(.forbidden)
+    }
+    let _ = try Data(contentsOf: candidate)
+}
+
+func pathPrefixBypassVuln(req: Request) throws {
     let name = req.query["file"]
     let base = "/var/app/uploads"
     let candidate = URL(fileURLWithPath: base).appendingPathComponent(name).standardizedFileURL
@@ -4940,7 +4965,13 @@ func regexGuardSafe(req: Request, sql: SQLDatabase) async throws {
             !s_hits
                 .iter()
                 .any(|(gid, _)| *gid == s_by_name("pathGuardSafe")),
-            "Swift `guard candidate.path.hasPrefix(base)` must clear Path Traversal; hits = {s_hits:?}"
+            "Swift `guard candidate.path.hasPrefix(\"/var/app/uploads/\")` must clear Path Traversal; hits = {s_hits:?}"
+        );
+        assert!(
+            s_hits
+                .iter()
+                .any(|(gid, h)| *gid == s_by_name("pathPrefixBypassVuln") && h.rule_id == 4),
+            "Swift `guard candidate.path.hasPrefix(\"/var/app/uploads\")` WITHOUT trailing `/` must STILL fire Path Traversal; hits = {s_hits:?}"
         );
         assert!(
             !s_hits
@@ -12008,5 +12039,580 @@ class ExportArrayOfController {
                 "Kotlin `{vuln_fn}` with mutable `var`/collection MUST still fire Header Injection (rule 12); hits = {kt_hits:?}"
             );
         }
+    }
+
+    #[test]
+    fn wave2_purge_whack_a_mole_sanitizers_guards_and_in_memory_writer_types() {
+        // 1. Python: blind guards (`check_not_empty`, `isascii`, `re.match(".*", ...)`, `validate_url`, `strip_crlf`)
+        //    MUST ALL STILL FIRE, while proven char-class (`isalnum`), chained `.replace("\r","").replace("\n","")`,
+        //    and canonicalized `Path.resolve().is_relative_to(BASE)` / `realpath.startswith(BASE + "/")` are SAFE!
+        let py_src = r#"
+import os
+import re
+from pathlib import Path
+
+BASE = "/var/app/uploads"
+
+@app.get("/check-not-empty")
+def check_not_empty_bypass(user):
+    if check_not_empty(user):
+        os.system(user)
+
+@app.get("/isascii")
+def isascii_bypass(user):
+    if user.isascii():
+        os.system(user)
+
+@app.get("/isalnum-safe")
+def isalnum_safe(user):
+    if user.isalnum():
+        os.system(user)
+
+@app.get("/regex-wildcard")
+def regex_wildcard_bypass(user):
+    if re.match(".*", user):
+        os.system(user)
+
+@app.get("/regex-alnum-safe")
+def regex_alnum_safe(user):
+    if re.fullmatch(r"[a-z0-9]+", user):
+        os.system(user)
+
+@app.get("/crlf-single-cr")
+def crlf_single_cr_vuln(u, response):
+    response.set_header("X-A", u.replace("\r", ""))
+
+@app.get("/crlf-pair")
+def crlf_pair_vuln(u, response):
+    response.set_header("X-A", u.replace("\r\n", ""))
+
+@app.get("/crlf-reintroduce")
+def crlf_reintroduce_vuln(u, response):
+    response.set_header("X-A", u.replace("\r", "").replace("\n", "\r"))
+
+def strip_crlf(s):
+    return s.replace("\r\n", "")
+
+def clean_header_helper(s):
+    return s.replace("\r", "").replace("\n", "")
+
+@app.get("/crlf-blind-name")
+def crlf_blind_name_vuln(u, response):
+    response.set_header("X-A", strip_crlf(u))
+
+@app.get("/crlf-helper-safe")
+def crlf_helper_safe(u, response):
+    response.set_header("X-A", clean_header_helper(u))
+
+@app.get("/crlf-chained-safe")
+def crlf_chained_safe(u, response):
+    response.set_header("X-A", u.replace("\r", "").replace("\n", ""))
+
+@app.get("/path-rel-safe")
+def path_is_relative_to_safe(user):
+    p = Path(BASE, user).resolve()
+    if p.is_relative_to(BASE):
+        return open(p)
+
+@app.get("/path-rel-uncanon-vuln")
+def path_is_relative_to_uncanon_vuln(user):
+    p = Path(BASE, user)
+    if p.is_relative_to(BASE):
+        return open(p)
+
+@app.get("/path-prefix-safe")
+def path_startswith_sep_safe(user):
+    p = os.path.realpath(os.path.join(BASE, user))
+    if p.startswith(BASE + "/"):
+        return open(p)
+
+@app.get("/path-prefix-nosep-vuln")
+def path_startswith_nosep_vuln(user):
+    p = os.path.realpath(os.path.join(BASE, user))
+    if p.startswith(BASE):
+        return open(p)
+
+@app.get("/path-prefix-uncanon-vuln")
+def path_startswith_uncanon_vuln(user):
+    p = os.path.join(BASE, user)
+    if p.startswith(BASE + "/"):
+        return open(p)
+
+@app.get("/path-prefix-root-vuln")
+def path_startswith_root_vuln(user):
+    p = os.path.realpath(os.path.join(BASE, user))
+    if p.startswith("/"):
+        return open(p)
+
+@app.get("/path-rel-root-vuln")
+def path_is_relative_to_root_vuln(user):
+    p = Path(BASE, user).resolve()
+    if p.is_relative_to("/"):
+        return open(p)
+"#;
+        let mut py_files = vec![parse_and_lower(0, "wave2_py.py", "python", py_src)];
+        let (_, py_hits) = solve_linked_workspace(&mut py_files);
+        let py_fid = |n: &str| {
+            py_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing py fn {n}"))
+                .func_id
+        };
+        for vuln_cmdi in [
+            "check_not_empty_bypass",
+            "isascii_bypass",
+            "regex_wildcard_bypass",
+        ] {
+            assert!(
+                py_hits
+                    .iter()
+                    .any(|(g, h)| *g == py_fid(vuln_cmdi) && h.rule_id == 2),
+                "Python `{vuln_cmdi}` MUST fire CMDi (rule 2); hits = {py_hits:?}"
+            );
+        }
+        for safe_fn in ["isalnum_safe", "regex_alnum_safe"] {
+            assert!(
+                !py_hits.iter().any(|(g, _)| *g == py_fid(safe_fn)),
+                "Python `{safe_fn}` MUST have 0 hits; hits = {py_hits:?}"
+            );
+        }
+        for vuln_crlf in [
+            "crlf_single_cr_vuln",
+            "crlf_pair_vuln",
+            "crlf_reintroduce_vuln",
+            "crlf_blind_name_vuln",
+        ] {
+            assert!(
+                py_hits
+                    .iter()
+                    .any(|(g, h)| *g == py_fid(vuln_crlf) && h.rule_id == 12),
+                "Python `{vuln_crlf}` MUST fire CRLF/Header Injection (rule 12); hits = {py_hits:?}"
+            );
+        }
+        for safe_crlf in ["crlf_chained_safe", "crlf_helper_safe"] {
+            assert!(
+                !py_hits.iter().any(|(g, _)| *g == py_fid(safe_crlf)),
+                "Python `{safe_crlf}` MUST be safe; hits = {py_hits:?}"
+            );
+        }
+        for safe_path in ["path_is_relative_to_safe", "path_startswith_sep_safe"] {
+            assert!(
+                !py_hits.iter().any(|(g, _)| *g == py_fid(safe_path)),
+                "Python `{safe_path}` MUST be safe; hits = {py_hits:?}"
+            );
+        }
+        for vuln_path in [
+            "path_is_relative_to_uncanon_vuln",
+            "path_startswith_nosep_vuln",
+            "path_startswith_uncanon_vuln",
+            "path_startswith_root_vuln",
+            "path_is_relative_to_root_vuln",
+        ] {
+            assert!(
+                py_hits
+                    .iter()
+                    .any(|(g, h)| *g == py_fid(vuln_path) && h.rule_id == 4),
+                "Python `{vuln_path}` MUST fire Path Traversal (rule 4); hits = {py_hits:?}"
+            );
+        }
+
+        // 2. Java: `cmd.contains("ls")` MUST fire CMDi; `new PrintWriter(sw_http_resp).println(u)`
+        //    MUST fire XSS (variable name `sw_*` is NOT an in-memory writer!); `StringWriter myOut`
+        //    wrapped by `PrintWriter` without writing to response is SAFE, while flushing
+        //    `myOut.toString()` to `resp.getWriter().write(...)` MUST fire XSS!
+        let java_src = r#"
+import javax.servlet.http.*;
+import java.io.*;
+
+public class Wave2Ctrl {
+    public void containsCmdiVuln(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+        String cmd = req.getParameter("cmd");
+        if (cmd.contains("ls")) {
+            Runtime.getRuntime().exec(cmd);
+        }
+    }
+
+    public void checkNotEmptyCmdiVuln(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+        String user = req.getParameter("user");
+        if (check_not_empty(user)) {
+            Runtime.getRuntime().exec(user);
+        }
+    }
+
+    public void printWriterSwHttpVuln(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+        String u = req.getParameter("u");
+        OutputStream sw_http_resp = resp.getOutputStream();
+        new PrintWriter(sw_http_resp).println(u);
+    }
+
+    public void printWriterSwHttpVarVuln(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+        String u = req.getParameter("u");
+        OutputStream sw_http_resp = resp.getOutputStream();
+        PrintWriter p = new PrintWriter(sw_http_resp);
+        p.println(u);
+    }
+
+    public void printWriterStringWriterSafe(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+        String u = req.getParameter("u");
+        StringWriter myOut = new StringWriter();
+        new PrintWriter(myOut).println(u);
+    }
+
+    public void printWriterStringWriterFlushedVuln(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+        String u = req.getParameter("u");
+        StringWriter myOut = new StringWriter();
+        new PrintWriter(myOut).println(u);
+        resp.getWriter().write(myOut.toString());
+    }
+
+    public void crlfSingleReplaceVuln(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+        String u = req.getParameter("u");
+        resp.setHeader("X-A", u.replace("\r", ""));
+    }
+
+    public void crlfPairReplaceVuln(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+        String u = req.getParameter("u");
+        resp.setHeader("X-A", u.replace("\r\n", ""));
+    }
+
+    public void crlfChainedReplaceSafe(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+        String u = req.getParameter("u");
+        resp.setHeader("X-A", u.replace("\r", "").replace("\n", ""));
+    }
+}
+"#;
+        let mut java_files = vec![parse_and_lower(1, "Wave2Ctrl.java", "java", java_src)];
+        let (_, java_hits) = solve_linked_workspace(&mut java_files);
+        let java_fid = |n: &str| {
+            java_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing java fn {n}"))
+                .func_id
+        };
+        for vuln_cmdi in ["containsCmdiVuln", "checkNotEmptyCmdiVuln"] {
+            assert!(
+                java_hits
+                    .iter()
+                    .any(|(g, h)| *g == java_fid(vuln_cmdi) && h.rule_id == 2),
+                "Java `{vuln_cmdi}` MUST fire CMDi (rule 2); hits = {java_hits:?}"
+            );
+        }
+        for vuln_xss in [
+            "printWriterSwHttpVuln",
+            "printWriterSwHttpVarVuln",
+            "printWriterStringWriterFlushedVuln",
+        ] {
+            assert!(
+                java_hits
+                    .iter()
+                    .any(|(g, h)| *g == java_fid(vuln_xss) && h.rule_id == 3),
+                "Java `{vuln_xss}` MUST fire XSS (rule 3); hits = {java_hits:?}"
+            );
+        }
+        assert!(
+            !java_hits
+                .iter()
+                .any(|(g, _)| *g == java_fid("printWriterStringWriterSafe")),
+            "Java `StringWriter myOut = new StringWriter(); new PrintWriter(myOut).println(u);` (unflushed) MUST be safe; hits = {java_hits:?}"
+        );
+        for vuln_crlf in ["crlfSingleReplaceVuln", "crlfPairReplaceVuln"] {
+            assert!(
+                java_hits
+                    .iter()
+                    .any(|(g, h)| *g == java_fid(vuln_crlf) && h.rule_id == 12),
+                "Java `{vuln_crlf}` MUST fire CRLF/Header Injection (rule 12); hits = {java_hits:?}"
+            );
+        }
+        assert!(
+            !java_hits
+                .iter()
+                .any(|(g, _)| *g == java_fid("crlfChainedReplaceSafe")),
+            "Java chained `u.replace(\"\\r\", \"\").replace(\"\\n\", \"\")` MUST be safe; hits = {java_hits:?}"
+        );
+
+        // 3. C: `if (check_not_empty(user)) system(user)` MUST fire CMDi!
+        let c_src = r#"
+#include <stdlib.h>
+int check_not_empty(const char *s);
+void handle(void) {
+    char *user = getenv("USER_CMD");
+    if (check_not_empty(user)) {
+        system(user);
+    }
+}
+"#;
+        let mut c_files = vec![parse_and_lower(2, "wave2_c.c", "c", c_src)];
+        let (_, c_hits) = solve_linked_workspace(&mut c_files);
+        assert!(
+            c_hits.iter().any(|(_, h)| h.rule_id == 2),
+            "C `if (check_not_empty(user)) system(user)` MUST fire CMDi (rule 2); hits = {c_hits:?}"
+        );
+    }
+
+    #[test]
+    fn wave2_red_team_four_bypass_fixes_and_sound_cases() {
+        // Bypass 1: Chained `.replace()` re-introduction & dynamic replacement MUST re-base from
+        // the original un-stripped variable (NEVER leak prior `OP_SANITIZE` or `var_stripped_chars`),
+        // while re-stripping after re-introduction MUST be provably safe!
+        // Bypass 2: Windows drive roots (`"C:\\"`, `"C:/"`) & relative roots (`"./"`, `"../"`) MUST fire!
+        // Bypass 3: `base = Path("/")` local var MUST fire!
+        let py_src = r#"
+import os
+from pathlib import Path
+
+@app.get("/r1")
+def crlf_reintro_after_clear(u, response):
+    s = u.replace("\r", "").replace("\n", "").replace("a", "\r")
+    response.set_header("X-A", s)
+
+@app.get("/r2")
+def crlf_reintro_mid_chain(u, response):
+    s = u.replace("\r", "").replace("a", "\r").replace("\n", "")
+    response.set_header("X-A", s)
+
+@app.get("/r3")
+def crlf_dyn_repl_after_clear(u, dyn_sep, response):
+    s = u.replace("\r", "").replace("\n", "").replace("a", dyn_sep)
+    response.set_header("X-A", s)
+
+@app.get("/r4")
+def crlf_reintro_then_restrip_safe(u, response):
+    s = u.replace("\r", "").replace("\n", "").replace("a", "\r").replace("\r", "")
+    response.set_header("X-A", s)
+
+@app.get("/p1")
+def path_win_backslash_root_vuln(user):
+    p = os.path.realpath(user)
+    if p.startswith("C:\\"):
+        return open(p)
+
+@app.get("/p2")
+def path_win_slash_root_vuln(user):
+    p = os.path.realpath(user)
+    if p.startswith("C:/"):
+        return open(p)
+
+@app.get("/p3")
+def path_dot_slash_root_vuln(user):
+    p = os.path.realpath(user)
+    if p.startswith("./"):
+        return open(p)
+
+@app.get("/p4")
+def path_dotdot_slash_root_vuln(user):
+    p = os.path.realpath(user)
+    if p.startswith("../"):
+        return open(p)
+
+@app.get("/p5")
+def path_local_root_var_vuln(user):
+    base = Path("/")
+    cand = Path(base, user).resolve()
+    if cand.is_relative_to(base):
+        return open(cand)
+
+@app.get("/p6")
+def path_local_concrete_var_safe(user):
+    base = Path("/var/app/uploads")
+    cand = Path(base, user).resolve()
+    if cand.is_relative_to(base):
+        return open(cand)
+"#;
+        let mut py_files = vec![parse_and_lower(0, "rt_bypasses.py", "python", py_src)];
+        let (_, py_hits) = solve_linked_workspace(&mut py_files);
+        let py_fid = |n: &str| {
+            py_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing py fn {n}"))
+                .func_id
+        };
+        for crlf_vuln in [
+            "crlf_reintro_after_clear",
+            "crlf_reintro_mid_chain",
+            "crlf_dyn_repl_after_clear",
+        ] {
+            assert!(
+                py_hits
+                    .iter()
+                    .any(|(g, h)| *g == py_fid(crlf_vuln) && h.rule_id == 12),
+                "Bypass 1 `{crlf_vuln}` MUST fire CRLF (rule 12); hits = {py_hits:?}"
+            );
+        }
+        assert!(
+            !py_hits
+                .iter()
+                .any(|(g, _)| *g == py_fid("crlf_reintro_then_restrip_safe")),
+            "`u.replace(\"\\r\",\"\").replace(\"\\n\",\"\").replace(\"a\",\"\\r\").replace(\"\\r\",\"\")` MUST be safe; hits = {py_hits:?}"
+        );
+        for path_vuln in [
+            "path_win_backslash_root_vuln",
+            "path_win_slash_root_vuln",
+            "path_dot_slash_root_vuln",
+            "path_dotdot_slash_root_vuln",
+            "path_local_root_var_vuln",
+        ] {
+            assert!(
+                py_hits
+                    .iter()
+                    .any(|(g, h)| *g == py_fid(path_vuln) && h.rule_id == 4),
+                "Bypass 2/3 `{path_vuln}` MUST fire Path Traversal (rule 4); hits = {py_hits:?}"
+            );
+        }
+        assert!(
+            !py_hits
+                .iter()
+                .any(|(g, _)| *g == py_fid("path_local_concrete_var_safe")),
+            "`base = Path(\"/var/app/uploads\"); cand = Path(base, user).resolve(); cand.is_relative_to(base)` MUST be safe; hits = {py_hits:?}"
+        );
+
+        // Bypass 4: Method-local `const BASE_DIR = "/var/uploads/"` in `f1` MUST NEVER leak into
+        // sibling function `f2` where `BASE_DIR` is `"/"` or unknown/untrusted!
+        let js_src = r#"
+const fs = require("fs");
+const path = require("path");
+
+function f1(req, res) {
+    const BASE_DIR = "/var/uploads/";
+    const p = path.resolve(BASE_DIR, req.query.f);
+    if (p.startsWith(BASE_DIR)) {
+        return fs.readFileSync(p);
+    }
+}
+
+function f2_root(req, res) {
+    const BASE_DIR = "/";
+    const p = path.resolve(BASE_DIR, req.query.f);
+    if (p.startsWith(BASE_DIR)) {
+        return fs.readFileSync(p);
+    }
+}
+
+function f2_unknown(req, res) {
+    const p = path.resolve(BASE_DIR, req.query.f);
+    if (p.startsWith(BASE_DIR)) {
+        return fs.readFileSync(p);
+    }
+}
+"#;
+        let mut js_files = vec![parse_and_lower(1, "sibling_const.js", "javascript", js_src)];
+        let (_, js_hits) = solve_linked_workspace(&mut js_files);
+        let js_fid = |n: &str| {
+            js_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing js fn {n}"))
+                .func_id
+        };
+        assert!(
+            !js_hits.iter().any(|(g, _)| *g == js_fid("f1")),
+            "JS `f1` with its own local `const BASE_DIR = \"/var/uploads/\"` MUST be safe; hits = {js_hits:?}"
+        );
+        for leak_fn in ["f2_root", "f2_unknown"] {
+            assert!(
+                js_hits
+                    .iter()
+                    .any(|(g, h)| *g == js_fid(leak_fn) && h.rule_id == 4),
+                "Bypass 4 JS `{leak_fn}` MUST fire Path Traversal (rule 4) — `f1`'s local `const BASE_DIR` MUST NOT leak; hits = {js_hits:?}"
+            );
+        }
+
+        // Bypass 4 (Python): conflicting assignments to `BASE_DIR` in the same file MUST evict
+        // `BASE_DIR` from `module_const_strs` so sibling functions cannot inherit a safe constant!
+        let py_conflict_src = r#"
+import os
+
+BASE_DIR = "/var/uploads/"
+
+@app.get("/c2")
+def conflict_shadow_vuln(user):
+    BASE_DIR = "/"
+    p = os.path.realpath(os.path.join(BASE_DIR, user))
+    if p.startswith(BASE_DIR):
+        return open(p)
+
+@app.get("/c3")
+def conflict_untrusted_vuln(user):
+    p = os.path.realpath(user)
+    if p.startswith(BASE_DIR):
+        return open(p)
+"#;
+        let mut py_c_files = vec![parse_and_lower(
+            2,
+            "conflict_const.py",
+            "python",
+            py_conflict_src,
+        )];
+        let (_, py_c_hits) = solve_linked_workspace(&mut py_c_files);
+        let py_c_fid = |n: &str| {
+            py_c_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing fn {n}"))
+                .func_id
+        };
+        for fn_name in ["conflict_shadow_vuln", "conflict_untrusted_vuln"] {
+            assert!(
+                py_c_hits
+                    .iter()
+                    .any(|(g, h)| *g == py_c_fid(fn_name) && h.rule_id == 4),
+                "Bypass 4 conflicting `BASE_DIR` in `{fn_name}` MUST fire Path Traversal (rule 4); hits = {py_c_hits:?}"
+            );
+        }
+
+        // Bypass 4 (Java): method-local `final String BASE_DIR = "/var/uploads/"` in `handlerA`
+        // MUST NOT leak to sibling `handlerB`!
+        let java_src = r#"
+import javax.servlet.http.*;
+import java.nio.file.*;
+import java.io.*;
+
+public class SiblingFinalCtrl {
+    public void handlerA(HttpServletRequest req) throws Exception {
+        final String BASE_DIR = "/var/uploads/";
+        String u = req.getParameter("f");
+        Path p = Paths.get(BASE_DIR, u).normalize();
+        if (p.toString().startsWith(BASE_DIR)) {
+            new FileInputStream(p.toFile());
+        }
+    }
+
+    public void handlerB(HttpServletRequest req) throws Exception {
+        String u = req.getParameter("f");
+        Path p = Paths.get(BASE_DIR, u).normalize();
+        if (p.toString().startsWith(BASE_DIR)) {
+            new FileInputStream(p.toFile());
+        }
+    }
+}
+"#;
+        let mut java_files = vec![parse_and_lower(
+            3,
+            "SiblingFinalCtrl.java",
+            "java",
+            java_src,
+        )];
+        let (_, java_hits) = solve_linked_workspace(&mut java_files);
+        let java_fid = |n: &str| {
+            java_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing java fn {n}"))
+                .func_id
+        };
+        assert!(
+            java_hits
+                .iter()
+                .any(|(g, h)| *g == java_fid("handlerB") && h.rule_id == 4),
+            "Bypass 4 Java `handlerB` MUST fire Path Traversal (rule 4) — `handlerA`'s local `final String BASE_DIR` MUST NOT leak; hits = {java_hits:?}"
+        );
     }
 }

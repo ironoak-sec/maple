@@ -336,22 +336,94 @@ fn prescan_file_lower_ctx<'s>(
     let mut go_imports_math_rand = false;
     let mut php_has_expat_ext_entity = false;
 
-    // Prescan top-level immutable ALL_CAPS string constants (`ENVIRONMENT_VARIABLE = "DJANGO_SETTINGS_MODULE"`,
-    // `const SQL_PREFIX = "..."`, etc.) so functions in the same file resolve module-scope string constants.
+    // Prescan top-level immutable ALL_CAPS string constants (`BASE_DIR = "/var/app/uploads/"`,
+    // `const BASE_DIR = "..."`) and class-level Java/C# constants (`static final String BASE_DIR = "..."`,
+    // `private const string BASE_DIR = "..."`, `public static readonly string BASE_DIR = "..."`).
+    //
+    // SOUNDNESS:
+    // 1. NEVER accept bare indented `const ` or `final ` (those are method-local in JS/TS/Java/Rust).
+    // 2. Track EVERY assignment to an ALL_CAPS identifier anywhere in the file (including non-literal
+    //    or method-local assignments): if a name is assigned more than once, evict it from
+    //    `module_const_strs` so conflicting definitions NEVER poison sibling functions!
+    let mut seen_const_names: HashSet<String> = HashSet::new();
+    let mut conflicted_const_names: HashSet<String> = HashSet::new();
     for line in source.lines() {
-        if line.starts_with([' ', '\t']) {
+        let is_indented = line.starts_with([' ', '\t']);
+        let raw_trimmed = line.trim().trim_end_matches(';').trim();
+        if let Some((raw_lhs, raw_rhs)) = raw_trimmed.split_once('=')
+            && !raw_rhs.starts_with('=')
+            && !raw_lhs.ends_with(['!', '<', '>', ':', '+', '-', '*', '/', '%', '&', '|', '^'])
+        {
+            let is_all_caps = |s: &str| {
+                s.len() >= 2
+                    && s.bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                    && s.bytes().any(|b| b.is_ascii_uppercase())
+            };
+            let lhs_before_colon = raw_lhs
+                .split(':')
+                .next()
+                .unwrap_or(raw_lhs)
+                .split_whitespace()
+                .last()
+                .unwrap_or("");
+            let lhs_last = raw_lhs
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .trim_end_matches(':');
+            let cand_name = if is_all_caps(lhs_before_colon) {
+                Some(lhs_before_colon)
+            } else if is_all_caps(lhs_last) {
+                Some(lhs_last)
+            } else {
+                None
+            };
+            if let Some(cname) = cand_name
+                && !seen_const_names.insert(cname.to_string())
+            {
+                conflicted_const_names.insert(cname.to_string());
+                module_const_strs.remove(cname);
+            }
+        }
+
+        let (has_visibility, after_vis) = if let Some(rest) = raw_trimmed.strip_prefix("public ") {
+            (true, rest.trim())
+        } else if let Some(rest) = raw_trimmed.strip_prefix("private ") {
+            (true, rest.trim())
+        } else if let Some(rest) = raw_trimmed.strip_prefix("protected ") {
+            (true, rest.trim())
+        } else if let Some(rest) = raw_trimmed.strip_prefix("export ") {
+            (false, rest.trim())
+        } else {
+            (false, raw_trimmed)
+        };
+        let (is_class_const_decl, after_qual) = if let Some(rest) =
+            after_vis.strip_prefix("static final ")
+        {
+            (true, rest.trim())
+        } else if let Some(rest) = after_vis.strip_prefix("final static ") {
+            (true, rest.trim())
+        } else if has_visibility && let Some(rest) = after_vis.strip_prefix("const ") {
+            (true, rest.trim())
+        } else if has_visibility && let Some(rest) = after_vis.strip_prefix("static readonly ") {
+            (true, rest.trim())
+        } else if !is_indented
+            && let Some(rest) = after_vis
+                .strip_prefix("const ")
+                .or_else(|| after_vis.strip_prefix("final "))
+        {
+            (false, rest.trim())
+        } else {
+            (false, after_vis)
+        };
+        if is_indented && !is_class_const_decl {
             continue;
         }
-        let trimmed = line.trim().trim_end_matches(';').trim();
-        let trimmed = trimmed
-            .strip_prefix("export ")
-            .or_else(|| trimmed.strip_prefix("public "))
-            .unwrap_or(trimmed)
-            .trim();
-        let trimmed = trimmed
-            .strip_prefix("const ")
-            .or_else(|| trimmed.strip_prefix("final "))
-            .unwrap_or(trimmed)
+        let trimmed = after_qual
+            .strip_prefix("String ")
+            .or_else(|| after_qual.strip_prefix("string "))
+            .unwrap_or(after_qual)
             .trim();
         if let Some((lhs, rhs)) = trimmed.split_once('=') {
             let lhs = lhs.trim();
@@ -364,8 +436,11 @@ fn prescan_file_lower_ctx<'s>(
                 && lhs.bytes().any(|b| b.is_ascii_uppercase())
                 && is_quoted_string_literal_text(rhs)
             {
-                module_const_strs.insert(lhs.to_string(), unquote_string(rhs));
-            } else if language == "python"
+                if !conflicted_const_names.contains(lhs) {
+                    module_const_strs.insert(lhs.to_string(), unquote_string(rhs));
+                }
+            } else if !is_indented
+                && language == "python"
                 && !rhs.starts_with('=')
                 && is_simple_ident(lhs)
                 && (rhs.starts_with("re.compile(") || rhs.starts_with("regex.compile("))
@@ -1116,6 +1191,10 @@ struct FnBuilder<'s> {
     var_nonneg_upper_bound: HashMap<u16, i64>,
     /// Cumulative ASCII bytes removed/escaped via chained `.replace(...)` calls.
     var_stripped_chars: HashMap<u16, MapleCharSet128>,
+    /// Original un-stripped base variable before any chained `.replace(...)` charset narrowing,
+    /// enabling exact algebraic re-basing if a later `.replace(...)` re-introduces stripped bytes
+    /// or uses a dynamic replacement string.
+    var_pre_strip_var: HashMap<u16, u16>,
     /// Delimiter byte or symbolic delimiter expression (e.g. `$this->escapeChar`) escaped via
     /// doubling (`replace(D, D + D)`) or backslash-escaping on this variable.
     var_escaped_delim: HashMap<u16, EscapedDelim>,
@@ -1282,6 +1361,7 @@ impl<'s> FnBuilder<'s> {
             var_resolved_type: HashMap::new(),
             var_nonneg_upper_bound: HashMap::new(),
             var_stripped_chars: HashMap::new(),
+            var_pre_strip_var: HashMap::new(),
             var_escaped_delim: HashMap::new(),
             var_open_delim: HashMap::new(),
             cleartext_http_vars: HashSet::new(),
@@ -1870,6 +1950,11 @@ impl<'s> FnBuilder<'s> {
             self.var_stripped_chars.insert(dst, sc);
         } else {
             self.var_stripped_chars.remove(&dst);
+        }
+        if let Some(&pre) = self.var_pre_strip_var.get(&src) {
+            self.var_pre_strip_var.insert(dst, pre);
+        } else {
+            self.var_pre_strip_var.remove(&dst);
         }
         if let Some(ed) = self.var_escaped_delim.get(&src).cloned() {
             self.var_escaped_delim.insert(dst, ed);
@@ -14140,6 +14225,7 @@ fn lower_call_expr(
             | "canonicalfile"
             | "canonicalpath"
             | "normalize"
+            | "resolve"
             | "torealpath"
             | "toabsolutepath"
     );
@@ -15874,7 +15960,7 @@ fn lower_call_expr(
     }
     if matches!(
         clean_ctor,
-        "StringIO" | "BytesIO" | "StringWriter" | "ByteArrayOutputStream"
+        "StringIO" | "BytesIO" | "StringWriter" | "ByteArrayOutputStream" | "CharArrayWriter"
     ) {
         let dst = if let Some(&a0) = arg_vars.first() {
             let d = fb.alloc_tmp();
@@ -15895,28 +15981,47 @@ fn lower_call_expr(
             fb.emit_unknown_clean(span)
         };
         fb.buffer_vars.insert(dst);
+        fb.var_resolved_type.insert(dst, clean_ctor.to_string());
         return dst;
     }
+    let is_in_mem_buffer_type = |ty: &str| {
+        let tl = ty.to_ascii_lowercase();
+        tl.contains("stringwriter")
+            || tl.contains("bytearrayoutputstream")
+            || tl.contains("chararraywriter")
+            || tl.contains("stringio")
+            || tl.contains("bytesio")
+    };
     if matches!(
         clean_ctor,
         "PrintWriter" | "BufferedWriter" | "OutputStreamWriter"
     ) && let Some(&a0) = arg_vars.first()
         && (fb.buffer_vars.contains(&a0)
             || fb.wrapped_buffer_target.contains_key(&a0)
+            || fb
+                .var_resolved_type
+                .get(&a0)
+                .is_some_and(|ty| is_in_mem_buffer_type(ty))
             || arg_texts.first().is_some_and(|t| {
-                fb.lookup_var_type(Some(t.trim())).is_some_and(|ty| {
-                    let tl = ty.to_ascii_lowercase();
-                    tl.contains("stringwriter")
-                        || tl.contains("bytearrayoutputstream")
-                        || tl.contains("stringio")
-                        || tl.contains("bytesio")
-                })
+                fb.lookup_var_type(Some(t.trim()))
+                    .is_some_and(|ty| is_in_mem_buffer_type(&ty))
             }))
     {
         let backing = fb.wrapped_buffer_target.get(&a0).copied().unwrap_or(a0);
         let dst = fb.emit_unknown_clean(span);
         fb.buffer_vars.insert(dst);
         fb.wrapped_buffer_target.insert(dst, backing);
+        let backing_ty = fb
+            .var_resolved_type
+            .get(&backing)
+            .cloned()
+            .or_else(|| {
+                arg_texts
+                    .first()
+                    .and_then(|t| fb.lookup_var_type(Some(t.trim())))
+            })
+            .unwrap_or_else(|| "StringWriter".to_string());
+        fb.var_resolved_type.insert(dst, backing_ty);
         return dst;
     }
     if matches!(
@@ -15925,13 +16030,11 @@ fn lower_call_expr(
     ) && let Some(rv) = resolved_recv_var
         && (fb.wrapped_buffer_target.contains_key(&rv)
             || fb.buffer_vars.contains(&rv)
-            || recv_type_opt.as_deref().is_some_and(|t| {
-                let tl = t.to_ascii_lowercase();
-                tl.contains("stringio")
-                    || tl.contains("bytesio")
-                    || tl.contains("stringwriter")
-                    || tl.contains("bytearrayoutputstream")
-            }))
+            || fb
+                .var_resolved_type
+                .get(&rv)
+                .is_some_and(|t| is_in_mem_buffer_type(t))
+            || recv_type_opt.as_deref().is_some_and(is_in_mem_buffer_type))
         && !arg_vars.is_empty()
     {
         let backing_opt = fb.wrapped_buffer_target.get(&rv).copied();
@@ -16841,7 +16944,7 @@ fn lower_call_expr(
             && fb.suppress_eager_path_ctor_sink
             && matches!(
                 callee_lower.as_str(),
-                "file" | "java.io.file" | "paths.get" | "path.of"
+                "file" | "java.io.file" | "paths.get" | "path.of" | "path" | "pathlib.path"
             );
 
         // Python `pathlib.Path` receiver methods (`p.read_text()`, `p.open("r")`, `p.exists()`)
@@ -17750,7 +17853,12 @@ fn lower_call_expr(
                 | "path.getfullpath"
         ) || matches!(
             method_lower.as_str(),
-            "resolve" | "normalize" | "getcanonicalpath" | "torealpath" | "canonicalize"
+            "resolve"
+                | "normalize"
+                | "getcanonicalpath"
+                | "getcanonicalfile"
+                | "torealpath"
+                | "canonicalize"
         );
         if is_path_canonicalizer {
             fb.canonicalized_path_vars.insert(res);
@@ -18926,6 +19034,116 @@ fn extract_call_arg_kw_name(language: &str, arg_node: NodeRef<'_, '_>) -> Option
         .then(|| kw.to_string())
 }
 
+/// Emits an algebraically re-based charset-stripped value derived from `pre_strip_var` with
+/// exact surviving charset `remaining_stripped.complement()`. Used when a chained replacement
+/// re-introduces previously stripped bytes or uses a dynamic replacement string so prior
+/// `OP_SANITIZE` clears and `OP_CHARSET_INTERSECT` masks are NEVER unsoundly inherited!
+fn emit_rebased_charset_strip(
+    fb: &mut FnBuilder<'_>,
+    pre_strip_var: u16,
+    remaining_stripped: MapleCharSet128,
+    extra_repl_var: Option<u16>,
+    span: (u32, u32),
+) -> u16 {
+    if remaining_stripped.is_empty() {
+        let dst = fb.alloc_tmp();
+        fb.emit(
+            MapleInst {
+                op: OP_COPY,
+                aux: 0,
+                dst,
+                src1: pre_strip_var,
+                src2: 0,
+                imm: 0,
+            },
+            span,
+        );
+        fb.emit_copy_metadata(dst, pre_strip_var);
+        fb.var_stripped_chars.remove(&dst);
+        fb.var_pre_strip_var.remove(&dst);
+        if let Some(rv) = extra_repl_var {
+            let merged = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_MERGE,
+                    aux: MERGE_STR_CONCAT,
+                    dst: merged,
+                    src1: dst,
+                    src2: rv,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_merge_metadata(merged, dst, rv);
+            fb.var_stripped_chars.remove(&merged);
+            fb.var_pre_strip_var.remove(&merged);
+            return merged;
+        }
+        return dst;
+    }
+
+    let surviving_cs = remaining_stripped.complement();
+    let mask_idx = fb.intern_charset_mask(surviving_cs);
+    let narrowed = fb.alloc_tmp();
+    fb.emit(
+        MapleInst {
+            op: OP_CHARSET_INTERSECT,
+            aux: 0,
+            dst: narrowed,
+            src1: pre_strip_var,
+            src2: 0,
+            imm: mask_idx,
+        },
+        span,
+    );
+    fb.emit_copy_metadata(narrowed, pre_strip_var);
+    fb.var_stripped_chars.insert(narrowed, remaining_stripped);
+    fb.var_pre_strip_var.insert(narrowed, pre_strip_var);
+
+    let mut clear_mask = charset::hazards_cleared_by_charset(surviving_cs);
+    if remaining_stripped.contains_byte(b'<')
+        && remaining_stripped.contains_byte(b'>')
+        && remaining_stripped.contains_byte(b'"')
+    {
+        clear_mask |= HAZ_XSS;
+    }
+    if clear_mask != 0 {
+        let dst = fb.alloc_tmp();
+        fb.emit(
+            MapleInst {
+                op: OP_SANITIZE,
+                aux: 0,
+                dst,
+                src1: narrowed,
+                src2: 0,
+                imm: clear_mask,
+            },
+            span,
+        );
+        fb.emit_copy_metadata(dst, narrowed);
+        let prev = fb
+            .var_sanitize_mask
+            .get(&pre_strip_var)
+            .copied()
+            .unwrap_or(0);
+        fb.var_sanitize_mask.insert(dst, prev | clear_mask);
+        return dst;
+    }
+    narrowed
+}
+
+/// Returns the replacement charset with `&` exempted ONLY for genuine HTML entity literals
+/// (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#39;`, etc. — NOT arbitrary `"&"`).
+fn effective_replacement_charset(repl: &str) -> MapleCharSet128 {
+    let repl_bytes = charset::unescape_literal_bytes(repl);
+    let repl_cs = MapleCharSet128::from_bytes(&repl_bytes);
+    if repl.starts_with('&') && repl.ends_with(';') && repl.len() >= 3 {
+        repl_cs.difference(MapleCharSet128::EMPTY.with_byte(b'&'))
+    } else {
+        repl_cs
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_lower_charset_strip_call(
     fb: &mut FnBuilder<'_>,
@@ -18947,19 +19165,49 @@ fn try_lower_charset_strip_call(
         && raw0.starts_with('/')
         && let Some(cs) = charset::charset_for_regex_strip_for_lang(raw0, fb.language, true)
     {
-        let repl_is_const_safe = arg_const_strs
-            .get(1)
-            .and_then(|o| o.as_deref())
-            .is_none_or(|r| {
-                let repl_bytes = charset::unescape_literal_bytes(r);
-                MapleCharSet128::from_bytes(&repl_bytes)
-                    .difference(cs)
-                    .is_empty()
-            });
+        let prev_stripped = fb
+            .var_stripped_chars
+            .get(&input_var)
+            .copied()
+            .unwrap_or(MapleCharSet128::EMPTY);
+        let pre = fb
+            .var_pre_strip_var
+            .get(&input_var)
+            .copied()
+            .unwrap_or(input_var);
+        let repl_opt = arg_const_strs.get(1).and_then(|o| o.as_deref());
+        let repl_is_const_safe = repl_opt.is_some_and(|r| {
+            let repl_bytes = charset::unescape_literal_bytes(r);
+            MapleCharSet128::from_bytes(&repl_bytes)
+                .difference(cs)
+                .is_empty()
+        });
+        let eff_repl_cs = repl_opt.map(effective_replacement_charset);
+        let reintroduces_prior =
+            eff_repl_cs.is_some_and(|rcs| !prev_stripped.intersect(rcs).is_empty());
         // For callback replacements like `.replace(/[&<>"']/g, m => entityMap[m])`:
         // if the stripped set removes `<`, `>`, `"`, `'` (HTML escape), clear `HAZ_XSS`!
         let removed = cs.complement();
         let is_html_entity_regex = removed.contains_byte(b'<') && removed.contains_byte(b'>');
+        if repl_opt.is_none() && !is_html_entity_regex && !prev_stripped.is_empty() {
+            return Some(emit_rebased_charset_strip(
+                fb,
+                pre,
+                MapleCharSet128::EMPTY,
+                arg_vars.get(1).copied(),
+                span,
+            ));
+        }
+        if reintroduces_prior {
+            let rcs = eff_repl_cs.unwrap_or(MapleCharSet128::EMPTY);
+            let added = if repl_is_const_safe {
+                cs.complement()
+            } else {
+                MapleCharSet128::EMPTY
+            };
+            let remaining = prev_stripped.difference(rcs).union(added);
+            return Some(emit_rebased_charset_strip(fb, pre, remaining, None, span));
+        }
         if repl_is_const_safe || is_html_entity_regex {
             let eff_cs = if is_html_entity_regex && !repl_is_const_safe {
                 MapleCharSet128::after_html_escape()
@@ -18980,13 +19228,9 @@ fn try_lower_charset_strip_call(
                 span,
             );
             fb.emit_copy_metadata(narrowed, input_var);
-            let prev_stripped = fb
-                .var_stripped_chars
-                .get(&input_var)
-                .copied()
-                .unwrap_or(MapleCharSet128::EMPTY);
             let cum_stripped = prev_stripped.union(eff_cs.complement());
             fb.var_stripped_chars.insert(narrowed, cum_stripped);
+            fb.var_pre_strip_var.insert(narrowed, pre);
             let mut clear_mask = charset::hazards_cleared_by_charset(cum_stripped.complement());
             if is_html_entity_regex {
                 clear_mask |= HAZ_XSS;
@@ -19065,6 +19309,17 @@ fn try_lower_charset_strip_call(
         && callee_lower.trim_start_matches('\\') == "preg_replace"
         && arg_vars.len() >= 3
     {
+        let input_var = arg_vars[2];
+        let prev_stripped = fb
+            .var_stripped_chars
+            .get(&input_var)
+            .copied()
+            .unwrap_or(MapleCharSet128::EMPTY);
+        let pre = fb
+            .var_pre_strip_var
+            .get(&input_var)
+            .copied()
+            .unwrap_or(input_var);
         let unbounded_limit = arg_vars.len() == 3
             || (arg_vars.len() >= 4 && fb.var_const_int.get(&arg_vars[3]) == Some(&-1));
         if unbounded_limit
@@ -19074,11 +19329,13 @@ fn try_lower_charset_strip_call(
             && let Some(cs) = charset::charset_for_regex_strip_for_lang(pat, fb.language, false)
         {
             let repl_bytes = charset::unescape_literal_bytes(repl);
-            if MapleCharSet128::from_bytes(&repl_bytes)
-                .difference(cs)
-                .is_empty()
-            {
-                let input_var = arg_vars[2];
+            let repl_cs = MapleCharSet128::from_bytes(&repl_bytes);
+            if repl_cs.difference(cs).is_empty() {
+                let eff_repl_cs = effective_replacement_charset(repl);
+                if !prev_stripped.intersect(eff_repl_cs).is_empty() {
+                    let remaining = prev_stripped.difference(eff_repl_cs).union(cs.complement());
+                    return Some(emit_rebased_charset_strip(fb, pre, remaining, None, span));
+                }
                 let mask_idx = fb.intern_charset_mask(cs);
                 let narrowed = fb.alloc_tmp();
                 fb.emit(
@@ -19093,13 +19350,9 @@ fn try_lower_charset_strip_call(
                     span,
                 );
                 fb.emit_copy_metadata(narrowed, input_var);
-                let prev_stripped = fb
-                    .var_stripped_chars
-                    .get(&input_var)
-                    .copied()
-                    .unwrap_or(MapleCharSet128::EMPTY);
                 let cum_stripped = prev_stripped.union(cs.complement());
                 fb.var_stripped_chars.insert(narrowed, cum_stripped);
+                fb.var_pre_strip_var.insert(narrowed, pre);
                 let clear_mask = charset::hazards_cleared_by_charset(cum_stripped.complement());
                 if clear_mask != 0 {
                     let dst = fb.alloc_tmp();
@@ -19122,135 +19375,202 @@ fn try_lower_charset_strip_call(
                 return Some(narrowed);
             }
         }
+        // If input had prior stripped chars and `preg_replace` uses dynamic/backref/re-introducing
+        // replacement, re-base from `pre` so prior clears cannot leak!
+        if !prev_stripped.is_empty() {
+            if let Some(repl) = arg_const_strs[1].as_deref()
+                && !php_preg_replacement_has_backref(repl)
+            {
+                let eff_repl_cs = effective_replacement_charset(repl);
+                if !prev_stripped.intersect(eff_repl_cs).is_empty() {
+                    let remaining = prev_stripped.difference(eff_repl_cs);
+                    return Some(emit_rebased_charset_strip(fb, pre, remaining, None, span));
+                }
+            } else {
+                return Some(emit_rebased_charset_strip(
+                    fb,
+                    pre,
+                    MapleCharSet128::EMPTY,
+                    Some(arg_vars[1]),
+                    span,
+                ));
+            }
+        }
         return None;
     }
 
-    let (input_var, pat, repl, is_regex) = if callee_lower == "re.sub" && arg_vars.len() >= 3 {
-        (
-            arg_vars[2],
-            arg_const_strs[0].as_deref()?,
-            arg_const_strs[1].as_deref()?,
-            true,
-        )
-    } else if method_lower == "str_replace" && arg_vars.len() >= 3 {
-        (
-            arg_vars[2],
-            arg_const_strs[0].as_deref()?,
-            arg_const_strs[1].as_deref()?,
-            false,
-        )
-    } else if matches!(callee_lower, "strings.replaceall" | "strings.replace")
-        && arg_vars.len() >= 3
-    {
-        (
-            arg_vars[0],
-            arg_const_strs[1].as_deref()?,
-            arg_const_strs[2].as_deref()?,
-            false,
-        )
-    } else if matches!(method_lower, "replaceall" | "gsub") && arg_vars.len() >= 2 {
-        (
-            recv_var?,
-            arg_const_strs[0].as_deref()?,
-            arg_const_strs[1].as_deref()?,
-            true,
-        )
-    } else if method_lower == "replace" && arg_vars.len() >= 2 {
-        (
-            recv_var?,
-            arg_const_strs[0].as_deref()?,
-            arg_const_strs[1].as_deref()?,
-            false,
-        )
-    } else {
+    let (input_var, pat_opt, repl_opt, repl_var_opt, is_regex) =
+        if callee_lower == "re.sub" && arg_vars.len() >= 3 {
+            (
+                arg_vars[2],
+                arg_const_strs[0].as_deref(),
+                arg_const_strs[1].as_deref(),
+                Some(arg_vars[1]),
+                true,
+            )
+        } else if method_lower == "str_replace" && arg_vars.len() >= 3 {
+            (
+                arg_vars[2],
+                arg_const_strs[0].as_deref(),
+                arg_const_strs[1].as_deref(),
+                Some(arg_vars[1]),
+                false,
+            )
+        } else if matches!(callee_lower, "strings.replaceall" | "strings.replace")
+            && arg_vars.len() >= 3
+        {
+            (
+                arg_vars[0],
+                arg_const_strs[1].as_deref(),
+                arg_const_strs[2].as_deref(),
+                Some(arg_vars[2]),
+                false,
+            )
+        } else if matches!(method_lower, "replaceall" | "gsub") && arg_vars.len() >= 2 {
+            (
+                recv_var?,
+                arg_const_strs[0].as_deref(),
+                arg_const_strs[1].as_deref(),
+                Some(arg_vars[1]),
+                true,
+            )
+        } else if method_lower == "replace" && arg_vars.len() >= 2 {
+            (
+                recv_var?,
+                arg_const_strs[0].as_deref(),
+                arg_const_strs[1].as_deref(),
+                Some(arg_vars[1]),
+                false,
+            )
+        } else {
+            return None;
+        };
+
+    let prev_stripped = fb
+        .var_stripped_chars
+        .get(&input_var)
+        .copied()
+        .unwrap_or(MapleCharSet128::EMPTY);
+    let pre = fb
+        .var_pre_strip_var
+        .get(&input_var)
+        .copied()
+        .unwrap_or(input_var);
+
+    // Dynamic / non-literal replacement on a previously stripped variable: conservatively
+    // re-base from `pre` (with `remaining_stripped = EMPTY` and merging `repl_var`) so prior
+    // `OP_SANITIZE` clears and `var_stripped_chars` are NEVER carried over!
+    let Some(repl) = repl_opt else {
+        if !prev_stripped.is_empty() {
+            return Some(emit_rebased_charset_strip(
+                fb,
+                pre,
+                MapleCharSet128::EMPTY,
+                repl_var_opt,
+                span,
+            ));
+        }
         return None;
     };
+
+    let repl_bytes = charset::unescape_literal_bytes(repl);
+    let repl_cs = MapleCharSet128::from_bytes(&repl_bytes);
+    let eff_repl_cs = effective_replacement_charset(repl);
 
     // 2. Concrete delimiter-doubling & backslash-quote escaping:
     //    `replace("'", "''")`, `replace('"', '""')`, `replace('`', '``')`, `replace("]", "]]")`,
     //    `replace("'", "\\'")`, `replace('"', '\\"')`, `replace('`', '\\`')`.
-    let pat_bytes = pat.as_bytes();
-    let repl_bytes_esc = charset::unescape_literal_bytes(repl);
-    let is_concrete_delim_escape = pat_bytes.len() == 1
-        && matches!(pat_bytes[0], b'\'' | b'"' | b'`' | b']')
-        && (repl_bytes_esc == [pat_bytes[0], pat_bytes[0]]
-            || (matches!(pat_bytes[0], b'\'' | b'"' | b'`')
-                && repl_bytes_esc == [b'\\', pat_bytes[0]]));
-    if is_concrete_delim_escape {
-        let escaped_byte = pat_bytes[0];
-        let cs = MapleCharSet128::ALL.difference(MapleCharSet128::EMPTY.with_byte(escaped_byte));
-        let mask_idx = fb.intern_charset_mask(cs);
-        let narrowed = fb.alloc_tmp();
-        fb.emit(
-            MapleInst {
-                op: OP_CHARSET_INTERSECT,
-                aux: 0,
-                dst: narrowed,
-                src1: input_var,
-                src2: 0,
-                imm: mask_idx,
-            },
-            span,
-        );
-        fb.emit_copy_metadata(narrowed, input_var);
-        let prev_stripped = fb
-            .var_stripped_chars
-            .get(&input_var)
-            .copied()
-            .unwrap_or(MapleCharSet128::EMPTY);
-        fb.var_stripped_chars
-            .insert(narrowed, prev_stripped.with_byte(escaped_byte));
-        fb.var_escaped_delim
-            .insert(narrowed, EscapedDelim::Byte(escaped_byte));
-        return Some(narrowed);
+    if let Some(pat) = pat_opt {
+        let pat_bytes = pat.as_bytes();
+        let is_concrete_delim_escape = pat_bytes.len() == 1
+            && matches!(pat_bytes[0], b'\'' | b'"' | b'`' | b']')
+            && (repl_bytes == [pat_bytes[0], pat_bytes[0]]
+                || (matches!(pat_bytes[0], b'\'' | b'"' | b'`')
+                    && repl_bytes == [b'\\', pat_bytes[0]]));
+        if is_concrete_delim_escape {
+            let escaped_byte = pat_bytes[0];
+            let cs =
+                MapleCharSet128::ALL.difference(MapleCharSet128::EMPTY.with_byte(escaped_byte));
+            let mask_idx = fb.intern_charset_mask(cs);
+            let narrowed = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_CHARSET_INTERSECT,
+                    aux: 0,
+                    dst: narrowed,
+                    src1: input_var,
+                    src2: 0,
+                    imm: mask_idx,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(narrowed, input_var);
+            fb.var_stripped_chars
+                .insert(narrowed, prev_stripped.with_byte(escaped_byte));
+            fb.var_pre_strip_var.insert(narrowed, pre);
+            fb.var_escaped_delim
+                .insert(narrowed, EscapedDelim::Byte(escaped_byte));
+            return Some(narrowed);
+        }
+
+        // 3. Chained HTML entity escape step: `.replace("&", "&amp;")` preserves prior stripped set
+        if !is_regex && pat == "&" && repl == "&amp;" {
+            let dst = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst,
+                    src1: input_var,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(dst, input_var);
+            fb.var_stripped_chars
+                .insert(dst, prev_stripped.with_byte(b'&'));
+            fb.var_pre_strip_var.insert(dst, pre);
+            return Some(dst);
+        }
     }
 
-    // 3. Chained HTML entity escape step: `.replace("&", "&amp;")` preserves prior stripped set
-    if !is_regex && pat == "&" && repl == "&amp;" {
-        let dst = fb.alloc_tmp();
-        fb.emit(
-            MapleInst {
-                op: OP_COPY,
-                aux: 0,
-                dst,
-                src1: input_var,
-                src2: 0,
-                imm: 0,
-            },
-            span,
-        );
-        fb.emit_copy_metadata(dst, input_var);
-        let prev_stripped = fb
-            .var_stripped_chars
-            .get(&input_var)
-            .copied()
-            .unwrap_or(MapleCharSet128::EMPTY);
-        fb.var_stripped_chars
-            .insert(dst, prev_stripped.with_byte(b'&'));
-        return Some(dst);
-    }
-
-    let cs = if is_regex {
-        let req_global = matches!(fb.language, "javascript" | "typescript" | "ruby")
-            && matches!(method_lower, "replace" | "sub");
-        charset::charset_for_regex_strip_for_lang(pat, fb.language, req_global).or_else(|| {
-            (!req_global)
-                .then(|| charset::charset_for_removed_substring(pat))
-                .flatten()
-        })?
-    } else {
-        charset::charset_for_removed_substring(pat)?
+    // 4. General single-byte / char-class regex stripping + exact algebraic re-basing on
+    //    any replacement that re-introduces previously stripped bytes (even for arbitrary/dynamic `pat`)!
+    let cs_now_opt = pat_opt.and_then(|pat| {
+        if is_regex {
+            let req_global = matches!(fb.language, "javascript" | "typescript" | "ruby")
+                && matches!(method_lower, "replace" | "sub");
+            charset::charset_for_regex_strip_for_lang(pat, fb.language, req_global).or_else(|| {
+                (!req_global)
+                    .then(|| charset::charset_for_removed_substring(pat))
+                    .flatten()
+            })
+        } else {
+            charset::charset_for_removed_substring(pat)
+        }
+    });
+    let removed_now = match cs_now_opt {
+        Some(cs) if repl_cs.difference(cs).is_empty() => cs.complement(),
+        _ => MapleCharSet128::EMPTY,
     };
 
-    // Soundness check: replacement string must not reintroduce any removed byte!
-    let repl_bytes = charset::unescape_literal_bytes(repl);
-    if !MapleCharSet128::from_bytes(&repl_bytes)
-        .difference(cs)
-        .is_empty()
-    {
+    if !prev_stripped.intersect(eff_repl_cs).is_empty() {
+        let remaining_stripped = prev_stripped.difference(eff_repl_cs).union(removed_now);
+        return Some(emit_rebased_charset_strip(
+            fb,
+            pre,
+            remaining_stripped,
+            None,
+            span,
+        ));
+    }
+
+    if removed_now.is_empty() {
         return None;
     }
 
+    let cs = removed_now.complement();
     let mask_idx = fb.intern_charset_mask(cs);
     let narrowed = fb.alloc_tmp();
     fb.emit(
@@ -19266,14 +19586,11 @@ fn try_lower_charset_strip_call(
     );
     fb.emit_copy_metadata(narrowed, input_var);
 
-    // Track cumulative stripped bytes across chained `.replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")`!
-    let prev_stripped = fb
-        .var_stripped_chars
-        .get(&input_var)
-        .copied()
-        .unwrap_or(MapleCharSet128::EMPTY);
-    let cum_stripped = prev_stripped.union(cs.complement());
+    // Track cumulative stripped bytes across chained `.replace("\r", "").replace("\n", "")` and
+    // `.replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")`!
+    let cum_stripped = prev_stripped.union(removed_now);
     fb.var_stripped_chars.insert(narrowed, cum_stripped);
+    fb.var_pre_strip_var.insert(narrowed, pre);
 
     let mut clear_mask = charset::hazards_cleared_by_charset(cum_stripped.complement());
     if cum_stripped.contains_byte(b'<')
@@ -20363,6 +20680,187 @@ fn extract_literal_allowlist_strings(node: NodeRef<'_, '_>) -> Option<Vec<String
     (!lits.is_empty()).then_some(lits)
 }
 
+/// Returns `true` if `bytes` represents a non-root path containing at least one concrete
+/// directory/file segment after stripping an optional Windows drive prefix (`[A-Za-z]:`).
+///
+/// Rejects `"/"`, `"\\"`, `"///"`, `"C:\\"`, `"C:/"`, `"."`, `"./"`, `".."`, `"../"`, and
+/// any path containing a `".."` segment.
+fn is_non_root_path_bytes(bytes: &[u8]) -> bool {
+    let rest = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &bytes[2..]
+    } else {
+        bytes
+    };
+    let mut has_concrete_seg = false;
+    for seg in rest.split(|&b| b == b'/' || b == b'\\') {
+        let trimmed = seg.trim_ascii();
+        if trimmed == b".." {
+            return false;
+        }
+        if !trimmed.is_empty() && trimmed != b"." {
+            has_concrete_seg = true;
+        }
+    }
+    has_concrete_seg
+}
+
+/// Returns `true` if `s` is a non-root path string ending with a strict directory separator
+/// (`/` or `\`), e.g. `"/var/app/uploads/"` or `"C:\\uploads\\"` — rejecting `"/"`, `"\\"`,
+/// `"C:\\"`, `"C:/"`, `"./"`, and `"../"`!
+fn is_non_root_dir_with_trailing_sep(s: &str) -> bool {
+    let unesc = charset::unescape_literal_bytes(s);
+    unesc.len() >= 2
+        && unesc.last().is_some_and(|&b| b == b'/' || b == b'\\')
+        && is_non_root_path_bytes(&unesc[..unesc.len() - 1])
+}
+
+/// Returns `true` if `expr_txt` is a clean (untainted, non-parameter) constant non-root base
+/// path expression suitable as the base argument of `Path.is_relative_to(base)` or
+/// `canonicalized.starts_with(base + sep)`.
+fn is_clean_base_path_expr(fb: &FnBuilder<'_>, expr_txt: &str) -> bool {
+    let t = expr_txt.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if is_quoted_string_literal_text(t) {
+        let u = unquote_string(t);
+        let unesc = charset::unescape_literal_bytes(&u);
+        return is_non_root_path_bytes(&unesc);
+    }
+    if is_simple_ident(t.trim_start_matches('$')) {
+        let norm = normalize_var_name(fb.language, t);
+        if let Some(&bv) = fb.var_ids.get(&norm) {
+            let tainted = fb.var_source_mask.get(&bv).copied().unwrap_or(0) != 0
+                || fb.var_param_origin.contains_key(&bv);
+            if tainted {
+                return false;
+            }
+            return fb
+                .var_const_str
+                .get(&bv)
+                .is_some_and(|cs| is_non_root_path_bytes(&charset::unescape_literal_bytes(cs)));
+        }
+        return fb
+            .file_ctx
+            .module_const_strs
+            .get(t.trim_start_matches('$'))
+            .is_some_and(|cs| is_non_root_path_bytes(&charset::unescape_literal_bytes(cs)));
+    }
+    if let Some((recv, member)) = t.rsplit_once('.') {
+        let m = member.trim().trim_end_matches("()").to_ascii_lowercase();
+        if matches!(
+            m.as_str(),
+            "canonicalpath"
+                | "getcanonicalpath"
+                | "absolutepath"
+                | "getabsolutepath"
+                | "path"
+                | "resolve"
+        ) {
+            return is_clean_base_path_expr(fb, recv);
+        }
+    }
+    if let Some(open) = t.find('(')
+        && t.ends_with(')')
+    {
+        let callee = t[..open].trim().to_ascii_lowercase();
+        let inner = t[open + 1..t.len() - 1].trim();
+        if matches!(
+            callee.as_str(),
+            "str"
+                | "path"
+                | "pathlib.path"
+                | "os.path.realpath"
+                | "os.path.abspath"
+                | "realpath"
+                | "path.resolve"
+                | "filepath.clean"
+                | "filepath.abs"
+                | "file"
+                | "new file"
+                | "paths.get"
+                | "path.of"
+        ) {
+            return is_clean_base_path_expr(fb, inner);
+        }
+    }
+    false
+}
+
+/// Returns `true` if `expr_txt` is a clean constant/trusted non-root base path that strictly ends
+/// with a directory separator (`/` or `\` or stdlib separator constant like `File.separator`,
+/// `os.sep`, `path.sep`, `DIRECTORY_SEPARATOR`, `os.PathSeparator`), preventing both
+/// `/var/app/uploads_secret` sibling-directory and `"/"` root-directory prefix bypasses!
+fn is_clean_base_path_with_trailing_sep(fb: &FnBuilder<'_>, expr_txt: &str) -> bool {
+    let t = expr_txt.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if is_quoted_string_literal_text(t) {
+        return is_non_root_dir_with_trailing_sep(&unquote_string(t));
+    }
+    if is_simple_ident(t.trim_start_matches('$')) {
+        let norm = normalize_var_name(fb.language, t);
+        if let Some(&bv) = fb.var_ids.get(&norm) {
+            let tainted = fb.var_source_mask.get(&bv).copied().unwrap_or(0) != 0
+                || fb.var_param_origin.contains_key(&bv);
+            if tainted {
+                return false;
+            }
+            return fb
+                .var_const_str
+                .get(&bv)
+                .is_some_and(|cs| is_non_root_dir_with_trailing_sep(cs));
+        }
+        return fb
+            .file_ctx
+            .module_const_strs
+            .get(t.trim_start_matches('$'))
+            .is_some_and(|cs| is_non_root_dir_with_trailing_sep(cs));
+    }
+    for sep_op in [" + ", "+", " . "] {
+        if let Some((lhs, rhs)) = t.rsplit_once(sep_op) {
+            let rhs_t = rhs.trim();
+            let rhs_low = rhs_t.to_ascii_lowercase();
+            let is_dir_sep = (is_quoted_string_literal_text(rhs_t) && {
+                let u = unquote_string(rhs_t);
+                let unesc = charset::unescape_literal_bytes(&u);
+                unesc.last().is_some_and(|&b| b == b'/' || b == b'\\')
+            }) || matches!(
+                rhs_low.as_str(),
+                "os.sep"
+                    | "path.sep"
+                    | "file.separator"
+                    | "file.separatorchar"
+                    | "directory_separator"
+                    | "path.directoryseparatorchar"
+                    | "string(os.pathseparator)"
+                    | "string(filepath.separator)"
+            );
+            if is_dir_sep && is_clean_base_path_expr(fb, lhs) {
+                return true;
+            }
+        }
+    }
+    if (t.starts_with("f\"") || t.starts_with("f'") || t.starts_with('`') || t.starts_with('"'))
+        && (t.ends_with("/\"") || t.ends_with("/'") || t.ends_with("/`"))
+    {
+        let inner = t
+            .trim_start_matches(['f', '"', '\'', '`'])
+            .trim_end_matches(['"', '\'', '`'])
+            .trim_end_matches('/');
+        if let Some(var_inner) = inner
+            .strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+            .or_else(|| inner.strip_prefix("${").and_then(|s| s.strip_suffix('}')))
+            .or_else(|| inner.strip_prefix("\\(").and_then(|s| s.strip_suffix(')')))
+        {
+            return is_clean_base_path_expr(fb, var_inner);
+        }
+    }
+    false
+}
+
 /// Finds a cryptographic hash / MAC call inside an argument to a constant-time equality check
 /// (`hash_equals(wp_hash($x), $sig)`, `hmac.compare_digest(hmac.new(k, x, ...).digest(), sig)`).
 fn find_mac_hash_call<'t, 'g>(node: NodeRef<'t, 'g>) -> Option<CallParts<'t, 'g>> {
@@ -21017,15 +21515,11 @@ fn extract_guard_sanitizers_rec(
                 });
                 return;
             }
-            // Conservative: if regex pattern was a literal/const wildcard like `.*` or `/^.*$/`
-            // that failed `compile_anchored_regex_charset`, do NOT fall through and falsely clear taint!
-            if saw_const_regex_pattern
-                || args
-                    .first()
-                    .is_some_and(|a| is_quoted_string_literal_text(node_text(*a).trim()))
-            {
-                return;
-            }
+            // Conservative: if a regex guard call failed `compile_anchored_regex_charset_for_lang`
+            // (wildcard `.*`, unanchored, `/m`/`/x`/top-level `|`, or dynamic pattern), NEVER fall
+            // through to speculatively clear taint!
+            let _ = saw_const_regex_pattern;
+            return;
         }
 
         // 1a-mac. Constant-time cryptographic MAC verification guard:
@@ -21312,19 +21806,80 @@ fn extract_guard_sanitizers_rec(
             return;
         }
 
-        // 1d. Built-in character-predicate guards (`x.isalnum()`, `x.isalpha()`, `x.isdigit()`, `x.isnumeric()`)
+        // 1d-path. Sound canonicalized path-containment prefix guards:
+        //          - `Path.is_relative_to(base)`: requires canonicalized candidate + clean constant base.
+        //          - `cand.startswith(base_sep)` / `cand.starts_with(base_sep)` / `cand.startsWith(base_sep)` /
+        //            `str_starts_with(cand, base_sep)` / `strings.HasPrefix(cand, base_sep)`:
+        //            requires canonicalized candidate + clean constant base WITH strict trailing directory
+        //            separator (`/` / `\` / `File.separator` / `os.sep` / `path.sep` / `DIRECTORY_SEPARATOR`),
+        //            OR Java `java.nio.file.Path.startsWith(Path)` (component-wise).
+        //          Unverified prefix checks NEVER fall through to clear hazards!
+        if matches!(
+            method_lower.as_str(),
+            "is_relative_to" | "startswith" | "starts_with" | "str_starts_with" | "hasprefix"
+        ) {
+            let is_rel_to = method_lower == "is_relative_to";
+            let (cand_opt, base_txt_opt) =
+                if matches!(method_lower.as_str(), "str_starts_with" | "hasprefix")
+                    && args.len() >= 2
+                {
+                    (
+                        resolve_guarded_target(fb, args[0]),
+                        Some(node_text(args[1]).trim()),
+                    )
+                } else if args.len() == 1 {
+                    let cand = parts
+                        .receiver_node
+                        .and_then(|rn| resolve_guarded_target(fb, rn))
+                        .or_else(|| {
+                            recv_opt.as_deref().and_then(|r| {
+                                is_simple_ident(r.trim_start_matches('$')).then(|| {
+                                    let v = fb.get_or_alloc_var(r);
+                                    (v, fb.root_parent_var(v), fb.url_derived_vars.contains(&v))
+                                })
+                            })
+                        });
+                    (cand, Some(node_text(args[0]).trim()))
+                } else {
+                    (None, None)
+                };
+            if let (Some((v, pvar, is_url)), Some(base_txt)) = (cand_opt, base_txt_opt) {
+                let is_canonicalized = fb.canonicalized_path_vars.contains(&v)
+                    || pvar.is_some_and(|p| fb.canonicalized_path_vars.contains(&p));
+                let is_java_nio_path_starts_with = fb.language == "java"
+                    && method_lower == "startswith"
+                    && recv_opt.as_deref().is_some_and(|r| {
+                        let rl = r.to_ascii_lowercase();
+                        !rl.contains(".getpath")
+                            && !rl.contains(".tostring")
+                            && fb
+                                .lookup_var_type(Some(r))
+                                .is_some_and(|ty| ty.eq_ignore_ascii_case("Path"))
+                    })
+                    && is_clean_base_path_expr(fb, base_txt);
+                let base_ok = if is_rel_to || is_java_nio_path_starts_with {
+                    is_clean_base_path_expr(fb, base_txt)
+                } else {
+                    is_clean_base_path_with_trailing_sep(fb, base_txt)
+                };
+                if is_canonicalized && !is_url && !fb.url_derived_vars.contains(&v) && base_ok {
+                    guards.push(GuardSpec {
+                        var_id: v,
+                        parent_var: pvar,
+                        clear_mask: HAZ_PATH,
+                        charset_mask: None,
+                        clear_typestate: 0,
+                        on_true: !negated,
+                    });
+                }
+            }
+            return;
+        }
+
+        // 1d. Built-in exact stdlib character-class predicate guards (`x.isalnum()`, `x.isalpha()`,
+        //     `x.isdigit()`, `x.isnumeric()`, `x.isdecimal()`, `c.is_ascii_alphanumeric()`, etc.)
         if let Some(cs) = charset::charset_for_builtin_sanitizer(&callee_lower)
-            && matches!(
-                method_lower.as_str(),
-                "isalnum"
-                    | "isalpha"
-                    | "isdigit"
-                    | "isnumeric"
-                    | "isdecimal"
-                    | "is_alphanumeric"
-                    | "is_numeric"
-                    | "is_ascii_alphanumeric"
-            )
+            && catalog::classify_guard_predicate(&callee_raw, &method).is_some()
         {
             let target_info = parts
                 .receiver_node
@@ -21336,6 +21891,11 @@ fn extract_guard_sanitizers_rec(
                             (v, fb.root_parent_var(v), fb.url_derived_vars.contains(&v))
                         })
                     })
+                })
+                .or_else(|| {
+                    (args.len() == 1)
+                        .then(|| resolve_guarded_target(fb, args[0]))
+                        .flatten()
                 });
             if let Some((v, pvar, _)) = target_info {
                 guards.push(GuardSpec {
@@ -21350,27 +21910,12 @@ fn extract_guard_sanitizers_rec(
             }
         }
 
-        // 1e. General catalog guard predicates (`isValid(x)`, `p.startswith(base)`, `is_relative_to(base)`, etc.)
-        //     Do NOT speculatively trust a `validate*`/`isValid*`/`sanitize*` helper defined in the current
-        //     file unless it was verified as a real validator (e.g. `c_char_validators` above)!
-        let is_named_validator = method_lower.starts_with("is_safe")
-            || method_lower.starts_with("issafe")
-            || method_lower.starts_with("verify_")
-            || method_lower.starts_with("validate")
-            || method_lower.starts_with("is_valid")
-            || method_lower.starts_with("isvalid")
-            || method_lower.starts_with("sanitize");
-        let is_local_unverified_validator =
-            is_named_validator && fb.file_ctx.defined_fns.contains(&method);
-        if !is_local_unverified_validator
-            && let Some(clear_mask) = catalog::classify_guard_predicate(&callee_raw, &method)
-        {
+        // 1e. Exact catalog stdlib character-class guard predicates (never blind names or unverified methods)
+        if let Some(clear_mask) = catalog::classify_guard_predicate(&callee_raw, &method) {
             let mut targets: Vec<(u16, Option<u16>, bool)> = Vec::new();
-            let mut has_url_arg = false;
             if let Some(rn) = parts.receiver_node
                 && let Some(t) = resolve_guarded_target(fb, rn)
             {
-                has_url_arg |= t.2;
                 targets.push(t);
             } else if let Some(ref recv) = recv_opt
                 && is_simple_ident(recv.trim_start_matches('$'))
@@ -21378,52 +21923,21 @@ fn extract_guard_sanitizers_rec(
             {
                 let v = fb.get_or_alloc_var(recv);
                 let is_url = fb.url_derived_vars.contains(&v);
-                has_url_arg |= is_url;
                 targets.push((v, fb.root_parent_var(v), is_url));
             }
             for &arg in &args {
-                if let Some(t) = resolve_guarded_target(fb, arg) {
-                    has_url_arg |= t.2;
-                    if !targets.iter().any(|(vid, _, _)| *vid == t.0) {
-                        targets.push(t);
-                    }
+                if let Some(t) = resolve_guarded_target(fb, arg)
+                    && !targets.iter().any(|(vid, _, _)| *vid == t.0)
+                {
+                    targets.push(t);
                 }
             }
-            let guard_cs = is_named_validator
-                .then(|| mnet_guard_mask_and_charset(&callee_lower, has_url_arg).1);
-            for (v, pvar, is_url) in targets {
-                // SOUNDNESS (Challenger 4.4): on URL host checks, NEVER clear SSRF/Redirect on:
-                // - `endsWith("example.com")` without leading `.` (bypassable by `evil-example.com`!)
-                // - `startsWith(...)` / `contains(...)` on derived hostname (bypassable by `example.com.evil.com`!)
-                if is_url {
-                    if matches!(
-                        method_lower.as_str(),
-                        "endswith" | "ends_with" | "hassuffix"
-                    ) && !args.first().is_some_and(|a| {
-                        let t = node_text(*a).trim();
-                        if !is_quoted_string_literal_text(t) {
-                            return false;
-                        }
-                        let u = unquote_string(t);
-                        u.starts_with('.') && u.len() >= 2
-                    }) {
-                        continue;
-                    }
-                    if matches!(
-                        method_lower.as_str(),
-                        "startswith" | "starts_with" | "hasprefix" | "contains" | "includes"
-                    ) {
-                        continue;
-                    }
-                }
-                let mut mask = clear_mask;
-                if is_url {
-                    mask |= HAZ_SSRF | HAZ_REDIRECT;
-                }
+            let guard_cs = charset::charset_for_builtin_sanitizer(&callee_lower);
+            for (v, pvar, _) in targets {
                 guards.push(GuardSpec {
                     var_id: v,
                     parent_var: pvar,
-                    clear_mask: mask,
+                    clear_mask,
                     charset_mask: guard_cs,
                     clear_typestate: 0,
                     on_true: !negated,
@@ -21435,8 +21949,8 @@ fn extract_guard_sanitizers_rec(
         // 1f. MNET0002 unseen boolean guard predicates (`is_allowed_origin(target)`,
         //     `host_in_allowlist(host)`, `validator.is_allowed_redirect(target)`, etc.)
         //     Skip if the callee is defined locally in the current file (unverified local helper)
-        //     or is a generic substring/prefix/suffix string method (NEVER promote `endsWith("example.com")`
-        //     or `contains(...)` into a speculative SSRF/path guard!).
+        //     or is a generic substring/prefix/suffix/charset-bypass string method (NEVER promote
+        //     `endsWith("example.com")`, `contains(...)`, `isascii()`, or `equals(...)`!).
         if fb.file_ctx.defined_fns.contains(&method)
             || matches!(
                 method_lower.as_str(),
@@ -21453,6 +21967,9 @@ fn extract_guard_sanitizers_rec(
                     | "substr"
                     | "substring"
                     | "slice"
+                    | "isascii"
+                    | "equals"
+                    | "equalsignorecase"
             )
         {
             return;
@@ -24728,6 +25245,10 @@ fn lower_flat_expr(
             },
             span,
         );
+        if is_path_canon_prop && !matches!(fl.as_str(), "absolutefile" | "absolutepath") {
+            fb.canonicalized_path_vars.insert(dst);
+            fb.path_vars.insert(dst);
+        }
         if is_c_or_cpp(fb.language) {
             fb.loaded_field_vars.insert(dst);
         }
@@ -25854,26 +26375,43 @@ fn extract_flat_guard_sanitizers_rec(
                 });
                 return;
             }
+            // Unverified/wildcard regex match must NEVER fall through to speculative guards.
+            return;
         }
     }
 
-    // 3. Kotlin `path.startsWith(base)` and Swift `path.hasPrefix(base)` -> clears `HAZ_PATH`
+    // 3. Kotlin `path.startsWith(base)` and Swift `path.hasPrefix(base)`:
+    //    SOUNDNESS: clear `HAZ_PATH` ONLY when candidate is canonicalized AND base is clean
+    //    with a strict trailing directory separator (`/` / `\` / `File.separator`)!
     if let Some(p_pos) = slice
         .iter()
         .rposition(|n| matches!(node_text(*n).trim(), "startsWith" | "hasPrefix"))
         && p_pos >= 2
         && let Some(arg_paren) = slice.get(p_pos + 1)
         && arg_paren.kind() == "parenthesized"
-        && let Some((v, pvar, _, _)) = resolve_flat_guarded_target(fb, &slice[..p_pos - 1], lang)
     {
-        guards.push(GuardSpec {
-            var_id: v,
-            parent_var: pvar,
-            clear_mask: HAZ_PATH,
-            charset_mask: None,
-            clear_typestate: 0,
-            on_true: !negated,
-        });
+        if let Some((v, pvar, is_url, _)) =
+            resolve_flat_guarded_target(fb, &slice[..p_pos - 1], lang)
+        {
+            let arg_inner = flat_block_inner(*arg_paren, lang);
+            let base_txt: String = arg_inner.iter().map(|n| node_text(*n)).collect();
+            let is_canonicalized = fb.canonicalized_path_vars.contains(&v)
+                || pvar.is_some_and(|p| fb.canonicalized_path_vars.contains(&p));
+            if is_canonicalized
+                && !is_url
+                && !fb.url_derived_vars.contains(&v)
+                && is_clean_base_path_with_trailing_sep(fb, base_txt.trim())
+            {
+                guards.push(GuardSpec {
+                    var_id: v,
+                    parent_var: pvar,
+                    clear_mask: HAZ_PATH,
+                    charset_mask: None,
+                    clear_typestate: 0,
+                    on_true: !negated,
+                });
+            }
+        }
         return;
     }
 
@@ -26153,7 +26691,29 @@ fn extract_flat_guard_sanitizers_rec(
             .collect();
         let callee_raw = callee_raw.trim();
         let (recv_opt, method) = split_callee(callee_raw);
-        if !method.is_empty() {
+        let method_lower = method.to_ascii_lowercase();
+        if !method.is_empty()
+            && !fb.file_ctx.defined_fns.contains(&method)
+            && !matches!(
+                method_lower.as_str(),
+                "endswith"
+                    | "ends_with"
+                    | "hassuffix"
+                    | "startswith"
+                    | "starts_with"
+                    | "hasprefix"
+                    | "contains"
+                    | "includes"
+                    | "indexof"
+                    | "find"
+                    | "substr"
+                    | "substring"
+                    | "slice"
+                    | "isascii"
+                    | "equals"
+                    | "equalsignorecase"
+            )
+        {
             let arg_inner = flat_block_inner(*arg_paren, lang);
             let mut targets: Vec<(u16, Option<u16>, bool)> = Vec::new();
             let mut has_url_arg = false;
@@ -26170,26 +26730,34 @@ fn extract_flat_guard_sanitizers_rec(
             if !targets.is_empty() {
                 let callee_lower = callee_raw.to_ascii_lowercase();
                 let recv_type_opt = fb.lookup_var_type(recv_opt.as_deref());
-                let matched_clear =
-                    catalog::classify_guard_predicate(callee_raw, &method).or_else(|| {
-                        let feat_input = mnet::CallFeatureInput {
-                            callee_name: &method,
-                            receiver_raw: recv_opt.as_deref().unwrap_or(""),
-                            receiver_type: recv_type_opt.as_deref().unwrap_or(""),
-                            arg_count,
-                            lang: fb.language,
-                            has_url_arg,
-                            is_in_condition: true,
-                            ..Default::default()
-                        };
-                        matches!(
-                            mnet::infer_unseen_api(&feat_input),
-                            Some(mnet::InferredApiRole::GuardPredicate)
-                        )
-                        .then(|| mnet_guard_mask_and_charset(&callee_lower, has_url_arg).0)
-                    });
-                if let Some(clear_mask) = matched_clear {
-                    let guard_cs = mnet_guard_mask_and_charset(&callee_lower, has_url_arg).1;
+                let matched_pair = if let Some(clear_mask) =
+                    catalog::classify_guard_predicate(callee_raw, &method)
+                {
+                    Some((
+                        clear_mask,
+                        charset::charset_for_builtin_sanitizer(&callee_lower),
+                    ))
+                } else {
+                    let feat_input = mnet::CallFeatureInput {
+                        callee_name: &method,
+                        receiver_raw: recv_opt.as_deref().unwrap_or(""),
+                        receiver_type: recv_type_opt.as_deref().unwrap_or(""),
+                        arg_count,
+                        lang: fb.language,
+                        has_url_arg,
+                        is_in_condition: true,
+                        ..Default::default()
+                    };
+                    matches!(
+                        mnet::infer_unseen_api(&feat_input),
+                        Some(mnet::InferredApiRole::GuardPredicate)
+                    )
+                    .then(|| {
+                        let (m, cs) = mnet_guard_mask_and_charset(&callee_lower, has_url_arg);
+                        (m, Some(cs))
+                    })
+                };
+                if let Some((clear_mask, guard_cs)) = matched_pair {
                     for (v, pvar, is_url) in targets {
                         let mut mask = clear_mask;
                         if is_url {
@@ -26199,7 +26767,7 @@ fn extract_flat_guard_sanitizers_rec(
                             var_id: v,
                             parent_var: pvar,
                             clear_mask: mask,
-                            charset_mask: Some(guard_cs),
+                            charset_mask: guard_cs,
                             clear_typestate: 0,
                             on_true: !negated,
                         });
@@ -27041,6 +27609,12 @@ fn lower_flat_call(
         fb.emit_copy_metadata(dst, rv);
         fb.record_derived_from(dst, rv);
         fb.path_vars.insert(dst);
+        if !matches!(
+            method_lower.as_str(),
+            "absolutefile" | "absolutepath" | "lastpathcomponent"
+        ) {
+            fb.canonicalized_path_vars.insert(dst);
+        }
         return dst;
     }
 
@@ -27310,7 +27884,7 @@ fn lower_flat_call(
             && fb.suppress_eager_path_ctor_sink
             && matches!(
                 callee_lower.as_str(),
-                "file" | "java.io.file" | "paths.get" | "path.of"
+                "file" | "java.io.file" | "paths.get" | "path.of" | "path" | "pathlib.path"
             );
 
         if suppress_path_ctor_sink {

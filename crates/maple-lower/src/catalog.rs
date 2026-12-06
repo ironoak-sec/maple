@@ -2115,34 +2115,6 @@ pub fn classify_sanitizer(
         return Some(HAZ_REDIRECT | HAZ_HEADER | HAZ_XSS);
     }
 
-    // 8. CRLF stripping via `.replace("\r", ...)` / `.replace("\n", ...)` / `strip_crlf`
-    if matches!(
-        method_lower.as_str(),
-        "strip_crlf" | "remove_crlf" | "sanitize_log" | "sanitizelog"
-    ) {
-        return Some(HAZ_HEADER | HAZ_LOGI);
-    }
-    if matches!(method_lower.as_str(), "replace" | "replaceall" | "gsub")
-        && arg_texts
-            .first()
-            .is_some_and(|a| a.contains("\\r") || a.contains("\\n") || a.contains("[\\r\\n]"))
-    {
-        return Some(HAZ_HEADER | HAZ_LOGI);
-    }
-
-    // 9. Explicit allowlist/validation sanitizers
-    if matches!(
-        method_lower.as_str(),
-        "allowlist"
-            | "whitelist"
-            | "validate_url"
-            | "validateurl"
-            | "validate_path"
-            | "validatepath"
-    ) {
-        return Some(HAZ_SSRF | HAZ_PATH | HAZ_REDIRECT);
-    }
-
     None
 }
 
@@ -2150,72 +2122,31 @@ pub fn classify_sanitizer(
 // Guard Predicates (`OP_GUARD_SANITIZE`)
 // -----------------------------------------------------------------------------
 
-/// Classifies a boolean validator call used in a branch condition (`if ...`),
-/// returning the hazard bits cleared on the validated branch.
-pub fn classify_guard_predicate(callee_raw: &str, method: &str) -> Option<u64> {
-    let raw_lower = callee_raw.to_ascii_lowercase();
+/// Classifies an exact stdlib character-class boolean predicate call used in a branch
+/// condition (`if ...`), returning `ALL_INJECTION_HAZ` on the validated branch.
+///
+/// Only stdlib predicates whose language specification mathematically proves an
+/// alphanumeric/alphabetic/digit/hex-digit charset belong here; regex, allowlist,
+/// path-prefix, and user-defined validators MUST be proven from their actual pattern,
+/// immutable collection, canonicalized base, or IR body.
+pub fn classify_guard_predicate(_callee_raw: &str, method: &str) -> Option<u64> {
     let method_lower = method.to_ascii_lowercase();
-
-    if method_lower.starts_with("isvalid")
-        || method_lower.starts_with("is_valid")
-        || method_lower == "valid?"
-        || method_lower == "is_valid?"
-        || method_lower.ends_with("_valid?")
-        || method_lower.starts_with("validate")
-        || method_lower.starts_with("is_safe")
-        || method_lower.starts_with("issafe")
-        || method_lower.starts_with("verify_")
-        || method_lower.starts_with("check_")
-    {
-        if method_lower.contains("url")
-            || method_lower.contains("host")
-            || method_lower.contains("redirect")
-        {
-            return Some(HAZ_SSRF | HAZ_REDIRECT);
-        }
-        if method_lower.contains("path") || method_lower.contains("file") {
-            return Some(HAZ_PATH);
-        }
-        return Some(ALL_INJECTION_HAZ);
-    }
 
     if matches!(
         method_lower.as_str(),
-        "matches"
-            | "fullmatch"
-            | "ismatch"
-            | "matchstring"
-            | "preg_match"
-            | "in_array"
-            | "isalnum"
+        "isalnum"
             | "isalpha"
             | "isdigit"
             | "isnumeric"
             | "isdecimal"
-            | "isascii"
             | "is_alphanumeric"
             | "is_numeric"
             | "is_ascii_alphanumeric"
-    ) || ((raw_lower.contains("regex")
-        || raw_lower.starts_with('/')
-        || raw_lower.starts_with("new regexp"))
-        && method_lower == "test")
-    {
+            | "is_ascii_alphabetic"
+            | "is_ascii_digit"
+            | "is_ascii_hexdigit"
+    ) {
         return Some(ALL_INJECTION_HAZ);
-    }
-
-    if matches!(
-        method_lower.as_str(),
-        "startswith" | "starts_with" | "hasprefix"
-    ) {
-        return Some(HAZ_PATH | HAZ_SSRF | HAZ_REDIRECT);
-    }
-
-    if matches!(
-        method_lower.as_str(),
-        "contains" | "includes" | "has" | "allowlist" | "whitelist" | "equals" | "equalsignorecase"
-    ) {
-        return Some(HAZ_SSRF | HAZ_PATH | HAZ_REDIRECT | HAZ_CMDI | HAZ_SQLI | HAZ_XSS);
     }
 
     None
@@ -2306,9 +2237,17 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
     if matches!(
         callee_lower,
         "os.path.join"
+            | "os.path.realpath"
+            | "os.path.abspath"
+            | "os.path.normpath"
             | "path.join"
             | "path.resolve"
+            | "path.normalize"
+            | "path.getfullpath"
+            | "fs.realpathsync"
             | "filepath.join"
+            | "filepath.abs"
+            | "filepath.evalsymlinks"
             | "path::new"
             | "std::path::path::new"
             | "pathbuf::from"
@@ -2833,9 +2772,13 @@ pub fn is_value_returning_sink(callee_lower: &str, method_lower: &str) -> bool {
 // Polyglot Taint Sinks & Precision Helpers
 // -----------------------------------------------------------------------------
 
-/// Returns true if a writer/stream receiver expression or type is an in-memory buffer
-/// (such as `StringWriter`, `ByteArrayOutputStream`, `StringBuilder`, `new PrintWriter(sw)`)
+/// Returns true if a writer/stream receiver expression or resolved type is a stdlib in-memory
+/// buffer (such as `StringWriter`, `ByteArrayOutputStream`, `StringBuilder`, `CharArrayWriter`,
+/// `StringIO`, `BytesIO`, `bytes.Buffer`, `strings.Builder`, or `new PrintWriter(new StringWriter())`)
 /// rather than an HTTP response output stream.
+///
+/// Never matches arbitrary variable-name prefixes like `sw`, `baos`, or `buf` — wrapper writers
+/// such as `new PrintWriter(x)` are tracked via real static/resolved types in `lower.rs`.
 pub fn is_in_memory_writer(callee_lower: &str) -> bool {
     let compact = callee_lower.replace(' ', "");
     compact.contains("stringwriter")
@@ -2845,11 +2788,8 @@ pub fn is_in_memory_writer(callee_lower: &str) -> bool {
         || compact.contains("stringio")
         || compact.contains("bytesio")
         || compact.contains("chararraywriter")
-        || compact.contains("printwriter(sw")
         || compact.contains("printwriter(newstringwriter")
-        || compact.contains("printwriter(baos")
         || compact.contains("printwriter(newbytearrayoutputstream")
-        || compact.contains("printwriter(buf")
         || compact.contains("bytes.buffer")
         || compact.contains("strings.builder")
 }
@@ -7339,21 +7279,44 @@ mod tests {
 
     #[test]
     fn in_memory_writer_and_process_builder_and_multi_arg_path_and_session_update() {
-        // PrintWriter(StringWriter) is NOT XSS; response.getWriter() IS XSS
-        assert!(is_in_memory_writer("new printwriter(sw).printf"));
+        // PrintWriter(new StringWriter()) is NOT XSS; arbitrary variable-name prefixes like
+        // `sw` / `baos` / `buf` MUST NOT be blindly treated as in-memory writers (real type
+        // tracking handles `StringWriter myOut = new StringWriter(); new PrintWriter(myOut)`).
+        assert!(!is_in_memory_writer("new printwriter(sw).printf"));
+        assert!(!is_in_memory_writer("new printwriter(baos).printf"));
+        assert!(!is_in_memory_writer("new printwriter(buf).printf"));
+        assert!(is_in_memory_writer(
+            "new printwriter(new stringwriter()).printf"
+        ));
+        assert!(is_in_memory_writer(
+            "new printwriter(new bytearrayoutputstream()).printf"
+        ));
         assert!(is_in_memory_writer("stringwriter"));
         assert!(is_in_memory_writer("bytearrayoutputstream"));
         assert_eq!(
             classify_sink_with_type(
                 "java",
-                "new PrintWriter(sw).printf",
-                Some("new PrintWriter(sw)"),
+                "new PrintWriter(new StringWriter()).printf",
+                Some("new PrintWriter(new StringWriter())"),
                 Some("PrintWriter"),
                 "printf",
                 &[s("user")],
                 &[None],
             ),
             None
+        );
+        assert_eq!(
+            classify_sink_with_type(
+                "java",
+                "new PrintWriter(sw_http_resp).printf",
+                Some("new PrintWriter(sw_http_resp)"),
+                Some("PrintWriter"),
+                "printf",
+                &[s("user")],
+                &[None],
+            )
+            .map(|x| x.rule_id),
+            Some(3)
         );
         assert_eq!(
             classify_sink_with_type(
@@ -7917,15 +7880,95 @@ mod tests {
         assert_eq!(open_conn.rule_id, 5);
         assert_eq!(open_conn.primary_arg, None);
 
-        // Ruby guard predicates
-        assert_eq!(
-            classify_guard_predicate("record.valid?", "valid?"),
-            Some(ALL_INJECTION_HAZ)
-        );
+        // Blind Ruby/generic validator names MUST NOT clear hazards in `classify_guard_predicate`
+        // (Rails `valid?` is proven strictly per-field from anchored `validates` regexes in `lower.rs`).
+        assert_eq!(classify_guard_predicate("record.valid?", "valid?"), None);
         assert_eq!(
             classify_guard_predicate("validator.is_valid?", "is_valid?"),
+            None
+        );
+        // Blind name-based sanitizers and unsound `.replace("\r", ...)` MUST return `None` in `classify_sanitizer`.
+        for (lang, raw, method, args) in [
+            ("python", "strip_crlf", "strip_crlf", vec![s("u")]),
+            ("python", "remove_crlf", "remove_crlf", vec![s("u")]),
+            ("python", "sanitize_log", "sanitize_log", vec![s("u")]),
+            ("java", "sanitizeLog", "sanitizeLog", vec![s("u")]),
+            ("python", "allowlist", "allowlist", vec![s("u")]),
+            ("python", "whitelist", "whitelist", vec![s("u")]),
+            ("python", "validate_url", "validate_url", vec![s("u")]),
+            ("python", "validate_path", "validate_path", vec![s("p")]),
+            (
+                "python",
+                "u.replace",
+                "replace",
+                vec![s("\"\\r\""), s("\"\"")],
+            ),
+            (
+                "java",
+                "u.replaceAll",
+                "replaceAll",
+                vec![s("\"\\r\\n\""), s("\"\"")],
+            ),
+        ] {
+            assert_eq!(
+                classify_sanitizer(lang, raw, method, &args),
+                None,
+                "classify_sanitizer must NOT blindly clear `{raw}`"
+            );
+        }
+        // Blind guard predicate names & unverified methods MUST return `None` in `classify_guard_predicate`.
+        for (raw, method) in [
+            ("check_not_empty", "check_not_empty"),
+            ("is_valid_path", "is_valid_path"),
+            ("isValidUrl", "isValidUrl"),
+            ("validate_input", "validate_input"),
+            ("is_safe_cmd", "is_safe_cmd"),
+            ("verify_token", "verify_token"),
+            ("u.isascii", "isascii"),
+            ("cmd.contains", "contains"),
+            ("cmd.includes", "includes"),
+            ("p.startswith", "startswith"),
+            ("p.starts_with", "starts_with"),
+            ("p.hasPrefix", "hasPrefix"),
+            ("s.equals", "equals"),
+            ("s.equalsIgnoreCase", "equalsIgnoreCase"),
+            ("re.match", "match"),
+            ("re.fullmatch", "fullmatch"),
+            ("s.matches", "matches"),
+            ("regexp.MatchString", "MatchString"),
+            ("re.is_match", "is_match"),
+            ("allowlist", "allowlist"),
+            ("whitelist", "whitelist"),
+        ] {
+            assert_eq!(
+                classify_guard_predicate(raw, method),
+                None,
+                "classify_guard_predicate must NOT blindly clear `{raw}`"
+            );
+        }
+
+        // Exact stdlib character-class predicates DO clear `ALL_INJECTION_HAZ`, while `isascii` does NOT!
+        assert_eq!(
+            classify_guard_predicate("s.isalnum", "isalnum"),
             Some(ALL_INJECTION_HAZ)
         );
+        assert_eq!(
+            classify_guard_predicate("c.is_ascii_alphanumeric", "is_ascii_alphanumeric"),
+            Some(ALL_INJECTION_HAZ)
+        );
+        assert_eq!(
+            classify_guard_predicate("c.is_ascii_alphabetic", "is_ascii_alphabetic"),
+            Some(ALL_INJECTION_HAZ)
+        );
+        assert_eq!(
+            classify_guard_predicate("c.is_ascii_digit", "is_ascii_digit"),
+            Some(ALL_INJECTION_HAZ)
+        );
+        assert_eq!(
+            classify_guard_predicate("c.is_ascii_hexdigit", "is_ascii_hexdigit"),
+            Some(ALL_INJECTION_HAZ)
+        );
+        assert_eq!(classify_guard_predicate("s.isascii", "isascii"), None);
     }
 
     #[test]
@@ -8571,8 +8614,10 @@ mod tests {
             classify_sanitizer("php", "addslashes", "addslashes", &[s("$x")]),
             Some(HAZ_SQLI | HAZ_XPATHI)
         );
-        assert!(classify_guard_predicate("preg_match", "preg_match").is_some());
-        assert!(classify_guard_predicate("in_array", "in_array").is_some());
+        // Unverified `preg_match` / `in_array` MUST NOT blindly clear hazards in `classify_guard_predicate`
+        // (lower.rs verifies the actual anchored PCRE pattern and strict `true` constant allowlist).
+        assert_eq!(classify_guard_predicate("preg_match", "preg_match"), None);
+        assert_eq!(classify_guard_predicate("in_array", "in_array"), None);
         assert!(
             classify_out_param_call_with_args("php", "exec", "exec", &[s("'uname -a'"), s("$out")])
                 .is_some()
@@ -8992,12 +9037,10 @@ mod tests {
             Some(7)
         );
 
-        // JS/TS guards & Object.assign
-        assert_eq!(
-            classify_guard_predicate("/^[a-z0-9]+$/.test", "test"),
-            Some(ALL_INJECTION_HAZ)
-        );
-        assert!(classify_guard_predicate("allowedSet.has", "has").is_some());
+        // Unverified JS/TS `.test` / `.has` MUST NOT blindly clear hazards in `classify_guard_predicate`
+        // (lower.rs verifies anchored regex patterns and immutable constant Set/Array allowlists).
+        assert_eq!(classify_guard_predicate("/^[a-z0-9]+$/.test", "test"), None);
+        assert_eq!(classify_guard_predicate("allowedSet.has", "has"), None);
         assert_eq!(
             classify_sink(
                 "javascript",
