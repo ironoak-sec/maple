@@ -2194,7 +2194,10 @@ pub fn classify_sanitizer(
 // -----------------------------------------------------------------------------
 
 /// Classifies an exact stdlib character-class boolean predicate call used in a branch
-/// condition (`if ...`), returning `ALL_INJECTION_HAZ` on the validated branch.
+/// condition (`if ...`), returning ONLY the exact character-breakout hazard mask provably
+/// neutralized by that predicate's charset (NEVER `HAZ_DESER` or `HAZ_TRUSTBOUND`, since
+/// arbitrary alphanumeric strings can still carry Base64 deserialization payloads or
+/// unauthorized session identifiers!).
 ///
 /// Only stdlib predicates whose language specification mathematically proves an
 /// alphanumeric/alphabetic/digit/hex-digit charset belong here; regex, allowlist,
@@ -2211,13 +2214,21 @@ pub fn classify_guard_predicate(_callee_raw: &str, method: &str) -> Option<u64> 
             | "isnumeric"
             | "isdecimal"
             | "is_alphanumeric"
-            | "is_numeric"
             | "is_ascii_alphanumeric"
             | "is_ascii_alphabetic"
             | "is_ascii_digit"
             | "is_ascii_hexdigit"
     ) {
-        return Some(ALL_INJECTION_HAZ);
+        return Some(crate::charset::hazards_cleared_by_charset(
+            maple_abi::MapleCharSet128::alnum(),
+        ));
+    }
+    if method_lower == "is_numeric" {
+        return Some(crate::charset::hazards_cleared_by_charset(
+            maple_abi::MapleCharSet128::digits()
+                .with_byte(b'-')
+                .with_byte(b'.'),
+        ));
     }
 
     None
@@ -8993,26 +9004,30 @@ mod tests {
             );
         }
 
-        // Exact stdlib character-class predicates DO clear `ALL_INJECTION_HAZ`, while `isascii` does NOT!
+        // Exact stdlib character-class predicates clear ONLY character-breakout hazards
+        // (NEVER `HAZ_DESER` or `HAZ_TRUSTBOUND`!), while `isascii` returns `None`.
+        let alnum_mask =
+            crate::charset::hazards_cleared_by_charset(maple_abi::MapleCharSet128::alnum());
+        assert_eq!(alnum_mask & (HAZ_DESER | HAZ_TRUSTBOUND), 0);
         assert_eq!(
             classify_guard_predicate("s.isalnum", "isalnum"),
-            Some(ALL_INJECTION_HAZ)
+            Some(alnum_mask)
         );
         assert_eq!(
             classify_guard_predicate("c.is_ascii_alphanumeric", "is_ascii_alphanumeric"),
-            Some(ALL_INJECTION_HAZ)
+            Some(alnum_mask)
         );
         assert_eq!(
             classify_guard_predicate("c.is_ascii_alphabetic", "is_ascii_alphabetic"),
-            Some(ALL_INJECTION_HAZ)
+            Some(alnum_mask)
         );
         assert_eq!(
             classify_guard_predicate("c.is_ascii_digit", "is_ascii_digit"),
-            Some(ALL_INJECTION_HAZ)
+            Some(alnum_mask)
         );
         assert_eq!(
             classify_guard_predicate("c.is_ascii_hexdigit", "is_ascii_hexdigit"),
-            Some(ALL_INJECTION_HAZ)
+            Some(alnum_mask)
         );
         assert_eq!(classify_guard_predicate("s.isascii", "isascii"), None);
     }

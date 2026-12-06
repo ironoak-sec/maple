@@ -15140,4 +15140,343 @@ func safeClosureConst(r *http.Request) {
             );
         }
     }
+
+    #[test]
+    fn wave12_loop_break_multi_arg_uri_charset_and_adjacent_fstrings() {
+        // 1. Java: loop-exit `break` snapshot join + 5-arg `new java.net.URI(...)` + precision
+        let java_src = r#"
+import javax.servlet.http.Cookie;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+import java.io.File;
+import java.net.URI;
+import java.net.URL;
+import java.net.URLDecoder;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import org.apache.commons.codec.binary.Base64;
+import org.springframework.jdbc.core.JdbcTemplate;
+
+public class Wave12Java {
+    public void vulnBreakBase64Path(HttpServletRequest req) throws Exception {
+        Cookie[] cookies = req.getCookies();
+        String param = "defaultCookie";
+        if (cookies != null) {
+            for (Cookie c : cookies) {
+                if (c.getName().equals("k")) {
+                    param = URLDecoder.decode(c.getValue(), "UTF-8");
+                    break;
+                }
+            }
+        }
+        String bar = new String(Base64.decodeBase64(Base64.encodeBase64(param.getBytes())));
+        File f = new File(new File("/var/uploads"), bar);
+        f.exists();
+    }
+
+    public void vulnBreakSwitchCmdi(HttpServletRequest req) throws Exception {
+        Cookie[] cookies = req.getCookies();
+        String param = "defaultCookie";
+        if (cookies != null) {
+            for (Cookie c : cookies) {
+                if (c.getName().equals("k")) {
+                    param = URLDecoder.decode(c.getValue(), "UTF-8");
+                    break;
+                }
+            }
+        }
+        String guess = "ABC";
+        String bar;
+        switch (guess.charAt(2)) {
+            case 'B': bar = "safe"; break;
+            case 'C':
+            case 'D': bar = param; break;
+            default: bar = "safe"; break;
+        }
+        List<String> args = new ArrayList<String>();
+        args.add("sh");
+        args.add("-c");
+        args.add("echo " + bar);
+        new ProcessBuilder(args).start();
+    }
+
+    public void vulnBreakJdbcEmptyBind(HttpServletRequest req, JdbcTemplate jdbc) throws Exception {
+        Cookie[] cookies = req.getCookies();
+        String param = "defaultCookie";
+        if (cookies != null) {
+            for (Cookie c : cookies) {
+                if (c.getName().equals("k")) {
+                    param = URLDecoder.decode(c.getValue(), "UTF-8");
+                    break;
+                }
+            }
+        }
+        String sql = "SELECT name FROM users WHERE pwd='" + param + "'";
+        jdbc.queryForObject(sql, new Object[] {}, String.class);
+    }
+
+    public void vulnFiveArgUriPath(HttpServletRequest req) throws Exception {
+        String bar = req.getParameter("f");
+        URI fileUri = new URI("file", null, "/var/uploads/" + bar, null, null);
+        File target = new File(fileUri);
+        target.exists();
+    }
+
+    public void vulnThreeArgUrlSsrf(HttpServletRequest req) throws Exception {
+        String host = req.getParameter("h");
+        URL url = new URL("https", host, "/api");
+        url.openConnection();
+    }
+
+    public void vulnFiveArgUriHostSpoofRedirect(HttpServletRequest req, HttpServletResponse response) throws Exception {
+        String rawPath = req.getParameter("next");
+        URI u = new URI("https", "allowed.example", rawPath, null, null);
+        if ("allowed.example".equals(u.getHost())) {
+            response.sendRedirect(rawPath);
+        }
+    }
+
+    public void vulnFiveArgUriHostSpoofSsrf(HttpServletRequest req) throws Exception {
+        String rawPath = req.getParameter("u");
+        URI u = new URI("https", "allowed.example", rawPath, null, null);
+        if ("allowed.example".equals(u.getHost())) {
+            new URL(rawPath).openConnection();
+        }
+    }
+
+    public void safeBreakConstAndParamJdbc(HttpServletRequest req, JdbcTemplate jdbc, Statement stmt) throws Exception {
+        Cookie[] cookies = req.getCookies();
+        String param = "safe1";
+        if (cookies != null) {
+            for (Cookie c : cookies) {
+                if (c.getName().equals("k")) {
+                    param = "safe2";
+                    break;
+                }
+            }
+        }
+        stmt.execute("SELECT * FROM users WHERE name='" + param + "'");
+        String user = req.getParameter("u");
+        jdbc.queryForObject("SELECT name FROM users WHERE id = ?", new Object[] { user }, String.class);
+        URI safeUri = new URI("file", null, "/var/uploads/report.txt", null, null);
+        new File(safeUri).exists();
+    }
+}
+"#;
+        let mut java_files = vec![parse_and_lower(1, "Wave12Java.java", "java", java_src)];
+        let (_, java_hits) = solve_linked_workspace(&mut java_files);
+        let jfid = |n: &str| {
+            java_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing java fn {n}"))
+                .func_id
+        };
+        assert!(
+            java_hits
+                .iter()
+                .any(|(g, h)| *g == jfid("vulnBreakBase64Path") && h.rule_id == 4),
+            "Java break + Base64 -> File MUST fire Path Traversal; hits = {java_hits:?}"
+        );
+        assert!(
+            java_hits
+                .iter()
+                .any(|(g, h)| *g == jfid("vulnBreakSwitchCmdi") && h.rule_id == 2),
+            "Java break + switch -> ProcessBuilder MUST fire CMDi; hits = {java_hits:?}"
+        );
+        assert!(
+            java_hits
+                .iter()
+                .any(|(g, h)| *g == jfid("vulnBreakJdbcEmptyBind") && h.rule_id == 1),
+            "Java break + JdbcTemplate empty bind array MUST fire SQLi; hits = {java_hits:?}"
+        );
+        assert!(
+            java_hits
+                .iter()
+                .any(|(g, h)| *g == jfid("vulnFiveArgUriPath") && h.rule_id == 4),
+            "Java 5-arg URI(file, null, path, null, null) -> File MUST fire Path Traversal; hits = {java_hits:?}"
+        );
+        assert!(
+            java_hits
+                .iter()
+                .any(|(g, h)| *g == jfid("vulnThreeArgUrlSsrf") && h.rule_id == 5),
+            "Java 3-arg URL(https, host, /api) -> openConnection MUST fire SSRF; hits = {java_hits:?}"
+        );
+        assert!(
+            java_hits
+                .iter()
+                .any(|(g, h)| *g == jfid("vulnFiveArgUriHostSpoofRedirect") && h.rule_id == 11),
+            "Java 5-arg URI(https, allowed.example, rawPath, null, null) host check MUST NOT clear Open Redirect (rule 11) on rawPath; hits = {java_hits:?}"
+        );
+        assert!(
+            java_hits
+                .iter()
+                .any(|(g, h)| *g == jfid("vulnFiveArgUriHostSpoofSsrf") && h.rule_id == 5),
+            "Java 5-arg URI(https, allowed.example, rawPath, null, null) host check MUST NOT clear SSRF on rawPath; hits = {java_hits:?}"
+        );
+        assert!(
+            !java_hits
+                .iter()
+                .any(|(g, _)| *g == jfid("safeBreakConstAndParamJdbc")),
+            "Java safe break const + parameterized JdbcTemplate + const 5-arg URI MUST have 0 hits; hits = {java_hits:?}"
+        );
+
+        // 2. Python: loop `break` + Base64, adjacent f-strings with `p.read_text()[:1000]`,
+        //    ConfigParser key precision, and `isalnum` / char-loop NOT clearing DESER/TRUSTBOUND/SSRF!
+        let py_src = r#"
+import base64
+import configparser
+import pathlib
+import pickle
+import subprocess
+import flask
+import requests
+from flask import request
+
+def escape_html_loop(s):
+    immune = [',', '.', '-', '_', ' ']
+    ret = ''
+    for c in s:
+        if c.isalnum() or c in immune:
+            ret += c
+        else:
+            ret += '&#x3f;'
+    return ret
+
+@app.route("/vuln-break-b64")
+def vuln_break_b64():
+    param = ""
+    for name in request.form.keys():
+        if "target" in request.form.getlist(name):
+            param = name
+            break
+    bar = base64.b64decode(base64.b64encode(param.encode('utf-8'))).decode('utf-8')
+    subprocess.run(f"echo {bar}", shell=True)
+
+@app.route("/vuln-adj-path")
+def vuln_adj_path():
+    bar = request.args.get("f", "")
+    p = pathlib.Path("/var/data") / bar
+    out = (
+        f"file: {str(p)}\n"
+        f"{escape_html_loop(p.read_text()[:1000])}"
+    )
+    return out
+
+@app.route("/vuln-cfg-tainted")
+def vuln_cfg_tainted():
+    param = request.args.get("f", "")
+    cp = configparser.ConfigParser()
+    cp.add_section("sec")
+    cp.set("sec", "dirty", param)
+    cp.set("sec", "clean", "report.txt")
+    bar = cp.get("sec", "dirty")
+    p = pathlib.Path("/var/data") / bar
+    return (f"header " f"{p.read_text()[:100]}")
+
+@app.route("/safe-cfg-clean")
+def safe_cfg_clean():
+    param = request.args.get("f", "")
+    cp = configparser.ConfigParser()
+    cp.add_section("sec")
+    cp.set("sec", "dirty", param)
+    cp.set("sec", "clean", "report.txt")
+    bar = cp.get("sec", "clean")
+    p = pathlib.Path("/var/data") / bar
+    return (f"header " f"{p.read_text()[:100]}")
+
+@app.route("/vuln-isalnum-deser")
+def vuln_isalnum_deser():
+    data = request.args.get("d", "")
+    if data.isalnum():
+        return pickle.loads(base64.urlsafe_b64decode(data))
+
+@app.route("/vuln-escape-deser-and-tb")
+def vuln_escape_deser_and_tb():
+    param = request.args.get("p", "")
+    bar = escape_html_loop(param)
+    flask.session["userid"] = bar
+    return pickle.loads(base64.urlsafe_b64decode(bar))
+
+@app.route("/vuln-disj-dot-ssrf")
+def vuln_disj_dot_ssrf():
+    host = request.args.get("h", "")
+    if host.isalnum() or host in ['.', '-']:
+        requests.get("https://" + host + "/api")
+
+@app.route("/safe-escape-xss-and-const-adj")
+def safe_escape_xss_and_const_adj(cursor):
+    param = request.args.get("p", "")
+    bar = escape_html_loop(param)
+    sql = (
+        "SELECT * FROM users "
+        "WHERE active = 1"
+    )
+    cursor.execute(sql)
+    return bar
+"#;
+        let mut py_files = vec![parse_and_lower(2, "wave12.py", "python", py_src)];
+        let (_, py_hits) = solve_linked_workspace(&mut py_files);
+        let pfid = |n: &str| {
+            py_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing py fn {n}"))
+                .func_id
+        };
+        assert!(
+            py_hits
+                .iter()
+                .any(|(g, h)| *g == pfid("vuln_break_b64") && h.rule_id == 2),
+            "Python for-break + Base64 MUST fire CMDi; hits = {py_hits:?}"
+        );
+        assert!(
+            py_hits
+                .iter()
+                .any(|(g, h)| *g == pfid("vuln_adj_path") && h.rule_id == 4),
+            "Python adjacent f-strings containing `p.read_text()[:1000]` MUST fire Path Traversal; hits = {py_hits:?}"
+        );
+        assert!(
+            py_hits
+                .iter()
+                .any(|(g, h)| *g == pfid("vuln_cfg_tainted") && h.rule_id == 4),
+            "Python ConfigParser tainted key -> Path / bar -> adjacent f-string read_text MUST fire Path Traversal; hits = {py_hits:?}"
+        );
+        assert!(
+            !py_hits
+                .iter()
+                .any(|(g, h)| *g == pfid("safe_cfg_clean") && h.rule_id == 4),
+            "Python ConfigParser clean sibling key MUST have 0 Path Traversal hits; hits = {py_hits:?}"
+        );
+        assert!(
+            py_hits
+                .iter()
+                .any(|(g, h)| *g == pfid("vuln_isalnum_deser") && h.rule_id == 6),
+            "Python `if data.isalnum(): pickle.loads(...)` MUST STILL fire Deserialization (rule 6); hits = {py_hits:?}"
+        );
+        assert!(
+            py_hits
+                .iter()
+                .any(|(g, h)| *g == pfid("vuln_escape_deser_and_tb") && h.rule_id == 6)
+                && py_hits
+                    .iter()
+                    .any(|(g, h)| *g == pfid("vuln_escape_deser_and_tb") && h.rule_id == 15),
+            "Python HTML-escape loop MUST NOT clear Deserialization (rule 6) or Trust Boundary (rule 15); hits = {py_hits:?}"
+        );
+        assert!(
+            py_hits
+                .iter()
+                .any(|(g, h)| *g == pfid("vuln_disj_dot_ssrf") && h.rule_id == 5),
+            "Python `host.isalnum() or host in ['.', '-']` MUST STILL fire SSRF (rule 5); hits = {py_hits:?}"
+        );
+        assert!(
+            !py_hits
+                .iter()
+                .any(|(g, _)| *g == pfid("safe_escape_xss_and_const_adj")),
+            "Python HTML-escape loop -> XSS return + constant adjacent strings -> SQL MUST have 0 hits; hits = {py_hits:?}"
+        );
+    }
 }

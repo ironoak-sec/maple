@@ -1616,13 +1616,17 @@ pub fn charset_for_builtin_sanitizer_for_lang(
             | "toint"
             | "tolong"
             | "todouble"
-            | "isdigit"
-            | "isnumeric"
-            | "isdecimal"
             | "is_numeric"
-            | "is_ascii_digit"
     ) {
         return Some(MapleCharSet128::digits().with_byte(b'-').with_byte(b'.'));
+    }
+
+    // Strict ASCII digit predicates (no `-` or `.`)
+    if matches!(
+        leaf,
+        "isdigit" | "isnumeric" | "isdecimal" | "is_ascii_digit"
+    ) {
+        return Some(MapleCharSet128::digits());
     }
 
     // Alphanumeric / alphabetic / hex-digit predicates

@@ -1529,7 +1529,7 @@ struct FnBuilder<'s> {
     charset_masks: Vec<MapleCharSet128>,
     charset_mask_map: HashMap<MapleCharSet128, u64>,
     break_targets: Vec<u32>,
-    break_exit_uninit: Vec<Vec<HashSet<u16>>>,
+    break_exit_snaps: Vec<Vec<FlowSnapshot>>,
     continue_targets: Vec<u32>,
     noreturn_blocks: HashSet<u32>,
     next_var: u16,
@@ -1707,7 +1707,7 @@ impl<'s> FnBuilder<'s> {
             charset_masks: Vec::new(),
             charset_mask_map: HashMap::new(),
             break_targets: Vec::new(),
-            break_exit_uninit: Vec::new(),
+            break_exit_snaps: Vec::new(),
             continue_targets: Vec::new(),
             noreturn_blocks: HashSet::new(),
             next_var: 0,
@@ -6678,8 +6678,11 @@ fn lower_terminating_jump(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: 
             let cur = fb.cur_block;
             fb.connect_fallthrough(cur, target);
         }
-        if let Some(exits) = fb.break_exit_uninit.last_mut() {
-            exits.push(fb.c_uninit_vars.clone());
+        if !fb.break_exit_snaps.is_empty() {
+            let snap = fb.snapshot_flow_state();
+            if let Some(exits) = fb.break_exit_snaps.last_mut() {
+                exits.push(snap);
+            }
         }
         fb.mark_terminated();
         return;
@@ -7689,7 +7692,7 @@ fn lower_switch(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
 
     let merge_blk = fb.new_block();
     fb.break_targets.push(merge_blk);
-    fb.break_exit_uninit.push(Vec::new());
+    fb.break_exit_snaps.push(Vec::new());
     let pre_snap = fb.snapshot_flow_state();
     let scrut_const_str = fb.var_const_str.get(&scrut_var).cloned();
     let scrut_const_int = fb.var_const_int.get(&scrut_var).copied();
@@ -7770,6 +7773,7 @@ fn lower_switch(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
     //    into the next case's `body_blk` (e.g. Java/C/JS `case 'C': case 'D': bar = param; break;`)!
     let lang_allows_fallthrough = !matches!(fb.language, "go" | "rust" | "python");
     let mut matched_snap: Option<FlowSnapshot> = None;
+    let mut matched_break_range: Option<(usize, usize)> = None;
     let mut in_matched_fallthrough = false;
     let mut prev_fallthrough_snap: Option<FlowSnapshot> = None;
     let mut exiting_uninit: Vec<HashSet<u16>> = Vec::new();
@@ -7783,6 +7787,8 @@ fn lower_switch(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
         if is_matched_entry {
             fb.restore_flow_state(&pre_snap);
             in_matched_fallthrough = true;
+            let start = fb.break_exit_snaps.last().map_or(0, Vec::len);
+            matched_break_range = Some((start, start));
         } else if in_matched_fallthrough {
             // Keep exact flow state flowing from the matched fallthrough predecessor
         } else if let Some(ref prev_s) = prev_fallthrough_snap {
@@ -7838,6 +7844,10 @@ fn lower_switch(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
             }
             if in_matched_fallthrough {
                 matched_snap = Some(fb.snapshot_flow_state());
+                if let Some((start, _)) = matched_break_range {
+                    let end = fb.break_exit_snaps.last().map_or(start, Vec::len);
+                    matched_break_range = Some((start, end));
+                }
                 in_matched_fallthrough = false;
             }
             fb.connect_fallthrough(btail, merge_blk);
@@ -7848,16 +7858,26 @@ fn lower_switch(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
     }
 
     fb.break_targets.pop();
-    let break_exits = fb.break_exit_uninit.pop().unwrap_or_default();
-    exiting_uninit.extend(break_exits);
+    let break_snaps = fb.break_exit_snaps.pop().unwrap_or_default();
+    exiting_uninit.extend(break_snaps.iter().map(|s| s.c_uninit_vars.clone()));
     let has_default = default_idx.is_some();
 
     if let Some(ms) = matched_snap {
         fb.restore_flow_state(&ms);
+        if let Some((start, end)) = matched_break_range {
+            for bsnap in &break_snaps[start.min(break_snaps.len())..end.min(break_snaps.len())] {
+                let cur = fb.snapshot_flow_state();
+                fb.join_flow_states(&cur, bsnap);
+            }
+        }
     } else {
-        // Conservative: keep only constants unchanged across switch
+        // Conservative: keep only constants unchanged across switch & all `break` exits
         let cur_snap = fb.snapshot_flow_state();
         fb.join_flow_states(&pre_snap, &cur_snap);
+        for bsnap in &break_snaps {
+            let cur = fb.snapshot_flow_state();
+            fb.join_flow_states(&cur, bsnap);
+        }
         if has_default && !exiting_uninit.is_empty() {
             let mut union_uninit = HashSet::new();
             for u in &exiting_uninit {
@@ -8682,7 +8702,7 @@ fn lower_loop(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
         // initialized inside `body` are initialized before evaluating `cond` and after the loop!
         fb.connect_fallthrough(entry_tail, body_blk);
         fb.break_targets.push(exit_blk);
-        fb.break_exit_uninit.push(Vec::new());
+        fb.break_exit_snaps.push(Vec::new());
         fb.continue_targets.push(hdr_blk);
 
         fb.switch_to(body_blk);
@@ -8695,7 +8715,7 @@ fn lower_loop(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
 
         fb.break_targets.pop();
         fb.continue_targets.pop();
-        let break_exits = fb.break_exit_uninit.pop().unwrap_or_default();
+        let break_snaps = fb.break_exit_snaps.pop().unwrap_or_default();
 
         fb.switch_to(hdr_blk);
         if let Some(c) = cond_node {
@@ -8732,13 +8752,17 @@ fn lower_loop(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
 
         let post_snap = fb.snapshot_flow_state();
         fb.join_flow_states(&pre_snap, &post_snap);
-        let mut exit_uninit = if !body_term || break_exits.is_empty() {
+        for bsnap in &break_snaps {
+            let cur = fb.snapshot_flow_state();
+            fb.join_flow_states(&cur, bsnap);
+        }
+        let mut exit_uninit = if !body_term || break_snaps.is_empty() {
             post_snap.c_uninit_vars.clone()
         } else {
             HashSet::new()
         };
-        for bu in &break_exits {
-            exit_uninit.extend(bu.iter().copied());
+        for bs in &break_snaps {
+            exit_uninit.extend(bs.c_uninit_vars.iter().copied());
         }
         fb.c_uninit_vars = exit_uninit;
         fb.switch_to(exit_blk);
@@ -8809,7 +8833,7 @@ fn lower_loop(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
         fb.set_branch_edges(hdr_tail, body_blk, exit_blk);
 
         fb.break_targets.push(exit_blk);
-        fb.break_exit_uninit.push(Vec::new());
+        fb.break_exit_snaps.push(Vec::new());
         fb.continue_targets.push(hdr_blk);
         fb.switch_to(body_blk);
         for g in &loop_guards {
@@ -8963,11 +8987,15 @@ fn lower_loop(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
         // Back-edge to loop header!
         fb.connect_fallthrough(body_tail, hdr_blk);
         fb.break_targets.pop();
-        fb.break_exit_uninit.pop();
+        let break_snaps = fb.break_exit_snaps.pop().unwrap_or_default();
         fb.continue_targets.pop();
 
         let post_snap = fb.snapshot_flow_state();
         fb.join_flow_states(&pre_snap, &post_snap);
+        for bsnap in &break_snaps {
+            let cur = fb.snapshot_flow_state();
+            fb.join_flow_states(&cur, bsnap);
+        }
         fb.switch_to(exit_blk);
     }
 
@@ -13321,8 +13349,9 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
         return fb.emit_const_int(n, span);
     }
 
-    // 3. String / Template literals (only when the CST node itself is a string kind or leaf!)
+    // 3. String / Template / Python implicit adjacent string concatenation literals
     if is_string_kind(kind)
+        || kind == "adjacent_text_strings"
         || (node.children().next().is_none()
             && txt.len() >= 2
             && ((txt.starts_with('"') && txt.ends_with('"'))
@@ -15621,6 +15650,15 @@ fn lower_string_expr(
         fb.var_const_str.remove(&acc);
         return acc;
     }
+    if node.kind() == "adjacent_text_strings" && !parts.is_empty() {
+        let mut joined = String::new();
+        for p in &parts {
+            if let StrPart::Const(s) = p {
+                joined.push_str(s);
+            }
+        }
+        return fb.emit_const_str(&joined, span);
+    }
 
     // 2. Fallback for leaf/unparsed interpolated strings (e.g. PHP `"SELECT $id"`, leaf f-strings)
     let raw = node_text(node).trim();
@@ -15767,6 +15805,13 @@ fn collect_structured_string_parts(
         | "template_text"
         | "str_text" => {
             parts.push(StrPart::Const(node_text(node).to_string()));
+            return;
+        }
+        "string" | "raw_string" | "byte_string" | "bytes_string" => {
+            parts.push(StrPart::Const(unquote_regex_literal_for_lang(
+                fb.language,
+                node_text(node).trim(),
+            )));
             return;
         }
         "fstring_double_start"
@@ -19661,7 +19706,12 @@ fn lower_call_expr(
     }
 
     // 1e. Relational URL / Path parser projections (`urlparse(bar)`, `url.Parse(bar)`, `new URL(bar)`,
-    //     `URI.parse(bar)`, `URI.create(bar)`, PHP `parse_url($bar, ...)`, `u.Hostname()`, `p.resolve()`)
+    //     `URI.parse(bar)`, `URI.create(bar)`, PHP `parse_url($bar, ...)`, `u.Hostname()`, `p.resolve()`),
+    //     plus multi-argument `new java.net.URI(scheme, authority, path, query, fragment)` /
+    //     `new java.net.URL(protocol, host, port, file)` / JS `new URL(input, base)` constructors!
+    let is_multi_arg_url_uri_ctor =
+        matches!(callee_lower.as_str(), "java.net.uri" | "java.net.url")
+            || (matches!(method_name.as_str(), "URL" | "URI") && recv_str.is_none());
     if (matches!(
         callee_lower.as_str(),
         "urllib.parse.urlparse"
@@ -19677,23 +19727,95 @@ fn lower_call_expr(
             | "java.net.url"
             | "url::parse"
             | "parse_url"
-    ) || matches!(method_name.as_str(), "URL" | "URI") && recv_str.is_none())
+    ) || (matches!(method_name.as_str(), "URL" | "URI") && recv_str.is_none()))
         && let Some(&src_v) = arg_vars.first()
     {
-        let dst = fb.alloc_tmp();
-        fb.emit(
-            MapleInst {
-                op: OP_COPY,
-                aux: 0,
-                dst,
-                src1: src_v,
-                src2: 0,
-                imm: 0,
-            },
-            span,
-        );
-        fb.emit_copy_metadata(dst, src_v);
-        fb.record_derived_from(dst, src_v);
+        let dst = if is_multi_arg_url_uri_ctor && arg_vars.len() > 1 {
+            // Merge all non-`null` constructor components so `new URI("file", null, path, null, null)`
+            // and `new URL("http", host, port, file)` propagate taint from ANY component!
+            let active: Vec<u16> = arg_vars
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| {
+                    arg_texts
+                        .get(*i)
+                        .is_none_or(|t| !matches!(t.trim(), "null" | "None" | "nil" | "undefined"))
+                })
+                .map(|(_, &v)| v)
+                .collect();
+            let elems = if active.is_empty() {
+                arg_vars.as_slice()
+            } else {
+                active.as_slice()
+            };
+            let mut acc = elems[0];
+            for &next in &elems[1..] {
+                let merged = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_MERGE,
+                        aux: MERGE_STR_CONCAT,
+                        dst: merged,
+                        src1: acc,
+                        src2: next,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_merge_metadata(merged, acc, next);
+                acc = merged;
+            }
+            if elems.len() == 1 {
+                let out = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_COPY,
+                        aux: 0,
+                        dst: out,
+                        src1: acc,
+                        src2: 0,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_copy_metadata(out, acc);
+                acc = out;
+            }
+            let non_const: Vec<u16> = elems
+                .iter()
+                .copied()
+                .filter(|v| !fb.var_const_str.contains_key(v) && !fb.var_const_int.contains_key(v))
+                .collect();
+            // SOUNDNESS: ONLY link `derived_from` onto `arg_vars[0]` for the exact 2-arg
+            // WHATWG relative-URL resolver `new URL(rawUrl, "https://allowed.example")` where
+            // `arg 0` IS the candidate URL whose host/origin is validated by `u.hostname`/`u.origin`.
+            // NEVER back-propagate host checks onto non-host components of 3+-arg constructors
+            // (`new URI("https", "allowed.example", rawPath, null, null)`) or Java `new URL(ctx, spec)`.
+            if matches!(fb.language, "javascript" | "typescript")
+                && arg_vars.len() == 2
+                && non_const.len() == 1
+                && non_const[0] == arg_vars[0]
+            {
+                fb.record_derived_from(acc, arg_vars[0]);
+            }
+            acc
+        } else {
+            let out = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst: out,
+                    src1: src_v,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(out, src_v);
+            fb.record_derived_from(out, src_v);
+            out
+        };
         fb.url_derived_vars.insert(dst);
         if callee_lower == "parse_url"
             && let Some(comp) = arg_texts.get(1)
@@ -26419,11 +26541,17 @@ fn extract_guard_sanitizers_rec(
                 if lg.on_true == disj_on_true {
                     for rg in &rhs_guards {
                         if rg.on_true == disj_on_true && rg.var_id == lg.var_id {
-                            let combined_clear = lg.clear_mask & rg.clear_mask;
                             let combined_cs = match (lg.charset_mask, rg.charset_mask) {
                                 (Some(lcs), Some(rcs)) => Some(lcs.union(rcs)),
                                 _ => None,
                             };
+                            let mut combined_clear = lg.clear_mask & rg.clear_mask;
+                            if let Some(cs) = combined_cs
+                                && !(lg.clear_mask == ALL_INJECTION_HAZ
+                                    && rg.clear_mask == ALL_INJECTION_HAZ)
+                            {
+                                combined_clear &= charset::hazards_cleared_by_charset(cs);
+                            }
                             let combined_base = if lg.remerge_base_var == rg.remerge_base_var {
                                 lg.remerge_base_var
                             } else {
@@ -27672,7 +27800,7 @@ fn extract_guard_sanitizers_rec(
                 guards.push(GuardSpec {
                     var_id: v,
                     parent_var: pvar,
-                    clear_mask: ALL_INJECTION_HAZ,
+                    clear_mask: charset::hazards_cleared_by_charset(cs),
                     charset_mask: Some(cs),
                     clear_typestate: 0,
                     remerge_base_var: None,
@@ -35769,6 +35897,67 @@ fn lower_flat_call(
                     fb.trusted_non_root_dir_vars.insert(dst);
                 }
             }
+        } else if matches!(
+            callee_lower.as_str(),
+            "uri" | "url" | "java.net.uri" | "java.net.url"
+        ) && arg_vars.len() > 1
+        {
+            let active: Vec<u16> = arg_vars
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| {
+                    arg_texts
+                        .get(*i)
+                        .is_none_or(|t| !matches!(t.trim(), "null" | "None" | "nil" | "undefined"))
+                })
+                .map(|(_, &v)| v)
+                .collect();
+            let elems = if active.is_empty() {
+                arg_vars.as_slice()
+            } else {
+                active.as_slice()
+            };
+            let mut acc = elems[0];
+            for &next in &elems[1..] {
+                let merged = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_MERGE,
+                        aux: MERGE_STR_CONCAT,
+                        dst: merged,
+                        src1: acc,
+                        src2: next,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_merge_metadata(merged, acc, next);
+                acc = merged;
+            }
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst,
+                    src1: acc,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(dst, acc);
+            let non_const: Vec<u16> = elems
+                .iter()
+                .copied()
+                .filter(|v| !fb.var_const_str.contains_key(v) && !fb.var_const_int.contains_key(v))
+                .collect();
+            if matches!(fb.language, "javascript" | "typescript")
+                && arg_vars.len() == 2
+                && non_const.len() == 1
+                && non_const[0] == arg_vars[0]
+            {
+                fb.record_derived_from(dst, arg_vars[0]);
+            }
         } else {
             fb.emit(
                 MapleInst {
@@ -35782,8 +35971,11 @@ fn lower_flat_call(
                 span,
             );
             fb.emit_copy_metadata(dst, src_v);
+            fb.record_derived_from(dst, src_v);
         }
-        fb.record_derived_from(dst, src_v);
+        if rel_arg.is_some() {
+            fb.record_derived_from(dst, src_v);
+        }
         if is_file_url {
             fb.path_vars.insert(dst);
             fb.var_resolved_type.insert(dst, "URL".to_string());

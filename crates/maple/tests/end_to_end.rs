@@ -6215,3 +6215,352 @@ func handle(r *http.Request) {
         );
     }
 }
+
+#[test]
+fn wave12_break_join_uri_charset_and_python_adjacent_fstrings_e2e() {
+    let scanner = Scanner::new(ScanConfig::default());
+
+    // 1. Positive + Adversarial Bypass E2E cases (MUST ALL FIRE!)
+    let vuln_cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "W12JavaBreakBase64Path.java",
+            "java",
+            "maple/path-traversal",
+            r#"
+import javax.servlet.http.Cookie;
+import javax.servlet.http.HttpServletRequest;
+import java.io.File;
+import java.net.URLDecoder;
+import org.apache.commons.codec.binary.Base64;
+public class W12JavaBreakBase64Path {
+    public void doPost(HttpServletRequest request) throws Exception {
+        Cookie[] cookies = request.getCookies();
+        String param = "noCookie";
+        if (cookies != null) {
+            for (Cookie c : cookies) {
+                if (c.getName().equals("target")) {
+                    param = URLDecoder.decode(c.getValue(), "UTF-8");
+                    break;
+                }
+            }
+        }
+        String bar = new String(Base64.decodeBase64(Base64.encodeBase64(param.getBytes())));
+        File f = new File(new File("/var/app/files"), bar);
+        f.exists();
+    }
+}
+"#,
+        ),
+        (
+            "W12JavaFiveArgUri.java",
+            "java",
+            "maple/path-traversal",
+            r#"
+import javax.servlet.http.HttpServletRequest;
+import java.io.File;
+import java.net.URI;
+public class W12JavaFiveArgUri {
+    public void doPost(HttpServletRequest request) throws Exception {
+        String bar = request.getParameter("file");
+        URI fileURI = new URI("file", null, "/var/app/files/" + bar, null, null);
+        File target = new File(fileURI);
+        target.exists();
+    }
+}
+"#,
+        ),
+        (
+            "W12JavaFiveArgUriHostSpoofRedirect.java",
+            "java",
+            "maple/open-redirect",
+            r#"
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+import java.net.URI;
+public class W12JavaFiveArgUriHostSpoofRedirect {
+    public void doGet(HttpServletRequest request, HttpServletResponse response) throws Exception {
+        String rawPath = request.getParameter("next");
+        URI u = new URI("https", "allowed.example", rawPath, null, null);
+        if ("allowed.example".equals(u.getHost())) {
+            response.sendRedirect(rawPath);
+        }
+    }
+}
+"#,
+        ),
+        (
+            "W12KotlinFiveArgUriHostSpoofSsrf.kt",
+            "kotlin",
+            "maple/ssrf",
+            r#"
+import java.net.URI
+import java.net.URL
+fun handle(rawPath: String) {
+    val u = URI("https", "allowed.example", rawPath, null, null)
+    if (u.host == "allowed.example") {
+        URL(rawPath).openConnection()
+    }
+}
+"#,
+        ),
+        (
+            "W12JavaBreakJdbcEmptyBind.java",
+            "java",
+            "maple/sqli",
+            r#"
+import javax.servlet.http.Cookie;
+import javax.servlet.http.HttpServletRequest;
+import java.net.URLDecoder;
+import org.springframework.jdbc.core.JdbcTemplate;
+public class W12JavaBreakJdbcEmptyBind {
+    public void doPost(HttpServletRequest request, JdbcTemplate jdbc) throws Exception {
+        Cookie[] cookies = request.getCookies();
+        String param = "noCookie";
+        if (cookies != null) {
+            for (Cookie c : cookies) {
+                if (c.getName().equals("target")) {
+                    param = URLDecoder.decode(c.getValue(), "UTF-8");
+                    break;
+                }
+            }
+        }
+        String sql = "SELECT username FROM users WHERE password='" + param + "'";
+        jdbc.queryForObject(sql, new Object[] {}, String.class);
+    }
+}
+"#,
+        ),
+        (
+            "w12_py_adj_path_read_text.py",
+            "python",
+            "maple/path-traversal",
+            r#"
+import pathlib
+from flask import request
+
+@app.route("/read")
+def read_file():
+    param = ""
+    for name in request.form.keys():
+        if "doc" in request.form.getlist(name):
+            param = name
+            break
+    p = pathlib.Path("/var/app/docs") / param
+    return (
+        f"Reading {str(p)}:\n"
+        f"{p.read_text()[:512]}"
+    )
+"#,
+        ),
+        (
+            "w12_py_dotdot_slash_guard_bypass.py",
+            "python",
+            "maple/path-traversal",
+            r#"
+from flask import request
+
+@app.route("/bypass")
+def bypass_read():
+    bar = request.args.get("f", "")
+    # Soundness: `'../' in bar` is bypassed by Windows `..\..\` and POSIX `..`!
+    if '../' in bar:
+        return "blocked"
+    with open(f"/var/app/docs/{bar}", "rb") as fd:
+        return fd.read(100)
+"#,
+        ),
+        (
+            "w12_py_isalnum_deser_bypass.py",
+            "python",
+            "maple/unsafe-deserialization",
+            r#"
+import base64
+import pickle
+from flask import request
+
+@app.route("/unpickle")
+def unpickle_alnum():
+    raw = request.headers.get("X-Payload", "")
+    if raw.isalnum():
+        return str(pickle.loads(base64.urlsafe_b64decode(raw)))
+    return "no"
+"#,
+        ),
+        (
+            "w12_py_isalnum_trustbound_bypass.py",
+            "python",
+            "maple/trust-boundary",
+            r#"
+import flask
+from flask import request
+
+@app.route("/login")
+def set_uid():
+    uid = request.args.get("uid", "")
+    if uid.isalnum():
+        flask.session["userid"] = uid
+    return "ok"
+"#,
+        ),
+    ];
+
+    for &(fname, lang, expected_rule, src) in vuln_cases {
+        let rep = scanner
+            .scan_in_memory(&[(fname.to_string(), lang, src.into())])
+            .unwrap_or_else(|e| panic!("scan {fname}: {e}"));
+        assert!(
+            rep.findings.iter().any(|f| f.rule_id == expected_rule),
+            "Wave 12 vuln E2E `{fname}` MUST fire `{expected_rule}`; got {:?}",
+            rep.findings
+        );
+    }
+
+    // 2. Cross-file Python custom HTML-escape loop: safe for XSS, STILL fires Deser & Trust Boundary!
+    let py_utils = r#"
+def custom_html_escape(s: str):
+    immune = [',', '.', '-', '_', ' ']
+    ret = ''
+    for c in s:
+        if c.isalnum() or c in immune:
+            ret += c
+        else:
+            ret += '&#x3f;'
+    return ret
+"#;
+    let py_routes = r#"
+import base64
+import pickle
+import flask
+from flask import request
+from app_utils import custom_html_escape
+
+@app.route("/safe-xss")
+def safe_xss():
+    raw = request.args.get("q", "")
+    return custom_html_escape(raw)
+
+@app.route("/vuln-deser")
+def vuln_deser():
+    raw = request.args.get("p", "")
+    bar = custom_html_escape(raw)
+    return str(pickle.loads(base64.urlsafe_b64decode(bar)))
+
+@app.route("/vuln-tb")
+def vuln_tb():
+    raw = request.args.get("u", "")
+    bar = custom_html_escape(raw)
+    flask.session["userid"] = bar
+    return "ok"
+"#;
+    let rep_xfile = scanner
+        .scan_in_memory(&[
+            ("app_utils.py".to_string(), "python", py_utils.into()),
+            ("app_routes.py".to_string(), "python", py_routes.into()),
+        ])
+        .expect("scan cross-file python");
+    assert!(
+        !rep_xfile.findings.iter().any(|f| f.rule_id == "maple/xss"),
+        "Cross-file custom_html_escape MUST suppress XSS; got {:?}",
+        rep_xfile.findings
+    );
+    assert!(
+        rep_xfile
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/unsafe-deserialization"),
+        "Cross-file custom_html_escape MUST STILL fire Deserialization; got {:?}",
+        rep_xfile.findings
+    );
+    assert!(
+        rep_xfile
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/trust-boundary"),
+        "Cross-file custom_html_escape MUST STILL fire Trust Boundary; got {:?}",
+        rep_xfile.findings
+    );
+
+    // 3. Precision E2E cases (MUST ALL BE 0 FINDINGS!)
+    let safe_cases: &[(&str, &str, &str)] = &[
+        (
+            "W12JavaSafe.java",
+            "java",
+            r#"
+import javax.servlet.http.Cookie;
+import javax.servlet.http.HttpServletRequest;
+import java.io.File;
+import java.net.URI;
+import org.springframework.jdbc.core.JdbcTemplate;
+public class W12JavaSafe {
+    public void doPost(HttpServletRequest request, JdbcTemplate jdbc) throws Exception {
+        String raw = request.getParameter("id");
+        jdbc.queryForObject("SELECT username FROM users WHERE id = ?", new Object[] { raw }, String.class);
+        URI safeUri = new URI("file", null, "/var/app/files/readme.txt", null, null);
+        new File(safeUri).exists();
+    }
+}
+"#,
+        ),
+        (
+            "w12_py_safe.py",
+            "python",
+            r#"
+import configparser
+import os
+import pathlib
+from flask import request
+
+@app.route("/safe")
+def safe_handler(cursor):
+    raw = request.args.get("x", "")
+    cp = configparser.ConfigParser()
+    cp.add_section("cfg")
+    cp.set("cfg", "untrusted", raw)
+    cp.set("cfg", "trusted", "static.txt")
+    clean = cp.get("cfg", "trusted")
+    p = pathlib.Path("/var/app/docs") / clean
+    out = (
+        f"doc: {str(p)}\n"
+        f"{p.read_text()[:200]}"
+    )
+    sql = (
+        "SELECT id FROM docs "
+        "WHERE active = 1"
+    )
+    cursor.execute(sql)
+    if raw.isalnum():
+        os.system("echo " + raw)
+    return out
+"#,
+        ),
+        (
+            "w12_js_url_safe.js",
+            "javascript",
+            r#"
+function handle(req) {
+    const raw = req.query.path;
+    const u = new URL(raw, "https://allowed.example.com");
+    if (u.origin === "https://allowed.example.com") {
+        fetch(u);
+    }
+    const rawUrl = req.query.target;
+    const u2 = new URL(rawUrl, "https://allowed.example");
+    if (u2.hostname === "allowed.example") {
+        fetch(rawUrl);
+    }
+}
+"#,
+        ),
+    ];
+
+    for &(fname, lang, src) in safe_cases {
+        let rep = scanner
+            .scan_in_memory(&[(fname.to_string(), lang, src.into())])
+            .unwrap_or_else(|e| panic!("scan {fname}: {e}"));
+        assert!(
+            rep.findings.is_empty(),
+            "Wave 12 safe E2E `{fname}` MUST produce 0 findings; got {:?}",
+            rep.findings
+        );
+    }
+}
