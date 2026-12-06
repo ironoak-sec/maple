@@ -2012,6 +2012,7 @@ pub fn classify_sanitizer(
             return None;
         }
         if args_upper.contains("FILTER_SANITIZE_NUMBER_INT")
+            || args_upper.contains("FILTER_SANITIZE_NUMBER_FLOAT")
             || args_upper.contains("FILTER_VALIDATE_INT")
             || args_upper.contains("FILTER_VALIDATE_FLOAT")
             || args_upper.contains("FILTER_VALIDATE_BOOLEAN")
@@ -2026,10 +2027,18 @@ pub fn classify_sanitizer(
         {
             return Some(HAZ_XSS);
         }
+        if args_upper.contains("FILTER_SANITIZE_MAGIC_QUOTES")
+            || args_upper.contains("FILTER_SANITIZE_ADD_SLASHES")
+        {
+            return Some(HAZ_SQLI);
+        }
         return None;
     }
     if method_lower == "addslashes" {
-        return Some(HAZ_SQLI | HAZ_XPATHI);
+        // `addslashes` escapes `'`, `"`, `\`, `\0` — safe inside quoted SQL literals (verified by
+        // the SQL Differential AST Prover; unquoted SQL still fires!), but NOT sound for XPath 1.0
+        // (which has no backslash escapes) or POSIX shell single quotes (`\'` terminates `'...'`).
+        return Some(HAZ_SQLI);
     }
 
     // Ruby `CGI.escape` & `Rack::Utils.escape` / `Rack::Utils.set_cookie_header` perform
@@ -2147,8 +2156,10 @@ pub fn classify_sanitizer(
     if matches!(
         method_lower.as_str(),
         "escape_string"
+            | "escapestring"
             | "real_escape_string"
             | "mysqli_real_escape_string"
+            | "mysql_real_escape_string"
             | "pg_escape_string"
             | "pg_escape_identifier"
             | "quote_ident"
@@ -9826,7 +9837,25 @@ mod tests {
         );
         assert_eq!(
             classify_sanitizer("php", "addslashes", "addslashes", &[s("$x")]),
-            Some(HAZ_SQLI | HAZ_XPATHI)
+            Some(HAZ_SQLI)
+        );
+        assert_eq!(
+            classify_sanitizer(
+                "php",
+                "mysql_real_escape_string",
+                "mysql_real_escape_string",
+                &[s("$x")]
+            ),
+            Some(HAZ_SQLI)
+        );
+        assert_eq!(
+            classify_sanitizer(
+                "php",
+                "filter_var",
+                "filter_var",
+                &[s("$x"), s("FILTER_SANITIZE_MAGIC_QUOTES")]
+            ),
+            Some(HAZ_SQLI)
         );
         // Unverified `preg_match` / `in_array` MUST NOT blindly clear hazards in `classify_guard_predicate`
         // (lower.rs verifies the actual anchored PCRE pattern and strict `true` constant allowlist).

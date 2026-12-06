@@ -1449,6 +1449,25 @@ fn build_candidate_probes(
             });
         }
 
+        // Probe Alphabet Soundness: for SQL whitespace probes when `charset` contains NO ASCII
+        // letters and NO SQL operators/quotes/delimiters (e.g., digits + PCRE trailing `\n` from
+        // `preg_match("/^[0-9]*$/", $x)`), never synthesize letter tokens (`maplep`) outside
+        // `charset`; test trailing whitespace instead (while any charset with alpha or SQL
+        // operators still runs full mid-token and compound probes).
+        if parser == ProbeParser::Sql
+            && matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+            && charset.intersect(MapleCharSet128::alpha()).is_empty()
+            && charset
+                .intersect(MapleCharSet128::from_bytes(b"'\"\\;()=*-/<>,+"))
+                .is_empty()
+        {
+            probes.push(CandidateProbe {
+                probe: format!("{token}{ch}"),
+                witness_chars: single_cs,
+            });
+            continue;
+        }
+
         // Mid-token split probe.
         probes.push(CandidateProbe {
             probe: format!("{token}{ch}maplep"),
@@ -1961,6 +1980,15 @@ pub fn prove_differential_ast(
     };
 
     if !is_valid_baseline(lang, &safe_tree) {
+        // Dialect-tolerant SQL fallback: when a SQL sink template uses non-ANSI dialect syntax
+        // (e.g. MS Access `&` string concat or single-quoted table/column names) that causes a
+        // baseline parse error in Ironoak's ANSI SQL grammar, fall back to exact lexical quote
+        // context analysis (`sql_quote_context_at`) across every active hole so unquoted SQL
+        // with `after_sql_escape()` is STILL caught and quoted SQL with `after_sql_escape()` is
+        // still proven safe!
+        if lang == EmbeddedLang::Sql && contains_sql_statement_keyword(&safe_template) {
+            return prove_sql_lexical_quote_fallback(&safe_template, &occs, &active_holes);
+        }
         return DifferentialVerdict::Inconclusive;
     }
 
@@ -2085,6 +2113,118 @@ pub fn prove_differential_ast(
         slots_checked,
         summary: format!(
             "proven AST-invariant across {slots_checked} tainted {lang_prefix} slot(s)"
+        ),
+    }
+}
+
+/// Lexical SQL quote-context fallback for `prove_differential_ast(EmbeddedLang::Sql, ...)` when a
+/// SQL sink template contains dialect-specific syntax outside ANSI SQL.
+fn prove_sql_lexical_quote_fallback(
+    safe_template: &str,
+    occs: &[HoleOccurrence],
+    active_holes: &[HoleConstraint],
+) -> DifferentialVerdict {
+    // Match SQL quotes, semicolons, parens, comparison/wildcard/bitwise/concat/comment-start
+    // operators (do NOT treat bare `-` alone as SQLi breakout since signed integers `^-?[0-9]+$`
+    // permit a leading minus sign without comments or operators!).
+    const SQL_UNQUOTED_PUNCT: MapleCharSet128 = MapleCharSet128::from_bytes(b";'\"\\()=*<>|&/");
+    const SQL_COMMENT_BREAK: MapleCharSet128 = MapleCharSet128::from_bytes(b"\r\n*/");
+    const SQL_WS: MapleCharSet128 = MapleCharSet128::from_bytes(b" \t\n\r");
+
+    let mut slots_checked = 0usize;
+    for hole in active_holes {
+        slots_checked += 1;
+        if hole.charset.is_empty() {
+            continue;
+        }
+        for occ in occs.iter().filter(|o| o.hole_id == hole.hole_id) {
+            if is_in_sql_comment(safe_template, occ.start) {
+                let cbreak = hole.charset.intersect(SQL_COMMENT_BREAK);
+                if !cbreak.is_empty() {
+                    return DifferentialVerdict::AstMutated {
+                        hole_id: hole.hole_id,
+                        var_id: hole.var_id,
+                        rule_id: EmbeddedLang::Sql.rule_id(),
+                        lang: EmbeddedLang::Sql,
+                        slot_description: "SQL comment breakout".to_string(),
+                        witness_probe: if cbreak.contains_byte(b'\n') {
+                            "\n OR 1=1".to_string()
+                        } else {
+                            "*/ OR 1=1".to_string()
+                        },
+                        witness_chars: cbreak,
+                    };
+                }
+                continue;
+            }
+            match sql_quote_context_at(safe_template, occ.start) {
+                Some(b'\'') => {
+                    let witness = hole.charset.intersect(SQL_SINGLE_QUOTED_CHARSET);
+                    if !witness.is_empty() {
+                        return DifferentialVerdict::AstMutated {
+                            hole_id: hole.hole_id,
+                            var_id: hole.var_id,
+                            rule_id: EmbeddedLang::Sql.rule_id(),
+                            lang: EmbeddedLang::Sql,
+                            slot_description: "SQL single-quoted string literal".to_string(),
+                            witness_probe: if witness.contains_byte(b'\'') {
+                                "'".to_string()
+                            } else {
+                                "\\".to_string()
+                            },
+                            witness_chars: witness,
+                        };
+                    }
+                }
+                Some(b'"') => {
+                    let witness = hole.charset.intersect(SQL_DOUBLE_QUOTED_CHARSET);
+                    if !witness.is_empty() {
+                        return DifferentialVerdict::AstMutated {
+                            hole_id: hole.hole_id,
+                            var_id: hole.var_id,
+                            rule_id: EmbeddedLang::Sql.rule_id(),
+                            lang: EmbeddedLang::Sql,
+                            slot_description: "SQL double-quoted literal/identifier".to_string(),
+                            witness_probe: if witness.contains_byte(b'"') {
+                                "\"".to_string()
+                            } else {
+                                "\\".to_string()
+                            },
+                            witness_chars: witness,
+                        };
+                    }
+                }
+                _ => {
+                    let punct = hole.charset.intersect(SQL_UNQUOTED_PUNCT);
+                    let has_kw_breakout =
+                        !hole.charset.intersect(MapleCharSet128::alpha()).is_empty()
+                            && !hole.charset.intersect(SQL_WS).is_empty();
+                    if !punct.is_empty() || has_kw_breakout {
+                        let witness = if !punct.is_empty() {
+                            punct
+                        } else {
+                            hole.charset.intersect(SQL_WS)
+                        };
+                        return DifferentialVerdict::AstMutated {
+                            hole_id: hole.hole_id,
+                            var_id: hole.var_id,
+                            rule_id: EmbeddedLang::Sql.rule_id(),
+                            lang: EmbeddedLang::Sql,
+                            slot_description: "unquoted SQL expression".to_string(),
+                            witness_probe: "1 OR 1=1".to_string(),
+                            witness_chars: witness,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    DifferentialVerdict::AstInvariant {
+        lang: EmbeddedLang::Sql,
+        slots_checked,
+        summary: format!(
+            "proven quote-context invariant across {slots_checked} tainted SQL slot(s)"
         ),
     }
 }

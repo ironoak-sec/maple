@@ -222,8 +222,28 @@ struct FileLowerCtx<'s> {
     /// TypeScript/JS `class-validator` field decorators (`@Matches`, `@IsIn`, `@IsInt`, `@IsUUID`,
     /// `@IsAlphanumeric`, `@IsAlpha`) per-field compiled constraints (`(ClassName, field_lower) -> SchemaCharsetConstraint`).
     ts_class_validator_fields: HashMap<(String, String), SchemaCharsetConstraint>,
+    /// Body-driven in-place class field sanitizer methods (`(ClassName, method_name) -> FieldSanitizerEffect`).
+    /// Strictly populated ONLY for straight-line unconditional `$this->f = <builtin_san>($this->f)`
+    /// methods with no subsequent overwrites or subclass overrides.
+    class_field_sanitizers: HashMap<(String, String), FieldSanitizerEffect>,
+    /// Concrete methods defined on classes in this file (`(ClassName, method_name)`), so local
+    /// user-defined class getters (`$sanitizer->getData()`) are NEVER misclassified as external
+    /// framework HTTP sources by `catalog::classify_source_call_with_args`.
+    defined_class_methods: HashSet<(String, String)>,
     go_imports_math_rand: bool,
     php_has_expat_ext_entity: bool,
+}
+
+/// Verified straight-line in-place field sanitization effect of a class method
+/// (`$this->field = <sanitizer>($this->field)`).
+#[derive(Clone, Debug)]
+struct FieldSanitizerEffect {
+    field_name: String,
+    clear_mask: u64,
+    charset: Option<MapleCharSet128>,
+    /// `true` iff EVERY field of the class is sanitized by this method and the class is not
+    /// subclassed in this file (so sanitizing the receiver slot cannot mask another unsanitized field).
+    all_fields_sanitized: bool,
 }
 
 /// Algebraic constraint compiled from a declarative schema validator field or root schema.
@@ -395,6 +415,8 @@ fn prescan_file_lower_ctx<'s>(
     let mut rails_validated_classes = HashSet::new();
     let mut java_record_components = HashMap::new();
     let mut java_record_overridden_methods = HashSet::new();
+    let mut class_field_sanitizers = HashMap::new();
+    let mut defined_class_methods = HashSet::new();
     let mut go_imports_math_rand = false;
     let mut php_has_expat_ext_entity = false;
 
@@ -644,6 +666,17 @@ fn prescan_file_lower_ctx<'s>(
             &mut rails_field_patterns,
         );
     }
+    if matches!(
+        language,
+        "php" | "php_only" | "python" | "java" | "csharp" | "javascript" | "typescript"
+    ) {
+        prescan_class_field_sanitizers(
+            language,
+            root,
+            &mut class_field_sanitizers,
+            &mut defined_class_methods,
+        );
+    }
 
     FileLowerCtx {
         resource_properties,
@@ -664,6 +697,8 @@ fn prescan_file_lower_ctx<'s>(
         java_record_overridden_methods,
         py_schema_class_fields,
         ts_class_validator_fields,
+        class_field_sanitizers,
+        defined_class_methods,
         go_imports_math_rand,
         php_has_expat_ext_entity,
     }
@@ -12218,6 +12253,58 @@ fn lower_assign_pair(
             return rhs_var;
         }
         emit_store_key_node(fb, obj_var, key_node, rhs_var, span, depth + 1);
+        // Indexed write into an instance field (`$this->input[1] = $_GET['UserData']`):
+        // propagate stored taint into `this` and class-field provenance so peer getters
+        // (`return $this->input[1]`) see constructor/setter-populated array elements!
+        if let Some((base_obj, field_name)) = decompose_field_lhs(node_text(obj_node).trim())
+            && matches!(base_obj.as_str(), "self" | "this" | "$this")
+        {
+            let this_var = fb.get_or_alloc_var(&base_obj);
+            fb.emit(
+                MapleInst {
+                    op: OP_STORE_FIELD_SUMMARY,
+                    aux: 0,
+                    dst: 0,
+                    src1: this_var,
+                    src2: rhs_var,
+                    imm: 0,
+                },
+                span,
+            );
+            if fb.is_constructor {
+                fb.emit(
+                    MapleInst {
+                        op: OP_MERGE,
+                        aux: 0,
+                        dst: this_var,
+                        src1: this_var,
+                        src2: rhs_var,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_merge_metadata(this_var, this_var, rhs_var);
+            }
+            let from_ctor_param = fb.var_param_origin.get(&rhs_var).copied();
+            let mut source_mask = fb.var_source_mask.get(&rhs_var).copied().unwrap_or(0);
+            if source_mask == 0
+                && fb
+                    .lookup_var_type(Some(rhs_text))
+                    .is_some_and(|ty| catalog::is_request_handle_param(rhs_text, &ty))
+            {
+                source_mask = maple_abi::BIT_HTTP_PARAM | ALL_INJECTION_HAZ;
+            }
+            let is_setter = fb.name.to_ascii_lowercase().starts_with("set");
+            if fb.is_constructor || is_setter || from_ctor_param.is_some() || source_mask != 0 {
+                fb.record_class_field_flow(
+                    &field_name,
+                    FieldFlow {
+                        from_ctor_param,
+                        source_mask,
+                    },
+                );
+            }
+        }
         return rhs_var;
     }
 
@@ -15226,7 +15313,8 @@ fn try_lower_binary_expr(
                 .filter(|items| !items.is_empty())
                 .cloned()
                 .unwrap_or_else(|| vec![rhs]);
-            let (parts, used_count) = split_format_parts(&fmt_str, &val_args);
+            let (parts, used_count) =
+                split_format_parts_with_coercion(fb, &fmt_str, &val_args, span);
             let mut fmt_acc = emit_interleaved_str_parts(fb, &parts, span);
             for &extra_v in val_args.iter().skip(used_count) {
                 let tmp = fb.alloc_tmp();
@@ -18676,6 +18764,10 @@ fn lower_call_expr(
             if filt_upper.contains("FILTER_SANITIZE_SPECIAL_CHARS")
                 || filt_upper.contains("FILTER_SANITIZE_FULL_SPECIAL_CHARS")
             {
+                let no_encode_quotes = arg_texts.get(2).is_some_and(|s| {
+                    s.to_ascii_uppercase()
+                        .contains("FILTER_FLAG_NO_ENCODE_QUOTES")
+                });
                 let dst = fb.alloc_tmp();
                 fb.emit(
                     MapleInst {
@@ -18696,6 +18788,62 @@ fn lower_call_expr(
                 }
                 let prev = fb.var_sanitize_mask.get(&input_v).copied().unwrap_or(0);
                 fb.var_sanitize_mask.insert(dst, prev | HAZ_XSS);
+                if no_encode_quotes {
+                    let cs = MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"<>&"));
+                    let mask_idx = fb.intern_charset_mask(cs);
+                    let narrowed = fb.alloc_tmp();
+                    fb.emit(
+                        MapleInst {
+                            op: OP_CHARSET_INTERSECT,
+                            aux: 0,
+                            dst: narrowed,
+                            src1: dst,
+                            src2: 0,
+                            imm: mask_idx,
+                        },
+                        span,
+                    );
+                    fb.emit_copy_metadata(narrowed, dst);
+                    return narrowed;
+                }
+                return dst;
+            }
+            if filt_upper.contains("FILTER_SANITIZE_MAGIC_QUOTES")
+                || filt_upper.contains("FILTER_SANITIZE_ADD_SLASHES")
+            {
+                let san_tmp = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_SANITIZE,
+                        aux: 0,
+                        dst: san_tmp,
+                        src1: input_v,
+                        src2: 0,
+                        imm: HAZ_SQLI,
+                    },
+                    span,
+                );
+                let mask_idx = fb.intern_charset_mask(MapleCharSet128::after_sql_escape());
+                let dst = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_CHARSET_INTERSECT,
+                        aux: 0,
+                        dst,
+                        src1: san_tmp,
+                        src2: 0,
+                        imm: mask_idx,
+                    },
+                    span,
+                );
+                if let Some(&p) = fb.var_param_origin.get(&input_v) {
+                    fb.var_param_origin.insert(dst, p);
+                }
+                if let Some(&sm) = fb.var_source_mask.get(&input_v) {
+                    fb.var_source_mask.insert(dst, sm & !HAZ_SQLI);
+                }
+                let prev = fb.var_sanitize_mask.get(&input_v).copied().unwrap_or(0);
+                fb.var_sanitize_mask.insert(dst, prev | HAZ_SQLI);
                 return dst;
             }
             // `FILTER_SANITIZE_EMAIL` / `FILTER_VALIDATE_EMAIL` / unknown filters do NOT clear
@@ -18714,6 +18862,146 @@ fn lower_call_expr(
             );
             fb.emit_copy_metadata(dst, input_v);
             return dst;
+        }
+        if method_lower == "filter_input" && arg_vars.len() >= 2 {
+            let input_type_upper = arg_texts
+                .first()
+                .map(|s| s.to_ascii_uppercase())
+                .unwrap_or_default();
+            let src_bit = if input_type_upper.contains("INPUT_COOKIE") {
+                maple_abi::BIT_HTTP_COOKIE
+            } else if input_type_upper.contains("INPUT_ENV") {
+                maple_abi::BIT_ENV_VAR
+            } else if input_type_upper.contains("INPUT_SERVER") {
+                maple_abi::BIT_HTTP_HEADER
+            } else {
+                maple_abi::BIT_HTTP_PARAM
+            };
+            let filt_upper = arg_texts
+                .get(2)
+                .map(|s| s.to_ascii_uppercase())
+                .unwrap_or_default();
+            if filt_upper.contains("FILTER_SANITIZE_NUMBER_INT")
+                || filt_upper.contains("FILTER_SANITIZE_NUMBER_FLOAT")
+                || filt_upper.contains("FILTER_VALIDATE_INT")
+                || filt_upper.contains("FILTER_VALIDATE_FLOAT")
+                || filt_upper.contains("FILTER_VALIDATE_BOOLEAN")
+                || filt_upper.contains("FILTER_VALIDATE_BOOL")
+                || filt_upper.contains("FILTER_VALIDATE_IP")
+                || filt_upper.contains("FILTER_VALIDATE_MAC")
+            {
+                let dst = fb.emit_unknown_clean(span);
+                let cs = if filt_upper.contains("FILTER_VALIDATE_IP")
+                    || filt_upper.contains("FILTER_VALIDATE_MAC")
+                {
+                    MapleCharSet128::hex().union(MapleCharSet128::from_bytes(b".:-"))
+                } else {
+                    MapleCharSet128::digits().union(MapleCharSet128::from_bytes(b"+-.eE"))
+                };
+                let mask_idx = fb.intern_charset_mask(cs);
+                let narrowed = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_CHARSET_INTERSECT,
+                        aux: 0,
+                        dst: narrowed,
+                        src1: dst,
+                        src2: 0,
+                        imm: mask_idx,
+                    },
+                    span,
+                );
+                fb.var_sanitize_mask.insert(narrowed, ALL_INJECTION_HAZ);
+                return narrowed;
+            }
+            let src_var = fb.alloc_tmp();
+            let raw_mask = src_bit | ALL_INJECTION_HAZ;
+            fb.emit(
+                MapleInst {
+                    op: OP_SOURCE,
+                    aux: 0,
+                    dst: src_var,
+                    src1: 0,
+                    src2: 0,
+                    imm: raw_mask,
+                },
+                span,
+            );
+            fb.var_source_mask.insert(src_var, raw_mask);
+            if filt_upper.contains("FILTER_SANITIZE_SPECIAL_CHARS")
+                || filt_upper.contains("FILTER_SANITIZE_FULL_SPECIAL_CHARS")
+            {
+                let no_encode_quotes = arg_texts.get(3).is_some_and(|s| {
+                    s.to_ascii_uppercase()
+                        .contains("FILTER_FLAG_NO_ENCODE_QUOTES")
+                });
+                let dst = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_SANITIZE,
+                        aux: 0,
+                        dst,
+                        src1: src_var,
+                        src2: 0,
+                        imm: HAZ_XSS,
+                    },
+                    span,
+                );
+                fb.var_source_mask.insert(dst, raw_mask & !HAZ_XSS);
+                fb.var_sanitize_mask.insert(dst, HAZ_XSS);
+                if no_encode_quotes {
+                    let cs = MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"<>&"));
+                    let mask_idx = fb.intern_charset_mask(cs);
+                    let narrowed = fb.alloc_tmp();
+                    fb.emit(
+                        MapleInst {
+                            op: OP_CHARSET_INTERSECT,
+                            aux: 0,
+                            dst: narrowed,
+                            src1: dst,
+                            src2: 0,
+                            imm: mask_idx,
+                        },
+                        span,
+                    );
+                    fb.emit_copy_metadata(narrowed, dst);
+                    return narrowed;
+                }
+                return dst;
+            }
+            if filt_upper.contains("FILTER_SANITIZE_MAGIC_QUOTES")
+                || filt_upper.contains("FILTER_SANITIZE_ADD_SLASHES")
+            {
+                let san_tmp = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_SANITIZE,
+                        aux: 0,
+                        dst: san_tmp,
+                        src1: src_var,
+                        src2: 0,
+                        imm: HAZ_SQLI,
+                    },
+                    span,
+                );
+                let mask_idx = fb.intern_charset_mask(MapleCharSet128::after_sql_escape());
+                let dst = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_CHARSET_INTERSECT,
+                        aux: 0,
+                        dst,
+                        src1: san_tmp,
+                        src2: 0,
+                        imm: mask_idx,
+                    },
+                    span,
+                );
+                fb.var_source_mask.insert(dst, raw_mask & !HAZ_SQLI);
+                fb.var_sanitize_mask.insert(dst, HAZ_SQLI);
+                return dst;
+            }
+            return src_var;
         }
     }
 
@@ -20386,7 +20674,16 @@ fn lower_call_expr(
     }
     let is_local_cookie_accessor = matches!(method_name.as_str(), "getValue" | "getName")
         && resolved_recv_var.is_some_and(|rv| fb.cookie_vars.contains(&rv));
+    let is_defined_local_class_method = recv_type_opt
+        .as_ref()
+        .or_else(|| resolved_recv_var.and_then(|rv| fb.var_resolved_type.get(&rv)))
+        .is_some_and(|cls| {
+            fb.file_ctx
+                .defined_class_methods
+                .contains(&(cls.clone(), method_name.clone()))
+        });
     if !is_local_cookie_accessor
+        && !is_defined_local_class_method
         && let Some(source_mask) = catalog::classify_source_call_with_args(
             fb.language,
             &callee_raw,
@@ -21340,7 +21637,22 @@ fn lower_call_expr(
     if let Some(clear_mask) =
         catalog::classify_sanitizer(fb.language, &callee_raw, &method_name, &arg_texts)
     {
-        let input_var = if let Some(&first_arg) = arg_vars.first() {
+        // PHP procedural 2-arg DB escapers (`mysqli_real_escape_string($conn, $str)`,
+        // `pg_escape_string($conn, $str)`, `pg_escape_literal($conn, $str)`) pass the DB handle
+        // as arg 0 and the untrusted string payload as arg 1!
+        let php_second_arg_escaper = matches!(fb.language, "php" | "php_only")
+            && receiver_opt.is_none()
+            && arg_vars.len() >= 2
+            && matches!(
+                method_lower.as_str(),
+                "mysqli_real_escape_string"
+                    | "pg_escape_string"
+                    | "pg_escape_literal"
+                    | "pg_escape_identifier"
+            );
+        let input_var = if php_second_arg_escaper {
+            arg_vars[1]
+        } else if let Some(&first_arg) = arg_vars.first() {
             first_arg
         } else if let Some(rv) = recv_expr_var {
             rv
@@ -21406,7 +21718,14 @@ fn lower_call_expr(
             }
         }
 
-        if let Some(cs) = charset::charset_for_builtin_sanitizer(&callee_lower) {
+        let builtin_cs = if matches!(fb.language, "php" | "php_only")
+            && matches!(method_lower.as_str(), "htmlspecialchars" | "htmlentities")
+        {
+            Some(charset::charset_for_php_html_escape(&arg_texts))
+        } else {
+            charset::charset_for_builtin_sanitizer(&callee_lower)
+        };
+        if let Some(cs) = builtin_cs {
             let mask_idx = fb.intern_charset_mask(cs);
             let dst = fb.alloc_tmp();
             fb.emit(
@@ -23152,6 +23471,83 @@ fn lower_call_expr(
             }
         })
     });
+
+    // Body-driven in-place class field sanitizer method (`$obj->sanitize()` where the method body
+    // unconditionally executes `$this->data = <sanitizer>($this->data)` across all fields of the
+    // non-subclassed receiver class): apply the exact `OP_SANITIZE` + `OP_CHARSET_INTERSECT` in
+    // place on `receiver_var` so subsequent `$obj->getData()` inherits the exact sanitized taint
+    // AND surviving charset (allowing quoted SQL to prove safe while unquoted SQL / XPath / CMDi
+    // still fire!).
+    let eff_recv_cls = recv_type_opt
+        .clone()
+        .or_else(|| receiver_var.and_then(|rv| fb.var_resolved_type.get(&rv).cloned()));
+    if let Some(rv) = receiver_var
+        && let Some(ref cls) = eff_recv_cls
+        && let Some(eff) = fb
+            .file_ctx
+            .class_field_sanitizers
+            .get(&(cls.clone(), method_name.clone()))
+            .cloned()
+        && eff.all_fields_sanitized
+    {
+        let san_tmp = fb.alloc_tmp();
+        fb.emit(
+            MapleInst {
+                op: OP_SANITIZE,
+                aux: 0,
+                dst: san_tmp,
+                src1: rv,
+                src2: 0,
+                imm: eff.clear_mask,
+            },
+            span,
+        );
+        let final_v = if let Some(cs) = eff.charset {
+            let mask_idx = fb.intern_charset_mask(cs);
+            let cs_tmp = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_CHARSET_INTERSECT,
+                    aux: 0,
+                    dst: cs_tmp,
+                    src1: san_tmp,
+                    src2: 0,
+                    imm: mask_idx,
+                },
+                span,
+            );
+            cs_tmp
+        } else {
+            san_tmp
+        };
+        fb.emit(
+            MapleInst {
+                op: OP_COPY,
+                aux: 0,
+                dst: rv,
+                src1: final_v,
+                src2: 0,
+                imm: 0,
+            },
+            span,
+        );
+        fb.emit(
+            MapleInst {
+                op: OP_STORE_KEY,
+                aux: 1,
+                dst: rv,
+                src1: 0,
+                src2: final_v,
+                imm: fnv1a_56(eff.field_name.as_bytes()),
+            },
+            span,
+        );
+        let prev = fb.var_sanitize_mask.get(&rv).copied().unwrap_or(0);
+        fb.var_sanitize_mask.insert(rv, prev | eff.clear_mask);
+        if let Some(&sm) = fb.var_source_mask.get(&rv) {
+            fb.var_source_mask.insert(rv, sm & !eff.clear_mask);
+        }
+    }
 
     let is_c_freeing_call = is_c_or_cpp(fb.language)
         && (fb.file_ctx.c_freeing_fns.contains(&method_name)
@@ -25327,7 +25723,7 @@ fn lower_taint_preserving_transformer(
         } else {
             &[]
         };
-        let (parts, used_count) = split_format_parts(fs, val_args);
+        let (parts, used_count) = split_format_parts_with_coercion(fb, fs, val_args, span);
         let mut fmt_acc = emit_interleaved_str_parts(fb, &parts, span);
         for &extra_v in val_args.iter().skip(used_count) {
             let tmp = fb.alloc_tmp();
@@ -29468,7 +29864,8 @@ fn method_returns_class_field(
                 .or_else(|| expr_txt.strip_prefix("$this->"))
             {
                 let f = field.trim();
-                if is_simple_ident(f) {
+                let base_f = f.split('[').next().unwrap_or(f).trim();
+                if is_simple_ident(base_f) {
                     return true;
                 }
             }
@@ -45823,7 +46220,14 @@ fn prescan_class_field_flows(
                             let bt = node_text(bn);
                             if let Some((lhs_raw, rhs_raw)) = bt.split_once('=')
                                 && !rhs_raw.starts_with('=')
-                                && let Some((obj_t, field_n)) = decompose_field_lhs(lhs_raw.trim())
+                                && let Some((obj_t, field_n)) = decompose_field_lhs(
+                                    lhs_raw
+                                        .trim()
+                                        .split('[')
+                                        .next()
+                                        .unwrap_or(lhs_raw.trim())
+                                        .trim(),
+                                )
                                 && matches!(obj_t.as_str(), "self" | "this" | "$this")
                             {
                                 let rhs_clean = rhs_raw.trim().trim_end_matches(';').trim();
@@ -45871,6 +46275,392 @@ fn prescan_class_field_flows(
         }
         push_children_rev(&mut stack, cur);
     }
+}
+
+/// Prescans straight-line unconditional in-place class field sanitizer methods
+/// (`$this->data = mysql_real_escape_string($this->data)`, `self.val = int(self.val)`, etc.)
+/// strictly from method bodies (ZERO method-name heuristics).
+fn prescan_class_field_sanitizers(
+    language: &str,
+    root: NodeRef<'_, '_>,
+    out: &mut HashMap<(String, String), FieldSanitizerEffect>,
+    defined_methods_out: &mut HashSet<(String, String)>,
+) {
+    let mut class_nodes: Vec<(String, NodeRef<'_, '_>)> = Vec::new();
+    let mut subclassed: HashSet<String> = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        if matches!(
+            cur.kind(),
+            "class_declaration"
+                | "class_definition"
+                | "class_expression"
+                | "struct_declaration"
+                | "class_specifier"
+        ) && let Some(cname) = extract_type_name(language, cur)
+        {
+            for h in extract_type_hierarchies(language, &cname, cur) {
+                subclassed.insert(h.parent);
+            }
+            class_nodes.push((cname, cur));
+        }
+        push_children_rev(&mut stack, cur);
+    }
+
+    for (cname, cnode) in class_nodes {
+        let is_subclassed = subclassed.contains(&cname);
+        let mut all_fields: HashSet<String> = HashSet::new();
+        let mut fstack = vec![cnode];
+        while let Some(n) = fstack.pop() {
+            let nk = n.kind();
+            if matches!(
+                nk,
+                "property_declaration"
+                    | "property_element"
+                    | "field_declaration"
+                    | "public_field_definition"
+                    | "property_definition"
+            ) {
+                if matches!(language, "php" | "php_only") {
+                    let nt = node_text(n);
+                    for tok in
+                        nt.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+                    {
+                        if let Some(rest) = tok.strip_prefix('$')
+                            && is_simple_ident(rest)
+                            && rest != "this"
+                        {
+                            all_fields.insert(rest.to_string());
+                        }
+                    }
+                } else {
+                    // Non-PHP class field declarations (`private String a, b;`, `a: string;`,
+                    // `public string Data { get; set; }`): extract every declared field identifier
+                    // before any `=` initializer, `:` type annotation, or `{` accessor block.
+                    let nt = node_text(n);
+                    let decl_head = nt.split('=').next().unwrap_or(nt).trim();
+                    let decl_head = decl_head.split(':').next().unwrap_or(decl_head).trim();
+                    let decl_head = decl_head.split('{').next().unwrap_or(decl_head).trim();
+                    let decl_head = decl_head.trim_end_matches(';').trim();
+                    for seg in decl_head.split(',') {
+                        if let Some(last_tok) = seg
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .rfind(|t| !t.is_empty())
+                            && is_simple_ident(last_tok)
+                            && !matches!(
+                                last_tok,
+                                "public"
+                                    | "private"
+                                    | "protected"
+                                    | "static"
+                                    | "final"
+                                    | "readonly"
+                                    | "const"
+                                    | "var"
+                                    | "let"
+                                    | "volatile"
+                                    | "transient"
+                            )
+                        {
+                            all_fields.insert(last_tok.to_string());
+                        }
+                    }
+                }
+            }
+            // Record every `this.f` / `self.f` / `$this->f` field access (read OR write) anywhere
+            // in the class body so multi-field classes in ANY language always record all fields.
+            let nt_trim = node_text(n).trim();
+            if !nt_trim.contains('(')
+                && let Some((obj_t, field_n)) =
+                    decompose_field_lhs(nt_trim.split('[').next().unwrap_or(nt_trim).trim())
+                && matches!(obj_t.as_str(), "self" | "this" | "$this")
+            {
+                all_fields.insert(field_n);
+            }
+            if matches!(
+                nk,
+                "assignment"
+                    | "assignment_expression"
+                    | "statement_assignment"
+                    | "statement_assignment_expression"
+                    | "statement_expression"
+                    | "s_assign"
+                    | "assigned_operand"
+                    | "assignment_statement"
+            ) && let Some((lhs_raw, rhs_raw)) = node_text(n).split_once('=')
+                && !rhs_raw.starts_with('=')
+                && let Some((obj_t, field_n)) = decompose_field_lhs(
+                    lhs_raw
+                        .trim()
+                        .split('[')
+                        .next()
+                        .unwrap_or(lhs_raw.trim())
+                        .trim(),
+                )
+                && matches!(obj_t.as_str(), "self" | "this" | "$this")
+            {
+                all_fields.insert(field_n);
+            }
+            push_children_rev(&mut fstack, n);
+        }
+
+        let mut mstack = vec![cnode];
+        while let Some(mn) = mstack.pop() {
+            if is_function_node(language, mn) {
+                if let Some((mname, _params, Some(body))) = extract_function_parts(language, mn) {
+                    defined_methods_out.insert((cname.clone(), mname.clone()));
+                    let is_ctor = mn.kind() == "constructor_declaration"
+                        || matches!(
+                            mname.as_str(),
+                            "constructor" | "__init__" | "__construct" | "initialize" | "init"
+                        )
+                        || mname == cname;
+                    if !is_ctor
+                        && !is_subclassed
+                        && !all_fields.is_empty()
+                        && let Some(san_map) =
+                            extract_straight_line_field_sanitizers(language, body)
+                        && san_map.len() == 1
+                        && let Some((fname, (clear_mask, charset))) = san_map.into_iter().next()
+                    {
+                        let all_fields_sanitized =
+                            all_fields.len() == 1 && all_fields.contains(&fname);
+                        if all_fields_sanitized {
+                            out.insert(
+                                (cname.clone(), mname),
+                                FieldSanitizerEffect {
+                                    field_name: fname,
+                                    clear_mask,
+                                    charset,
+                                    all_fields_sanitized: true,
+                                },
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+            push_children_rev(&mut mstack, mn);
+        }
+    }
+}
+
+/// Extracts unconditional straight-line `$this->field = <builtin_sanitizer>($this->field)` effects
+/// from a method body, rejecting any method with conditional branches, loops, early returns/throws,
+/// short-circuit operators (`&&`, `||`, `and`, `or`, `??`), outer concatenation/binary expressions,
+/// or subsequent overwrites of the field.
+fn extract_straight_line_field_sanitizers(
+    language: &str,
+    body: NodeRef<'_, '_>,
+) -> Option<HashMap<String, (u64, Option<MapleCharSet128>)>> {
+    let mut chk = vec![body];
+    while let Some(cur) = chk.pop() {
+        let ck = cur.kind();
+        if is_if_node(cur)
+            || is_switch_node(cur)
+            || is_loop_node(cur)
+            || is_return_node(cur)
+            || is_function_node(language, cur)
+            || (matches!(ck, "conditional_expression" | "ternary_expression")
+                && cur.children().count() >= 3)
+            || matches!(
+                ck,
+                "try_statement"
+                    | "catch_clause"
+                    | "switch_statement"
+                    | "match_expression"
+                    | "throw_statement"
+                    | "throw_expression"
+                    | "goto_statement"
+                    | "yield_statement"
+                    | "yield_from_expression"
+            )
+        {
+            return None;
+        }
+        // Reject short-circuit boolean/null-coalescing expressions (`$c && ($this->data = ...)`,
+        // `$c || ...`, `$c and ...`, `$c or ...`, `$a ?? ...`). Check `kids.len() >= 3` so single-
+        // child LR(1) precedence wrappers (`logical_or_expression -> logical_and_expression`) pass!
+        if matches!(
+            ck,
+            "logical_and_expression"
+                | "logical_or_expression"
+                | "boolean_operator"
+                | "binary_expression"
+                | "coalesce_expression"
+                | "null_coalescing_expression"
+                | "short_circuit_expression"
+        ) {
+            let kids: Vec<_> = cur
+                .children()
+                .filter(|c| !node_text(*c).trim().is_empty())
+                .collect();
+            if kids.len() >= 3
+                && kids.iter().any(|k| {
+                    let op = node_text(*k).trim();
+                    op.eq_ignore_ascii_case("and")
+                        || op.eq_ignore_ascii_case("or")
+                        || matches!(op, "&&" | "||" | "??" | "?")
+                })
+            {
+                return None;
+            }
+        }
+        push_children_rev(&mut chk, cur);
+    }
+
+    let mut sanitized: HashMap<String, (u64, Option<MapleCharSet128>)> = HashMap::new();
+    let mut stack = vec![body];
+    while let Some(cur) = stack.pop() {
+        let ck = cur.kind();
+        if matches!(
+            ck,
+            "assignment"
+                | "assignment_expression"
+                | "statement_assignment"
+                | "statement_assignment_expression"
+                | "statement_expression"
+                | "s_assign"
+                | "assigned_operand"
+                | "assignment_statement"
+        ) {
+            let kids: Vec<_> = cur
+                .children()
+                .filter(|c| {
+                    let t = node_text(*c).trim();
+                    !t.is_empty() && t != ";"
+                })
+                .collect();
+            // Require a direct simple assignment `LHS = RHS` (reject compound `.=` / `+=` and
+            // inspect ONLY the unwrapped root RHS expression node — never descending into binary
+            // concatenations like `intval($this->data) . $_GET['evil']`!).
+            if kids.len() == 3
+                && node_text(kids[1]).trim() == "="
+                && let Some((obj_t, field_n)) = decompose_field_lhs(node_text(kids[0]).trim())
+                && matches!(obj_t.as_str(), "self" | "this" | "$this")
+            {
+                let expected_arg = format!("{obj_t}->{field_n}");
+                let expected_dot = format!("{obj_t}.{field_n}");
+                let rhs_unwrapped = unwrap_transparent_expr(kids[2]);
+                let mut effect: Option<(u64, Option<MapleCharSet128>)> = None;
+                if let Some(parts) = decompose_call(rhs_unwrapped) {
+                    let arg_texts: Vec<String> = parts
+                        .args
+                        .iter()
+                        .map(|a| node_text(*a).trim().to_string())
+                        .collect();
+                    let callee_lower = parts.callee_raw.to_ascii_lowercase();
+                    let (_, method_name) = split_callee(&parts.callee_raw);
+                    let method_lower = method_name.to_ascii_lowercase();
+
+                    let is_self_field_arg = |idx: usize| -> bool {
+                        arg_texts.get(idx).is_some_and(|a| {
+                            let t = a.trim();
+                            t == expected_arg || t == expected_dot
+                        })
+                    };
+
+                    if matches!(language, "php" | "php_only")
+                        && callee_lower.trim_start_matches('\\') == "preg_replace"
+                        && arg_texts.len() == 3
+                        && is_self_field_arg(2)
+                        && is_quoted_string_literal_text(&arg_texts[0])
+                        && is_quoted_string_literal_text(&arg_texts[1])
+                    {
+                        let pat_lit = unquote_string(&arg_texts[0]);
+                        let repl_lit = unquote_string(&arg_texts[1]);
+                        if !php_preg_replacement_has_backref(&repl_lit)
+                            && let Some(cs) =
+                                charset::charset_for_regex_strip_for_lang(&pat_lit, language, false)
+                            && MapleCharSet128::from_bytes(&charset::unescape_literal_bytes(
+                                &repl_lit,
+                            ))
+                            .difference(cs)
+                            .is_empty()
+                        {
+                            let clear = charset::hazards_cleared_by_charset(cs);
+                            effect = Some((clear, Some(cs)));
+                        }
+                    } else if let Some(clear) = catalog::classify_sanitizer(
+                        language,
+                        &parts.callee_raw,
+                        &method_name,
+                        &arg_texts,
+                    ) {
+                        let php_second = matches!(language, "php" | "php_only")
+                            && arg_texts.len() >= 2
+                            && matches!(
+                                method_lower.as_str(),
+                                "mysqli_real_escape_string"
+                                    | "pg_escape_string"
+                                    | "pg_escape_literal"
+                                    | "pg_escape_identifier"
+                            );
+                        let input_idx = usize::from(php_second);
+                        if is_self_field_arg(input_idx) {
+                            let cs = if matches!(language, "php" | "php_only")
+                                && matches!(
+                                    method_lower.as_str(),
+                                    "htmlspecialchars" | "htmlentities"
+                                ) {
+                                Some(charset::charset_for_php_html_escape(&arg_texts))
+                            } else if method_lower == "filter_var" {
+                                let fup = arg_texts
+                                    .get(1)
+                                    .map(|s| s.to_ascii_uppercase())
+                                    .unwrap_or_default();
+                                if fup.contains("FILTER_SANITIZE_MAGIC_QUOTES")
+                                    || fup.contains("FILTER_SANITIZE_ADD_SLASHES")
+                                {
+                                    Some(MapleCharSet128::after_sql_escape())
+                                } else if fup.contains("FILTER_VALIDATE_IP")
+                                    || fup.contains("FILTER_VALIDATE_MAC")
+                                {
+                                    Some(
+                                        MapleCharSet128::hex()
+                                            .union(MapleCharSet128::from_bytes(b".:-")),
+                                    )
+                                } else if fup.contains("FILTER_SANITIZE_NUMBER_")
+                                    || fup.contains("FILTER_VALIDATE_INT")
+                                    || fup.contains("FILTER_VALIDATE_FLOAT")
+                                    || fup.contains("FILTER_VALIDATE_BOOL")
+                                {
+                                    Some(
+                                        MapleCharSet128::digits()
+                                            .union(MapleCharSet128::from_bytes(b"+-.eE")),
+                                    )
+                                } else {
+                                    None
+                                }
+                            } else {
+                                charset::charset_for_builtin_sanitizer(&callee_lower)
+                            };
+                            effect = Some((clear, cs));
+                        }
+                    }
+                }
+                if let Some(eff) = effect {
+                    sanitized.insert(field_n, eff);
+                } else {
+                    sanitized.remove(&field_n);
+                }
+                continue;
+            }
+            // Compound assignment (`$this->data .= $_GET['x']`) or non-direct field write
+            // invalidates any earlier sanitization on that field!
+            if kids.len() >= 3
+                && node_text(kids[1]).trim().ends_with('=')
+                && let Some((obj_t, field_n)) = decompose_field_lhs(node_text(kids[0]).trim())
+                && matches!(obj_t.as_str(), "self" | "this" | "$this")
+            {
+                sanitized.remove(&field_n);
+                continue;
+            }
+        }
+        push_children_rev(&mut stack, cur);
+    }
+
+    (!sanitized.is_empty()).then_some(sanitized)
 }
 
 /// Builds the exact callback argument list for `arr.map(cb)` / `.flatMap(cb)` / `.filter(cb)` /
@@ -46499,6 +47289,231 @@ fn split_format_parts(fmt_str: &str, val_args: &[u16]) -> (Vec<StrPart>, usize) 
                     && let Ok(pos) = head.parse::<usize>()
                 {
                     push_arg(&mut parts, &mut cur_const, &mut used_max, pos);
+                    i += close_off + 2;
+                    continue;
+                }
+            }
+        }
+        if bytes[i] == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+            cur_const.push('}');
+            i += 2;
+            continue;
+        }
+        if let Some(ch) = fmt_str[i..].chars().next() {
+            cur_const.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if !cur_const.is_empty() {
+        parts.push(StrPart::Const(cur_const));
+    }
+    (parts, used_max)
+}
+
+/// Like [`split_format_parts`], but for languages whose `%d`/`%u`/`%i`/`%o`/`%x`/`%X`/`%f`/`%F`/
+/// `%e`/`%E`/`%g`/`%G`/`%b` printf conversion specifiers strictly coerce or validate numeric
+/// output (PHP, Python, Java, Ruby, C/C++, C# — strictly excluding Go where `fmt.Sprintf("%d", s)`
+/// emits `%!d(string=...)` verbatim!), narrows each numeric format slot via `OP_SANITIZE` +
+/// `OP_CHARSET_INTERSECT` while leaving `%s`/`%v`/`%q`/`%c` and `{}` slots fully tainted.
+fn split_format_parts_with_coercion(
+    fb: &mut FnBuilder<'_>,
+    fmt_str: &str,
+    val_args: &[u16],
+    span: (u32, u32),
+) -> (Vec<StrPart>, usize) {
+    let allow_numeric_coercion = matches!(
+        fb.language,
+        "php" | "php_only" | "python" | "java" | "ruby" | "c" | "cpp" | "csharp"
+    );
+    if !allow_numeric_coercion {
+        return split_format_parts(fmt_str, val_args);
+    }
+
+    let bytes = fmt_str.as_bytes();
+    let mut parts: Vec<StrPart> = Vec::new();
+    let mut cur_const = String::new();
+    let mut i = 0usize;
+    let mut arg_idx = 0usize;
+    let mut used_max = 0usize;
+
+    let push_slot = |fb: &mut FnBuilder<'_>,
+                     parts: &mut Vec<StrPart>,
+                     cur_const: &mut String,
+                     used_max: &mut usize,
+                     idx: usize,
+                     numeric_cs: Option<MapleCharSet128>| {
+        if let Some(&av) = val_args.get(idx) {
+            if !cur_const.is_empty() {
+                parts.push(StrPart::Const(std::mem::take(cur_const)));
+            }
+            let slot_var = if let Some(cs) = numeric_cs {
+                let san_tmp = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_SANITIZE,
+                        aux: 0,
+                        dst: san_tmp,
+                        src1: av,
+                        src2: 0,
+                        imm: ALL_INJECTION_HAZ,
+                    },
+                    span,
+                );
+                let mask_idx = fb.intern_charset_mask(cs);
+                let narrowed = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_CHARSET_INTERSECT,
+                        aux: 0,
+                        dst: narrowed,
+                        src1: san_tmp,
+                        src2: 0,
+                        imm: mask_idx,
+                    },
+                    span,
+                );
+                fb.var_sanitize_mask.insert(narrowed, ALL_INJECTION_HAZ);
+                narrowed
+            } else {
+                av
+            };
+            parts.push(StrPart::Var(slot_var));
+            *used_max = (*used_max).max(idx + 1);
+        }
+    };
+
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'%' {
+                cur_const.push('%');
+                i += 2;
+                continue;
+            }
+            let mut j = i + 1;
+            let mut explicit_pos: Option<usize> = None;
+            let pos_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > pos_start && j < bytes.len() && bytes[j] == b'$' {
+                if let Ok(n) = fmt_str[pos_start..j].parse::<usize>()
+                    && n >= 1
+                {
+                    explicit_pos = Some(n - 1);
+                }
+                j += 1;
+            } else {
+                j = pos_start;
+            }
+            while j < bytes.len() && matches!(bytes[j], b'-' | b'+' | b' ' | b'#' | b'0') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'\'' && j + 1 < bytes.len() {
+                j += 2;
+            }
+            let mut star_count = 0usize;
+            if j < bytes.len() && bytes[j] == b'*' {
+                star_count += 1;
+                j += 1;
+            } else {
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+            }
+            if j < bytes.len() && bytes[j] == b'.' {
+                j += 1;
+                if j < bytes.len() && bytes[j] == b'*' {
+                    star_count += 1;
+                    j += 1;
+                } else {
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                }
+            }
+            while j < bytes.len() && matches!(bytes[j], b'l' | b'h' | b'z' | b't' | b'j') {
+                j += 1;
+            }
+            if j < bytes.len()
+                && matches!(
+                    bytes[j],
+                    b's' | b'v'
+                        | b'q'
+                        | b'd'
+                        | b'i'
+                        | b'u'
+                        | b'b'
+                        | b'x'
+                        | b'X'
+                        | b'o'
+                        | b'f'
+                        | b'F'
+                        | b'e'
+                        | b'E'
+                        | b'g'
+                        | b'G'
+                        | b'c'
+                        | b'p'
+                        | b'T'
+                )
+            {
+                let spec = bytes[j];
+                let num_cs = match spec {
+                    b'u' | b'o' | b'b' => Some(MapleCharSet128::digits()),
+                    b'd' | b'i' => {
+                        Some(MapleCharSet128::digits().union(MapleCharSet128::from_bytes(b"+- ")))
+                    }
+                    b'x' | b'X' => {
+                        Some(MapleCharSet128::hex().union(MapleCharSet128::from_bytes(b"+-xX ")))
+                    }
+                    b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => Some(
+                        MapleCharSet128::digits().union(MapleCharSet128::from_bytes(b"+-.eE ")),
+                    ),
+                    _ => None,
+                };
+                if explicit_pos.is_none() {
+                    arg_idx += star_count;
+                }
+                let cur = explicit_pos.unwrap_or_else(|| {
+                    let c = arg_idx;
+                    arg_idx += 1;
+                    c
+                });
+                push_slot(fb, &mut parts, &mut cur_const, &mut used_max, cur, num_cs);
+                i = j + 1;
+                continue;
+            }
+        }
+        if bytes[i] == b'{' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'{' {
+                cur_const.push('{');
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1] == b'}' {
+                let cur = arg_idx;
+                arg_idx += 1;
+                push_slot(fb, &mut parts, &mut cur_const, &mut used_max, cur, None);
+                i += 2;
+                continue;
+            }
+            if let Some(close_off) = fmt_str[i + 1..].find('}') {
+                let inner = &fmt_str[i + 1..i + 1 + close_off];
+                let head = inner.split([':', '!']).next().unwrap_or(inner);
+                if head.is_empty() && inner.starts_with([':', '!']) {
+                    let cur = arg_idx;
+                    arg_idx += 1;
+                    push_slot(fb, &mut parts, &mut cur_const, &mut used_max, cur, None);
+                    i += close_off + 2;
+                    continue;
+                }
+                if !head.is_empty()
+                    && head.chars().all(|c| c.is_ascii_digit())
+                    && let Ok(pos) = head.parse::<usize>()
+                {
+                    push_slot(fb, &mut parts, &mut cur_const, &mut used_max, pos, None);
                     i += close_off + 2;
                     continue;
                 }

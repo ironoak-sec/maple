@@ -7456,3 +7456,139 @@ fn url_origin_invariance_prover_ssrf_and_redirect_cases() {
         UrlVerdict::OriginInvariant { .. }
     ));
 }
+
+#[test]
+fn wave14_sql_dialect_lexical_fallback_and_probe_alphabet_soundness() {
+    use maple_abi::{HAZ_CMDI, HAZ_SQLI};
+    let h = |hole_id: u8, var_id: u16, taint_mask: u64, charset: MapleCharSet128| HoleConstraint {
+        hole_id,
+        var_id,
+        taint_mask,
+        charset,
+    };
+
+    // 1. Dialect-extended SQL (MS Access `&` concat) with `after_sql_escape()`:
+    //    unquoted WHERE slot MUST still prove AstMutated!
+    let dialect_unquoted = "SELECT Trim(a.FirstName) & ' ' & Trim(a.LastName) FROM Employees AS a WHERE a.supervisor=__MAPLE_H0__";
+    assert!(
+        matches!(
+            prove_differential_ast(
+                EmbeddedLang::Sql,
+                dialect_unquoted,
+                &[h(0, 1, HAZ_SQLI, MapleCharSet128::after_sql_escape())],
+            ),
+            DifferentialVerdict::AstMutated { .. }
+        ),
+        "dialect SQL unquoted hole with after_sql_escape MUST fire AstMutated"
+    );
+
+    // 2. Quoted SQL with `after_sql_escape()` -> AstInvariant; with `html_escape` (leaves `\`) -> AstMutated!
+    let quoted_tpl = "SELECT * FROM '__MAPLE_H0__'";
+    assert!(
+        matches!(
+            prove_differential_ast(
+                EmbeddedLang::Sql,
+                quoted_tpl,
+                &[h(0, 2, HAZ_SQLI, MapleCharSet128::after_sql_escape())],
+            ),
+            DifferentialVerdict::AstInvariant { .. }
+        ),
+        "quoted SQL hole with after_sql_escape MUST prove AstInvariant"
+    );
+    assert!(
+        matches!(
+            prove_differential_ast(
+                EmbeddedLang::Sql,
+                quoted_tpl,
+                &[h(0, 3, HAZ_SQLI, MapleCharSet128::after_html_escape())],
+            ),
+            DifferentialVerdict::AstMutated { .. }
+        ),
+        "quoted SQL hole with after_html_escape (backslash survives!) MUST fire AstMutated"
+    );
+
+    // 3. Probe Alphabet Soundness: `digits() ∪ {'\n'}` (PCRE `/^[0-9]*$/` without `/D`)
+    //    is AST-invariant in unquoted SQL (no letters/operators/quotes!), while STILL AstMutated
+    //    in unquoted Bash (trailing `\n` splits command line!).
+    let digits_nl = MapleCharSet128::digits().with_byte(b'\n');
+    assert!(
+        matches!(
+            prove_differential_ast(
+                EmbeddedLang::Sql,
+                "SELECT * FROM users WHERE id = __MAPLE_H0__",
+                &[h(0, 4, HAZ_SQLI, digits_nl)],
+            ),
+            DifferentialVerdict::AstInvariant { .. }
+        ),
+        "digits + trailing newline in unquoted SQL MUST prove AstInvariant"
+    );
+    assert!(
+        matches!(
+            prove_differential_ast(
+                EmbeddedLang::Bash,
+                "ls __MAPLE_H0__ /tmp",
+                &[h(0, 5, HAZ_CMDI, digits_nl)],
+            ),
+            DifferentialVerdict::AstMutated { .. }
+        ),
+        "digits + trailing newline in unquoted Bash MUST STILL fire AstMutated"
+    );
+
+    // 4. Signed integer `^-?[0-9]+$` in non-ANSI `PREPARE ... AS SELECT ... WHERE id = __MAPLE_H0__`
+    //    must prove safe under SQL lexical quote fallback (no false positive on bare `-`!).
+    let signed_int = MapleCharSet128::digits().with_byte(b'-');
+    assert!(
+        matches!(
+            prove_differential_ast(
+                EmbeddedLang::Sql,
+                "PREPARE user_lookup AS SELECT * FROM users WHERE id = __MAPLE_H0__; EXECUTE user_lookup;",
+                &[h(0, 6, HAZ_SQLI, signed_int)],
+            ),
+            DifferentialVerdict::AstInvariant { .. }
+        ),
+        "signed integer charset in PREPARE/EXECUTE SQL must prove AstInvariant"
+    );
+
+    // 5. Red-Team Pass 2 Bypass #4: SQL comment breakout (`-- __MAPLE_H0__` with `\n` and
+    //    `/* __MAPLE_H0__ */` with `*/`) and unquoted `|`, `&`, `/` under lexical fallback MUST fire!
+    let line_comment_dialect = "PREPARE q AS SELECT * FROM users -- __MAPLE_H0__\n; EXECUTE q;";
+    assert!(
+        matches!(
+            prove_differential_ast(
+                EmbeddedLang::Sql,
+                line_comment_dialect,
+                &[h(0, 7, HAZ_SQLI, MapleCharSet128::alnum().with_byte(b'\n'))],
+            ),
+            DifferentialVerdict::AstMutated { .. }
+        ),
+        "newline inside `-- __MAPLE_H0__` SQL comment MUST fire AstMutated"
+    );
+    let block_comment_dialect = "PREPARE q AS SELECT /* __MAPLE_H0__ */ * FROM users; EXECUTE q;";
+    assert!(
+        matches!(
+            prove_differential_ast(
+                EmbeddedLang::Sql,
+                block_comment_dialect,
+                &[h(
+                    0,
+                    8,
+                    HAZ_SQLI,
+                    MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(b"*/"))
+                )],
+            ),
+            DifferentialVerdict::AstMutated { .. }
+        ),
+        "`*/` inside `/* __MAPLE_H0__ */` SQL block comment MUST fire AstMutated"
+    );
+    assert!(
+        matches!(
+            prove_differential_ast(
+                EmbeddedLang::Sql,
+                "PREPARE q AS SELECT * FROM users WHERE flags = __MAPLE_H0__; EXECUTE q;",
+                &[h(0, 9, HAZ_SQLI, MapleCharSet128::digits().with_byte(b'|'))],
+            ),
+            DifferentialVerdict::AstMutated { .. }
+        ),
+        "bitwise `|` in unquoted SQL under lexical fallback MUST fire AstMutated"
+    );
+}

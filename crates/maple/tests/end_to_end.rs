@@ -7493,3 +7493,555 @@ func handle(c *gin.Context) {
         );
     }
 }
+
+#[test]
+fn wave14_differential_ast_escaper_soundness_and_php_ir_lowering_e2e() {
+    let scanner = Scanner::new(ScanConfig::default());
+
+    // =========================================================================
+    // A. SOUNDNESS — Exploit / Bypass PoCs MUST STILL FIRE!
+    // =========================================================================
+    let vuln_cases: &[(&str, &str, &str, &str)] = &[
+        // 1. Unquoted SQL with mysqli_real_escape_string (2-arg procedural!), mysql_real_escape_string,
+        //    addslashes, and FILTER_SANITIZE_MAGIC_QUOTES -> MUST FIRE maple/sqli!
+        (
+            "w14_unquoted_mysqli_real_escape.php",
+            "php",
+            r#"<?php
+$conn = mysqli_connect("localhost", "u", "p", "db");
+$id = mysqli_real_escape_string($conn, $_GET['id']);
+$q = "SELECT * FROM users WHERE id = " . $id;
+mysqli_query($conn, $q);
+?>"#,
+            "maple/sqli",
+        ),
+        (
+            "w14_unquoted_mysql_real_escape.php",
+            "php_only",
+            r#"
+$tainted = $_GET['id'];
+$tainted = mysql_real_escape_string($tainted);
+$query = "SELECT * FROM student WHERE id=" . $tainted;
+$res = mysql_query($query);
+"#,
+            "maple/sqli",
+        ),
+        (
+            "w14_unquoted_addslashes_sqli.php",
+            "php",
+            r#"<?php
+$id = addslashes($_GET['id']);
+$q = "SELECT * FROM users WHERE id = $id";
+mysqli_query($conn, $q);
+?>"#,
+            "maple/sqli",
+        ),
+        (
+            "w14_unquoted_magic_quotes_sqli.php",
+            "php",
+            r#"<?php
+$id = filter_var($_GET['id'], FILTER_SANITIZE_MAGIC_QUOTES);
+$q = "SELECT * FROM users WHERE id = $id";
+mysqli_query($conn, $q);
+?>"#,
+            "maple/sqli",
+        ),
+        // 2. SQL quote escapers into CMDi / XSS / Path Traversal / XPath -> MUST STILL FIRE!
+        (
+            "w14_mysqli_escape_into_cmdi.php",
+            "php",
+            r#"<?php
+$x = mysqli_real_escape_string($conn, $_GET['f']);
+system("cat '$x'");
+?>"#,
+            "maple/cmdi",
+        ),
+        (
+            "w14_addslashes_into_cmdi.php",
+            "php",
+            r#"<?php
+$x = addslashes($_GET['f']);
+system("cat '$x'");
+?>"#,
+            "maple/cmdi",
+        ),
+        (
+            "w14_mysqli_escape_into_xss.php",
+            "php",
+            r#"<?php
+$x = mysqli_real_escape_string($conn, $_GET['name']);
+echo "<p>" . $x . "</p>";
+?>"#,
+            "maple/xss",
+        ),
+        (
+            "w14_mysqli_escape_into_path.php",
+            "php",
+            r#"<?php
+$x = mysqli_real_escape_string($conn, $_GET['page']);
+include($x . ".php");
+?>"#,
+            "maple/path-traversal",
+        ),
+        (
+            "w14_mysql_escape_into_xpath.php",
+            "php_only",
+            r#"
+$tainted = $_GET['id'];
+$tainted = mysql_real_escape_string($tainted);
+$xml = simplexml_load_file("users.xml");
+$res = $xml->xpath("//User[@id= $tainted ]");
+"#,
+            "maple/xpathi",
+        ),
+        // 3. htmlspecialchars flag soundness: ENT_NOQUOTES in double-quoted attr,
+        //    ENT_COMPAT in single-quoted attr, ENT_QUOTES in href/script -> MUST FIRE maple/xss!
+        (
+            "w14_htmlspecialchars_noquotes_dquote_attr.php",
+            "php",
+            r#"<?php
+$x = htmlspecialchars($_GET['t'], ENT_NOQUOTES);
+echo '<div title="' . $x . '">hi</div>';
+?>"#,
+            "maple/xss",
+        ),
+        (
+            "w14_htmlspecialchars_compat_squote_attr.php",
+            "php",
+            r#"<?php
+$x = htmlspecialchars($_GET['t'], ENT_COMPAT);
+echo "<div title='" . $x . "'>hi</div>";
+?>"#,
+            "maple/xss",
+        ),
+        (
+            "w14_htmlspecialchars_ent_quotes_href_bypass.php",
+            "php",
+            r#"<?php
+$x = htmlspecialchars($_GET['url'], ENT_QUOTES);
+echo '<a href="' . $x . '">click</a>';
+?>"#,
+            "maple/xss",
+        ),
+        (
+            "w14_htmlspecialchars_ent_quotes_script_bypass.php",
+            "php",
+            r#"<?php
+$x = htmlspecialchars($_GET['s'], ENT_QUOTES);
+echo '<script>var s = "' . $x . '";</script>';
+?>"#,
+            "maple/xss",
+        ),
+        (
+            "w14_filter_full_special_chars_href_bypass.php",
+            "php",
+            r#"<?php
+$x = filter_var($_GET['url'], FILTER_SANITIZE_FULL_SPECIAL_CHARS);
+echo '<a href="' . $x . '">go</a>';
+?>"#,
+            "maple/xss",
+        ),
+        // 4. preg_replace soundness bypasses: /A (PCRE_ANCHORED) and breakout replacement "'" -> MUST FIRE!
+        (
+            "w14_preg_replace_anchored_A_bypass.php",
+            "php",
+            r#"<?php
+$x = preg_replace('/\W/A', '', $_GET['u']);
+mysqli_query($conn, "SELECT * FROM users WHERE name = '$x'");
+?>"#,
+            "maple/sqli",
+        ),
+        (
+            "w14_preg_replace_breakout_repl_bypass.php",
+            "php",
+            r#"<?php
+$x = preg_replace('/\W/si', "'", $_GET['u']);
+mysqli_query($conn, "SELECT * FROM users WHERE name = '$x'");
+?>"#,
+            "maple/sqli",
+        ),
+        // 5. FILTER_VALIDATE_EMAIL into unquoted SQL and CMDi -> MUST FIRE!
+        (
+            "w14_filter_validate_email_unquoted_sqli.php",
+            "php",
+            r#"<?php
+$em = filter_var($_GET['email'], FILTER_VALIDATE_EMAIL);
+mysqli_query($conn, "SELECT * FROM users WHERE email = " . $em);
+?>"#,
+            "maple/sqli",
+        ),
+        (
+            "w14_filter_validate_email_cmdi.php",
+            "php",
+            r#"<?php
+$em = filter_var($_GET['email'], FILTER_VALIDATE_EMAIL);
+system("sendmail " . $em);
+?>"#,
+            "maple/cmdi",
+        ),
+        // 6. OOP indexed field taint (`$this->input[1] = $_GET['UserData']`) -> MUST FIRE!
+        (
+            "w14_oop_indexed_field_taint.php",
+            "php_only",
+            r#"
+class Input {
+    private $input;
+    public function getInput() {
+        return $this->input[1];
+    }
+    public function __construct() {
+        $this->input = array();
+        $this->input[0] = 'safe';
+        $this->input[1] = $_GET['UserData'];
+        $this->input[2] = 'safe';
+    }
+}
+$temp = new Input();
+$tainted = $temp->getInput();
+system("ls ' $tainted '");
+"#,
+            "maple/cmdi",
+        ),
+        // 7. OOP in-place field sanitizer bypasses:
+        //    (a) unquoted SQL after `$obj->sanitize()` (mysql_real_escape_string) -> MUST FIRE!
+        //    (b) multi-field class where only `$this->a` is sanitized and `$this->b` is returned -> MUST FIRE!
+        //    (c) conditional sanitize `if ($flag) { $this->data = intval($this->data); }` -> MUST FIRE!
+        (
+            "w14_oop_sanitize_unquoted_sqli.php",
+            "php_only",
+            r#"
+class Holder {
+    private $data;
+    public function __construct($input) { $this->data = $input; }
+    public function getData() { return $this->data; }
+    public function sanitize() { $this->data = mysql_real_escape_string($this->data); }
+}
+$h = new Holder($_GET['id']);
+$h->sanitize();
+$v = $h->getData();
+mysql_query("SELECT * FROM users WHERE id = " . $v);
+"#,
+            "maple/sqli",
+        ),
+        (
+            "w14_oop_multifield_partial_sanitize_bypass.php",
+            "php_only",
+            r#"
+class Pair {
+    private $a;
+    private $b;
+    public function __construct($x, $y) { $this->a = $x; $this->b = $y; }
+    public function cleanA() { $this->a = intval($this->a); }
+    public function getB() { return $this->b; }
+}
+$p = new Pair($_GET['a'], $_GET['b']);
+$p->cleanA();
+mysql_query("SELECT * FROM t WHERE name = '" . $p->getB() . "'");
+"#,
+            "maple/sqli",
+        ),
+        (
+            "w14_oop_conditional_sanitize_bypass.php",
+            "php_only",
+            r#"
+class MaybeClean {
+    private $data;
+    public function __construct($x) { $this->data = $x; }
+    public function maybeClean($flag) {
+        if ($flag) {
+            $this->data = intval($this->data);
+        }
+    }
+    public function getData() { return $this->data; }
+}
+$m = new MaybeClean($_GET['id']);
+$m->maybeClean($cond);
+mysql_query("SELECT * FROM t WHERE id = " . $m->getData());
+"#,
+            "maple/sqli",
+        ),
+        // 8. Go `fmt.Sprintf("%d", taintedStr)` outputs `%!d(string=...)` verbatim -> MUST STILL FIRE!
+        (
+            "w14_go_sprintf_percent_d_string_bypass.go",
+            "go",
+            r#"
+package main
+import (
+    "database/sql"
+    "fmt"
+    "net/http"
+)
+func handler(db *sql.DB, r *http.Request) {
+    id := r.URL.Query().Get("id")
+    q := fmt.Sprintf("SELECT * FROM users WHERE id = %d", id)
+    db.Query(q)
+}
+"#,
+            "maple/sqli",
+        ),
+        // 9. Red-Team Pass 2 Bypass #1 (Law 12): concatenated string literal in `preg_replace`
+        //    replacement inside class method MUST NOT be treated as a constant empty literal!
+        (
+            "w14_rt_law12_concat_preg_replace_in_method.php",
+            "php_only",
+            r#"
+class BadRepl {
+    private $data;
+    public function __construct($x) { $this->data = $x; }
+    public function sanitize() {
+        $this->data = preg_replace('/\W/si', '' . $_GET['x'] . '', $this->data);
+    }
+    public function getData() { return $this->data; }
+}
+$b = new BadRepl($_GET['u']);
+$b->sanitize();
+mysql_query("SELECT * FROM users WHERE name = '" . $b->getData() . "'");
+"#,
+            "maple/sqli",
+        ),
+        // 10. Red-Team Pass 2 Bypass #2a: outer concatenation `$this->data = intval($this->data) . $_GET['evil']`
+        (
+            "w14_rt_oop_outer_concat_bypass.php",
+            "php_only",
+            r#"
+class ConcatBypass {
+    private $data;
+    public function __construct($x) { $this->data = $x; }
+    public function sanitize() {
+        $this->data = intval($this->data) . $_GET['evil'];
+    }
+    public function getData() { return $this->data; }
+}
+$c = new ConcatBypass($_GET['id']);
+$c->sanitize();
+mysql_query("SELECT * FROM users WHERE id = " . $c->getData());
+"#,
+            "maple/sqli",
+        ),
+        // 11. Red-Team Pass 2 Bypass #2b (early return & short-circuit &&)
+        (
+            "w14_rt_oop_early_return_bypass.php",
+            "php_only",
+            r#"
+class EarlyRet {
+    private $data;
+    public function __construct($x) { $this->data = $x; }
+    public function sanitize() {
+        return;
+        $this->data = intval($this->data);
+    }
+    public function getData() { return $this->data; }
+}
+$e = new EarlyRet($_GET['id']);
+$e->sanitize();
+mysql_query("SELECT * FROM users WHERE id = " . $e->getData());
+"#,
+            "maple/sqli",
+        ),
+        (
+            "w14_rt_oop_short_circuit_and_bypass.php",
+            "php_only",
+            r#"
+class ShortCirc {
+    private $data;
+    public function __construct($x) { $this->data = $x; }
+    public function sanitize($cond) {
+        $cond && ($this->data = intval($this->data));
+    }
+    public function getData() { return $this->data; }
+}
+$s = new ShortCirc($_GET['id']);
+$s->sanitize($flag);
+mysql_query("SELECT * FROM users WHERE id = " . $s->getData());
+"#,
+            "maple/sqli",
+        ),
+        // 12. Red-Team Pass 2 Bypass #3: composed `str_replace("\n", "", addslashes($_GET['x']))`
+        //     into Bash `'...'` and XPath `'...'` MUST STILL FIRE!
+        (
+            "w14_rt_composed_str_replace_addslashes_cmdi.php",
+            "php",
+            r#"<?php
+$t = str_replace("\n", "", addslashes($_GET['x']));
+system("cat '$t'");
+?>"#,
+            "maple/cmdi",
+        ),
+        (
+            "w14_rt_composed_str_replace_addslashes_xpath.php",
+            "php",
+            r#"<?php
+$t = str_replace("\n", "", addslashes($_GET['x']));
+$xml = simplexml_load_file("users.xml");
+$xml->xpath("//User[@username='$t']");
+?>"#,
+            "maple/xpathi",
+        ),
+        // 13. Red-Team Pass 2 Bypass #2c: non-PHP multi-field class (Java) sanitizing only `a`,
+        //     returning `b` MUST STILL FIRE!
+        (
+            "w14_rt_java_multifield_partial_sanitize.java",
+            "java",
+            r#"
+import javax.servlet.http.HttpServletRequest;
+import java.sql.Statement;
+class TwoFieldBox {
+    private String a;
+    private String b;
+    public TwoFieldBox(String x, String y) { this.a = x; this.b = y; }
+    public void cleanA() { this.a = Integer.toString(Integer.parseInt(this.a)); }
+    public String getB() { return this.b; }
+}
+class Handler {
+    void handle(HttpServletRequest req, Statement st) throws Exception {
+        TwoFieldBox box = new TwoFieldBox(req.getParameter("a"), req.getParameter("b"));
+        box.cleanA();
+        st.executeQuery("SELECT * FROM t WHERE name = '" + box.getB() + "'");
+    }
+}
+"#,
+            "maple/sqli",
+        ),
+    ];
+
+    for &(fname, lang, src, expected_rule) in vuln_cases {
+        let rep = scanner
+            .scan_in_memory(&[(fname.to_string(), lang, src.into())])
+            .unwrap_or_else(|e| panic!("scan {fname}: {e}"));
+        assert!(
+            rep.findings.iter().any(|f| f.rule_id == expected_rule),
+            "Wave 14 vulnerable/bypass E2E `{fname}` MUST fire `{expected_rule}`; got {:?}",
+            rep.findings
+        );
+    }
+
+    // =========================================================================
+    // B. PRECISION — Provably Safe Cases MUST Produce 0 Findings!
+    // =========================================================================
+    let safe_cases: &[(&str, &str, &str)] = &[
+        // 1. Quoted SQL with mysqli_real_escape_string (2-arg), addslashes, FILTER_SANITIZE_MAGIC_QUOTES
+        (
+            "w14_safe_quoted_mysqli_real_escape.php",
+            "php",
+            r#"<?php
+$conn = mysqli_connect("localhost", "u", "p", "db");
+$name = mysqli_real_escape_string($conn, $_GET['name']);
+$q = "SELECT * FROM users WHERE name = '" . $name . "'";
+mysqli_query($conn, $q);
+?>"#,
+        ),
+        (
+            "w14_safe_quoted_addslashes.php",
+            "php",
+            r#"<?php
+$name = addslashes($_GET['name']);
+$q = "SELECT * FROM users WHERE name = '$name'";
+mysqli_query($conn, $q);
+?>"#,
+        ),
+        (
+            "w14_safe_quoted_magic_quotes.php",
+            "php",
+            r#"<?php
+$tag = filter_var($_GET['tag'], FILTER_SANITIZE_MAGIC_QUOTES);
+$q = "SELECT * FROM items WHERE tag = '" . $tag . "'";
+mysqli_query($conn, $q);
+?>"#,
+        ),
+        // 2. preg_replace('/\W/si', '', $x) into SQLi, XSS, CMDi, XPathI, Path Traversal
+        (
+            "w14_safe_preg_replace_nonword_all_sinks.php",
+            "php",
+            r#"<?php
+$clean = preg_replace('/\W/si', '', $_GET['u']);
+mysqli_query($conn, "SELECT * FROM users WHERE name = '$clean'");
+echo "<p>$clean</p>";
+system("ls '$clean'");
+$xml = simplexml_load_file("users.xml");
+$xml->xpath("//User[@username='$clean']");
+include("pages/" . $clean . ".php");
+?>"#,
+        ),
+        // 3. FILTER_SANITIZE_FULL_SPECIAL_CHARS into HTML text & quoted attribute;
+        //    FILTER_VALIDATE_INT / FILTER_SANITIZE_NUMBER_INT / filter_input(..., FILTER_VALIDATE_INT)
+        (
+            "w14_safe_filter_var_and_filter_input.php",
+            "php",
+            r#"<?php
+$html_safe = filter_var($_GET['msg'], FILTER_SANITIZE_FULL_SPECIAL_CHARS);
+echo '<div title="' . $html_safe . '">' . $html_safe . '</div>';
+$id = filter_var($_GET['id'], FILTER_VALIDATE_INT);
+mysqli_query($conn, "SELECT * FROM users WHERE id = $id");
+$n = filter_var($_GET['n'], FILTER_SANITIZE_NUMBER_INT);
+mysqli_query($conn, "SELECT * FROM users WHERE id = $n");
+$p = filter_input(INPUT_GET, 'page', FILTER_VALIDATE_INT);
+mysqli_query($conn, "SELECT * FROM pages WHERE id = $p");
+?>"#,
+        ),
+        // 4. sprintf %d / %u numeric coercion in PHP
+        (
+            "w14_safe_sprintf_numeric.php",
+            "php",
+            r#"<?php
+$q = sprintf("SELECT * FROM student WHERE id='%d'", $_GET['id']);
+mysqli_query($conn, $q);
+$xml = simplexml_load_file("users.xml");
+$xml->xpath(sprintf("//User[@id='%u']", $_GET['uid']));
+?>"#,
+        ),
+        // 5. preg_match("/^[0-9]*$/", $tainted) == 1 into unquoted SQL
+        (
+            "w14_safe_preg_match_digits_sql.php",
+            "php_only",
+            r#"
+$tainted = $_GET['id'];
+$re = "/^[0-9]*$/";
+if (preg_match($re, $tainted) == 1) {
+    $tainted = $tainted;
+} else {
+    $tainted = "";
+}
+$query = "SELECT * FROM users WHERE id = " . $tainted;
+mysql_query($query);
+"#,
+        ),
+        // 6. OOP `$sanitizer->sanitize()` in-place field sanitizer into quoted SQL
+        (
+            "w14_safe_oop_sanitize_quoted_sqli.php",
+            "php_only",
+            r#"
+class Sanitize {
+    private $data;
+    public function __construct($input) { $this->data = $input; }
+    public function getData() { return $this->data; }
+    public function sanitize() { $this->data = mysql_real_escape_string($this->data); }
+}
+$sanitizer = new Sanitize($_GET['name']);
+$sanitizer->sanitize();
+$tainted = $sanitizer->getData();
+$query = sprintf("SELECT * FROM '%s'", $tainted);
+mysql_query($query);
+"#,
+        ),
+        // 7. htmlspecialchars ENT_COMPAT into HTML text & double-quoted attribute
+        (
+            "w14_safe_htmlspecialchars_compat_dquote_and_text.php",
+            "php",
+            r#"<?php
+$x = htmlspecialchars($_GET['t'], ENT_COMPAT);
+echo '<div title="' . $x . '">' . $x . '</div>';
+?>"#,
+        ),
+    ];
+
+    for &(fname, lang, src) in safe_cases {
+        let rep = scanner
+            .scan_in_memory(&[(fname.to_string(), lang, src.into())])
+            .unwrap_or_else(|e| panic!("scan {fname}: {e}"));
+        assert!(
+            rep.findings.is_empty(),
+            "Wave 14 safe E2E `{fname}` MUST produce 0 findings; got {:?}",
+            rep.findings
+        );
+    }
+}

@@ -1528,16 +1528,74 @@ pub fn charset_for_regex_strip_for_lang(
     if require_global_slash && (is_js_ts || parsed.delim == Some(b'/')) && !parsed.global {
         return None;
     }
-    let trimmed = parsed.body.trim_end_matches(['+', '*']);
-    if trimmed.starts_with('[') && trimmed.ends_with(']') {
-        let bytes = trimmed.as_bytes();
-        let (removed, next_i) = parse_char_class(bytes, 0, parsed.case_insensitive)?;
-        if next_i == bytes.len() {
-            let remaining = MapleCharSet128::ALL.difference(removed);
-            if !remaining.is_empty() && remaining != MapleCharSet128::ALL {
-                return Some(remaining);
-            }
+    // Strip ONLY unescaped trailing `+` / `*` quantifiers (so `/\+/` is NOT corrupted into `/\/`!).
+    let mut body_bytes = parsed.body.as_bytes();
+    while !body_bytes.is_empty()
+        && matches!(body_bytes[body_bytes.len() - 1], b'+' | b'*')
+        && !is_escaped_at(body_bytes, body_bytes.len() - 1)
+    {
+        body_bytes = &body_bytes[..body_bytes.len() - 1];
+    }
+    if body_bytes.is_empty() {
+        return None;
+    }
+
+    let removed = if body_bytes.starts_with(b"[") && body_bytes.ends_with(b"]") {
+        let (cls, next_i) = parse_char_class(body_bytes, 0, parsed.case_insensitive)?;
+        (next_i == body_bytes.len()).then_some(cls)
+    } else if body_bytes.len() == 2 && body_bytes[0] == b'\\' {
+        // Bare shorthand character classes (`\W`, `\D`, `\S`, `\w`, `\d`, `\s`) and single
+        // escaped ASCII literal bytes (`\'`, `\"`, `\/`, `\\`, `\.`, `\r`, `\n`, `\t`, `\0`, ...).
+        match body_bytes[1] {
+            b'W' => Some(MapleCharSet128::word().complement()),
+            b'D' => Some(MapleCharSet128::digits().complement()),
+            b'S' => Some(MapleCharSet128::whitespace().complement()),
+            b'w' => Some(MapleCharSet128::word()),
+            b'd' => Some(MapleCharSet128::digits()),
+            b's' => Some(MapleCharSet128::whitespace()),
+            b'n' => Some(MapleCharSet128::EMPTY.with_byte(b'\n')),
+            b'r' => Some(MapleCharSet128::EMPTY.with_byte(b'\r')),
+            b't' => Some(MapleCharSet128::EMPTY.with_byte(b'\t')),
+            b'0' => Some(MapleCharSet128::EMPTY.with_byte(0)),
+            b if b < 128 && !b.is_ascii_alphanumeric() => Some(MapleCharSet128::EMPTY.with_byte(b)),
+            _ => None,
         }
+    } else if body_bytes.len() == 1 && body_bytes[0] < 128 {
+        // Bare single non-metacharacter ASCII byte (e.g., `/'/`, `/"/`, `/;/`).
+        let b = body_bytes[0];
+        if matches!(
+            b,
+            b'.' | b'^'
+                | b'$'
+                | b'|'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'*'
+                | b'+'
+                | b'?'
+                | b'\\'
+        ) {
+            None
+        } else if parsed.case_insensitive && b.is_ascii_alphabetic() {
+            Some(
+                MapleCharSet128::EMPTY
+                    .with_byte(b.to_ascii_lowercase())
+                    .with_byte(b.to_ascii_uppercase()),
+            )
+        } else {
+            Some(MapleCharSet128::EMPTY.with_byte(b))
+        }
+    } else {
+        None
+    }?;
+
+    let remaining = MapleCharSet128::ALL.difference(removed);
+    if !remaining.is_empty() && remaining != MapleCharSet128::ALL {
+        return Some(remaining);
     }
     None
 }
@@ -1630,6 +1688,7 @@ pub fn charset_for_builtin_sanitizer_for_lang(
         leaf,
         "mysqli_real_escape_string"
             | "mysql_real_escape_string"
+            | "real_escape_string"
             | "pg_escape_string"
             | "escape_sql"
             | "sql_escape"
@@ -1637,6 +1696,7 @@ pub fn charset_for_builtin_sanitizer_for_lang(
             | "addslashes"
     ) || (matches!(leaf, "escape_string" | "escapestring")
         && (callee_lower.contains("sql")
+            || callee_lower.contains("sqlite")
             || callee_lower.contains("db")
             || callee_lower.contains("conn")
             || callee_lower.contains("pg")
@@ -1778,6 +1838,27 @@ pub fn charset_for_builtin_sanitizer_for_lang(
     }
 
     None
+}
+
+/// Computes the exact surviving `MapleCharSet128` for PHP `htmlspecialchars` / `htmlentities`
+/// respecting the 2nd-argument quote-escaping flags:
+/// - `ENT_NOQUOTES` (without `ENT_QUOTES`): leaves BOTH `"` and `'` unescaped (`ALL \ {<, >, &}`).
+/// - `ENT_COMPAT` (without `ENT_QUOTES`): leaves `'` unescaped (`ALL \ {<, >, &, "}`).
+/// - `ENT_QUOTES` or default (PHP 8.1+ `ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML401`):
+///   escapes `<`, `>`, `&`, `"`, `'` (`after_html_escape()`).
+pub fn charset_for_php_html_escape(arg_texts: &[String]) -> MapleCharSet128 {
+    if let Some(flags) = arg_texts.get(1) {
+        let up = flags.to_ascii_uppercase();
+        if !up.contains("ENT_QUOTES") {
+            if up.contains("ENT_NOQUOTES") {
+                return MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"<>&"));
+            }
+            if up.contains("ENT_COMPAT") {
+                return MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"<>&\""));
+            }
+        }
+    }
+    MapleCharSet128::after_html_escape()
 }
 
 /// Computes the exact Plane-3 vulnerability hazard bits provably neutralized when a string's
@@ -2491,5 +2572,88 @@ mod tests {
                 "{non_finite} MUST NOT be classified as a finite literal enum"
             );
         }
+    }
+
+    #[test]
+    fn wave14_bare_shorthand_and_single_atom_regex_strip_and_php_html_flags() {
+        // Bare shorthand classes
+        assert_eq!(
+            charset_for_regex_strip_for_lang(r"/\W/si", "php", false),
+            Some(MapleCharSet128::word())
+        );
+        assert_eq!(
+            charset_for_regex_strip_for_lang(r"/\W+/g", "javascript", true),
+            Some(MapleCharSet128::word())
+        );
+        assert_eq!(
+            charset_for_regex_strip_for_lang(r"/\D/", "php", false),
+            Some(MapleCharSet128::digits())
+        );
+        assert_eq!(
+            charset_for_regex_strip_for_lang(r"/\s+/", "php", false),
+            Some(MapleCharSet128::ALL.difference(MapleCharSet128::whitespace()))
+        );
+        // Bare single escaped/literal atom
+        assert_eq!(
+            charset_for_regex_strip_for_lang(r"/\'/", "php", false),
+            Some(MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"'")))
+        );
+        assert_eq!(
+            charset_for_regex_strip_for_lang(r"/\+/", "php", false),
+            Some(MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"+")))
+        );
+        // Soundness rejections: /A (PHP anchored), /x (extended), /y (JS sticky), missing /g in JS,
+        // regex metacharacters `.`, `^`, `$`, multi-char atoms
+        assert_eq!(
+            charset_for_regex_strip_for_lang(r"/\W/A", "php", false),
+            None
+        );
+        assert_eq!(
+            charset_for_regex_strip_for_lang(r"/\W/x", "php", false),
+            None
+        );
+        assert_eq!(
+            charset_for_regex_strip_for_lang(r"/\W/y", "javascript", true),
+            None
+        );
+        assert_eq!(
+            charset_for_regex_strip_for_lang(r"/\W/", "javascript", true),
+            None
+        );
+        assert_eq!(charset_for_regex_strip_for_lang(r"/./", "php", false), None);
+        assert_eq!(
+            charset_for_regex_strip_for_lang(r"/\b/", "php", false),
+            None
+        );
+
+        // PHP htmlspecialchars / htmlentities quote-escaping flags
+        let s = |v: &str| v.to_string();
+        let cs_default = charset_for_php_html_escape(&[s("$x")]);
+        assert!(!cs_default.contains_byte(b'\''));
+        assert!(!cs_default.contains_byte(b'"'));
+        assert!(!cs_default.contains_byte(b'<'));
+
+        let cs_quotes = charset_for_php_html_escape(&[s("$x"), s("ENT_QUOTES")]);
+        assert!(!cs_quotes.contains_byte(b'\''));
+        assert!(!cs_quotes.contains_byte(b'"'));
+
+        let cs_compat = charset_for_php_html_escape(&[s("$x"), s("ENT_COMPAT")]);
+        assert!(
+            cs_compat.contains_byte(b'\''),
+            "ENT_COMPAT leaves ' unescaped"
+        );
+        assert!(!cs_compat.contains_byte(b'"'));
+        assert!(!cs_compat.contains_byte(b'<'));
+
+        let cs_noquotes = charset_for_php_html_escape(&[s("$x"), s("ENT_NOQUOTES")]);
+        assert!(
+            cs_noquotes.contains_byte(b'\''),
+            "ENT_NOQUOTES leaves ' unescaped"
+        );
+        assert!(
+            cs_noquotes.contains_byte(b'"'),
+            "ENT_NOQUOTES leaves \" unescaped"
+        );
+        assert!(!cs_noquotes.contains_byte(b'<'));
     }
 }

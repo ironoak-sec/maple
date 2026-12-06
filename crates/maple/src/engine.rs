@@ -1321,7 +1321,8 @@ fn refine_file_include_codei_summary(
         let Some(sym) = eval_symbolic_string(ws_funcs, gid as u32, inst.src1, idx as u32) else {
             return;
         };
-        let (holes, _, _) = build_hole_constraints(&sym, scratch, None, Some(maple_abi::HAZ_PATH));
+        let (holes, _, _) =
+            build_hole_constraints(&sym, scratch, None, Some(maple_abi::HAZ_PATH), false);
         if !matches!(
             prove_path_containment(&sym.template, &holes),
             PathVerdict::PathInvariant { .. }
@@ -1421,10 +1422,22 @@ fn analyze_function_pass3(
             continue;
         };
 
-        let hit_charset = MapleCharSet128 {
+        let raw_hit_charset = MapleCharSet128 {
             lo: hit.charset_lo,
             hi: hit.charset_hi,
         };
+        // Soundness Law: SQL quote-escapers (`mysql_real_escape_string`, `mysqli_real_escape_string`,
+        // `addslashes`, `pg_escape_string`, `FILTER_SANITIZE_MAGIC_QUOTES`) replace `'` with `\'` or
+        // `''` — they do NOT delete `'` or `\` from the output string! Even after composing with
+        // `str_replace("\n", "", ...)` or `trim(...)`, `'` and `\` remain present in the runtime
+        // output and MUST NEVER suppress Bash `'...'` (`\'` terminates POSIX single quotes!),
+        // XPath 1.0 `'...'` (no backslash escapes!), HTML, or Codei sinks (`rule_id != 1`).
+        let hit_charset =
+            if hit.rule_id != 1 && is_sql_quote_escaped_charset(hit.taint_mask, raw_hit_charset) {
+                raw_hit_charset.union(MapleCharSet128::from_bytes(b"'\\"))
+            } else {
+                raw_hit_charset
+            };
         let mut verified_ctx: Option<(&'static str, String)> = None;
         let mut suppressed = false;
         let mut diff_decided = false;
@@ -1450,7 +1463,8 @@ fn analyze_function_pass3(
                     if b.known_rule_id.is_some() && b.known_rule_id != Some(hit.rule_id) {
                         continue;
                     }
-                    let (holes, _, _) = build_hole_constraints(&b.template, scratch, fb_cs, None);
+                    let (holes, _, _) =
+                        build_hole_constraints(&b.template, scratch, fb_cs, None, hit.rule_id == 1);
                     match prove_differential_ast(embedded_lang, &b.template.template, &holes) {
                         DifferentialVerdict::AstInvariant { .. } => {
                             checked_any = true;
@@ -1487,7 +1501,8 @@ fn analyze_function_pass3(
             } else if let Some(sym) =
                 eval_symbolic_string(ctx.ws_funcs, gid as u32, hit.var_id as u16, hit.inst_idx)
             {
-                let (holes, _, _) = build_hole_constraints(&sym, scratch, fb_cs, None);
+                let (holes, _, _) =
+                    build_hole_constraints(&sym, scratch, fb_cs, None, hit.rule_id == 1);
                 match prove_differential_ast(embedded_lang, &sym.template, &holes) {
                     DifferentialVerdict::AstInvariant { .. } => {
                         *sec_suppressed += 1;
@@ -1546,7 +1561,7 @@ fn analyze_function_pass3(
         {
             let fb_cs = (!hit_charset.is_empty()).then_some(hit_charset);
             let (holes, _, _) =
-                build_hole_constraints(&sym, scratch, fb_cs, Some(maple_abi::HAZ_PATH));
+                build_hole_constraints(&sym, scratch, fb_cs, Some(maple_abi::HAZ_PATH), false);
             match prove_path_containment(&sym.template, &holes) {
                 PathVerdict::PathInvariant { .. } => {
                     *sec_suppressed += 1;
@@ -1585,7 +1600,7 @@ fn analyze_function_pass3(
             } else {
                 maple_abi::HAZ_REDIRECT
             };
-            let (holes, _, _) = build_hole_constraints(&sym, scratch, fb_cs, Some(haz));
+            let (holes, _, _) = build_hole_constraints(&sym, scratch, fb_cs, Some(haz), false);
             match prove_url_origin_invariance(&sym.template, &holes, hit.rule_id) {
                 UrlVerdict::OriginInvariant { .. } => {
                     // Raw HTTP header setters (`AddHeader("Location", "/path?x=" + data)`) remain
@@ -1848,18 +1863,20 @@ fn analyze_function_pass3(
             let Some(arg_slot) = scratch.block_out_slot(blk_idx, arg_var) else {
                 continue;
             };
-            if (arg_slot.taint & ALL_SOURCE_BITS) == 0
-                || arg_slot.charset.is_empty()
-                || arg_slot.charset == MapleCharSet128::ALL
-            {
+            if (arg_slot.taint & ALL_SOURCE_BITS) == 0 || arg_slot.charset.is_empty() {
                 continue;
             }
             let Some(sym) = eval_symbolic_string(ctx.ws_funcs, gid as u32, arg_var, inst_idx)
             else {
                 continue;
             };
-            let (holes, has_ext, _) =
-                build_hole_constraints(&sym, scratch, None, Some(embedded_lang.hazard_bit()));
+            let (holes, has_ext, _) = build_hole_constraints(
+                &sym,
+                scratch,
+                None,
+                Some(embedded_lang.hazard_bit()),
+                rule_id == 1,
+            );
             if !has_ext {
                 continue;
             }
@@ -1983,7 +2000,8 @@ fn analyze_function_pass3(
                 else {
                     continue;
                 };
-                let (holes, has_ext, has_param) = build_hole_constraints(&sym, scratch, None, None);
+                let (holes, has_ext, has_param) =
+                    build_hole_constraints(&sym, scratch, None, None, true);
                 if !has_ext && !(allow_param_shape && has_param) {
                     continue;
                 }
@@ -2079,6 +2097,7 @@ fn analyze_function_pass3(
                     scratch,
                     None,
                     Some(el.hazard_bit()),
+                    el == EmbeddedLang::Sql,
                 );
                 if !has_ext && !(allow_param_shape && has_param) {
                     continue;
@@ -2089,7 +2108,7 @@ fn analyze_function_pass3(
                 }
             } else {
                 let (holes, has_ext, has_param) =
-                    build_hole_constraints(&boundary.template, scratch, None, None);
+                    build_hole_constraints(&boundary.template, scratch, None, None, true);
                 if !has_ext && !(allow_param_shape && has_param) {
                     continue;
                 }
@@ -2185,7 +2204,7 @@ fn analyze_function_pass3(
                     continue;
                 };
                 let (holes, has_ext, _) =
-                    build_hole_constraints(&sym, scratch, None, Some(HAZ_XSS));
+                    build_hole_constraints(&sym, scratch, None, Some(HAZ_XSS), false);
                 if !has_ext {
                     continue;
                 }
@@ -2640,11 +2659,27 @@ fn is_non_execution_builtin_or_predicate(method_name: &str) -> bool {
     )
 }
 
+/// Returns `true` iff `(taint, charset)` represents a SQL quote-escaped string (e.g.
+/// `addslashes`, `mysql_real_escape_string`, `mysqli_real_escape_string`, `pg_escape_string`,
+/// `FILTER_SANITIZE_MAGIC_QUOTES`), INCLUDING after downstream composition with `str_replace` /
+/// `trim` (where `charset` is a proper subset of `after_sql_escape()`!).
+#[inline]
+fn is_sql_quote_escaped_charset(taint: u64, charset: MapleCharSet128) -> bool {
+    (taint & maple_abi::HAZ_SQLI) == 0
+        && (taint & HAZ_XSS) != 0
+        && !charset.contains_byte(b'\'')
+        && !charset.contains_byte(b'\\')
+        && !charset
+            .intersect(MapleCharSet128::from_bytes(b"<>()$`|"))
+            .is_empty()
+}
+
 fn build_hole_constraints(
     sym: &maple_lower::SymbolicTemplate,
     scratch: &SolverScratch,
     fallback_charset: Option<MapleCharSet128>,
     restore_narrowed_hazard: Option<u64>,
+    is_sql_sink: bool,
 ) -> (Vec<HoleConstraint>, bool, bool) {
     let mut has_ext = false;
     let mut has_param = false;
@@ -2668,12 +2703,25 @@ fn build_hole_constraints(
             {
                 slot.charset = fb;
             }
+            if !is_sql_sink && is_sql_quote_escaped_charset(slot.taint, slot.charset) {
+                slot.charset = slot.charset.union(MapleCharSet128::from_bytes(b"'\\"));
+            }
             if let Some(haz) = restore_narrowed_hazard
                 && (slot.taint & (ALL_SOURCE_BITS | PARAM_TAG_MASK)) != 0
                 && !slot.charset.is_empty()
-                && slot.charset != MapleCharSet128::ALL
             {
-                slot.taint |= haz;
+                if slot.charset != MapleCharSet128::ALL {
+                    slot.taint |= haz;
+                } else if haz == HAZ_XSS
+                    && (slot.taint & HAZ_XSS) == 0
+                    && (slot.taint & maple_abi::ALL_INJECTION_HAZ) != 0
+                {
+                    // HTML-only sanitizer (e.g., `FILTER_SANITIZE_FULL_SPECIAL_CHARS`) cleared
+                    // `HAZ_XSS` without restricting non-HTML sinks: evaluate HTML wrong-slot
+                    // contexts (`<a href="...">`, `<script>...</script>`) under `after_html_escape()`.
+                    slot.taint |= HAZ_XSS;
+                    slot.charset = MapleCharSet128::after_html_escape();
+                }
             }
             HoleConstraint {
                 hole_id: h.hole_id,

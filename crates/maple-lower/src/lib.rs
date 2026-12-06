@@ -15479,4 +15479,66 @@ def safe_escape_xss_and_const_adj(cursor):
             "Python HTML-escape loop -> XSS return + constant adjacent strings -> SQL MUST have 0 hits; hits = {py_hits:?}"
         );
     }
+
+    #[test]
+    fn wave14_php_oop_field_sanitizer_and_indexed_field_ir() {
+        let php_oop = r#"
+class Sanitize {
+    private $data;
+    public function __construct($input) { $this->data = $input; }
+    public function getData() { return $this->data; }
+    public function sanitize() { $this->data = mysql_real_escape_string($this->data); }
+}
+$sanitizer = new Sanitize($_GET['name']);
+$sanitizer->sanitize();
+$tainted = $sanitizer->getData();
+$query = sprintf("SELECT * FROM '%s'", $tainted);
+mysql_query($query);
+"#;
+        let mut files = vec![parse_and_lower(0, "san.php", "php_only", php_oop)];
+        let (linked, hits) = solve_linked_workspace(&mut files);
+        let top_gid = linked
+            .func_locations
+            .iter()
+            .position(|&(fi, fn_i)| files[fi].functions[fn_i].name == "<top_level>")
+            .unwrap() as u32;
+        assert!(
+            !hits.iter().any(|(g, h)| *g == top_gid && h.rule_id == 1),
+            "In-place OOP `Sanitize::sanitize()` must clear HAZ_SQLI on receiver (while keeping after_sql_escape charset for differential AST check); hits = {hits:?}; insts = {:?}",
+            files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == "<top_level>")
+                .unwrap()
+                .insts
+        );
+
+        // Indexed constructor field taint `$this->input[1] = $_GET['UserData']`
+        let php_arr = r#"
+class Input {
+    private $input;
+    public function getInput() { return $this->input[1]; }
+    public function __construct() {
+        $this->input = array();
+        $this->input[0] = 'safe';
+        $this->input[1] = $_GET['UserData'];
+        $this->input[2] = 'safe';
+    }
+}
+$temp = new Input();
+$tainted = $temp->getInput();
+system("ls ' $tainted '");
+"#;
+        let mut afiles = vec![parse_and_lower(0, "arr.php", "php_only", php_arr)];
+        let (alinked, ahits) = solve_linked_workspace(&mut afiles);
+        let atop = alinked
+            .func_locations
+            .iter()
+            .position(|&(fi, fn_i)| afiles[fi].functions[fn_i].name == "<top_level>")
+            .unwrap() as u32;
+        assert!(
+            ahits.iter().any(|(g, h)| *g == atop && h.rule_id == 2),
+            "OOP indexed constructor field `$this->input[1] = $_GET['UserData']` must fire CMDi; hits = {ahits:?}"
+        );
+    }
 }
