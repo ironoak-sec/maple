@@ -1588,6 +1588,13 @@ pub fn classify_source_call_with_args(
         return Some(BIT_DB_DATA | ALL_INJECTION_HAZ);
     }
 
+    if matches!(
+        raw_lower.as_str(),
+        "rediscommand" | "redisvcommand" | "redisgetreply"
+    ) {
+        return Some(BIT_DB_DATA | BIT_IPC_NET | ALL_INJECTION_HAZ);
+    }
+
     classify_source_call_with_type(language, callee_raw, receiver, receiver_type, method)
 }
 
@@ -2779,6 +2786,12 @@ pub fn classify_out_param_call_with_const_args(
                 return Some(OutParamKind::DirectSource {
                     target_arg: 0,
                     mask: BIT_FILE_INPUT | ALL_INJECTION_HAZ,
+                });
+            }
+            "amqp_read_message" if arg_texts.len() >= 3 => {
+                return Some(OutParamKind::DirectSource {
+                    target_arg: 2,
+                    mask: BIT_IPC_NET | ALL_INJECTION_HAZ,
                 });
             }
             "scanf" if arg_texts.len() >= 2 => {
@@ -4505,12 +4518,12 @@ pub fn is_safe_xml_or_deser_call(lang: &str, callee_lower: &str, arg_texts: &[St
     }
 
     // C/C++ `libxml2`: `xmlParseMemory(buf, len)` (fixed default flags) or `xmlReadMemory` /
-    // `xmlCtxtReadMemory` / `xmlReadDoc` with provably safe `options` argument (no opaque vars,
-    // no non-zero numeric flags, no `XML_PARSE_NOENT`/`XML_PARSE_DTDLOAD`).
+    // `xmlReaderForMemory` / `xmlCtxtReadMemory` / `xmlReadDoc` with provably safe `options`
+    // argument (no opaque vars, no non-zero numeric flags, no `XML_PARSE_NOENT`/`XML_PARSE_DTDLOAD`).
     if matches!(lang, "c" | "cpp") {
         match leaf {
             "xmlparsememory" => return arg_texts.len() == 2,
-            "xmlreadmemory" => {
+            "xmlreadmemory" | "xmlreaderformemory" => {
                 return arg_texts.get(4).is_some_and(|o| is_safe_libxml2_flags(o));
             }
             "xmlctxtreadmemory" => {
@@ -4835,10 +4848,12 @@ pub fn is_parameterized_sql_call(
             | "mysqli_query"
             | "pg_query"
             | "sqlite3_exec"
+            | "sqlite3_get_table"
             | "sqlite3_prepare_v2"
             | "sqlite3_prepare"
             | "sqlite3_prepare_v3"
             | "sqlite3_prepare16_v2"
+            | "pqexec"
     ) || (matches!(
         mlower.as_str(),
         "fetchall" | "fetchone" | "fetchcursor" | "mysql_query" | "mysql_real_query"
@@ -5248,10 +5263,12 @@ pub fn classify_sink_with_types(
                 | "mysqli_query"
                 | "pg_query"
                 | "sqlite3_exec"
+                | "sqlite3_get_table"
                 | "sqlite3_prepare_v2"
                 | "sqlite3_prepare"
                 | "sqlite3_prepare_v3"
                 | "sqlite3_prepare16_v2"
+                | "PQexec"
                 | "mysql_query"
                 | "mysql_real_query"
                 | "ExecuteSqlRaw"
@@ -5333,10 +5350,12 @@ pub fn classify_sink_with_types(
                 | "mysqli_query"
                 | "pg_query"
                 | "sqlite3_exec"
+                | "sqlite3_get_table"
                 | "sqlite3_prepare_v2"
                 | "sqlite3_prepare"
                 | "sqlite3_prepare_v3"
                 | "sqlite3_prepare16_v2"
+                | "pqexec"
         ) || (matches!(language, "c" | "cpp")
             && matches!(mlower.as_str(), "mysql_query" | "mysql_real_query"))
         {
@@ -5382,6 +5401,40 @@ pub fn classify_sink_with_types(
         && matches!(method, "spawn" | "spawnSync")
         && (recv_lower.is_empty() || recv_lower.contains("child_process") || recv_or_type("cp"));
 
+    // POSIX `execl`/`execle`/`execlp` & `posix_spawn`/`posix_spawnp`:
+    // Direct `execve` with a static literal non-shell binary (e.g., `execl("/bin/echo", "echo", data, NULL)`)
+    // is safe against shell command injection; invoking a shell (`/bin/sh`, `sh`, `bash`, ...) or a
+    // dynamic executable path is a CMDi sink!
+    let is_c_posix_execl = matches!(language, "c" | "cpp")
+        && matches!(
+            raw_lower.as_str(),
+            "execl" | "execle" | "execlp" | "std::execl" | "std::execle" | "std::execlp"
+        );
+    let is_c_posix_spawn = matches!(language, "c" | "cpp")
+        && matches!(raw_lower.as_str(), "posix_spawn" | "posix_spawnp");
+    if is_c_posix_execl {
+        if let Some(bin) = extract_quoted_arg(arg_const_strs, arg_texts, 0) {
+            if !is_shell_binary(bin) {
+                return None;
+            }
+            if let Some(c_pos) = (1..arg_texts.len()).find(|&idx| {
+                extract_quoted_arg(arg_const_strs, arg_texts, idx).is_some_and(|s| s.trim() == "-c")
+            }) && c_pos + 1 < arg_texts.len()
+            {
+                return Some(sink_spec(2, Some(c_pos + 1)));
+            }
+        }
+        return Some(sink_spec(2, None));
+    }
+    if is_c_posix_spawn {
+        if let Some(bin) = extract_quoted_arg(arg_const_strs, arg_texts, 1) {
+            if !is_shell_binary(bin) {
+                return None;
+            }
+            return Some(sink_spec(2, arg_texts.get(4).map(|_| 4)));
+        }
+        return Some(sink_spec(2, None));
+    }
     if matches!(
         raw_lower.as_str(),
         "os.system"
@@ -5613,6 +5666,19 @@ pub fn classify_sink_with_types(
                     || ctl.starts_with("application/octet-stream"))
                     && !ctl.contains("html")
             });
+    let is_cpp_chunked_content_xss = language == "cpp"
+        && method == "set_chunked_content_provider"
+        && (recv_or_type("res") || recv_or_type("response") || recv_lower == "resp")
+        && !arg_const_strs
+            .first()
+            .and_then(|o| o.as_deref())
+            .is_some_and(|ct| {
+                let ctl = ct.to_ascii_lowercase();
+                (ctl.starts_with("text/plain")
+                    || ctl.starts_with("application/json")
+                    || ctl.starts_with("application/octet-stream"))
+                    && !ctl.contains("html")
+            });
     let is_ruby_send_data_html = language == "ruby"
         && method == "send_data"
         && arg_texts
@@ -5726,6 +5792,7 @@ pub fn classify_sink_with_types(
             )
             || swift_response_body_arg.is_some()
             || is_cpp_set_content_xss
+            || is_cpp_chunked_content_xss
             || (matches!(
                 method,
                 "write" | "print" | "println" | "printf" | "format" | "Write" | "HTML"
@@ -5745,7 +5812,8 @@ pub fn classify_sink_with_types(
         } else if is_go_ctx_string_xss || is_go_fprintf_http {
             // `c.String(code, fmt, args...)` & `fmt.Fprintf(w, fmt, args...)`: check format AND interpolated args
             None
-        } else if raw_lower == "io.writestring"
+        } else if is_cpp_chunked_content_xss
+            || raw_lower == "io.writestring"
             || (method == "HTML" && raw_lower != "template.html")
         {
             Some(1)
@@ -6021,10 +6089,17 @@ pub fn classify_sink_with_types(
             || recv_or_type("surf"));
     let is_rust_reqwest_new = language == "rust"
         && (raw_lower == "reqwest::request::new" || raw_lower == "reqwest::blocking::request::new");
-    let is_c_curl_url = raw_lower == "curl_easy_setopt"
+    let is_c_curl_url = (raw_lower == "curl_easy_setopt"
         && arg_texts
             .get(1)
-            .is_some_and(|a| a.to_ascii_uppercase().contains("CURLOPT_URL"));
+            .is_some_and(|a| a.to_ascii_uppercase().contains("CURLOPT_URL")))
+        || (raw_lower == "curl_url_set"
+            && arg_texts.get(1).is_some_and(|a| {
+                let up = a.to_ascii_uppercase();
+                up.contains("CURLUPART_URL") || up.contains("CURLUPART_HOST")
+            }));
+    let is_c_getaddrinfo = matches!(language, "c" | "cpp")
+        && matches!(raw_lower.as_str(), "getaddrinfo" | "std::getaddrinfo");
     let is_okhttp_builder_url = method == "url"
         && (recv_or_type("request.builder")
             || recv_or_type("requestbuilder")
@@ -6146,6 +6221,7 @@ pub fn classify_sink_with_types(
         || is_rust_http_client
         || is_rust_reqwest_new
         || is_c_curl_url
+        || is_c_getaddrinfo
         || is_okhttp_builder_url
         || is_http_builder_uri
         || is_apache_http_req
@@ -6256,7 +6332,11 @@ pub fn classify_sink_with_types(
         && matches!(language, "c" | "cpp")
         && matches!(
             mlower.as_str(),
-            "xmlreadmemory" | "xmlctxtreadmemory" | "xmlreaddoc" | "xmlparsememory"
+            "xmlreadmemory"
+                | "xmlreaderformemory"
+                | "xmlctxtreadmemory"
+                | "xmlreaddoc"
+                | "xmlparsememory"
         );
     let is_swift_xml_doc = language == "swift"
         && method == "XMLDocument"
@@ -6305,6 +6385,14 @@ pub fn classify_sink_with_types(
             | "search_ext"
             | "search_ext_s"
             | "ldap_search"
+            | "ldap_search_s"
+            | "ldap_search_ext"
+            | "ldap_search_ext_s"
+            | "ldap_compare_ext_s"
+            | "ldap_compare_s"
+            | "ldap_modify_ext_s"
+            | "ldap_add_ext_s"
+            | "ldap_delete_ext_s"
             | "ldap_list"
             | "ldap_read"
             | "NewSearchRequest"
@@ -6335,6 +6423,16 @@ pub fn classify_sink_with_types(
                 .position(|a| a.trim_start().starts_with("filter:"))
         {
             return Some(sink_spec(8, Some(filter_idx)));
+        }
+        if matches!(
+            method,
+            "ldap_compare_ext_s"
+                | "ldap_compare_s"
+                | "ldap_modify_ext_s"
+                | "ldap_add_ext_s"
+                | "ldap_delete_ext_s"
+        ) {
+            return Some(sink_spec(8, Some(1)));
         }
         return Some(sink_spec(8, None));
     }
@@ -6379,6 +6477,7 @@ pub fn classify_sink_with_types(
             | "selectSingleNode"
             | "xmlXPathEvalExpression"
             | "xmlXPathEval"
+            | "xmlXPathCompile"
             | "xmlXPathCtxtCompile"
     ) || matches!(
         raw_lower.as_str(),
@@ -6437,10 +6536,15 @@ pub fn classify_sink_with_types(
             | "class.forname"
             | "rubyvm::instructionsequence.compile"
             | "rubyvm::instructionsequence.compile_file"
-    ) || matches!(
-        method,
-        "instance_eval" | "class_eval" | "module_eval" | "parseExpression"
-    ) || (method == "forName" && recv_or_type("class"))
+            | "pyrun_simplestring"
+            | "pyrun_simplestringflags"
+            | "pyrun_string"
+    ) || (matches!(language, "c" | "cpp") && raw_lower == "dlopen")
+        || matches!(
+            method,
+            "instance_eval" | "class_eval" | "module_eval" | "parseExpression"
+        )
+        || (method == "forName" && recv_or_type("class"))
         || (raw_lower.contains("instructionsequence") && mlower == "compile")
         || (method == "eval"
             && (recv_lower.is_empty() || recv_or_type("engine") || recv_or_type("script")))
@@ -6484,7 +6588,17 @@ pub fn classify_sink_with_types(
         return Some(sink_spec(11, primary));
     }
 
-    // 13. HTTP Header / CRLF Injection (rule_id = 12) — or Open Redirect (rule_id = 11) for `Location`
+    // 13. HTTP Header / CRLF Injection (rule_id = 12) — or Open Redirect (rule_id = 11) for `Location` / `Refresh`
+    let is_cpp_headers_emplace_redirect = language == "cpp"
+        && matches!(method, "emplace" | "insert")
+        && recv_lower.ends_with("headers")
+        && arg_texts.len() >= 2
+        && extract_quoted_arg(arg_const_strs, arg_texts, 0).is_some_and(|h| {
+            h.eq_ignore_ascii_case("location") || h.eq_ignore_ascii_case("refresh")
+        });
+    if is_cpp_headers_emplace_redirect {
+        return Some(sink_spec(11, Some(1)));
+    }
     if is_header_setter_call(language, receiver, receiver_type, method) {
         if is_location_header_arg(arg_texts, arg_const_strs) {
             let primary = if arg_texts.len() >= 2 {

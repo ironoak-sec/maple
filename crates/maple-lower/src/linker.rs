@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use maple_abi::{
     MAPLE_ARG_NONE, MAPLE_MAX_PARAMS, MAPLE_NO_BLOCK, MapleSummaryEdge, OP_ARG, OP_CALL_SUMMARY,
-    OP_NOP, OP_RETURN, OP_SINK, OP_SOURCE,
+    OP_COPY, OP_MERGE, OP_NOP, OP_RETURN, OP_SINK, OP_SOURCE,
 };
 
 use crate::lower::{FileImport, LoweredFile, PendingCallSite};
@@ -92,6 +92,7 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
     let mut func_param_names: Vec<Vec<String>> = Vec::new();
     let mut func_num_params: Vec<usize> = Vec::new();
     let mut func_is_variadic: Vec<bool> = Vec::new();
+    let mut func_returns_receiver_field: Vec<bool> = Vec::new();
     let mut by_file_name: HashMap<(usize, String), Vec<u32>> = HashMap::new();
     let mut by_file_class_method: HashMap<(usize, String, String), u32> = HashMap::new();
     let mut module_to_files: HashMap<String, Vec<usize>> = HashMap::new();
@@ -152,6 +153,7 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
             func_locations.push((file_idx, local_idx));
             func_param_names.push(func.param_names.clone());
             func_num_params.push(func.num_params as usize);
+            func_returns_receiver_field.push(func.returns_receiver_field);
             let is_variadic = func.param_names.iter().any(|p| {
                 let pt = p.trim();
                 pt.starts_with('*') || pt.starts_with("...") || pt.ends_with("...")
@@ -360,8 +362,21 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                     }
                     // Resolved workspace calls rely on true inter-procedural summaries rather than
                     // speculative external secondary-sink / MNET instructions.
+                    // Exception: when a resolved class/virtual getter returns a member field of
+                    // `this` (`returns_receiver_field == true`), keep receiver-to-return `OP_MERGE`/
+                    // `OP_COPY` propagation intact because `MapleFuncSummary` does not encode
+                    // `receiver -> ret`.
+                    let any_returns_recv_field = targets.iter().any(|&g| {
+                        func_returns_receiver_field
+                            .get(g as usize)
+                            .copied()
+                            .unwrap_or(false)
+                    });
                     for &sink_idx in &func.call_sites[cs_idx].speculative_sink_insts {
                         if let Some(sinst) = func.insts.get_mut(sink_idx as usize) {
+                            if any_returns_recv_field && matches!(sinst.op, OP_MERGE | OP_COPY) {
+                                continue;
+                            }
                             sinst.op = OP_NOP;
                             sinst.aux = 0;
                             sinst.dst = 0;
@@ -2232,6 +2247,7 @@ mod tests {
             charset_masks: Vec::new(),
             noreturn_blocks: Vec::new(),
             guarded_dir_param_bits: 0,
+            returns_receiver_field: false,
         }
     }
 

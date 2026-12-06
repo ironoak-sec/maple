@@ -13929,4 +13929,333 @@ pub async fn handler_b() {
             "app_b::handler_b MUST link nearest crate::helpers (clean constant) and NOT collide with app_a; hits = {mono_hits:?}"
         );
     }
+
+    #[test]
+    fn wave9_c_cpp_compiler_lowering_and_guards() {
+        // 1. C: POSIX regcomp/regexec + copy-alias fallback, strcmp allowlist, strncmp RFC 3986
+        //    origin-prefix SSRF-only, fread, C fn pointer, struct brace init, execl, xmlReaderForMemory,
+        //    xmlXPathCompile, sqlite3_get_table, ldap_compare_ext_s, curl_url_set, getaddrinfo,
+        //    PLUS every Red-Team bypass!
+        let c_src = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <regex.h>
+#include <unistd.h>
+
+struct c_ctx { const char *captured; };
+static const char *c_passthrough(const char *s) { while (*s == ' ') s++; return s; }
+static const char *c_capture(const struct c_ctx *c) { return c->captured; }
+
+void c_safe_regcomp_copy_alias(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    regex_t re;
+    const char *arg = data;
+    if (regcomp(&re, "^[a-zA-Z0-9_-]+$", REG_EXTENDED) == 0) {
+        if (regexec(&re, data, 0, NULL, 0) != 0) arg = "safe_default";
+        regfree(&re);
+    }
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "echo %s", arg);
+    system(cmd);
+}
+
+void c_safe_strcmp_copy_alias(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    const char *arg = data;
+    if (strcmp(data, "alpha") != 0 && strcmp(data, "beta") != 0) arg = "alpha";
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "echo %s", arg);
+    system(cmd);
+}
+
+void c_safe_strncmp_ssrf_origin(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    const char *arg = data;
+    if (strncmp(data, "https://api.internal.svc/", 25) != 0 &&
+        strncmp(data, "https://cdn.internal.svc/", 25) != 0) {
+        arg = "https://api.internal.svc/data";
+    }
+    CURL *c = curl_easy_init();
+    curl_easy_setopt(c, CURLOPT_URL, arg);
+}
+
+void c_safe_execl_non_shell(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    execl("/bin/echo", "echo", data, (char *)NULL);
+}
+
+void c_safe_xml_reader_nonet(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    xmlReaderForMemory(data, (int)strlen(data), "a.xml", NULL, XML_PARSE_NONET);
+}
+
+void c_bypass_regcomp_newline(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    regex_t re;
+    const char *arg = data;
+    if (regcomp(&re, "^[a-z]+$", REG_EXTENDED | REG_NEWLINE) == 0) {
+        if (regexec(&re, data, 0, NULL, 0) != 0) arg = "safe";
+        regfree(&re);
+    }
+    system(arg);
+}
+
+void c_bypass_regcomp_unanchored(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    regex_t re;
+    const char *arg = data;
+    if (regcomp(&re, "[a-z]+", REG_EXTENDED) == 0) {
+        if (regexec(&re, data, 0, NULL, 0) != 0) arg = "safe";
+        regfree(&re);
+    }
+    system(arg);
+}
+
+void c_bypass_use_unreassigned_data(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    regex_t re;
+    const char *arg = data;
+    if (regcomp(&re, "^[a-z]+$", REG_EXTENDED) == 0) {
+        if (regexec(&re, data, 0, NULL, 0) != 0) arg = "safe";
+        regfree(&re);
+    }
+    system(data);
+}
+
+void c_bypass_tainted_fallback(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    const char *other = getenv("QUERY_STRING");
+    regex_t re;
+    const char *arg = data;
+    if (regcomp(&re, "^[a-z]+$", REG_EXTENDED) == 0) {
+        if (regexec(&re, data, 0, NULL, 0) != 0) arg = other;
+        regfree(&re);
+    }
+    system(arg);
+}
+
+void c_bypass_strncmp_cmdi(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    const char *arg = data;
+    if (strncmp(data, "safe", 4) != 0) arg = "safe";
+    system(arg);
+}
+
+void c_bypass_strncmp_ssrf_no_slash(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    const char *arg = data;
+    if (strncmp(data, "https://api.internal.svc", 24) != 0) arg = "https://api.internal.svc/";
+    CURL *c = curl_easy_init();
+    curl_easy_setopt(c, CURLOPT_URL, arg);
+}
+
+void c_bypass_strcmp_or_wrong_op(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    if (strcmp(data, "a") != 0 || strcmp(data, "b") != 0) {
+        system(data);
+    }
+}
+
+void c_vuln_fread_fnptr_struct_sinks(void) {
+    char buf[256];
+    size_t got = fread(buf, 1, 100, stdin);
+    buf[got] = '\0';
+    const char *(*fn)(const char *) = c_passthrough;
+    const char *d1 = fn(buf);
+    struct c_ctx clx = { d1 };
+    const char *d2 = c_capture(&clx);
+    execl("/bin/sh", "sh", "-c", d2, (char *)NULL);
+    xmlReaderForMemory(d2, 10, "a.xml", NULL, XML_PARSE_NOENT);
+    xmlXPathCompile((const unsigned char *)d2);
+    sqlite3_get_table(NULL, d2, NULL, NULL, NULL, NULL);
+    ldap_compare_ext_s(NULL, d2, "cn", NULL, NULL, NULL);
+    curl_url_set(NULL, CURLUPART_URL, d2, 0);
+    getaddrinfo(d2, "80", NULL, NULL);
+}
+"#;
+        let mut c_files = vec![parse_and_lower(0, "wave9.c", "c", c_src)];
+        let (_, c_hits) = solve_linked_workspace(&mut c_files);
+        let cfid = |name: &str| {
+            c_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("missing C fn {name}"))
+                .func_id
+        };
+        for safe_fn in [
+            "c_safe_regcomp_copy_alias",
+            "c_safe_strcmp_copy_alias",
+            "c_safe_strncmp_ssrf_origin",
+            "c_safe_execl_non_shell",
+            "c_safe_xml_reader_nonet",
+        ] {
+            let gid = cfid(safe_fn);
+            assert!(
+                !c_hits.iter().any(|(g, h)| *g == gid && h.rule_id <= 15),
+                "Safe C function `{safe_fn}` must have 0 injection hits; hits = {:?}",
+                c_hits.iter().filter(|(g, _)| *g == gid).collect::<Vec<_>>()
+            );
+        }
+        for (bypass_fn, expected_rule) in [
+            ("c_bypass_regcomp_newline", 2u32),
+            ("c_bypass_regcomp_unanchored", 2),
+            ("c_bypass_use_unreassigned_data", 2),
+            ("c_bypass_tainted_fallback", 2),
+            ("c_bypass_strncmp_cmdi", 2),
+            ("c_bypass_strncmp_ssrf_no_slash", 5),
+            ("c_bypass_strcmp_or_wrong_op", 2),
+        ] {
+            let gid = cfid(bypass_fn);
+            assert!(
+                c_hits
+                    .iter()
+                    .any(|(g, h)| *g == gid && h.rule_id == expected_rule),
+                "Red-Team C bypass `{bypass_fn}` MUST fire rule {expected_rule}; hits = {:?}",
+                c_hits.iter().filter(|(g, _)| *g == gid).collect::<Vec<_>>()
+            );
+        }
+        let vuln_gid = cfid("c_vuln_fread_fnptr_struct_sinks");
+        for expected_rule in [1u32, 2, 5, 7, 8, 9] {
+            assert!(
+                c_hits
+                    .iter()
+                    .any(|(g, h)| *g == vuln_gid && h.rule_id == expected_rule),
+                "c_vuln_fread_fnptr_struct_sinks MUST fire rule {expected_rule}; hits = {:?}",
+                c_hits
+                    .iter()
+                    .filter(|(g, _)| *g == vuln_gid)
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // 2. C++: std::regex_match vs std::regex_search, lambdas, virtual dispatch, aggregate init,
+        //    direct-init std::ifstream, HTML escape loop vs incomplete escape loop, set_content text/html vs text/plain
+        let cpp_src = r#"
+#include <string>
+#include <regex>
+#include <fstream>
+#include <iostream>
+#include <optional>
+#include <sstream>
+
+namespace httplib {
+struct Request { std::string get_param_value(const std::string &k) const; std::string body; };
+struct Response { void set_content(const std::string &s, const std::string &ct); void set_redirect(const std::string &u, int code); };
+}
+
+struct ValueSource { virtual std::string get() const = 0; virtual ~ValueSource() = default; };
+struct HeldValue : ValueSource {
+    std::string v;
+    explicit HeldValue(const std::string &s) : v(s) {}
+    std::string get() const override { return v; }
+};
+struct Payload { std::string value; };
+
+void cpp_safe_regex_match_copy_alias(const httplib::Request &req, httplib::Response &res) {
+    std::string data = req.get_param_value("k");
+    std::string arg = data;
+    if (!std::regex_match(data, std::regex("[a-z0-9]+"))) arg = "safe";
+    std::system(arg.c_str());
+    res.set_content(data, "text/plain");
+}
+
+void cpp_safe_html_escape_loop(const httplib::Request &req, httplib::Response &res) {
+    std::string data = req.get_param_value("q");
+    std::string arg;
+    for (char c : data) {
+        if (c == '&') arg += "&amp;";
+        else if (c == '<') arg += "&lt;";
+        else if (c == '>') arg += "&gt;";
+        else if (c == '"') arg += "&quot;";
+        else if (c == '\'') arg += "&#39;";
+        else arg.push_back(c);
+    }
+    res.set_content(std::string("<div>") + arg + "</div>", "text/html");
+}
+
+void cpp_bypass_regex_search_unanchored(const httplib::Request &req, httplib::Response &res) {
+    std::string data = req.get_param_value("k");
+    if (!std::regex_search(data, std::regex("[a-z]+"))) return;
+    std::system(data.c_str());
+    res.set_content("ok", "text/plain");
+}
+
+void cpp_bypass_incomplete_html_escape_loop(const httplib::Request &req, httplib::Response &res) {
+    std::string data = req.get_param_value("q");
+    std::string arg;
+    for (char c : data) {
+        if (c == '&') arg += "&amp;";
+        else if (c == '<') arg += "&lt;";
+        else if (c == '>') arg += "&gt;";
+        else arg.push_back(c);
+    }
+    res.set_content(std::string("<div title=\"") + arg + "\"></div>", "text/html");
+}
+
+void cpp_vuln_virtual_lambda_agg_ifstream_stl(const httplib::Request &req, httplib::Response &res) {
+    std::string raw = req.body;
+    auto fn = [](const std::string &s) { return s; };
+    std::string d1 = fn(raw);
+    HeldValue held(d1);
+    const ValueSource &vs = held;
+    std::string d2 = vs.get();
+    Payload pd{d2};
+    std::string d3 = pd.value;
+    std::ifstream fin(d3);
+    res.set_redirect(d3, 302);
+    res.set_content(std::string("<p>") + d3 + "</p>", "text/html");
+}
+"#;
+        let mut cpp_files = vec![parse_and_lower(0, "wave9.cpp", "cpp", cpp_src)];
+        let (_, cpp_hits) = solve_linked_workspace(&mut cpp_files);
+        let cppfid = |name: &str| {
+            cpp_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("missing C++ fn {name}"))
+                .func_id
+        };
+        for safe_fn in [
+            "cpp_safe_regex_match_copy_alias",
+            "cpp_safe_html_escape_loop",
+        ] {
+            let gid = cppfid(safe_fn);
+            assert!(
+                !cpp_hits.iter().any(|(g, h)| *g == gid && h.rule_id <= 15),
+                "Safe C++ function `{safe_fn}` must have 0 injection hits; hits = {:?}",
+                cpp_hits
+                    .iter()
+                    .filter(|(g, _)| *g == gid)
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            cpp_hits
+                .iter()
+                .any(|(g, h)| *g == cppfid("cpp_bypass_regex_search_unanchored") && h.rule_id == 2),
+            "Unanchored std::regex_search MUST fire CMDi; hits = {cpp_hits:?}"
+        );
+        assert!(
+            cpp_hits.iter().any(|(g, h)| {
+                *g == cppfid("cpp_bypass_incomplete_html_escape_loop") && h.rule_id == 3
+            }),
+            "Incomplete HTML escape loop (missing quotes) MUST still fire XSS; hits = {cpp_hits:?}"
+        );
+        let cpp_vuln_gid = cppfid("cpp_vuln_virtual_lambda_agg_ifstream_stl");
+        for expected_rule in [3u32, 4, 11] {
+            assert!(
+                cpp_hits
+                    .iter()
+                    .any(|(g, h)| *g == cpp_vuln_gid && h.rule_id == expected_rule),
+                "cpp_vuln_virtual_lambda_agg_ifstream_stl MUST fire rule {expected_rule}; hits = {:?}",
+                cpp_hits
+                    .iter()
+                    .filter(|(g, _)| *g == cpp_vuln_gid)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
 }

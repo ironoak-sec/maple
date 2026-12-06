@@ -4911,3 +4911,485 @@ pub async fn h(mut multipart: axum::extract::Multipart) -> impl IntoResponse {
         rep_mp.findings
     );
 }
+
+#[test]
+fn wave9_c_cpp_theorems_and_red_team_bypasses_e2e() {
+    let scanner = Scanner::new(ScanConfig::default());
+
+    // 1. Provably SAFE C cases (must produce ZERO injection findings)
+    let safe_c = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <regex.h>
+#include <unistd.h>
+
+void safe_c_guards(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    regex_t re;
+    const char *arg = data;
+    if (regcomp(&re, "^[a-zA-Z0-9_-]+$", REG_EXTENDED) == 0) {
+        if (regexec(&re, data, 0, NULL, 0) != 0) arg = "safe";
+        regfree(&re);
+    }
+    char cmd1[256];
+    snprintf(cmd1, sizeof(cmd1), "echo %s", arg);
+    system(cmd1);
+
+    const char *arg2 = data;
+    if (strcmp(data, "a") != 0 && strcmp(data, "b") != 0) arg2 = "a";
+    char cmd2[256];
+    snprintf(cmd2, sizeof(cmd2), "echo %s", arg2);
+    system(cmd2);
+
+    const char *url = data;
+    if (strncmp(data, "https://api.internal.svc/", 25) != 0 &&
+        strncmp(data, "https://cdn.internal.svc/", 25) != 0) {
+        url = "https://api.internal.svc/default";
+    }
+    CURL *c = curl_easy_init();
+    curl_easy_setopt(c, CURLOPT_URL, url);
+
+    execl("/bin/echo", "echo", data, (char *)NULL);
+    xmlReaderForMemory(data, (int)strlen(data), "doc.xml", NULL, XML_PARSE_NONET);
+}
+"#;
+    let rep_safe_c = scanner
+        .scan_in_memory(&[("wave9_safe.c".to_string(), "c", safe_c.into())])
+        .expect("scan wave9_safe.c");
+    let safe_c_inj: Vec<_> = rep_safe_c
+        .findings
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.rule_id.as_str(),
+                "maple/cmdi"
+                    | "maple/sqli"
+                    | "maple/ssrf"
+                    | "maple/xxe"
+                    | "maple/path-traversal"
+                    | "maple/ldapi"
+                    | "maple/xpathi"
+            )
+        })
+        .collect();
+    assert!(
+        safe_c_inj.is_empty(),
+        "Provably safe C regcomp/strcmp/strncmp-origin/execl-echo/NONET cases MUST have 0 injection findings; got {safe_c_inj:?}"
+    );
+
+    // 2. Provably SAFE C++ cases (must produce ZERO injection findings)
+    let safe_cpp = r#"
+#include <string>
+#include <regex>
+#include <cstdlib>
+
+namespace httplib {
+struct Request { std::string get_param_value(const std::string &k) const; };
+struct Response { void set_content(const std::string &s, const std::string &ct); };
+}
+
+void safe_cpp_guards(const httplib::Request &req, httplib::Response &res) {
+    std::string data = req.get_param_value("name");
+    std::string arg = data;
+    if (!std::regex_match(data, std::regex("[a-z0-9]+"))) arg = "safe";
+    std::string cmd = std::string("echo ") + arg;
+    std::system(cmd.c_str());
+
+    std::string eq_arg = (data == "/bin/echo" || data == "/bin/cat") ? data : std::string("/bin/echo");
+    std::system(eq_arg.c_str());
+
+    std::string esc;
+    for (char c : data) {
+        if (c == '&') esc += "&amp;";
+        else if (c == '<') esc += "&lt;";
+        else if (c == '>') esc += "&gt;";
+        else if (c == '"') esc += "&quot;";
+        else if (c == '\'') esc += "&#39;";
+        else esc.push_back(c);
+    }
+    res.set_content(std::string("<div title=\"") + esc + "\">" + esc + "</div>", "text/html");
+    res.set_content(data, "text/plain");
+}
+"#;
+    let rep_safe_cpp = scanner
+        .scan_in_memory(&[("wave9_safe.cpp".to_string(), "cpp", safe_cpp.into())])
+        .expect("scan wave9_safe.cpp");
+    let safe_cpp_inj: Vec<_> = rep_safe_cpp
+        .findings
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.rule_id.as_str(),
+                "maple/cmdi"
+                    | "maple/xss"
+                    | "maple/sqli"
+                    | "maple/ssrf"
+                    | "maple/open-redirect"
+                    | "maple/path-traversal"
+            )
+        })
+        .collect();
+    assert!(
+        safe_cpp_inj.is_empty(),
+        "Provably safe C++ regex_match/eq-ternary/html-escape/text-plain cases MUST have 0 injection findings; got {safe_cpp_inj:?}"
+    );
+
+    // 3. Adversarial Red-Team C & C++ Bypasses (EVERY ONE MUST STILL FIRE!)
+    let red_team_cases: &[(&str, &'static str, &str, &str)] = &[
+        (
+            "rt_regcomp_newline.c",
+            "c",
+            r#"
+#include <stdlib.h>
+#include <regex.h>
+void f(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    regex_t re;
+    const char *arg = data;
+    if (regcomp(&re, "^[a-z]+$", REG_EXTENDED | REG_NEWLINE) == 0) {
+        if (regexec(&re, data, 0, NULL, 0) != 0) arg = "safe";
+        regfree(&re);
+    }
+    system(arg);
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "rt_regcomp_unanchored.c",
+            "c",
+            r#"
+#include <stdlib.h>
+#include <regex.h>
+void f(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    regex_t re;
+    const char *arg = data;
+    if (regcomp(&re, "[a-z]+", REG_EXTENDED) == 0) {
+        if (regexec(&re, data, 0, NULL, 0) != 0) arg = "safe";
+        regfree(&re);
+    }
+    system(arg);
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "rt_use_unreassigned_data.c",
+            "c",
+            r#"
+#include <stdlib.h>
+#include <regex.h>
+void f(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    regex_t re;
+    const char *arg = data;
+    if (regcomp(&re, "^[a-z]+$", REG_EXTENDED) == 0) {
+        if (regexec(&re, data, 0, NULL, 0) != 0) arg = "safe";
+        regfree(&re);
+    }
+    system(data);
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "rt_tainted_fallback.c",
+            "c",
+            r#"
+#include <stdlib.h>
+#include <regex.h>
+void f(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    const char *other = getenv("QUERY_STRING");
+    regex_t re;
+    const char *arg = data;
+    if (regcomp(&re, "^[a-z]+$", REG_EXTENDED) == 0) {
+        if (regexec(&re, data, 0, NULL, 0) != 0) arg = other;
+        regfree(&re);
+    }
+    system(arg);
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "rt_strncmp_prefix_cmdi.c",
+            "c",
+            r#"
+#include <stdlib.h>
+#include <string.h>
+void f(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    const char *arg = data;
+    if (strncmp(data, "safe", 4) != 0) arg = "safe";
+    system(arg);
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "rt_strcmp_or_wrong_op.c",
+            "c",
+            r#"
+#include <stdlib.h>
+#include <string.h>
+void f(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    if (strcmp(data, "a") != 0 || strcmp(data, "b") != 0) {
+        system(data);
+    }
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "rt_execl_sh_c.c",
+            "c",
+            r#"
+#include <unistd.h>
+void f(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    execl("/bin/sh", "sh", "-c", data, (char *)NULL);
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "rt_cpp_regex_search_unanchored.cpp",
+            "cpp",
+            r#"
+#include <string>
+#include <regex>
+#include <cstdlib>
+namespace httplib { struct Request { std::string get_param_value(const std::string &k) const; }; }
+void f(const httplib::Request &req) {
+    std::string data = req.get_param_value("cmd");
+    if (!std::regex_search(data, std::regex("[a-z]+"))) return;
+    std::system(data.c_str());
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "rt_cpp_set_content_html.cpp",
+            "cpp",
+            r#"
+#include <string>
+namespace httplib {
+struct Request { std::string get_param_value(const std::string &k) const; };
+struct Response { void set_content(const std::string &s, const std::string &ct); };
+}
+void f(const httplib::Request &req, httplib::Response &res) {
+    std::string u = req.get_param_value("name");
+    res.set_content(std::string("<div>") + u + "</div>", "text/html");
+}
+"#,
+            "maple/xss",
+        ),
+        (
+            "rt_cpp_regex_multiline.cpp",
+            "cpp",
+            r#"
+#include <string>
+#include <regex>
+#include <cstdlib>
+namespace httplib { struct Request { std::string get_param_value(const std::string &k) const; }; }
+void f(const httplib::Request &req) {
+    std::string data = req.get_param_value("cmd");
+    static const std::regex re("^[a-z]+$", std::regex_constants::ECMAScript | std::regex_constants::multiline);
+    if (!std::regex_match(data, re)) return;
+    std::system(data.c_str());
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "rt_cpp_escape_loop_crlf_reintro.cpp",
+            "cpp",
+            r#"
+#include <string>
+namespace httplib {
+struct Request { std::string get_param_value(const std::string &k) const; };
+struct Response { void set_header(const std::string &k, const std::string &v); };
+}
+void f(const httplib::Request &req, httplib::Response &res) {
+    std::string data = req.get_param_value("hdr");
+    std::string out;
+    for (char c : data) {
+        if (c == '\r') out += "\n";
+        else if (c == '\n') out += "";
+        else out.push_back(c);
+    }
+    res.set_header("X-Custom", out);
+}
+"#,
+            "maple/header-injection",
+        ),
+        (
+            "rt_cpp_escape_loop_hex_lt_reintro.cpp",
+            "cpp",
+            r#"
+#include <string>
+namespace httplib {
+struct Request { std::string get_param_value(const std::string &k) const; };
+struct Response { void set_content(const std::string &s, const std::string &ct); };
+}
+void f(const httplib::Request &req, httplib::Response &res) {
+    std::string data = req.get_param_value("q");
+    std::string out;
+    for (char c : data) {
+        if (c == '&') out += "&amp;";
+        else if (c == '<') out += "\x3c";
+        else if (c == '>') out += "&gt;";
+        else if (c == '"') out += "&quot;";
+        else if (c == '\'') out += "&#x27;";
+        else out.push_back(c);
+    }
+    res.set_content(out, "text/html");
+}
+"#,
+            "maple/xss",
+        ),
+        (
+            "rt_cpp_escape_loop_tainted_param_out.cpp",
+            "cpp",
+            r#"
+#include <string>
+namespace httplib {
+struct Request { std::string get_param_value(const std::string &k) const; };
+struct Response { void set_content(const std::string &s, const std::string &ct); };
+}
+std::string escape_into(std::string out, const std::string &data) {
+    for (char c : data) {
+        if (c == '&') out += "&amp;";
+        else if (c == '<') out += "&lt;";
+        else if (c == '>') out += "&gt;";
+        else if (c == '"') out += "&quot;";
+        else if (c == '\'') out += "&#x27;";
+        else out.push_back(c);
+    }
+    return out;
+}
+void f(const httplib::Request &req, httplib::Response &res) {
+    std::string prefix = req.get_param_value("prefix");
+    std::string data = req.get_param_value("q");
+    std::string html = escape_into(prefix, data);
+    res.set_content(html, "text/html");
+}
+"#,
+            "maple/xss",
+        ),
+        (
+            "rt_cpp_escape_loop_ref_param_out_sink.cpp",
+            "cpp",
+            r#"
+#include <string>
+namespace httplib {
+struct Request { std::string get_param_value(const std::string &k) const; };
+struct Response { void set_content(const std::string &s, const std::string &ct); };
+}
+void escape_into(std::string &out, const std::string &data, httplib::Response &res) {
+    for (char c : data) {
+        if (c == '&') out += "&amp;";
+        else if (c == '<') out += "&lt;";
+        else if (c == '>') out += "&gt;";
+        else if (c == '"') out += "&quot;";
+        else if (c == '\'') out += "&#x27;";
+        else out.push_back(c);
+    }
+    res.set_content(out, "text/html");
+}
+void f(const httplib::Request &req, httplib::Response &res) {
+    std::string out = req.get_param_value("prefix");
+    std::string data = req.get_param_value("q");
+    escape_into(out, data, res);
+}
+"#,
+            "maple/xss",
+        ),
+        (
+            "rt_cpp_regex_egrep_flag.cpp",
+            "cpp",
+            r#"
+#include <string>
+#include <regex>
+#include <cstdlib>
+namespace httplib { struct Request { std::string get_param_value(const std::string &k) const; }; }
+void f(const httplib::Request &req) {
+    std::string data = req.get_param_value("cmd");
+    static const std::regex re("^[a-z]+$", std::regex::egrep);
+    if (!std::regex_match(data, re)) return;
+    std::system(data.c_str());
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "rt_cpp_regex_basic_flag.cpp",
+            "cpp",
+            r#"
+#include <string>
+#include <regex>
+#include <cstdlib>
+namespace httplib { struct Request { std::string get_param_value(const std::string &k) const; }; }
+void f(const httplib::Request &req) {
+    std::string data = req.get_param_value("cmd");
+    if (!std::regex_match(data, std::regex("^[a-z]+$", std::regex::basic))) return;
+    std::system(data.c_str());
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "rt_c_strncmp_empty_host_port.c",
+            "c",
+            r#"
+#include <stdlib.h>
+#include <string.h>
+typedef void CURL;
+void curl_easy_setopt(CURL *c, int opt, const char *val);
+#define CURLOPT_URL 10002
+void f(CURL *c) {
+    const char *url = getenv("QUERY_STRING");
+    if (!url) return;
+    if (strncmp(url, "https://:8080/", 14) == 0) {
+        curl_easy_setopt(c, CURLOPT_URL, url);
+    }
+}
+"#,
+            "maple/ssrf",
+        ),
+        (
+            "rt_c_strncmp_embedded_nul.c",
+            "c",
+            r#"
+#include <stdlib.h>
+#include <string.h>
+typedef void CURL;
+void curl_easy_setopt(CURL *c, int opt, const char *val);
+#define CURLOPT_URL 10002
+void f(CURL *c) {
+    const char *url = getenv("QUERY_STRING");
+    if (!url) return;
+    if (strncmp(url, "https://\0example.com/", 21) == 0) {
+        curl_easy_setopt(c, CURLOPT_URL, url);
+    }
+}
+"#,
+            "maple/ssrf",
+        ),
+    ];
+
+    for &(fname, lang, src, expected_rule) in red_team_cases {
+        let rep = scanner
+            .scan_in_memory(&[(fname.to_string(), lang, src.into())])
+            .unwrap_or_else(|e| panic!("scan {fname}: {e}"));
+        assert!(
+            rep.findings.iter().any(|f| f.rule_id == expected_rule),
+            "Red-Team bypass `{fname}` MUST fire `{expected_rule}`; got {:?}",
+            rep.findings
+        );
+    }
+}

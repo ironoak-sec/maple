@@ -1089,7 +1089,8 @@ pub fn unescape_string_literal(raw: &str, is_raw_literal: bool) -> String {
     out
 }
 
-/// Unescapes standard string-literal escape sequences (`\r`, `\n`, `\t`, `\\`, `\'`, `\"`).
+/// Unescapes standard string-literal escape sequences (`\r`, `\n`, `\t`, `\f`, `\v`, `\\`,
+/// `\'`, `\"`, `\xHH`, `\uHHHH`, and octal `\0`..`\377`).
 pub fn unescape_literal_bytes(s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1112,6 +1113,16 @@ pub fn unescape_literal_bytes(s: &str) -> Vec<u8> {
                     i += 2;
                     continue;
                 }
+                b'f' => {
+                    out.push(0x0c);
+                    i += 2;
+                    continue;
+                }
+                b'v' => {
+                    out.push(0x0b);
+                    i += 2;
+                    continue;
+                }
                 b'\\' => {
                     out.push(b'\\');
                     i += 2;
@@ -1127,9 +1138,45 @@ pub fn unescape_literal_bytes(s: &str) -> Vec<u8> {
                     i += 2;
                     continue;
                 }
-                b'0' => {
-                    out.push(0);
-                    i += 2;
+                b'x' => {
+                    if i + 3 < bytes.len()
+                        && let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 4])
+                        && let Ok(val) = u8::from_str_radix(hex, 16)
+                    {
+                        out.push(val);
+                        i += 4;
+                        continue;
+                    }
+                }
+                b'u' => {
+                    if i + 5 < bytes.len()
+                        && let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 6])
+                        && let Ok(code) = u32::from_str_radix(hex, 16)
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        i += 6;
+                        continue;
+                    }
+                }
+                b'0'..=b'7' => {
+                    let mut val = u16::from(bytes[i + 1] - b'0');
+                    let mut adv = 2usize;
+                    while adv < 4 && i + adv < bytes.len() {
+                        let d = bytes[i + adv];
+                        if !(b'0'..=b'7').contains(&d) {
+                            break;
+                        }
+                        let next = val * 8 + u16::from(d - b'0');
+                        if next > 255 {
+                            break;
+                        }
+                        val = next;
+                        adv += 1;
+                    }
+                    out.push(val as u8);
+                    i += adv;
                     continue;
                 }
                 _ => {}
@@ -1994,5 +2041,19 @@ mod tests {
         assert!(charset_for_regex_strip_for_lang(r"#[^a-z0-9]#", "php", false).is_some());
         assert!(charset_for_regex_strip_for_lang(r"[^a-z0-9]", "python", false).is_some());
         assert!(charset_for_regex_strip_for_lang(r"/[^a-z0-9]/", "ruby", false).is_some());
+    }
+
+    #[test]
+    fn unescape_literal_bytes_decodes_hex_octal_unicode_and_control() {
+        assert_eq!(
+            unescape_literal_bytes(r"\r\n\t\0"),
+            vec![b'\r', b'\n', b'\t', 0]
+        );
+        assert_eq!(
+            unescape_literal_bytes(r"\x3c\x0a\x3e"),
+            vec![b'<', b'\n', b'>']
+        );
+        assert_eq!(unescape_literal_bytes(r"\074\012"), vec![b'<', b'\n']);
+        assert_eq!(unescape_literal_bytes(r"\u003c\u000a"), vec![b'<', b'\n']);
     }
 }
