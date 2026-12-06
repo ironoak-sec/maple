@@ -691,6 +691,133 @@ pub fn compile_anchored_regex_charset_for_lang(
     Some(cs)
 }
 
+/// Returns `true` iff `pattern` compiles as a strictly anchored regex (with NO trailing `\n`
+/// allowance) whose accepted language `L(pattern)` is a **finite set of hardcoded constant
+/// literal strings** (e.g. `^(asc|desc|name|created)$`, `^(?:read|write)$`, `\A(ok|err)\z`).
+///
+/// Rejects character classes `[...]`, quantifiers (`*`, `+`, `?`, `{m,n}`), shorthands
+/// (`\d`, `\w`, `\s`, `\p{...}`), wildcards `.`, lookarounds, backreferences, multiline/extended
+/// modes, ungrouped top-level alternations, and any regex permitting an unconsumed trailing `\n`
+/// (such as PHP `$` without `/D` or Python `re.search`/`re.match` with `$`).
+pub fn is_finite_literal_enum_regex_for_lang(
+    pattern: &str,
+    lang: &str,
+    require_start: bool,
+    require_end: bool,
+) -> bool {
+    if compile_anchored_regex_charset_for_lang(pattern, lang, require_start, require_end).is_none()
+    {
+        return false;
+    }
+    let Some(parsed) = parse_regex_delimiters(pattern) else {
+        return false;
+    };
+    let body = parsed.body.as_ref();
+    let b = body.as_bytes();
+    let lang_lower = lang.to_ascii_lowercase();
+    let has_upper_z_end = b.len() >= 2 && b[b.len() - 1] == b'Z' && is_escaped_at(b, b.len() - 1);
+    let has_dollar_end = !b.is_empty() && b[b.len() - 1] == b'$' && !is_escaped_at(b, b.len() - 1);
+    let allows_trailing_newline = (has_upper_z_end && require_end)
+        || (has_dollar_end
+            && ((require_end && matches!(lang_lower.as_str(), "python" | "perl"))
+                || (matches!(lang_lower.as_str(), "php" | "php_only") && !parsed.dollar_endonly)));
+    if allows_trailing_newline {
+        return false;
+    }
+
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut saw_literal = false;
+    while i < b.len() {
+        match b[i] {
+            b'^' | b'$' | b'|' => {
+                i += 1;
+            }
+            b'.' | b'*' | b'+' | b'?' | b'[' | b']' | b'{' => return false,
+            b'(' => {
+                if i + 1 < b.len() && b[i + 1] == b'?' {
+                    // Allow `(?:...)` and pure inline flag groups `(?i)` / `(?i:...)` (excluding `m`/`x`).
+                    if i + 2 < b.len() && b[i + 2] == b':' {
+                        depth += 1;
+                        i += 3;
+                        continue;
+                    }
+                    let mut k = i + 2;
+                    let mut valid = false;
+                    while k < b.len() {
+                        match b[k] {
+                            b'-' | b'i' | b's' | b'u' | b'a' | b'D' | b'U' | b'J' => {
+                                valid = true;
+                                k += 1;
+                            }
+                            b')' if valid => {
+                                i = k + 1;
+                                break;
+                            }
+                            b':' if valid => {
+                                depth += 1;
+                                i = k + 1;
+                                break;
+                            }
+                            _ => return false,
+                        }
+                    }
+                    if k >= b.len() {
+                        return false;
+                    }
+                    continue;
+                }
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+                i += 1;
+            }
+            b'\\' => {
+                if i + 1 >= b.len() {
+                    return false;
+                }
+                match b[i + 1] {
+                    b'A' | b'z' => {
+                        i += 2;
+                    }
+                    b'Z'
+                    | b'b'
+                    | b'B'
+                    | b'd'
+                    | b'D'
+                    | b'w'
+                    | b'W'
+                    | b's'
+                    | b'S'
+                    | b'p'
+                    | b'P'
+                    | b'u'
+                    | b'U'
+                    | b'1'..=b'9' => return false,
+                    _ => {
+                        let Some((Some(_), next_i)) = parse_escaped_byte(b, i) else {
+                            return false;
+                        };
+                        saw_literal = true;
+                        i = next_i;
+                    }
+                }
+            }
+            ch if ch < 128 => {
+                saw_literal = true;
+                i += 1;
+            }
+            _ => return false,
+        }
+    }
+    depth == 0 && saw_literal
+}
+
 /// In POSIX ERE (Bash `[[ ... =~ ... ]]`), backslash `\` inside a bracket expression `[...]`
 /// is a literal character per IEEE 1003.1 §9.3.5 (NOT an escape). Escapes each literal `\` inside
 /// `[...]` (outside `[:...:]`) into `\\` so `parse_char_class` parses POSIX `[^[:space:]\]`
@@ -2284,5 +2411,85 @@ mod tests {
         assert!(charset_for_regex_strip_for_lang(r"/[\r\n]/A", "php", false).is_none());
         assert!(charset_for_regex_strip_for_lang(r"/[\r\n]/y", "javascript", false).is_none());
         assert!(charset_for_regex_strip_for_lang(r"/[\r\n]/", "php", false).is_some());
+    }
+
+    #[test]
+    fn wave13_finite_literal_enum_regex_theorem() {
+        // Strictly anchored finite literal enums (zero trailing-\n allowance) -> TRUE
+        assert!(is_finite_literal_enum_regex_for_lang(
+            r"^(asc|desc|name|created)$",
+            "python",
+            false,
+            false
+        ));
+        assert!(is_finite_literal_enum_regex_for_lang(
+            r"^(asc|desc|name|created)$",
+            "go",
+            true,
+            true
+        ));
+        assert!(is_finite_literal_enum_regex_for_lang(
+            r"/^(?:read|write)$/i",
+            "typescript",
+            true,
+            true
+        ));
+        assert!(is_finite_literal_enum_regex_for_lang(
+            r"#^(asc|desc)$#D",
+            "php",
+            true,
+            true
+        ));
+        assert!(is_finite_literal_enum_regex_for_lang(
+            r"#\A(asc|desc)\z#",
+            "php",
+            true,
+            true
+        ));
+        assert!(is_finite_literal_enum_regex_for_lang(
+            r"/\A(asc|desc)\z/",
+            "ruby",
+            true,
+            true
+        ));
+
+        // Soundness rejections -> MUST BE FALSE!
+        // PHP `$` without `/D` allows trailing `\n` (`"asc\n"`)
+        assert!(!is_finite_literal_enum_regex_for_lang(
+            r"#^(asc|desc)$#",
+            "php",
+            true,
+            true
+        ));
+        // Python `re.search` / `re.match` (`require_end=true`) with `$` allows trailing `\n`
+        assert!(!is_finite_literal_enum_regex_for_lang(
+            r"^(asc|desc)$",
+            "python",
+            true,
+            true
+        ));
+        // Ruby `^...$` is multiline
+        assert!(!is_finite_literal_enum_regex_for_lang(
+            r"/^(asc|desc)$/",
+            "ruby",
+            true,
+            true
+        ));
+        // Character classes, quantifiers, wildcards, shorthands, ungrouped alternation -> NOT finite literal enum
+        for non_finite in [
+            r"^[a-zA-Z0-9 _.\-]+$",
+            r"^(asc|desc)+$",
+            r"^(asc|desc)?$",
+            r"^(asc|desc){1,2}$",
+            r"^asc|desc$",
+            r"^\d+$",
+            r"^.*$",
+            r"(?m)^(asc|desc)$",
+        ] {
+            assert!(
+                !is_finite_literal_enum_regex_for_lang(non_finite, "go", true, true),
+                "{non_finite} MUST NOT be classified as a finite literal enum"
+            );
+        }
     }
 }

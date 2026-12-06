@@ -216,8 +216,52 @@ struct FileLowerCtx<'s> {
     java_record_components: HashMap<String, Vec<String>>,
     /// Java 16+ `record` methods explicitly overridden in the record body (`(RecordName, method)`).
     java_record_overridden_methods: HashSet<(String, String)>,
+    /// Declarative Python schema classes (`BaseModel`, `serializers.Serializer`, `marshmallow.Schema`)
+    /// per-field compiled constraints (`(ClassName, field_lower) -> (PySchemaKind, SchemaCharsetConstraint)`).
+    py_schema_class_fields: HashMap<(String, String), (PySchemaKind, SchemaCharsetConstraint)>,
+    /// TypeScript/JS `class-validator` field decorators (`@Matches`, `@IsIn`, `@IsInt`, `@IsUUID`,
+    /// `@IsAlphanumeric`, `@IsAlpha`) per-field compiled constraints (`(ClassName, field_lower) -> SchemaCharsetConstraint`).
+    ts_class_validator_fields: HashMap<(String, String), SchemaCharsetConstraint>,
     go_imports_math_rand: bool,
     php_has_expat_ext_entity: bool,
+}
+
+/// Algebraic constraint compiled from a declarative schema validator field or root schema.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PySchemaKind {
+    Pydantic,
+    DrfSerializer,
+    Marshmallow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SchemaCharsetConstraint {
+    charset: MapleCharSet128,
+    /// True iff the schema restricts the value to a finite constant enum/literal allowlist or
+    /// runtime-enforced scalar (e.g. `Literal["a","b"]`, `z.enum(...)`, `in:a,b`, `Assert\Choice`,
+    /// `validate.OneOf`, `ChoiceField`, `jsonschema` `enum`), clearing `ALL_INJECTION_HAZ`.
+    is_finite_enum: bool,
+}
+
+impl SchemaCharsetConstraint {
+    #[inline]
+    fn clear_mask(self) -> u64 {
+        if self.is_finite_enum {
+            ALL_INJECTION_HAZ
+        } else {
+            charset::hazards_cleared_by_charset(self.charset)
+        }
+    }
+}
+
+/// Deferred (unverified until checked!) validation binding attached to a validator/result/violations
+/// handle variable (DRF `Serializer`, Laravel `Validator::make`, Symfony `ConstraintViolationList`,
+/// TS `class-validator` `validateSync`, Zod `safeParse`).
+#[derive(Clone, Debug)]
+struct PendingValidationBinding {
+    target_var: u16,
+    field_target: Option<(u16, String)>,
+    constraint: SchemaCharsetConstraint,
 }
 
 /// Directly lowers an Ironoak CST [`Tree`] into a [`LoweredFile`] of Maple Micro-IR CFGs.
@@ -345,6 +389,8 @@ fn prescan_file_lower_ctx<'s>(
     let mut module_var_types = HashMap::new();
     let mut jakarta_field_patterns = HashMap::new();
     let mut jakarta_record_param_patterns = HashMap::new();
+    let mut py_schema_class_fields = HashMap::new();
+    let mut ts_class_validator_fields = HashMap::new();
     let mut rails_field_patterns = HashMap::new();
     let mut rails_validated_classes = HashSet::new();
     let mut java_record_components = HashMap::new();
@@ -578,12 +624,18 @@ fn prescan_file_lower_ctx<'s>(
             &mut java_record_overridden_methods,
         );
     }
-    if language == "java" && source.contains("Pattern") && source.contains("regexp") {
+    if language == "java" && (source.contains("Pattern") || source.contains("Digits")) {
         prescan_jakarta_pattern_fields(
             source,
             &mut jakarta_field_patterns,
             &mut jakarta_record_param_patterns,
         );
+    }
+    if language == "python" {
+        prescan_py_schema_classes(root, &mut py_schema_class_fields);
+    }
+    if matches!(language, "typescript" | "javascript") && source.contains('@') {
+        prescan_ts_class_validator_fields(source, language, &mut ts_class_validator_fields);
     }
     if language == "ruby" && source.contains("validates") {
         prescan_rails_validates_fields(
@@ -610,6 +662,8 @@ fn prescan_file_lower_ctx<'s>(
         rails_validated_classes,
         java_record_components,
         java_record_overridden_methods,
+        py_schema_class_fields,
+        ts_class_validator_fields,
         go_imports_math_rand,
         php_has_expat_ext_entity,
     }
@@ -1244,6 +1298,9 @@ struct FlowSnapshot {
     var_str_flags: HashMap<u16, u8>,
     c_uninit_vars: HashSet<u16>,
     validated_field_charsets: HashMap<(u16, String), MapleCharSet128>,
+    validated_field_finite_enum: HashSet<(u16, String)>,
+    validated_nested_field_charsets:
+        HashMap<(u16, String), HashMap<String, SchemaCharsetConstraint>>,
     path_confined_to_base: HashMap<u16, u16>,
     safe_deser_vars: HashSet<u16>,
     copy_alias_parent: HashMap<u16, u16>,
@@ -1305,6 +1362,8 @@ struct FnBuilder<'s> {
     var_list_items: HashMap<u16, Vec<u16>>,
     var_dict_entries: HashMap<u16, Vec<(String, u16)>>,
     var_regex_charset: HashMap<u16, MapleCharSet128>,
+    /// Compiled regex vars proven to match a finite set of constant literals (e.g. `^(asc|desc)$`).
+    var_regex_finite_enum: HashSet<u16>,
     /// Full-sequence compiled regex charsets (without requiring explicit `^...$`), strictly for
     /// implicitly full-match APIs such as ISO C++ `std::regex_match` (NEVER `std::regex_search`!).
     var_regex_fullmatch_charset: HashMap<u16, MapleCharSet128>,
@@ -1356,10 +1415,37 @@ struct FnBuilder<'s> {
     /// Path-sensitive validated object fields `(obj_var, field_lower) -> proven MapleCharSet128`
     /// (snapshotted/joined across CFG branches and invalidated on field mutation!).
     validated_field_charsets: HashMap<(u16, String), MapleCharSet128>,
-    /// Proven root charset for a JSON Schema dict variable (rejects `"type": "string"` & unanchored patterns!).
-    var_json_schema_cs: HashMap<u16, MapleCharSet128>,
-    /// Per-field proven charsets for a JSON Schema object dict variable (`properties: { field: ... }`).
-    var_json_schema_fields: HashMap<u16, HashMap<String, MapleCharSet128>>,
+    /// Subset of `validated_field_charsets` keys proven to belong to a finite constant enum/scalar.
+    validated_field_finite_enum: HashSet<(u16, String)>,
+    /// Path-sensitive nested validated fields (e.g. `(res_var, "data") -> { field_lower -> constraint }`
+    /// for Zod `z.object(...).safeParse(raw)` on the `if (res.success)` branch).
+    validated_nested_field_charsets:
+        HashMap<(u16, String), HashMap<String, SchemaCharsetConstraint>>,
+    /// Deferred validation bindings on validator/violations/safeParse handles (applied ONLY when checked!).
+    var_pending_validation: HashMap<u16, Vec<PendingValidationBinding>>,
+    /// Deferred nested field constraints for `safeParse` object schemas (`(res_var, "data") -> fields`).
+    var_pending_nested_fields: HashMap<u16, (String, HashMap<String, SchemaCharsetConstraint>)>,
+    /// Schema definitions stored in local variables (`create_model`, `TypeAdapter`, `Schema.from_dict`, Zod `z.*`).
+    var_schema_defs: HashMap<
+        u16,
+        (
+            Option<SchemaCharsetConstraint>,
+            HashMap<String, SchemaCharsetConstraint>,
+        ),
+    >,
+    /// Python Jinja2 `Environment(autoescape=True)` handles.
+    py_autoescaped_jinja_envs: HashSet<u16>,
+    /// Python Jinja2 `.from_string(SAFE_TPL)` template handles proven HTML-text-only auto-escaped.
+    py_autoescaped_jinja_tpls: HashSet<u16>,
+    /// PHP `Parsedown` handles with explicit `setSafeMode(true)`.
+    php_safe_parsedown_vars: HashSet<u16>,
+    /// True while lowering the RHS of a short-circuit operator (`&&`, `||`, `and`, `or`, `??`, `?:`),
+    /// preventing speculative in-place narrowing of input variables by conditionally-executed validators.
+    in_conditional_rhs: bool,
+    /// Proven root constraint for a JSON Schema dict variable (rejects `"type": "string"` & unanchored patterns!).
+    var_json_schema_cs: HashMap<u16, SchemaCharsetConstraint>,
+    /// Per-field proven constraints for a JSON Schema object dict variable (`properties: { field: ... }`).
+    var_json_schema_fields: HashMap<u16, HashMap<String, SchemaCharsetConstraint>>,
     var_map_membership: HashMap<u16, (u16, u16)>,
     var_err_validator: HashMap<u16, (u16, Option<u16>, u64, Option<MapleCharSet128>)>,
     module_allowlists: HashMap<String, MapleCharSet128>,
@@ -1596,6 +1682,7 @@ impl<'s> FnBuilder<'s> {
             var_list_items: HashMap::new(),
             var_dict_entries: HashMap::new(),
             var_regex_charset: HashMap::new(),
+            var_regex_finite_enum: HashSet::new(),
             var_regex_fullmatch_charset: HashMap::new(),
             var_fn_ptr_target: HashMap::new(),
             cgi_html_stdout: false,
@@ -1620,6 +1707,15 @@ impl<'s> FnBuilder<'s> {
             field_write_targets: HashMap::new(),
             jakarta_field_guard_targets: HashMap::new(),
             validated_field_charsets: HashMap::new(),
+            validated_field_finite_enum: HashSet::new(),
+            validated_nested_field_charsets: HashMap::new(),
+            var_pending_validation: HashMap::new(),
+            var_pending_nested_fields: HashMap::new(),
+            var_schema_defs: HashMap::new(),
+            py_autoescaped_jinja_envs: HashSet::new(),
+            py_autoescaped_jinja_tpls: HashSet::new(),
+            php_safe_parsedown_vars: HashSet::new(),
+            in_conditional_rhs: false,
             var_json_schema_cs: HashMap::new(),
             var_json_schema_fields: HashMap::new(),
             var_map_membership: HashMap::new(),
@@ -1811,6 +1907,8 @@ impl<'s> FnBuilder<'s> {
             var_str_flags: self.var_str_flags.clone(),
             c_uninit_vars: self.c_uninit_vars.clone(),
             validated_field_charsets: self.validated_field_charsets.clone(),
+            validated_field_finite_enum: self.validated_field_finite_enum.clone(),
+            validated_nested_field_charsets: self.validated_nested_field_charsets.clone(),
             path_confined_to_base: self.path_confined_to_base.clone(),
             safe_deser_vars: self.safe_deser_vars.clone(),
             copy_alias_parent: self.copy_alias_parent.clone(),
@@ -1828,6 +1926,8 @@ impl<'s> FnBuilder<'s> {
         self.var_str_flags = snap.var_str_flags.clone();
         self.c_uninit_vars = snap.c_uninit_vars.clone();
         self.validated_field_charsets = snap.validated_field_charsets.clone();
+        self.validated_field_finite_enum = snap.validated_field_finite_enum.clone();
+        self.validated_nested_field_charsets = snap.validated_nested_field_charsets.clone();
         self.path_confined_to_base = snap.path_confined_to_base.clone();
         self.safe_deser_vars = snap.safe_deser_vars.clone();
         self.copy_alias_parent = snap.copy_alias_parent.clone();
@@ -1872,6 +1972,31 @@ impl<'s> FnBuilder<'s> {
         for (k, &cs_a) in &a.validated_field_charsets {
             if let Some(&cs_b) = b.validated_field_charsets.get(k) {
                 val_fields.insert(k.clone(), cs_a.union(cs_b));
+            }
+        }
+        let val_finite: HashSet<(u16, String)> = a
+            .validated_field_finite_enum
+            .intersection(&b.validated_field_finite_enum)
+            .cloned()
+            .collect();
+        let mut val_nested = HashMap::new();
+        for (k, ma) in &a.validated_nested_field_charsets {
+            if let Some(mb) = b.validated_nested_field_charsets.get(k) {
+                let mut joined_inner = HashMap::new();
+                for (fk, ca) in ma {
+                    if let Some(cb) = mb.get(fk) {
+                        joined_inner.insert(
+                            fk.clone(),
+                            SchemaCharsetConstraint {
+                                charset: ca.charset.union(cb.charset),
+                                is_finite_enum: ca.is_finite_enum && cb.is_finite_enum,
+                            },
+                        );
+                    }
+                }
+                if !joined_inner.is_empty() {
+                    val_nested.insert(k.clone(), joined_inner);
+                }
             }
         }
         let mut confined = HashMap::new();
@@ -1928,6 +2053,8 @@ impl<'s> FnBuilder<'s> {
         self.var_str_flags = sflags;
         self.c_uninit_vars = uninit;
         self.validated_field_charsets = val_fields;
+        self.validated_field_finite_enum = val_finite;
+        self.validated_nested_field_charsets = val_nested;
         self.path_confined_to_base = confined;
         self.safe_deser_vars = safe_deser;
         self.copy_alias_parent = copy_aliases;
@@ -2358,6 +2485,77 @@ impl<'s> FnBuilder<'s> {
             self.var_regex_charset.insert(dst, cs);
         } else {
             self.var_regex_charset.remove(&dst);
+        }
+        if self.var_regex_finite_enum.contains(&src) {
+            self.var_regex_finite_enum.insert(dst);
+        } else {
+            self.var_regex_finite_enum.remove(&dst);
+        }
+        if let Some(mut pv) = self.var_pending_validation.get(&src).cloned() {
+            for b in &mut pv {
+                if let Some((ref mut obj_v, _)) = b.field_target
+                    && *obj_v == src
+                {
+                    *obj_v = dst;
+                }
+            }
+            self.var_pending_validation.insert(dst, pv);
+        } else {
+            self.var_pending_validation.remove(&dst);
+        }
+        // Propagate path-sensitive per-field validated charsets from temporary `src` onto `dst`
+        // (e.g. `m = SafeModel(...)`, `parsed = schema.parse(...)`, `$v = $request->validate(...)`).
+        self.validated_field_charsets
+            .retain(|(ov, _), _| *ov != dst);
+        self.validated_field_finite_enum
+            .retain(|(ov, _)| *ov != dst);
+        self.validated_nested_field_charsets
+            .retain(|(ov, _), _| *ov != dst);
+        let copied_vf: Vec<(String, MapleCharSet128)> = self
+            .validated_field_charsets
+            .iter()
+            .filter(|((ov, _), _)| *ov == src)
+            .map(|((_, k), &cs)| (k.clone(), cs))
+            .collect();
+        for (k, cs) in copied_vf {
+            self.validated_field_charsets.insert((dst, k.clone()), cs);
+            if self.validated_field_finite_enum.contains(&(src, k.clone())) {
+                self.validated_field_finite_enum.insert((dst, k));
+            }
+        }
+        let copied_vn: Vec<(String, HashMap<String, SchemaCharsetConstraint>)> = self
+            .validated_nested_field_charsets
+            .iter()
+            .filter(|((ov, _), _)| *ov == src)
+            .map(|((_, k), m)| (k.clone(), m.clone()))
+            .collect();
+        for (k, m) in copied_vn {
+            self.validated_nested_field_charsets.insert((dst, k), m);
+        }
+        if let Some(pnf) = self.var_pending_nested_fields.get(&src).cloned() {
+            self.var_pending_nested_fields.insert(dst, pnf);
+        } else {
+            self.var_pending_nested_fields.remove(&dst);
+        }
+        if let Some(sd) = self.var_schema_defs.get(&src).cloned() {
+            self.var_schema_defs.insert(dst, sd);
+        } else {
+            self.var_schema_defs.remove(&dst);
+        }
+        if self.py_autoescaped_jinja_envs.contains(&src) {
+            self.py_autoescaped_jinja_envs.insert(dst);
+        } else {
+            self.py_autoescaped_jinja_envs.remove(&dst);
+        }
+        if self.py_autoescaped_jinja_tpls.contains(&src) {
+            self.py_autoescaped_jinja_tpls.insert(dst);
+        } else {
+            self.py_autoescaped_jinja_tpls.remove(&dst);
+        }
+        if self.php_safe_parsedown_vars.contains(&src) {
+            self.php_safe_parsedown_vars.insert(dst);
+        } else {
+            self.php_safe_parsedown_vars.remove(&dst);
         }
         if let Some(&cs) = self.var_regex_fullmatch_charset.get(&src) {
             self.var_regex_fullmatch_charset.insert(dst, cs);
@@ -3003,6 +3201,60 @@ impl<'s> FnBuilder<'s> {
     }
 }
 
+/// Applies any path-sensitive validated field charset (or nested validated field map) from
+/// `(obj_var, field_name)` onto `dst`.
+fn apply_validated_field_constraint(
+    fb: &mut FnBuilder<'_>,
+    obj_var: u16,
+    field_name: &str,
+    dst: u16,
+    span: (u32, u32),
+) {
+    let fkey = (obj_var, field_name.to_ascii_lowercase());
+    if let Some(&vcs) = fb.validated_field_charsets.get(&fkey) {
+        let vclear = if fb.validated_field_finite_enum.contains(&fkey) {
+            ALL_INJECTION_HAZ
+        } else {
+            charset::hazards_cleared_by_charset(vcs)
+        };
+        if vclear != 0 {
+            fb.emit(
+                MapleInst {
+                    op: OP_GUARD_SANITIZE,
+                    aux: 0,
+                    dst,
+                    src1: dst,
+                    src2: 0,
+                    imm: vclear,
+                },
+                span,
+            );
+        }
+        let mask_idx = fb.intern_charset_mask(vcs);
+        fb.emit(
+            MapleInst {
+                op: OP_CHARSET_GUARD,
+                aux: 0,
+                dst: 0,
+                src1: dst,
+                src2: 0,
+                imm: mask_idx,
+            },
+            span,
+        );
+    }
+    if let Some(nested) = fb.validated_nested_field_charsets.get(&fkey).cloned() {
+        for (sub_field, sub_c) in nested {
+            let sub_key = (dst, sub_field);
+            fb.validated_field_charsets
+                .insert(sub_key.clone(), sub_c.charset);
+            if sub_c.is_finite_enum {
+                fb.validated_field_finite_enum.insert(sub_key);
+            }
+        }
+    }
+}
+
 /// Emits unified Maple-3D guard instructions (`OP_GUARD_SANITIZE`, `OP_CHARSET_GUARD` with
 /// optional derived-variable back-propagation across the full ancestor chain, and `OP_TYPESTATE(TS_OP_CLEAR)`).
 fn emit_guard_spec(fb: &mut FnBuilder<'_>, g: &GuardSpec, span: (u32, u32)) {
@@ -3142,9 +3394,16 @@ fn emit_guard_spec(fb: &mut FnBuilder<'_>, g: &GuardSpec, span: (u32, u32)) {
         && let Some(key_targets) = fb.jakarta_field_guard_targets.get(&g.var_id).cloned()
     {
         for (obj_v, exact_fname) in key_targets {
-            fb.validated_field_charsets
-                .insert((obj_v, exact_fname.to_ascii_lowercase()), cs);
+            let fkey = (obj_v, exact_fname.to_ascii_lowercase());
+            fb.validated_field_charsets.insert(fkey.clone(), cs);
+            if g.clear_mask == ALL_INJECTION_HAZ {
+                fb.validated_field_finite_enum.insert(fkey);
+            }
         }
+    }
+    if let Some((nested_field, nested_map)) = fb.var_pending_nested_fields.get(&g.var_id).cloned() {
+        fb.validated_nested_field_charsets
+            .insert((g.var_id, nested_field), nested_map);
     }
     if fb.language == "bash" {
         if g.bash_http_scheme_checked {
@@ -8290,17 +8549,14 @@ fn extract_try_validator_guards(
                 let mut schema_arg: Option<NodeRef<'_, '_>> = parts.args.get(1).copied();
                 for &arg in &parts.args {
                     let at = node_text(arg).trim();
-                    if let Some((_, rhs)) = at.split_once("instance=") {
-                        let r = rhs.trim();
-                        if is_simple_ident(r) {
-                            data_arg = Some(arg);
-                        }
+                    if at.starts_with("instance=") {
+                        data_arg = Some(arg);
                     } else if at.starts_with("schema=") {
                         schema_arg = Some(arg);
                     }
                 }
-                let mut root_cs: Option<MapleCharSet128> = None;
-                let mut field_cs: HashMap<String, MapleCharSet128> = HashMap::new();
+                let mut root_cs: Option<SchemaCharsetConstraint> = None;
+                let mut field_cs: HashMap<String, SchemaCharsetConstraint> = HashMap::new();
                 if let Some(sa) = schema_arg {
                     let st = node_text(sa).trim();
                     let sbody = st.strip_prefix("schema=").unwrap_or(st).trim();
@@ -8319,17 +8575,14 @@ fn extract_try_validator_guards(
                     }
                 }
                 if let Some(da) = data_arg {
-                    let raw = node_text(da).trim();
-                    let ident = raw.strip_prefix("instance=").unwrap_or(raw).trim();
-                    if is_simple_ident(ident.trim_start_matches('$')) {
-                        let v = fb.get_or_alloc_var(ident);
-                        if let Some(cs) = root_cs {
-                            let pvar = fb.root_parent_var(v);
+                    let da_node = unwrap_kwarg_val_node(da, "instance");
+                    if let Some((v, pvar, _)) = resolve_guarded_target(fb, da_node) {
+                        if let Some(c) = root_cs {
                             out.push(GuardSpec {
                                 var_id: v,
                                 parent_var: pvar,
-                                clear_mask: charset::hazards_cleared_by_charset(cs),
-                                charset_mask: Some(cs),
+                                clear_mask: c.clear_mask(),
+                                charset_mask: Some(c.charset),
                                 clear_typestate: 0,
                                 remerge_base_var: None,
                                 bash_http_scheme_checked: false,
@@ -8339,12 +8592,12 @@ fn extract_try_validator_guards(
                             && let Some(entries) = fb.var_dict_entries.get(&v).cloned()
                         {
                             for (fk, fv) in entries {
-                                if let Some(&cs) = field_cs.get(&fk) {
+                                if let Some(&c) = field_cs.get(&fk) {
                                     out.push(GuardSpec {
                                         var_id: fv,
                                         parent_var: fb.root_parent_var(fv),
-                                        clear_mask: charset::hazards_cleared_by_charset(cs),
-                                        charset_mask: Some(cs),
+                                        clear_mask: c.clear_mask(),
+                                        charset_mask: Some(c.charset),
                                         clear_typestate: 0,
                                         remerge_base_var: None,
                                         bash_http_scheme_checked: false,
@@ -8353,39 +8606,40 @@ fn extract_try_validator_guards(
                                 }
                             }
                         }
-                    }
-                }
-            }
-            // 3. Pydantic model instantiation `Model(field=x)` matching `Field(pattern=...)`
-            else if !fb.pydantic_field_charsets.is_empty() {
-                for arg in &parts.args {
-                    let at = node_text(*arg).trim();
-                    if let Some((kw, val)) = at.split_once('=') {
-                        let k = kw.trim();
-                        let vtxt = val.trim();
-                        let cs_opt = fb
-                            .pydantic_field_charsets
-                            .get(&format!("{method}.{k}"))
-                            .or_else(|| fb.pydantic_field_charsets.get(k))
-                            .copied();
-                        if let Some(cs) = cs_opt
-                            && is_simple_ident(vtxt)
-                        {
-                            let v = fb.get_or_alloc_var(vtxt);
-                            let pvar = fb.root_parent_var(v);
-                            out.push(GuardSpec {
-                                var_id: v,
-                                parent_var: pvar,
-                                clear_mask: charset::hazards_cleared_by_charset(cs),
-                                charset_mask: Some(cs),
-                                clear_typestate: 0,
-                                remerge_base_var: None,
-                                bash_http_scheme_checked: false,
-                                on_true: true,
-                            });
+                    } else if !fb.in_conditional_rhs && !field_cs.is_empty() {
+                        // Inline dict literal `jsonschema.validate({'value': str(data)}, schema)`
+                        for (fk, vnode) in extract_inline_dict_node_entries(da_node) {
+                            if let Some(&c) = field_cs.get(&fk)
+                                && let Some((fv, fpvar, _)) = resolve_guarded_target(fb, vnode)
+                            {
+                                out.push(GuardSpec {
+                                    var_id: fv,
+                                    parent_var: fpvar,
+                                    clear_mask: c.clear_mask(),
+                                    charset_mask: Some(c.charset),
+                                    clear_typestate: 0,
+                                    remerge_base_var: None,
+                                    bash_http_scheme_checked: false,
+                                    on_true: true,
+                                });
+                            }
                         }
                     }
                 }
+            }
+            // 3. Throwing declarative schema validators inside `try`:
+            //    Pydantic (`BaseModel(...)`, `model_validate`, `create_model(...)(...)`, `TypeAdapter.validate_python`),
+            //    Marshmallow (`Schema().load`, `Schema.from_dict(...)().load`), DRF `is_valid(raise_exception=True)`,
+            //    Laravel `$v->validate()`, Zod `schema.parse(x)` (NEVER `model_construct` / `safeParse` / `dump`!).
+            else {
+                extract_throwing_schema_guards_from_call(
+                    fb,
+                    cur,
+                    &parts,
+                    &callee_lower,
+                    &method,
+                    out,
+                );
             }
         }
         push_children_rev(&mut stack, cur);
@@ -12039,6 +12293,10 @@ fn lower_assign_pair(
             .insert((obj_var, field_name.to_ascii_lowercase()), rhs_var);
         fb.validated_field_charsets
             .remove(&(obj_var, field_name.to_ascii_lowercase()));
+        fb.validated_field_finite_enum
+            .remove(&(obj_var, field_name.to_ascii_lowercase()));
+        fb.validated_nested_field_charsets
+            .remove(&(obj_var, field_name.to_ascii_lowercase()));
         if is_c_or_cpp(fb.language) {
             if lhs_text.contains("->") {
                 emit_c_deref_checks(fb, obj_var, true, span);
@@ -12742,6 +13000,7 @@ fn emit_load_key_node(
             },
             span,
         );
+        apply_validated_field_constraint(fb, obj_var, &static_key, dst, span);
     } else {
         let key_var = lower_expr(fb, key_node, depth);
         fb.emit(
@@ -13894,37 +14153,7 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
             fb.loaded_field_vars.insert(dst);
         }
         // Path-sensitive Jakarta / schema validated field narrowing (`validator.validate(obj).isEmpty()`)
-        if let Some(&vcs) = fb
-            .validated_field_charsets
-            .get(&(obj_var, field_name.to_ascii_lowercase()))
-        {
-            let vclear = charset::hazards_cleared_by_charset(vcs);
-            if vclear != 0 {
-                fb.emit(
-                    MapleInst {
-                        op: OP_GUARD_SANITIZE,
-                        aux: 0,
-                        dst,
-                        src1: dst,
-                        src2: 0,
-                        imm: vclear,
-                    },
-                    span,
-                );
-            }
-            let mask_idx = fb.intern_charset_mask(vcs);
-            fb.emit(
-                MapleInst {
-                    op: OP_CHARSET_GUARD,
-                    aux: 0,
-                    dst: 0,
-                    src1: dst,
-                    src2: 0,
-                    imm: mask_idx,
-                },
-                span,
-            );
-        }
+        apply_validated_field_constraint(fb, obj_var, &field_name, dst, span);
         // Class-field provenance: when a peer method reads `this.field` / `self.field` that was
         // populated from an actual tainted source (`ff.source_mask != 0`, e.g. `this.req = request`),
         // seed `dst` so taint flows cleanly. Never forge `BIT_HTTP_PARAM` for plain constructor params!
@@ -14014,6 +14243,7 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
                 },
                 span,
             );
+            apply_validated_field_constraint(fb, obj_var, field_name, dst, span);
             let fl = field_name.to_ascii_lowercase();
             let is_url_host = matches!(fl.as_str(), "netloc" | "hostname" | "host" | "origin");
             let is_url_scheme = matches!(fl.as_str(), "scheme" | "protocol");
@@ -14723,7 +14953,12 @@ fn try_lower_binary_expr(
     for &(op_idx, op_str) in &ops {
         let rhs_node = kids[op_idx + 1];
         let rhs_txt = node_text(rhs_node).trim();
+        let prev_cond_rhs = fb.in_conditional_rhs;
+        if matches!(op_str, "&&" | "||" | "and" | "or" | "??" | "?:") {
+            fb.in_conditional_rhs = true;
+        }
         let rhs = lower_expr(fb, rhs_node, depth + 1);
+        fb.in_conditional_rhs = prev_cond_rhs;
 
         // C++ iostream & stringstream insertion/extraction operators (`std::cin >> x`,
         // `ss << data`, CGI `std::cout << "Content-Type: text/html\r\n\r\n" << html`,
@@ -16328,8 +16563,8 @@ fn lower_dict_literal(
     let mut has_entries = false;
     let mut is_constrained_schema = false;
     let mut schema_has_union = false;
-    let mut schema_root_cs: Option<MapleCharSet128> = None;
-    let mut schema_field_cs: HashMap<String, MapleCharSet128> = HashMap::new();
+    let mut schema_root_cs: Option<SchemaCharsetConstraint> = None;
+    let mut schema_field_cs: HashMap<String, SchemaCharsetConstraint> = HashMap::new();
     let mut dict_entries: Vec<(String, u16)> = Vec::new();
     let mut go_cookie_has_name_or_val = false;
     let mut go_cookie_secure_true = false;
@@ -16542,11 +16777,17 @@ fn lower_dict_literal(
                 // - REJECT `"format"` (non-validating annotation unless `format_checker` proven active)!
                 // - REJECT union combinators (`anyOf`, `oneOf`, `not`, `type: [...]`)!
                 // Multiple schema keywords (`type` + `pattern` + `enum`) conjoin via charset INTERSECTION.
-                let mut constrain_schema = |cs: MapleCharSet128| {
+                let mut constrain_schema = |cs: MapleCharSet128, is_finite_enum: bool| {
                     is_constrained_schema = true;
                     schema_root_cs = Some(match schema_root_cs {
-                        Some(prev) => prev.intersect(cs),
-                        None => cs,
+                        Some(prev) => SchemaCharsetConstraint {
+                            charset: prev.charset.intersect(cs),
+                            is_finite_enum: prev.is_finite_enum || is_finite_enum,
+                        },
+                        None => SchemaCharsetConstraint {
+                            charset: cs,
+                            is_finite_enum,
+                        },
                     });
                 };
                 let key_lower = key_txt.to_ascii_lowercase();
@@ -16560,16 +16801,22 @@ fn lower_dict_literal(
                         true,
                         true,
                     ) {
-                        constrain_schema(cs);
+                        let is_finite = charset::is_finite_literal_enum_regex_for_lang(
+                            &pat,
+                            fb.language,
+                            true,
+                            true,
+                        );
+                        constrain_schema(cs, is_finite);
                     }
                 } else if key_txt == "enum"
                     && let Some(lits) = extract_literal_allowlist_strings(val_node)
                     && let Some(cs) = charset::charset_for_literal_allowlist(&lits)
                 {
-                    constrain_schema(cs);
+                    constrain_schema(cs, true);
                 } else if key_txt == "const" && is_quoted_string_literal_text(val_txt) {
                     let unq = unquote_string(val_txt);
-                    constrain_schema(MapleCharSet128::from_bytes(unq.as_bytes()));
+                    constrain_schema(MapleCharSet128::from_bytes(unq.as_bytes()), true);
                 } else if key_txt == "type" {
                     if !is_quoted_string_literal_text(val_txt) {
                         // e.g. `"type": ["integer", "string"]` union type -> reject!
@@ -16588,7 +16835,7 @@ fn lower_dict_literal(
                             _ => None,
                         };
                         if let Some(cs) = ty_cs {
-                            constrain_schema(cs);
+                            constrain_schema(cs, true);
                         }
                     }
                 } else if key_txt == "properties"
@@ -17482,6 +17729,64 @@ fn lower_call_expr(
             let ret_var = emit_direct_callback_call(fb, &cname, &call_args, span);
             fb.var_resolved_type.insert(ret_var, cname);
             return ret_var;
+        }
+        // Direct invocation of a schema builder expression:
+        // - Pydantic `create_model('_InputModel', value=(str, Field(pattern=...)))(value=str(data))`
+        //   validates each constrained field and throws `ValidationError` on failure!
+        // - Marshmallow `Schema.from_dict({...})()` instantiates the schema (propagating `var_schema_defs`).
+        if fb.language == "python"
+            && let Some((_, schema_fields)) = fb.var_schema_defs.get(&ce_var).cloned()
+            && !schema_fields.is_empty()
+            && !arg_nodes.is_empty()
+        {
+            let dst = fb.alloc_tmp();
+            for (idx, &anode) in arg_nodes.iter().enumerate() {
+                let at = node_text(anode).trim();
+                let av = call_args[idx];
+                if let Some((kw, _)) = at.split_once('=') {
+                    let k_exact = kw.trim();
+                    let k_lower = k_exact.to_ascii_lowercase();
+                    fb.emit(
+                        MapleInst {
+                            op: OP_STORE_KEY,
+                            aux: 1,
+                            dst,
+                            src1: 0,
+                            src2: av,
+                            imm: fnv1a_56(k_exact.as_bytes()),
+                        },
+                        span,
+                    );
+                    fb.var_dict_entries
+                        .entry(dst)
+                        .or_default()
+                        .push((k_exact.to_string(), av));
+                    if let Some(&c) = schema_fields.get(&k_lower) {
+                        let fkey = (dst, k_lower);
+                        fb.validated_field_charsets.insert(fkey.clone(), c.charset);
+                        if c.is_finite_enum {
+                            fb.validated_field_finite_enum.insert(fkey);
+                        }
+                        let val_node = unwrap_kwarg_val_node(anode, kw.trim());
+                        if !fb.in_conditional_rhs
+                            && let Some((tv, tpvar, _)) = resolve_guarded_target(fb, val_node)
+                        {
+                            let g = GuardSpec {
+                                var_id: tv,
+                                parent_var: tpvar,
+                                clear_mask: c.clear_mask(),
+                                charset_mask: Some(c.charset),
+                                clear_typestate: 0,
+                                remerge_base_var: None,
+                                bash_http_scheme_checked: false,
+                                on_true: true,
+                            };
+                            emit_guard_spec(fb, &g, span);
+                        }
+                    }
+                }
+            }
+            return dst;
         }
         let dst = fb.alloc_tmp();
         fb.emit(
@@ -19387,6 +19692,10 @@ fn lower_call_expr(
                     charset::compile_anchored_regex_charset_for_lang(&pat, fb.language, true, true)
                 {
                     fb.var_regex_charset.insert(dst, cs);
+                    if charset::is_finite_literal_enum_regex_for_lang(&pat, fb.language, true, true)
+                    {
+                        fb.var_regex_finite_enum.insert(dst);
+                    }
                 }
                 if is_cpp_regex
                     && let Some(fcs) = charset::compile_anchored_regex_charset_for_lang(
@@ -19873,7 +20182,9 @@ fn lower_call_expr(
         let fname = method_name[3..].to_ascii_lowercase();
         fb.field_write_targets
             .insert((rv, fname.clone()), arg_vars[0]);
-        fb.validated_field_charsets.remove(&(rv, fname));
+        fb.validated_field_charsets.remove(&(rv, fname.clone()));
+        fb.validated_field_finite_enum.remove(&(rv, fname.clone()));
+        fb.validated_nested_field_charsets.remove(&(rv, fname));
     }
 
     // 2. Out-param sources (`ShouldBindJSON(&x)`, `json.Unmarshal(b, &x)`, `Decode(&x)`,
@@ -20994,6 +21305,35 @@ fn lower_call_expr(
             fb.var_source_mask.insert(dst, mask);
             return dst;
         }
+    }
+
+    // 3d. Declarative Schema Validation Frameworks & Auto-Escaped Template Contracts:
+    //     - Python: Jinja2 `Environment(autoescape=True).from_string(SAFE_TPL).render(...)`,
+    //       Pydantic (`BaseModel`, `create_model`, `TypeAdapter`), DRF `Serializer` (`is_valid`),
+    //       Marshmallow (`Schema`, `Schema.from_dict`, `.load`), `jsonschema.validate`
+    //     - PHP: Laravel `Validator::make` / `$request->validate` / `$v->validate()`,
+    //       Symfony `Validation::createValidator()->validate($x, [Assert\*])`,
+    //       `Parsedown::setSafeMode(true)->text(...)`
+    //     - TS/JS: `class-validator` (`@Matches` + `validateSync`/`validate`),
+    //       Zod (`z.string().regex`/`z.enum`/`z.literal`/`z.number`/`z.object` + `.parse`/`.safeParse`)
+    if let Some(schema_ret) = try_lower_declarative_schema_or_safe_template_call(
+        fb,
+        node,
+        &callee_raw,
+        &callee_lower,
+        &method_name,
+        &method_lower,
+        recv_str,
+        receiver_node,
+        recv_expr_var,
+        resolved_recv_var,
+        &arg_nodes,
+        &arg_vars,
+        &arg_texts,
+        &arg_const_strs,
+        span,
+    ) {
+        return schema_ret;
     }
 
     // 4. Bitmask Sanitizers & Plane-1 Charset Narrowing (`html.escape`, `html.EscapeString`, `int`, etc.)
@@ -23049,7 +23389,22 @@ fn lower_call_expr(
         }
     }
     if is_ctor_call && !arg_vars.is_empty() {
-        let ctor_args: &[u16] = if is_sql_command_ctor(&method_lower) {
+        let is_safe_java_process_builder = fb.language == "java"
+            && method_name == "ProcessBuilder"
+            && arg_texts.len() >= 2
+            && arg_const_strs
+                .first()
+                .and_then(|o| o.as_deref())
+                .or_else(|| {
+                    arg_texts.first().and_then(|t| {
+                        let tr = t.trim();
+                        is_quoted_string_literal_text(tr).then(|| tr.trim_matches(['"', '\'']))
+                    })
+                })
+                .is_some_and(|bin| !catalog::is_shell_binary(bin));
+        let ctor_args: &[u16] = if is_safe_java_process_builder {
+            &[]
+        } else if is_sql_command_ctor(&method_lower) {
             &arg_vars[..1]
         } else {
             &arg_vars
@@ -26624,6 +26979,18 @@ fn extract_guard_sanitizers_rec(
             return;
         }
     }
+    // Zod `if (res.success)` / `if (!res.success) return`: apply deferred `.safeParse(...)` bindings!
+    if matches!(fb.language, "typescript" | "javascript")
+        && let Some(base) = cond_txt.strip_suffix(".success")
+        && is_simple_ident(base.trim())
+    {
+        let norm = normalize_var_name(fb.language, base.trim());
+        if let Some(&res_v) = fb.var_ids.get(&norm)
+            && emit_pending_validation_guards(fb, res_v, !negated, guards)
+        {
+            return;
+        }
+    }
     if is_simple_ident(cond_txt.trim_start_matches('$')) {
         let norm = normalize_var_name(fb.language, cond_txt);
         if let Some(&v) = fb.var_ids.get(&norm) {
@@ -27011,6 +27378,37 @@ fn extract_guard_sanitizers_rec(
             }
         }
 
+        // 1a-schema-check. Deferred schema validator result predicates:
+        //   - Python DRF: `if serializer.is_valid():` / `if not serializer.is_valid(): return`
+        //   - PHP Laravel: `if ($v->fails()) return;` / `if (!$v->fails())` / `if ($v->passes())`
+        //   - PHP Symfony: `if (!count($violations))` / `if (!$violations->count())`
+        if matches!(
+            method_lower.as_str(),
+            "is_valid" | "fails" | "passes" | "count"
+        ) {
+            let target_handle = if method_lower == "count" && args.len() == 1 {
+                resolve_guarded_target(fb, args[0]).map(|(v, _, _)| v)
+            } else if let Some(rn) = parts.receiver_node {
+                resolve_guarded_target(fb, rn).map(|(v, _, _)| v)
+            } else {
+                recv_opt.as_deref().and_then(|r| {
+                    is_simple_ident(r.trim_start_matches('$'))
+                        .then(|| fb.var_ids.get(&normalize_var_name(fb.language, r)).copied())
+                        .flatten()
+                })
+            };
+            if let Some(hv) = target_handle {
+                let valid_on_true = match method_lower.as_str() {
+                    "is_valid" | "passes" => !negated,
+                    "fails" | "count" => negated,
+                    _ => false,
+                };
+                if emit_pending_validation_guards(fb, hv, valid_on_true, guards) {
+                    return;
+                }
+            }
+        }
+
         // 1a-py-subset. Python `set(x).issubset(CONST)` (Challenger 4.5):
         //               EXACT direction ONLY (`set(x)` is receiver, immutable literal `CONST` is arg 0;
         //               NEVER `CONST.issubset(set(x))`!).
@@ -27097,8 +27495,9 @@ fn extract_guard_sanitizers_rec(
                 "match" => (false, true),
                 _ => (true, true),
             };
-            // Determine `(compiled_charset, raw_const_pattern, target_arg_or_recv)`
+            // Determine `(compiled_charset, is_finite_enum, raw_const_pattern, target_arg_or_recv)`
             let mut regex_cs: Option<MapleCharSet128> = None;
+            let mut regex_is_finite_enum = false;
             let mut const_pat_for_denylist: Option<String> = None;
             let mut target_info: Option<(u16, Option<u16>, bool)> = None;
 
@@ -27115,7 +27514,14 @@ fn extract_guard_sanitizers_rec(
                         require_start,
                         require_end,
                     );
-                    if regex_cs.is_none() {
+                    if regex_cs.is_some() {
+                        regex_is_finite_enum = charset::is_finite_literal_enum_regex_for_lang(
+                            &pat,
+                            fb.language,
+                            require_start,
+                            require_end,
+                        );
+                    } else {
                         const_pat_for_denylist = Some(pat);
                     }
                 } else if is_simple_ident(pat_txt.trim_start_matches('$')) {
@@ -27124,21 +27530,29 @@ fn extract_guard_sanitizers_rec(
                         .var_ids
                         .get(&norm)
                         .and_then(|v| fb.var_const_str.get(v).cloned());
-                    regex_cs = fb.lookup_regex_charset(pat_txt).or_else(|| {
-                        var_pat
-                            .as_deref()
-                            .inspect(|_| {
-                                saw_const_regex_pattern = true;
-                            })
-                            .and_then(|pat| {
-                                charset::compile_anchored_regex_charset_for_lang(
-                                    pat,
-                                    fb.language,
-                                    require_start,
-                                    require_end,
-                                )
-                            })
-                    });
+                    if let Some(cs) = fb.lookup_regex_charset(pat_txt) {
+                        regex_cs = Some(cs);
+                        regex_is_finite_enum = fb
+                            .var_ids
+                            .get(&norm)
+                            .is_some_and(|v| fb.var_regex_finite_enum.contains(v));
+                    } else if let Some(pat) = var_pat.as_deref() {
+                        saw_const_regex_pattern = true;
+                        regex_cs = charset::compile_anchored_regex_charset_for_lang(
+                            pat,
+                            fb.language,
+                            require_start,
+                            require_end,
+                        );
+                        if regex_cs.is_some() {
+                            regex_is_finite_enum = charset::is_finite_literal_enum_regex_for_lang(
+                                pat,
+                                fb.language,
+                                require_start,
+                                require_end,
+                            );
+                        }
+                    }
                     if regex_cs.is_none() {
                         const_pat_for_denylist = var_pat;
                     }
@@ -27160,24 +27574,44 @@ fn extract_guard_sanitizers_rec(
                         false,
                         false,
                     );
+                    if regex_cs.is_some() {
+                        regex_is_finite_enum = charset::is_finite_literal_enum_regex_for_lang(
+                            &pat,
+                            fb.language,
+                            false,
+                            false,
+                        );
+                    }
                 } else if is_simple_ident(pat_txt.trim_start_matches('$')) {
                     let norm = normalize_var_name(fb.language, pat_txt);
-                    regex_cs = fb.lookup_regex_charset(pat_txt).or_else(|| {
-                        fb.var_ids
+                    if let Some(cs) = fb.lookup_regex_charset(pat_txt) {
+                        regex_cs = Some(cs);
+                        regex_is_finite_enum = fb
+                            .var_ids
                             .get(&norm)
-                            .and_then(|v| fb.var_const_str.get(v))
-                            .inspect(|_| {
-                                saw_const_regex_pattern = true;
-                            })
-                            .and_then(|pat| {
-                                charset::compile_anchored_regex_charset_for_lang(
-                                    pat,
-                                    fb.language,
-                                    false,
-                                    false,
-                                )
-                            })
-                    });
+                            .is_some_and(|v| fb.var_regex_finite_enum.contains(v));
+                    } else if let Some(pat) = fb
+                        .var_ids
+                        .get(&norm)
+                        .and_then(|v| fb.var_const_str.get(v))
+                        .cloned()
+                    {
+                        saw_const_regex_pattern = true;
+                        regex_cs = charset::compile_anchored_regex_charset_for_lang(
+                            &pat,
+                            fb.language,
+                            false,
+                            false,
+                        );
+                        if regex_cs.is_some() {
+                            regex_is_finite_enum = charset::is_finite_literal_enum_regex_for_lang(
+                                &pat,
+                                fb.language,
+                                false,
+                                false,
+                            );
+                        }
+                    }
                 }
                 if let Some(rn) = parts.receiver_node {
                     target_info = resolve_guarded_target(fb, rn);
@@ -27199,7 +27633,14 @@ fn extract_guard_sanitizers_rec(
                             require_start,
                             require_end,
                         );
-                        if regex_cs.is_none() {
+                        if regex_cs.is_some() {
+                            regex_is_finite_enum = charset::is_finite_literal_enum_regex_for_lang(
+                                rtrim,
+                                fb.language,
+                                require_start,
+                                require_end,
+                            );
+                        } else {
                             const_pat_for_denylist = Some(rtrim.to_string());
                         }
                     } else if let Some(pat) = extract_inline_regex_arg(fb.language, rtrim) {
@@ -27210,11 +27651,23 @@ fn extract_guard_sanitizers_rec(
                             require_start,
                             require_end,
                         );
-                        if regex_cs.is_none() {
+                        if regex_cs.is_some() {
+                            regex_is_finite_enum = charset::is_finite_literal_enum_regex_for_lang(
+                                &pat,
+                                fb.language,
+                                require_start,
+                                require_end,
+                            );
+                        } else {
                             const_pat_for_denylist = Some(pat);
                         }
                     } else if is_simple_ident(rtrim) {
                         regex_cs = fb.lookup_regex_charset(rtrim);
+                        let norm = normalize_var_name(fb.language, rtrim);
+                        regex_is_finite_enum = fb
+                            .var_ids
+                            .get(&norm)
+                            .is_some_and(|v| fb.var_regex_finite_enum.contains(v));
                     }
                 }
                 target_info = resolve_guarded_target(fb, args[0]);
@@ -27240,15 +27693,32 @@ fn extract_guard_sanitizers_rec(
                             require_start,
                             require_end,
                         );
+                        if regex_cs.is_some() {
+                            regex_is_finite_enum = charset::is_finite_literal_enum_regex_for_lang(
+                                &pat,
+                                fb.language,
+                                require_start,
+                                require_end,
+                            );
+                        }
                     } else if is_simple_ident(mr_trim) {
                         regex_cs = fb.lookup_regex_charset(mr_trim);
+                        let norm = normalize_var_name(fb.language, mr_trim);
+                        regex_is_finite_enum = fb
+                            .var_ids
+                            .get(&norm)
+                            .is_some_and(|v| fb.var_regex_finite_enum.contains(v));
                     }
                 }
                 target_info = resolve_guarded_target(fb, target_arg);
             }
 
             if let (Some(cs), Some((v, pvar, is_url))) = (regex_cs, target_info) {
-                let mut clear_mask = charset::hazards_cleared_by_charset(cs);
+                let mut clear_mask = if regex_is_finite_enum && !is_url {
+                    ALL_INJECTION_HAZ
+                } else {
+                    charset::hazards_cleared_by_charset(cs)
+                };
                 if is_url {
                     clear_mask |= HAZ_SSRF | HAZ_REDIRECT;
                 }
@@ -28236,6 +28706,22 @@ fn extract_guard_sanitizers_rec(
             let is_eq = matches!(op, "==" | "===");
             let effective_on_true = if is_eq { !negated } else { negated };
 
+            // Deferred violation-list zero-count guards:
+            // PHP Symfony `count($violations) === 0` / `$violations->count() === 0` / `!== 0`,
+            // TS `class-validator` `violations.length === 0` / `!== 0`!
+            if rhs_t == "0"
+                && let Some(hv) = resolve_violations_count_var(fb, kids[0])
+                && emit_pending_validation_guards(fb, hv, effective_on_true, guards)
+            {
+                return;
+            }
+            if lhs_t == "0"
+                && let Some(hv) = resolve_violations_count_var(fb, kids[2])
+                && emit_pending_validation_guards(fb, hv, effective_on_true, guards)
+            {
+                return;
+            }
+
             // C `strcmp(x, "lit") == 0` / `!= 0` and POSIX `regexec(&re, x, ...) == 0` / `!= 0`
             if rhs_t == "0"
                 && try_extract_c_zero_return_guard(fb, kids[0], effective_on_true, guards)
@@ -28509,6 +28995,21 @@ fn extract_guard_sanitizers_rec(
                     });
                 }
             }
+        } else if matches!(op, ">" | "<" | ">=" | "<=")
+            && ((rhs_t == "0" && matches!(op, ">" | "<="))
+                || (lhs_t == "0" && matches!(op, "<" | ">=")))
+            && let Some(hv) =
+                resolve_violations_count_var(fb, if rhs_t == "0" { kids[0] } else { kids[2] })
+        {
+            // `count($violations) > 0` / `violations.length > 0` / `0 < violations.length`:
+            // valid on FALSE (`on_true = negated`); `<= 0` / `0 >=`: valid on TRUE (`!negated`).
+            let has_violations_on_true = (rhs_t == "0" && op == ">") || (lhs_t == "0" && op == "<");
+            let valid_on_true = if has_violations_on_true {
+                negated
+            } else {
+                !negated
+            };
+            let _ = emit_pending_validation_guards(fb, hv, valid_on_true, guards);
         } else if is_c_or_cpp(fb.language) && matches!(op, "<" | "<=" | ">" | ">=") {
             // C/C++ upper-bounds guards clearing `HAZ_MEM_OOB`:
             // `n < cap`, `n <= cap`, `if (n >= cap) return;`, `if (n > sizeof(buf)) return;`,
@@ -31472,6 +31973,10 @@ fn lower_flat_one_stmt(
             .insert((obj_var, field_name.to_ascii_lowercase()), rhs_var);
         fb.validated_field_charsets
             .remove(&(obj_var, field_name.to_ascii_lowercase()));
+        fb.validated_field_finite_enum
+            .remove(&(obj_var, field_name.to_ascii_lowercase()));
+        fb.validated_nested_field_charsets
+            .remove(&(obj_var, field_name.to_ascii_lowercase()));
         if !fb.var_const_str.contains_key(&rhs_var) && !fb.var_const_int.contains_key(&rhs_var) {
             fb.record_derived_from(obj_var, rhs_var);
         }
@@ -33038,37 +33543,7 @@ fn lower_flat_expr(
             fb.loaded_field_vars.insert(dst);
         }
         // Path-sensitive Jakarta / schema validated field narrowing (`validator.validate(obj).isEmpty()`)
-        if let Some(&vcs) = fb
-            .validated_field_charsets
-            .get(&(obj_var, field_name.to_ascii_lowercase()))
-        {
-            let vclear = charset::hazards_cleared_by_charset(vcs);
-            if vclear != 0 {
-                fb.emit(
-                    MapleInst {
-                        op: OP_GUARD_SANITIZE,
-                        aux: 0,
-                        dst,
-                        src1: dst,
-                        src2: 0,
-                        imm: vclear,
-                    },
-                    span,
-                );
-            }
-            let mask_idx = fb.intern_charset_mask(vcs);
-            fb.emit(
-                MapleInst {
-                    op: OP_CHARSET_GUARD,
-                    aux: 0,
-                    dst: 0,
-                    src1: dst,
-                    src2: 0,
-                    imm: mask_idx,
-                },
-                span,
-            );
-        }
+        apply_validated_field_constraint(fb, obj_var, field_name, dst, span);
         if dot_idx == 1
             && matches!(node_text(slice[0]).trim(), "self" | "this")
             && !fb.is_constructor
@@ -40104,7 +40579,10 @@ fn emit_php_cli_clear_http_taint(fb: &mut FnBuilder<'_>, span: (u32, u32)) {
 fn parse_inline_json_schema_node(
     node: NodeRef<'_, '_>,
     lang: &str,
-) -> (Option<MapleCharSet128>, HashMap<String, MapleCharSet128>) {
+) -> (
+    Option<SchemaCharsetConstraint>,
+    HashMap<String, SchemaCharsetConstraint>,
+) {
     // Unwrap `schema={...}` keyword argument wrapper if present
     let mut dict_node = unwrap_transparent_expr(node);
     let top_kids: Vec<_> = dict_node
@@ -40122,13 +40600,19 @@ fn parse_inline_json_schema_node(
         return (None, HashMap::new());
     }
 
-    let mut root_cs: Option<MapleCharSet128> = None;
-    let mut fields: HashMap<String, MapleCharSet128> = HashMap::new();
+    let mut root_cs: Option<SchemaCharsetConstraint> = None;
+    let mut fields: HashMap<String, SchemaCharsetConstraint> = HashMap::new();
     let mut has_union = false;
-    let mut constrain = |cs: MapleCharSet128| {
+    let mut constrain = |cs: MapleCharSet128, is_finite_enum: bool| {
         root_cs = Some(match root_cs {
-            Some(prev) => prev.intersect(cs),
-            None => cs,
+            Some(prev) => SchemaCharsetConstraint {
+                charset: prev.charset.intersect(cs),
+                is_finite_enum: prev.is_finite_enum || is_finite_enum,
+            },
+            None => SchemaCharsetConstraint {
+                charset: cs,
+                is_finite_enum,
+            },
         });
     };
 
@@ -40173,16 +40657,18 @@ fn parse_inline_json_schema_node(
                     if let Some(cs) =
                         charset::compile_anchored_regex_charset_for_lang(&pat, lang, true, true)
                     {
-                        constrain(cs);
+                        let is_finite =
+                            charset::is_finite_literal_enum_regex_for_lang(&pat, lang, true, true);
+                        constrain(cs, is_finite);
                     }
                 } else if key_txt == "enum"
                     && let Some(lits) = extract_literal_allowlist_strings(val_node)
                     && let Some(cs) = charset::charset_for_literal_allowlist(&lits)
                 {
-                    constrain(cs);
+                    constrain(cs, true);
                 } else if key_txt == "const" && is_quoted_string_literal_text(val_txt) {
                     let unq = unquote_string(val_txt);
-                    constrain(MapleCharSet128::from_bytes(unq.as_bytes()));
+                    constrain(MapleCharSet128::from_bytes(unq.as_bytes()), true);
                 } else if key_txt == "type" {
                     if !is_quoted_string_literal_text(val_txt) {
                         has_union = true;
@@ -40200,7 +40686,7 @@ fn parse_inline_json_schema_node(
                             _ => None,
                         };
                         if let Some(cs) = ty_cs {
-                            constrain(cs);
+                            constrain(cs, true);
                         }
                     }
                 } else if key_txt == "properties" && val_txt.starts_with('{') {
@@ -40482,6 +40968,15 @@ fn prescan_jakarta_pattern_fields(
                                     {
                                         out.insert((rname.to_string(), fname.to_string()), cs);
                                     }
+                                } else if is_jakarta_digits_annot(exact_annot)
+                                    && let Some(cs) = extract_jakarta_digits_cs(exact_annot)
+                                {
+                                    record_params.insert((rname.to_string(), cidx), cs);
+                                    if let Some(fname) = comp.split_whitespace().last()
+                                        && is_simple_ident(fname)
+                                    {
+                                        out.insert((rname.to_string(), fname.to_string()), cs);
+                                    }
                                 }
                                 pos = annot_close + 1;
                             }
@@ -40506,8 +41001,86 @@ fn prescan_jakarta_pattern_fields(
             pending_cs = None;
             continue;
         }
-        if is_jakarta_pattern_annot(t) && t.contains("regexp") {
-            pending_cs = extract_jakarta_pattern_cs(t);
+        // Constructor parameter mapping for local/member classes:
+        // `SchemaInput(String value) { this.value = value; }` -> maps param `idx` to `out[(cur_class, field)]`!
+        if !cur_class.is_empty()
+            && let Some(after_cname) = t
+                .trim_start_matches("public ")
+                .trim_start_matches("private ")
+                .trim_start_matches("protected ")
+                .trim_start()
+                .strip_prefix(cur_class.as_str())
+            && after_cname.trim_start().starts_with('(')
+            && let Some(open_p) = after_cname.find('(')
+            && let Some(close_p) = find_matching_paren_java(after_cname, open_p)
+        {
+            let param_list = &after_cname[open_p + 1..close_p];
+            let body = after_cname[close_p + 1..].trim();
+            let params: Vec<String> = param_list
+                .split(',')
+                .filter_map(|p| {
+                    let pt = p.trim();
+                    pt.split_whitespace()
+                        .last()
+                        .filter(|id| is_simple_ident(id))
+                        .map(str::to_string)
+                })
+                .collect();
+            for (pidx, pname) in params.iter().enumerate() {
+                // Match `this.<field> = <pname>;` inside the single-line constructor body.
+                for stmt in body.trim_matches(['{', '}']).split(';') {
+                    if let Some((lhs, rhs)) = stmt.split_once('=')
+                        && rhs.trim() == pname.as_str()
+                        && let Some(fname) = lhs.trim().strip_prefix("this.")
+                        && let Some(&cs) = out.get(&(cur_class.clone(), fname.trim().to_string()))
+                    {
+                        record_params.insert((cur_class.clone(), pidx), cs);
+                    }
+                }
+            }
+            pending_cs = None;
+            continue;
+        }
+        // Handle `@Pattern(...)` / `@Digits(...)` both standalone AND inline on the same line as
+        // the field declaration (e.g. `@javax.validation.constraints.Pattern(regexp = "...") final String value;`).
+        if is_jakarta_pattern_annot(t) || is_jakarta_digits_annot(t) {
+            let annot_end = t
+                .find('(')
+                .and_then(|open| find_matching_paren_java(t, open))
+                .map(|close| close + 1)
+                .unwrap_or(t.len());
+            let annot_part = &t[..annot_end];
+            let cs_opt = if is_jakarta_pattern_annot(annot_part) {
+                extract_jakarta_pattern_cs(annot_part)
+            } else {
+                extract_jakarta_digits_cs(annot_part)
+            };
+            let rest_after = t[annot_end..].trim();
+            if rest_after.is_empty() {
+                pending_cs = cs_opt;
+                continue;
+            }
+            if let Some(cs) = cs_opt
+                && rest_after.ends_with(';')
+                && !rest_after.contains('{')
+                && !rest_after.contains('}')
+                && !cur_class.is_empty()
+            {
+                let before_eq = rest_after
+                    .split('=')
+                    .next()
+                    .unwrap_or(rest_after)
+                    .trim_end_matches(';')
+                    .trim();
+                if let Some(fname) = before_eq.split_whitespace().last()
+                    && is_simple_ident(fname)
+                {
+                    out.insert((cur_class.clone(), fname.to_string()), cs);
+                }
+                pending_cs = None;
+                continue;
+            }
+            pending_cs = cs_opt;
             continue;
         }
         if t.starts_with('@') {
@@ -40530,6 +41103,2891 @@ fn prescan_jakarta_pattern_fields(
             pending_cs = None;
         }
     }
+}
+
+fn is_jakarta_digits_annot(t: &str) -> bool {
+    t.starts_with("@Digits")
+        || t.starts_with("@jakarta.validation.constraints.Digits")
+        || t.starts_with("@javax.validation.constraints.Digits")
+}
+
+fn extract_jakarta_digits_cs(annot: &str) -> Option<MapleCharSet128> {
+    let has_unsafe_opt = annot
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tok == "groups");
+    if has_unsafe_opt {
+        return None;
+    }
+    let mut cs = MapleCharSet128::digits().with_byte(b'-').with_byte(b'+');
+    if let Some(fpos) = annot.find("fraction") {
+        let after = annot[fpos + 8..].trim_start();
+        if let Some(eq) = after.strip_prefix('=') {
+            let digits: String = eq
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if digits.parse::<u32>().unwrap_or(1) > 0 {
+                cs = cs.with_byte(b'.');
+            }
+        }
+    }
+    Some(cs)
+}
+
+/// Extracts string literal items from a bracketed list literal `[ "a", "b" ]` or `('a', 'b')`.
+fn parse_const_string_list_text(text: &str) -> Option<Vec<String>> {
+    let t = text.trim();
+    let inner = t
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .or_else(|| t.strip_prefix('(').and_then(|s| s.strip_suffix(')')))?;
+    let mut lits = Vec::new();
+    let b = inner.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b',') {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        // Handle Python tuple choices `[('asc', 'Asc'), ('desc', 'Desc')]` -> extract first element
+        if b[i] == b'(' || b[i] == b'[' {
+            let close_ch = if b[i] == b'(' { b')' } else { b']' };
+            let start_sub = i + 1;
+            let mut k = start_sub;
+            let mut q: u8 = 0;
+            while k < b.len() {
+                if q != 0 {
+                    if b[k] == b'\\' && k + 1 < b.len() {
+                        k += 2;
+                        continue;
+                    }
+                    if b[k] == q {
+                        q = 0;
+                    }
+                    k += 1;
+                    continue;
+                }
+                if matches!(b[k], b'"' | b'\'') {
+                    q = b[k];
+                    k += 1;
+                    continue;
+                }
+                if b[k] == close_ch {
+                    break;
+                }
+                k += 1;
+            }
+            if k >= b.len() {
+                return None;
+            }
+            let sub = inner[start_sub..k].trim();
+            let first = sub.split(',').next()?.trim();
+            if !is_quoted_string_literal_text(first) {
+                return None;
+            }
+            lits.push(unquote_string(first));
+            i = k + 1;
+            continue;
+        }
+        if !matches!(b[i], b'"' | b'\'') {
+            return None;
+        }
+        let q = b[i];
+        let start = i;
+        i += 1;
+        while i < b.len() {
+            if b[i] == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if b[i] == q {
+                break;
+            }
+            i += 1;
+        }
+        if i >= b.len() {
+            return None;
+        }
+        let lit_raw = &inner[start..=i];
+        lits.push(unquote_string(lit_raw));
+        i += 1;
+    }
+    (!lits.is_empty()).then_some(lits)
+}
+
+/// Compiles a Python Pydantic `Field(...)` / `constr(...)` / `StringConstraints(...)` / `Literal[...]`
+/// / DRF `RegexField(...)` / `ChoiceField(...)` / `IntegerField()` / `UUIDField()` /
+/// Marshmallow `fields.Str(validate=validate.Regexp(...))` / `validate.OneOf(...)` / `fields.Int()`
+/// expression into an exact `SchemaCharsetConstraint`.
+fn compile_py_schema_field_expr(expr_text: &str) -> Option<SchemaCharsetConstraint> {
+    let t = expr_text.trim();
+    // 1. Pydantic `Field(pattern=...)` / `Field(regex=...)` / `constr(...)` / `StringConstraints(...)`
+    if (t.contains("Field(") || t.contains("constr(") || t.contains("StringConstraints("))
+        && let Some((pat, is_v2_pattern)) = extract_py_pattern_or_regex_kwarg(t)
+    {
+        // Pydantic v2 `pattern=` defaults to Rust `regex` (`$` does NOT match before trailing `\n`)
+        // unless `regex_engine` is overridden; Pydantic v1 `regex=` uses Python `re` (unions `\n`).
+        let re_lang = if is_v2_pattern && !t.contains("regex_engine") {
+            "rust"
+        } else {
+            "python"
+        };
+        let cs = charset::compile_anchored_regex_charset_for_lang(&pat, re_lang, true, true)?;
+        let is_finite_enum =
+            charset::is_finite_literal_enum_regex_for_lang(&pat, re_lang, true, true);
+        return Some(SchemaCharsetConstraint {
+            charset: cs,
+            is_finite_enum,
+        });
+    }
+    // 2. Python `Literal["a", "b"]`
+    if let Some(pos) = t.find("Literal[")
+        && let Some(close) = t[pos + 7..].find(']')
+    {
+        let inner = &t[pos + 7..=pos + 7 + close];
+        if let Some(lits) = parse_const_string_list_text(inner)
+            && let Some(cs) = charset::charset_for_literal_allowlist(&lits)
+        {
+            return Some(SchemaCharsetConstraint {
+                charset: cs,
+                is_finite_enum: true,
+            });
+        }
+    }
+    // 3. DRF `serializers.RegexField(pat, ...)` / `RegexField(regex=pat, ...)`
+    if let Some(pos) = t.find("RegexField(") {
+        let after = &t[pos + "RegexField(".len()..];
+        let pat_opt = extract_py_pattern_or_regex_kwarg(after)
+            .map(|(p, _)| p)
+            .or_else(|| extract_first_py_string_literal(after));
+        if let Some(pat) = pat_opt {
+            let cs = charset::compile_anchored_regex_charset_for_lang(&pat, "python", true, true)?;
+            let is_finite_enum =
+                charset::is_finite_literal_enum_regex_for_lang(&pat, "python", true, true);
+            return Some(SchemaCharsetConstraint {
+                charset: cs,
+                is_finite_enum,
+            });
+        }
+    }
+    // 4. DRF `ChoiceField(choices=[...])` / `ChoiceField([...])`
+    if let Some(pos) = t.find("ChoiceField(") {
+        let after = &t[pos + "ChoiceField(".len()..];
+        if let Some(b_start) = after.find(['[', '(']) {
+            let open = after.as_bytes()[b_start];
+            let close_ch = if open == b'[' { ']' } else { ')' };
+            if let Some(b_end) = after[b_start..].rfind(close_ch) {
+                let slice = &after[b_start..=b_start + b_end];
+                if let Some(lits) = parse_const_string_list_text(slice)
+                    && let Some(cs) = charset::charset_for_literal_allowlist(&lits)
+                {
+                    return Some(SchemaCharsetConstraint {
+                        charset: cs,
+                        is_finite_enum: true,
+                    });
+                }
+            }
+        }
+    }
+    // 5. Marshmallow `validate.Regexp(pat)`
+    if let Some(pos) = t.find("Regexp(") {
+        let after = &t[pos + "Regexp(".len()..];
+        let pat_opt = extract_py_pattern_or_regex_kwarg(after)
+            .map(|(p, _)| p)
+            .or_else(|| extract_first_py_string_literal(after));
+        if let Some(pat) = pat_opt {
+            // Marshmallow `validate.Regexp` calls `re.match` (start anchored, requires end anchor!).
+            let cs = charset::compile_anchored_regex_charset_for_lang(&pat, "python", false, true)?;
+            let is_finite_enum =
+                charset::is_finite_literal_enum_regex_for_lang(&pat, "python", false, true);
+            return Some(SchemaCharsetConstraint {
+                charset: cs,
+                is_finite_enum,
+            });
+        }
+    }
+    // 6. Marshmallow `validate.OneOf([...])`
+    if let Some(pos) = t.find("OneOf(") {
+        let after = &t[pos + "OneOf(".len()..];
+        if let Some(b_start) = after.find(['[', '(']) {
+            let open = after.as_bytes()[b_start];
+            let close_ch = if open == b'[' { ']' } else { ')' };
+            if let Some(b_end) = after[b_start..].find(close_ch) {
+                let slice = &after[b_start..=b_start + b_end];
+                if let Some(lits) = parse_const_string_list_text(slice)
+                    && let Some(cs) = charset::charset_for_literal_allowlist(&lits)
+                {
+                    return Some(SchemaCharsetConstraint {
+                        charset: cs,
+                        is_finite_enum: true,
+                    });
+                }
+            }
+        }
+    }
+    // 7. Runtime-enforced numeric / UUID schema fields (`IntegerField()`, `fields.Int()`, `UUIDField()`, `fields.UUID()`)
+    if t.contains("IntegerField(") || t.contains("fields.Int(") || t.contains("fields.Integer(") {
+        return Some(SchemaCharsetConstraint {
+            charset: MapleCharSet128::digits().union(MapleCharSet128::from_bytes(b"+-")),
+            is_finite_enum: true,
+        });
+    }
+    if t.contains("UUIDField(") || t.contains("fields.UUID(") {
+        return Some(SchemaCharsetConstraint {
+            charset: MapleCharSet128::hex().with_byte(b'-'),
+            is_finite_enum: false,
+        });
+    }
+    None
+}
+
+/// Extracts `(unescaped_pattern, is_v2_pattern_kwarg)` from `pattern=...` or `regex=...`.
+fn extract_py_pattern_or_regex_kwarg(text: &str) -> Option<(String, bool)> {
+    for (key, is_v2) in [
+        ("pattern=", true),
+        ("pattern =", true),
+        ("regex=", false),
+        ("regex =", false),
+    ] {
+        if let Some(pos) = text.find(key) {
+            let rest = text[pos + key.len()..].trim_start();
+            if let Some(pat) = extract_first_py_string_literal(rest) {
+                return Some((pat, is_v2));
+            }
+        }
+    }
+    None
+}
+
+/// Extracts a leading Python quoted string literal (respecting `r`/`R` raw prefix and escapes).
+fn extract_first_py_string_literal(text: &str) -> Option<String> {
+    let rest = text.trim_start();
+    let after_prefix = rest.trim_start_matches(['r', 'R', 'u', 'U']);
+    let prefix = &rest[..rest.len() - after_prefix.len()];
+    let is_raw = prefix.contains('r') || prefix.contains('R');
+    let quote = after_prefix.chars().next()?;
+    if !matches!(quote, '"' | '\'') {
+        return None;
+    }
+    let inner = &after_prefix[1..];
+    let mut escaped = false;
+    for (idx, ch) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            return Some(charset::unescape_string_literal(&inner[..idx], is_raw));
+        }
+    }
+    None
+}
+
+/// Scans ALL Python `class_definition` nodes (module-level AND local nested classes inside
+/// functions) inheriting from `BaseModel`, `Serializer`, or `Schema` for declarative field
+/// constraints (`Field(pattern=...)`, `constr(...)`, `Literal[...]`, `int`, `UUID`,
+/// `RegexField`, `ChoiceField`, `IntegerField`, `UUIDField`, `fields.Str(validate=...)`, etc.).
+fn prescan_py_schema_classes(
+    root: NodeRef<'_, '_>,
+    out: &mut HashMap<(String, String), (PySchemaKind, SchemaCharsetConstraint)>,
+) {
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        if cur.kind() == "class_definition" {
+            let header = node_text(cur).lines().next().unwrap_or("");
+            let kind_opt = if header.contains("BaseModel") {
+                Some(PySchemaKind::Pydantic)
+            } else if header.contains("Serializer") {
+                Some(PySchemaKind::DrfSerializer)
+            } else if header.contains("Schema") {
+                Some(PySchemaKind::Marshmallow)
+            } else {
+                None
+            };
+            if let Some(kind) = kind_opt
+                && let Some(cname) = extract_type_name("python", cur)
+            {
+                let is_pydantic = kind == PySchemaKind::Pydantic;
+                let mut fstack = vec![cur];
+                while let Some(fcur) = fstack.pop() {
+                    let fk = fcur.kind();
+                    if matches!(fk, "annotated_assignment" | "assignment") {
+                        let ftxt = node_text(fcur).trim();
+                        let fname_opt = fcur
+                            .children()
+                            .next()
+                            .and_then(|lhs| find_first(lhs, is_ident_node))
+                            .map(|id| node_text(id).trim().to_string());
+                        if let Some(fname) = fname_opt {
+                            let constraint_opt = compile_py_schema_field_expr(ftxt).or_else(|| {
+                                // Pydantic runtime-enforced scalar types (`x: int`, `x: UUID`) on `BaseModel` ONLY!
+                                if is_pydantic && fk == "annotated_assignment" {
+                                    let after_colon =
+                                        ftxt.split_once(':')?.1.split('=').next()?.trim();
+                                    match after_colon {
+                                        "int" => Some(SchemaCharsetConstraint {
+                                            charset: MapleCharSet128::digits()
+                                                .union(MapleCharSet128::from_bytes(b"+-")),
+                                            is_finite_enum: true,
+                                        }),
+                                        "bool" => Some(SchemaCharsetConstraint {
+                                            charset: MapleCharSet128::from_bytes(
+                                                b"01truefalsTRUEFALS",
+                                            ),
+                                            is_finite_enum: true,
+                                        }),
+                                        "UUID" | "uuid.UUID" => Some(SchemaCharsetConstraint {
+                                            charset: MapleCharSet128::hex().with_byte(b'-'),
+                                            is_finite_enum: false,
+                                        }),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(c) = constraint_opt {
+                                out.insert((cname.clone(), fname.to_ascii_lowercase()), (kind, c));
+                            }
+                        }
+                        continue;
+                    }
+                    if fcur.byte_range() != cur.byte_range()
+                        && matches!(
+                            fk,
+                            "class_definition"
+                                | "function_definition"
+                                | "async_function_definition"
+                        )
+                    {
+                        continue;
+                    }
+                    push_children_rev(&mut fstack, fcur);
+                }
+            }
+        }
+        push_children_rev(&mut stack, cur);
+    }
+}
+
+/// Scans TypeScript/JavaScript source for `class-validator` field decorators
+/// (`@Matches(/.../)`, `@IsIn([...])`, `@IsInt()`, `@IsUUID()`, `@IsAlphanumeric()`, `@IsAlpha()`),
+/// supporting both top-level and local `class PayloadRules { ... }` declarations.
+///
+/// SOUNDNESS:
+/// - UTF-8-safe byte-preserving comment stripping (Law 10: never casts raw bytes via `as char`).
+/// - Rejects ANY decorator with `groups` or `each` options (group-scoped or array-element rules).
+/// - For string-arg `@Matches("pat", flags?)`, inspects the 2nd argument and rejects `/m`/`/x`/`/y`
+///   (multiline/extended/sticky) or non-literal flags/options objects.
+fn prescan_ts_class_validator_fields(
+    source: &str,
+    lang: &str,
+    out: &mut HashMap<(String, String), SchemaCharsetConstraint>,
+) {
+    let has_unsafe_cv_option = |arg_txt: &str| -> bool {
+        let t = arg_txt.trim();
+        if t.is_empty() {
+            return false;
+        }
+        // Reject opaque identifier options objects (could contain `{ groups: [...] }`)
+        if is_simple_ident(t) {
+            return true;
+        }
+        t.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|tok| matches!(tok, "groups" | "each"))
+    };
+
+    let mut cur_class = String::new();
+    let mut pending: Option<SchemaCharsetConstraint> = None;
+    let mut in_block_comment = false;
+    for raw_line in source.lines() {
+        // UTF-8-safe comment stripper: ASCII delimiters are guaranteed UTF-8 char boundaries,
+        // and all non-ASCII multi-byte UTF-8 sequences pass through intact via `Vec<u8>`.
+        let mut line_bytes = Vec::with_capacity(raw_line.len());
+        let b = raw_line.as_bytes();
+        let mut idx = 0usize;
+        let mut quote: u8 = 0;
+        while idx < b.len() {
+            if in_block_comment {
+                if idx + 1 < b.len() && b[idx] == b'*' && b[idx + 1] == b'/' {
+                    in_block_comment = false;
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+                continue;
+            }
+            if quote != 0 {
+                line_bytes.push(b[idx]);
+                if b[idx] == b'\\' && idx + 1 < b.len() {
+                    idx += 1;
+                    line_bytes.push(b[idx]);
+                } else if b[idx] == quote {
+                    quote = 0;
+                }
+                idx += 1;
+                continue;
+            }
+            if matches!(b[idx], b'"' | b'\'' | b'`') {
+                quote = b[idx];
+                line_bytes.push(b[idx]);
+                idx += 1;
+                continue;
+            }
+            if idx + 1 < b.len() && b[idx] == b'/' && b[idx + 1] == b'*' {
+                in_block_comment = true;
+                idx += 2;
+                continue;
+            }
+            if idx + 1 < b.len() && b[idx] == b'/' && b[idx + 1] == b'/' {
+                break;
+            }
+            line_bytes.push(b[idx]);
+            idx += 1;
+        }
+        let line = String::from_utf8(line_bytes).unwrap_or_default();
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some((_, rest)) = t.split_once("class ")
+            && let Some(cname) = rest
+                .trim()
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+            && !cname.is_empty()
+        {
+            cur_class = cname.to_string();
+            pending = None;
+            continue;
+        }
+        if t.starts_with('@') {
+            let dec_inner = t.find('(').and_then(|open| {
+                find_matching_paren_java(t, open).map(|close| &t[open + 1..close])
+            });
+            let parsed_dec = if t.starts_with("@Matches(")
+                && let Some(inner) = dec_inner
+            {
+                let inner_trim = inner.trim();
+                let (first_opt, rest_args): (Option<&str>, Vec<&str>) =
+                    if inner_trim.starts_with('/') {
+                        // Scan regex literal `/.../flags` respecting `\` escapes so literal `,`
+                        // inside `/^a,b$/` never splits the pattern from the options object!
+                        let ib = inner_trim.as_bytes();
+                        let mut k = 1usize;
+                        let mut close = None;
+                        while k < ib.len() {
+                            if ib[k] == b'\\' {
+                                k += 2;
+                                continue;
+                            }
+                            if ib[k] == b'/' {
+                                close = Some(k);
+                                break;
+                            }
+                            k += 1;
+                        }
+                        if let Some(c) = close {
+                            let mut end = c + 1;
+                            while end < ib.len() && ib[end].is_ascii_alphabetic() {
+                                end += 1;
+                            }
+                            let after = inner_trim[end..].trim();
+                            let rest = after
+                                .strip_prefix(',')
+                                .map(split_top_level_commas_simple)
+                                .unwrap_or_default();
+                            (Some(&inner_trim[..end]), rest)
+                        } else {
+                            (None, Vec::new())
+                        }
+                    } else {
+                        let args = split_top_level_commas_simple(inner_trim);
+                        let f = args.first().copied();
+                        let r = if args.len() > 1 {
+                            args[1..].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        (f, r)
+                    };
+                first_opt.and_then(|pat_raw| {
+                    if pat_raw.starts_with('/') {
+                        // Regex literal form: `@Matches(/^...$/flags, opts?)`
+                        if rest_args.iter().any(|a| has_unsafe_cv_option(a)) {
+                            return None;
+                        }
+                        let cs = charset::compile_anchored_regex_charset_for_lang(
+                            pat_raw, lang, true, true,
+                        )?;
+                        let is_finite_enum = charset::is_finite_literal_enum_regex_for_lang(
+                            pat_raw, lang, true, true,
+                        );
+                        Some(SchemaCharsetConstraint {
+                            charset: cs,
+                            is_finite_enum,
+                        })
+                    } else if is_quoted_string_literal_text(pat_raw) {
+                        // String pattern form: `@Matches("pattern", flags?, opts?)`
+                        let unesc = unquote_regex_literal_for_lang(lang, pat_raw);
+                        let mut flags_str = String::new();
+                        let mut opts_slice: &[&str] = &rest_args;
+                        if let Some(&arg1) = rest_args.first() {
+                            if is_quoted_string_literal_text(arg1) {
+                                flags_str = unquote_string(arg1);
+                                opts_slice = &rest_args[1..];
+                            } else if !arg1.trim().starts_with('{') {
+                                // Non-literal flags or unknown 2nd arg -> conservatively reject
+                                return None;
+                            }
+                        }
+                        if opts_slice.iter().any(|a| has_unsafe_cv_option(a)) {
+                            return None;
+                        }
+                        // Reject multiline (`m`), extended (`x`), sticky (`y`), or unknown flags!
+                        if flags_str
+                            .bytes()
+                            .any(|fb| !matches!(fb, b'i' | b'u' | b's'))
+                        {
+                            return None;
+                        }
+                        let compiled_pat = if flags_str.is_empty() {
+                            unesc
+                        } else {
+                            format!("(?{flags_str}){unesc}")
+                        };
+                        let cs = charset::compile_anchored_regex_charset_for_lang(
+                            &compiled_pat,
+                            lang,
+                            true,
+                            true,
+                        )?;
+                        let is_finite_enum = charset::is_finite_literal_enum_regex_for_lang(
+                            &compiled_pat,
+                            lang,
+                            true,
+                            true,
+                        );
+                        Some(SchemaCharsetConstraint {
+                            charset: cs,
+                            is_finite_enum,
+                        })
+                    } else {
+                        None
+                    }
+                })
+            } else if t.starts_with("@IsIn(")
+                && let Some(inner) = dec_inner
+            {
+                let args = split_top_level_commas_simple(inner);
+                if args.len() > 1 && args[1..].iter().any(|a| has_unsafe_cv_option(a)) {
+                    None
+                } else {
+                    args.first()
+                        .and_then(|a0| parse_const_string_list_text(a0))
+                        .and_then(|lits| charset::charset_for_literal_allowlist(&lits))
+                        .map(|cs| SchemaCharsetConstraint {
+                            charset: cs,
+                            is_finite_enum: true,
+                        })
+                }
+            } else if let Some(inner) = dec_inner {
+                let args = split_top_level_commas_simple(inner);
+                if args.iter().any(|a| has_unsafe_cv_option(a)) {
+                    None
+                } else if t.starts_with("@IsInt(") {
+                    Some(SchemaCharsetConstraint {
+                        charset: MapleCharSet128::digits()
+                            .union(MapleCharSet128::from_bytes(b"+-")),
+                        is_finite_enum: true,
+                    })
+                } else if t.starts_with("@IsUUID(") {
+                    Some(SchemaCharsetConstraint {
+                        charset: MapleCharSet128::hex().with_byte(b'-'),
+                        is_finite_enum: false,
+                    })
+                } else if t.starts_with("@IsAlphanumeric(") {
+                    Some(SchemaCharsetConstraint {
+                        charset: MapleCharSet128::alnum(),
+                        is_finite_enum: false,
+                    })
+                } else if t.starts_with("@IsAlpha(") {
+                    Some(SchemaCharsetConstraint {
+                        charset: MapleCharSet128::alpha(),
+                        is_finite_enum: false,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(c) = parsed_dec {
+                pending = Some(match pending {
+                    Some(prev) => SchemaCharsetConstraint {
+                        charset: prev.charset.intersect(c.charset),
+                        is_finite_enum: prev.is_finite_enum || c.is_finite_enum,
+                    },
+                    None => c,
+                });
+            }
+            continue;
+        }
+        if let Some(c) = pending {
+            if !cur_class.is_empty() && !t.contains('{') && !t.contains('}') {
+                // `value!: string;` / `readonly value?: string;` / `value: string;`
+                let before_colon = t.split([':', '=']).next().unwrap_or(t).trim();
+                let ident = before_colon
+                    .trim_end_matches(['!', '?', ';'])
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or("");
+                if is_simple_ident(ident) {
+                    out.insert((cur_class.clone(), ident.to_ascii_lowercase()), c);
+                }
+            }
+            pending = None;
+        }
+    }
+}
+
+/// Compiles a PHP Laravel validation rule value (either a single pipe-delimited string like
+/// `'required|alpha_num'` / `'required|in:asc,desc'`, an array of rules like
+/// `['required', 'regex:' . '#^[a-zA-Z0-9 _.%~\\-]+$#']`, or a concatenated regex string)
+/// into an exact `SchemaCharsetConstraint`, strictly enforcing PHP PCRE trailing-`\n` soundness!
+fn compile_php_laravel_rule_expr(rule_text: &str) -> Option<SchemaCharsetConstraint> {
+    let t = rule_text.trim();
+    // Collect individual rule strings (handling `[...]` arrays and PHP `.` string concatenation).
+    let mut rule_strs: Vec<String> = Vec::new();
+    let items: Vec<&str> =
+        if let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            split_top_level_commas_simple(inner)
+        } else if let Some(inner) = t.strip_prefix("array(").and_then(|s| s.strip_suffix(')')) {
+            split_top_level_commas_simple(inner)
+        } else {
+            vec![t]
+        };
+
+    for item in items {
+        let joined = eval_php_static_string_concat(item)?;
+        if joined.starts_with("regex:") {
+            rule_strs.push(joined);
+        } else {
+            for part in joined.split('|') {
+                let p = part.trim();
+                if !p.is_empty() {
+                    rule_strs.push(p.to_string());
+                }
+            }
+        }
+    }
+
+    let mut acc: Option<SchemaCharsetConstraint> = None;
+    for rule in rule_strs {
+        let c_opt = if let Some(pcre) = rule.strip_prefix("regex:") {
+            let cs = charset::compile_anchored_regex_charset_for_lang(pcre, "php", true, true)?;
+            let is_finite_enum =
+                charset::is_finite_literal_enum_regex_for_lang(pcre, "php", true, true);
+            Some(SchemaCharsetConstraint {
+                charset: cs,
+                is_finite_enum,
+            })
+        } else if let Some(choices) = rule.strip_prefix("in:") {
+            let lits: Vec<String> = choices
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            charset::charset_for_literal_allowlist(&lits).map(|cs| SchemaCharsetConstraint {
+                charset: cs,
+                is_finite_enum: true,
+            })
+        } else {
+            match rule.to_ascii_lowercase().as_str() {
+                "alpha" => Some(SchemaCharsetConstraint {
+                    charset: MapleCharSet128::alpha(),
+                    is_finite_enum: false,
+                }),
+                "alpha_num" => Some(SchemaCharsetConstraint {
+                    charset: MapleCharSet128::alnum(),
+                    is_finite_enum: false,
+                }),
+                "alpha_dash" => Some(SchemaCharsetConstraint {
+                    charset: MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(b"_-")),
+                    is_finite_enum: false,
+                }),
+                "integer" | "int" => Some(SchemaCharsetConstraint {
+                    charset: MapleCharSet128::digits().union(MapleCharSet128::from_bytes(b"+-")),
+                    is_finite_enum: true,
+                }),
+                "digits" => Some(SchemaCharsetConstraint {
+                    charset: MapleCharSet128::digits(),
+                    is_finite_enum: true,
+                }),
+                "uuid" => Some(SchemaCharsetConstraint {
+                    charset: MapleCharSet128::hex().with_byte(b'-'),
+                    is_finite_enum: false,
+                }),
+                _ => None,
+            }
+        };
+        if let Some(c) = c_opt {
+            acc = Some(match acc {
+                Some(prev) => SchemaCharsetConstraint {
+                    charset: prev.charset.intersect(c.charset),
+                    is_finite_enum: prev.is_finite_enum || c.is_finite_enum,
+                },
+                None => c,
+            });
+        }
+    }
+    acc
+}
+
+/// Evaluates a static PHP string concatenation (`'regex:' . '#^[a-z]+$#'`) into a single unescaped
+/// string, returning `None` if any segment is non-literal.
+fn eval_php_static_string_concat(expr: &str) -> Option<String> {
+    let b = expr.as_bytes();
+    let mut i = 0usize;
+    let mut out = String::new();
+    let mut saw_any = false;
+    while i < b.len() {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'.') {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        if !matches!(b[i], b'\'' | b'"') {
+            return None;
+        }
+        let q = b[i];
+        let start = i;
+        i += 1;
+        while i < b.len() {
+            if b[i] == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if b[i] == q {
+                break;
+            }
+            i += 1;
+        }
+        if i >= b.len() {
+            return None;
+        }
+        let raw_lit = &expr[start..=i];
+        out.push_str(&unquote_regex_literal_for_lang("php", raw_lit));
+        saw_any = true;
+        i += 1;
+    }
+    saw_any.then_some(out)
+}
+
+/// Splits top-level comma-separated items respecting quotes and nested `(...)`/`[...]`/`{...}`.
+fn split_top_level_commas_simple(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let b = s.as_bytes();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut quote: u8 = 0;
+    let mut i = 0usize;
+    while i < b.len() {
+        let ch = b[i];
+        if quote != 0 {
+            if ch == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if ch == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            b'"' | b'\'' | b'`' => quote = ch,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                let p = s[start..i].trim();
+                if !p.is_empty() {
+                    parts.push(p);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+/// Parses PHP associative array entries `['k1' => expr1, 'k2' => expr2]` into `(key_lower, val_expr)`.
+fn parse_php_assoc_array_text(text: &str) -> Option<Vec<(String, String)>> {
+    let t = text.trim();
+    let inner = t
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .or_else(|| t.strip_prefix("array(").and_then(|s| s.strip_suffix(')')))?;
+    let mut out = Vec::new();
+    for part in split_top_level_commas_simple(inner) {
+        // Find top-level `=>`
+        let pb = part.as_bytes();
+        let mut q: u8 = 0;
+        let mut depth = 0usize;
+        let mut arrow = None;
+        let mut k = 0usize;
+        while k + 1 < pb.len() {
+            if q != 0 {
+                if pb[k] == b'\\' && k + 1 < pb.len() {
+                    k += 2;
+                    continue;
+                }
+                if pb[k] == q {
+                    q = 0;
+                }
+                k += 1;
+                continue;
+            }
+            match pb[k] {
+                b'"' | b'\'' => q = pb[k],
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                b'=' if depth == 0 && pb[k + 1] == b'>' => {
+                    arrow = Some(k);
+                    break;
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        if let Some(apos) = arrow {
+            let k_raw = part[..apos].trim();
+            let v_raw = part[apos + 2..].trim();
+            if is_quoted_string_literal_text(k_raw) {
+                out.push((
+                    unquote_string(k_raw).to_ascii_lowercase(),
+                    v_raw.to_string(),
+                ));
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Compiles Symfony Validator constraints (`[new Assert\Regex(pattern: '#...#')]`,
+/// `new Assert\Regex(['pattern' => '#...#'])`, `new Assert\Choice(['a', 'b'])`,
+/// `new Assert\Type('integer')`, `new Assert\Uuid()`) into an exact `SchemaCharsetConstraint`,
+/// strictly enforcing PHP PCRE trailing-`\n` soundness and rejecting `match: false`!
+fn compile_php_symfony_assert_constraints(arg_text: &str) -> Option<SchemaCharsetConstraint> {
+    let t = arg_text.trim();
+    let items: Vec<&str> =
+        if let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            split_top_level_commas_simple(inner)
+        } else {
+            vec![t]
+        };
+    let mut acc: Option<SchemaCharsetConstraint> = None;
+    for item in items {
+        let it = item.trim();
+        let c_opt = if let Some(pos) = it.find("Regex(") {
+            let after = &it[pos + "Regex(".len()..];
+            let inner = after.strip_suffix(')').unwrap_or(after).trim();
+            // Reject inverted regex constraints (`match: false` or `'match' => false`).
+            let compact_low = inner
+                .to_ascii_lowercase()
+                .replace([' ', '\t', '\n', '\r'], "");
+            if compact_low.contains("match:false")
+                || compact_low.contains("'match'=>false")
+                || compact_low.contains("\"match\"=>false")
+            {
+                None
+            } else {
+                let pat_opt = if let Some(entries) = parse_php_assoc_array_text(inner) {
+                    entries
+                        .into_iter()
+                        .find(|(k, _)| k == "pattern")
+                        .and_then(|(_, v)| eval_php_static_string_concat(&v))
+                } else if let Some(ppos) = inner.find("pattern:") {
+                    let rest = inner[ppos + "pattern:".len()..].trim();
+                    let first = split_top_level_commas_simple(rest)
+                        .into_iter()
+                        .next()
+                        .unwrap_or(rest);
+                    eval_php_static_string_concat(first)
+                } else {
+                    let first = split_top_level_commas_simple(inner)
+                        .into_iter()
+                        .next()
+                        .unwrap_or(inner);
+                    eval_php_static_string_concat(first)
+                };
+                pat_opt.and_then(|pat| {
+                    let cs =
+                        charset::compile_anchored_regex_charset_for_lang(&pat, "php", true, true)?;
+                    let is_finite_enum =
+                        charset::is_finite_literal_enum_regex_for_lang(&pat, "php", true, true);
+                    Some(SchemaCharsetConstraint {
+                        charset: cs,
+                        is_finite_enum,
+                    })
+                })
+            }
+        } else if let Some(pos) = it.find("Choice(") {
+            let after = &it[pos + "Choice(".len()..];
+            let inner = after.strip_suffix(')').unwrap_or(after).trim();
+            let list_src = if let Some(entries) = parse_php_assoc_array_text(inner) {
+                entries
+                    .into_iter()
+                    .find(|(k, _)| k == "choices")
+                    .map(|(_, v)| v)
+            } else if let Some(cpos) = inner.find("choices:") {
+                Some(inner[cpos + "choices:".len()..].trim().to_string())
+            } else {
+                Some(inner.to_string())
+            };
+            list_src
+                .and_then(|s| parse_const_string_list_text(&s))
+                .and_then(|lits| charset::charset_for_literal_allowlist(&lits))
+                .map(|cs| SchemaCharsetConstraint {
+                    charset: cs,
+                    is_finite_enum: true,
+                })
+        } else if let Some(pos) = it.find("Type(") {
+            let after = &it[pos + "Type(".len()..];
+            let inner = after.strip_suffix(')').unwrap_or(after).trim();
+            let ty_str = eval_php_static_string_concat(inner)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            match ty_str.as_str() {
+                "int" | "integer" | "digit" => Some(SchemaCharsetConstraint {
+                    charset: MapleCharSet128::digits().union(MapleCharSet128::from_bytes(b"+-")),
+                    is_finite_enum: true,
+                }),
+                "alnum" => Some(SchemaCharsetConstraint {
+                    charset: MapleCharSet128::alnum(),
+                    is_finite_enum: false,
+                }),
+                "alpha" => Some(SchemaCharsetConstraint {
+                    charset: MapleCharSet128::alpha(),
+                    is_finite_enum: false,
+                }),
+                _ => None,
+            }
+        } else if it.contains("Uuid(") {
+            Some(SchemaCharsetConstraint {
+                charset: MapleCharSet128::hex().with_byte(b'-'),
+                is_finite_enum: false,
+            })
+        } else {
+            None
+        };
+        if let Some(c) = c_opt {
+            acc = Some(match acc {
+                Some(prev) => SchemaCharsetConstraint {
+                    charset: prev.charset.intersect(c.charset),
+                    is_finite_enum: prev.is_finite_enum || c.is_finite_enum,
+                },
+                None => c,
+            });
+        }
+    }
+    acc
+}
+
+/// Compiles a Zod schema builder expression (`z.string().regex(/^...$/)`, `z.enum([...])`,
+/// `z.literal("...")`, `z.number()`, `z.coerce.number()`, `z.string().uuid()`,
+/// `z.object({ k: subSchema, ... })`) into `(Option<root_constraint>, HashMap<field_lower, constraint>)`.
+///
+/// SOUNDNESS:
+/// - Plain `z.string()` returns `(None, {})` (no character restriction).
+/// - Unanchored / wildcard / multiline `.regex(...)` returns `(None, {})`.
+/// - `z.union(...)` / `.or(...)` conservatively returns `(None, {})`.
+/// - In `z.object({ safe: ..., raw: z.string() })`, ONLY constrained fields are recorded;
+///   unvalidated sibling fields like `raw` remain absent and stay tainted!
+fn compile_zod_schema_expr(
+    text: &str,
+    lang: &str,
+) -> (
+    Option<SchemaCharsetConstraint>,
+    HashMap<String, SchemaCharsetConstraint>,
+) {
+    let t = text.trim();
+    if !(t.starts_with("z.") || t.starts_with("zod.")) {
+        return (None, HashMap::new());
+    }
+    // Conservatively reject union combinators (`.or(`, `z.union(`, `z.discriminatedUnion(`)
+    // and fallback/transforming/piping combinators (`.catch(`, `.transform(`, `.preprocess(`, `.pipe(`)
+    // that can return unvalidated fallbacks or decoded/transformed arbitrary strings!
+    if t.contains(".or(")
+        || t.contains("z.union(")
+        || t.contains("zod.union(")
+        || t.contains(".catch(")
+        || t.contains(".transform(")
+        || t.contains(".preprocess(")
+        || t.contains(".pipe(")
+    {
+        return (None, HashMap::new());
+    }
+    // 1. `z.object({ k: subSchema, ... })`
+    if let Some(obj_pos) = t.find(".object(")
+        && let Some(close_p) = find_matching_paren_java(t, obj_pos + ".object".len())
+    {
+        let inner = t[obj_pos + ".object(".len()..close_p].trim();
+        if let Some(body) = inner.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            let mut fields = HashMap::new();
+            for entry in split_top_level_commas_simple(body) {
+                if let Some((k_raw, v_raw)) = entry.split_once(':') {
+                    let k = k_raw.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+                    if !k.is_empty() {
+                        let (sub_root, _) = compile_zod_schema_expr(v_raw.trim(), lang);
+                        if let Some(c) = sub_root {
+                            fields.insert(k, c);
+                        }
+                    }
+                }
+            }
+            return (None, fields);
+        }
+    }
+    // 2. `z.enum(["a", "b"])`
+    if let Some(pos) = t.find(".enum(")
+        && let Some(close_p) = find_matching_paren_java(t, pos + ".enum".len())
+    {
+        let inner = t[pos + ".enum(".len()..close_p].trim();
+        if let Some(lits) = parse_const_string_list_text(inner)
+            && let Some(cs) = charset::charset_for_literal_allowlist(&lits)
+        {
+            return (
+                Some(SchemaCharsetConstraint {
+                    charset: cs,
+                    is_finite_enum: true,
+                }),
+                HashMap::new(),
+            );
+        }
+    }
+    // 3. `z.literal("foo")`
+    if let Some(pos) = t.find(".literal(")
+        && let Some(close_p) = find_matching_paren_java(t, pos + ".literal".len())
+    {
+        let inner = t[pos + ".literal(".len()..close_p].trim();
+        if is_quoted_string_literal_text(inner) {
+            let unq = unquote_string(inner);
+            if !unq.is_empty() {
+                return (
+                    Some(SchemaCharsetConstraint {
+                        charset: MapleCharSet128::from_bytes(unq.as_bytes()),
+                        is_finite_enum: true,
+                    }),
+                    HashMap::new(),
+                );
+            }
+        }
+    }
+    // 4. `z.number()` / `z.coerce.number()` / `z.bigint()` / `z.boolean()`
+    if t.contains(".number(") || t.contains(".bigint(") {
+        return (
+            Some(SchemaCharsetConstraint {
+                charset: MapleCharSet128::digits().union(MapleCharSet128::from_bytes(b"+-.eE")),
+                is_finite_enum: true,
+            }),
+            HashMap::new(),
+        );
+    }
+    if t.contains(".boolean(") {
+        return (
+            Some(SchemaCharsetConstraint {
+                charset: MapleCharSet128::from_bytes(b"truefals"),
+                is_finite_enum: true,
+            }),
+            HashMap::new(),
+        );
+    }
+    // 5. `z.string().regex(/^...$/)` / `z.string().uuid()`
+    if t.contains(".string(") {
+        if let Some(rpos) = t.find(".regex(")
+            && let Some(close_p) = find_matching_paren_java(t, rpos + ".regex".len())
+        {
+            let inner = t[rpos + ".regex(".len()..close_p].trim();
+            let first = split_top_level_commas_simple(inner)
+                .into_iter()
+                .next()
+                .unwrap_or(inner);
+            if first.starts_with('/')
+                && let Some(cs) =
+                    charset::compile_anchored_regex_charset_for_lang(first, lang, true, true)
+            {
+                let is_finite_enum =
+                    charset::is_finite_literal_enum_regex_for_lang(first, lang, true, true);
+                return (
+                    Some(SchemaCharsetConstraint {
+                        charset: cs,
+                        is_finite_enum,
+                    }),
+                    HashMap::new(),
+                );
+            }
+        }
+        if t.contains(".uuid(") {
+            return (
+                Some(SchemaCharsetConstraint {
+                    charset: MapleCharSet128::hex().with_byte(b'-'),
+                    is_finite_enum: false,
+                }),
+                HashMap::new(),
+            );
+        }
+    }
+    (None, HashMap::new())
+}
+
+/// Parses Pydantic `create_model('Name', field=(str, Field(pattern=...)), ...)` into a per-field
+/// `SchemaCharsetConstraint` map. Unconstrained sibling fields are omitted and remain tainted!
+fn parse_pydantic_create_model_fields(text: &str) -> HashMap<String, SchemaCharsetConstraint> {
+    let mut fields = HashMap::new();
+    let Some(pos) = text.find("create_model(") else {
+        return fields;
+    };
+    let Some(close_p) = find_matching_paren_java(text, pos + "create_model".len()) else {
+        return fields;
+    };
+    let inner = &text[pos + "create_model(".len()..close_p];
+    for arg in split_top_level_commas_simple(inner) {
+        if let Some((k_raw, v_raw)) = arg.split_once('=') {
+            let k = k_raw.trim();
+            if is_simple_ident(k)
+                && !matches!(
+                    k,
+                    "__base__" | "__config__" | "__module__" | "__validators__"
+                )
+                && let Some(c) = compile_py_schema_field_expr(v_raw.trim())
+            {
+                fields.insert(k.to_ascii_lowercase(), c);
+            }
+        }
+    }
+    fields
+}
+
+/// Parses Pydantic `TypeAdapter(Annotated[str, StringConstraints(pattern=...)])` /
+/// `TypeAdapter(Literal[...])` / `TypeAdapter(int)` into a root `SchemaCharsetConstraint`.
+fn parse_pydantic_type_adapter_constraint(text: &str) -> Option<SchemaCharsetConstraint> {
+    let pos = text.find("TypeAdapter(")?;
+    let close_p = find_matching_paren_java(text, pos + "TypeAdapter".len())?;
+    let inner = text[pos + "TypeAdapter(".len()..close_p].trim();
+    if let Some(c) = compile_py_schema_field_expr(inner) {
+        return Some(c);
+    }
+    match inner {
+        "int" => Some(SchemaCharsetConstraint {
+            charset: MapleCharSet128::digits().union(MapleCharSet128::from_bytes(b"+-")),
+            is_finite_enum: true,
+        }),
+        "bool" => Some(SchemaCharsetConstraint {
+            charset: MapleCharSet128::from_bytes(b"01truefalsTRUEFALS"),
+            is_finite_enum: true,
+        }),
+        "UUID" | "uuid.UUID" => Some(SchemaCharsetConstraint {
+            charset: MapleCharSet128::hex().with_byte(b'-'),
+            is_finite_enum: false,
+        }),
+        _ => None,
+    }
+}
+
+/// Parses Marshmallow `Schema.from_dict({'value': fields.Str(validate=validate.Regexp(...))})` into
+/// a per-field `SchemaCharsetConstraint` map.
+fn parse_marshmallow_from_dict_fields(text: &str) -> HashMap<String, SchemaCharsetConstraint> {
+    let mut fields = HashMap::new();
+    let Some(pos) = text.find("from_dict(") else {
+        return fields;
+    };
+    let Some(close_p) = find_matching_paren_java(text, pos + "from_dict".len()) else {
+        return fields;
+    };
+    let inner = text[pos + "from_dict(".len()..close_p].trim();
+    let Some(body) = inner.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return fields;
+    };
+    for entry in split_top_level_commas_simple(body) {
+        if let Some((k_raw, v_raw)) = entry.split_once(':') {
+            let kt = k_raw.trim();
+            if is_quoted_string_literal_text(kt)
+                && let Some(c) = compile_py_schema_field_expr(v_raw.trim())
+            {
+                fields.insert(unquote_string(kt).to_ascii_lowercase(), c);
+            }
+        }
+    }
+    fields
+}
+
+/// Unwraps a keyword-argument CST node (`kw=expr`) to its RHS expression node `expr` when the
+/// keyword matches `kw` (or any keyword if `kw` is empty).
+fn unwrap_kwarg_val_node<'t, 'g>(node: NodeRef<'t, 'g>, expected_kw: &str) -> NodeRef<'t, 'g> {
+    let unwrapped = unwrap_transparent_expr(node);
+    let kids: Vec<_> = unwrapped
+        .children()
+        .filter(|c| !node_text(*c).trim().is_empty())
+        .collect();
+    if kids.len() >= 3 && node_text(kids[1]).trim() == "=" {
+        let lhs = node_text(kids[0]).trim();
+        if expected_kw.is_empty() || lhs == expected_kw {
+            return unwrap_transparent_expr(kids[2]);
+        }
+    }
+    unwrapped
+}
+
+/// Extracts `(key_lower, value_node)` pairs from an inline dict/object/PHP-array CST node
+/// (`{'value': str(data)}`, `['value' => (string)$data]`, `{ safe: raw }`).
+fn extract_inline_dict_node_entries<'t, 'g>(
+    node: NodeRef<'t, 'g>,
+) -> Vec<(String, NodeRef<'t, 'g>)> {
+    let dict_node = unwrap_transparent_expr(node);
+    let raw = node_text(dict_node).trim();
+    if !(raw.starts_with('{') || raw.starts_with('[') || raw.starts_with("array(")) {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    let mut stack = Vec::new();
+    push_children_rev(&mut stack, dict_node);
+    while let Some(cur) = stack.pop() {
+        let ck = cur.kind();
+        let ct = node_text(cur).trim();
+        if cur.byte_range() != dict_node.byte_range()
+            && ((ct.starts_with('{') && ct.ends_with('}'))
+                || (ct.starts_with('[') && ct.ends_with(']')))
+            && !matches!(
+                ck,
+                "pair"
+                    | "dict_entry"
+                    | "key_value"
+                    | "property_assignment"
+                    | "object_member"
+                    | "array_element_initializer"
+                    | "keyed_element"
+            )
+        {
+            continue;
+        }
+        if matches!(
+            ck,
+            "pair"
+                | "dict_entry"
+                | "key_value"
+                | "property_assignment"
+                | "object_member"
+                | "array_element_initializer"
+                | "keyed_element"
+        ) {
+            let kids: Vec<_> = cur
+                .children()
+                .filter(|c| !node_text(*c).trim().is_empty())
+                .collect();
+            if let Some(sep_pos) = kids
+                .iter()
+                .position(|k| matches!(node_text(*k).trim(), ":" | "=>"))
+                && sep_pos > 0
+                && sep_pos + 1 < kids.len()
+            {
+                let key_raw = node_text(kids[sep_pos - 1]).trim();
+                let key_clean = if is_quoted_string_literal_text(key_raw) {
+                    unquote_string(key_raw)
+                } else {
+                    key_raw.to_string()
+                };
+                if !key_clean.is_empty() {
+                    entries.push((
+                        key_clean.to_ascii_lowercase(),
+                        unwrap_transparent_expr(kids[sep_pos + 1]),
+                    ));
+                }
+                continue;
+            }
+        }
+        push_children_rev(&mut stack, cur);
+    }
+    entries
+}
+
+/// Emits `GuardSpec` entries for every deferred `PendingValidationBinding` recorded on `handle_var`,
+/// wiring `jakarta_field_guard_targets` and `var_pending_nested_fields` so path-sensitive field
+/// narrowing takes effect strictly on the validated branch (`on_true`).
+fn emit_pending_validation_guards(
+    fb: &mut FnBuilder<'_>,
+    handle_var: u16,
+    on_true: bool,
+    guards: &mut Vec<GuardSpec>,
+) -> bool {
+    let bindings = fb.var_pending_validation.get(&handle_var).cloned();
+    let has_nested = fb.var_pending_nested_fields.contains_key(&handle_var);
+    if bindings.as_ref().is_none_or(Vec::is_empty) && !has_nested {
+        return false;
+    }
+    if let Some(bindings) = bindings {
+        for b in bindings {
+            if let Some((obj_v, fname)) = b.field_target {
+                fb.jakarta_field_guard_targets
+                    .entry(b.target_var)
+                    .or_default()
+                    .push((obj_v, fname));
+            }
+            guards.push(GuardSpec {
+                var_id: b.target_var,
+                parent_var: fb.root_parent_var(b.target_var),
+                clear_mask: b.constraint.clear_mask(),
+                charset_mask: Some(b.constraint.charset),
+                clear_typestate: 0,
+                remerge_base_var: None,
+                bash_http_scheme_checked: false,
+                on_true,
+            });
+        }
+    }
+    if has_nested {
+        guards.push(GuardSpec {
+            var_id: handle_var,
+            parent_var: None,
+            clear_mask: 0,
+            charset_mask: None,
+            clear_typestate: 0,
+            remerge_base_var: None,
+            bash_http_scheme_checked: false,
+            on_true,
+        });
+    }
+    true
+}
+
+/// Resolves a violation-count expression (`count($violations)`, `$violations->count()`,
+/// `_violations.length`) to the underlying violations handle `var_id` if it has pending
+/// validation bindings in `fb.var_pending_validation`.
+fn resolve_violations_count_var(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>) -> Option<u16> {
+    let unwrapped = unwrap_transparent_expr(node);
+    let txt = node_text(unwrapped).trim();
+    if let Some(base) = txt.strip_suffix(".length") {
+        let bt = base.trim();
+        if is_simple_ident(bt) {
+            let norm = normalize_var_name(fb.language, bt);
+            if let Some(&v) = fb.var_ids.get(&norm)
+                && fb.var_pending_validation.contains_key(&v)
+            {
+                return Some(v);
+            }
+        }
+    }
+    if let Some(parts) = decompose_call(unwrapped) {
+        let (_, m) = split_callee(&parts.callee_raw);
+        let ml = m.to_ascii_lowercase();
+        if ml == "count" || ml == "len" {
+            let target_opt = if parts.args.len() == 1 {
+                resolve_guarded_target(fb, parts.args[0]).map(|(v, _, _)| v)
+            } else if let Some(rn) = parts.receiver_node {
+                resolve_guarded_target(fb, rn).map(|(v, _, _)| v)
+            } else {
+                None
+            };
+            if let Some(v) = target_opt
+                && fb.var_pending_validation.contains_key(&v)
+            {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts `GuardSpec`s from throwing declarative schema validator calls inside a `try` body:
+/// - Python Pydantic `BaseModel(...)`, `create_model(...)(...)`, `Model.model_validate(...)`,
+///   `TypeAdapter(...).validate_python(...)` (NEVER `model_construct` / `construct`!)
+/// - Python Marshmallow `Schema().load(...)`, `Schema.from_dict(...)().load(...)` (NEVER `.dump`!)
+/// - Python DRF `_ser.is_valid(raise_exception=True)`
+/// - PHP Laravel `$_valid->validate()` / `$_valid->validated()`
+/// - TS/JS Zod `schema.parse(raw)` / `z.string().regex(...).parse(raw)` (NEVER `.safeParse`!)
+fn extract_throwing_schema_guards_from_call(
+    fb: &mut FnBuilder<'_>,
+    call_node: NodeRef<'_, '_>,
+    parts: &CallParts<'_, '_>,
+    callee_lower: &str,
+    method: &str,
+    out: &mut Vec<GuardSpec>,
+) {
+    let mlower = method.to_ascii_lowercase();
+    // SOUNDNESS: NEVER narrow on `model_construct` / `construct` / `safeParse` / `dump`!
+    if matches!(
+        mlower.as_str(),
+        "model_construct" | "construct" | "safeparse" | "safeparseasync" | "dump" | "dumps"
+    ) {
+        return;
+    }
+
+    // 1. Python `create_model('_InputModel', value=(str, Field(pattern=...)))(value=str(data))`
+    if fb.language == "python"
+        && let Some(ce_node) = parts.callee_expr_node
+    {
+        let ce_txt = node_text(ce_node).trim();
+        if ce_txt.contains("create_model(") {
+            let fields = parse_pydantic_create_model_fields(ce_txt);
+            for &arg in &parts.args {
+                let at = node_text(arg).trim();
+                if let Some((kw, _)) = at.split_once('=')
+                    && let Some(&c) = fields.get(&kw.trim().to_ascii_lowercase())
+                {
+                    let val_node = unwrap_kwarg_val_node(arg, kw.trim());
+                    if let Some((v, pvar, _)) = resolve_guarded_target(fb, val_node) {
+                        out.push(GuardSpec {
+                            var_id: v,
+                            parent_var: pvar,
+                            clear_mask: c.clear_mask(),
+                            charset_mask: Some(c.charset),
+                            clear_typestate: 0,
+                            remerge_base_var: None,
+                            bash_http_scheme_checked: false,
+                            on_true: true,
+                        });
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    // 2. Python Pydantic `TypeAdapter(...).validate_python(x)` / `.validate_json(x)` / `.validate_strings(x)`
+    if fb.language == "python"
+        && matches!(
+            mlower.as_str(),
+            "validate_python" | "validate_json" | "validate_strings"
+        )
+        && let Some(&a0) = parts.args.first()
+        && let Some((v, pvar, _)) = resolve_guarded_target(fb, a0)
+    {
+        let constraint_opt = parts.receiver_node.and_then(|rn| {
+            let rtxt = node_text(rn).trim();
+            if rtxt.contains("TypeAdapter(") {
+                parse_pydantic_type_adapter_constraint(rtxt)
+            } else if is_simple_ident(rtxt) {
+                let norm = normalize_var_name(fb.language, rtxt);
+                fb.var_ids
+                    .get(&norm)
+                    .and_then(|rv| fb.var_schema_defs.get(rv))
+                    .and_then(|(root_c, _)| *root_c)
+            } else {
+                None
+            }
+        });
+        if let Some(c) = constraint_opt {
+            out.push(GuardSpec {
+                var_id: v,
+                parent_var: pvar,
+                clear_mask: c.clear_mask(),
+                charset_mask: Some(c.charset),
+                clear_typestate: 0,
+                remerge_base_var: None,
+                bash_http_scheme_checked: false,
+                on_true: true,
+            });
+            return;
+        }
+    }
+
+    // 3. Python Marshmallow `Schema.from_dict({...})().load({'value': str(data)})` & `MySchema().load(...)`
+    if fb.language == "python"
+        && mlower == "load"
+        && let Some(&a0) = parts.args.first()
+        && let Some(rn) = parts.receiver_node
+    {
+        let rtxt = node_text(rn).trim();
+        let fields_opt: Option<HashMap<String, SchemaCharsetConstraint>> =
+            if rtxt.contains("from_dict(") {
+                Some(parse_marshmallow_from_dict_fields(rtxt))
+            } else if let Some(cname) = rtxt.strip_suffix("()").map(str::trim)
+                && is_simple_ident(cname)
+            {
+                let mut f = HashMap::new();
+                for ((cls, fname), &(kind, c)) in &fb.file_ctx.py_schema_class_fields {
+                    if cls == cname && kind == PySchemaKind::Marshmallow {
+                        f.insert(fname.clone(), c);
+                    }
+                }
+                (!f.is_empty()).then_some(f)
+            } else if is_simple_ident(rtxt) {
+                let norm = normalize_var_name(fb.language, rtxt);
+                fb.var_ids.get(&norm).and_then(|rv| {
+                    fb.var_schema_defs
+                        .get(rv)
+                        .map(|(_, f)| f.clone())
+                        .or_else(|| {
+                            fb.var_resolved_type
+                                .get(rv)
+                                .or_else(|| fb.var_types.get(&norm))
+                                .map(|cls_name| {
+                                    let mut f = HashMap::new();
+                                    for ((cls, fname), &(kind, c)) in
+                                        &fb.file_ctx.py_schema_class_fields
+                                    {
+                                        if cls == cls_name && kind == PySchemaKind::Marshmallow {
+                                            f.insert(fname.clone(), c);
+                                        }
+                                    }
+                                    f
+                                })
+                        })
+                })
+            } else {
+                None
+            };
+        if let Some(fields) = fields_opt
+            && !fields.is_empty()
+        {
+            for (fk, vnode) in extract_inline_dict_node_entries(a0) {
+                if let Some(&c) = fields.get(&fk)
+                    && let Some((v, pvar, _)) = resolve_guarded_target(fb, vnode)
+                {
+                    out.push(GuardSpec {
+                        var_id: v,
+                        parent_var: pvar,
+                        clear_mask: c.clear_mask(),
+                        charset_mask: Some(c.charset),
+                        clear_typestate: 0,
+                        remerge_base_var: None,
+                        bash_http_scheme_checked: false,
+                        on_true: true,
+                    });
+                }
+            }
+            if let Some((dv, _, _)) = resolve_guarded_target(fb, a0)
+                && let Some(entries) = fb.var_dict_entries.get(&dv).cloned()
+            {
+                for (fk, fv) in entries {
+                    if let Some(&c) = fields.get(&fk.to_ascii_lowercase()) {
+                        out.push(GuardSpec {
+                            var_id: fv,
+                            parent_var: fb.root_parent_var(fv),
+                            clear_mask: c.clear_mask(),
+                            charset_mask: Some(c.charset),
+                            clear_typestate: 0,
+                            remerge_base_var: None,
+                            bash_http_scheme_checked: false,
+                            on_true: true,
+                        });
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    // 4. Python Pydantic `Model(field=str(data))` / `Model.model_validate({'field': str(data)})`
+    if fb.language == "python" {
+        let is_model_validate = matches!(mlower.as_str(), "model_validate" | "parse_obj");
+        let model_name_opt: Option<String> = if is_model_validate {
+            parts
+                .receiver_node
+                .map(|rn| node_text(rn).trim().to_string())
+                .filter(|s| is_simple_ident(s))
+        } else if is_simple_ident(method) {
+            Some(method.to_string())
+        } else {
+            None
+        };
+        if let Some(mname) = model_name_opt {
+            // Look up strictly per-model fields from `py_schema_class_fields` (Pydantic ONLY!)
+            // or variable-stored `create_model` in `var_schema_defs`.
+            let mut fields: HashMap<String, SchemaCharsetConstraint> = HashMap::new();
+            for ((cls, fname), &(kind, c)) in &fb.file_ctx.py_schema_class_fields {
+                if cls == &mname && kind == PySchemaKind::Pydantic {
+                    fields.insert(fname.clone(), c);
+                }
+            }
+            if fields.is_empty()
+                && let Some(&mv) = fb.var_ids.get(&normalize_var_name(fb.language, &mname))
+                && let Some((_, sf)) = fb.var_schema_defs.get(&mv)
+            {
+                fields = sf.clone();
+            }
+            if !fields.is_empty() {
+                if is_model_validate {
+                    if let Some(&a0) = parts.args.first() {
+                        for (fk, vnode) in extract_inline_dict_node_entries(a0) {
+                            if let Some(&c) = fields.get(&fk)
+                                && let Some((v, pvar, _)) = resolve_guarded_target(fb, vnode)
+                            {
+                                out.push(GuardSpec {
+                                    var_id: v,
+                                    parent_var: pvar,
+                                    clear_mask: c.clear_mask(),
+                                    charset_mask: Some(c.charset),
+                                    clear_typestate: 0,
+                                    remerge_base_var: None,
+                                    bash_http_scheme_checked: false,
+                                    on_true: true,
+                                });
+                            }
+                        }
+                        if let Some((dv, _, _)) = resolve_guarded_target(fb, a0)
+                            && let Some(entries) = fb.var_dict_entries.get(&dv).cloned()
+                        {
+                            for (fk, fv) in entries {
+                                if let Some(&c) = fields.get(&fk.to_ascii_lowercase()) {
+                                    out.push(GuardSpec {
+                                        var_id: fv,
+                                        parent_var: fb.root_parent_var(fv),
+                                        clear_mask: c.clear_mask(),
+                                        charset_mask: Some(c.charset),
+                                        clear_typestate: 0,
+                                        remerge_base_var: None,
+                                        bash_http_scheme_checked: false,
+                                        on_true: true,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for &arg in &parts.args {
+                        let at = node_text(arg).trim();
+                        if let Some((kw, _)) = at.split_once('=')
+                            && let Some(&c) = fields.get(&kw.trim().to_ascii_lowercase())
+                        {
+                            let val_node = unwrap_kwarg_val_node(arg, kw.trim());
+                            if let Some((v, pvar, _)) = resolve_guarded_target(fb, val_node) {
+                                out.push(GuardSpec {
+                                    var_id: v,
+                                    parent_var: pvar,
+                                    clear_mask: c.clear_mask(),
+                                    charset_mask: Some(c.charset),
+                                    clear_typestate: 0,
+                                    remerge_base_var: None,
+                                    bash_http_scheme_checked: false,
+                                    on_true: true,
+                                });
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    // 5. Python DRF `_ser.is_valid(raise_exception=True)` & PHP Laravel `$_valid->validate()`
+    if ((fb.language == "python"
+        && mlower == "is_valid"
+        && parts.args.iter().any(|a| {
+            node_text(*a)
+                .replace([' ', '\t', '\n', '\r'], "")
+                .contains("raise_exception=True")
+        }))
+        || (matches!(fb.language, "php" | "php_only")
+            && matches!(mlower.as_str(), "validate" | "validated")))
+        && let Some(rn) = parts.receiver_node
+        && let Some((hv, _, _)) = resolve_guarded_target(fb, rn)
+    {
+        emit_pending_validation_guards(fb, hv, true, out);
+        return;
+    }
+
+    // 6. TS/JS Zod `schema.parse(raw)` / `z.string().regex(...).parse(raw)` (throwing!)
+    if matches!(fb.language, "typescript" | "javascript")
+        && matches!(mlower.as_str(), "parse" | "parseasync")
+        && let Some(&a0) = parts.args.first()
+        && let Some(rn) = parts.receiver_node
+    {
+        let rtxt = node_text(rn).trim();
+        let (root_c, field_map) = if rtxt.starts_with("z.") || rtxt.starts_with("zod.") {
+            compile_zod_schema_expr(rtxt, fb.language)
+        } else if is_simple_ident(rtxt) {
+            let norm = normalize_var_name(fb.language, rtxt);
+            fb.var_ids
+                .get(&norm)
+                .and_then(|rv| fb.var_schema_defs.get(rv).cloned())
+                .unwrap_or_default()
+        } else {
+            (None, HashMap::new())
+        };
+        if let Some(c) = root_c
+            && let Some((v, pvar, _)) = resolve_guarded_target(fb, a0)
+        {
+            out.push(GuardSpec {
+                var_id: v,
+                parent_var: pvar,
+                clear_mask: c.clear_mask(),
+                charset_mask: Some(c.charset),
+                clear_typestate: 0,
+                remerge_base_var: None,
+                bash_http_scheme_checked: false,
+                on_true: true,
+            });
+            return;
+        }
+        if !field_map.is_empty() {
+            for (fk, vnode) in extract_inline_dict_node_entries(a0) {
+                if let Some(&c) = field_map.get(&fk)
+                    && let Some((v, pvar, _)) = resolve_guarded_target(fb, vnode)
+                {
+                    out.push(GuardSpec {
+                        var_id: v,
+                        parent_var: pvar,
+                        clear_mask: c.clear_mask(),
+                        charset_mask: Some(c.charset),
+                        clear_typestate: 0,
+                        remerge_base_var: None,
+                        bash_http_scheme_checked: false,
+                        on_true: true,
+                    });
+                }
+            }
+            if let Some((dv, _, _)) = resolve_guarded_target(fb, a0)
+                && let Some(entries) = fb.var_dict_entries.get(&dv).cloned()
+            {
+                for (fk, fv) in entries {
+                    if let Some(&c) = field_map.get(&fk.to_ascii_lowercase()) {
+                        out.push(GuardSpec {
+                            var_id: fv,
+                            parent_var: fb.root_parent_var(fv),
+                            clear_mask: c.clear_mask(),
+                            charset_mask: Some(c.charset),
+                            clear_typestate: 0,
+                            remerge_base_var: None,
+                            bash_http_scheme_checked: false,
+                            on_true: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let _ = (call_node, callee_lower);
+}
+
+/// Lowers declarative schema validation framework calls (Pydantic, DRF, Marshmallow, `jsonschema`,
+/// Laravel Validator, Symfony Validator, TS `class-validator`, Zod) and provably auto-escaped
+/// template/markdown calls (Python Jinja2 `Environment(autoescape=True)`, PHP `Parsedown::setSafeMode(true)`).
+#[allow(clippy::too_many_arguments)]
+fn try_lower_declarative_schema_or_safe_template_call(
+    fb: &mut FnBuilder<'_>,
+    node: NodeRef<'_, '_>,
+    callee_raw: &str,
+    callee_lower: &str,
+    method_name: &str,
+    method_lower: &str,
+    recv_str: Option<&str>,
+    receiver_node: Option<NodeRef<'_, '_>>,
+    recv_expr_var: Option<u16>,
+    resolved_recv_var: Option<u16>,
+    arg_nodes: &[NodeRef<'_, '_>],
+    arg_vars: &[u16],
+    arg_texts: &[String],
+    arg_const_strs: &[Option<String>],
+    span: (u32, u32),
+) -> Option<u16> {
+    // -------------------------------------------------------------------------
+    // A. Python Jinja2 `Environment(autoescape=True).from_string(SAFE_TPL).render(...)`
+    // -------------------------------------------------------------------------
+    if fb.language == "python" {
+        if method_name == "Environment"
+            && arg_texts
+                .iter()
+                .any(|a| a.replace([' ', '\t', '\n', '\r'], "") == "autoescape=True")
+        {
+            let dst = fb.emit_unknown_clean(span);
+            fb.py_autoescaped_jinja_envs.insert(dst);
+            return Some(dst);
+        }
+        if method_lower == "from_string"
+            && let Some(rv) = resolved_recv_var
+            && fb.py_autoescaped_jinja_envs.contains(&rv)
+            && let Some(Some(tpl_src)) = arg_const_strs.first()
+            && is_jinja_html_template_safe("inline.html", tpl_src)
+        {
+            let dst = fb.emit_unknown_clean(span);
+            fb.py_autoescaped_jinja_tpls.insert(dst);
+            return Some(dst);
+        }
+        if method_lower == "render"
+            && let Some(rv) = resolved_recv_var
+            && fb.py_autoescaped_jinja_tpls.contains(&rv)
+        {
+            let mut acc_opt: Option<u16> = None;
+            for &av in arg_vars {
+                acc_opt = Some(match acc_opt {
+                    None => av,
+                    Some(prev) => {
+                        let tmp = fb.alloc_tmp();
+                        fb.emit(
+                            MapleInst {
+                                op: OP_MERGE,
+                                aux: 0,
+                                dst: tmp,
+                                src1: prev,
+                                src2: av,
+                                imm: 0,
+                            },
+                            span,
+                        );
+                        fb.emit_merge_metadata(tmp, prev, av);
+                        tmp
+                    }
+                });
+            }
+            let input_v = acc_opt.unwrap_or_else(|| fb.emit_unknown_clean(span));
+            let san = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_SANITIZE,
+                    aux: 0,
+                    dst: san,
+                    src1: input_v,
+                    src2: 0,
+                    imm: HAZ_XSS,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(san, input_v);
+            let prev = fb.var_sanitize_mask.get(&input_v).copied().unwrap_or(0);
+            fb.var_sanitize_mask.insert(san, prev | HAZ_XSS);
+            let mask_idx = fb.intern_charset_mask(MapleCharSet128::after_html_escape());
+            fb.emit(
+                MapleInst {
+                    op: OP_CHARSET_INTERSECT,
+                    aux: 0,
+                    dst: san,
+                    src1: san,
+                    src2: 0,
+                    imm: mask_idx,
+                },
+                span,
+            );
+            return Some(san);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // B. PHP `Parsedown::instance()->setSafeMode(true)->text($data)`
+    // -------------------------------------------------------------------------
+    if matches!(fb.language, "php" | "php_only") {
+        if method_lower == "setsafemode"
+            && let Some(a0) = arg_texts.first()
+        {
+            let is_true = a0.trim().eq_ignore_ascii_case("true");
+            let is_parsedown = recv_str
+                .is_some_and(|r| r.to_ascii_lowercase().contains("parsedown"))
+                || resolved_recv_var.is_some_and(|rv| {
+                    fb.var_resolved_type
+                        .get(&rv)
+                        .is_some_and(|t| t.to_ascii_lowercase().contains("parsedown"))
+                });
+            if is_parsedown {
+                let dst = resolved_recv_var.unwrap_or_else(|| fb.emit_unknown_clean(span));
+                if is_true {
+                    fb.php_safe_parsedown_vars.insert(dst);
+                } else {
+                    fb.php_safe_parsedown_vars.remove(&dst);
+                }
+                return Some(dst);
+            }
+        }
+        if method_lower == "text"
+            && arg_vars.len() == 1
+            && let Some(rv) = resolved_recv_var
+            && fb.php_safe_parsedown_vars.contains(&rv)
+        {
+            let input_v = arg_vars[0];
+            let san = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_SANITIZE,
+                    aux: 0,
+                    dst: san,
+                    src1: input_v,
+                    src2: 0,
+                    imm: HAZ_XSS,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(san, input_v);
+            let prev = fb.var_sanitize_mask.get(&input_v).copied().unwrap_or(0);
+            fb.var_sanitize_mask.insert(san, prev | HAZ_XSS);
+            let mask_idx = fb.intern_charset_mask(MapleCharSet128::after_html_escape());
+            fb.emit(
+                MapleInst {
+                    op: OP_CHARSET_INTERSECT,
+                    aux: 0,
+                    dst: san,
+                    src1: san,
+                    src2: 0,
+                    imm: mask_idx,
+                },
+                span,
+            );
+            return Some(san);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // C. Python Declarative Schemas (Pydantic, DRF, Marshmallow, `jsonschema`)
+    // -------------------------------------------------------------------------
+    if fb.language == "python" {
+        // SOUNDNESS: `model_construct(...)` / `construct(...)` explicitly SKIP Pydantic validation!
+        // Propagate ALL keyword/positional argument taint into `dst` (via `OP_STORE_KEY` + `OP_MERGE`)
+        // with ZERO `OP_GUARD_SANITIZE` and ZERO `validated_field_charsets` so `m.field` ALWAYS FIRES!
+        if matches!(method_lower, "model_construct" | "construct") && !arg_vars.is_empty() {
+            let dst = fb.alloc_tmp();
+            for (idx, &anode) in arg_nodes.iter().enumerate() {
+                let at = node_text(anode).trim();
+                let av = arg_vars[idx];
+                if let Some((kw, _)) = at.split_once('=') {
+                    let k_exact = kw.trim();
+                    fb.emit(
+                        MapleInst {
+                            op: OP_STORE_KEY,
+                            aux: 1,
+                            dst,
+                            src1: 0,
+                            src2: av,
+                            imm: fnv1a_56(k_exact.as_bytes()),
+                        },
+                        span,
+                    );
+                    fb.var_dict_entries
+                        .entry(dst)
+                        .or_default()
+                        .push((k_exact.to_string(), av));
+                }
+                fb.emit(
+                    MapleInst {
+                        op: OP_MERGE,
+                        aux: 0,
+                        dst,
+                        src1: dst,
+                        src2: av,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_merge_metadata(dst, dst, av);
+            }
+            return Some(dst);
+        }
+        if matches!(method_lower, "dump" | "dumps") {
+            return None;
+        }
+        // 1. Schema builders: `create_model(...)`, `TypeAdapter(...)`, `Schema.from_dict(...)`
+        if method_name == "create_model" {
+            let fields = parse_pydantic_create_model_fields(node_text(node));
+            let dst = fb.emit_unknown_clean(span);
+            if !fields.is_empty() {
+                fb.var_schema_defs.insert(dst, (None, fields));
+            }
+            return Some(dst);
+        }
+        if method_name == "TypeAdapter" {
+            let dst = fb.emit_unknown_clean(span);
+            if let Some(c) = parse_pydantic_type_adapter_constraint(node_text(node)) {
+                fb.var_schema_defs.insert(dst, (Some(c), HashMap::new()));
+            }
+            return Some(dst);
+        }
+        if method_lower == "from_dict" && recv_str.is_some_and(|r| r.contains("Schema")) {
+            let fields = parse_marshmallow_from_dict_fields(node_text(node));
+            let dst = fb.emit_unknown_clean(span);
+            if !fields.is_empty() {
+                fb.var_schema_defs.insert(dst, (None, fields));
+            }
+            return Some(dst);
+        }
+        // 2. `TypeAdapter(...).validate_python(x)` / `.validate_json(x)` / `.validate_strings(x)`
+        if matches!(
+            method_lower,
+            "validate_python" | "validate_json" | "validate_strings"
+        ) && let Some(&av) = arg_vars.first()
+            && let Some(rv) = resolved_recv_var
+            && let Some(c) = fb.var_schema_defs.get(&rv).and_then(|(rc, _)| *rc)
+        {
+            let dst = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst,
+                    src1: av,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(dst, av);
+            // Narrow ONLY the returned `dst` directly (zero ancestor/copy-alias back-propagation
+            // onto `av`), so short-circuit `flag and adapter.validate_python(raw)` never clears `raw`!
+            let clear_m = c.clear_mask();
+            if clear_m != 0 {
+                fb.emit(
+                    MapleInst {
+                        op: OP_GUARD_SANITIZE,
+                        aux: 0,
+                        dst,
+                        src1: dst,
+                        src2: 0,
+                        imm: clear_m,
+                    },
+                    span,
+                );
+            }
+            let mask_idx = fb.intern_charset_mask(c.charset);
+            fb.emit(
+                MapleInst {
+                    op: OP_CHARSET_INTERSECT,
+                    aux: 0,
+                    dst,
+                    src1: dst,
+                    src2: 0,
+                    imm: mask_idx,
+                },
+                span,
+            );
+            if !fb.in_conditional_rhs
+                && let Some(&a0) = arg_nodes.first()
+                && let Some((tv, tpvar, _)) = resolve_guarded_target(fb, a0)
+            {
+                let g_in = GuardSpec {
+                    var_id: tv,
+                    parent_var: tpvar,
+                    clear_mask: c.clear_mask(),
+                    charset_mask: Some(c.charset),
+                    clear_typestate: 0,
+                    remerge_base_var: None,
+                    bash_http_scheme_checked: false,
+                    on_true: true,
+                };
+                emit_guard_spec(fb, &g_in, span);
+            }
+            return Some(dst);
+        }
+        // 3. Marshmallow `schema.load({'value': str(data)})`
+        if method_lower == "load"
+            && let Some(&av) = arg_vars.first()
+            && let Some(&a0) = arg_nodes.first()
+        {
+            let fields_opt: Option<HashMap<String, SchemaCharsetConstraint>> = resolved_recv_var
+                .and_then(|rv| fb.var_schema_defs.get(&rv).map(|(_, f)| f.clone()))
+                .or_else(|| {
+                    resolved_recv_var
+                        .and_then(|rv| fb.var_resolved_type.get(&rv).cloned())
+                        .or_else(|| recv_str.and_then(|r| fb.lookup_var_type(Some(r))))
+                        .map(|cls_name| {
+                            let mut f = HashMap::new();
+                            for ((cls, fname), &(kind, c)) in &fb.file_ctx.py_schema_class_fields {
+                                if cls == &cls_name && kind == PySchemaKind::Marshmallow {
+                                    f.insert(fname.clone(), c);
+                                }
+                            }
+                            f
+                        })
+                })
+                .filter(|f| !f.is_empty());
+            if let Some(fields) = fields_opt {
+                let dst = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_COPY,
+                        aux: 0,
+                        dst,
+                        src1: av,
+                        src2: 0,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_copy_metadata(dst, av);
+                for (fk, &c) in &fields {
+                    let fkey = (dst, fk.clone());
+                    fb.validated_field_charsets.insert(fkey.clone(), c.charset);
+                    if c.is_finite_enum {
+                        fb.validated_field_finite_enum.insert(fkey);
+                    }
+                }
+                if !fb.in_conditional_rhs {
+                    for (fk, vnode) in extract_inline_dict_node_entries(a0) {
+                        if let Some(&c) = fields.get(&fk)
+                            && let Some((tv, tpvar, _)) = resolve_guarded_target(fb, vnode)
+                        {
+                            let g = GuardSpec {
+                                var_id: tv,
+                                parent_var: tpvar,
+                                clear_mask: c.clear_mask(),
+                                charset_mask: Some(c.charset),
+                                clear_typestate: 0,
+                                remerge_base_var: None,
+                                bash_http_scheme_checked: false,
+                                on_true: true,
+                            };
+                            emit_guard_spec(fb, &g, span);
+                        }
+                    }
+                    if let Some(entries) = fb.var_dict_entries.get(&av).cloned() {
+                        for (fk, fv) in entries {
+                            if let Some(&c) = fields.get(&fk.to_ascii_lowercase()) {
+                                let g = GuardSpec {
+                                    var_id: fv,
+                                    parent_var: fb.root_parent_var(fv),
+                                    clear_mask: c.clear_mask(),
+                                    charset_mask: Some(c.charset),
+                                    clear_typestate: 0,
+                                    remerge_base_var: None,
+                                    bash_http_scheme_checked: false,
+                                    on_true: true,
+                                };
+                                emit_guard_spec(fb, &g, span);
+                            }
+                        }
+                    }
+                }
+                return Some(dst);
+            }
+        }
+        // 4. `jsonschema.validate(str(data), schema)` (both top-level and inside `try`)
+        if callee_lower == "jsonschema.validate" && arg_nodes.len() >= 2 {
+            let mut data_arg = arg_nodes[0];
+            let mut schema_arg = arg_nodes[1];
+            for &arg in arg_nodes {
+                let at = node_text(arg).trim();
+                if at.starts_with("instance=") {
+                    data_arg = arg;
+                } else if at.starts_with("schema=") {
+                    schema_arg = arg;
+                }
+            }
+            let st = node_text(schema_arg).trim();
+            let sbody = st.strip_prefix("schema=").unwrap_or(st).trim();
+            let (root_cs, field_cs) = if is_simple_ident(sbody) {
+                let norm = normalize_var_name(fb.language, sbody);
+                if let Some(&sv) = fb.var_ids.get(&norm) {
+                    (
+                        fb.var_json_schema_cs.get(&sv).copied(),
+                        fb.var_json_schema_fields
+                            .get(&sv)
+                            .cloned()
+                            .unwrap_or_default(),
+                    )
+                } else {
+                    (None, HashMap::new())
+                }
+            } else {
+                parse_inline_json_schema_node(schema_arg, fb.language)
+            };
+            let da_node = unwrap_kwarg_val_node(data_arg, "instance");
+            if !fb.in_conditional_rhs
+                && let Some((tv, tpvar, _)) = resolve_guarded_target(fb, da_node)
+            {
+                if let Some(c) = root_cs {
+                    let g = GuardSpec {
+                        var_id: tv,
+                        parent_var: tpvar,
+                        clear_mask: c.clear_mask(),
+                        charset_mask: Some(c.charset),
+                        clear_typestate: 0,
+                        remerge_base_var: None,
+                        bash_http_scheme_checked: false,
+                        on_true: true,
+                    };
+                    emit_guard_spec(fb, &g, span);
+                } else if !field_cs.is_empty()
+                    && let Some(entries) = fb.var_dict_entries.get(&tv).cloned()
+                {
+                    for (fk, fv) in entries {
+                        if let Some(&c) = field_cs.get(&fk) {
+                            let g = GuardSpec {
+                                var_id: fv,
+                                parent_var: fb.root_parent_var(fv),
+                                clear_mask: c.clear_mask(),
+                                charset_mask: Some(c.charset),
+                                clear_typestate: 0,
+                                remerge_base_var: None,
+                                bash_http_scheme_checked: false,
+                                on_true: true,
+                            };
+                            emit_guard_spec(fb, &g, span);
+                        }
+                    }
+                }
+            } else if !fb.in_conditional_rhs && !field_cs.is_empty() {
+                for (fk, vnode) in extract_inline_dict_node_entries(da_node) {
+                    if let Some(&c) = field_cs.get(&fk)
+                        && let Some((fv, fpvar, _)) = resolve_guarded_target(fb, vnode)
+                    {
+                        let g = GuardSpec {
+                            var_id: fv,
+                            parent_var: fpvar,
+                            clear_mask: c.clear_mask(),
+                            charset_mask: Some(c.charset),
+                            clear_typestate: 0,
+                            remerge_base_var: None,
+                            bash_http_scheme_checked: false,
+                            on_true: true,
+                        };
+                        emit_guard_spec(fb, &g, span);
+                    }
+                }
+            }
+            return Some(fb.emit_unknown_clean(span));
+        }
+        // 5. DRF `_ser.is_valid(raise_exception=True)` (throwing!)
+        if method_lower == "is_valid"
+            && !fb.in_conditional_rhs
+            && arg_texts.iter().any(|a| {
+                a.replace([' ', '\t', '\n', '\r'], "")
+                    .contains("raise_exception=True")
+            })
+            && let Some(rv) = resolved_recv_var
+        {
+            let mut gs = Vec::new();
+            if emit_pending_validation_guards(fb, rv, true, &mut gs) {
+                for g in &gs {
+                    emit_guard_spec(fb, g, span);
+                }
+                return Some(fb.emit_unknown_clean(span));
+            }
+        }
+        // 6. Python class instantiation: Pydantic `Model(...)` / `Model.model_validate(...)` (throwing!)
+        //    vs DRF `_InputSerializer(data=...)` (deferred!) vs Marshmallow `MySchema()` (deferred!).
+        let is_model_validate = matches!(method_lower, "model_validate" | "parse_obj");
+        let cls_lookup_name: Option<String> = if is_model_validate {
+            recv_str.filter(|r| is_simple_ident(r)).map(str::to_string)
+        } else if recv_str.is_none() && is_simple_ident(method_name) {
+            Some(method_name.to_string())
+        } else {
+            None
+        };
+        if let Some(cname) = cls_lookup_name {
+            let mut kind_found: Option<PySchemaKind> = None;
+            let mut cls_fields: HashMap<String, SchemaCharsetConstraint> = HashMap::new();
+            for ((cls, fname), &(kind, c)) in &fb.file_ctx.py_schema_class_fields {
+                if cls == &cname {
+                    kind_found = Some(kind);
+                    cls_fields.insert(fname.clone(), c);
+                }
+            }
+            if cls_fields.is_empty()
+                && !is_model_validate
+                && let Some(&mv) = fb.var_ids.get(&normalize_var_name(fb.language, &cname))
+                && let Some((_, sf)) = fb.var_schema_defs.get(&mv)
+                && !sf.is_empty()
+            {
+                kind_found = Some(PySchemaKind::Pydantic);
+                cls_fields = sf.clone();
+            }
+            match kind_found {
+                Some(PySchemaKind::Pydantic) if !cls_fields.is_empty() => {
+                    let dst = fb.alloc_tmp();
+                    fb.var_resolved_type.insert(dst, cname);
+                    if is_model_validate {
+                        if let Some(&av) = arg_vars.first()
+                            && let Some(&a0) = arg_nodes.first()
+                        {
+                            fb.emit(
+                                MapleInst {
+                                    op: OP_COPY,
+                                    aux: 0,
+                                    dst,
+                                    src1: av,
+                                    src2: 0,
+                                    imm: 0,
+                                },
+                                span,
+                            );
+                            fb.emit_copy_metadata(dst, av);
+                            for (fk, &c) in &cls_fields {
+                                let fkey = (dst, fk.clone());
+                                fb.validated_field_charsets.insert(fkey.clone(), c.charset);
+                                if c.is_finite_enum {
+                                    fb.validated_field_finite_enum.insert(fkey);
+                                }
+                            }
+                            if !fb.in_conditional_rhs {
+                                for (fk, vnode) in extract_inline_dict_node_entries(a0) {
+                                    if let Some(&c) = cls_fields.get(&fk)
+                                        && let Some((tv, tpvar, _)) =
+                                            resolve_guarded_target(fb, vnode)
+                                    {
+                                        let g = GuardSpec {
+                                            var_id: tv,
+                                            parent_var: tpvar,
+                                            clear_mask: c.clear_mask(),
+                                            charset_mask: Some(c.charset),
+                                            clear_typestate: 0,
+                                            remerge_base_var: None,
+                                            bash_http_scheme_checked: false,
+                                            on_true: true,
+                                        };
+                                        emit_guard_spec(fb, &g, span);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (idx, &anode) in arg_nodes.iter().enumerate() {
+                            let at = node_text(anode).trim();
+                            let av = arg_vars[idx];
+                            if let Some((kw, _)) = at.split_once('=') {
+                                let k_exact = kw.trim();
+                                let k_lower = k_exact.to_ascii_lowercase();
+                                fb.emit(
+                                    MapleInst {
+                                        op: OP_STORE_KEY,
+                                        aux: 1,
+                                        dst,
+                                        src1: 0,
+                                        src2: av,
+                                        imm: fnv1a_56(k_exact.as_bytes()),
+                                    },
+                                    span,
+                                );
+                                fb.var_dict_entries
+                                    .entry(dst)
+                                    .or_default()
+                                    .push((k_exact.to_string(), av));
+                                if let Some(&c) = cls_fields.get(&k_lower) {
+                                    let fkey = (dst, k_lower);
+                                    fb.validated_field_charsets.insert(fkey.clone(), c.charset);
+                                    if c.is_finite_enum {
+                                        fb.validated_field_finite_enum.insert(fkey);
+                                    }
+                                    let val_node = unwrap_kwarg_val_node(anode, kw.trim());
+                                    if !fb.in_conditional_rhs
+                                        && let Some((tv, tpvar, _)) =
+                                            resolve_guarded_target(fb, val_node)
+                                    {
+                                        let g = GuardSpec {
+                                            var_id: tv,
+                                            parent_var: tpvar,
+                                            clear_mask: c.clear_mask(),
+                                            charset_mask: Some(c.charset),
+                                            clear_typestate: 0,
+                                            remerge_base_var: None,
+                                            bash_http_scheme_checked: false,
+                                            on_true: true,
+                                        };
+                                        emit_guard_spec(fb, &g, span);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Some(dst);
+                }
+                Some(PySchemaKind::DrfSerializer)
+                    if !is_model_validate && !cls_fields.is_empty() =>
+                {
+                    // Deferred DRF Serializer: DO NOT narrow on construction — ONLY record pending bindings!
+                    let dst = fb.alloc_tmp();
+                    fb.var_resolved_type.insert(dst, cname);
+                    let mut bindings = Vec::new();
+                    let mut data_arg_var: Option<u16> = None;
+                    for (idx, &anode) in arg_nodes.iter().enumerate() {
+                        let at = node_text(anode).trim();
+                        if at.starts_with("data=") || idx == 0 {
+                            let val_node = unwrap_kwarg_val_node(anode, "data");
+                            data_arg_var = Some(arg_vars[idx]);
+                            for (fk, vnode) in extract_inline_dict_node_entries(val_node) {
+                                if let Some(&c) = cls_fields.get(&fk)
+                                    && let Some((tv, _, _)) = resolve_guarded_target(fb, vnode)
+                                {
+                                    bindings.push(PendingValidationBinding {
+                                        target_var: tv,
+                                        field_target: None,
+                                        constraint: c,
+                                    });
+                                }
+                            }
+                            if let Some((dv, _, _)) = resolve_guarded_target(fb, val_node)
+                                && let Some(entries) = fb.var_dict_entries.get(&dv).cloned()
+                            {
+                                for (fk, fv) in entries {
+                                    if let Some(&c) = cls_fields.get(&fk.to_ascii_lowercase()) {
+                                        bindings.push(PendingValidationBinding {
+                                            target_var: fv,
+                                            field_target: None,
+                                            constraint: c,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(dv) = data_arg_var {
+                        fb.emit(
+                            MapleInst {
+                                op: OP_STORE_KEY,
+                                aux: 1,
+                                dst,
+                                src1: 0,
+                                src2: dv,
+                                imm: fnv1a_56(b"validated_data"),
+                            },
+                            span,
+                        );
+                        fb.var_dict_entries
+                            .entry(dst)
+                            .or_default()
+                            .push(("validated_data".to_string(), dv));
+                    }
+                    if !bindings.is_empty() {
+                        fb.var_pending_validation.insert(dst, bindings);
+                    }
+                    fb.var_pending_nested_fields
+                        .insert(dst, ("validated_data".to_string(), cls_fields));
+                    return Some(dst);
+                }
+                Some(PySchemaKind::Marshmallow) if !is_model_validate => {
+                    let dst = fb.emit_unknown_clean(span);
+                    fb.var_resolved_type.insert(dst, cname);
+                    if !cls_fields.is_empty() {
+                        fb.var_schema_defs.insert(dst, (None, cls_fields));
+                    }
+                    return Some(dst);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // D. PHP Laravel (`Validator::make`, `$v->validate()`, `$request->validate`)
+    //    & Symfony (`Validation::createValidator()->validate($x, [Assert\*])`)
+    // -------------------------------------------------------------------------
+    if matches!(fb.language, "php" | "php_only") {
+        // 1. Laravel `Validator::make($data, $rules)` (deferred — DO NOT narrow until checked!)
+        if method_lower == "make"
+            && recv_str.is_some_and(|r| r.to_ascii_lowercase().contains("validator"))
+            && arg_nodes.len() >= 2
+            && let Some(rule_entries) = parse_php_assoc_array_text(&arg_texts[1])
+        {
+            let mut rule_constraints: HashMap<String, SchemaCharsetConstraint> = HashMap::new();
+            for (fk, rule_expr) in rule_entries {
+                if let Some(c) = compile_php_laravel_rule_expr(&rule_expr) {
+                    rule_constraints.insert(fk, c);
+                }
+            }
+            let dst = fb.alloc_tmp();
+            let mut bindings = Vec::new();
+            for (fk, vnode) in extract_inline_dict_node_entries(arg_nodes[0]) {
+                if let Some(&c) = rule_constraints.get(&fk)
+                    && let Some((tv, _, _)) = resolve_guarded_target(fb, vnode)
+                {
+                    bindings.push(PendingValidationBinding {
+                        target_var: tv,
+                        field_target: None,
+                        constraint: c,
+                    });
+                }
+            }
+            if let Some(&dv) = arg_vars.first()
+                && let Some(entries) = fb.var_dict_entries.get(&dv).cloned()
+            {
+                for (fk, fv) in entries {
+                    if let Some(&c) = rule_constraints.get(&fk.to_ascii_lowercase()) {
+                        bindings.push(PendingValidationBinding {
+                            target_var: fv,
+                            field_target: None,
+                            constraint: c,
+                        });
+                    }
+                }
+            }
+            if let Some(&dv) = arg_vars.first() {
+                fb.emit(
+                    MapleInst {
+                        op: OP_COPY,
+                        aux: 0,
+                        dst,
+                        src1: dv,
+                        src2: 0,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_copy_metadata(dst, dv);
+            }
+            if !bindings.is_empty() {
+                fb.var_pending_validation.insert(dst, bindings);
+            }
+            if !rule_constraints.is_empty() {
+                fb.var_schema_defs.insert(dst, (None, rule_constraints));
+            }
+            return Some(dst);
+        }
+        // 2. Laravel `$_valid->validate()` / `$_valid->validated()` (throwing!)
+        if matches!(method_lower, "validate" | "validated")
+            && arg_nodes.is_empty()
+            && let Some(rv) = resolved_recv_var
+            && (fb.var_pending_validation.contains_key(&rv) || fb.var_schema_defs.contains_key(&rv))
+        {
+            if !fb.in_conditional_rhs {
+                let mut gs = Vec::new();
+                emit_pending_validation_guards(fb, rv, true, &mut gs);
+                for g in &gs {
+                    emit_guard_spec(fb, g, span);
+                }
+            }
+            let dst = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst,
+                    src1: rv,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(dst, rv);
+            if let Some((_, fields)) = fb.var_schema_defs.get(&rv).cloned() {
+                for (fk, c) in fields {
+                    let fkey = (dst, fk);
+                    fb.validated_field_charsets.insert(fkey.clone(), c.charset);
+                    if c.is_finite_enum {
+                        fb.validated_field_finite_enum.insert(fkey);
+                    }
+                }
+            }
+            return Some(dst);
+        }
+        // 3. Laravel `$request->validate(['field' => [...]])` (throwing!)
+        if method_lower == "validate"
+            && arg_nodes.len() == 1
+            && let Some(rule_entries) = parse_php_assoc_array_text(&arg_texts[0])
+        {
+            let dst = fb.alloc_tmp();
+            let src_mask = maple_abi::BIT_HTTP_PARAM | ALL_INJECTION_HAZ;
+            fb.emit(
+                MapleInst {
+                    op: OP_SOURCE,
+                    aux: 0,
+                    dst,
+                    src1: 0,
+                    src2: 0,
+                    imm: src_mask,
+                },
+                span,
+            );
+            fb.var_source_mask.insert(dst, src_mask);
+            for (fk, rule_expr) in rule_entries {
+                if let Some(c) = compile_php_laravel_rule_expr(&rule_expr) {
+                    let fkey = (dst, fk);
+                    fb.validated_field_charsets.insert(fkey.clone(), c.charset);
+                    if c.is_finite_enum {
+                        fb.validated_field_finite_enum.insert(fkey);
+                    }
+                }
+            }
+            return Some(dst);
+        }
+        // 4. Symfony `$validator->validate($val, [new Assert\Regex(...)])` (deferred — DO NOT narrow!)
+        if method_lower == "validate"
+            && arg_nodes.len() >= 2
+            && let Some(c) = compile_php_symfony_assert_constraints(&arg_texts[1])
+            && let Some((tv, _, _)) = resolve_guarded_target(fb, arg_nodes[0])
+        {
+            let dst = fb.emit_unknown_clean(span);
+            fb.var_pending_validation.insert(
+                dst,
+                vec![PendingValidationBinding {
+                    target_var: tv,
+                    field_target: None,
+                    constraint: c,
+                }],
+            );
+            return Some(dst);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // E. TypeScript / JavaScript: `class-validator` (`validateSync`/`validate`) & Zod
+    // -------------------------------------------------------------------------
+    if matches!(fb.language, "typescript" | "javascript") {
+        // Propagate concrete type `LdapClient` from `ldapjs.createClient(...)` so `client.bind(dn, pw)`
+        // resolves strictly by real type provenance (Law 4) regardless of variable name!
+        if method_lower == "createclient"
+            && recv_str.is_some_and(|r| r.to_ascii_lowercase().contains("ldap"))
+        {
+            let dst = fb.emit_unknown_clean(span);
+            fb.var_resolved_type.insert(dst, "LdapClient".to_string());
+            return Some(dst);
+        }
+        // 1. `class-validator`: `const _violations = validateSync(_rules)` / `validate(_rules)` (deferred!)
+        if matches!(method_lower, "validatesync" | "validate")
+            && arg_vars.len() == 1
+            && !fb.file_ctx.ts_class_validator_fields.is_empty()
+        {
+            let obj_v = arg_vars[0];
+            let obj_cls = fb.var_resolved_type.get(&obj_v).cloned().or_else(|| {
+                arg_texts
+                    .first()
+                    .and_then(|t| fb.lookup_var_type(Some(t.trim())))
+            });
+            // SOUNDNESS: strictly require a known concrete class type `oc` on `obj_v` —
+            // NEVER apply another class's `@Matches` decorators to an untyped/unrelated object!
+            if let Some(ref oc) = obj_cls {
+                let mut bindings = Vec::new();
+                for ((cls, fname_lower), &c) in &fb.file_ctx.ts_class_validator_fields {
+                    if oc != cls {
+                        continue;
+                    }
+                    let target_v = fb
+                        .field_write_targets
+                        .get(&(obj_v, fname_lower.clone()))
+                        .copied()
+                        .unwrap_or_else(|| fb.alloc_tmp());
+                    bindings.push(PendingValidationBinding {
+                        target_var: target_v,
+                        field_target: Some((obj_v, fname_lower.clone())),
+                        constraint: c,
+                    });
+                }
+                if !bindings.is_empty() {
+                    let dst = fb.emit_unknown_clean(span);
+                    fb.var_pending_validation.insert(dst, bindings);
+                    return Some(dst);
+                }
+            }
+        }
+
+        // 2. Zod `.parse(raw)` / `.parseAsync(raw)` (throwing!)
+        if matches!(method_lower, "parse" | "parseasync")
+            && arg_vars.len() == 1
+            && let Some(&av) = arg_vars.first()
+            && let Some(&a0) = arg_nodes.first()
+        {
+            let schema_opt: Option<(
+                Option<SchemaCharsetConstraint>,
+                HashMap<String, SchemaCharsetConstraint>,
+            )> = resolved_recv_var
+                .and_then(|rv| fb.var_schema_defs.get(&rv).cloned())
+                .or_else(|| {
+                    recv_str
+                        .filter(|r| r.trim().starts_with("z.") || r.trim().starts_with("zod."))
+                        .map(|r| compile_zod_schema_expr(r, fb.language))
+                })
+                .filter(|(r, f)| r.is_some() || !f.is_empty());
+            if let Some((root_c, field_map)) = schema_opt {
+                let dst = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_COPY,
+                        aux: 0,
+                        dst,
+                        src1: av,
+                        src2: 0,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_copy_metadata(dst, av);
+                if let Some(c) = root_c {
+                    // Narrow ONLY the returned `dst` directly (zero ancestor/copy-alias
+                    // back-propagation onto `av`), so `flag && schema.parse(raw)` never clears `raw`!
+                    let clear_m = c.clear_mask();
+                    if clear_m != 0 {
+                        fb.emit(
+                            MapleInst {
+                                op: OP_GUARD_SANITIZE,
+                                aux: 0,
+                                dst,
+                                src1: dst,
+                                src2: 0,
+                                imm: clear_m,
+                            },
+                            span,
+                        );
+                    }
+                    let mask_idx = fb.intern_charset_mask(c.charset);
+                    fb.emit(
+                        MapleInst {
+                            op: OP_CHARSET_INTERSECT,
+                            aux: 0,
+                            dst,
+                            src1: dst,
+                            src2: 0,
+                            imm: mask_idx,
+                        },
+                        span,
+                    );
+                    if !fb.in_conditional_rhs
+                        && let Some((tv, tpvar, _)) = resolve_guarded_target(fb, a0)
+                    {
+                        let g_in = GuardSpec {
+                            var_id: tv,
+                            parent_var: tpvar,
+                            clear_mask: c.clear_mask(),
+                            charset_mask: Some(c.charset),
+                            clear_typestate: 0,
+                            remerge_base_var: None,
+                            bash_http_scheme_checked: false,
+                            on_true: true,
+                        };
+                        emit_guard_spec(fb, &g_in, span);
+                    }
+                }
+                for (fk, &c) in &field_map {
+                    let fkey = (dst, fk.clone());
+                    fb.validated_field_charsets.insert(fkey.clone(), c.charset);
+                    if c.is_finite_enum {
+                        fb.validated_field_finite_enum.insert(fkey);
+                    }
+                }
+                if !fb.in_conditional_rhs {
+                    for (fk, vnode) in extract_inline_dict_node_entries(a0) {
+                        if let Some(&c) = field_map.get(&fk)
+                            && let Some((tv, tpvar, _)) = resolve_guarded_target(fb, vnode)
+                        {
+                            let g = GuardSpec {
+                                var_id: tv,
+                                parent_var: tpvar,
+                                clear_mask: c.clear_mask(),
+                                charset_mask: Some(c.charset),
+                                clear_typestate: 0,
+                                remerge_base_var: None,
+                                bash_http_scheme_checked: false,
+                                on_true: true,
+                            };
+                            emit_guard_spec(fb, &g, span);
+                        }
+                    }
+                    if let Some(entries) = fb.var_dict_entries.get(&av).cloned() {
+                        for (fk, fv) in entries {
+                            if let Some(&c) = field_map.get(&fk.to_ascii_lowercase()) {
+                                let g = GuardSpec {
+                                    var_id: fv,
+                                    parent_var: fb.root_parent_var(fv),
+                                    clear_mask: c.clear_mask(),
+                                    charset_mask: Some(c.charset),
+                                    clear_typestate: 0,
+                                    remerge_base_var: None,
+                                    bash_http_scheme_checked: false,
+                                    on_true: true,
+                                };
+                                emit_guard_spec(fb, &g, span);
+                            }
+                        }
+                    }
+                }
+                return Some(dst);
+            }
+        }
+
+        // 3. Zod `.safeParse(raw)` / `.safeParseAsync(raw)` (deferred — DO NOT narrow until `res.success`!)
+        if matches!(method_lower, "safeparse" | "safeparseasync")
+            && arg_vars.len() == 1
+            && let Some(&av) = arg_vars.first()
+            && let Some(&a0) = arg_nodes.first()
+        {
+            let schema_opt: Option<(
+                Option<SchemaCharsetConstraint>,
+                HashMap<String, SchemaCharsetConstraint>,
+            )> = resolved_recv_var
+                .and_then(|rv| fb.var_schema_defs.get(&rv).cloned())
+                .or_else(|| {
+                    recv_str
+                        .filter(|r| r.trim().starts_with("z.") || r.trim().starts_with("zod."))
+                        .map(|r| compile_zod_schema_expr(r, fb.language))
+                });
+            let dst = fb.alloc_tmp();
+            // Store UN-NARROWED `raw` in `res.data` so accessing `res.data` without `if (res.success)` STILL FIRES!
+            fb.emit(
+                MapleInst {
+                    op: OP_STORE_KEY,
+                    aux: 1,
+                    dst,
+                    src1: 0,
+                    src2: av,
+                    imm: fnv1a_56(b"data"),
+                },
+                span,
+            );
+            fb.var_dict_entries
+                .entry(dst)
+                .or_default()
+                .push(("data".to_string(), av));
+            if let Some((root_c, field_map)) = schema_opt {
+                let mut bindings = Vec::new();
+                if let Some(c) = root_c {
+                    let tv = resolve_guarded_target(fb, a0)
+                        .map(|(v, _, _)| v)
+                        .unwrap_or(av);
+                    bindings.push(PendingValidationBinding {
+                        target_var: tv,
+                        field_target: Some((dst, "data".to_string())),
+                        constraint: c,
+                    });
+                }
+                if !field_map.is_empty() {
+                    for (fk, vnode) in extract_inline_dict_node_entries(a0) {
+                        if let Some(&c) = field_map.get(&fk)
+                            && let Some((tv, _, _)) = resolve_guarded_target(fb, vnode)
+                        {
+                            bindings.push(PendingValidationBinding {
+                                target_var: tv,
+                                field_target: None,
+                                constraint: c,
+                            });
+                        }
+                    }
+                    if let Some(entries) = fb.var_dict_entries.get(&av).cloned() {
+                        for (fk, fv) in entries {
+                            if let Some(&c) = field_map.get(&fk.to_ascii_lowercase()) {
+                                bindings.push(PendingValidationBinding {
+                                    target_var: fv,
+                                    field_target: None,
+                                    constraint: c,
+                                });
+                            }
+                        }
+                    }
+                    fb.var_pending_nested_fields
+                        .insert(dst, ("data".to_string(), field_map));
+                }
+                if !bindings.is_empty() {
+                    fb.var_pending_validation.insert(dst, bindings);
+                }
+            }
+            return Some(dst);
+        }
+
+        // 4. Zod schema builder expressions (`z.string().regex(...)`, `z.enum(...)`, `z.object(...)`, etc.)
+        let full_txt = node_text(node).trim();
+        if (full_txt.starts_with("z.") || full_txt.starts_with("zod."))
+            && !matches!(
+                method_lower,
+                "parse" | "parseasync" | "safeparse" | "safeparseasync"
+            )
+        {
+            let (root_c, field_map) = compile_zod_schema_expr(full_txt, fb.language);
+            let dst = fb.emit_unknown_clean(span);
+            if root_c.is_some() || !field_map.is_empty() {
+                fb.var_schema_defs.insert(dst, (root_c, field_map));
+            }
+            return Some(dst);
+        }
+    }
+
+    let _ = (callee_raw, receiver_node, recv_expr_var);
+    None
 }
 
 /// UTF-8-safe Ruby line comment stripper: scans raw bytes outside strings/`/.../` regexes to

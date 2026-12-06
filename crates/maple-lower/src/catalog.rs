@@ -1755,7 +1755,18 @@ pub fn classify_source_call_with_type(
         }
         "getHeader" | "getHeaders" | "getHeaderNames" | "GetHeader" | "getRemoteUser"
         | "get_header_value" => {
-            return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
+            // `HttpServletResponse.getHeader(...)` reads server-emitted response headers,
+            // NEVER untrusted incoming HTTP request headers!
+            let is_resp_recv = recv_type_lower.contains("response")
+                || (!is_req_type
+                    && recv_type_lower.is_empty()
+                    && matches!(
+                        recv_norm.as_str(),
+                        "response" | "resp" | "res" | "httpresponse"
+                    ));
+            if !is_resp_recv {
+                return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
+            }
         }
         "referer" | "referrer" | "user_agent" if is_req_recv => {
             return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
@@ -4705,6 +4716,20 @@ pub fn is_safe_non_sink_call(
     if is_safe_node_direct_execve_call(lang, &method.to_ascii_lowercase(), &[], arg_texts) {
         return true;
     }
+    if lang == "go"
+        && callee_lower == "os.startprocess"
+        && let Some(bin) = extract_quoted_arg(&[], arg_texts, 0)
+        && !is_shell_binary(bin)
+    {
+        return true;
+    }
+    if matches!(lang, "javascript" | "typescript")
+        && arg_texts.len() == 1
+        && matches!(method.to_ascii_lowercase().as_str(), "query" | "execute")
+        && is_safe_js_sql_query_config_object(&arg_texts[0])
+    {
+        return true;
+    }
     if lang == "ruby"
         && matches!(
             method,
@@ -5016,6 +5041,30 @@ pub fn is_safe_xml_or_deser_call(lang: &str, callee_lower: &str, arg_texts: &[St
         if leaf == "set_cookie" && callee_lower.contains('.') {
             return true;
         }
+        // Python `defusedxml.*` stdlib-recommended XXE-safe XML parsers forbid DTD/external
+        // entities by default unless the caller explicitly disables `forbid_dtd`,
+        // `forbid_entities`, or `forbid_external` in `arg_texts[1..]` (never scanning `arg_texts[0]`).
+        if callee_lower.starts_with("defusedxml.")
+            && matches!(
+                leaf,
+                "parse" | "iterparse" | "fromstring" | "parsestring" | "xml" | "parse_file"
+            )
+        {
+            let disables_protection = arg_texts.iter().skip(1).any(|arg| {
+                let compact = arg
+                    .to_ascii_lowercase()
+                    .replace([' ', '\t', '\n', '\r'], "");
+                if let Some((k, v)) = compact.split_once('=')
+                    && matches!(k, "forbid_dtd" | "forbid_entities" | "forbid_external")
+                {
+                    return v != "true";
+                }
+                false
+            });
+            if !disables_protection {
+                return true;
+            }
+        }
     }
 
     // Swift `NSKeyedUnarchiver.unarchivedObject(ofClass:from:)` enforces NSSecureCoding
@@ -5180,6 +5229,60 @@ pub fn is_parameterized_sql_call(
     // Even without placeholders, a pure constant SQL string cannot suffer SQL injection.
     let _ = has_placeholder;
     true
+}
+
+/// Returns `true` iff `raw` is a single static JS/TS quoted string literal (`"..."`, `'...'`, or
+/// interpolation-free `` `...` ``) with NO premature closing quote (Law 12).
+fn is_single_static_js_string_literal(raw: &str) -> bool {
+    let t = strip_balanced_parens(raw);
+    let b = t.as_bytes();
+    if b.len() < 2 {
+        return false;
+    }
+    let q = b[0];
+    if !matches!(q, b'"' | b'\'' | b'`') || b[b.len() - 1] != q {
+        return false;
+    }
+    let mut i = 1usize;
+    while i + 1 < b.len() {
+        if b[i] == b'\\' {
+            i += 2;
+            if i >= b.len() {
+                return false;
+            }
+            continue;
+        }
+        if b[i] == q {
+            return false;
+        }
+        if q == b'`' && b[i] == b'$' && i + 1 < b.len() - 1 && b[i + 1] == b'{' {
+            return false;
+        }
+        i += 1;
+    }
+    i == b.len() - 1
+}
+
+/// Returns `true` iff `arg` is an inline JS/TS SQL query config object
+/// `{ text: "<static SQL literal>", values: [...] }` (e.g. `node-postgres` / `pg` extended query
+/// protocol) with NO spread/computed keys and EVERY `text`/`sql` property a single static literal.
+fn is_safe_js_sql_query_config_object(arg: &str) -> bool {
+    let Some(entries) = parse_inline_js_object_entries(arg) else {
+        return false;
+    };
+    let mut saw_text = false;
+    for (key, val_opt) in entries {
+        if matches!(key.as_str(), "text" | "sql") {
+            let Some(v) = val_opt else {
+                return false;
+            };
+            if !is_single_static_js_string_literal(&v) {
+                return false;
+            }
+            saw_text = true;
+        }
+    }
+    saw_text
 }
 
 /// Classifies a function/method call as a security sink.
@@ -5641,6 +5744,16 @@ pub fn classify_sink_with_types(
         if !has_empty_bind_array && is_parameterized_sql_call(callee_raw, method, arg_const_strs) {
             return None;
         }
+        // JS/TS Query Config Object parameterized SQL (`db.query({ text: "SELECT ... $1", values: [x] })`):
+        // strictly requires a single static string literal `text` (no concatenation or `${...}`
+        // interpolation, no spread/computed keys, no duplicate `text` keys with dynamic values).
+        if matches!(language, "javascript" | "typescript")
+            && arg_texts.len() == 1
+            && matches!(mlower.as_str(), "query" | "execute")
+            && is_safe_js_sql_query_config_object(&arg_texts[0])
+        {
+            return None;
+        }
         let primary = if is_swift_grdb || is_csharp_sql_cmd_exec {
             None
         } else if matches!(
@@ -5860,11 +5973,18 @@ pub fn classify_sink_with_types(
         ) {
             return None;
         }
-        // Go `exec.Command("ls", user)` (arg 0) & `exec.CommandContext(ctx, "ls", user)` (arg 1):
+        // Go `exec.Command("ls", user)` (arg 0), `exec.CommandContext(ctx, "ls", user)` (arg 1),
+        // & `os.StartProcess("/bin/echo", []string{"echo", user}, attr)` (arg 0):
         // direct execve with a literal non-shell binary cannot suffer shell command injection.
         if (raw_lower == "exec.command" || (method == "Command" && recv_lower.contains("exec")))
             && let Some(bin) = extract_quoted_arg(arg_const_strs, arg_texts, 0)
             && (!is_shell_binary(bin) || is_safe_env_argv(bin, arg_const_strs, arg_texts))
+        {
+            return None;
+        }
+        if raw_lower == "os.startprocess"
+            && let Some(bin) = extract_quoted_arg(arg_const_strs, arg_texts, 0)
+            && !is_shell_binary(bin)
         {
             return None;
         }
@@ -6698,11 +6818,19 @@ pub fn classify_sink_with_types(
                 | "Modify"
                 | "replace_attribute"
                 | "bind_as"
+                | "bind"
+                | "Bind"
                 | "add"
                 | "delete"
                 | "construct"
         ) && (recv_or_type("ldap") || recv_or_type("dircontext")))
     {
+        // RFC 4511 §4.2 LDAP BindRequest: `ldap.bind(dn, password, ...)` — arg 0 (`dn`) is the
+        // Distinguished Name (CWE-90 sink); arg 1 (`password`) is an opaque octet-string credential
+        // and is NEVER parsed as an LDAP DN or filter.
+        if matches!(method, "bind" | "Bind") {
+            return Some(sink_spec(8, Some(0)));
+        }
         // Ruby `Net::LDAP#bind_as(base:, filter:, password:)`: `password:` is the bind credential,
         // NOT an LDAP filter or DN; bind the sink to the `filter:` argument when present!
         if method == "bind_as"
@@ -7033,6 +7161,31 @@ fn cookie_value_has_assignment_without_secure(val_text: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
     if lower.contains("secure") {
         return false;
+    }
+    // RFC 6265 attribute-only append onto an already-created `Set-Cookie` header
+    // (e.g. `response.setHeader("Set-Cookie", response.getHeader("Set-Cookie") + "; SameSite=Strict")`):
+    // strictly requires LHS to be `getHeader("Set-Cookie")` with no `=` and RHS to be a SINGLE
+    // static quoted string literal (no second `+`, no `,`, no `\r`/`\n`) starting with `;`.
+    if let Some((lhs, rhs)) = trimmed.split_once('+') {
+        let lhs_compact = lhs
+            .to_ascii_lowercase()
+            .replace([' ', '\t', '\n', '\r'], "");
+        let rhs_trim = rhs.trim();
+        let is_get_set_cookie_lhs = (lhs_compact.ends_with(".getheader(\"set-cookie\")")
+            || lhs_compact.ends_with(".getheader('set-cookie')")
+            || lhs_compact == "getheader(\"set-cookie\")"
+            || lhs_compact == "getheader('set-cookie')")
+            && !lhs_compact.contains('=');
+        if is_get_set_cookie_lhs && is_single_static_js_string_literal(rhs_trim) {
+            let rhs_unq = rhs_trim[1..rhs_trim.len() - 1].trim_start();
+            if rhs_unq.starts_with(';')
+                && !rhs_unq.contains([',', '\r', '\n'])
+                && !rhs_unq.contains("\\r")
+                && !rhs_unq.contains("\\n")
+            {
+                return false;
+            }
+        }
     }
     // Require a cookie literal/template containing `=` (e.g. `"session=abc"`, `"sid=" + tok`)
     // rather than an opaque variable whose flags cannot be proven absent.

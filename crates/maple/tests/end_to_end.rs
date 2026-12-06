@@ -6564,3 +6564,932 @@ function handle(req) {
         );
     }
 }
+
+#[test]
+fn wave13_declarative_schemas_and_algebraic_guards_e2e() {
+    let scanner = Scanner::new(ScanConfig::default());
+
+    // 1. Adversarial Bypass & Vulnerable Cases (MUST ALL FIRE!)
+    let vuln_cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "w13_pydantic_model_construct_bypass.py",
+            "python",
+            "maple/ldapi",
+            r#"
+import ldap
+from pydantic import BaseModel, Field
+from flask import request
+
+class UserQuery(BaseModel):
+    uid: str = Field(pattern=r"^[a-zA-Z0-9_]+$")
+
+def handler():
+    raw = request.args.get("u", "")
+    m = UserQuery.model_construct(uid=raw)
+    conn = ldap.initialize("ldap://directory:1389")
+    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + m.uid + ")")
+"#,
+        ),
+        (
+            "w13_pydantic_unvalidated_sibling.py",
+            "python",
+            "maple/ldapi",
+            r#"
+import ldap
+from pydantic import BaseModel, Field
+from flask import request
+
+class MixedModel(BaseModel):
+    safe: str = Field(pattern=r"^[a-zA-Z0-9_]+$")
+    raw_field: str
+
+def handler():
+    a = request.args.get("a", "")
+    b = request.args.get("b", "")
+    m = MixedModel(safe=a, raw_field=b)
+    conn = ldap.initialize("ldap://directory:1389")
+    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + m.raw_field + ")")
+"#,
+        ),
+        (
+            "w13_pydantic_unanchored_pattern.py",
+            "python",
+            "maple/ldapi",
+            r#"
+import ldap
+from pydantic import BaseModel, Field
+from flask import request
+
+class WeakModel(BaseModel):
+    uid: str = Field(pattern=r"[a-z]+")
+
+def handler():
+    raw = request.args.get("u", "")
+    m = WeakModel(uid=raw)
+    conn = ldap.initialize("ldap://directory:1389")
+    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + m.uid + ")")
+"#,
+        ),
+        (
+            "w13_pydantic_wildcard_pattern.py",
+            "python",
+            "maple/ldapi",
+            r#"
+import ldap
+from pydantic import BaseModel, Field
+from flask import request
+
+class WildcardModel(BaseModel):
+    uid: str = Field(pattern=r"^.*$")
+
+def handler():
+    raw = request.args.get("u", "")
+    m = WildcardModel(uid=raw)
+    conn = ldap.initialize("ldap://directory:1389")
+    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + m.uid + ")")
+"#,
+        ),
+        (
+            "w13_pydantic_swallowed_except.py",
+            "python",
+            "maple/ldapi",
+            r#"
+import ldap
+from pydantic import create_model, Field, ValidationError
+from flask import request
+
+def handler():
+    raw = request.args.get("u", "")
+    try:
+        create_model("M", value=(str, Field(pattern=r"^[a-zA-Z0-9_]+$")))(value=str(raw))
+    except ValidationError:
+        pass
+    conn = ldap.initialize("ldap://directory:1389")
+    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + str(raw) + ")")
+"#,
+        ),
+        (
+            "w13_pydantic_short_circuit_and.py",
+            "python",
+            "maple/ldapi",
+            r#"
+import ldap
+from pydantic import BaseModel, Field
+from flask import request
+
+class StrictModel(BaseModel):
+    value: str = Field(pattern=r"^[a-zA-Z0-9_]+$")
+
+def handler(flag):
+    raw = request.args.get("u", "")
+    _ = flag and StrictModel(value=raw)
+    conn = ldap.initialize("ldap://directory:1389")
+    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + str(raw) + ")")
+"#,
+        ),
+        (
+            "w13_drf_without_is_valid.py",
+            "python",
+            "maple/ldapi",
+            r#"
+import ldap
+from rest_framework import serializers
+
+class UserSer(serializers.Serializer):
+    value = serializers.RegexField(r"^[a-zA-Z0-9_]+$")
+
+def handler(request):
+    raw = request.GET.get("u", "")
+    ser = UserSer(data={"value": str(raw)})
+    conn = ldap.initialize("ldap://directory:1389")
+    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + str(raw) + ")")
+"#,
+        ),
+        (
+            "w13_marshmallow_dump_not_load.py",
+            "python",
+            "maple/ldapi",
+            r#"
+import ldap
+from marshmallow import Schema, fields, validate
+
+class UserSchema(Schema):
+    value = fields.Str(validate=validate.Regexp(r"^[a-zA-Z0-9_]+$"))
+
+def handler(request):
+    raw = request.GET.get("u", "")
+    UserSchema().dump({"value": str(raw)})
+    conn = ldap.initialize("ldap://directory:1389")
+    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + str(raw) + ")")
+"#,
+        ),
+        (
+            "w13_defusedxml_forbid_entities_false.py",
+            "python",
+            "maple/xxe",
+            r#"
+import io
+import defusedxml.ElementTree
+
+def handler(request):
+    raw = request.body.decode("utf-8")
+    for _ev, el in defusedxml.ElementTree.iterparse(io.BytesIO(raw.encode()), forbid_entities=False):
+        el.clear()
+"#,
+        ),
+        (
+            "w13_jinja2_default_no_autoescape.py",
+            "python",
+            "maple/xss",
+            r#"
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse
+from jinja2 import Environment
+
+app = FastAPI()
+
+@app.get("/x")
+def handler(request: Request):
+    raw = request.query_params.get("q", "")
+    page = Environment().from_string("<div>{{ value }}</div>").render(value=raw)
+    return HTMLResponse(page)
+"#,
+        ),
+        (
+            "w13_jinja2_pipe_safe_bypass.py",
+            "python",
+            "maple/xss",
+            r#"
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse
+from jinja2 import Environment
+
+app = FastAPI()
+
+@app.get("/x")
+def handler(request: Request):
+    raw = request.query_params.get("q", "")
+    page = Environment(autoescape=True).from_string("<div>{{ value | safe }}</div>").render(value=raw)
+    return HTMLResponse(page)
+"#,
+        ),
+        (
+            "w13_jinja2_href_bypass.py",
+            "python",
+            "maple/xss",
+            r#"
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse
+from jinja2 import Environment
+
+app = FastAPI()
+
+@app.get("/x")
+def handler(request: Request):
+    raw = request.query_params.get("q", "")
+    page = Environment(autoescape=True).from_string('<a href="{{ value }}">go</a>').render(value=raw)
+    return HTMLResponse(page)
+"#,
+        ),
+        (
+            "w13_php_laravel_pcre_no_D_cmdi.php",
+            "php",
+            "maple/cmdi",
+            r#"<?php
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Validator;
+
+class Ctrl {
+    public function __invoke(Request $request) {
+        $data = $request->input('x', '');
+        $v = Validator::make(['x' => (string)$data], ['x' => ['regex:/^[a-z]+$/']]);
+        if ($v->fails()) { return response()->json(['err' => 1], 400); }
+        exec('echo ' . $data);
+    }
+}
+"#,
+        ),
+        (
+            "w13_php_laravel_unchecked_validator.php",
+            "php",
+            "maple/ldapi",
+            r#"<?php
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Validator;
+
+class Ctrl {
+    public function __invoke(Request $request) {
+        $data = $request->input('x', '');
+        $v = Validator::make(['x' => (string)$data], ['x' => ['regex:/^[a-z]+$/D']]);
+        $ldap = ldap_connect('ldap://dir:1389');
+        ldap_read($ldap, 'uid=' . $data . ',dc=example,dc=com', '(objectClass=*)');
+    }
+}
+"#,
+        ),
+        (
+            "w13_php_symfony_unchecked_violations.php",
+            "php",
+            "maple/ldapi",
+            r#"<?php
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\Validator\Validation;
+use Symfony\Component\Validator\Constraints as Assert;
+
+class Ctrl {
+    public function __invoke(Request $request) {
+        $data = $request->query->get('x', '');
+        $violations = Validation::createValidator()->validate((string)$data, [new Assert\Regex(pattern: '#^[a-z]+$#')]);
+        $ldap = ldap_connect('ldap://dir:1389');
+        ldap_read($ldap, 'uid=' . $data . ',dc=example,dc=com', '(objectClass=*)');
+    }
+}
+"#,
+        ),
+        (
+            "w13_php_parsedown_unsafe_mode.php",
+            "php",
+            "maple/xss",
+            r#"<?php
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\Response;
+
+class Ctrl {
+    public function __invoke(Request $request) {
+        $data = $request->getContent();
+        $out = \Parsedown::instance()->text($data);
+        return new Response('<div>' . $out . '</div>', 200, ['Content-Type' => 'text/html']);
+    }
+}
+"#,
+        ),
+        (
+            "w13_ts_zod_plain_string.ts",
+            "typescript",
+            "maple/cmdi",
+            r#"
+import { z } from "zod";
+import * as cp from "child_process";
+
+export function handler(req: any) {
+    const raw = req.query.cmd;
+    const clean = z.string().parse(raw);
+    cp.execSync("echo " + clean);
+}
+"#,
+        ),
+        (
+            "w13_ts_zod_unanchored_regex.ts",
+            "typescript",
+            "maple/cmdi",
+            r#"
+import { z } from "zod";
+import * as cp from "child_process";
+
+export function handler(req: any) {
+    const raw = req.query.cmd;
+    const clean = z.string().regex(/[a-z]+/).parse(raw);
+    cp.execSync("echo " + clean);
+}
+"#,
+        ),
+        (
+            "w13_ts_zod_safeparse_unchecked.ts",
+            "typescript",
+            "maple/cmdi",
+            r#"
+import { z } from "zod";
+import * as cp from "child_process";
+
+export function handler(req: any) {
+    const raw = req.query.cmd;
+    const res = z.string().regex(/^[a-z0-9_]+$/).safeParse(raw);
+    cp.execSync("echo " + res.data);
+}
+"#,
+        ),
+        (
+            "w13_ts_zod_unvalidated_sibling.ts",
+            "typescript",
+            "maple/cmdi",
+            r#"
+import { z } from "zod";
+import * as cp from "child_process";
+
+export function handler(req: any) {
+    const a = req.query.a;
+    const b = req.query.b;
+    const schema = z.object({ safe: z.string().regex(/^[a-z0-9_]+$/), raw: z.string() });
+    const parsed = schema.parse({ safe: a, raw: b });
+    cp.execSync("echo " + parsed.raw);
+}
+"#,
+        ),
+        (
+            "w13_ts_class_validator_unchecked.ts",
+            "typescript",
+            "maple/ldapi",
+            r#"
+import { Matches, validateSync } from "class-validator";
+import * as ldapjs from "ldapjs";
+
+export function handler(req: any) {
+    const data = String(req.query.u || "");
+    class Rules {
+        @Matches(/^[a-z0-9_]+$/)
+        value!: string;
+    }
+    const r = new Rules();
+    r.value = data;
+    const _v = validateSync(r);
+    const client = ldapjs.createClient({ url: "ldap://dir:1389" });
+    client.search("dc=example,dc=com", { filter: "(uid=" + r.value + ")" }, () => {});
+}
+"#,
+        ),
+        (
+            "w13_ts_ldap_bind_tainted_dn.ts",
+            "typescript",
+            "maple/ldapi",
+            r#"
+import * as ldapjs from "ldapjs";
+
+export function handler(req: any) {
+    const rawDn = String(req.body.user || "");
+    const pw = String(req.body.password || "");
+    const client = ldapjs.createClient({ url: "ldap://dir:1389" });
+    client.bind("uid=" + rawDn + ",dc=example,dc=com", pw, () => {});
+}
+"#,
+        ),
+        (
+            "w13_ts_pg_query_obj_concat_sqli.ts",
+            "typescript",
+            "maple/sqli",
+            r#"
+export async function handler(req: any, db: any) {
+    const data = String(req.query.id || "");
+    await db.query({ name: "q", text: "SELECT * FROM users WHERE id = " + data, values: [] });
+}
+"#,
+        ),
+        (
+            "W13JavaProcessBuilderShell.java",
+            "java",
+            "maple/cmdi",
+            r#"
+import javax.servlet.http.HttpServletRequest;
+public class W13JavaProcessBuilderShell {
+    public void handle(HttpServletRequest req) throws Exception {
+        String data = req.getParameter("x");
+        new ProcessBuilder("sh", "-c", "echo " + data).start();
+    }
+}
+"#,
+        ),
+        (
+            "W13JavaSetCookieNewWithoutSecure.java",
+            "java",
+            "maple/insecure-cookie",
+            r#"
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+public class W13JavaSetCookieNewWithoutSecure {
+    public void handle(HttpServletRequest req, HttpServletResponse response) {
+        String tok = req.getParameter("t");
+        response.setHeader("Set-Cookie", "session=" + tok + "; SameSite=Strict");
+    }
+}
+"#,
+        ),
+        (
+            "w13_go_startprocess_shell.go",
+            "go",
+            "maple/cmdi",
+            r#"
+package main
+import (
+    "net/http"
+    "os"
+)
+func handle(w http.ResponseWriter, r *http.Request) {
+    data := r.URL.Query().Get("x")
+    os.StartProcess("/bin/sh", []string{"sh", "-c", "echo " + data}, &os.ProcAttr{})
+}
+"#,
+        ),
+        // --- Red-Team Pass 2 Adversarial Bypasses (MUST ALL FIRE!) ---
+        (
+            "w13_rt2_jsonschema_description_enum_spoof_deser.py",
+            "python",
+            "maple/unsafe-deserialization",
+            r#"
+import base64
+import jsonschema
+import pickle
+from flask import request
+
+def handler():
+    raw = request.args.get("d", "")
+    jsonschema.validate(raw, {"type": "string", "pattern": "^[a-zA-Z0-9]+$", "description": "not an 'enum'"})
+    return pickle.loads(base64.urlsafe_b64decode(raw))
+"#,
+        ),
+        (
+            "w13_rt2_jsonschema_description_enum_spoof_tb.py",
+            "python",
+            "maple/trust-boundary",
+            r#"
+import jsonschema
+from flask import request, session
+
+def handler():
+    raw = request.args.get("r", "")
+    jsonschema.validate(raw, {"type": "string", "pattern": "^[a-zA-Z0-9]+$", "description": "not an 'enum'"})
+    session["role"] = raw
+"#,
+        ),
+        (
+            "W13Rt2SetCookieSecondPlusSpoof.java",
+            "java",
+            "maple/insecure-cookie",
+            r#"
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+public class W13Rt2SetCookieSecondPlusSpoof {
+    public void handle(HttpServletRequest req, HttpServletResponse response) {
+        String tok = req.getParameter("t");
+        response.setHeader("Set-Cookie", response.getHeader("Set-Cookie") + "; SameSite=Strict" + ", session=" + tok);
+    }
+}
+"#,
+        ),
+        (
+            "W13Rt2SetCookieCommaInject.java",
+            "java",
+            "maple/insecure-cookie",
+            r#"
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+public class W13Rt2SetCookieCommaInject {
+    public void handle(HttpServletRequest req, HttpServletResponse response) {
+        response.setHeader("Set-Cookie", response.getHeader("Set-Cookie") + "; Path=/, sid=abc");
+    }
+}
+"#,
+        ),
+        (
+            "w13_rt2_ts_cv_groups_bypass.ts",
+            "typescript",
+            "maple/ldapi",
+            r#"
+// UTF-8 comment check: café 日本語
+import { Matches, validateSync } from "class-validator";
+import * as ldapjs from "ldapjs";
+
+export function handler(req: any) {
+    const data = String(req.query.u || "");
+    class GroupRules {
+        @Matches(/^[a-z0-9_]+$/, { groups: ["admin"] })
+        value!: string;
+    }
+    const r = new GroupRules();
+    r.value = data;
+    const violations = validateSync(r);
+    if (violations.length > 0) { return; }
+    const client = ldapjs.createClient({ url: "ldap://dir:1389" });
+    client.search("dc=example,dc=com", { filter: "(uid=" + r.value + ")" }, () => {});
+}
+"#,
+        ),
+        (
+            "w13_rt2_ts_cv_multiline_flag_bypass.ts",
+            "typescript",
+            "maple/ldapi",
+            r#"
+import { Matches, validateSync } from "class-validator";
+import * as ldapjs from "ldapjs";
+
+export function handler(req: any) {
+    const data = String(req.query.u || "");
+    class MultilineRules {
+        @Matches("^[a-z0-9_]+$", "m")
+        value!: string;
+    }
+    const r = new MultilineRules();
+    r.value = data;
+    const violations = validateSync(r);
+    if (violations.length > 0) { return; }
+    const client = ldapjs.createClient({ url: "ldap://dir:1389" });
+    client.search("dc=example,dc=com", { filter: "(uid=" + r.value + ")" }, () => {});
+}
+"#,
+        ),
+        (
+            "w13_rt2_ts_cv_untyped_other_obj.ts",
+            "typescript",
+            "maple/ldapi",
+            r#"
+import { Matches, validateSync } from "class-validator";
+import * as ldapjs from "ldapjs";
+
+class StrictRules {
+    @Matches(/^[a-z0-9_]+$/)
+    value!: string;
+}
+
+export function handler(req: any, otherObj: any) {
+    const data = String(req.query.u || "");
+    otherObj.value = data;
+    const violations = validateSync(otherObj);
+    if (violations.length > 0) { return; }
+    const client = ldapjs.createClient({ url: "ldap://dir:1389" });
+    client.search("dc=example,dc=com", { filter: "(uid=" + otherObj.value + ")" }, () => {});
+}
+"#,
+        ),
+        (
+            "w13_rt2_ts_zod_short_circuit_parse.ts",
+            "typescript",
+            "maple/cmdi",
+            r#"
+import { z } from "zod";
+import * as cp from "child_process";
+
+export function handler(req: any, flag: boolean) {
+    const raw = String(req.query.cmd || "");
+    const _ = flag && z.string().regex(/^[a-z0-9_]+$/).parse(raw);
+    cp.execSync("echo " + raw);
+}
+"#,
+        ),
+        (
+            "w13_rt2_py_type_adapter_short_circuit.py",
+            "python",
+            "maple/cmdi",
+            r#"
+import os
+from typing import Annotated
+from pydantic import TypeAdapter, StringConstraints
+from flask import request
+
+def handler(flag):
+    raw = request.args.get("cmd", "")
+    adapter = TypeAdapter(Annotated[str, StringConstraints(pattern=r"^[a-z0-9_]+$")])
+    _ = flag and adapter.validate_python(raw)
+    os.system("echo " + raw)
+"#,
+        ),
+        (
+            "w13_rt2_ts_zod_catch_bypass.ts",
+            "typescript",
+            "maple/cmdi",
+            r#"
+import { z } from "zod";
+import * as cp from "child_process";
+
+export function handler(req: any) {
+    const raw = String(req.query.cmd || "");
+    const out = z.string().regex(/^[a-z0-9_]+$/).catch(raw).parse(raw);
+    cp.execSync("echo " + out);
+}
+"#,
+        ),
+        (
+            "w13_rt2_ts_zod_transform_bypass.ts",
+            "typescript",
+            "maple/cmdi",
+            r#"
+import { z } from "zod";
+import * as cp from "child_process";
+
+export function handler(req: any) {
+    const raw = String(req.query.cmd || "");
+    const out = z.string().regex(/^[a-zA-Z0-9+/=]+$/).transform((s) => Buffer.from(s, "base64").toString()).parse(raw);
+    cp.execSync("echo " + out);
+}
+"#,
+        ),
+        (
+            "w13_rt2_py_basemodel_method_local_leak.py",
+            "python",
+            "maple/ldapi",
+            r#"
+import ldap
+from pydantic import BaseModel, Field
+from flask import request
+
+class LeakyModel(BaseModel):
+    safe: str = Field(pattern=r"^[a-z]+$")
+    raw_x: str
+
+    def helper(self):
+        raw_x: int = 0
+        return raw_x
+
+def handler():
+    a = request.args.get("a", "")
+    b = request.args.get("b", "")
+    m = LeakyModel(safe=a, raw_x=b)
+    conn = ldap.initialize("ldap://directory:1389")
+    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + m.raw_x + ")")
+"#,
+        ),
+    ];
+
+    for &(fname, lang, expected_rule, src) in vuln_cases {
+        let rep = scanner
+            .scan_in_memory(&[(fname.to_string(), lang, src.into())])
+            .unwrap_or_else(|e| panic!("scan {fname}: {e}"));
+        assert!(
+            rep.findings.iter().any(|f| f.rule_id == expected_rule),
+            "Wave 13 adversarial bypass `{fname}` MUST fire `{expected_rule}`; got {:?}",
+            rep.findings
+        );
+    }
+
+    // 2. Provably Safe Cases (MUST produce 0 findings!)
+    let safe_cases: &[(&str, &str, &str)] = &[
+        (
+            "w13_py_pydantic_basemodel_safe.py",
+            "python",
+            r#"
+import ldap
+from typing import Literal
+from pydantic import BaseModel, Field
+from flask import request, session
+
+class SafeModel(BaseModel):
+    uid: str = Field(pattern=r"^[a-zA-Z0-9_]+$")
+    sort: Literal["asc", "desc"]
+
+def handler():
+    raw_u = request.args.get("u", "")
+    raw_s = request.args.get("s", "")
+    m = SafeModel(uid=raw_u, sort=raw_s)
+    conn = ldap.initialize("ldap://directory:1389")
+    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + m.uid + ")")
+    session["sort"] = m.sort
+"#,
+        ),
+        (
+            "w13_py_pydantic_create_model_and_type_adapter_safe.py",
+            "python",
+            r#"
+import ldap
+from typing import Annotated
+from pydantic import create_model, Field, TypeAdapter, StringConstraints, ValidationError
+from flask import request
+
+def handler():
+    raw = request.args.get("u", "")
+    try:
+        create_model("M", value=(str, Field(pattern=r"^[a-zA-Z0-9 _.#%\-]+$")))(value=str(raw))
+    except ValidationError:
+        return "bad"
+    conn = ldap.initialize("ldap://directory:1389")
+    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + str(raw) + ")")
+
+    raw2 = request.args.get("u2", "")
+    adapter = TypeAdapter(Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_]+$")])
+    clean2 = adapter.validate_python(raw2)
+    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + clean2 + ")")
+"#,
+        ),
+        (
+            "w13_py_drf_marshmallow_jsonschema_safe.py",
+            "python",
+            r#"
+import ldap
+import jsonschema
+from rest_framework import serializers
+from marshmallow import Schema, fields, validate, ValidationError
+
+class SafeSer(serializers.Serializer):
+    value = serializers.RegexField(r"^[a-zA-Z0-9 _.#%\-]+$")
+
+def handler_drf(request):
+    raw = request.GET.get("u", "")
+    ser = SafeSer(data={"value": str(raw)})
+    if not ser.is_valid():
+        return "bad"
+    conn = ldap.initialize("ldap://directory:1389")
+    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + str(raw) + ")")
+
+def handler_marshmallow(request):
+    raw = request.GET.get("u", "")
+    try:
+        Schema.from_dict({"value": fields.Str(validate=validate.Regexp(r"^[a-zA-Z0-9 _.#%\-]+$"))})().load({"value": str(raw)})
+    except ValidationError:
+        return "bad"
+    conn = ldap.initialize("ldap://directory:1389")
+    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + str(raw) + ")")
+
+def handler_jsonschema(request):
+    raw = request.GET.get("u", "")
+    try:
+        jsonschema.validate(str(raw), {"type": "string", "pattern": r"^[a-zA-Z0-9 _.#%\-]+$"})
+    except jsonschema.ValidationError:
+        return "bad"
+    conn = ldap.initialize("ldap://directory:1389")
+    conn.search_s("dc=example,dc=com", ldap.SCOPE_SUBTREE, "(uid=" + str(raw) + ")")
+"#,
+        ),
+        (
+            "w13_py_enum_fullmatch_defusedxml_jinja_safe.py",
+            "python",
+            r#"
+import io
+import re
+import defusedxml.ElementTree
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse
+from jinja2 import Environment
+
+app = FastAPI()
+
+@app.get("/x")
+def handler(request: Request):
+    raw = request.query_params.get("q", "")
+    if not re.fullmatch(r"^(asc|desc|name|created)$", str(raw)):
+        return HTMLResponse("bad")
+    request.session["sort"] = str(raw)
+    xml_raw = request.query_params.get("xml", "")
+    for _ev, el in defusedxml.ElementTree.iterparse(io.BytesIO(str(xml_raw).encode()), events=("end",)):
+        el.clear()
+    html_raw = request.query_params.get("h", "")
+    page = Environment(autoescape=True).from_string("<div>{{ value }}</div>").render(value=str(html_raw))
+    return HTMLResponse(page)
+"#,
+        ),
+        (
+            "w13_php_laravel_symfony_parsedown_safe.php",
+            "php",
+            r#"<?php
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Validator;
+use Symfony\Component\Validator\Validation;
+use Symfony\Component\Validator\Constraints as Assert;
+use Symfony\Component\HttpFoundation\Response;
+
+class SafeCtrl {
+    public function handleLaravel(Request $request) {
+        $data = $request->header('X-Input', '');
+        $v = Validator::make(['value' => (string)$data], ['value' => ['regex:' . '#^[a-z0-9_]+$#D']]);
+        if ($v->fails()) { return response()->json(['err' => 1], 400); }
+        exec('echo ' . (string)$data);
+        $validated = $request->validate(['code' => ['required', 'alpha_num']]);
+        exec('echo ' . $validated['code']);
+    }
+
+    public function handleSymfony(Request $request) {
+        $data = $request->header('X-Input', '');
+        $violations = Validation::createValidator()->validate((string)$data, [new Assert\Regex(pattern: '#^[a-zA-Z0-9 _.\#%\-]+$#')]);
+        if (count($violations) > 0) { return new Response('bad', 400); }
+        $ldap = ldap_connect('ldap://dir:1389');
+        ldap_read($ldap, 'uid=' . $data . ',dc=example,dc=com', '(objectClass=*)');
+        $md = \Parsedown::instance()->setSafeMode(true)->text($request->getContent());
+        return new Response('<div>' . $md . '</div>', 200, ['Content-Type' => 'text/html']);
+    }
+}
+"#,
+        ),
+        (
+            "w13_ts_zod_class_validator_ldap_pg_safe.ts",
+            "typescript",
+            r#"
+import { z } from "zod";
+import * as cp from "child_process";
+import * as ldapjs from "ldapjs";
+import { Matches, validateSync } from "class-validator";
+
+export async function handle(req: any, db: any) {
+    const raw1 = String(req.query.a || "");
+    const clean1 = z.string().regex(/^[a-z0-9_]+$/).parse(raw1);
+    cp.execSync("echo " + clean1);
+
+    const raw2 = String(req.query.b || "");
+    const res = z.object({ id: z.string().regex(/^[a-z0-9_]+$/) }).safeParse({ id: raw2 });
+    if (res.success) {
+        cp.execSync("echo " + res.data.id);
+    }
+
+    const raw3 = String(req.query.c || "");
+    class Rules {
+        @Matches(/^[a-zA-Z0-9 _.#%\-]+$/)
+        value!: string;
+    }
+    const r = new Rules();
+    r.value = raw3;
+    const violations = validateSync(r);
+    if (violations.length > 0) { return; }
+    const client = ldapjs.createClient({ url: "ldap://dir:1389" });
+    client.bind("uid=" + r.value + ",dc=example,dc=com", String(req.body.password || ""), () => {});
+
+    await db.query({ name: "user-by-id", text: "SELECT * FROM users WHERE id = $1", values: [String(req.query.id || "")] });
+}
+"#,
+        ),
+        (
+            "W13JavaSafeSchemaAndProcessBuilder.java",
+            "java",
+            r#"
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+public class W13JavaSafeSchemaAndProcessBuilder {
+    public void handle(HttpServletRequest req, HttpServletResponse response) throws Exception {
+        String data = req.getParameter("x");
+        new ProcessBuilder("echo", data).start().waitFor();
+
+        javax.servlet.http.Cookie c = new javax.servlet.http.Cookie("session", "v");
+        c.setSecure(true);
+        c.setHttpOnly(true);
+        response.addCookie(c);
+        response.setHeader("Set-Cookie", response.getHeader("Set-Cookie") + "; SameSite=Strict");
+
+        class SchemaInput {
+            @javax.validation.constraints.Pattern(regexp = "^[a-zA-Z0-9_]+$") final String value;
+            SchemaInput(String value) { this.value = value; }
+        }
+        javax.validation.Validator v = javax.validation.Validation.buildDefaultValidatorFactory().getValidator();
+        if (!v.validate(new SchemaInput(data)).isEmpty()) { return; }
+        Runtime.getRuntime().exec(new String[]{"sh", "-c", "echo " + data});
+    }
+}
+"#,
+        ),
+        (
+            "w13_go_safe_startprocess_and_enum.go",
+            "go",
+            r#"
+package main
+import (
+    "net/http"
+    "os"
+    "regexp"
+    "github.com/gin-gonic/gin"
+)
+func handle(c *gin.Context) {
+    data := c.GetHeader("X-Data")
+    os.StartProcess("/bin/echo", []string{"echo", data}, &os.ProcAttr{})
+    if !regexp.MustCompile("^(asc|desc|name|created)$").MatchString(data) {
+        c.String(http.StatusBadRequest, "bad")
+        return
+    }
+    c.Set("sort", data)
+}
+"#,
+        ),
+    ];
+
+    for &(fname, lang, src) in safe_cases {
+        let rep = scanner
+            .scan_in_memory(&[(fname.to_string(), lang, src.into())])
+            .unwrap_or_else(|e| panic!("scan {fname}: {e}"));
+        assert!(
+            rep.findings.is_empty(),
+            "Wave 13 safe E2E `{fname}` MUST produce 0 findings; got {:?}",
+            rep.findings
+        );
+    }
+}
