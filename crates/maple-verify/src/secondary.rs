@@ -802,6 +802,324 @@ fn dangerous_html_attribute_charset(attr_name: &str) -> Option<MapleCharSet128> 
     }
 }
 
+/// Template interpolation syntax fed into the unified Ironoak HTML+JS template
+/// XSS prover [`verify_template_xss`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateSyntax {
+    /// Auto-escaped `{{ ... }}` templates (Jinja2, minijinja, Twig, Blade, Django,
+    /// Handlebars, Go `html/template`).
+    BraceDouble,
+    /// ERB `<%= ... %>` templates (`require_explicit_escape` distinguishes raw `ERB.new`
+    /// from auto-escaped ActionView / Rails templates).
+    Erb { require_explicit_escape: bool },
+    /// XSLT stylesheets (`<xsl:value-of .../>` and `{...}` attribute value templates).
+    Xslt,
+}
+
+/// Unified Ironoak-backed template XSS verifier.
+///
+/// Replaces all per-engine hand-rolled HTML/attribute byte scanners: checks only
+/// the template language's own unescaped escape hatches, substitutes [`TAINT_SENTINEL`]
+/// into every auto-escaped interpolation slot, and delegates 100% of HTML/attribute/
+/// `<script>`/`<style>`/URI/event-handler parsing to Ironoak's real HTML assembly
+/// parser via [`verify_html_sink`].
+pub fn verify_template_xss(template: &str, syntax: TemplateSyntax) -> SinkVerdict {
+    let raw_injectable = |ctx: &str| SinkVerdict::Injectable {
+        context: ctx.to_string(),
+        bypasses_html_escape: true,
+        required_charset: HTML_PLAIN_TEXT_CHARSET,
+    };
+
+    let substituted = match syntax {
+        TemplateSyntax::BraceDouble => match lower_brace_double_template(template) {
+            Ok(s) => s,
+            Err(ctx) => return raw_injectable(ctx),
+        },
+        TemplateSyntax::Erb {
+            require_explicit_escape,
+        } => match lower_erb_template(template, require_explicit_escape) {
+            Ok(s) => s,
+            Err(ctx) => return raw_injectable(ctx),
+        },
+        TemplateSyntax::Xslt => match lower_xslt_template(template) {
+            Ok(s) => s,
+            Err(ctx) => return raw_injectable(ctx),
+        },
+    };
+
+    verify_html_sink(&substituted, true)
+}
+
+fn lower_brace_double_template(tpl: &str) -> Result<String, &'static str> {
+    let low = tpl.to_ascii_lowercase();
+    if low.contains("{!!")
+        || low.contains("{{{")
+        || low.contains("<?php")
+        || low.contains("<?=")
+        || low.contains("@php")
+    {
+        return Err("raw unescaped template directive");
+    }
+
+    let bytes = tpl.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 32);
+    let mut i = 0usize;
+    while i < n {
+        if i + 1 < n && bytes[i] == b'{' {
+            match bytes[i + 1] {
+                b'{' => {
+                    let Some(rel_end) = tpl[i + 2..].find("}}") else {
+                        return Err("unclosed template interpolation");
+                    };
+                    let expr = &tpl[i + 2..i + 2 + rel_end];
+                    let compact: String = expr
+                        .chars()
+                        .filter(|c| !c.is_ascii_whitespace())
+                        .collect::<String>()
+                        .to_ascii_lowercase();
+                    if compact.contains("|safe")
+                        || compact.contains("|raw")
+                        || compact.contains("raw(")
+                        || compact.contains("markupsafe")
+                        || compact.contains("markup(")
+                    {
+                        return Err("unescaped raw template filter");
+                    }
+                    out.push_str(TAINT_SENTINEL);
+                    i = i + 2 + rel_end + 2;
+                    continue;
+                }
+                b'%' => {
+                    let Some(rel_end) = tpl[i + 2..].find("%}") else {
+                        return Err("unclosed template control block");
+                    };
+                    let blk = tpl[i + 2..i + 2 + rel_end].to_ascii_lowercase();
+                    if blk.contains("autoescape")
+                        && (blk.contains("false")
+                            || blk.contains("off")
+                            || blk.contains("none")
+                            || blk.contains('0'))
+                    {
+                        return Err("template autoescape disabled");
+                    }
+                    i = i + 2 + rel_end + 2;
+                    continue;
+                }
+                b'#' => {
+                    let Some(rel_end) = tpl[i + 2..].find("#}") else {
+                        return Err("unclosed template comment");
+                    };
+                    i = i + 2 + rel_end + 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let ch = tpl[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Ok(out)
+}
+
+fn is_single_explicit_erb_escape(expr: &str) -> bool {
+    let t = expr.trim();
+    const ESCAPERS: &[&str] = &[
+        "h(",
+        "u(",
+        "html_escape(",
+        "escape_html(",
+        "cgi.escapehtml(",
+        "erb::util.h(",
+        "erb::util.html_escape(",
+        "rack::utils.escape_html(",
+    ];
+    let t_low = t.to_ascii_lowercase();
+    let Some(prefix_len) = ESCAPERS
+        .iter()
+        .find(|p| t_low.starts_with(**p))
+        .map(|p| p.len())
+    else {
+        return false;
+    };
+    if !t.ends_with(')') {
+        return false;
+    }
+    // Verify the opening `(` of the escaper closes at the very last byte (rejects `h(a) + b`).
+    let mut depth = 0i32;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut esc = false;
+    for (idx, b) in t.as_bytes().iter().enumerate().skip(prefix_len - 1) {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if in_sq {
+            if *b == b'\\' {
+                esc = true;
+            } else if *b == b'\'' {
+                in_sq = false;
+            }
+            continue;
+        }
+        if in_dq {
+            if *b == b'\\' {
+                esc = true;
+            } else if *b == b'"' {
+                in_dq = false;
+            }
+            continue;
+        }
+        match *b {
+            b'\'' => in_sq = true,
+            b'"' => in_dq = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return idx + 1 == t.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn lower_erb_template(tpl: &str, require_explicit_escape: bool) -> Result<String, &'static str> {
+    let bytes = tpl.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 32);
+    let mut i = 0usize;
+    while i < n {
+        if i + 1 < n && bytes[i] == b'<' && bytes[i + 1] == b'%' {
+            let Some(rel_end) = tpl[i + 2..].find("%>") else {
+                return Err("unclosed ERB tag");
+            };
+            let body = &tpl[i + 2..i + 2 + rel_end];
+            if body.starts_with('#') {
+                i = i + 2 + rel_end + 2;
+                continue;
+            }
+            if body.starts_with("==") || body.starts_with("-=") {
+                return Err("raw ERB output tag");
+            }
+            if let Some(expr_raw) = body.strip_prefix('=') {
+                let expr = expr_raw.trim().trim_end_matches('-').trim();
+                let compact: String = expr
+                    .chars()
+                    .filter(|c| !c.is_ascii_whitespace())
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                if compact.contains("raw(")
+                    || compact.contains(".html_safe")
+                    || compact.contains("safebuffer")
+                    || compact.starts_with("raw")
+                        && expr
+                            .get(3..4)
+                            .is_some_and(|c| c.starts_with(|ch: char| ch.is_ascii_whitespace()))
+                {
+                    return Err("raw ERB expression");
+                }
+                if require_explicit_escape && !is_single_explicit_erb_escape(expr) {
+                    return Err("unescaped ERB output");
+                }
+                out.push_str(TAINT_SENTINEL);
+            } else {
+                let code_low = body.to_ascii_lowercase();
+                if code_low.contains("_erbout")
+                    || code_low.contains("@_out_buf")
+                    || code_low.contains("concat(")
+                    || code_low.contains("safe_concat")
+                {
+                    return Err("direct ERB output buffer write");
+                }
+            }
+            i = i + 2 + rel_end + 2;
+            continue;
+        }
+        let ch = tpl[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Ok(out)
+}
+
+fn lower_xslt_template(tpl: &str) -> Result<String, &'static str> {
+    let compact: String = tpl
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if compact.contains("disable-output-escaping=\"yes\"")
+        || compact.contains("disable-output-escaping='yes'")
+        || compact.contains("<xsl:attribute")
+        || compact.contains("<xsl:copy-of")
+    {
+        return Err("raw XSLT output or dynamic attribute");
+    }
+
+    // Substitute `<xsl:value-of .../>` with `TAINT_SENTINEL`, strip XML/XSLT wrapper tags,
+    // and substitute `{...}` attribute value templates inside HTML tag headers with `TAINT_SENTINEL`.
+    let bytes = tpl.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 32);
+    let mut i = 0usize;
+    let mut in_html_tag = false;
+    while i < n {
+        if bytes[i] == b'<' {
+            let rest_low = tpl[i..].to_ascii_lowercase();
+            if rest_low.starts_with("<?") {
+                if let Some(end) = tpl[i + 2..].find("?>") {
+                    i = i + 2 + end + 2;
+                    continue;
+                }
+            } else if rest_low.starts_with("<xsl:value-of") {
+                if let Some(end) = tpl[i..].find('>') {
+                    let is_self_closing = tpl[i..i + end].trim_end().ends_with('/');
+                    i = i + end + 1;
+                    if !is_self_closing
+                        && let Some(close) = tpl[i..].to_ascii_lowercase().find("</xsl:value-of>")
+                    {
+                        i += close + "</xsl:value-of>".len();
+                    }
+                    out.push_str(TAINT_SENTINEL);
+                    continue;
+                }
+            } else if (rest_low.starts_with("<xsl:") || rest_low.starts_with("</xsl:"))
+                && let Some(end) = tpl[i..].find('>')
+            {
+                i = i + end + 1;
+                continue;
+            }
+            in_html_tag = true;
+            out.push('<');
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'>' {
+            in_html_tag = false;
+            out.push('>');
+            i += 1;
+            continue;
+        }
+        if in_html_tag && bytes[i] == b'{' {
+            if let Some(end) = tpl[i + 1..].find('}') {
+                out.push_str(TAINT_SENTINEL);
+                i = i + 1 + end + 1;
+                continue;
+            }
+            return Err("unclosed XSLT attribute value template");
+        }
+        let ch = tpl[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Ok(out)
+}
+
 // =============================================================================
 // Bash Secondary Verification
 // =============================================================================
@@ -3685,5 +4003,126 @@ mod tests {
             prove_url_origin_invariance("/__MAPLE_H0__", &redir_alnum, 11),
             UrlVerdict::OriginInvariant { .. }
         ));
+    }
+
+    #[test]
+    fn unified_ironoak_template_xss_prover_handles_brace_erb_and_xslt() {
+        // 1. BraceDouble (Jinja2, minijinja, Blade, Twig, Go html/template)
+        assert!(matches!(
+            verify_template_xss(
+                "<p>Héllo — {{ user }}</p><div class=\"{{ cls }}\">{{ msg }}</div>",
+                TemplateSyntax::BraceDouble
+            ),
+            SinkVerdict::Safe { .. }
+        ));
+        for unsafe_brace in [
+            "{{ x |  safe }}",
+            "<p>{!! $x !!}</p>",
+            "<p>{{{ x }}}</p>",
+            "<p><?php echo $x; ?></p>",
+            "<p>@php echo $x; @endphp</p>",
+            "{% autoescape false %}<p>{{ x }}</p>{% endautoescape %}",
+            "<a href=\" {{ x }}\">go</a>",
+            "<a href=\"{{ $url }}\">go</a>",
+            "<script>var u = '{{ x }}';</script>",
+            "<style>body { color: {{ x }}; }</style>",
+            "<div onclick=\"{{ x }}\"></div>",
+            "<div data-x={{ x }}></div>",
+        ] {
+            assert!(
+                matches!(
+                    verify_template_xss(unsafe_brace, TemplateSyntax::BraceDouble),
+                    SinkVerdict::Injectable { .. }
+                ),
+                "expected BraceDouble Injectable for `{unsafe_brace}`"
+            );
+        }
+
+        // 2. ERB (auto-escaped Rails vs raw ERB requiring explicit `h(...)`)
+        assert!(matches!(
+            verify_template_xss(
+                "<p><%= user %></p>",
+                TemplateSyntax::Erb {
+                    require_explicit_escape: false
+                }
+            ),
+            SinkVerdict::Safe { .. }
+        ));
+        assert!(matches!(
+            verify_template_xss(
+                "<p><%= h(user) %></p>",
+                TemplateSyntax::Erb {
+                    require_explicit_escape: true
+                }
+            ),
+            SinkVerdict::Safe { .. }
+        ));
+        assert!(matches!(
+            verify_template_xss(
+                "<p><%= user %></p>",
+                TemplateSyntax::Erb {
+                    require_explicit_escape: true
+                }
+            ),
+            SinkVerdict::Injectable { .. }
+        ));
+        for unsafe_erb in [
+            "<p><%=  raw(x) %></p>",
+            "<p><%= x.html_safe %></p>",
+            "<p><%-= x %></p>",
+            "<p><%== x %></p>",
+            "<% _erbout << x %>",
+            "<a href='<%= h(x) %>'>go</a>",
+            "<script><%= h(x) %></script>",
+            "<p><%= h(a) + b %></p>",
+        ] {
+            assert!(
+                matches!(
+                    verify_template_xss(
+                        unsafe_erb,
+                        TemplateSyntax::Erb {
+                            require_explicit_escape: true
+                        }
+                    ),
+                    SinkVerdict::Injectable { .. }
+                ),
+                "expected ERB Injectable for `{unsafe_erb}`"
+            );
+        }
+
+        // 3. XSLT
+        assert!(matches!(
+            verify_template_xss(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+                   <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+                     <xsl:output method="html" omit-xml-declaration="yes"/>
+                     <xsl:template match="/"><p>Héllo — <xsl:value-of select="$x"/></p></xsl:template>
+                   </xsl:stylesheet>"#,
+                TemplateSyntax::Xslt
+            ),
+            SinkVerdict::Safe { .. }
+        ));
+        for unsafe_xslt in [
+            r#"<p><xsl:value-of select="$x" disable-output-escaping = "yes"/></p>"#,
+            r#"<p><xsl:value-of select="$x" disable-output-escaping='yes'/></p>"#,
+            r#"<script><xsl:value-of select="$x"/></script>"#,
+            r#"<STYLE><xsl:value-of select="$x"/></STYLE>"#,
+            r#"<a><xsl:attribute name="href"><xsl:value-of select="$u"/></xsl:attribute></a>"#,
+            r#"<a href="{$url}">x</a>"#,
+            r#"<a xlink:href = "{$url}">x</a>"#,
+            r#"<img src="{$x}"/>"#,
+            r#"<form action="{$x}"/>"#,
+            r#"<button formaction = "{$x}"/>"#,
+            r#"<div ONERROR = "{$x}"/>"#,
+            r#"<img/onload="{$x}"/>"#,
+        ] {
+            assert!(
+                matches!(
+                    verify_template_xss(unsafe_xslt, TemplateSyntax::Xslt),
+                    SinkVerdict::Injectable { .. }
+                ),
+                "expected XSLT Injectable for `{unsafe_xslt}`"
+            );
+        }
     }
 }

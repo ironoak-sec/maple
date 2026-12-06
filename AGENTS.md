@@ -78,6 +78,15 @@ Maple MUST NEVER degenerate into a whack-a-mole pattern matcher. **The following
     - Never validate a quoted string literal using bare `starts_with(q) && ends_with(q)` (which matches `"/var/uploads" + attacker + "/"` and `#"a"# + u + #"/"#`!): walk the interior bytes respecting escapes and reject premature closing delimiters or overlapping prefix/suffix lengths.
     - Raw-literal syntax is strictly language-specific: `"""..."""` is raw in Kotlin/C# ONLY, NEVER in Python/Java/Swift (which require `r"""..."""` or `#"""..."""#`).
     - Relational path confinement (`canonical(join(B, U)).startsWith(B + sep)`) proves `cand ⊆ B`, NOT that `B` itself is untainted: when `B` is a typed directory parameter (`File`/`Path`/`URL`), transfer `B`'s taint onto `cand` (`cand := sanitize(cand, HAZ_PATH) ⊔ B`) so inter-procedural callers passing attacker-controlled `File(rawDir)` STILL fire Path Traversal!
+13. **ZERO Third-Party Library / Framework `if`-Trees in `maple-lower/src/lower/`:**
+    - The compiler lowerer (`crates/maple-lower/src/lower/`) implements **language semantics ONLY** (control flow, scopes, closures, containers/fields, string/format composition, branch predicates, calls/returns).
+    - **NEVER** write imperative Rust AST/string-scraping branches for third-party frameworks or libraries (`Pydantic`, `DRF`, `Marshmallow`, `jsonschema`, `Zod`, `class-validator`, `Laravel`, `Symfony`, `Blade`, `Parsedown`, `Rails`, `Jackson`, `XStream`, `SnakeYAML`, `PolicyFactory`, `JAX-RS`, `StreamingOutput`, `defusedxml`, `ERB`, `Jinja2`, `minijinja`, etc.) inside `lower/`.
+    - Any external API boundary contract (`Source`, `Sink`, `Typestate`, `Sanitize`, `Propagate`, `TemplateRender`, `ParameterizedSink`) MUST live as compact, auditable **declarative data** in `crates/maple-lower/src/effects.rs` or `crates/maple-lower/src/catalog.rs` (shared identically by CST and balanced-token lowerers) — NEVER as bespoke imperative code in `lower_call_expr`.
+14. **ZERO Ad-Hoc HTML/XML/SQL/Shell Template Byte-Scanners in `maple-lower`:**
+    - Never hand-roll byte/substring scanners in `maple-lower` to check `<script>`, `<style>`, `href=`, `on*=`, or HTML/SQL/Bash breakout contexts for ERB, Jinja, Blade, XSLT, or any other template engine.
+    - ALL template XSS/injection proofs MUST flow through the single unified Ironoak-backed verifier in `crates/maple-verify/src/secondary.rs` (`verify_template_xss`, `verify_html_sink`, `prove_differential_ast`).
+15. **Modular Compiler Hygiene (No 50k-Line Monoliths):**
+    - Keep `crates/maple-lower/src/lower/` cleanly separated by compiler phase (`mod.rs`, `builder.rs`, `stmt.rs`, `expr.rs`, `call.rs`, `guards.rs`, `bash.rs`, `flat.rs`, `helpers.rs`), with shared declarative effect dispatch in `effects.rs`. Never dump unrelated features into a single giant recursive function.
 
 ---
 
