@@ -43,6 +43,36 @@ Every SAST/IaC vulnerability Maple solves reduces to **4 mathematical primitives
 
 ## 3. Anti-Whack-a-Mole & Anti-Benchmaxing Constitution
 
+### What "Whack-a-Mole" Actually Means (Read Before Writing ANY Code)
+
+**Whack-a-mole is NOT just naive regexes or `func.contains("sanitize")` hacks.** Even "smart", Red-Teamed, 200-line Rust code is **still whack-a-mole** if it solves **one library, one API shape, one template engine, or one benchmark case at a time** instead of strengthening a general compiler, IR, or grammar primitive.
+
+You are doing **whack-a-mole** if ANY of these are true:
+- **Per-library imperative code:** You see a benchmark FP/FN using Library X (`Pydantic`, `Zod`, `Blade`, `XStream`, `Jackson`, `JAX-RS`, `Laravel`, `Symfony`, `Marshmallow`, `class-validator`, `Rails validates`, `Parsedown`, `minijinja`, `ERB`, ...) and write a custom `if method_lower == "..."` branch, custom string scraper, or custom `HashSet<u16>` field on `FnBuilder` specifically for Library X.
+- **Reinventing a parser with ad-hoc byte scans:** You write a hand-rolled scanner looking for `<script`, `href=`, `on*=`, `SELECT`, `;`, or quotes inside `maple-lower` instead of using **Ironoak's real assembly parser** in `maple-verify`.
+- **Symptom patching (the Red-Team bloat trap):** A Red-Team bypass breaks your special-case `if` branch, so you add 50 more lines of special-case checks to patch *that* branch — instead of realizing the special-case branch shouldn't exist at all.
+- **Unbounded code growth per new library:** Adding support for the N+1th framework or API requires writing N+1th imperative Rust function in `lower/` instead of either (a) working automatically via language/IR semantics, or (b) adding a 3–5 line declarative data row in `effects.rs`/`catalog.rs`.
+- **Benchmark-case chasing:** You inspect a failing benchmark file and write logic shaped around that specific idiom rather than asking *"what general language, CFG, dataflow, typestate, interval, or grammar property is Maple missing?"*
+
+#### Side-by-Side: Whack-a-Mole vs. Real Engineering
+
+| Whack-a-Mole (REJECTED — even if Red-Teamed!) | Real First-Principles Engineering (REQUIRED) |
+| :--- | :--- |
+| Writing 4 separate HTML/attribute byte-scanners in `lower/` for ERB, Jinja2, Blade, and XSLT | **1** unified `verify_template_xss` in `maple-verify` that substitutes sentinels and runs **Ironoak's real HTML+JS assembly parser** |
+| Writing 10 bespoke string scrapers (`compile_zod_schema_expr`, `compile_php_laravel_rule_expr`, `prescan_py_schema_classes`, `prescan_ts_class_validator_fields`, ...) | Body-driven inter-procedural IR summary synthesis, language-spec type narrowing, and general algebraic regex/charset compilation |
+| Adding 6 separate `HashSet<u16>` fields to `FnBuilder`/`FlowSnapshot` (`jackson_default_typing_vars`, `safe_deser_vars`, `parsedown_safe_vars`, `xslt_unsafe_escaping_vars`, ...) | **1** generic dual-lattice typestate (`ts_must_safe` ∩ / `ts_may_unsafe` ∪) driven by compact declarative data rows in `effects.rs` |
+| Checking `if method_lower.contains("streamingoutput")` to lift one Java anonymous class | Generically lifting **any** Java anonymous subclass body / return-capture via standard language semantics |
+| Duplicating an API special case in both `lower/call.rs` and `lower/flat.rs` | Expressing the boundary contract once as declarative data in `effects.rs`, executed identically by both lowerers |
+
+#### Mandatory 3-Question Litmus Test (Before Writing Any Change)
+1. **Unseen-library test:** *"If a completely different library or in-house wrapper did the exact same thing with a different name, would my fix still work?"* If **no**, you are probably writing whack-a-mole — push the fix down to Ironoak grammar, IR/CFG dataflow, inter-procedural summary inference, or the differential AST prover.
+2. **Data-vs-code test:** *"If this truly is an external stdlib/boundary API contract (source, sink, typestate transition, template render), can it be a 3–8 line declarative row in `effects.rs` / `catalog.rs` with ZERO new code in `lower/`?"* If **no**, stop and redesign the general primitive.
+3. **Code-size test:** *"Does this change shrink or simplify the architecture, or does it bolt another bespoke `if` branch onto `lower/call.rs`?"* Never trade +200 lines of library-specific code for +5 benchmark cases.
+
+---
+
+### Hard Anti-Whack-a-Mole Laws
+
 Maple MUST NEVER degenerate into a whack-a-mole pattern matcher. **The following patterns are STRICTLY FORBIDDEN and will be REJECTED on sight:**
 
 1. **NO Framework, Library, Repo, or Benchmark Name Lists:**
