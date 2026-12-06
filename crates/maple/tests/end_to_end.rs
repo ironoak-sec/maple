@@ -2097,13 +2097,13 @@ def ssrf_cases(request):
         py_ssrf_hits
     );
     assert!(
-        !py_ssrf_hits.iter().any(|f| f.location.start_line == 16),
-        "fetch(f\"http://127.0.0.1:{{guarded_port}}/mcp\") excluding @/\\?# must be suppressed (line 16); got {:?}",
+        py_ssrf_hits.iter().any(|f| f.location.start_line == 16),
+        "fetch(f\"http://127.0.0.1:{{guarded_port}}/mcp\") MUST still fire maple/ssrf (attacker-controlled loopback port enables internal service SSRF, line 16); got {:?}",
         py_ssrf_hits
     );
     assert!(
-        rep_ssrf.stats.secondary_suppressed >= 2,
-        "expected both Case A (static authority) and Case B (loopback guarded port) SSRF hits to be suppressed; stats = {:?}",
+        rep_ssrf.stats.secondary_suppressed >= 1,
+        "expected Case A (static authority) SSRF hit to be suppressed; stats = {:?}",
         rep_ssrf.stats
     );
 }
@@ -2370,4 +2370,968 @@ void custom_free(void *ptr) {
         "mutually exclusive #ifdef/#elif/#else arms must never produce UAF/DF; got {:?}",
         rep_c.findings
     );
+}
+
+#[test]
+fn wave2b_rta_jobrunner_must_never_shadow_cursor_execute() {
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+    let job_runner_py = r#"
+class JobRunner:
+    def execute(self, job_name):
+        return len(job_name)
+"#;
+    let app_py = r#"
+from flask import request
+def search_users():
+    name = request.args.get("name")
+    cursor.execute("SELECT * FROM users WHERE name = '" + name + "'")
+"#;
+    let rep = scanner
+        .scan_in_memory(&[
+            ("jobs.py".to_string(), "python", job_runner_py.into()),
+            ("app.py".to_string(), "python", app_py.into()),
+        ])
+        .expect("scan python files");
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli" && f.location.path == "app.py"),
+        "Unrelated JobRunner.execute MUST NEVER shadow cursor.execute SQLi; got {:?}",
+        rep.findings
+    );
+}
+
+#[test]
+fn wave2b_pass_through_constructor_wrapper_and_ast_unit_tests() {
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+
+    // 1. Java: `Classes.getClass` -> `Class.forName` (receiver token match -> suppressed),
+    //    bare pass-through constructor `FileWrapper(String p)` -> suppressed,
+    //    constructor WITH `Const + Hole` injection shape `BadQuery(String u)` -> MUST STILL FIRE,
+    //    `@Test` method & `TestCase` subclass method -> unit-test suppressed!
+    let java_src = r#"import java.io.File;
+import java.sql.Statement;
+public class Classes {
+    public static Class<?> getClass(String name) throws Exception {
+        return Class.forName(name);
+    }
+}
+public class FileWrapper {
+    public File f;
+    public FileWrapper(String p) {
+        this.f = new File(p);
+    }
+}
+public class BadQuery {
+    public BadQuery(Statement stmt, String user) throws Exception {
+        stmt.execute("SELECT * FROM users WHERE name = '" + user + "'");
+    }
+}
+public class SampleTests {
+    @Test
+    public void verifySql(Statement stmt, String user) throws Exception {
+        stmt.execute("SELECT * FROM users WHERE name = '" + user + "'");
+    }
+}
+public class LegacySuite extends TestCase {
+    public void checkQuery(Statement stmt, String user) throws Exception {
+        stmt.execute("SELECT * FROM users WHERE name = '" + user + "'");
+    }
+}
+"#;
+    let rep_java = scanner
+        .scan_in_memory(&[("Helpers.java".to_string(), "java", java_src.into())])
+        .expect("scan Helpers.java");
+
+    assert!(
+        !rep_java.findings.iter().any(|f| f.location.start_line == 5),
+        "Classes.getClass -> Class.forName pass-through wrapper must be suppressed; got {:?}",
+        rep_java.findings
+    );
+    assert!(
+        !rep_java
+            .findings
+            .iter()
+            .any(|f| f.location.start_line == 11),
+        "Bare pass-through constructor FileWrapper(String p) must be suppressed; got {:?}",
+        rep_java.findings
+    );
+    assert!(
+        rep_java
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli" && f.location.start_line == 16),
+        "Constructor BadQuery with Const+Hole SQLi shape MUST still fire at line 16; got {:?}",
+        rep_java.findings
+    );
+    assert!(
+        !rep_java
+            .findings
+            .iter()
+            .any(|f| f.location.start_line == 22),
+        "@Test annotated method must be recognized as unit test; got {:?}",
+        rep_java.findings
+    );
+    assert!(
+        !rep_java
+            .findings
+            .iter()
+            .any(|f| f.location.start_line == 27),
+        "TestCase subclass method must be recognized as unit test; got {:?}",
+        rep_java.findings
+    );
+
+    // 2. Go: `*testing.T` parameter marks unit-test harness (not a public library API root).
+    let go_src = r#"package demo
+import (
+    "os/exec"
+    "testing"
+)
+func RunHelper(t *testing.T, arg string) {
+    exec.Command("sh", "-c", "echo " + arg).Run()
+}
+func RealLibraryExec(arg string) {
+    exec.Command("sh", "-c", "echo " + arg).Run()
+}
+"#;
+    let rep_go = scanner
+        .scan_in_memory(&[("helpers.go".to_string(), "go", go_src.into())])
+        .expect("scan helpers.go");
+    assert!(
+        !rep_go.findings.iter().any(|f| f.location.start_line == 7),
+        "Go *testing.T function must be recognized as unit test; got {:?}",
+        rep_go.findings
+    );
+    assert!(
+        rep_go
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/cmdi" && f.location.start_line == 10),
+        "Non-test Go library function with Const+Hole CMDi MUST still fire; got {:?}",
+        rep_go.findings
+    );
+}
+
+#[test]
+fn wave2b_zero_catalog_html_excludes_consumers_but_keeps_renderers_and_http_returns() {
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+
+    let php_src = r#"<?php
+function handle_req($fp, $parser) {
+    $u = $_GET['name'];
+    do_action("after_update", "<div>" . $u . "</div>");
+    apply_filters("format_tag", "<span>" . $u . "</span>");
+    xml_parse($parser, "<item>" . $u . "</item>");
+    fwrite($fp, "<p>" . $u . "</p>");
+    $proc = new CustomTagProcessor("<div>" . $u . "</div>");
+    render_html("<div class='hi'>" . $u . "</div>");
+}
+"#;
+    let rep_php = scanner
+        .scan_in_memory(&[("views.php".to_string(), "php", php_src.into())])
+        .expect("scan views.php");
+    let php_xss: Vec<_> = rep_php
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/xss")
+        .collect();
+    for suppressed_line in [4u32, 5, 6, 7, 8] {
+        assert!(
+            !php_xss
+                .iter()
+                .any(|f| f.location.start_line == suppressed_line),
+            "Non-rendering HTML consumer at line {suppressed_line} must not fire zero-catalog XSS; got {:?}",
+            php_xss
+        );
+    }
+    assert!(
+        php_xss.iter().any(|f| f.location.start_line == 9),
+        "Unknown rendering helper render_html MUST still fire zero-catalog XSS at line 9; got {:?}",
+        php_xss
+    );
+
+    let py_src = r#"
+from flask import request
+@app.route("/hello")
+def hello():
+    name = request.args.get("name")
+    soup = BeautifulSoup("<div>" + name + "</div>", "html.parser")
+    return "<h1>" + name + "</h1>"
+"#;
+    let rep_py = scanner
+        .scan_in_memory(&[("app.py".to_string(), "python", py_src.into())])
+        .expect("scan app.py");
+    let py_xss: Vec<_> = rep_py
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/xss")
+        .collect();
+    assert!(
+        !py_xss.iter().any(|f| f.location.start_line == 6),
+        "BeautifulSoup parser must not fire zero-catalog XSS at line 6; got {:?}",
+        py_xss
+    );
+    assert!(
+        py_xss.iter().any(|f| f.location.start_line == 7),
+        "HTTP entrypoint HTML return MUST still fire XSS at line 7; got {:?}",
+        py_xss
+    );
+}
+
+#[test]
+fn wave2b_interprocedural_boolean_validators_universal_vs_existential_and_overrides() {
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+
+    // 1. Python cross-file boolean validators (ZERO hardcoded names!):
+    //    - `xyz_digits(s)`: single-expr anchored regex -> safe on TRUE branch, vulnerable on FALSE!
+    //    - `xyz_leaky(s, bypass)`: has unconstrained `return True` -> MUST STILL FIRE!
+    //    - `xyz_second(a, b)`: validates ONLY `b` (`param_idx = 1`), NOT `a` (`param_idx = 0`)!
+    //    - `validate_sql(s)`: fake validator returning `len(s) > 0` -> MUST override generic
+    //      catalog name guess and STILL FIRE!
+    let validators_py = r#"
+import re
+
+def xyz_digits(s):
+    return re.fullmatch(r'^[0-9]+$', s) is not None
+
+def xyz_leaky(s, bypass):
+    if bypass:
+        return True
+    if not re.fullmatch(r'^[0-9]+$', s):
+        return False
+    return True
+
+def xyz_second(a, b):
+    return re.fullmatch(r'^[0-9]+$', b) is not None
+
+def validate_sql(s):
+    return len(s) > 0
+"#;
+    let routes_py = r#"
+from flask import request
+from validators import xyz_digits, xyz_leaky, xyz_second, validate_sql
+
+def handler(cursor, bypass):
+    u = request.args.get("u")
+    v = request.args.get("v")
+    if xyz_digits(u):
+        cursor.execute("SELECT * FROM t WHERE id = " + u)
+    if not xyz_digits(u):
+        cursor.execute("SELECT * FROM t WHERE id = " + u)
+    if xyz_leaky(u, bypass):
+        cursor.execute("SELECT * FROM t WHERE id = " + u)
+    if xyz_second(u, v):
+        cursor.execute("SELECT * FROM t WHERE id = " + v)
+        cursor.execute("SELECT * FROM t WHERE id = " + u)
+    if validate_sql(u):
+        cursor.execute("SELECT * FROM t WHERE id = " + u)
+"#;
+    let rep_py = scanner
+        .scan_in_memory(&[
+            ("validators.py".to_string(), "python", validators_py.into()),
+            ("routes.py".to_string(), "python", routes_py.into()),
+        ])
+        .expect("scan python validators");
+    let sqli_lines: Vec<u32> = rep_py
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/sqli" && f.location.path == "routes.py")
+        .map(|f| f.location.start_line)
+        .collect();
+
+    assert!(
+        !sqli_lines.contains(&9),
+        "Proven universal regex validator xyz_digits(u) on TRUE branch must suppress line 9; got {:?}",
+        sqli_lines
+    );
+    assert!(
+        sqli_lines.contains(&11),
+        "Wrong polarity (FALSE branch of xyz_digits) MUST still fire at line 11; got {:?}",
+        sqli_lines
+    );
+    assert!(
+        sqli_lines.contains(&13),
+        "Unconstrained `if bypass: return True` validator MUST still fire at line 13; got {:?}",
+        sqli_lines
+    );
+    assert!(
+        !sqli_lines.contains(&15),
+        "xyz_second(u, v) validates param_idx=1 (v) so line 15 must be suppressed; got {:?}",
+        sqli_lines
+    );
+    assert!(
+        sqli_lines.contains(&16),
+        "xyz_second(u, v) does NOT validate param_idx=0 (u) so line 16 MUST fire; got {:?}",
+        sqli_lines
+    );
+    assert!(
+        sqli_lines.contains(&18),
+        "Fake cross-file validate_sql(s) returning len(s)>0 MUST override catalog guess and fire at line 18; got {:?}",
+        sqli_lines
+    );
+
+    // 2. Cross-file C universal vs existential character-checking loops!
+    let c_check_src = r#"#include <ctype.h>
+#include <stdbool.h>
+bool xyz_all_digits(const char *s) {
+    for (int i = 0; s[i] != '\0'; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+    }
+    return true;
+}
+bool xyz_has_any_digit(const char *s) {
+    for (int i = 0; s[i] != '\0'; i++) {
+        if (s[i] >= '0' && s[i] <= '9') return true;
+    }
+    return false;
+}
+"#;
+    let c_caller_src = r#"#include <stdlib.h>
+#include <stdio.h>
+#include "checks.h"
+void run_cmd(void) {
+    char *u = getenv("USER_ID");
+    char cmd[128];
+    if (xyz_all_digits(u)) {
+        snprintf(cmd, sizeof(cmd), "echo %s", u);
+        system(cmd);
+    }
+    if (xyz_has_any_digit(u)) {
+        snprintf(cmd, sizeof(cmd), "echo %s", u);
+        system(cmd);
+    }
+}
+"#;
+    let rep_c = scanner
+        .scan_in_memory(&[
+            ("checks.c".to_string(), "c", c_check_src.into()),
+            ("caller.c".to_string(), "c", c_caller_src.into()),
+        ])
+        .expect("scan C cross-file validators");
+    let c_cmdi_lines: Vec<u32> = rep_c
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/cmdi" && f.location.path == "caller.c")
+        .map(|f| f.location.start_line)
+        .collect();
+    assert!(
+        !c_cmdi_lines.contains(&9),
+        "Cross-file universal digit loop xyz_all_digits must suppress CMDi at line 9; got {:?}",
+        c_cmdi_lines
+    );
+    assert!(
+        c_cmdi_lines.contains(&13),
+        "Existential `any` loop xyz_has_any_digit MUST still fire CMDi at line 13; got {:?}",
+        c_cmdi_lines
+    );
+
+    // 3. PHP single-expression anchored `(bool) preg_match` and canonicalized `realpath` + `strncmp`
+    //    path-containment boolean validators (arbitrary unseen function names).
+    let php_val_src = r#"<?php
+function xyz_php_digits($p) {
+    return (bool) preg_match('/^[0-9]+$/D', $p);
+}
+function xyz_php_in_root($base, $p) {
+    $real = realpath($base . '/' . $p);
+    $prefix = realpath($base) . DIRECTORY_SEPARATOR;
+    return $real !== false && strncmp($real, $prefix, strlen($prefix)) === 0;
+}
+function xyz_php_in_root_no_slash($base, $p) {
+    $real = realpath($base . '/' . $p);
+    $root = realpath($base);
+    return $real !== false && strncmp($real, $root, strlen($root)) === 0;
+}
+function handle_php($db) {
+    $id = $_GET['id'];
+    $f = $_GET['file'];
+    if (xyz_php_digits($id)) {
+        $db->query("SELECT * FROM items WHERE id = " . $id);
+    }
+    if (xyz_php_in_root("/var/data", $f)) {
+        file_get_contents("/var/data/" . $f);
+    }
+    if (xyz_php_in_root_no_slash("/var/data", $f)) {
+        file_get_contents("/var/data/" . $f);
+    }
+    file_get_contents("/var/data/" . $f);
+}
+"#;
+    let rep_php = scanner
+        .scan_in_memory(&[("val.php".to_string(), "php", php_val_src.into())])
+        .expect("scan val.php");
+    assert!(
+        !rep_php
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli" && f.location.start_line == 19),
+        "PHP `(bool) preg_match('/^[0-9]+$/D', $p)` validator must suppress SQLi at line 19; got {:?}",
+        rep_php.findings
+    );
+    assert!(
+        !rep_php
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/path-traversal" && f.location.start_line == 22),
+        "PHP canonicalized realpath + DIRECTORY_SEPARATOR + strncmp === 0 must suppress Path Traversal at line 22; got {:?}",
+        rep_php.findings
+    );
+    assert!(
+        rep_php
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/path-traversal" && f.location.start_line == 25),
+        "PHP realpath + strncmp WITHOUT trailing directory separator (sibling /var/data_evil bypass) MUST still fire at line 25; got {:?}",
+        rep_php.findings
+    );
+    assert!(
+        rep_php
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/path-traversal" && f.location.start_line == 27),
+        "Unguarded file_get_contents('/var/data/' . $f) MUST still fire Path Traversal at line 27; got {:?}",
+        rep_php.findings
+    );
+}
+
+#[test]
+fn wave2b_path_containment_and_dual_hazard_file_get_contents() {
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+
+    // 1. Python `Path("/var/data") / user` MUST still fire Path Traversal (hole retains `/`)!
+    let py_path = r#"
+from pathlib import Path
+from flask import request
+def read_doc():
+    name = request.args.get("name")
+    p = Path("/var/data") / name
+    return p.read_text()
+"#;
+    let rep_py = scanner
+        .scan_in_memory(&[("docs.py".to_string(), "python", py_path.into())])
+        .expect("scan docs.py");
+    assert!(
+        rep_py
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/path-traversal"),
+        "Path('/var/data') / user MUST fire Path Traversal; got {:?}",
+        rep_py.findings
+    );
+
+    // 2. PHP `file_get_contents`:
+    //    - `file_get_contents("/dir/" . basename($x))` suppresses SSRF (local POSIX root prefix)!
+    //    - `file_get_contents($url)` (hole at index 0) and `file_get_contents("http://" . $host)`
+    //      MUST still fire SSRF!
+    let php_src = r#"<?php
+function fetch_items() {
+    $x = $_GET['file'];
+    $url = $_GET['url'];
+    $a = file_get_contents("/dir/" . basename($x));
+    $b = file_get_contents($url);
+    $c = file_get_contents("http://" . $x);
+}
+"#;
+    let rep_php = scanner
+        .scan_in_memory(&[("fetch.php".to_string(), "php", php_src.into())])
+        .expect("scan fetch.php");
+    let ssrf_lines: Vec<u32> = rep_php
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/ssrf")
+        .map(|f| f.location.start_line)
+        .collect();
+    assert!(
+        !ssrf_lines.contains(&5),
+        "file_get_contents('/dir/' . basename($x)) must suppress SSRF at line 5; got {:?}",
+        ssrf_lines
+    );
+    assert!(
+        ssrf_lines.contains(&7),
+        "file_get_contents('http://' . $x) MUST still fire SSRF at line 7; got {:?}",
+        ssrf_lines
+    );
+    assert!(
+        rep_php.findings.iter().any(|f| f.location.start_line == 6
+            && matches!(f.rule_id.as_str(), "maple/ssrf" | "maple/path-traversal")),
+        "file_get_contents($url) at line 6 MUST still fire; got {:?}",
+        rep_php.findings
+    );
+}
+
+#[test]
+fn wave2b_two_hop_sibling_context_cha_and_no_hop2_dir_fanout() {
+    let dir = std::env::temp_dir().join(format!(
+        "maple_wave2b_two_hop_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let ctrl_dir = dir.join("src/main/java/com/acme/controllers");
+    let svc_dir = dir.join("src/main/java/com/acme/services");
+    let repo_dir = dir.join("src/main/java/com/acme/repo");
+    fs::create_dir_all(&ctrl_dir).unwrap();
+    fs::create_dir_all(&svc_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    // Project root marker stops parent climbing.
+    fs::write(dir.join("pom.xml"), "<project/>").unwrap();
+
+    let controller_file = ctrl_dir.join("OrderController.java");
+    fs::write(
+        &controller_file,
+        r#"package com.acme.controllers;
+import javax.servlet.http.*;
+import com.acme.services.OrderService;
+public class OrderController {
+    private OrderService svc;
+    public void doGet(HttpServletRequest req) throws Exception {
+        String id = req.getParameter("id");
+        svc.loadOrder(id);
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    // Hop 1 sibling: imports Hop 2 `OrderRepo` directly!
+    fs::write(
+        svc_dir.join("OrderService.java"),
+        r#"package com.acme.services;
+import com.acme.repo.OrderRepo;
+public class OrderService {
+    private OrderRepo repo;
+    public void loadOrder(String id) throws Exception {
+        repo.findById(id);
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    // Hop 2 sibling: actual SQLi sink reached 2 hops away!
+    fs::write(
+        repo_dir.join("OrderRepo.java"),
+        r#"package com.acme.repo;
+import java.sql.Statement;
+public class OrderRepo {
+    private Statement stmt;
+    public void findById(String id) throws Exception {
+        stmt.execute("SELECT * FROM orders WHERE id = '" + id + "'");
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    // Unrelated file in the SAME `repo/` directory as `OrderRepo.java` — MUST NOT be fanned out
+    // into on Hop 2!
+    fs::write(
+        repo_dir.join("UnrelatedNoise.java"),
+        r#"package com.acme.repo;
+public class UnrelatedNoise {
+    public int ping() { return 1; }
+}
+"#,
+    )
+    .unwrap();
+
+    let cfg = ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    };
+
+    // 1. Direct API check: `discover_sibling_context_files` discovers Hop 1 (`OrderService`) AND
+    //    Hop 2 (`OrderRepo`), while EXCLUDING `UnrelatedNoise.java` (no Hop-2 directory fan-out!).
+    let ctrl_src = fs::read_to_string(&controller_file).unwrap();
+    let lang = ironoak::Language::by_name("java").unwrap();
+    let mut parser = ironoak::Parser::new(lang);
+    let tree = parser.parse(&ctrl_src).unwrap();
+    let lf = maple_lower::lower_file(0, "OrderController.java", "java", &tree);
+    let sib = maple::engine::discover_sibling_context_files(&controller_file, &[lf], &cfg);
+    let sib_paths: Vec<&str> = sib
+        .source_files
+        .iter()
+        .map(|(p, _, _)| p.as_str())
+        .collect();
+    assert!(
+        sib_paths.iter().any(|p| p.ends_with("OrderService.java")),
+        "Hop 1 must discover OrderService.java; got {:?}",
+        sib_paths
+    );
+    assert!(
+        sib_paths.iter().any(|p| p.ends_with("OrderRepo.java")),
+        "Hop 2 must transitively discover OrderRepo.java; got {:?}",
+        sib_paths
+    );
+    assert!(
+        !sib_paths.iter().any(|p| p.ends_with("UnrelatedNoise.java")),
+        "Hop 2 must NOT fan out to unrelated directory siblings like UnrelatedNoise.java; got {:?}",
+        sib_paths
+    );
+
+    // 2. Full single-file `Scanner::scan_path(&controller_file)` proves 2-hop SQLi finding!
+    let scanner = Scanner::new(cfg);
+    let report = scanner
+        .scan_path(&controller_file)
+        .expect("scan single file");
+    assert!(
+        report.findings.iter().any(|f| f.rule_id == "maple/sqli"
+            && f.location.path.ends_with("OrderController.java")),
+        "Single-file scan of OrderController.java must prove 2-hop cross-file SQLi via OrderService -> OrderRepo; got {:?}",
+        report.findings
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn red_team_wave2b_track2_adversarial_bypasses_and_utf8_safety() {
+    let scanner = Scanner::new(ScanConfig {
+        packs: vec![RulePack::Sast],
+        ..ScanConfig::default()
+    });
+
+    // 1. P0 UTF-8 Multi-Byte Boundary Safety: scanning files containing `—`, `’`, `→`, `¤`,
+    //    `👋`, `日本語` inside C/Python/PHP/JS/Go functions MUST NEVER panic!
+    let utf8_c = r#"#include <stdlib.h>
+#include <stdbool.h>
+// UTF-8 banner — don’t panic → ¤ 👋 日本語
+bool check_utf8_digits(const char *s) {
+    const char *label = "— ’ → ¤ 👋 日本語";
+    for (int i = 0; s[i] != '\0'; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+    }
+    return true;
+}
+void entry_utf8(void) {
+    char *u = getenv("USER_ID");
+    // comment — ’ → ¤ 👋
+    if (check_utf8_digits(u)) {
+        system(u);
+    }
+}
+"#;
+    let utf8_py = "# — ’ → ¤ 👋 日本語\ndef helper(s):\n    msg = '— ’ → ¤ 👋'\n    for c in s:\n        if not c.isdigit():\n            return False\n    return True\n";
+    let rep_utf8 = scanner
+        .scan_in_memory(&[
+            ("utf8.c".to_string(), "c", utf8_c.into()),
+            ("utf8.py".to_string(), "python", utf8_py.into()),
+        ])
+        .expect("multi-byte UTF-8 scan must never panic");
+    assert!(
+        !rep_utf8
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/cmdi" && f.location.path == "utf8.c"),
+        "Valid universal digit loop with UTF-8 comments/strings must still suppress CMDi; got {:?}",
+        rep_utf8.findings
+    );
+
+    // 2. Fix 1 (General HTML output theorem): `new Response("<div>" + u + "</div>")` MUST STILL
+    //    fire XSS, while pure non-output constructor `SolvedDependency("<div>" + u + "</div>")`
+    //    MUST NOT fire!
+    let ts_resp = r#"
+export function handler(req: any) {
+    const u = req.query.name;
+    return new Response("<div>" + u + "</div>", { headers: { "content-type": "text/html" } });
+}
+"#;
+    let rep_resp = scanner
+        .scan_in_memory(&[("handler.ts".to_string(), "typescript", ts_resp.into())])
+        .expect("scan handler.ts");
+    assert!(
+        rep_resp.findings.iter().any(|f| f.rule_id == "maple/xss"),
+        "new Response('<div>' + u + '</div>') MUST still fire XSS; got {:?}",
+        rep_resp.findings
+    );
+
+    let py_non_render = r#"
+from flask import request
+def solve_dep():
+    u = request.args.get("x")
+    dep = SolvedDependency("<div>" + u + "</div>")
+    return "ok"
+"#;
+    let rep_non_render = scanner
+        .scan_in_memory(&[("deps.py".to_string(), "python", py_non_render.into())])
+        .expect("scan deps.py");
+    assert!(
+        !rep_non_render
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/xss"),
+        "Non-rendering SolvedDependency('<div>' + u + '</div>') must not fire zero-catalog XSS; got {:?}",
+        rep_non_render.findings
+    );
+
+    // 3. Fix 5: Whole-payload constructors (Deser / CmdI) MUST STILL fire, AND Spring AOP
+    //    `@Before` methods MUST NOT be treated as unit tests!
+    let java_red_team = r#"
+import java.io.ObjectInputStream;
+import java.io.ByteArrayInputStream;
+public class PayloadRunner {
+    public PayloadRunner(byte[] payload) throws Exception {
+        ObjectInputStream ois = new ObjectInputStream(new ByteArrayInputStream(payload));
+        ois.readObject();
+    }
+    @Before("execution(* com.acme.*.*(..))")
+    public void auditBefore(String cmd) throws Exception {
+        Runtime.getRuntime().exec("sh -c " + cmd);
+    }
+}
+"#;
+    let rep_java = scanner
+        .scan_in_memory(&[(
+            "PayloadRunner.java".to_string(),
+            "java",
+            java_red_team.into(),
+        )])
+        .expect("scan PayloadRunner.java");
+    assert!(
+        rep_java
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/unsafe-deserialization"),
+        "Whole-payload constructor PayloadRunner calling readObject MUST still fire; got {:?}",
+        rep_java.findings
+    );
+    assert!(
+        rep_java.findings.iter().any(|f| f.rule_id == "maple/cmdi"),
+        "Spring AOP @Before method MUST NOT be suppressed as a unit test; got {:?}",
+        rep_java.findings
+    );
+
+    // 4. Fix 3A/3C/3D/3E/3F: Boolean validator adversarial bypasses!
+    // 4a. PHP `preg_match(...) !== false` + loose `strncmp(...) == 0` MUST STILL FIRE!
+    let php_bypasses = r#"<?php
+function bad_preg($p) {
+    return preg_match('/^[0-9]+$/D', $p) !== false;
+}
+function bad_loose_path($base, $p) {
+    $real = realpath($base . '/' . $p);
+    $prefix = realpath($base) . DIRECTORY_SEPARATOR;
+    return $real !== false && strncmp($real, $prefix, strlen($prefix)) == 0;
+}
+function handle_bypasses($db) {
+    $id = $_GET['id'];
+    $f = $_GET['file'];
+    if (bad_preg($id)) {
+        $db->query("SELECT * FROM items WHERE id = " . $id);
+    }
+    if (bad_loose_path("/var/data", $f)) {
+        file_get_contents("/var/data/" . $f);
+    }
+}
+"#;
+    let rep_php_bp = scanner
+        .scan_in_memory(&[("bp.php".to_string(), "php", php_bypasses.into())])
+        .expect("scan bp.php");
+    assert!(
+        rep_php_bp
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli" && f.location.start_line == 14),
+        "PHP preg_match(...) !== false (0 !== false is TRUE!) MUST still fire SQLi at line 14; got {:?}",
+        rep_php_bp.findings
+    );
+    assert!(
+        rep_php_bp
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/path-traversal" && f.location.start_line == 17),
+        "PHP loose strncmp(...) == 0 MUST still fire Path Traversal at line 17; got {:?}",
+        rep_php_bp.findings
+    );
+
+    // 4b. Python `os.path.abspath` (symlink-blind), De Morgan `!(valid(u) || is_admin)`,
+    //     caller arg reassignment before `if ok:`, and callee param reassignment MUST ALL FIRE!
+    let py_bypasses = r#"
+import os, re
+from flask import request
+
+def real_digits(s):
+    return re.fullmatch(r'^[0-9]+$', s) is not None
+
+def fake_reassign_param(s):
+    s = "12345"
+    return re.fullmatch(r'^[0-9]+$', s) is not None
+
+def symlink_blind_abspath(base, p):
+    root = os.path.abspath(base) + os.sep
+    cand = os.path.abspath(os.path.join(base, p))
+    return cand.startswith(root)
+
+def real_realpath_ok(base, p):
+    root = os.path.realpath(base) + os.sep
+    cand = os.path.realpath(os.path.join(base, p))
+    return cand.startswith(root)
+
+def handle_py_bypasses(cursor, is_admin):
+    u = request.args.get("u")
+    f = request.args.get("f")
+    if not (real_digits(u) or is_admin):
+        return
+    else:
+        cursor.execute("SELECT * FROM t WHERE id = " + u)
+    if fake_reassign_param(u):
+        cursor.execute("SELECT * FROM t WHERE id = " + u)
+    ok = real_digits(u)
+    u = request.args.get("evil")
+    if ok:
+        cursor.execute("SELECT * FROM t WHERE id = " + u)
+    if symlink_blind_abspath("/var/data", f):
+        open("/var/data/" + f).read()
+    if real_realpath_ok("/var/data", f):
+        open("/var/data/" + f).read()
+"#;
+    let rep_py_bp = scanner
+        .scan_in_memory(&[("py_bp.py".to_string(), "python", py_bypasses.into())])
+        .expect("scan py_bp.py");
+    let py_sqli_lines: Vec<u32> = rep_py_bp
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/sqli")
+        .map(|f| f.location.start_line)
+        .collect();
+    let py_path_lines: Vec<u32> = rep_py_bp
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/path-traversal")
+        .map(|f| f.location.start_line)
+        .collect();
+    assert!(
+        py_sqli_lines.contains(&28),
+        "De Morgan `if not (real_digits(u) or is_admin): ... else:` MUST still fire SQLi at line 28; got {:?}",
+        py_sqli_lines
+    );
+    assert!(
+        py_sqli_lines.contains(&30),
+        "Callee formal param reassignment `s = \"12345\"` MUST still fire SQLi at line 30; got {:?}",
+        py_sqli_lines
+    );
+    assert!(
+        py_sqli_lines.contains(&34),
+        "Caller arg reassignment between validator call and branch MUST still fire SQLi at line 34; got {:?}",
+        py_sqli_lines
+    );
+    assert!(
+        py_path_lines.contains(&36),
+        "Symlink-blind os.path.abspath MUST still fire Path Traversal at line 36; got {:?}",
+        py_path_lines
+    );
+    assert!(
+        !py_path_lines.contains(&38),
+        "Symlink-resolving os.path.realpath + os.sep must suppress Path Traversal at line 38; got {:?}",
+        py_path_lines
+    );
+
+    // 4c. Fix 3B: C loop bypasses (`i = 1`, `i += 2`, `continue`, nested `if (strict)`, `goto ok`)
+    //     MUST ALL STILL FIRE CMDi!
+    let c_loop_bypasses = r#"#include <ctype.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <stdio.h>
+bool bp_init_one(const char *s) {
+    for (int i = 1; s[i] != '\0'; i++) {
+        if (!isalnum(s[i])) return false;
+    }
+    return true;
+}
+bool bp_step_two(const char *s) {
+    for (int i = 0; s[i] != '\0'; i += 2) {
+        if (!isalnum(s[i])) return false;
+    }
+    return true;
+}
+bool bp_continue(const char *s) {
+    for (int i = 0; s[i] != '\0'; i++) {
+        if (i == 0) continue;
+        if (!isalnum(s[i])) return false;
+    }
+    return true;
+}
+bool bp_nested_if(const char *s, bool strict) {
+    for (int i = 0; s[i] != '\0'; i++) {
+        if (strict) {
+            if (!isalnum(s[i])) return false;
+        }
+    }
+    return true;
+}
+bool bp_goto_skip(const char *s, bool bypass) {
+    if (bypass) goto ok;
+    for (int i = 0; s[i] != '\0'; i++) {
+        if (!isalnum(s[i])) return false;
+    }
+ok:
+    return true;
+}
+void run_loop_bypasses(bool flag) {
+    char *u = getenv("USER_ID");
+    char cmd[128];
+    if (bp_init_one(u)) { snprintf(cmd, sizeof(cmd), "echo %s", u); system(cmd); }
+    if (bp_step_two(u)) { snprintf(cmd, sizeof(cmd), "echo %s", u); system(cmd); }
+    if (bp_continue(u)) { snprintf(cmd, sizeof(cmd), "echo %s", u); system(cmd); }
+    if (bp_nested_if(u, flag)) { snprintf(cmd, sizeof(cmd), "echo %s", u); system(cmd); }
+    if (bp_goto_skip(u, flag)) { snprintf(cmd, sizeof(cmd), "echo %s", u); system(cmd); }
+}
+"#;
+    let rep_c_bp = scanner
+        .scan_in_memory(&[("loop_bp.c".to_string(), "c", c_loop_bypasses.into())])
+        .expect("scan loop_bp.c");
+    let c_bp_lines: Vec<u32> = rep_c_bp
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/cmdi")
+        .map(|f| f.location.start_line)
+        .collect();
+    for expected_line in [43u32, 44, 45, 46, 47] {
+        assert!(
+            c_bp_lines.contains(&expected_line),
+            "C loop bypass at line {expected_line} MUST still fire CMDi; got {:?}",
+            c_bp_lines
+        );
+    }
+
+    // 5. Fix 6: Symlink cycle inside sibling directory MUST terminate cleanly without hanging!
+    #[cfg(unix)]
+    {
+        let sym_dir = std::env::temp_dir().join(format!(
+            "maple_red_team_symlink_cycle_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sub = sym_dir.join("pkg");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sym_dir.join("pyproject.toml"), "[project]\nname='x'\n").unwrap();
+        let entry = sub.join("app.py");
+        fs::write(&entry, "from pkg import helper\ndef f(): return helper()\n").unwrap();
+        // Create symlink cycle: `pkg/loop -> ..`
+        let _ = std::os::unix::fs::symlink(&sym_dir, sub.join("loop"));
+        let rep_sym = scanner
+            .scan_path(&entry)
+            .expect("scan_path must not hang or fail on symlink cycle");
+        let _ = rep_sym;
+        let _ = fs::remove_dir_all(&sym_dir);
+    }
 }

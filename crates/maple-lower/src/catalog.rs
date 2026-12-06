@@ -490,6 +490,12 @@ pub fn is_entrypoint_decorator(dec: &str) -> bool {
         "@httpput",
         "@httpdelete",
         "@httppatch",
+        "@kafkalistener",
+        "@rabbitlistener",
+        "@jmslistener",
+        "@sqslistener",
+        "@servicebustrigger",
+        "[servicebustrigger",
         "@get(",
         "@post(",
         "@put(",
@@ -600,6 +606,17 @@ pub fn is_entrypoint_signature(
             || tl.contains("pathvariable")
             || tl.contains("requestbody")
             || tl.contains("requestheader")
+            || tl.contains("queryparam")
+            || tl.contains("formparam")
+            || tl.contains("cookieparam")
+            || tl.contains("pathparam")
+            || tl.contains("headerparam")
+            || tl.contains("matrixparam")
+            || tl.contains("beanparam")
+            || tl.contains("consumerrecord")
+            || tl.contains("sqsevent")
+            || tl.contains("kinesisevent")
+            || tl.contains("servicebustrigger")
             || tl.contains("fromquery")
             || tl.contains("frombody")
             || tl.contains("fromroute")
@@ -726,7 +743,15 @@ pub fn entrypoint_param_taint(
         return BIT_CLI_ARG | ALL_INJECTION_HAZ;
     }
     let tl = param_type.to_ascii_lowercase();
+    if tl.contains("consumerrecord")
+        || tl.contains("sqsevent")
+        || tl.contains("kinesisevent")
+        || tl.contains("servicebustrigger")
+    {
+        return BIT_IPC_NET | ALL_INJECTION_HAZ;
+    }
     if tl.contains("requestheader")
+        || tl.contains("headerparam")
         || tl.contains("fromheader")
         || tl.contains("@headers")
         || tl.contains("@header")
@@ -748,11 +773,16 @@ pub fn entrypoint_param_taint(
     {
         return BIT_HTTP_BODY | ALL_INJECTION_HAZ;
     }
-    if tl.contains("cookievalue") {
+    if tl.contains("cookievalue") || tl.contains("cookieparam") {
         return BIT_HTTP_COOKIE | ALL_INJECTION_HAZ;
     }
     if tl.contains("requestparam")
         || tl.contains("pathvariable")
+        || tl.contains("queryparam")
+        || tl.contains("formparam")
+        || tl.contains("pathparam")
+        || tl.contains("matrixparam")
+        || tl.contains("beanparam")
         || tl.contains("fromquery")
         || tl.contains("fromroute")
         || tl.contains("query<")
@@ -1002,6 +1032,42 @@ fn extract_static_env_key(expr: &str, prefix_len: usize) -> Option<&str> {
     None
 }
 
+/// Returns true iff `rest` (the suffix immediately following a member prefix) begins with
+/// end-of-string or a valid member/subscript/call/optional-chaining delimiter
+/// (`.`, `[`, `-` for `->`, `(`, `?.`, `?[`, or `?->`).
+fn is_member_delim_rest(rest: &str) -> bool {
+    matches!(
+        rest.as_bytes().first(),
+        None | Some(b'.' | b'[' | b'-' | b'(')
+    ) || rest.starts_with("?.")
+        || rest.starts_with("?[")
+        || rest.starts_with("?->")
+}
+
+/// Returns true iff `expr` starts with `prefix` followed by end-of-string or a member/subscript/call
+/// delimiter (`.`, `[`, `-` for `->`, `(`, `?.`, `?[`, `?->`), preventing prefix collisions such as
+/// `request.content` matching `request.contentConfiguration` or `r.form` matching `r.format`.
+fn matches_member_prefix(expr: &str, prefix: &str) -> bool {
+    let Some(rest) = expr.strip_prefix(prefix) else {
+        return false;
+    };
+    is_member_delim_rest(rest)
+}
+
+/// Returns true iff `expr` contains `seg` followed by end-of-string or a member/subscript/call
+/// delimiter (`.`, `[`, `-` for `->`, `(`, `?.`, `?[`, `?->`).
+fn contains_member_segment(expr: &str, seg: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = expr[start..].find(seg) {
+        let after = start + rel + seg.len();
+        if is_member_delim_rest(&expr[after..]) {
+            return true;
+        }
+        start += rel + 1;
+    }
+    false
+}
+
 /// Classifies a member access, subscript, or identifier expression as a taint source.
 pub fn classify_source_expr(language: &str, expr_text: &str) -> Option<u64> {
     let t = expr_text.trim();
@@ -1041,29 +1107,33 @@ pub fn classify_source_expr(language: &str, expr_text: &str) -> Option<u64> {
             return Some(BIT_CLI_ARG | ALL_INJECTION_HAZ);
         }
         let php_norm = lower.trim_start_matches('$').replace("->", ".");
-        if php_norm.starts_with("request.query")
-            || php_norm.starts_with("req.query")
-            || php_norm.starts_with("request.request")
-            || php_norm.starts_with("request.input")
-            || php_norm.starts_with("request.post")
-            || php_norm.starts_with("request.json")
-            || php_norm.starts_with("request.route")
-            || php_norm.starts_with("request.file")
-            || php_norm.starts_with("request.content")
-            || php_norm.starts_with("request.body")
-            || php_norm.starts_with("req.body")
+        if matches_member_prefix(&php_norm, "request.query")
+            || matches_member_prefix(&php_norm, "req.query")
+            || matches_member_prefix(&php_norm, "request.request")
+            || matches_member_prefix(&php_norm, "request.input")
+            || matches_member_prefix(&php_norm, "request.post")
+            || matches_member_prefix(&php_norm, "request.json")
+            || matches_member_prefix(&php_norm, "request.route")
+            || matches_member_prefix(&php_norm, "request.file")
+            || matches_member_prefix(&php_norm, "request.content")
+            || matches_member_prefix(&php_norm, "request.body")
+            || matches_member_prefix(&php_norm, "req.body")
         {
             return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
         }
-        if php_norm.starts_with("request.headers")
-            || php_norm.starts_with("req.headers")
-            || php_norm.starts_with("request.header")
+        if matches_member_prefix(&php_norm, "request.headers")
+            || matches_member_prefix(&php_norm, "req.headers")
+            || matches_member_prefix(&php_norm, "request.header")
+            || matches_member_prefix(&php_norm, "request.content_type")
+            || matches_member_prefix(&php_norm, "req.content_type")
+            || matches_member_prefix(&php_norm, "request.contenttype")
+            || matches_member_prefix(&php_norm, "req.contenttype")
         {
             return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
         }
-        if php_norm.starts_with("request.cookies")
-            || php_norm.starts_with("req.cookies")
-            || php_norm.starts_with("request.cookie")
+        if matches_member_prefix(&php_norm, "request.cookies")
+            || matches_member_prefix(&php_norm, "req.cookies")
+            || matches_member_prefix(&php_norm, "request.cookie")
         {
             return Some(BIT_HTTP_COOKIE | ALL_INJECTION_HAZ);
         }
@@ -1097,17 +1167,24 @@ pub fn classify_source_expr(language: &str, expr_text: &str) -> Option<u64> {
 
     // Ruby Rails/Sinatra/stdlib globals
     if language == "ruby" {
-        if t == "params" || t.starts_with("params[") || lower.starts_with("request.params") {
+        if t == "params"
+            || t.starts_with("params[")
+            || matches_member_prefix(&lower, "request.params")
+        {
             return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
         }
-        if t == "cookies" || t.starts_with("cookies[") || lower.starts_with("request.cookies") {
+        if t == "cookies"
+            || t.starts_with("cookies[")
+            || matches_member_prefix(&lower, "request.cookies")
+        {
             return Some(BIT_HTTP_COOKIE | ALL_INJECTION_HAZ);
         }
-        if lower.starts_with("request.headers")
-            || lower.starts_with("request.env")
-            || lower.starts_with("request.referer")
-            || lower.starts_with("request.referrer")
-            || lower.starts_with("request.user_agent")
+        if matches_member_prefix(&lower, "request.headers")
+            || matches_member_prefix(&lower, "request.env")
+            || matches_member_prefix(&lower, "request.referer")
+            || matches_member_prefix(&lower, "request.referrer")
+            || matches_member_prefix(&lower, "request.user_agent")
+            || matches_member_prefix(&lower, "request.content_type")
         {
             return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
         }
@@ -1124,30 +1201,36 @@ pub fn classify_source_expr(language: &str, expr_text: &str) -> Option<u64> {
 
     // Python Flask / Django / FastAPI / stdlib
     if language == "python" {
-        if lower.starts_with("request.args")
-            || lower.starts_with("request.form")
-            || lower.starts_with("request.values")
-            || lower.starts_with("request.json")
-            || lower.starts_with("request.data")
-            || lower.starts_with("request.files")
-            || lower.starts_with("request.query_params")
-            || lower.starts_with("request.path_params")
-            || lower.starts_with("request.body")
-            || t.starts_with("request.GET")
-            || t.starts_with("request.POST")
+        if matches_member_prefix(&lower, "request.args")
+            || matches_member_prefix(&lower, "request.form")
+            || matches_member_prefix(&lower, "request.values")
+            || matches_member_prefix(&lower, "request.json")
+            || matches_member_prefix(&lower, "request.data")
+            || matches_member_prefix(&lower, "request.files")
+            || matches_member_prefix(&lower, "request.query_params")
+            || matches_member_prefix(&lower, "request.query_string")
+            || matches_member_prefix(&lower, "request.path_params")
+            || matches_member_prefix(&lower, "request.body")
+            || matches_member_prefix(t, "request.GET")
+            || matches_member_prefix(t, "request.POST")
         {
             return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
         }
-        if lower.starts_with("request.headers") || t.starts_with("request.META") {
+        if matches_member_prefix(&lower, "request.headers")
+            || matches_member_prefix(t, "request.META")
+            || matches_member_prefix(&lower, "request.content_type")
+        {
             return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
         }
-        if lower.starts_with("request.cookies") || t.starts_with("request.COOKIES") {
+        if matches_member_prefix(&lower, "request.cookies")
+            || matches_member_prefix(t, "request.COOKIES")
+        {
             return Some(BIT_HTTP_COOKIE | ALL_INJECTION_HAZ);
         }
-        if lower.starts_with("sys.argv") {
+        if matches_member_prefix(&lower, "sys.argv") {
             return Some(BIT_CLI_ARG | ALL_INJECTION_HAZ);
         }
-        if lower.starts_with("os.environ") {
+        if matches_member_prefix(&lower, "os.environ") {
             if let Some(key) = extract_static_env_key(t, "os.environ".len()) {
                 return classify_env_var_taint(key);
             }
@@ -1157,35 +1240,39 @@ pub fn classify_source_expr(language: &str, expr_text: &str) -> Option<u64> {
 
     // JS / TS Express, Fastify, NestJS, Koa, Browser, Node
     if matches!(language, "typescript" | "javascript") {
-        if lower.starts_with("req.query")
-            || lower.starts_with("req.params")
-            || lower.starts_with("req.body")
-            || lower.starts_with("request.query")
-            || lower.starts_with("request.params")
-            || lower.starts_with("request.body")
-            || lower.starts_with("ctx.query")
-            || lower.starts_with("ctx.params")
-            || lower.starts_with("ctx.request.body")
-            || lower.starts_with("location.search")
-            || lower.starts_with("location.hash")
-            || lower.starts_with("window.location")
-            || lower.starts_with("document.url")
+        if matches_member_prefix(&lower, "req.query")
+            || matches_member_prefix(&lower, "req.params")
+            || matches_member_prefix(&lower, "req.body")
+            || matches_member_prefix(&lower, "request.query")
+            || matches_member_prefix(&lower, "request.params")
+            || matches_member_prefix(&lower, "request.body")
+            || matches_member_prefix(&lower, "ctx.query")
+            || matches_member_prefix(&lower, "ctx.params")
+            || matches_member_prefix(&lower, "ctx.request.body")
+            || matches_member_prefix(&lower, "location.search")
+            || matches_member_prefix(&lower, "location.hash")
+            || matches_member_prefix(&lower, "window.location")
+            || matches_member_prefix(&lower, "document.url")
         {
             return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
         }
-        if lower.starts_with("req.headers") || lower.starts_with("request.headers") {
+        if matches_member_prefix(&lower, "req.headers")
+            || matches_member_prefix(&lower, "request.headers")
+            || matches_member_prefix(&lower, "req.content_type")
+            || matches_member_prefix(&lower, "request.content_type")
+        {
             return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
         }
-        if lower.starts_with("req.cookies")
-            || lower.starts_with("request.cookies")
+        if matches_member_prefix(&lower, "req.cookies")
+            || matches_member_prefix(&lower, "request.cookies")
             || lower == "document.cookie"
         {
             return Some(BIT_HTTP_COOKIE | ALL_INJECTION_HAZ);
         }
-        if lower.starts_with("process.argv") {
+        if matches_member_prefix(&lower, "process.argv") {
             return Some(BIT_CLI_ARG | ALL_INJECTION_HAZ);
         }
-        if lower.starts_with("process.env") {
+        if matches_member_prefix(&lower, "process.env") {
             if let Some(key) = extract_static_env_key(t, "process.env".len()) {
                 return classify_env_var_taint(key);
             }
@@ -1210,59 +1297,73 @@ pub fn classify_source_expr(language: &str, expr_text: &str) -> Option<u64> {
     }
 
     // Go / C# / C++ / Kotlin / Swift member-based request inputs
-    if lower.starts_with("os.args")
-        || lower.starts_with("commandline.arguments")
+    if matches_member_prefix(&lower, "os.args")
+        || matches_member_prefix(&lower, "commandline.arguments")
         || lower.starts_with("argv[")
     {
         return Some(BIT_CLI_ARG | ALL_INJECTION_HAZ);
     }
-    if lower.starts_with("processinfo.processinfo.environment") {
+    if matches_member_prefix(&lower, "processinfo.processinfo.environment") {
         return Some(BIT_ENV_VAR | ALL_INJECTION_HAZ);
     }
-    if lower.starts_with("request.querystring")
-        || lower.contains("httprequest.querystring")
-        || lower.contains(".request.querystring")
-        || lower.starts_with("request.query")
-        || lower.starts_with("request.form")
-        || lower.contains("httprequest.form")
-        || lower.contains(".request.form")
-        || lower.starts_with("request.params")
-        || lower.contains("httprequest.params")
-        || lower.contains(".request.params")
-        || lower.starts_with("request.path_params")
-        || lower.starts_with("request->path_params")
-        || lower.starts_with("request.body")
-        || lower.starts_with("request->body")
-        || lower.starts_with("request.content")
-        || lower.starts_with("request.routevalues")
-        || lower.starts_with("call.parameters")
-        || lower.starts_with("call.request.queryparameters")
-        || lower.starts_with("req.query")
-        || lower.starts_with("req.parameters")
-        || lower.starts_with("req.path_params")
-        || lower.starts_with("req->path_params")
-        || lower.starts_with("req.content")
-        || lower.starts_with("req.body")
-        || lower.starts_with("req->body")
+    if matches_member_prefix(&lower, "request.querystring")
+        || contains_member_segment(&lower, "httprequest.querystring")
+        || contains_member_segment(&lower, ".request.querystring")
+        || matches_member_prefix(&lower, "request.query")
+        || matches_member_prefix(&lower, "request.query_string")
+        || matches_member_prefix(&lower, "request.form")
+        || contains_member_segment(&lower, "httprequest.form")
+        || contains_member_segment(&lower, ".request.form")
+        || matches_member_prefix(&lower, "request.params")
+        || contains_member_segment(&lower, "httprequest.params")
+        || contains_member_segment(&lower, ".request.params")
+        || matches_member_prefix(&lower, "request.path_params")
+        || matches_member_prefix(&lower, "request->path_params")
+        || matches_member_prefix(&lower, "request.body")
+        || matches_member_prefix(&lower, "request->body")
+        || matches_member_prefix(&lower, "request.content")
+        || matches_member_prefix(&lower, "request.routevalues")
+        || matches_member_prefix(&lower, "call.parameters")
+        || matches_member_prefix(&lower, "call.request.queryparameters")
+        || matches_member_prefix(&lower, "req.querystring")
+        || contains_member_segment(&lower, ".req.querystring")
+        || matches_member_prefix(&lower, "req.query")
+        || matches_member_prefix(&lower, "req.query_string")
+        || matches_member_prefix(&lower, "req.form")
+        || matches_member_prefix(&lower, "req.params")
+        || matches_member_prefix(&lower, "req.routevalues")
+        || matches_member_prefix(&lower, "req.parameters")
+        || matches_member_prefix(&lower, "req.path_params")
+        || matches_member_prefix(&lower, "req->path_params")
+        || matches_member_prefix(&lower, "req.content")
+        || matches_member_prefix(&lower, "req.body")
+        || matches_member_prefix(&lower, "req->body")
         || (language == "go"
             && (lower == "r.body"
                 || lower.ends_with(".request.body")
-                || lower.starts_with("r.form")
+                || matches_member_prefix(&lower, "r.form")
                 || lower.ends_with(".request.form")
-                || lower.starts_with("r.postform")
-                || lower.starts_with("r.url.rawquery")
-                || lower.starts_with("req.url.rawquery")
+                || matches_member_prefix(&lower, "r.postform")
+                || matches_member_prefix(&lower, "r.url.rawquery")
+                || matches_member_prefix(&lower, "req.url.rawquery")
                 || lower.ends_with(".request.url.rawquery")))
     {
         return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
     }
-    if lower.starts_with("request.headers")
-        || lower.contains("httprequest.headers")
-        || lower.contains(".request.headers")
-        || lower.starts_with("req.headers")
+    if matches_member_prefix(&lower, "request.headers")
+        || contains_member_segment(&lower, "httprequest.headers")
+        || contains_member_segment(&lower, ".request.headers")
+        || matches_member_prefix(&lower, "req.headers")
+        || matches_member_prefix(&lower, "request.content_type")
+        || matches_member_prefix(&lower, "req.content_type")
+        || matches_member_prefix(&lower, "request.contenttype")
+        || matches_member_prefix(&lower, "req.contenttype")
+        || contains_member_segment(&lower, "httprequest.contenttype")
+        || contains_member_segment(&lower, ".request.content_type")
+        || contains_member_segment(&lower, ".request.contenttype")
         || (language == "go"
-            && (lower.starts_with("r.header")
-                || lower.starts_with("req.header")
+            && (matches_member_prefix(&lower, "r.header")
+                || matches_member_prefix(&lower, "req.header")
                 || lower.ends_with(".request.header")
                 || lower == "r.host"
                 || lower == "req.host"
@@ -1270,10 +1371,10 @@ pub fn classify_source_expr(language: &str, expr_text: &str) -> Option<u64> {
     {
         return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
     }
-    if lower.starts_with("request.cookies")
-        || lower.contains("httprequest.cookies")
-        || lower.contains(".request.cookies")
-        || lower.starts_with("req.cookies")
+    if matches_member_prefix(&lower, "request.cookies")
+        || contains_member_segment(&lower, "httprequest.cookies")
+        || contains_member_segment(&lower, ".request.cookies")
+        || matches_member_prefix(&lower, "req.cookies")
     {
         return Some(BIT_HTTP_COOKIE | ALL_INJECTION_HAZ);
     }
@@ -1326,6 +1427,17 @@ pub fn is_safe_system_property(key: &str) -> bool {
     )
 }
 
+fn matches_versioned_interpreter(base: &str, prefix: &str) -> bool {
+    let Some(rest) = base.strip_prefix(prefix) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest == "js"
+        || rest == "w"
+        || rest == "-cli"
+        || rest.as_bytes()[0].is_ascii_digit()
+}
+
 /// Returns true if a command executable name refers to a shell or script interpreter where
 /// passing untrusted arguments can execute arbitrary commands.
 pub fn is_shell_binary(bin: &str) -> bool {
@@ -1338,8 +1450,12 @@ pub fn is_shell_binary(bin: &str) -> bool {
         .next()
         .unwrap_or(trimmed)
         .to_ascii_lowercase();
-    matches!(
-        leaf.as_str(),
+    if leaf.ends_with(".bat") || leaf.ends_with(".cmd") {
+        return true;
+    }
+    let base = leaf.strip_suffix(".exe").unwrap_or(&leaf);
+    if matches!(
+        base,
         "sh" | "bash"
             | "zsh"
             | "dash"
@@ -1349,22 +1465,31 @@ pub fn is_shell_binary(bin: &str) -> bool {
             | "ksh"
             | "fish"
             | "cmd"
-            | "cmd.exe"
             | "command.com"
             | "powershell"
-            | "powershell.exe"
             | "pwsh"
-            | "pwsh.exe"
             | "env"
-            | "python"
-            | "python3"
-            | "perl"
-            | "ruby"
-            | "node"
-            | "php"
             | "awk"
+            | "gawk"
+            | "mawk"
+            | "nawk"
             | "xargs"
-    )
+            | "deno"
+            | "bun"
+            | "busybox"
+            | "sudo"
+            | "ssh"
+            | "wsl"
+            | "cscript"
+            | "wscript"
+    ) {
+        return true;
+    }
+    matches_versioned_interpreter(base, "python")
+        || matches_versioned_interpreter(base, "ruby")
+        || matches_versioned_interpreter(base, "perl")
+        || matches_versioned_interpreter(base, "php")
+        || matches_versioned_interpreter(base, "node")
 }
 
 fn is_env_lookup_call(raw_lower: &str, method: &str) -> bool {
@@ -1458,13 +1583,15 @@ pub fn classify_source_call_with_type(
     let raw_lower = callee_raw.to_ascii_lowercase();
     // Strip trailing/embedded `()` on chained method receivers (e.g. Go `r.URL.Query().Get("host")`),
     // and normalize PHP `$request->query` to `request.query`.
-    let recv_lower = receiver
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .replace("()", "");
+    let recv_raw = receiver.unwrap_or("");
+    let recv_type_raw = receiver_type.unwrap_or("");
+    let recv_lower = recv_raw.to_ascii_lowercase().replace("()", "");
     let recv_norm = recv_lower.trim_start_matches('$').replace("->", ".");
-    let recv_type_lower = receiver_type.unwrap_or("").to_ascii_lowercase();
-    let is_req_type = recv_type_lower.contains("httpservletrequest")
+    let recv_type_lower = recv_type_raw.to_ascii_lowercase();
+    let is_req_type = recv_type_lower.contains("servletrequest")
+        || recv_type_lower.contains("webrequest")
+        || recv_type_lower.contains("routingcontext")
+        || recv_type_lower.contains("httpexchange")
         || recv_type_lower.contains("http.request")
         || recv_type_lower.contains("httprequest")
         || recv_type_lower.contains("httplib::request")
@@ -1476,6 +1603,11 @@ pub fn classify_source_call_with_type(
     let is_known_non_req_type = !recv_type_lower.is_empty() && !is_req_type;
     let is_req_recv =
         is_req_type || (!is_known_non_req_type && is_http_request_receiver(&recv_lower));
+
+    // Message Queue broker message extraction (`ConsumerRecord.value()` / `.key()`)
+    if recv_type_lower.contains("consumerrecord") && matches!(method, "value" | "key") {
+        return Some(BIT_IPC_NET | ALL_INJECTION_HAZ);
+    }
 
     // Ruby Rails strong parameters: `params.require(...).permit(...)`
     if language == "ruby"
@@ -1536,13 +1668,42 @@ pub fn classify_source_call_with_type(
     }
 
     // HTTP Parameters / Body (Java Servlet, Spring, Go net/http/Gin/Echo/Fiber, PHP, Swift, Kotlin, Python, JS, C++, Rust)
+    let is_di_or_config_recv = !is_req_type
+        && (recv_norm.contains("container")
+            || recv_norm.contains("parameterbag")
+            || recv_norm == "bag"
+            || recv_norm.ends_with(".bag")
+            || recv_norm == "config"
+            || recv_norm.ends_with(".config")
+            || recv_norm.contains("configuration"));
+    let is_non_net_stream_source = recv_type_lower.contains("zipfile")
+        || recv_type_lower.contains("jarfile")
+        || recv_type_lower.contains("classloader")
+        || recv_type_lower.contains("resource")
+        || (!is_req_type
+            && recv_type_lower.is_empty()
+            && (recv_norm.contains("zipfile")
+                || recv_norm.contains("jarfile")
+                || recv_norm.contains("classloader")
+                || recv_norm == "zip"
+                || recv_norm == "jar"));
     match method {
-        "getParameter" | "getParameterValues" | "getParameterMap" | "getParameterNames"
-        | "getQueryString" | "getPathInfo" | "getRequestURI" | "getRequestURL" | "getPart"
-        | "getParts" | "getInputStream" | "getReader" | "FormValue" | "PostFormValue"
-        | "FormFile" | "PathValue" | "QueryParam" | "DefaultQuery" | "PostForm" | "get_json"
-        | "get_data" | "getStringExtra" | "getData" | "query_string" | "match_info"
-        | "get_param_value" => {
+        "getParameter" | "getParameterValues" | "getParameterMap" | "getParameterNames" => {
+            if ((matches!(language, "java" | "kotlin") && !is_known_non_req_type) || is_req_recv)
+                && !is_di_or_config_recv
+            {
+                return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
+            }
+        }
+        "getInputStream" | "getReader" => {
+            if matches!(language, "java" | "kotlin") && !is_non_net_stream_source {
+                return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
+            }
+        }
+        "getQueryString" | "getPathInfo" | "getRequestURI" | "getRequestURL" | "getPart"
+        | "getParts" | "FormValue" | "PostFormValue" | "FormFile" | "PathValue" | "QueryParam"
+        | "DefaultQuery" | "PostForm" | "get_json" | "get_data" | "getStringExtra" | "getData"
+        | "query_string" | "match_info" | "get_param_value" => {
             return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
         }
         "getContent" if is_req_recv => {
@@ -1683,6 +1844,39 @@ pub fn classify_source_call_with_type(
         || raw_lower == "io.readall"
         || raw_lower == "ioutil.readall"
     {
+        // In Rust, suppress 0-arg `.recv()` on in-process channels (`mpsc`, `oneshot`, `broadcast`,
+        // `crossbeam`, `flume`, `channel`, `rx`, `receiver`) while preserving network/IPC sockets
+        // (`ws`, `websocket`, `socket`, `ipc`).
+        if language == "rust" && method == "recv" {
+            let is_rust_net_or_ipc = ident_contains_token(recv_raw, "ws")
+                || ident_contains_token(recv_type_raw, "ws")
+                || recv_lower.contains("websocket")
+                || recv_type_lower.contains("websocket")
+                || recv_lower.contains("socket")
+                || recv_type_lower.contains("socket")
+                || ident_contains_token(recv_raw, "ipc")
+                || ident_contains_token(recv_type_raw, "ipc");
+            let is_rust_inproc_channel = !is_rust_net_or_ipc
+                && (recv_lower.contains("mpsc")
+                    || recv_type_lower.contains("mpsc")
+                    || recv_lower.contains("oneshot")
+                    || recv_type_lower.contains("oneshot")
+                    || recv_lower.contains("broadcast")
+                    || recv_type_lower.contains("broadcast")
+                    || recv_lower.contains("crossbeam")
+                    || recv_type_lower.contains("crossbeam")
+                    || recv_lower.contains("flume")
+                    || recv_type_lower.contains("flume")
+                    || recv_lower.contains("channel")
+                    || recv_type_lower.contains("channel")
+                    || ident_contains_token(recv_raw, "rx")
+                    || ident_contains_token(recv_type_raw, "rx")
+                    || recv_lower.contains("receiver")
+                    || recv_type_lower.contains("receiver"));
+            if is_rust_inproc_channel {
+                return None;
+            }
+        }
         return Some(BIT_IPC_NET | ALL_INJECTION_HAZ);
     }
 
@@ -2178,6 +2372,10 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
             | "replace"
             | "replaceall"
             | "gsub"
+            | "preg_replace"
+            | "preg_split"
+            | "partition"
+            | "rpartition"
             | "trim"
             | "trimspace"
             | "trimstart"
@@ -2278,6 +2476,13 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
         return true;
     }
 
+    // PHP bare `unserialize($x, ['allowed_classes' => false])` (safe non-sink calls that pass
+    // Step 5) still propagate `$x`'s taint downstream, without swallowing method calls like
+    // `nodeSerialize.unserialize(data)` or other languages' `obj.unserialize(...)`!
+    if matches!(callee_lower, "unserialize" | "\\unserialize") {
+        return true;
+    }
+
     // Non-numeric / non-XML `parse` (sanitizers and XXE sinks run before this check).
     if method_lower == "parse"
         && !callee_lower.contains("int")
@@ -2308,12 +2513,24 @@ pub enum OutParamKind {
 /// Classifies out-parameter binding/unmarshaling calls (such as Go `ShouldBindJSON(&x)`,
 /// `json.Unmarshal(b, &x)`, `Decode(&x)`, and C++ `std::cin.read(buf, n)`).
 ///
-/// Prefer [`classify_out_param_call_with_args`] when language and argument texts are available.
+/// Prefer [`classify_out_param_call_with_const_args`] or [`classify_out_param_call_with_args`]
+/// when language and argument texts are available.
 pub fn classify_out_param_call(callee_lower: &str, method_lower: &str) -> Option<OutParamKind> {
     if matches!(
         method_lower,
-        "shouldbindjson" | "bindjson" | "shouldbind" | "bind" | "shouldbindxml" | "shouldbindyaml"
+        "shouldbindjson" | "bindjson" | "shouldbind" | "shouldbindxml" | "shouldbindyaml"
     ) {
+        return Some(OutParamKind::DirectSource {
+            target_arg: 0,
+            mask: BIT_HTTP_BODY | ALL_INJECTION_HAZ,
+        });
+    }
+    if method_lower == "bind"
+        && let Some((recv_part, _)) = callee_lower.rsplit_once('.')
+        && !callee_lower.contains("::")
+        && !callee_lower.contains("->")
+        && is_http_request_receiver(recv_part)
+    {
         return Some(OutParamKind::DirectSource {
             target_arg: 0,
             mask: BIT_HTTP_BODY | ALL_INJECTION_HAZ,
@@ -2361,6 +2578,9 @@ pub fn classify_out_param_call(callee_lower: &str, method_lower: &str) -> Option
 
 /// Language- and argument-aware out-parameter classifier.
 ///
+/// - Restricts Go HTTP body `bind` out-params strictly to `lang == "go"` with 1 argument and
+///   either an HTTP request/context receiver or an address-of (`&x`) argument.
+/// - Recognizes 1-arg Rust `UdpSocket::recv(&mut buf)` / `recv_from(&mut buf)` as out-param sources.
 /// - Restricts streaming `decode` out-params to Go (`lang == "go"`) or pointer-out calls (`&x`),
 ///   never hijacking value-returning decoders such as Java `URLDecoder.decode(param, "UTF-8")`.
 /// - Recognizes C++ `getline(cin, line)` / `std::getline(std::cin, line)` (arg 1) and
@@ -2371,6 +2591,53 @@ pub fn classify_out_param_call_with_args(
     method_lower: &str,
     arg_texts: &[String],
 ) -> Option<OutParamKind> {
+    classify_out_param_call_with_const_args(lang, callee_lower, method_lower, arg_texts, &[])
+}
+
+/// Constant-string-aware variant of [`classify_out_param_call_with_args`] so PHP
+/// `$cmd = "ls -la"; exec($cmd, $out, $ret);` recognizes constant commands via `arg_const_strs`
+/// while dynamic `$cmd` falls through to the CMDi sink check.
+pub fn classify_out_param_call_with_const_args(
+    lang: &str,
+    callee_lower: &str,
+    method_lower: &str,
+    arg_texts: &[String],
+    arg_const_strs: &[Option<String>],
+) -> Option<OutParamKind> {
+    // Rust 1-arg `UdpSocket::recv(&mut buf)` / `recv_from(&mut buf)` populates `arg 0`
+    // (0-arg `.recv()` on channels/websockets is handled by `classify_source_call_with_type`).
+    if lang == "rust" && matches!(method_lower, "recv" | "recv_from") && arg_texts.len() == 1 {
+        return Some(OutParamKind::DirectSource {
+            target_arg: 0,
+            mask: BIT_IPC_NET | ALL_INJECTION_HAZ,
+        });
+    }
+
+    // Restrict generic `"bind"` HTTP body out-param strictly to Go 1-arg HTTP ctx / `&target` calls
+    // (never Rust `TcpListener::bind`, Go `ldapConn.Bind(dn, pw)`, PHP `$stmt->bind`, JS `fn.bind`).
+    if method_lower == "bind" {
+        if lang != "go" || arg_texts.len() != 1 {
+            return None;
+        }
+        let recv_part = callee_lower.rsplit_once('.').map(|(r, _)| r).unwrap_or("");
+        let is_http_ctx = is_http_request_receiver(recv_part)
+            || recv_part.contains("ctx")
+            || recv_part.contains("context")
+            || recv_part.contains("echo")
+            || recv_part.contains("gin")
+            || recv_part.contains("fiber");
+        let is_addr_arg = arg_texts
+            .first()
+            .is_some_and(|a| a.trim_start().starts_with('&'));
+        if is_http_ctx || is_addr_arg {
+            return Some(OutParamKind::DirectSource {
+                target_arg: 0,
+                mask: BIT_HTTP_BODY | ALL_INJECTION_HAZ,
+            });
+        }
+        return None;
+    }
+
     // C/C++ out-param sources & buffer copiers (stripping optional `std::` namespace prefix)
     if matches!(lang, "cpp" | "c") {
         let bare = callee_lower.strip_prefix("std::").unwrap_or(callee_lower);
@@ -2466,19 +2733,24 @@ pub fn classify_out_param_call_with_args(
         }
     }
 
-    // PHP `exec($cmd, $result, $ret)` populates `$result` out-param when `$cmd` is a static literal
-    // (dynamic `$cmd` falls through to the CMDi sink check!).
-    if matches!(lang, "php" | "php_only") && callee_lower == "exec" && arg_texts.len() >= 2 {
-        let cmd_is_static_lit = arg_texts.first().is_some_and(|a0| {
-            let t = a0.trim();
-            (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
-                || (t.starts_with('"')
-                    && t.ends_with('"')
-                    && t.len() >= 2
-                    && !t.contains('$')
-                    && !t.contains('.'))
-        });
-        if cmd_is_static_lit {
+    // PHP `exec($cmd, $result, $ret)` populates `$result` out-param when `$cmd` is a static
+    // constant string (either inline literal or constant-propagated via `arg_const_strs`);
+    // dynamic `$cmd` falls through to the CMDi sink check!
+    if matches!(lang, "php" | "php_only")
+        && callee_lower.trim_start_matches('\\') == "exec"
+        && arg_texts.len() >= 2
+    {
+        let cmd_is_const = arg_const_strs.first().and_then(|s| s.as_deref()).is_some()
+            || arg_texts.first().is_some_and(|a0| {
+                let t = a0.trim();
+                (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+                    || (t.starts_with('"')
+                        && t.ends_with('"')
+                        && t.len() >= 2
+                        && !t.contains('$')
+                        && !t.contains('.'))
+            });
+        if cmd_is_const {
             return Some(OutParamKind::DirectSource {
                 target_arg: 1,
                 mask: BIT_CLI_ARG | BIT_IPC_NET | ALL_INJECTION_HAZ,
@@ -2546,6 +2818,14 @@ pub fn is_value_returning_sink(callee_lower: &str, method_lower: &str) -> bool {
             | "newsearchrequest"
             | "shell_exec"
             | "system"
+            | "unserialize"
+            | "newbuilder"
+            | "httpget"
+            | "httppost"
+            | "httpput"
+            | "httpdelete"
+            | "httppatch"
+            | "httphead"
     )
 }
 
@@ -2574,13 +2854,1149 @@ pub fn is_in_memory_writer(callee_lower: &str) -> bool {
         || compact.contains("strings.builder")
 }
 
+/// Returns the byte index of the closing delimiter matching `s.as_bytes()[open_idx]`
+/// (`(`, `[`, or `{`), skipping quoted strings and escaped characters.
+fn matching_close_delim(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let open = *bytes.get(open_idx)?;
+    let close = match open {
+        b'(' => b')',
+        b'[' => b']',
+        b'{' => b'}',
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' | b'`' => quote = Some(b),
+                c if c == open => depth += 1,
+                c if c == close => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Repeatedly strips balanced outer parentheses `((...))` only when the leading `(`
+/// pairs with the trailing `)`.
+fn strip_balanced_parens(mut s: &str) -> &str {
+    loop {
+        s = s.trim();
+        if s.starts_with('(') && s.ends_with(')') && matching_close_delim(s, 0) == Some(s.len() - 1)
+        {
+            s = &s[1..s.len() - 1];
+        } else {
+            return s;
+        }
+    }
+}
+
+/// Strips PHP comments (`/* ... */`, `// ...`, `# ...`) outside quoted strings, replacing them
+/// with a single space so commented tokens can never spoof operators or delimiters.
+/// Returns `None` on unterminated block comments or unterminated string literals.
+fn strip_php_comments(expr: &str) -> Option<String> {
+    let bytes = expr.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                out.push(b as char);
+                if i + 1 < len {
+                    out.push(bytes[i + 1] as char);
+                }
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < len {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return None;
+            }
+            out.push(' ');
+            continue;
+        }
+        if (b == b'/' && bytes.get(i + 1) == Some(&b'/')) || b == b'#' {
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        out.push(b as char);
+        i += 1;
+    }
+
+    if quote.is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+/// Returns true iff `expr` is a provably boolean PHP expression (never a string literal,
+/// string concatenation, ternary/coalescing expression, assignment, commented spoof, or
+/// arbitrary user call whose return value could be a string evaluated by PHP `assert()`).
+pub fn is_php_provably_boolean_expr(expr: &str) -> bool {
+    let Some(no_comments) = strip_php_comments(expr) else {
+        return false;
+    };
+    let s = strip_balanced_parens(&no_comments);
+    if s.is_empty() {
+        return false;
+    }
+    // Reject backtick shell exec and heredoc/nowdoc strings. (Bare `'...'` / `"..."` string
+    // literals are still rejected below because the quote-tracking scanner yields
+    // `has_top_level_bool_op == false`, whereas Yoda comparisons like `'' !== $x` or
+    // `'cli' === PHP_SAPI` have a top-level boolean operator outside quotes and pass.)
+    if s.starts_with('`') || s.starts_with("<<<") {
+        return false;
+    }
+    if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false") {
+        return true;
+    }
+
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut has_top_level_bool_op = false;
+    let mut last_non_ws: Option<u8> = None;
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+                last_non_ws = Some(b);
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => {
+                quote = Some(b);
+                i += 1;
+                continue;
+            }
+            b'(' => {
+                paren_depth += 1;
+                last_non_ws = Some(b);
+                i += 1;
+                continue;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                last_non_ws = Some(b);
+                i += 1;
+                continue;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                last_non_ws = Some(b);
+                i += 1;
+                continue;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                last_non_ws = Some(b);
+                i += 1;
+                continue;
+            }
+            b'{' => {
+                brace_depth += 1;
+                last_non_ws = Some(b);
+                i += 1;
+                continue;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                last_non_ws = Some(b);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+            let next = bytes.get(i + 1).copied();
+            let next2 = bytes.get(i + 2).copied();
+            let prev = if i > 0 { Some(bytes[i - 1]) } else { None };
+
+            // Reject top-level ternary (`?`, `?:`) and null-coalesce (`??`),
+            // while allowing PHP 8 nullsafe object operator `?->`.
+            if b == b'?' {
+                if next == Some(b'-') && next2 == Some(b'>') {
+                    last_non_ws = Some(b'>');
+                    i += 3;
+                    continue;
+                }
+                return false;
+            }
+
+            // Reject top-level string concatenation `.` (allow numeric float literal `digit.digit`).
+            if b == b'.' {
+                let is_float_dot = prev.is_some_and(|p| p.is_ascii_digit())
+                    && next.is_some_and(|n| n.is_ascii_digit());
+                if !is_float_dot {
+                    return false;
+                }
+                last_non_ws = Some(b);
+                i += 1;
+                continue;
+            }
+
+            // Skip object/array arrows `->` and `=>`.
+            if (b == b'-' || b == b'=') && next == Some(b'>') {
+                last_non_ws = Some(b'>');
+                i += 2;
+                continue;
+            }
+
+            // Multi-char boolean operators: `===`, `!==`, `==`, `!=`, `<>`, `<=`, `>=`, `&&`, `||`.
+            if b == b'=' && next == Some(b'=') {
+                has_top_level_bool_op = true;
+                last_non_ws = Some(b'=');
+                i += if next2 == Some(b'=') { 3 } else { 2 };
+                continue;
+            }
+            if b == b'!' && next == Some(b'=') {
+                has_top_level_bool_op = true;
+                last_non_ws = Some(b'=');
+                i += if next2 == Some(b'=') { 3 } else { 2 };
+                continue;
+            }
+            if b == b'<' && matches!(next, Some(b'=') | Some(b'>')) {
+                if next == Some(b'=') && next2 == Some(b'>') {
+                    // Spaceship `<=>` returns int, not bool; skip cleanly.
+                    last_non_ws = Some(b'>');
+                    i += 3;
+                } else {
+                    has_top_level_bool_op = true;
+                    last_non_ws = next;
+                    i += 2;
+                }
+                continue;
+            }
+            if b == b'>' && next == Some(b'=') {
+                has_top_level_bool_op = true;
+                last_non_ws = Some(b'=');
+                i += 2;
+                continue;
+            }
+            if (b == b'&' && next == Some(b'&')) || (b == b'|' && next == Some(b'|')) {
+                has_top_level_bool_op = true;
+                last_non_ws = Some(b);
+                i += 2;
+                continue;
+            }
+
+            // Reject top-level assignment `=` (including compound `+=`, `.=`, `??=`, etc.).
+            if b == b'=' {
+                return false;
+            }
+
+            // Bit shifts `<<` / `>>` are not boolean comparisons.
+            if (b == b'<' && next == Some(b'<')) || (b == b'>' && next == Some(b'>')) {
+                last_non_ws = Some(b);
+                i += 2;
+                continue;
+            }
+
+            // Top-level `<` or `>` comparison (`->` and `=>` already skipped above).
+            if b == b'<' || b == b'>' {
+                has_top_level_bool_op = true;
+                last_non_ws = Some(b);
+                i += 1;
+                continue;
+            }
+
+            // Keyword boolean operators at identifier boundaries: `instanceof`, `and`, `or`, `xor`.
+            // Require a real LHS operand immediately before the keyword (prev non-whitespace byte
+            // is an operand-ending char, NEVER `\`, `->`, `?->`, `::`, `$`, or start-of-expr) AND
+            // a non-empty RHS after it.
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let start = i;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &s[start..i];
+                let has_lhs_operand = last_non_ws.is_some_and(|p| {
+                    p.is_ascii_alphanumeric() || matches!(p, b'_' | b')' | b']' | b'\'' | b'"')
+                });
+                let has_rhs = !s[i..].trim_start().is_empty();
+                let prev_not_sigil = prev != Some(b'$');
+                if prev_not_sigil
+                    && has_lhs_operand
+                    && has_rhs
+                    && (word.eq_ignore_ascii_case("instanceof")
+                        || word.eq_ignore_ascii_case("and")
+                        || word.eq_ignore_ascii_case("or")
+                        || word.eq_ignore_ascii_case("xor"))
+                {
+                    has_top_level_bool_op = true;
+                }
+                last_non_ws = Some(bytes[i - 1]);
+                continue;
+            }
+        }
+
+        if !b.is_ascii_whitespace() {
+            last_non_ws = Some(b);
+        }
+        i += 1;
+    }
+
+    if quote.is_some() || paren_depth != 0 || bracket_depth != 0 || brace_depth != 0 {
+        return false;
+    }
+    if has_top_level_bool_op {
+        return true;
+    }
+    // Unary boolean negation `!expr` (no top-level `.`, `?`, or `=` exists).
+    if s.starts_with('!') && !s.starts_with("!=") {
+        return true;
+    }
+
+    // Single top-level call to a closed set of PHP stdlib `bool`-returning predicate functions.
+    if let Some(open_paren) = s.find('(')
+        && matching_close_delim(s, open_paren) == Some(s.len() - 1)
+    {
+        let callee = s[..open_paren].trim();
+        let norm = callee.trim_start_matches('\\').to_ascii_lowercase();
+        return matches!(
+            norm.as_str(),
+            "is_array"
+                | "is_bool"
+                | "is_callable"
+                | "is_countable"
+                | "is_double"
+                | "is_float"
+                | "is_int"
+                | "is_integer"
+                | "is_iterable"
+                | "is_long"
+                | "is_null"
+                | "is_numeric"
+                | "is_object"
+                | "is_real"
+                | "is_resource"
+                | "is_scalar"
+                | "is_string"
+                | "is_a"
+                | "is_subclass_of"
+                | "is_finite"
+                | "is_infinite"
+                | "is_nan"
+                | "is_dir"
+                | "is_executable"
+                | "is_file"
+                | "is_link"
+                | "is_readable"
+                | "is_uploaded_file"
+                | "is_writable"
+                | "is_writeable"
+                | "file_exists"
+                | "isset"
+                | "empty"
+                | "in_array"
+                | "array_key_exists"
+                | "key_exists"
+                | "property_exists"
+                | "method_exists"
+                | "class_exists"
+                | "interface_exists"
+                | "trait_exists"
+                | "enum_exists"
+                | "function_exists"
+                | "defined"
+                | "ctype_alnum"
+                | "ctype_alpha"
+                | "ctype_cntrl"
+                | "ctype_digit"
+                | "ctype_graph"
+                | "ctype_lower"
+                | "ctype_print"
+                | "ctype_punct"
+                | "ctype_space"
+                | "ctype_upper"
+                | "ctype_xdigit"
+                | "str_starts_with"
+                | "str_ends_with"
+                | "str_contains"
+                | "array_is_list"
+        );
+    }
+
+    false
+}
+
+/// Splits a comma-separated list at depth 0 (outside quotes and `()`/`[]`/`{}`).
+fn split_top_level_commas(inner: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = inner.as_bytes();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' | b'`' => quote = Some(b),
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    parts.push(inner[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if start <= inner.len() {
+        let tail = inner[start..].trim();
+        if !tail.is_empty() {
+            parts.push(tail);
+        }
+    }
+    parts
+}
+
+/// Finds the byte offset of the first occurrence of `needle` at depth 0 outside quotes.
+fn find_top_level_sep(s: &str, needle: &[u8]) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i + needle.len() <= bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && &bytes[i..i + needle.len()] == needle => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns true if `s` contains a comment (`/*`, `//`, or `#` when `allow_hash`) outside
+/// string literals, or an unterminated string literal.
+fn contains_comment_outside_quotes(s: &str, allow_hash: bool) -> bool {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && matches!(bytes.get(i + 1), Some(b'*') | Some(b'/')) {
+            return true;
+        }
+        if allow_hash && b == b'#' {
+            return true;
+        }
+        i += 1;
+    }
+    quote.is_some()
+}
+
+/// Returns true iff `s` is a strict unquoted JS ASCII identifier (`[A-Za-z_$][A-Za-z0-9_$]*`).
+fn is_strict_js_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_' || first == b'$')
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
+/// Parses an inline JS/TS object literal `{ k: v, ... }` into `(lowercase_key, Option<value>)`.
+/// Returns `None` if `arg` is not an inline `{...}` literal, contains comments (`/*`/`//`),
+/// spread syntax (`...`), computed property keys (`[expr]: v`), escaped string keys (`\x65`),
+/// or getters/setters/methods (`get shell() { ... }`).
+fn parse_inline_js_object_entries(arg: &str) -> Option<Vec<(String, Option<String>)>> {
+    let t = strip_balanced_parens(arg);
+    if !(t.starts_with('{') && t.ends_with('}') && matching_close_delim(t, 0) == Some(t.len() - 1))
+    {
+        return None;
+    }
+    let inner = &t[1..t.len() - 1];
+    if contains_comment_outside_quotes(inner, false) {
+        return None;
+    }
+    let mut entries = Vec::new();
+    for part in split_top_level_commas(inner) {
+        if part.is_empty() {
+            continue;
+        }
+        // Spread syntax `{ ...opts }` can inject arbitrary keys.
+        if part.starts_with("...") {
+            return None;
+        }
+        if let Some(colon) = find_top_level_sep(part, b":") {
+            let raw_key = part[..colon].trim();
+            let key = if is_strict_js_ident(raw_key) {
+                raw_key.to_ascii_lowercase()
+            } else if ((raw_key.starts_with('"') && raw_key.ends_with('"'))
+                || (raw_key.starts_with('\'') && raw_key.ends_with('\'')))
+                && raw_key.len() >= 2
+            {
+                let q = raw_key.as_bytes()[0];
+                let inner_key = &raw_key[1..raw_key.len() - 1];
+                // Reject any escape sequence (`\x65`, `\u0065`) or embedded matching quote.
+                if inner_key.contains('\\') || inner_key.as_bytes().contains(&q) {
+                    return None;
+                }
+                inner_key.trim().to_ascii_lowercase()
+            } else {
+                // Reject computed keys `[dynKey]`, numeric/complex keys, or syntax tricks.
+                return None;
+            };
+            if key == "__proto__" {
+                return None;
+            }
+            let val = part[colon + 1..].trim().to_string();
+            entries.push((key, Some(val)));
+        } else {
+            // Only allow strict single ASCII identifier shorthand (`{ shell }`), rejecting
+            // getters (`get shell() { return true; }`), setters, and method shorthands.
+            let ident = part.trim();
+            if !is_strict_js_ident(ident) {
+                return None;
+            }
+            let key = ident.to_ascii_lowercase();
+            if key == "__proto__" {
+                return None;
+            }
+            entries.push((key, None));
+        }
+    }
+    Some(entries)
+}
+
+/// Parses an inline PHP array literal `[k => v, ...]` or `array(k => v, ...)` into
+/// `(lowercase_key, lowercase_value)`. Returns `None` if `arg` is not an inline array literal,
+/// contains comments, `...` unpacking, escaped/interpolated keys, or dynamic non-literal keys.
+fn parse_inline_php_array_entries(arg: &str) -> Option<Vec<(String, String)>> {
+    let mut t = arg.trim();
+    // Strip optional PHP 8 named argument prefix (`options: [...]`).
+    if let Some((k, v)) = t.split_once(':')
+        && k.trim().eq_ignore_ascii_case("options")
+    {
+        t = v.trim();
+    }
+    let t = strip_balanced_parens(t);
+    let inner = if t.starts_with('[')
+        && t.ends_with(']')
+        && matching_close_delim(t, 0) == Some(t.len() - 1)
+    {
+        &t[1..t.len() - 1]
+    } else if t.len() >= 7
+        && t[..5].eq_ignore_ascii_case("array")
+        && t[5..].trim_start().starts_with('(')
+    {
+        let rest = t[5..].trim_start();
+        if matching_close_delim(rest, 0) != Some(rest.len() - 1) {
+            return None;
+        }
+        &rest[1..rest.len() - 1]
+    } else {
+        return None;
+    };
+
+    if contains_comment_outside_quotes(inner, true) {
+        return None;
+    }
+
+    let mut entries = Vec::new();
+    for part in split_top_level_commas(inner) {
+        if part.is_empty() {
+            continue;
+        }
+        if part.starts_with("...") {
+            return None;
+        }
+        let arrow = find_top_level_sep(part, b"=>")?;
+        let raw_key = part[..arrow].trim();
+        let is_quoted_key = raw_key.len() >= 2
+            && ((raw_key.starts_with('\'') && raw_key.ends_with('\''))
+                || (raw_key.starts_with('"') && raw_key.ends_with('"')));
+        if !is_quoted_key {
+            return None;
+        }
+        let inner_key = &raw_key[1..raw_key.len() - 1];
+        // Reject interpolated vars (`$`), escape sequences (`\x63`, `\u{63}`), and nested quotes.
+        if inner_key.contains(['$', '\\', '\'', '"']) {
+            return None;
+        }
+        let key = inner_key.trim().to_ascii_lowercase();
+        let val = part[arrow + 2..].trim().to_ascii_lowercase();
+        entries.push((key, val));
+    }
+    Some(entries)
+}
+
+/// Extracts the exact lowercase identifier leaf of a simple dotted/scoped path
+/// (e.g. `yaml.SafeLoader` -> `Some("safeloader")`, `jsYaml.JSON_SCHEMA` -> `Some("json_schema")`).
+/// Returns `None` if `expr` contains quotes, calls, whitespace, or operators.
+fn extract_ident_leaf_lower(expr: &str) -> Option<String> {
+    let t = expr.trim();
+    if t.is_empty()
+        || !t
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b':')
+    {
+        return None;
+    }
+    let leaf = t.rsplit(['.', ':']).next()?;
+    if leaf.is_empty() || !leaf.as_bytes()[0].is_ascii_alphabetic() && leaf.as_bytes()[0] != b'_' {
+        return None;
+    }
+    Some(leaf.to_ascii_lowercase())
+}
+
+/// Shared exact identifier-leaf check for Python `yaml.load` safe loaders
+/// (`SafeLoader`, `CSafeLoader`, `BaseLoader`, `CBaseLoader`), inspecting ONLY `arg_texts[1..]`.
+fn is_safe_python_yaml_loader_in_args(arg_texts: &[String]) -> bool {
+    for (idx, arg) in arg_texts.iter().enumerate().skip(1) {
+        let candidate = if let Some((k, v)) = arg.split_once('=') {
+            if !k.trim().eq_ignore_ascii_case("loader") {
+                continue;
+            }
+            v
+        } else if idx == 1 {
+            arg.as_str()
+        } else {
+            continue;
+        };
+        if let Some(leaf) = extract_ident_leaf_lower(candidate)
+            && matches!(
+                leaf.as_str(),
+                "safeloader" | "csafeloader" | "baseloader" | "cbaseloader"
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates C/C++ `libxml2` bitwise-OR `options` argument: provably safe ONLY if every `|` term
+/// is literal `0` or an explicit `XML_PARSE_*` constant that does NOT enable entity/DTD loading.
+fn is_safe_libxml2_flags(expr: &str) -> bool {
+    let s = strip_balanced_parens(expr);
+    if s.is_empty() {
+        return false;
+    }
+    let mut saw_term = false;
+    for raw_part in s.split('|') {
+        let part = strip_balanced_parens(raw_part).trim();
+        if part.is_empty() {
+            return false;
+        }
+        saw_term = true;
+        let upper = part.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "0" | "0U" | "0L" | "0UL" | "0LL" | "0ULL" | "0X0" | "0X0U" | "0X0L"
+        ) {
+            continue;
+        }
+        let is_valid_ident = upper.starts_with("XML_PARSE_")
+            && upper
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !is_valid_ident {
+            return false;
+        }
+        if matches!(
+            upper.as_str(),
+            "XML_PARSE_NOENT"
+                | "XML_PARSE_DTDLOAD"
+                | "XML_PARSE_DTDVALID"
+                | "XML_PARSE_DTDATTR"
+                | "XML_PARSE_XINCLUDE"
+        ) {
+            return false;
+        }
+    }
+    saw_term
+}
+
+/// Validates PHP `LIBXML_*` options expression: provably safe ONLY if every `|` term is an
+/// explicit `LIBXML_*` constant, `LIBXML_NONET` is present, and entity/DTD loading flags are absent.
+fn is_safe_php_libxml_flags(expr: &str) -> bool {
+    let mut t = expr.trim();
+    if let Some((k, v)) = t.split_once(':')
+        && k.trim().eq_ignore_ascii_case("options")
+    {
+        t = v.trim();
+    }
+    let s = strip_balanced_parens(t);
+    if s.is_empty() {
+        return false;
+    }
+    let mut has_nonet = false;
+    for raw_part in s.split('|') {
+        let part = strip_balanced_parens(raw_part)
+            .trim()
+            .trim_start_matches('\\');
+        if part.is_empty() {
+            return false;
+        }
+        let upper = part.to_ascii_uppercase();
+        let is_valid_libxml = upper.starts_with("LIBXML_")
+            && upper
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !is_valid_libxml {
+            return false;
+        }
+        if matches!(
+            upper.as_str(),
+            "LIBXML_NOENT"
+                | "LIBXML_DTDLOAD"
+                | "LIBXML_DTDVALID"
+                | "LIBXML_DTDATTR"
+                | "LIBXML_XINCLUDE"
+        ) {
+            return false;
+        }
+        if upper == "LIBXML_NONET" {
+            has_nonet = true;
+        }
+    }
+    has_nonet
+}
+
+/// Validates PHP Symfony `Yaml::parse($input, $flags)` flags expression: provably safe ONLY if
+/// every `|` term is literal `0` or an explicit `PARSE_*` constant other than `PARSE_OBJECT`.
+fn is_safe_php_yaml_parse_flags(expr: &str) -> bool {
+    let mut t = expr.trim();
+    if let Some((k, v)) = t.split_once(':')
+        && k.trim().eq_ignore_ascii_case("flags")
+    {
+        t = v.trim();
+    }
+    let s = strip_balanced_parens(t);
+    if s.is_empty() {
+        return false;
+    }
+    let mut saw_term = false;
+    for raw_part in s.split('|') {
+        let part = strip_balanced_parens(raw_part).trim();
+        if part.is_empty() {
+            return false;
+        }
+        saw_term = true;
+        if part == "0" {
+            continue;
+        }
+        let Some(leaf) = extract_ident_leaf_lower(part.trim_start_matches('\\')) else {
+            return false;
+        };
+        if !leaf.starts_with("parse_") || leaf == "parse_object" {
+            return false;
+        }
+    }
+    saw_term
+}
+
+/// Strips Ruby `# ...` line comments outside quoted strings.
+fn strip_ruby_hash_comments(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                out.push(b as char);
+                if i + 1 < bytes.len() {
+                    out.push(bytes[i + 1] as char);
+                }
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    if quote.is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+/// Closed set of safe Ruby `Nokogiri::XML::ParseOptions` flag/method names (explicitly excludes
+/// `NOENT`, `DTDLOAD`, `DTDVALID`, `DTDATTR`, `RECOVER`, `HUGE`, `XINCLUDE`, `DEFAULT_XML`, etc.).
+fn is_safe_nokogiri_parse_option_leaf(leaf_lower: &str) -> bool {
+    matches!(
+        leaf_lower,
+        "nonet"
+            | "nodtdload"
+            | "noblanks"
+            | "noerror"
+            | "nowarning"
+            | "strict"
+            | "compact"
+            | "old10"
+            | "big_lines"
+            | "pedantic"
+            | "nocdata"
+            | "noxincnode"
+            | "nsclean"
+            | "norecover"
+            | "nohuge"
+            | "nonoent"
+    )
+}
+
+/// Validates Ruby `Nokogiri::XML` positional `options` arg (slot 3 or `options:` kwarg):
+/// strips `#` comments and verifies EVERY `|`-separated term is a Ruby constant path
+/// (`ParseOptions::NONET`, `Nokogiri::XML::ParseOptions::NONET`, `NONET`, etc.) in the closed
+/// safe set (rejecting integers like `2`, opaque variables like `opts`, and dangerous flags),
+/// and includes `NONET` or `NODTDLOAD`.
+fn is_safe_ruby_nokogiri_options(expr: &str) -> bool {
+    let Some(no_comments) = strip_ruby_hash_comments(expr) else {
+        return false;
+    };
+    let mut t = no_comments.trim();
+    if let Some((k, v)) = t.split_once(':')
+        && !t.starts_with("::")
+        && !v.starts_with(':')
+        && k.trim().eq_ignore_ascii_case("options")
+    {
+        t = v.trim();
+    }
+    let s = strip_balanced_parens(t);
+    if s.is_empty() {
+        return false;
+    }
+    let mut has_nonet_or_nodtdload = false;
+    for raw_part in s.split('|') {
+        let part = strip_balanced_parens(raw_part).trim();
+        if part.is_empty() {
+            return false;
+        }
+        let path = part.strip_prefix("::").unwrap_or(part);
+        let mut last_seg = "";
+        for seg in path.split("::") {
+            let bytes = seg.as_bytes();
+            // Every Ruby constant path segment MUST start with an uppercase ASCII letter
+            // (rejecting integers like `2` and local variables like `opts`).
+            let is_ruby_const = bytes.first().is_some_and(u8::is_ascii_uppercase)
+                && bytes
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || b == b'_');
+            if !is_ruby_const {
+                return false;
+            }
+            last_seg = seg;
+        }
+        let leaf_lower = last_seg.to_ascii_lowercase();
+        if !is_safe_nokogiri_parse_option_leaf(&leaf_lower) {
+            return false;
+        }
+        if matches!(leaf_lower.as_str(), "nonet" | "nodtdload") {
+            has_nonet_or_nodtdload = true;
+        }
+    }
+    has_nonet_or_nodtdload
+}
+
+/// Validates a Ruby `Nokogiri::XML(doc) { |c| c.nonet.nodtdload }` configuration block:
+/// strips `#` comments and verifies every statement in the block is a chained call of closed-set
+/// safe `ParseOptions` setters on the block parameter `c`, including `nonet` or `nodtdload`.
+pub fn is_safe_ruby_nokogiri_block(block_text: &str) -> bool {
+    let Some(no_comments) = strip_ruby_hash_comments(block_text) else {
+        return false;
+    };
+    let t = no_comments.trim();
+    let inner = if t.starts_with('{') && t.ends_with('}') && t.len() >= 2 {
+        t[1..t.len() - 1].trim()
+    } else if let Some(rest) = t.strip_prefix("do")
+        && rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '|')
+        && let Some(body) = rest.strip_suffix("end")
+        && body.ends_with(|c: char| c.is_ascii_whitespace() || c == ';')
+    {
+        body.trim()
+    } else {
+        return false;
+    };
+
+    let Some(after_pipe) = inner.strip_prefix('|') else {
+        return false;
+    };
+    let Some((raw_param, raw_body)) = after_pipe.split_once('|') else {
+        return false;
+    };
+    let param = raw_param.trim();
+    if param.is_empty()
+        || !param
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return false;
+    }
+
+    let mut has_nonet_or_nodtdload = false;
+    let mut saw_stmt = false;
+    for stmt in raw_body.split([';', '\n', '\r']) {
+        let st = stmt.trim();
+        if st.is_empty() {
+            continue;
+        }
+        saw_stmt = true;
+        let mut parts = st.split('.');
+        if parts.next().map(str::trim) != Some(param) {
+            return false;
+        }
+        let mut saw_method = false;
+        for m in parts {
+            let m = m.trim();
+            if m.is_empty() || !m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return false;
+            }
+            let ml = m.to_ascii_lowercase();
+            if !is_safe_nokogiri_parse_option_leaf(&ml) {
+                return false;
+            }
+            if matches!(ml.as_str(), "nonet" | "nodtdload") {
+                has_nonet_or_nodtdload = true;
+            }
+            saw_method = true;
+        }
+        if !saw_method {
+            return false;
+        }
+    }
+    saw_stmt && has_nonet_or_nodtdload
+}
+
+/// Returns true iff a PHP call enables external entity handling on an Expat parser
+/// (`xml_set_external_entity_ref_handler`), making subsequent `xml_parse` calls unsafe.
+pub fn is_php_expat_unsafe_config(callee_lower: &str) -> bool {
+    let has_recv =
+        callee_lower.contains("->") || callee_lower.contains("::") || callee_lower.contains('.');
+    !has_recv && callee_lower.trim_start_matches('\\') == "xml_set_external_entity_ref_handler"
+}
+
+/// Returns true iff `arg` is a provably non-shell inline JS/TS options object literal for Node.js
+/// `child_process.spawn` / `spawnSync` (no `...` spread, no computed keys, no comments, no getters,
+/// and either no `shell` key or literal `shell: false`).
+fn is_safe_node_spawn_options(arg: &str) -> bool {
+    let t = strip_balanced_parens(arg);
+    if matches!(t, "undefined" | "null") {
+        return true;
+    }
+    let Some(entries) = parse_inline_js_object_entries(t) else {
+        return false;
+    };
+    for (key, val) in entries {
+        if key == "shell" {
+            let is_literal_false = val
+                .as_deref()
+                .is_some_and(|v| strip_balanced_parens(v) == "false");
+            if !is_literal_false {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Returns true iff `arg0_type` (tracked variable type) or `arg0_text` (direct constructor or
+/// stream-factory call) proves that argument 0 to C# `StreamReader(arg0)` / `StreamWriter(arg0)`
+/// is a `System.IO.Stream` instance rather than a filesystem path `string`.
+pub fn is_csharp_stream_instance(arg0_text: Option<&str>, arg0_type: Option<&str>) -> bool {
+    if let Some(ty) = arg0_type {
+        let tl = ty.trim().to_ascii_lowercase();
+        let leaf = tl.rsplit(['.', ':']).next().unwrap_or(&tl);
+        if matches!(
+            leaf,
+            "stream"
+                | "memorystream"
+                | "filestream"
+                | "networkstream"
+                | "bufferedstream"
+                | "gzipstream"
+                | "deflatestream"
+                | "brotlistream"
+                | "cryptostream"
+                | "sslstream"
+                | "pipestream"
+                | "unmanagedmemorystream"
+        ) {
+            return true;
+        }
+    }
+    if let Some(txt) = arg0_text {
+        let trimmed = strip_balanced_parens(txt);
+        let tl = trimmed.to_ascii_lowercase();
+        if let Some(after_new) = tl.strip_prefix("new ") {
+            if let Some(open_paren) = tl.find('(')
+                && matching_close_delim(&tl, open_paren) == Some(tl.len() - 1)
+            {
+                let ctor_head = after_new
+                    .trim_start()
+                    .split('(')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let is_pure_type_path = !ctor_head.is_empty()
+                    && ctor_head
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
+                let ctor_leaf = ctor_head.rsplit('.').next().unwrap_or(ctor_head);
+                if is_pure_type_path && ctor_leaf.ends_with("stream") {
+                    return true;
+                }
+            }
+            return false;
+        }
+        // Require a pure member/call expression (no `+`, `?`, `:`, quotes, whitespace, or binary ops)
+        // so `"/var/data/" + request.Body` or `cond ? path : request.Body` NEVER matches!
+        let is_pure_member_or_call = !tl.is_empty()
+            && tl
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'(' | b')'));
+        if is_pure_member_or_call
+            && (tl == "request.body"
+                || tl.ends_with(".request.body")
+                || tl == "response.body"
+                || tl.ends_with(".response.body")
+                || tl == "stream.null"
+                || tl == "system.io.stream.null"
+                || tl.ends_with(".openreadstream()")
+                || tl.ends_with(".getresponsestream()")
+                || tl.ends_with(".getrequeststream()")
+                || tl.ends_with(".getstream()"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns true for calls whose language semantics are strictly non-execution / non-eval
 /// in the given syntactic form so lowering short-circuits BEFORE MNET speculative inference:
 /// - Ruby `instance_eval(&block)` / `class_eval(&block)` / `module_eval(&block)` / `*_exec(&block)`:
 ///   evaluating a Ruby `&block` (`Proc`) is never string-eval code injection.
-/// - PHP global `assert(bool_expr)`: asserting a boolean comparison, logical expression, or type
-///   predicate (`==`, `===`, `!=`, `<=`, `>=`, `&&`, `||`, `instanceof`, `!`, `is_*`, `isset`,
-///   `empty`, `in_array`, `array_key_exists`) is never string-eval code injection.
+/// - PHP global `assert(bool_expr)`: asserting a provably boolean expression (comparisons,
+///   logical operators, `instanceof`, unary `!`, or closed-set stdlib `bool` predicates without
+///   string literals, top-level `.` concat, or ternary `?`) is never string-eval code injection.
 pub fn is_safe_non_sink_call(
     lang: &str,
     callee_lower: &str,
@@ -2608,29 +4024,9 @@ pub fn is_safe_non_sink_call(
             || callee_lower.contains('.');
         let raw_php_global = callee_lower.trim_start_matches('\\');
         if !php_has_receiver && raw_php_global == "assert" {
-            return arg_texts.first().is_some_and(|a| {
-                let trimmed = a.trim();
-                let lower = trimmed.to_ascii_lowercase();
-                let inner = lower.trim_start_matches('(').trim_start();
-                trimmed.contains("==")
-                    || trimmed.contains("!=")
-                    || trimmed.contains("===")
-                    || trimmed.contains("!==")
-                    || trimmed.contains("<=")
-                    || trimmed.contains(">=")
-                    || trimmed.contains("&&")
-                    || trimmed.contains("||")
-                    || lower.contains("instanceof")
-                    || inner.starts_with('!')
-                    || inner.starts_with("is_")
-                    || inner.starts_with("\\is_")
-                    || inner.starts_with("isset(")
-                    || inner.starts_with("empty(")
-                    || inner.starts_with("in_array(")
-                    || inner.starts_with("\\in_array(")
-                    || inner.starts_with("array_key_exists(")
-                    || inner.starts_with("\\array_key_exists(")
-            });
+            return arg_texts
+                .first()
+                .is_some_and(|a| is_php_provably_boolean_expr(a));
         }
     }
     false
@@ -2639,103 +4035,247 @@ pub fn is_safe_non_sink_call(
 /// Returns true if an XML parsing or YAML/object deserialization call is explicitly configured
 /// in a safe/hardened mode so callers (and lowering before speculative inference) can
 /// short-circuit it cleanly without false positives.
+///
+/// SECURITY INVARIANT: Never scans `arg_texts[0]` (the untrusted payload) for safety tokens;
+/// only validates option/loader/schema arguments at their exact API positions.
 pub fn is_safe_xml_or_deser_call(lang: &str, callee_lower: &str, arg_texts: &[String]) -> bool {
     let leaf = callee_lower
         .rsplit(['.', ':', '>', '\\'])
         .next()
         .unwrap_or(callee_lower);
-    let compact_args = arg_texts
-        .join(",")
-        .to_ascii_lowercase()
-        .replace([' ', '\t', '\n', '\r'], "");
 
-    // JS/TS `libxmljs`: `parseXml` / `parseXmlString` without `noent: true` (or explicit `noent: false`)
-    if matches!(lang, "javascript" | "typescript") && matches!(leaf, "parsexml" | "parsexmlstring")
-    {
-        return !compact_args.contains("noent:true") || compact_args.contains("noent:false");
-    }
-
-    // C/C++ `libxml2`: `xmlReadMemory` / `xmlCtxtReadMemory` / `xmlReadDoc` / `xmlParseMemory`
-    // without `XML_PARSE_NOENT` or `XML_PARSE_DTDLOAD`
-    if matches!(lang, "c" | "cpp")
-        && matches!(
-            leaf,
-            "xmlreadmemory" | "xmlctxtreadmemory" | "xmlreaddoc" | "xmlparsememory"
-        )
-    {
-        return !compact_args.contains("xml_parse_noent")
-            && !compact_args.contains("xml_parse_dtdload");
-    }
-
-    // JS/TS `js-yaml`: `yaml.load` / `jsYaml.load` with `JSON_SCHEMA`, `FAILSAFE_SCHEMA`, or `CORE_SCHEMA`
+    // JS/TS `libxmljs`: `parseXml(xml)` / `parseXmlString(xml)` / `parseXmlAsync(xml)`
+    // (1-arg safe default) or 2-arg with explicit `null`/`undefined` or inline `{...}` literal
+    // without spread/computed keys where entity/DTD/network options (`noent`, `replaceEntities`,
+    // `dtdload`, `dtdvalid`, `dtdattr`, `xinclude`, `net`) are absent or literal `false`.
     if matches!(lang, "javascript" | "typescript")
-        && leaf == "load"
-        && (callee_lower.contains("yaml") || callee_lower.contains("jsyaml"))
-        && (compact_args.contains("json_schema")
-            || compact_args.contains("failsafe_schema")
-            || compact_args.contains("core_schema"))
+        && matches!(leaf, "parsexml" | "parsexmlstring" | "parsexmlasync")
     {
+        if arg_texts.len() <= 1 {
+            return true;
+        }
+        let opt_arg = arg_texts[1].trim();
+        if matches!(opt_arg, "null" | "undefined") {
+            return true;
+        }
+        let Some(entries) = parse_inline_js_object_entries(opt_arg) else {
+            return false;
+        };
+        for (key, val) in entries {
+            if matches!(
+                key.as_str(),
+                "noent"
+                    | "replaceentities"
+                    | "dtdload"
+                    | "dtdvalid"
+                    | "dtdattr"
+                    | "xinclude"
+                    | "net"
+            ) {
+                let is_literal_false = val
+                    .as_deref()
+                    .is_some_and(|v| strip_balanced_parens(v) == "false");
+                if !is_literal_false {
+                    return false;
+                }
+            }
+        }
         return true;
     }
 
-    // Python `yaml.load` with `SafeLoader`, `BaseLoader`, or `CSafeLoader` (and `yaml.safe_load`)
+    // C/C++ `libxml2`: `xmlParseMemory(buf, len)` (fixed default flags) or `xmlReadMemory` /
+    // `xmlCtxtReadMemory` / `xmlReadDoc` with provably safe `options` argument (no opaque vars,
+    // no non-zero numeric flags, no `XML_PARSE_NOENT`/`XML_PARSE_DTDLOAD`).
+    if matches!(lang, "c" | "cpp") {
+        match leaf {
+            "xmlparsememory" => return arg_texts.len() == 2,
+            "xmlreadmemory" => {
+                return arg_texts.get(4).is_some_and(|o| is_safe_libxml2_flags(o));
+            }
+            "xmlctxtreadmemory" => {
+                return arg_texts.get(5).is_some_and(|o| is_safe_libxml2_flags(o));
+            }
+            "xmlreaddoc" => {
+                return arg_texts.get(3).is_some_and(|o| is_safe_libxml2_flags(o));
+            }
+            _ => {}
+        }
+    }
+
+    // JS/TS `js-yaml`: `yaml.load(doc, { schema: yaml.JSON_SCHEMA | FAILSAFE_SCHEMA | CORE_SCHEMA })`
+    // ONLY inspects `arg_texts[1]` as an inline object literal with exact `schema` key and
+    // exact identifier-leaf value (never fooled by `{ filename: "json_schema.yml" }` or `arg_texts[0]`).
+    if matches!(lang, "javascript" | "typescript")
+        && leaf == "load"
+        && (callee_lower.contains("yaml") || callee_lower.contains("jsyaml"))
+    {
+        let Some(opt_arg) = arg_texts.get(1) else {
+            return false;
+        };
+        let Some(entries) = parse_inline_js_object_entries(opt_arg) else {
+            return false;
+        };
+        let mut last_schema: Option<&str> = None;
+        for (key, val) in &entries {
+            if key == "schema" {
+                last_schema = val.as_deref();
+            }
+        }
+        return last_schema
+            .and_then(extract_ident_leaf_lower)
+            .is_some_and(|s| {
+                matches!(
+                    s.as_str(),
+                    "json_schema" | "failsafe_schema" | "core_schema"
+                )
+            });
+    }
+
+    // Python `yaml.safe_load` / `yaml.safe_load_all` or `yaml.load` with exact identifier-leaf
+    // `SafeLoader` / `CSafeLoader` / `BaseLoader` / `CBaseLoader` in `arg_texts[1..]`.
     if lang == "python"
         && (callee_lower == "yaml.safe_load"
             || callee_lower == "yaml.safe_load_all"
             || ((callee_lower == "yaml.load" || (leaf == "load" && callee_lower.contains("yaml")))
-                && (compact_args.contains("safeloader")
-                    || compact_args.contains("baseloader")
-                    || compact_args.contains("csafeloader"))))
+                && is_safe_python_yaml_loader_in_args(arg_texts)))
     {
         return true;
     }
 
-    // Ruby `Nokogiri::XML` with `NONET` / `NODTDLOAD` and without `NOENT` / `DTDLOAD`
+    // Ruby `Nokogiri::XML(thing, url = nil, encoding = nil, options = ..., &block)`:
+    // validate ONLY the options slot (`arg_texts[3]` or `options:` kwarg) and/or trailing config
+    // block `{ |c| ... }` using closed-set safe `ParseOptions` constants/setters (never slots 1/2,
+    // never integers like `| 2`, never opaque vars like `opts`, never `#` comments).
     if lang == "ruby"
         && matches!(
             callee_lower,
             "nokogiri::xml" | "nokogiri::xml.parse" | "nokogiri::xml::document.parse"
         )
-        && (compact_args.contains("nonet") || compact_args.contains("nodtdload"))
-        && !compact_args.contains("noent")
-        && !(compact_args.contains("dtdload") && !compact_args.contains("nodtdload"))
     {
+        if arg_texts.len() <= 1 {
+            return false;
+        }
+        let is_block_arg = |a: &str| {
+            let t = a.trim();
+            (t.starts_with('{') && t.ends_with('}')) || (t.starts_with("do") && t.ends_with("end"))
+        };
+        let block_arg = arg_texts[1..].iter().find(|a| is_block_arg(a));
+        let kw_opt_arg = arg_texts[1..].iter().find(|a| {
+            let t = a.trim_start();
+            !is_block_arg(t)
+                && t.split_once(':').is_some_and(|(k, v)| {
+                    !t.starts_with("::")
+                        && !v.starts_with(':')
+                        && k.trim().eq_ignore_ascii_case("options")
+                })
+        });
+        let pos_opt_arg = arg_texts.get(3).filter(|a| !is_block_arg(a));
+        let opt_arg = kw_opt_arg.or(pos_opt_arg).filter(|a| a.trim() != "nil");
+
+        if opt_arg.is_none() && block_arg.is_none() {
+            return false;
+        }
+        if let Some(opt) = opt_arg
+            && !is_safe_ruby_nokogiri_options(opt)
+        {
+            return false;
+        }
+        if let Some(blk) = block_arg
+            && !is_safe_ruby_nokogiri_block(blk)
+        {
+            return false;
+        }
         return true;
     }
 
-    // PHP `simplexml_load_string` / `DOMDocument::loadXML` with `LIBXML_NONET` and without
-    // `LIBXML_NOENT` / `LIBXML_DTDLOAD`, `Yaml::parse` without `PARSE_OBJECT`, and
-    // `unserialize($x, ['allowed_classes' => false])`
+    // PHP `simplexml_load_string` / `DOMDocument::loadXML`, `Yaml::parse`, `unserialize`,
+    // and Expat `xml_parse` / `xml_parse_into_struct` (non-XXE unless
+    // `xml_set_external_entity_ref_handler` is configured).
     if matches!(lang, "php" | "php_only") {
-        if matches!(leaf, "simplexml_load_string" | "loadxml")
-            && compact_args.contains("libxml_nonet")
-            && !compact_args.contains("libxml_noent")
-            && !compact_args.contains("libxml_dtdload")
-        {
+        let php_has_recv = callee_lower.contains("->")
+            || callee_lower.contains("::")
+            || callee_lower.contains('.');
+        let raw_php_global = callee_lower.trim_start_matches('\\');
+        if !php_has_recv && matches!(raw_php_global, "xml_parse" | "xml_parse_into_struct") {
             return true;
         }
-        if callee_lower.contains("yaml::parse") && !compact_args.contains("parse_object") {
-            return true;
+        if leaf == "loadxml" {
+            let opt = arg_texts.get(1).or_else(|| {
+                arg_texts
+                    .iter()
+                    .skip(1)
+                    .find(|a| a.trim_start().to_ascii_lowercase().starts_with("options:"))
+            });
+            return opt.is_some_and(|o| is_safe_php_libxml_flags(o));
         }
-        if leaf == "unserialize"
-            && (compact_args.contains("'allowed_classes'=>false")
-                || compact_args.contains("\"allowed_classes\"=>false"))
-        {
-            return true;
+        if leaf == "simplexml_load_string" {
+            let opt = arg_texts
+                .iter()
+                .skip(1)
+                .find(|a| a.trim_start().to_ascii_lowercase().starts_with("options:"))
+                .or_else(|| arg_texts.get(2));
+            return opt.is_some_and(|o| is_safe_php_libxml_flags(o));
+        }
+        if callee_lower.contains("yaml::parse") {
+            if arg_texts.len() <= 1 {
+                return true;
+            }
+            return is_safe_php_yaml_parse_flags(&arg_texts[1]);
+        }
+        if !php_has_recv && raw_php_global == "unserialize" {
+            let opt = arg_texts
+                .iter()
+                .skip(1)
+                .find(|a| a.trim_start().to_ascii_lowercase().starts_with("options:"))
+                .or_else(|| arg_texts.get(1));
+            if let Some(opt_arg) = opt
+                && let Some(entries) = parse_inline_php_array_entries(opt_arg)
+            {
+                let mut last_allowed: Option<&str> = None;
+                for (k, v) in &entries {
+                    if k == "allowed_classes" {
+                        last_allowed = Some(v.as_str());
+                    }
+                }
+                if let Some(val) = last_allowed {
+                    let compact_val = val.replace([' ', '\t', '\n', '\r'], "");
+                    return matches!(compact_val.as_str(), "false" | "[]" | "array()");
+                }
+            }
+            return false;
         }
     }
 
-    // Python `xml.dom.minidom.parseString` using default `xml.sax.make_parser()` without
-    // `feature_external_ges=True` is safe against XXE; also exclude `resp.set_cookie(...)`
-    // from speculative MNET header-injection sinks (cookie flags are checked directly by rule 20).
+    // Python `xml.dom.minidom.parseString(data, xml.sax.make_parser())` with exact default
+    // `make_parser()` in `arg_texts[1..]` (never scanning `arg_texts[0]`); also exclude
+    // `resp.set_cookie(...)` from speculative MNET header-injection sinks (checked by rule 20).
     if lang == "python" {
         if matches!(
             callee_lower,
             "xml.dom.minidom.parsestring" | "minidom.parsestring"
-        ) && compact_args.contains("make_parser")
-            && !compact_args.contains("feature_external_ges=true")
-        {
-            return true;
+        ) {
+            for (idx, arg) in arg_texts.iter().enumerate().skip(1) {
+                let candidate = if let Some((k, v)) = arg.split_once('=') {
+                    if !k.trim().eq_ignore_ascii_case("parser") {
+                        continue;
+                    }
+                    v
+                } else if idx == 1 {
+                    arg.as_str()
+                } else {
+                    continue;
+                };
+                let compact = candidate
+                    .to_ascii_lowercase()
+                    .replace([' ', '\t', '\n', '\r'], "");
+                if matches!(
+                    compact.as_str(),
+                    "xml.sax.make_parser()" | "sax.make_parser()" | "make_parser()"
+                ) {
+                    return true;
+                }
+            }
+            return false;
         }
         if leaf == "set_cookie" && callee_lower.contains('.') {
             return true;
@@ -2743,13 +4283,17 @@ pub fn is_safe_xml_or_deser_call(lang: &str, callee_lower: &str, arg_texts: &[St
     }
 
     // Swift `NSKeyedUnarchiver.unarchivedObject(ofClass:from:)` enforces NSSecureCoding
+    // (check the actual parameter label prefix, never inside the `from:` payload).
     lang == "swift"
         && callee_lower.contains("nskeyedunarchiver")
         && matches!(
             leaf,
             "unarchivedobject" | "unarchivedarrayofobjects" | "unarchiveddictionary"
         )
-        && (compact_args.contains("ofclass:") || compact_args.contains("ofclasses:"))
+        && arg_texts.iter().any(|a| {
+            let l = a.trim_start().to_ascii_lowercase();
+            l.starts_with("ofclass:") || l.starts_with("ofclasses:")
+        })
 }
 
 fn extract_quoted_arg<'a>(
@@ -2765,21 +4309,51 @@ fn extract_quoted_arg<'a>(
                 let tr = t.trim();
                 tr.strip_prefix('"')
                     .and_then(|s| s.strip_suffix('"'))
-                    .filter(|s| !s.contains('"') && !s.contains('+'))
+                    .filter(|s| !s.contains('"') && !s.contains('+') && !s.contains('$'))
+                    .or_else(|| {
+                        tr.strip_prefix('\'')
+                            .and_then(|s| s.strip_suffix('\''))
+                            .filter(|s| !s.contains('\'') && !s.contains('+'))
+                    })
+                    .or_else(|| {
+                        tr.strip_prefix('`')
+                            .and_then(|s| s.strip_suffix('`'))
+                            .filter(|s| !s.contains('`') && !s.contains("${"))
+                    })
             })
         })
 }
 
-fn is_safe_env_argv(bin: &str, arg_const_strs: &[Option<String>], arg_texts: &[String]) -> bool {
+fn is_safe_env_argv_at(
+    bin: &str,
+    arg_const_strs: &[Option<String>],
+    arg_texts: &[String],
+    next_idx: usize,
+) -> bool {
     let leaf = bin
         .trim()
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(bin)
         .to_ascii_lowercase();
-    leaf == "env"
-        && extract_quoted_arg(arg_const_strs, arg_texts, 1)
-            .is_some_and(|next| !is_shell_binary(next))
+    let base = leaf.strip_suffix(".exe").unwrap_or(&leaf);
+    if base != "env" {
+        return false;
+    }
+    let Some(next) = extract_quoted_arg(arg_const_strs, arg_texts, next_idx) else {
+        return false;
+    };
+    let next_trim = next.trim();
+    // Reject leading `-` flags (`env -S ...`, `env -i ...`, `env -u ...`) and `VAR=val`
+    // assignments where the actual target binary would appear at a later (potentially tainted) slot.
+    if next_trim.is_empty() || next_trim.starts_with('-') || next_trim.contains('=') {
+        return false;
+    }
+    !is_shell_binary(next_trim)
+}
+
+fn is_safe_env_argv(bin: &str, arg_const_strs: &[Option<String>], arg_texts: &[String]) -> bool {
+    is_safe_env_argv_at(bin, arg_const_strs, arg_texts, 1)
 }
 
 fn extract_rust_command_new_literal(recv_lower: &str) -> Option<&str> {
@@ -2927,6 +4501,32 @@ fn ident_contains_token(haystack: &str, pat: &str) -> bool {
     })
 }
 
+fn is_header_setter_call(
+    language: &str,
+    receiver: Option<&str>,
+    receiver_type: Option<&str>,
+    method: &str,
+) -> bool {
+    let recv_raw = receiver.unwrap_or("");
+    let recv_type_raw = receiver_type.unwrap_or("");
+    let recv_lower = recv_raw.to_ascii_lowercase();
+    let recv_type_lower = recv_type_raw.to_ascii_lowercase();
+    matches!(
+        method,
+        "setHeader"
+            | "addHeader"
+            | "AddHeader"
+            | "AppendHeader"
+            | "AppendCookie"
+            | "set_header"
+            | "add_header"
+            | "insert_header"
+            | "append_header"
+    ) || (matches!(method, "Set" | "Add")
+        && (recv_lower.contains("header") || recv_type_lower.contains("header")))
+        || (matches!(language, "php" | "php_only") && method == "header")
+}
+
 /// Type-aware variant of [`classify_sink`] that also matches against the receiver's declared
 /// or inferred type name (e.g. `InitialDirContext`, `XPath`, `JdbcTemplate`, `ProcessBuilder`).
 pub fn classify_sink_with_type(
@@ -2934,6 +4534,89 @@ pub fn classify_sink_with_type(
     callee_raw: &str,
     receiver: Option<&str>,
     receiver_type: Option<&str>,
+    method: &str,
+    arg_texts: &[String],
+    arg_const_strs: &[Option<String>],
+) -> Option<SinkSpec> {
+    classify_sink_with_types(
+        language,
+        callee_raw,
+        receiver,
+        receiver_type,
+        None,
+        method,
+        arg_texts,
+        arg_const_strs,
+    )
+}
+
+/// Multi-hazard variant of [`classify_sink_with_type`] returning all applicable sink specifications
+/// for a single call site (e.g. `AddHeader("Location", target)` triggers BOTH Open Redirect
+/// `rule_id = 11` and HTTP Header / CRLF Injection `rule_id = 12`).
+pub fn classify_sinks_with_type(
+    language: &str,
+    callee_raw: &str,
+    receiver: Option<&str>,
+    receiver_type: Option<&str>,
+    method: &str,
+    arg_texts: &[String],
+    arg_const_strs: &[Option<String>],
+) -> Vec<SinkSpec> {
+    classify_sinks_with_types(
+        language,
+        callee_raw,
+        receiver,
+        receiver_type,
+        None,
+        method,
+        arg_texts,
+        arg_const_strs,
+    )
+}
+
+/// Multi-hazard, argument-0-type-aware variant of [`classify_sinks_with_type`] (enabling tracked
+/// `Stream` subclass checking on C# `StreamReader`/`StreamWriter` as well as multi-hazard sinks).
+#[allow(clippy::too_many_arguments)]
+pub fn classify_sinks_with_types(
+    language: &str,
+    callee_raw: &str,
+    receiver: Option<&str>,
+    receiver_type: Option<&str>,
+    arg0_type: Option<&str>,
+    method: &str,
+    arg_texts: &[String],
+    arg_const_strs: &[Option<String>],
+) -> Vec<SinkSpec> {
+    let Some(primary) = classify_sink_with_types(
+        language,
+        callee_raw,
+        receiver,
+        receiver_type,
+        arg0_type,
+        method,
+        arg_texts,
+        arg_const_strs,
+    ) else {
+        return Vec::new();
+    };
+    let mut out = vec![primary];
+    if primary.rule_id == 11
+        && is_header_setter_call(language, receiver, receiver_type, method)
+        && is_location_header_arg(arg_texts, arg_const_strs)
+    {
+        out.push(sink_spec(12, None));
+    }
+    out
+}
+
+/// Receiver-type- and arg0-type-aware variant of [`classify_sink`].
+#[allow(clippy::too_many_arguments)]
+pub fn classify_sink_with_types(
+    language: &str,
+    callee_raw: &str,
+    receiver: Option<&str>,
+    receiver_type: Option<&str>,
+    arg0_type: Option<&str>,
     method: &str,
     arg_texts: &[String],
     arg_const_strs: &[Option<String>],
@@ -3089,6 +4772,27 @@ pub fn classify_sink_with_type(
     // Exclude HTTP `session.update(...)` (e.g. Ruby Rails/Sinatra session) from SQLi so it
     // classifies as Trust Boundary Violation (rule 15) instead.
     let is_session_update = method == "update" && recv_or_type("session") && !recv_or_type("jdbc");
+    // Exclude HTTP/RPC client receivers (`HTTPClient.execute(req)`, `restClient`, `grpcClient`,
+    // `okHttpClient`, etc.) from generic SQL `client` matching ONLY when receiver/type carries
+    // no database token (preserving `webDbClient.execute(sql)`).
+    let is_http_rpc_client = recv_or_type("http")
+        || recv_or_type("web")
+        || recv_or_type("rest")
+        || recv_or_type("grpc")
+        || recv_or_type("okhttp")
+        || recv_or_type("feign")
+        || recv_or_type("axios")
+        || recv_or_type("ahc");
+    let has_db_token = recv_or_type("sql")
+        || recv_or_type("db")
+        || recv_or_type("jdbc")
+        || recv_or_type("pdo")
+        || recv_or_type("pg")
+        || recv_or_type("mysql")
+        || recv_or_type("sqlite")
+        || recv_or_type("orm")
+        || recv_or_type("cursor")
+        || recv_or_type("stmt");
 
     if !is_session_update
         && (matches!(
@@ -3159,7 +4863,7 @@ pub fn classify_sink_with_type(
                     || recv_or_type("knex")
                     || recv_or_type("sequelize")
                     || recv_or_type("prisma")
-                    || recv_or_type("client")
+                    || (recv_or_type("client") && (!is_http_rpc_client || has_db_token))
                     || recv_or_type("pdo")
                     || recv_or_type("repo")
                     || recv_or_type("jdbc")
@@ -3240,6 +4944,10 @@ pub fn classify_sink_with_type(
             matches!(raw_lower.as_str(), "shell_exec" | "passthru" | "proc_open")
         };
 
+    let is_js_node_spawn = matches!(language, "javascript" | "typescript")
+        && matches!(method, "spawn" | "spawnSync")
+        && (recv_lower.is_empty() || recv_lower.contains("child_process") || recv_or_type("cp"));
+
     if matches!(
         raw_lower.as_str(),
         "os.system"
@@ -3273,6 +4981,7 @@ pub fn classify_sink_with_type(
             | "system"
             | "std::system"
     ) || is_php_global_cmd_builtin
+        || is_js_node_spawn
         || matches!(method, "execSync" | "spawnSync" | "ProcessBuilder")
         || is_java_process_builder
         || is_csharp_process_start
@@ -3299,6 +5008,32 @@ pub fn classify_sink_with_type(
         {
             return None;
         }
+        // Node.js `spawn` / `spawnSync` Direct `execve` Non-Shell Law:
+        // suppress ONLY when `arg 0` is a static literal non-shell binary AND:
+        // - 1-arg `spawn("ls")`: safe (no options, `shell` defaults to `false`).
+        // - 2-arg `spawn("ls", a1)`: `a1` MUST be an inline `[...]` array literal OR a provably
+        //   safe inline options object (NEVER assume an opaque variable `opts` is an args array!).
+        // - 3+-arg `spawn("ls", args, opts)`: `arg 2` MUST be a provably safe inline options object.
+        if matches!(language, "javascript" | "typescript")
+            && matches!(method, "spawn" | "spawnSync")
+            && let Some(bin) = extract_quoted_arg(arg_const_strs, arg_texts, 0)
+            && !is_shell_binary(bin)
+        {
+            let opts_ok = match arg_texts.len() {
+                0 | 1 => true,
+                2 => {
+                    let a1 = strip_balanced_parens(&arg_texts[1]);
+                    let is_single_array_lit = a1.starts_with('[')
+                        && a1.ends_with(']')
+                        && matching_close_delim(a1, 0) == Some(a1.len() - 1);
+                    is_single_array_lit || is_safe_node_spawn_options(a1)
+                }
+                _ => is_safe_node_spawn_options(&arg_texts[2]),
+            };
+            if opts_ok {
+                return None;
+            }
+        }
         // Go `exec.Command("ls", user)` (arg 0) & `exec.CommandContext(ctx, "ls", user)` (arg 1):
         // direct execve with a literal non-shell binary cannot suffer shell command injection.
         if (raw_lower == "exec.command" || (method == "Command" && recv_lower.contains("exec")))
@@ -3310,15 +5045,7 @@ pub fn classify_sink_with_type(
         if (raw_lower == "exec.commandcontext"
             || (method == "CommandContext" && recv_lower.contains("exec")))
             && let Some(bin) = extract_quoted_arg(arg_const_strs, arg_texts, 1)
-            && (!is_shell_binary(bin)
-                || (bin
-                    .trim()
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(bin)
-                    .eq_ignore_ascii_case("env")
-                    && extract_quoted_arg(arg_const_strs, arg_texts, 2)
-                        .is_some_and(|next| !is_shell_binary(next))))
+            && (!is_shell_binary(bin) || is_safe_env_argv_at(bin, arg_const_strs, arg_texts, 2))
         {
             return None;
         }
@@ -3371,8 +5098,18 @@ pub fn classify_sink_with_type(
     }
 
     // 4. Cross-Site Scripting (XSS) (rule_id = 3)
-    let is_swift_response_body =
-        language == "swift" && method == "Response" && !arg_texts.is_empty();
+    // Swift `Response(...)`: dynamically bind to the `body:` labeled slot; omit XSS if absent.
+    let swift_response_body_arg = if language == "swift" && method == "Response" {
+        arg_texts
+            .iter()
+            .position(|a| a.trim_start().starts_with("body:"))
+    } else {
+        None
+    };
+    // Mixed-case `HttpResponse(...)` (server HTML response) vs all-caps `HTTPResponse(req, code)`
+    // (outbound HTTP client response wrappers such as `http.client.HTTPResponse` / client libs).
+    let is_server_http_response_ctor = method == "HttpResponse"
+        && (raw_lower == "httpresponse" || raw_lower.ends_with(".httpresponse"));
     let is_swift_write_to_file = language == "swift"
         && method == "write"
         && arg_texts.iter().any(|a| {
@@ -3404,6 +5141,21 @@ pub fn classify_sink_with_type(
     let is_mem_writer = is_in_memory_writer(&raw_lower)
         || is_in_memory_writer(&recv_lower)
         || is_in_memory_writer(&recv_type_lower);
+    // Go `c.String(code, body)` / `c.String(code, "<h1>%s</h1>", tainted)`: requires `language == "go"`
+    // and `arg_texts.len() >= 2` (excludes 0-arg `fmt.Stringer.String()`) and checks all args (`None`).
+    let is_go_ctx_string_xss = language == "go"
+        && method == "String"
+        && arg_texts.len() >= 2
+        && (recv_or_type("writer")
+            || recv_or_type("response")
+            || recv_or_type("res")
+            || recv_or_type("gin.context")
+            || recv_or_type("echo.context")
+            || recv_lower == "resp"
+            || recv_lower == "out"
+            || recv_lower == "w"
+            || recv_lower == "c")
+        && !is_mem_writer;
     let recv_norm = recv_lower.trim().trim_end_matches("()");
     let is_terminal_std_stream = matches!(
         recv_norm,
@@ -3426,6 +5178,10 @@ pub fn classify_sink_with_type(
             mlower.as_str(),
             "write" | "writeln" | "write_all" | "print" | "println" | "printf" | "format"
         );
+    let is_rust_response_streaming = language == "rust"
+        && method == "streaming"
+        && (recv_or_type("response") || recv_or_type("res") || recv_lower == "resp")
+        && !is_mem_writer;
     if !is_swift_write_to_file
         && !is_terminal_std_write
         && (matches!(
@@ -3438,13 +5194,15 @@ pub fn classify_sink_with_type(
                 | "response.write"
                 | "httpresponse.write"
                 | "make_response"
-                | "httpresponse"
                 | "mark_safe"
                 | "markup"
                 | "template.html"
                 | "io.writestring"
-        ) || is_go_fprintf_http
+        ) || is_server_http_response_ctor
+            || is_go_fprintf_http
+            || is_go_ctx_string_xss
             || is_ruby_send_data_html
+            || is_rust_response_streaming
             || matches!(
                 method,
                 "insertAdjacentHTML"
@@ -3455,11 +5213,11 @@ pub fn classify_sink_with_type(
                     | "loadHTMLString"
                     | "evaluateJavaScript"
             )
-            || is_swift_response_body
+            || swift_response_body_arg.is_some()
             || is_cpp_set_content_xss
             || (matches!(
                 method,
-                "write" | "print" | "println" | "printf" | "format" | "Write" | "HTML" | "String"
+                "write" | "print" | "println" | "printf" | "format" | "Write" | "HTML"
             ) && (recv_or_type("writer")
                 || recv_or_type("response")
                 || recv_or_type("res")
@@ -3471,13 +5229,15 @@ pub fn classify_sink_with_type(
                 && !is_mem_writer)
             || (matches!(language, "php" | "php_only") && matches!(method, "echo" | "print")))
     {
-        let primary = if raw_lower == "io.writestring"
-            || (matches!(method, "HTML" | "String") && raw_lower != "template.html")
+        let primary = if let Some(idx) = swift_response_body_arg {
+            Some(idx)
+        } else if is_go_ctx_string_xss || is_go_fprintf_http {
+            // `c.String(code, fmt, args...)` & `fmt.Fprintf(w, fmt, args...)`: check format AND interpolated args
+            None
+        } else if raw_lower == "io.writestring"
+            || (method == "HTML" && raw_lower != "template.html")
         {
             Some(1)
-        } else if is_go_fprintf_http {
-            // `fmt.Fprintf(w, format, args...)`: check format AND interpolated args (`None`)
-            None
         } else if matches!(
             method,
             "respondText" | "respondHtml" | "loadHTMLString" | "evaluateJavaScript"
@@ -3486,6 +5246,7 @@ pub fn classify_sink_with_type(
             || raw_lower == "template.html"
             || is_cpp_set_content_xss
             || is_ruby_send_data_html
+            || is_rust_response_streaming
         {
             Some(0)
         } else {
@@ -3555,11 +5316,8 @@ pub fn classify_sink_with_type(
         && receiver.is_none()
         && raw_lower == "unlink"
         && !arg_texts.is_empty();
-    let is_csharp_stream_reader_path = method == "StreamReader"
-        && !arg_texts.first().is_some_and(|a| {
-            let l = a.to_ascii_lowercase();
-            l.contains("stream") || l.contains("body")
-        });
+    let is_csharp_stream_io_path = matches!(method, "StreamReader" | "StreamWriter")
+        && !is_csharp_stream_instance(arg_texts.first().map(String::as_str), arg0_type);
     let is_java_files_io = matches!(
         method,
         "newInputStream"
@@ -3661,7 +5419,6 @@ pub fn classify_sink_with_type(
                 | "FileReader"
                 | "FileWriter"
                 | "FileStream"
-                | "StreamWriter"
                 | "sendFile"
                 | "send_file"
                 | "send_from_directory"
@@ -3685,7 +5442,7 @@ pub fn classify_sink_with_type(
         || is_cpp_fstream
         || is_c_remove_file
         || is_c_posix_unlink
-        || is_csharp_stream_reader_path
+        || is_csharp_stream_io_path
         || is_java_files_io
     {
         let primary = if raw_lower == "http.servefile" {
@@ -3749,6 +5506,50 @@ pub fn classify_sink_with_type(
             || recv_or_type("requestbuilder")
             || recv_lower.contains("builder")
             || recv_lower.contains("okhttp"));
+    let is_http_builder_uri = method == "uri"
+        && (recv_or_type("httprequest")
+            || recv_or_type("request.builder")
+            || recv_or_type("requestbuilder")
+            || recv_or_type("webclient")
+            || recv_or_type("restclient")
+            || recv_lower.contains("newbuilder")
+            || recv_lower.contains("reqbuilder"));
+    let is_apache_http_req = matches!(language, "java" | "kotlin")
+        && matches!(
+            method,
+            "HttpGet" | "HttpPost" | "HttpPut" | "HttpDelete" | "HttpPatch" | "HttpHead"
+        );
+    let is_jvm_socket_ctor = matches!(language, "java" | "kotlin")
+        && method == "Socket"
+        && (recv_lower.is_empty() || recv_lower == "java.net")
+        && arg_texts.len() >= 2;
+    let is_php_fsockopen =
+        is_php && !php_has_receiver && matches!(raw_php_global, "fsockopen" | "pfsockopen");
+    // PHP PSR-7 outbound `new Request('GET', $url)` (arg 1): requires HTTP method literal at arg 0
+    // so it never collides with inbound framework `Request` constructors.
+    let is_php_psr7_request = is_php
+        && method == "Request"
+        && !callee_raw.contains("->")
+        && arg_texts.len() >= 2
+        && extract_quoted_arg(arg_const_strs, arg_texts, 0).is_some_and(|m| {
+            matches!(
+                m.trim().to_ascii_uppercase().as_str(),
+                "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS"
+            )
+        });
+    let is_js_fetch = matches!(language, "javascript" | "typescript")
+        && matches!(
+            raw_lower.as_str(),
+            "fetch" | "window.fetch" | "globalthis.fetch"
+        );
+    // In non-JS/TS languages (e.g. Ruby `Hash#fetch`), bare `fetch(key)` is a lookup helper,
+    // NOT an HTTP client — only treat bare `fetch(...)` outside JS/TS as SSRF when arg 0
+    // explicitly constructs an `http://` or `https://` URL.
+    let is_explicit_url_fetch = raw_lower == "fetch"
+        && arg_texts.first().is_some_and(|a0| {
+            let al = a0.to_ascii_lowercase();
+            al.contains("http://") || al.contains("https://")
+        });
     if matches!(
         raw_lower.as_str(),
         "requests.get"
@@ -3761,7 +5562,6 @@ pub fn classify_sink_with_type(
             | "httpx.get"
             | "httpx.post"
             | "aiohttp.get"
-            | "fetch"
             | "axios"
             | "axios.get"
             | "axios.post"
@@ -3791,13 +5591,20 @@ pub fn classify_sink_with_type(
             | "net::http.post_form"
             | "uri.open"
             | "curl_setopt"
-    ) || is_open_connection
+    ) || is_js_fetch
+        || is_explicit_url_fetch
+        || is_open_connection
         || is_swift_urlsession_data
         || is_swift_vapor_client
         || is_rust_socket_connect
         || is_rust_http_client
         || is_c_curl_url
         || is_okhttp_builder_url
+        || is_http_builder_uri
+        || is_apache_http_req
+        || is_jvm_socket_ctor
+        || is_php_fsockopen
+        || is_php_psr7_request
         || (matches!(
             method,
             "getForObject" | "GetAsync" | "GetStringAsync" | "dataTask" | "newBuilder"
@@ -3811,10 +5618,12 @@ pub fn classify_sink_with_type(
         let primary = if is_open_connection || (is_rust_http_client && method == "request") {
             // `url.openConnection()` takes 0 arguments; `client.request(method, url)` carries URL in arg 1 (or arg 0).
             None
-        } else if matches!(
-            raw_lower.as_str(),
-            "http.newrequest" | "net.dial" | "net.dialtimeout"
-        ) {
+        } else if is_php_psr7_request
+            || matches!(
+                raw_lower.as_str(),
+                "http.newrequest" | "net.dial" | "net.dialtimeout"
+            )
+        {
             Some(1)
         } else if matches!(
             raw_lower.as_str(),
@@ -3829,23 +5638,24 @@ pub fn classify_sink_with_type(
     }
 
     // 7. Unsafe Deserialization (rule_id = 6)
-    let args_joined_nospace = arg_texts.join(",").to_ascii_lowercase().replace(' ', "");
+    let opt_args_nospace = if arg_texts.len() > 1 {
+        arg_texts[1..]
+            .join(",")
+            .to_ascii_lowercase()
+            .replace([' ', '\t', '\n', '\r'], "")
+    } else {
+        String::new()
+    };
     let is_safe_xml_deser = is_safe_xml_or_deser_call(language, &raw_lower, arg_texts);
     let is_ruby_json_unsafe = (raw_lower == "json.parse"
-        && (args_joined_nospace.contains("create_additions:true")
-            || args_joined_nospace.contains("create_additions=>true")))
+        && (opt_args_nospace.contains("create_additions:true")
+            || opt_args_nospace.contains("create_additions=>true")))
         || (language == "ruby" && raw_lower == "json.load");
     let is_php_yaml_parse_object =
-        is_php && raw_lower.contains("yaml::parse") && args_joined_nospace.contains("parse_object");
+        is_php && raw_lower.contains("yaml::parse") && !is_safe_xml_deser;
     let is_yaml_unsafe_load = !is_safe_xml_deser
         && !is_php
-        && (raw_lower == "yaml.load" || (method == "load" && recv_or_type("yaml")))
-        && !arg_texts.iter().any(|a| {
-            a.contains("SafeLoader")
-                || a.contains("BaseLoader")
-                || a.contains("CSafeLoader")
-                || a.contains("SafeConstructor")
-        });
+        && (raw_lower == "yaml.load" || (method == "load" && recv_or_type("yaml")));
     let is_php_unserialize_unsafe = !is_safe_xml_deser
         && !php_has_receiver
         && if is_php {
@@ -3853,6 +5663,10 @@ pub fn classify_sink_with_type(
         } else {
             raw_lower == "unserialize"
         };
+    let is_js_unserialize_unsafe =
+        matches!(language, "javascript" | "typescript") && method == "unserialize";
+    let is_jvm_unsafe_deser = matches!(language, "java" | "kotlin")
+        && matches!(method, "readObject" | "readUnshared" | "XMLDecoder");
     if matches!(
         raw_lower.as_str(),
         "pickle.loads"
@@ -3866,15 +5680,18 @@ pub fn classify_sink_with_type(
             | "soapformatter.deserialize"
             | "netdatacontractserializer.deserialize"
     ) || is_php_unserialize_unsafe
+        || is_js_unserialize_unsafe
         || is_yaml_unsafe_load
         || is_ruby_json_unsafe
         || is_php_yaml_parse_object
-        || matches!(
-            method,
-            "readObject" | "readUnshared" | "XMLDecoder" | "fromXML"
-        )
+        || is_jvm_unsafe_deser
+        || method == "fromXML"
     {
-        let primary = if is_ruby_json_unsafe || is_yaml_unsafe_load || is_php_yaml_parse_object {
+        let primary = if is_ruby_json_unsafe
+            || is_yaml_unsafe_load
+            || is_php_yaml_parse_object
+            || is_js_unserialize_unsafe
+        {
             Some(0)
         } else {
             None
@@ -3884,19 +5701,20 @@ pub fn classify_sink_with_type(
 
     // 8. XXE (rule_id = 7)
     let is_libxml_noent = !is_safe_xml_deser
-        && matches!(method, "parseXmlString" | "parseXml")
-        && args_joined_nospace.contains("noent:true");
+        && matches!(language, "javascript" | "typescript")
+        && matches!(method, "parseXmlString" | "parseXml" | "parseXmlAsync");
     let is_c_libxml2_unsafe = !is_safe_xml_deser
         && matches!(language, "c" | "cpp")
         && matches!(
             mlower.as_str(),
             "xmlreadmemory" | "xmlctxtreadmemory" | "xmlreaddoc" | "xmlparsememory"
-        )
-        && (args_joined_nospace.contains("xml_parse_noent")
-            || args_joined_nospace.contains("xml_parse_dtdload"));
+        );
     let is_swift_xml_doc = language == "swift"
         && method == "XMLDocument"
-        && !args_joined_nospace.contains("nodeloadexternalentitiesnever");
+        && !arg_texts.iter().skip(1).any(|a| {
+            let l = a.trim_start().to_ascii_lowercase();
+            !l.starts_with("data:") && l.contains("nodeloadexternalentitiesnever")
+        });
     if (!is_safe_xml_deser
         && (matches!(
             raw_lower.as_str(),
@@ -4014,33 +5832,12 @@ pub fn classify_sink_with_type(
         return None;
     }
     // PHP `assert(bool_expr)` Law: PHP global `assert($code)` can evaluate a string expression
-    // (CWE-94), whereas `assert(bool_expr)` with a boolean comparison/logic/predicate expression
-    // is never string-eval code injection.
+    // (CWE-94), whereas `assert(bool_expr)` with a provably boolean expression is never CWE-94.
     if is_php && !php_has_receiver && raw_php_global == "assert" {
-        let is_bool_expr = arg_texts.first().is_some_and(|a| {
-            let trimmed = a.trim();
-            let lower = trimmed.to_ascii_lowercase();
-            let inner = lower.trim_start_matches('(').trim_start();
-            trimmed.contains("==")
-                || trimmed.contains("!=")
-                || trimmed.contains("===")
-                || trimmed.contains("!==")
-                || trimmed.contains("<=")
-                || trimmed.contains(">=")
-                || trimmed.contains("&&")
-                || trimmed.contains("||")
-                || lower.contains("instanceof")
-                || inner.starts_with('!')
-                || inner.starts_with("is_")
-                || inner.starts_with("\\is_")
-                || inner.starts_with("isset(")
-                || inner.starts_with("empty(")
-                || inner.starts_with("in_array(")
-                || inner.starts_with("\\in_array(")
-                || inner.starts_with("array_key_exists(")
-                || inner.starts_with("\\array_key_exists(")
-        });
-        if is_bool_expr {
+        if arg_texts
+            .first()
+            .is_some_and(|a| is_php_provably_boolean_expr(a))
+        {
             return None;
         }
         return Some(sink_spec(10, Some(0)));
@@ -4104,20 +5901,7 @@ pub fn classify_sink_with_type(
     }
 
     // 13. HTTP Header / CRLF Injection (rule_id = 12) — or Open Redirect (rule_id = 11) for `Location`
-    if matches!(
-        method,
-        "setHeader"
-            | "addHeader"
-            | "AddHeader"
-            | "AppendHeader"
-            | "AppendCookie"
-            | "set_header"
-            | "add_header"
-            | "insert_header"
-            | "append_header"
-    ) || (matches!(method, "Set" | "Add") && recv_or_type("header"))
-        || (matches!(language, "php" | "php_only") && method == "header")
-    {
+    if is_header_setter_call(language, receiver, receiver_type, method) {
         if is_location_header_arg(arg_texts, arg_const_strs) {
             let primary = if arg_texts.len() >= 2 {
                 Some(1)
@@ -7965,5 +9749,1717 @@ mod tests {
             );
             assert_eq!(classify_env_var_taint(env_key), None);
         }
+    }
+
+    #[test]
+    fn wave2a_xml_and_deser_bypass_closures() {
+        // 1. Python yaml.load: NEVER scan arg 0; exact identifier-leaf only
+        for unsafe_args in [
+            vec![s("SafeLoader_doc"), s("Loader=yaml.FullLoader")],
+            vec![s("\"SafeLoader\""), s("Loader=yaml.UnsafeLoader")],
+            vec![s("doc"), s("Loader=yaml.UnsafeLoader")],
+            vec![s("doc"), s("Loader=MyUnsafeBaseLoader")],
+            vec![s("doc"), s("yaml.UnsafeLoader")],
+            vec![s("doc"), s("filename=yaml.SafeLoader")],
+            vec![s("doc"), s("Loader=get_loader() or SafeLoader")],
+        ] {
+            assert!(
+                !is_safe_xml_or_deser_call("python", "yaml.load", &unsafe_args),
+                "Python yaml.load({unsafe_args:?}) MUST NOT be marked safe"
+            );
+            assert_eq!(
+                classify_sink(
+                    "python",
+                    "yaml.load",
+                    Some("yaml"),
+                    "load",
+                    &unsafe_args,
+                    &vec![None; unsafe_args.len()],
+                )
+                .map(|x| x.rule_id),
+                Some(6),
+                "Python yaml.load({unsafe_args:?}) MUST fire Deser (rule 6)"
+            );
+        }
+        for safe_args in [
+            vec![s("doc"), s("Loader=yaml.SafeLoader")],
+            vec![s("doc"), s("Loader=yaml.CSafeLoader")],
+            vec![s("doc"), s("Loader=yaml.BaseLoader")],
+            vec![s("doc"), s("Loader=yaml.CBaseLoader")],
+            vec![s("doc"), s("yaml.SafeLoader")],
+            vec![s("doc"), s("BaseLoader")],
+        ] {
+            assert!(
+                is_safe_xml_or_deser_call("python", "yaml.load", &safe_args),
+                "Python yaml.load({safe_args:?}) must be safe"
+            );
+            assert_eq!(
+                classify_sink(
+                    "python",
+                    "yaml.load",
+                    Some("yaml"),
+                    "load",
+                    &safe_args,
+                    &vec![None; safe_args.len()],
+                ),
+                None
+            );
+        }
+
+        // 2. JS/TS js-yaml: exact `schema:` key + exact leaf, no spread, never scan arg 0
+        for unsafe_args in [
+            vec![s("u"), s("{ filename: \"json_schema.yml\" }")],
+            vec![s("\"json_schema\""), s("{}")],
+            vec![s("u"), s("{ schema: yaml.JSON_SCHEMA, ...opts }")],
+            vec![s("u"), s("opts")],
+            vec![s("u"), s("{ schema: yaml.DEFAULT_FULL_SCHEMA }")],
+        ] {
+            assert!(
+                !is_safe_xml_or_deser_call("javascript", "yaml.load", &unsafe_args),
+                "JS yaml.load({unsafe_args:?}) MUST NOT be marked safe"
+            );
+            assert_eq!(
+                classify_sink(
+                    "javascript",
+                    "yaml.load",
+                    Some("yaml"),
+                    "load",
+                    &unsafe_args,
+                    &vec![None; unsafe_args.len()],
+                )
+                .map(|x| x.rule_id),
+                Some(6)
+            );
+        }
+
+        // 3. Node libxmljs: opaque var, spread, dynamic flag, arg 0 poisoning MUST fire XXE (7)
+        for unsafe_args in [
+            vec![s("x"), s("opts")],
+            vec![s("x"), s("{ ...opts, noent: false }")],
+            vec![s("x"), s("{ noent: dynFlag }")],
+            vec![s("x"), s("{ noent }")],
+            vec![s("\"noent: false\" + u"), s("{ noent: true }")],
+            vec![s("x"), s("{ dtdload: true }")],
+        ] {
+            assert!(
+                !is_safe_xml_or_deser_call("javascript", "libxmljs.parsexml", &unsafe_args),
+                "libxmljs.parseXml({unsafe_args:?}) MUST NOT be marked safe"
+            );
+            assert_eq!(
+                classify_sink(
+                    "javascript",
+                    "libxmljs.parseXml",
+                    Some("libxmljs"),
+                    "parseXml",
+                    &unsafe_args,
+                    &vec![None; unsafe_args.len()],
+                )
+                .map(|x| x.rule_id),
+                Some(7)
+            );
+        }
+        assert!(is_safe_xml_or_deser_call(
+            "javascript",
+            "libxmljs.parsexml",
+            &[s("x")]
+        ));
+        assert_eq!(
+            classify_sink(
+                "javascript",
+                "libxmljs.parseXml",
+                Some("libxmljs"),
+                "parseXml",
+                &[s("x")],
+                &[None]
+            ),
+            None
+        );
+
+        // 4. C libxml2: opaque `flags`, numeric `2`, combined `XML_PARSE_NONET | XML_PARSE_NOENT`
+        for unsafe_args in [
+            vec![s("buf"), s("len"), s("NULL"), s("NULL"), s("flags")],
+            vec![s("buf"), s("len"), s("NULL"), s("NULL"), s("2")],
+            vec![s("buf"), s("len"), s("NULL"), s("NULL"), s("0x02")],
+            vec![
+                s("buf"),
+                s("len"),
+                s("NULL"),
+                s("NULL"),
+                s("XML_PARSE_NONET | XML_PARSE_NOENT"),
+            ],
+            vec![
+                s("XML_PARSE_NONET_buf"),
+                s("len"),
+                s("NULL"),
+                s("NULL"),
+                s("flags"),
+            ],
+        ] {
+            assert!(
+                !is_safe_xml_or_deser_call("c", "xmlreadmemory", &unsafe_args),
+                "xmlReadMemory({unsafe_args:?}) MUST NOT be marked safe"
+            );
+            assert_eq!(
+                classify_sink(
+                    "c",
+                    "xmlReadMemory",
+                    None,
+                    "xmlReadMemory",
+                    &unsafe_args,
+                    &vec![None; unsafe_args.len()],
+                )
+                .map(|x| x.rule_id),
+                Some(7)
+            );
+        }
+        assert!(is_safe_xml_or_deser_call(
+            "c",
+            "xmlreadmemory",
+            &[
+                s("buf"),
+                s("len"),
+                s("NULL"),
+                s("NULL"),
+                s("XML_PARSE_NONET | XML_PARSE_NOERROR"),
+            ],
+        ));
+
+        // 5. Ruby Nokogiri: `c.nodtdload.dtdload`, arg 0 `nonet_doc`, string arg `"nonet.xml"`
+        for unsafe_args in [
+            vec![s("u"), s("{ |c| c.nodtdload.dtdload }")],
+            vec![s("nonet_doc")],
+            vec![s("u"), s("\"http://nonet.example\"")],
+            vec![s("u"), s("{ |c| c.nonet.noent }")],
+        ] {
+            assert!(
+                !is_safe_xml_or_deser_call("ruby", "nokogiri::xml", &unsafe_args),
+                "Nokogiri::XML({unsafe_args:?}) MUST NOT be marked safe"
+            );
+            assert_eq!(
+                classify_sink(
+                    "ruby",
+                    "Nokogiri::XML",
+                    Some("Nokogiri"),
+                    "XML",
+                    &unsafe_args,
+                    &vec![None; unsafe_args.len()],
+                )
+                .map(|x| x.rule_id),
+                Some(7)
+            );
+        }
+        assert!(is_safe_xml_or_deser_call(
+            "ruby",
+            "nokogiri::xml",
+            &[s("u"), s("{ |c| c.nonet.nodtdload }")],
+        ));
+
+        // 6. PHP simplexml / DOMDocument / Yaml::parse / unserialize / Expat xml_parse
+        assert!(!is_safe_xml_or_deser_call(
+            "php",
+            "simplexml_load_string",
+            &[s("\"LIBXML_NONET\" . $u")],
+        ));
+        assert!(!is_safe_xml_or_deser_call(
+            "php",
+            "simplexml_load_string",
+            &[
+                s("$u"),
+                s("'SimpleXMLElement'"),
+                s("LIBXML_NONET | LIBXML_NOENT"),
+            ],
+        ));
+        assert!(!is_safe_xml_or_deser_call(
+            "php",
+            "simplexml_load_string",
+            &[s("$u"), s("'SimpleXMLElement'"), s("$flags")],
+        ));
+        assert!(is_safe_xml_or_deser_call(
+            "php",
+            "simplexml_load_string",
+            &[s("$u"), s("'SimpleXMLElement'"), s("LIBXML_NONET")],
+        ));
+        assert!(!is_safe_xml_or_deser_call(
+            "php",
+            "domdocument::loadxml",
+            &[s("$u"), s("$flags")],
+        ));
+        assert!(!is_safe_xml_or_deser_call(
+            "php",
+            "yaml::parse",
+            &[s("$u"), s("$flags")],
+        ));
+        assert_eq!(
+            classify_sink(
+                "php",
+                "Yaml::parse",
+                Some("Yaml"),
+                "parse",
+                &[s("$u"), s("$flags")],
+                &[None, None],
+            )
+            .map(|x| x.rule_id),
+            Some(6)
+        );
+        assert!(is_safe_xml_or_deser_call("php", "yaml::parse", &[s("$u")]));
+        for unsafe_unser in [
+            vec![s("\"'allowed_classes'=>false\" . $u")],
+            vec![
+                s("$u"),
+                s("['allowed_classes' => false, 'allowed_classes' => true]"),
+            ],
+            vec![s("$u"), s("['allowed_classes' => false, ...$opts]")],
+            vec![s("$u"), s("['allowed_classes' => $flag]")],
+        ] {
+            assert!(
+                !is_safe_xml_or_deser_call("php", "unserialize", &unsafe_unser),
+                "PHP unserialize({unsafe_unser:?}) MUST NOT be marked safe"
+            );
+            assert_eq!(
+                classify_sink(
+                    "php",
+                    "unserialize",
+                    None,
+                    "unserialize",
+                    &unsafe_unser,
+                    &vec![None; unsafe_unser.len()],
+                )
+                .map(|x| x.rule_id),
+                Some(6)
+            );
+        }
+        assert!(is_safe_xml_or_deser_call(
+            "php",
+            "xml_parse",
+            &[s("$parser"), s("$data"), s("true")],
+        ));
+        assert!(is_safe_xml_or_deser_call(
+            "php",
+            "\\xml_parse_into_struct",
+            &[s("$parser"), s("$data"), s("$vals")],
+        ));
+        assert!(is_php_expat_unsafe_config(
+            "xml_set_external_entity_ref_handler"
+        ));
+        assert!(is_php_expat_unsafe_config(
+            "\\xml_set_external_entity_ref_handler"
+        ));
+
+        // 7. Python minidom: never scan arg 0, exact `make_parser()` only
+        assert!(!is_safe_xml_or_deser_call(
+            "python",
+            "xml.dom.minidom.parsestring",
+            &[s("make_parser_payload")],
+        ));
+        assert!(!is_safe_xml_or_deser_call(
+            "python",
+            "xml.dom.minidom.parsestring",
+            &[s("data"), s("evil_make_parser()")],
+        ));
+        assert!(is_safe_xml_or_deser_call(
+            "python",
+            "xml.dom.minidom.parsestring",
+            &[s("data"), s("parser=xml.sax.make_parser()")],
+        ));
+
+        // 8. Swift NSKeyedUnarchiver: only label prefix, never payload
+        assert!(!is_safe_xml_or_deser_call(
+            "swift",
+            "nskeyedunarchiver.unarchivedobject",
+            &[s("from: \"ofClass: Evil\"")],
+        ));
+    }
+
+    #[test]
+    fn wave2a_disjoint_receiver_language_arity_and_delimiter_scoping() {
+        // 1. SQL `client.execute` vs HTTP/RPC clients (preserves `webDbClient.execute(sql)`)
+        for (recv, rtype) in [
+            ("httpClient", Some("HTTPClient")),
+            ("client", Some("HTTPClient")),
+            ("restClient", None),
+            ("grpcClient", None),
+            ("okHttpClient", None),
+            ("feignClient", None),
+            ("axiosClient", None),
+            ("ahcClient", None),
+        ] {
+            assert_eq!(
+                classify_sink_with_type(
+                    "swift",
+                    &format!("{recv}.execute"),
+                    Some(recv),
+                    rtype,
+                    "execute",
+                    &[s("req")],
+                    &[None],
+                ),
+                None,
+                "HTTP/RPC client `{recv}` ({rtype:?}) must NOT be classified as SQLi"
+            );
+        }
+        for (recv, rtype) in [
+            ("webDbClient", Some("WebDbClient")),
+            ("httpSqlClient", None),
+            ("pgClient", None),
+            ("client", None),
+        ] {
+            assert_eq!(
+                classify_sink_with_type(
+                    "java",
+                    &format!("{recv}.execute"),
+                    Some(recv),
+                    rtype,
+                    "execute",
+                    &[s("sql")],
+                    &[None],
+                )
+                .map(|x| x.rule_id),
+                Some(1),
+                "DB client `{recv}` must remain SQLi"
+            );
+        }
+
+        // 2. JVM-scoped XMLDecoder / readObject / readUnshared
+        assert_eq!(
+            classify_sink(
+                "go",
+                "b.XMLDecoder",
+                Some("b"),
+                "XMLDecoder",
+                &[s("r")],
+                &[None]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "javascript",
+                "x.readObject",
+                Some("x"),
+                "readObject",
+                &[],
+                &[]
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "java",
+                "ois.readObject",
+                Some("ois"),
+                "readObject",
+                &[],
+                &[]
+            )
+            .map(|x| x.rule_id),
+            Some(6)
+        );
+        assert_eq!(
+            classify_sink(
+                "kotlin",
+                "XMLDecoder",
+                None,
+                "XMLDecoder",
+                &[s("in")],
+                &[None]
+            )
+            .map(|x| x.rule_id),
+            Some(6)
+        );
+
+        // 3. Servlet `getParameter*` / `getInputStream` / `getReader`
+        for ty in [
+            "ServletRequest",
+            "HttpServletRequest",
+            "WebRequest",
+            "RoutingContext",
+            "HttpExchange",
+        ] {
+            assert!(
+                classify_source_call_with_type(
+                    "java",
+                    "r.getParameter",
+                    Some("r"),
+                    Some(ty),
+                    "getParameter"
+                )
+                .is_some(),
+                "{ty}.getParameter must be a source"
+            );
+        }
+        for di_ty in ["ContainerBuilder", "ParameterBag", "Config"] {
+            assert_eq!(
+                classify_source_call_with_type(
+                    "java",
+                    "x.getParameter",
+                    Some("x"),
+                    Some(di_ty),
+                    "getParameter"
+                ),
+                None,
+                "DI container {di_ty}.getParameter must NOT be a source"
+            );
+        }
+        assert_eq!(
+            classify_source_call_with_type(
+                "php",
+                "$container->getParameter",
+                Some("$container"),
+                None,
+                "getParameter"
+            ),
+            None
+        );
+        // JS ReadableStream.getReader() & Java ZipFile/JarFile/ClassLoader/Resource suppressed
+        assert_eq!(
+            classify_source_call_with_type(
+                "javascript",
+                "stream.getReader",
+                Some("stream"),
+                Some("ReadableStream"),
+                "getReader"
+            ),
+            None
+        );
+        for non_net in ["ZipFile", "JarFile", "ClassLoader", "Resource"] {
+            assert_eq!(
+                classify_source_call_with_type(
+                    "java",
+                    "z.getInputStream",
+                    Some("z"),
+                    Some(non_net),
+                    "getInputStream"
+                ),
+                None,
+                "{non_net}.getInputStream must NOT be a source"
+            );
+        }
+        for net_ty in [
+            "Socket",
+            "URLConnection",
+            "HttpURLConnection",
+            "Part",
+            "MultipartFile",
+            "InputStreamSource",
+            "ServletRequest",
+            "HttpExchange",
+        ] {
+            assert!(
+                classify_source_call_with_type(
+                    "java",
+                    "x.getInputStream",
+                    Some("x"),
+                    Some(net_ty),
+                    "getInputStream"
+                )
+                .is_some(),
+                "{net_ty}.getInputStream must remain a source"
+            );
+        }
+
+        // 4. Go `c.String(code, fmt, args...)` vs 0-arg `r.String()`
+        assert_eq!(
+            classify_sink(
+                "go",
+                "c.String",
+                Some("c"),
+                "String",
+                &[s("200"), s("\"<h1>%s</h1>\""), s("u")],
+                &[None, Some(s("<h1>%s</h1>")), None],
+            )
+            .map(|x| (x.rule_id, x.primary_arg)),
+            Some((3, None))
+        );
+        assert_eq!(
+            classify_sink("go", "r.String", Some("r"), "String", &[], &[]),
+            None
+        );
+        assert_eq!(
+            classify_sink("go", "c.String", Some("c"), "String", &[], &[]),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "java",
+                "res.String",
+                Some("res"),
+                "String",
+                &[s("a"), s("b")],
+                &[None, None]
+            ),
+            None
+        );
+
+        // 5. Rust `.recv()` — in-process channels suppressed, ws/socket/ipc kept, 1-arg UdpSocket out-param
+        for (recv, ty) in [
+            ("rx", None),
+            ("cmd_rx", None),
+            ("receiver", Some("mpsc::Receiver<Msg>")),
+            ("ch", Some("tokio::sync::oneshot::Receiver<String>")),
+            ("b", Some("broadcast::Receiver<Event>")),
+            ("c", Some("crossbeam::channel::Receiver<u8>")),
+            ("f", Some("flume::Receiver<String>")),
+        ] {
+            assert_eq!(
+                classify_source_call_with_type(
+                    "rust",
+                    &format!("{recv}.recv"),
+                    Some(recv),
+                    ty,
+                    "recv"
+                ),
+                None,
+                "in-process Rust channel `{recv}` ({ty:?}) must NOT be a network source"
+            );
+        }
+        for (recv, ty) in [
+            ("ws", None),
+            ("websocket", None),
+            ("socket", None),
+            ("ipc_rx", None),
+            ("rx", Some("WebSocket")),
+        ] {
+            assert_eq!(
+                classify_source_call_with_type(
+                    "rust",
+                    &format!("{recv}.recv"),
+                    Some(recv),
+                    ty,
+                    "recv"
+                ),
+                Some(BIT_IPC_NET | ALL_INJECTION_HAZ),
+                "Rust network/IPC `{recv}` ({ty:?}) must remain a source"
+            );
+        }
+        assert_eq!(
+            classify_out_param_call_with_args("rust", "udp.recv", "recv", &[s("&mut buf")]),
+            Some(OutParamKind::DirectSource {
+                target_arg: 0,
+                mask: BIT_IPC_NET | ALL_INJECTION_HAZ,
+            })
+        );
+
+        // 6. Out-param `"bind"` strictly Go 1-arg HTTP ctx or `&target`
+        assert_eq!(
+            classify_out_param_call_with_args("go", "c.bind", "bind", &[s("&payload")]),
+            Some(OutParamKind::DirectSource {
+                target_arg: 0,
+                mask: BIT_HTTP_BODY | ALL_INJECTION_HAZ,
+            })
+        );
+        assert_eq!(
+            classify_out_param_call_with_args("rust", "tcplistener::bind", "bind", &[s("addr")]),
+            None
+        );
+        assert_eq!(
+            classify_out_param_call_with_args("go", "ldapconn.bind", "bind", &[s("dn"), s("pw")]),
+            None
+        );
+        assert_eq!(
+            classify_out_param_call_with_args("php", "$stmt->bind", "bind", &[s("$x")]),
+            None
+        );
+
+        // 7. Delimiter-boundary member prefixes + `request.content_type` header taint
+        assert_eq!(
+            classify_source_expr("swift", "request.contentConfiguration"),
+            None
+        );
+        assert_eq!(classify_source_expr("swift", "request.contentLength"), None);
+        assert_eq!(classify_source_expr("go", "r.format"), None);
+        assert_eq!(
+            classify_source_expr("swift", "request.content"),
+            Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ)
+        );
+        assert_eq!(
+            classify_source_expr("go", "r.Form.Get(\"k\")"),
+            Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ)
+        );
+        assert_eq!(
+            classify_source_expr("python", "request.content_type"),
+            Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ)
+        );
+        assert_eq!(
+            classify_source_expr("javascript", "req.content_type"),
+            Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ)
+        );
+        assert_eq!(
+            classify_source_expr("csharp", "Request.ContentType"),
+            Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ)
+        );
+
+        // 8. Swift `Response(...)` `body:` slot binding
+        assert_eq!(
+            classify_sink(
+                "swift",
+                "Response",
+                None,
+                "Response",
+                &[s("status: .ok"), s("body: .init(string: u)")],
+                &[None, None],
+            )
+            .map(|x| (x.rule_id, x.primary_arg)),
+            Some((3, Some(1)))
+        );
+        assert_eq!(
+            classify_sink(
+                "swift",
+                "Response",
+                None,
+                "Response",
+                &[s("status: .ok"), s("headers: hdrs")],
+                &[None, None],
+            ),
+            None
+        );
+
+        // 9. Gate bare global `fetch(...)` to JS/TS
+        assert_eq!(
+            classify_sink("javascript", "fetch", None, "fetch", &[s("url")], &[None])
+                .map(|x| x.rule_id),
+            Some(5)
+        );
+        assert_eq!(
+            classify_sink("ruby", "fetch", None, "fetch", &[s(":key")], &[None]),
+            None
+        );
+
+        // 10. Django mixed-case `HttpResponse` vs Tornado client all-caps `HTTPResponse`
+        assert_eq!(
+            classify_sink(
+                "python",
+                "HttpResponse",
+                None,
+                "HttpResponse",
+                &[s("page")],
+                &[None],
+            )
+            .map(|x| x.rule_id),
+            Some(3)
+        );
+        assert_eq!(
+            classify_sink(
+                "python",
+                "HTTPResponse",
+                None,
+                "HTTPResponse",
+                &[s("req"), s("200")],
+                &[None, None],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn wave2a_node_spawn_shell_binary_env_and_php_exec_laws() {
+        // 1. Node.js `spawn` / `spawnSync` Direct execve Non-Shell Law
+        for (callee, recv, method, args, cstrs) in [
+            (
+                "spawn",
+                None,
+                "spawn",
+                vec![s("\"ls\""), s("[u]")],
+                vec![Some(s("ls")), None],
+            ),
+            (
+                "child_process.spawn",
+                Some("child_process"),
+                "spawn",
+                vec![s("'git'"), s("['status', u]"), s("{ cwd: '/tmp' }")],
+                vec![Some(s("git")), None, None],
+            ),
+            (
+                "spawnSync",
+                None,
+                "spawnSync",
+                vec![s("\"ls\""), s("[u]"), s("{ shell: false }")],
+                vec![Some(s("ls")), None, None],
+            ),
+        ] {
+            assert_eq!(
+                classify_sink("javascript", callee, recv, method, &args, &cstrs),
+                None,
+                "safe Node `{callee}({args:?})` must NOT fire CMDi"
+            );
+        }
+        for (callee, recv, method, args, cstrs) in [
+            (
+                "spawn",
+                None,
+                "spawn",
+                vec![s("\"ls\""), s("[u]"), s("{ shell: true }")],
+                vec![Some(s("ls")), None, None],
+            ),
+            (
+                "spawn",
+                None,
+                "spawn",
+                vec![s("\"ls\""), s("[u]"), s("{ shell: \"/bin/sh\" }")],
+                vec![Some(s("ls")), None, None],
+            ),
+            (
+                "spawn",
+                None,
+                "spawn",
+                vec![s("\"ls\""), s("[u]"), s("{ shell: dynVar }")],
+                vec![Some(s("ls")), None, None],
+            ),
+            (
+                "spawn",
+                None,
+                "spawn",
+                vec![s("\"ls\""), s("[u]"), s("{ shell }")],
+                vec![Some(s("ls")), None, None],
+            ),
+            (
+                "spawn",
+                None,
+                "spawn",
+                vec![s("\"ls\""), s("[u]"), s("{ ...opts, shell: false }")],
+                vec![Some(s("ls")), None, None],
+            ),
+            (
+                "spawn",
+                None,
+                "spawn",
+                vec![s("\"ls\""), s("[u]"), s("opts")],
+                vec![Some(s("ls")), None, None],
+            ),
+            (
+                "spawn",
+                None,
+                "spawn",
+                vec![s("\"ls\""), s("{ shell: true }")],
+                vec![Some(s("ls")), None],
+            ),
+            (
+                "spawn",
+                None,
+                "spawn",
+                vec![s("userBin"), s("[u]")],
+                vec![None, None],
+            ),
+            (
+                "spawn",
+                None,
+                "spawn",
+                vec![s("\"python3.11\""), s("[\"-c\", u]")],
+                vec![Some(s("python3.11")), None],
+            ),
+        ] {
+            assert_eq!(
+                classify_sink("typescript", callee, recv, method, &args, &cstrs).map(|x| x.rule_id),
+                Some(2),
+                "unsafe Node `{callee}({args:?})` MUST fire CMDi (rule 2)"
+            );
+        }
+
+        // 2. Hardened `is_shell_binary`
+        for bin in [
+            "python3.11",
+            "python3.12",
+            "ruby3.2",
+            "perl5.38",
+            "php8.3",
+            "node20",
+            "nodejs",
+            "deno",
+            "bun",
+            "busybox",
+            "sudo",
+            "ssh",
+            "wsl",
+            "cscript",
+            "wscript",
+            "deploy.bat",
+            "run.cmd",
+            "/usr/bin/python3.11",
+            "C:\\Windows\\System32\\cscript.exe",
+        ] {
+            assert!(
+                is_shell_binary(bin),
+                "{bin} must be classified as shell/interpreter"
+            );
+        }
+        for safe_bin in ["ls", "git", "echo", "grep", "ffmpeg", "convert"] {
+            assert!(
+                !is_shell_binary(safe_bin),
+                "{safe_bin} must NOT be a shell binary"
+            );
+        }
+
+        // 3. Hardened `is_safe_env_argv`: reject `-S`, `-i`, `VAR=val`
+        for unsafe_env in [
+            vec![s("\"env\""), s("\"-S\""), s("u")],
+            vec![s("\"env\""), s("\"-i\""), s("u")],
+            vec![s("\"env\""), s("\"FOO=bar\""), s("u")],
+        ] {
+            assert_eq!(
+                classify_sink(
+                    "go",
+                    "exec.Command",
+                    Some("exec"),
+                    "Command",
+                    &unsafe_env,
+                    &[Some(s("env")), None, None],
+                )
+                .map(|x| x.rule_id),
+                Some(2),
+                "exec.Command({unsafe_env:?}) MUST fire CMDi"
+            );
+        }
+        assert_eq!(
+            classify_sink(
+                "go",
+                "exec.CommandContext",
+                Some("exec"),
+                "CommandContext",
+                &[s("ctx"), s("\"env\""), s("\"-S\""), s("u")],
+                &[None, Some(s("env")), Some(s("-S")), None],
+            )
+            .map(|x| x.rule_id),
+            Some(2)
+        );
+        assert_eq!(
+            classify_sink(
+                "go",
+                "exec.Command",
+                Some("exec"),
+                "Command",
+                &[s("\"env\""), s("\"echo\""), s("u")],
+                &[Some(s("env")), Some(s("echo")), None],
+            ),
+            None
+        );
+
+        // 4. PHP `exec($cmd, $out, $ret)` with `arg_const_strs`
+        assert_eq!(
+            classify_out_param_call_with_const_args(
+                "php",
+                "exec",
+                "exec",
+                &[s("$cmd"), s("$out"), s("$ret")],
+                &[Some(s("ls -la")), None, None],
+            ),
+            Some(OutParamKind::DirectSource {
+                target_arg: 1,
+                mask: BIT_CLI_ARG | BIT_IPC_NET | ALL_INJECTION_HAZ,
+            })
+        );
+        assert_eq!(
+            classify_out_param_call_with_const_args(
+                "php",
+                "exec",
+                "exec",
+                &[s("$cmd"), s("$out"), s("$ret")],
+                &[None, None, None],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn wave2a_transformers_entrypoints_builders_multi_hazard_streams_and_php_assert() {
+        // 1. Transformers & value-returning unserialize
+        for m in [
+            "unserialize",
+            "preg_replace",
+            "preg_split",
+            "partition",
+            "rpartition",
+        ] {
+            assert!(
+                is_taint_preserving_transformer(m, m),
+                "{m} must be a taint-preserving transformer"
+            );
+        }
+        assert!(is_value_returning_sink("unserialize", "unserialize"));
+
+        // 2. JAX-RS annotations (including co-annotated `@Size @HeaderParam`)
+        for (ptype, expected_bit) in [
+            ("@QueryParam(\"q\") String", BIT_HTTP_PARAM),
+            ("@FormParam(\"f\") String", BIT_HTTP_PARAM),
+            ("@PathParam(\"id\") String", BIT_HTTP_PARAM),
+            ("@MatrixParam(\"m\") String", BIT_HTTP_PARAM),
+            ("@BeanParam UserBean", BIT_HTTP_PARAM),
+            ("@CookieParam(\"sid\") String", BIT_HTTP_COOKIE),
+            (
+                "@Size(max = 64) @HeaderParam(\"X-Custom\") String",
+                BIT_HTTP_HEADER,
+            ),
+        ] {
+            assert!(
+                is_entrypoint_signature("java", "handle", &[(s("x"), s(ptype))], &[]),
+                "{ptype} must mark entrypoint"
+            );
+            assert_eq!(
+                entrypoint_param_taint("java", "handle", "x", ptype, false),
+                expected_bit | ALL_INJECTION_HAZ,
+                "{ptype} taint bitmask mismatch"
+            );
+        }
+
+        // 3. Explicit Message Queue broker decorators & types (NEVER generic `on_message`)
+        for dec in [
+            "@KafkaListener(topics = \"orders\")",
+            "@RabbitListener(queues = \"q\")",
+            "@JmsListener(destination = \"d\")",
+            "@SqsListener(\"q\")",
+            "@ServiceBusTrigger(name = \"m\")",
+            "[ServiceBusTrigger(\"q\")]",
+        ] {
+            assert!(is_entrypoint_decorator(dec), "broker decorator `{dec}`");
+        }
+        for ty in ["ConsumerRecord<String, String>", "SQSEvent", "KinesisEvent"] {
+            assert!(is_entrypoint_signature(
+                "java",
+                "consume",
+                &[(s("msg"), s(ty))],
+                &[]
+            ));
+            assert_eq!(
+                entrypoint_param_taint("java", "consume", "msg", ty, false),
+                BIT_IPC_NET | ALL_INJECTION_HAZ
+            );
+        }
+        assert!(!is_entrypoint_signature(
+            "python",
+            "on_message",
+            &[(s("msg"), s("str"))],
+            &[]
+        ));
+
+        // 4. Two-stage SSRF request builders & sockets (no collision with inbound Request)
+        assert_eq!(
+            classify_sink(
+                "java",
+                "HttpRequest.newBuilder().uri",
+                Some("HttpRequest.newBuilder()"),
+                "uri",
+                &[s("targetUri")],
+                &[None],
+            )
+            .map(|x| x.rule_id),
+            Some(5)
+        );
+        for verb in [
+            "HttpGet",
+            "HttpPost",
+            "HttpPut",
+            "HttpDelete",
+            "HttpPatch",
+            "HttpHead",
+        ] {
+            assert_eq!(
+                classify_sink("java", verb, None, verb, &[s("url")], &[None]).map(|x| x.rule_id),
+                Some(5)
+            );
+        }
+        assert_eq!(
+            classify_sink(
+                "java",
+                "Socket",
+                None,
+                "Socket",
+                &[s("host"), s("80")],
+                &[None, None],
+            )
+            .map(|x| (x.rule_id, x.primary_arg)),
+            Some((5, Some(0)))
+        );
+        assert_eq!(
+            classify_sink(
+                "php",
+                "fsockopen",
+                None,
+                "fsockopen",
+                &[s("$host"), s("80")],
+                &[None, None],
+            )
+            .map(|x| (x.rule_id, x.primary_arg)),
+            Some((5, Some(0)))
+        );
+        assert_eq!(
+            classify_sink(
+                "php",
+                "Request",
+                None,
+                "Request",
+                &[s("'GET'"), s("$url")],
+                &[Some(s("GET")), None],
+            )
+            .map(|x| (x.rule_id, x.primary_arg)),
+            Some((5, Some(1)))
+        );
+        assert_eq!(
+            classify_sink(
+                "php",
+                "Request",
+                None,
+                "Request",
+                &[s("$_GET"), s("$_POST")],
+                &[None, None],
+            ),
+            None
+        );
+
+        // 5. Multi-hazard `classify_sinks_with_type` for `Location` header setters
+        let loc_sinks = classify_sinks_with_type(
+            "csharp",
+            "Response.AddHeader",
+            Some("Response"),
+            Some("HttpResponse"),
+            "AddHeader",
+            &[s("\"Location\""), s("target")],
+            &[Some(s("Location")), None],
+        );
+        let loc_ids: Vec<u32> = loc_sinks.iter().map(|x| x.rule_id).collect();
+        assert_eq!(loc_ids, vec![11, 12]);
+        let hdr_only = classify_sinks_with_type(
+            "csharp",
+            "Response.AddHeader",
+            Some("Response"),
+            Some("HttpResponse"),
+            "AddHeader",
+            &[s("\"X-Custom\""), s("val")],
+            &[Some(s("X-Custom")), None],
+        );
+        assert_eq!(
+            hdr_only.iter().map(|x| x.rule_id).collect::<Vec<_>>(),
+            vec![12]
+        );
+
+        // 6. Type-aware `StreamReader` / `StreamWriter` (no substring bypass!)
+        for (method, arg0) in [
+            ("StreamReader", "user_body_path"),
+            ("StreamReader", "stream_filename"),
+            ("StreamWriter", "user_stream_path"),
+        ] {
+            assert_eq!(
+                classify_sink_with_types(
+                    "csharp",
+                    method,
+                    None,
+                    None,
+                    Some("string"),
+                    method,
+                    &[s(arg0)],
+                    &[None],
+                )
+                .map(|x| x.rule_id),
+                Some(4),
+                "{method}({arg0}: string) MUST fire Path Traversal (rule 4)"
+            );
+        }
+        for (method, arg0, ty) in [
+            ("StreamReader", "ms", Some("MemoryStream")),
+            ("StreamWriter", "ms", Some("MemoryStream")),
+            ("StreamWriter", "fs", Some("System.IO.FileStream")),
+            ("StreamReader", "ns", Some("NetworkStream")),
+            ("StreamWriter", "bs", Some("BufferedStream")),
+            ("StreamReader", "gz", Some("GZipStream")),
+            ("StreamReader", "new MemoryStream(bytes)", None),
+            ("StreamWriter", "new GZipStream(inner, mode)", None),
+            ("StreamReader", "file.OpenReadStream()", None),
+            ("StreamReader", "resp.GetResponseStream()", None),
+        ] {
+            assert_eq!(
+                classify_sink_with_types(
+                    "csharp",
+                    method,
+                    None,
+                    None,
+                    ty,
+                    method,
+                    &[s(arg0)],
+                    &[None],
+                ),
+                None,
+                "{method}({arg0}: {ty:?}) wrapping a Stream instance must NOT fire Path Traversal"
+            );
+        }
+
+        // 7. PHP `assert()` parser: safe `<`/`>` & closed-set predicates vs bypass payloads
+        for safe_expr in [
+            "$window > 0",
+            "$i < $max",
+            "$obj->count() > 0",
+            "$a == 1.5",
+            "$obj?->isValid() === true",
+            "is_int($n)",
+            "!empty($items)",
+        ] {
+            assert!(
+                is_php_provably_boolean_expr(safe_expr),
+                "assert({safe_expr}) must be provably boolean"
+            );
+            assert_eq!(
+                classify_sink("php", "assert", None, "assert", &[s(safe_expr)], &[None]),
+                None
+            );
+        }
+        for bypass_expr in [
+            "\"$user == 1\"",
+            "'$a === $b'",
+            "is_string($x) ? $user : false",
+            "($a == 1) . $user",
+            "!$x . $user",
+            "is_user_payload($user)",
+            "$x = ($a == 1)",
+            "$obj->getCode()",
+            "$x ?? $user",
+        ] {
+            assert!(
+                !is_php_provably_boolean_expr(bypass_expr),
+                "bypass assert({bypass_expr}) MUST NOT be marked boolean"
+            );
+            assert_eq!(
+                classify_sink("php", "assert", None, "assert", &[s(bypass_expr)], &[None])
+                    .map(|x| x.rule_id),
+                Some(10),
+                "bypass assert({bypass_expr}) MUST fire CWE-94 (rule 10)"
+            );
+            assert!(
+                !is_safe_non_sink_call("php", "assert", "assert", &[s(bypass_expr)]),
+                "is_safe_non_sink_call must reject bypass assert({bypass_expr})"
+            );
+        }
+    }
+
+    #[test]
+    fn wave2a_red_team_auditor_six_pocs() {
+        // 1. Optional-chaining member delimiters (`?.`, `?[`, `?->`)
+        for (lang, expr, expected_bit) in [
+            ("typescript", "req.query?.q", BIT_HTTP_PARAM),
+            ("javascript", "req.body?.x", BIT_HTTP_PARAM),
+            ("typescript", "req.headers?.authorization", BIT_HTTP_HEADER),
+            ("csharp", "Request.Query?[\"id\"]", BIT_HTTP_PARAM),
+            ("csharp", "HttpContext.Request.Form?[\"k\"]", BIT_HTTP_PARAM),
+            ("php", "$request->query?->get('id')", BIT_HTTP_PARAM),
+            ("kotlin", "request.query?.get(\"id\")", BIT_HTTP_PARAM),
+            ("swift", "request.content?.decode()", BIT_HTTP_PARAM),
+        ] {
+            assert_eq!(
+                classify_source_expr(lang, expr),
+                Some(expected_bit | ALL_INJECTION_HAZ),
+                "optional-chaining source `{expr}` ({lang}) must remain tainted"
+            );
+        }
+        assert_eq!(
+            classify_source_expr("swift", "request.contentConfiguration"),
+            None
+        );
+
+        // 2. PHP `assert()` comment & namespaced/spaced keyword bypasses
+        for bypass_expr in [
+            "$user /* == 1 */",
+            "$user // == 1\n",
+            "$user # == 1\n",
+            "/* safe */ \"$user == 1\"",
+            "\\App\\or($user)",
+            "$obj -> or($user)",
+            "$obj ?-> and($user)",
+            "Foo :: xor($user)",
+            "or($user)",
+            "$user /* unclosed == 1",
+        ] {
+            assert!(
+                !is_php_provably_boolean_expr(bypass_expr),
+                "PHP assert bypass `{bypass_expr}` MUST NOT be marked boolean"
+            );
+            assert_eq!(
+                classify_sink("php", "assert", None, "assert", &[s(bypass_expr)], &[None])
+                    .map(|x| x.rule_id),
+                Some(10),
+                "PHP assert bypass `{bypass_expr}` MUST fire CWE-94 (rule 10)"
+            );
+        }
+        for safe_expr in [
+            "/* check */ $window > 0",
+            "$a or $b",
+            "$a and $b",
+            "$obj instanceof Foo",
+            "$x === \"a /* not a comment */ b\"",
+        ] {
+            assert!(
+                is_php_provably_boolean_expr(safe_expr),
+                "safe PHP boolean `{safe_expr}` must pass"
+            );
+        }
+
+        // 3. 2-arg Node `spawn` + JS object getters, escaped keys, inline comments & libxmljs `xinclude`/`net`
+        for unsafe_spawn_args in [
+            vec![s("\"ls\""), s("opts")],
+            vec![s("\"ls\""), s("({ shell: true })")],
+            vec![s("\"ls\""), s("[u]"), s("{ get shell() { return true; } }")],
+            vec![s("\"ls\""), s("[u]"), s("{ \"sh\\x65ll\": true }")],
+            vec![s("\"ls\""), s("[u]"), s("{ sh\\u0065ll: true }")],
+            vec![s("\"ls\""), s("[u]"), s("{ /* win */ shell: true }")],
+            vec![s("\"ls\""), s("[u]"), s("{ // win\n shell: true }")],
+        ] {
+            assert_eq!(
+                classify_sink(
+                    "javascript",
+                    "spawn",
+                    None,
+                    "spawn",
+                    &unsafe_spawn_args,
+                    &vec![None; unsafe_spawn_args.len()],
+                )
+                .map(|x| x.rule_id),
+                Some(2),
+                "Node spawn({unsafe_spawn_args:?}) MUST fire CMDi (rule 2)"
+            );
+        }
+        assert_eq!(
+            classify_sink(
+                "javascript",
+                "spawn",
+                None,
+                "spawn",
+                &[s("\"ls\""), s("([u])")],
+                &[Some(s("ls")), None],
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "javascript",
+                "spawn",
+                None,
+                "spawn",
+                &[s("\"ls\""), s("({ shell: false })")],
+                &[Some(s("ls")), None],
+            ),
+            None
+        );
+        for unsafe_libxml in [
+            vec![s("x"), s("{ get noent() { return true; } }")],
+            vec![s("x"), s("{ \"no\\x65nt\": true }")],
+            vec![s("x"), s("{ /* c */ noent: true }")],
+            vec![s("x"), s("{ xinclude: true }")],
+            vec![s("x"), s("{ net: true }")],
+            vec![s("x"), s("{ net: dynNet }")],
+        ] {
+            assert!(
+                !is_safe_xml_or_deser_call("javascript", "libxmljs.parsexml", &unsafe_libxml),
+                "libxmljs.parseXml({unsafe_libxml:?}) MUST NOT be safe"
+            );
+            assert_eq!(
+                classify_sink(
+                    "javascript",
+                    "libxmljs.parseXml",
+                    Some("libxmljs"),
+                    "parseXml",
+                    &unsafe_libxml,
+                    &vec![None; unsafe_libxml.len()],
+                )
+                .map(|x| x.rule_id),
+                Some(7)
+            );
+        }
+        for unsafe_jsyaml in [
+            vec![s("u"), s("{ schema: yaml.JSON_SCHEMA, /* override */ }")],
+            vec![
+                s("u"),
+                s("{ schema: yaml.JSON_SCHEMA, get schema() { return yaml.DEFAULT_SCHEMA; } }"),
+            ],
+            vec![
+                s("u"),
+                s("{ schema: yaml.JSON_SCHEMA, \"sch\\x65ma\": yaml.DEFAULT_SCHEMA }"),
+            ],
+        ] {
+            assert!(
+                !is_safe_xml_or_deser_call("javascript", "yaml.load", &unsafe_jsyaml),
+                "js-yaml yaml.load({unsafe_jsyaml:?}) MUST NOT be safe"
+            );
+        }
+
+        // 4. PHP `unserialize` escaped-key & comment bypasses
+        for unsafe_php_unser in [
+            vec![
+                s("$user"),
+                s("['allowed_classes' => false, \"allowed_\\x63lasses\" => true]"),
+            ],
+            vec![
+                s("$user"),
+                s("['allowed_classes' => false, /* bypass */ 'allowed_classes' => true]"),
+            ],
+            vec![
+                s("$user"),
+                s("['allowed_classes' => false, \"allowed_\" . \"classes\" => true]"),
+            ],
+        ] {
+            assert!(
+                !is_safe_xml_or_deser_call("php", "unserialize", &unsafe_php_unser),
+                "PHP unserialize({unsafe_php_unser:?}) MUST NOT be safe"
+            );
+            assert_eq!(
+                classify_sink(
+                    "php",
+                    "unserialize",
+                    None,
+                    "unserialize",
+                    &unsafe_php_unser,
+                    &vec![None; unsafe_php_unser.len()],
+                )
+                .map(|x| x.rule_id),
+                Some(6)
+            );
+        }
+
+        // 5. Ruby `Nokogiri::XML` integer flags, opaque vars, wrong slot, `#` comments, RECOVER/HUGE
+        for unsafe_noko in [
+            vec![
+                s("user_xml"),
+                s("nil"),
+                s("nil"),
+                s("Nokogiri::XML::ParseOptions::NONET | 2"),
+            ],
+            vec![
+                s("user_xml"),
+                s("nil"),
+                s("nil"),
+                s("opts | Nokogiri::XML::ParseOptions::NONET"),
+            ],
+            vec![s("user_xml"), s("nonet_url")],
+            vec![
+                s("user_xml"),
+                s("nil"),
+                s("nil"),
+                s("Nokogiri::XML::ParseOptions::DEFAULT_XML # nonet\n"),
+            ],
+            vec![
+                s("user_xml"),
+                s("nil"),
+                s("nil"),
+                s("Nokogiri::XML::ParseOptions::NONET | Nokogiri::XML::ParseOptions::RECOVER"),
+            ],
+            vec![
+                s("user_xml"),
+                s("nil"),
+                s("nil"),
+                s("Nokogiri::XML::ParseOptions::NONET | Nokogiri::XML::ParseOptions::HUGE"),
+            ],
+            vec![s("user_xml"), s("{ |c| # c.nonet\n c.noent }")],
+            vec![s("user_xml"), s("{ |c| c.nonet; c.options |= 2 }")],
+        ] {
+            assert!(
+                !is_safe_xml_or_deser_call("ruby", "nokogiri::xml", &unsafe_noko),
+                "Nokogiri::XML({unsafe_noko:?}) MUST NOT be safe"
+            );
+            assert_eq!(
+                classify_sink(
+                    "ruby",
+                    "Nokogiri::XML",
+                    Some("Nokogiri"),
+                    "XML",
+                    &unsafe_noko,
+                    &vec![None; unsafe_noko.len()],
+                )
+                .map(|x| x.rule_id),
+                Some(7)
+            );
+        }
+        for safe_noko in [
+            vec![
+                s("user_xml"),
+                s("nil"),
+                s("nil"),
+                s("Nokogiri::XML::ParseOptions::NONET"),
+            ],
+            vec![
+                s("user_xml"),
+                s("nil"),
+                s("nil"),
+                s("Nokogiri::XML::ParseOptions::NONET | Nokogiri::XML::ParseOptions::NOBLANKS"),
+            ],
+            vec![
+                s("user_xml"),
+                s("options: Nokogiri::XML::ParseOptions::NONET"),
+            ],
+            vec![s("user_xml"), s("{ |c| c.nonet.nodtdload }")],
+        ] {
+            assert!(
+                is_safe_xml_or_deser_call("ruby", "nokogiri::xml", &safe_noko),
+                "safe Nokogiri::XML({safe_noko:?}) must be safe"
+            );
+        }
+
+        // 6. C# `is_csharp_stream_instance` path concat / ternary bypasses
+        for bypass_arg0 in [
+            "\"/var/data/\" + request.Body",
+            "cond ? userPath : request.Body",
+            "my_request.Body",
+            "new MemoryStream() + userPath",
+            "basePath + file.OpenReadStream()",
+        ] {
+            assert!(
+                !is_csharp_stream_instance(Some(bypass_arg0), None),
+                "C# StreamReader({bypass_arg0}) MUST NOT be treated as Stream instance"
+            );
+            assert_eq!(
+                classify_sink_with_types(
+                    "csharp",
+                    "StreamReader",
+                    None,
+                    None,
+                    None,
+                    "StreamReader",
+                    &[s(bypass_arg0)],
+                    &[None],
+                )
+                .map(|x| x.rule_id),
+                Some(4)
+            );
+        }
+        for safe_arg0 in [
+            "Request.Body",
+            "HttpContext.Request.Body",
+            "Response.Body",
+            "file.OpenReadStream()",
+            "new MemoryStream(bytes)",
+        ] {
+            assert!(
+                is_csharp_stream_instance(Some(safe_arg0), None),
+                "C# StreamReader({safe_arg0}) must be recognized as Stream instance"
+            );
+        }
+    }
+
+    #[test]
+    fn wave2a_rescan_regressions_and_proto_array_hardening() {
+        // 1. C# `req.QueryString["id"]` / `req.Form["x"]` / `req.Params["x"]`
+        for expr in [
+            "req.QueryString[\"id\"]",
+            "req.QueryString?[\"id\"]",
+            "ctx.req.QueryString[\"id\"]",
+            "req.Form[\"x\"]",
+            "req.Params[\"x\"]",
+            "req.RouteValues[\"id\"]",
+        ] {
+            assert_eq!(
+                classify_source_expr("csharp", expr),
+                Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ),
+                "C# source `{expr}` must remain tainted"
+            );
+        }
+
+        // 2. JS/TS `nodeSerialize.unserialize(data)` -> deterministic CWE-502 Deser (rule 6)
+        //    and NOT swallowed by `is_taint_preserving_transformer`!
+        for lang in ["javascript", "typescript"] {
+            assert_eq!(
+                classify_sink(
+                    lang,
+                    "nodeSerialize.unserialize",
+                    Some("nodeSerialize"),
+                    "unserialize",
+                    &[s("data")],
+                    &[None],
+                )
+                .map(|x| (x.rule_id, x.hazard_mask, x.primary_arg)),
+                Some((6, HAZ_DESER, Some(0))),
+                "{lang} nodeSerialize.unserialize(data) must fire Deser (rule 6)"
+            );
+        }
+        assert!(!is_taint_preserving_transformer(
+            "nodeserialize.unserialize",
+            "unserialize"
+        ));
+        assert!(is_taint_preserving_transformer(
+            "unserialize",
+            "unserialize"
+        ));
+        assert!(is_taint_preserving_transformer(
+            "\\unserialize",
+            "unserialize"
+        ));
+        assert!(is_value_returning_sink(
+            "nodeserialize.unserialize",
+            "unserialize"
+        ));
+
+        // 3. 2-arg Node `spawn("ls", [] && { shell: true })` must fire CMDi (rule 2)
+        for bypass_a1 in [
+            "[] && { shell: true }",
+            "[] && ({ shell: true }) || []",
+            "[u] || opts",
+        ] {
+            assert_eq!(
+                classify_sink(
+                    "javascript",
+                    "spawn",
+                    None,
+                    "spawn",
+                    &[s("\"ls\""), s(bypass_a1)],
+                    &[Some(s("ls")), None],
+                )
+                .map(|x| x.rule_id),
+                Some(2),
+                "Node spawn(\"ls\", {bypass_a1}) MUST fire CMDi (rule 2)"
+            );
+        }
+
+        // 4. Reject `__proto__` keys in `parse_inline_js_object_entries`
+        for proto_obj in [
+            "{ \"__proto__\": { shell: true } }",
+            "{ '__proto__': protoObj }",
+            "{ __proto__: { shell: true } }",
+            "{ __proto__ }",
+        ] {
+            assert_eq!(
+                classify_sink(
+                    "javascript",
+                    "spawn",
+                    None,
+                    "spawn",
+                    &[s("\"ls\""), s("[u]"), s(proto_obj)],
+                    &[Some(s("ls")), None, None],
+                )
+                .map(|x| x.rule_id),
+                Some(2),
+                "Node spawn with {proto_obj} MUST fire CMDi (rule 2)"
+            );
+            assert!(
+                !is_safe_xml_or_deser_call(
+                    "javascript",
+                    "libxmljs.parsexml",
+                    &[s("xml"), s(proto_obj)],
+                ),
+                "libxmljs with {proto_obj} MUST NOT be safe"
+            );
+        }
+    }
+
+    #[test]
+    fn wave3_rescan_yoda_assert_parsexmlasync_and_rust_streaming() {
+        // 1. PHP `assert()` Yoda comparisons (`'' !== $x`, `'cli' === PHP_SAPI`, `"a" === $x`)
+        //    are provably boolean, while string literals & string concat remain CWE-94!
+        for safe_yoda in [
+            "'' !== CacheItem::validateKey($key)",
+            "'cli' === PHP_SAPI",
+            "\"a\" === $x",
+            "'foo' != $bar",
+        ] {
+            assert!(
+                is_php_provably_boolean_expr(safe_yoda),
+                "Yoda comparison `{safe_yoda}` must be provably boolean"
+            );
+            assert_eq!(
+                classify_sink("php", "\\assert", None, "assert", &[s(safe_yoda)], &[None]),
+                None,
+                "\\assert({safe_yoda}) must NOT fire CWE-94"
+            );
+        }
+        for unsafe_str in [
+            "\"$user == 1\"",
+            "'$user == 1'",
+            "\"foo\" . $user",
+            "'a' === $x ? $user : false",
+            "\"is_string($x)\"",
+        ] {
+            assert!(
+                !is_php_provably_boolean_expr(unsafe_str),
+                "PHP assert payload `{unsafe_str}` MUST NOT be marked boolean"
+            );
+            assert_eq!(
+                classify_sink("php", "assert", None, "assert", &[s(unsafe_str)], &[None])
+                    .map(|x| x.rule_id),
+                Some(10),
+                "assert({unsafe_str}) MUST fire CWE-94 (rule 10)"
+            );
+        }
+
+        // 2. JS/TS `libxmljs.parseXmlAsync` + `replaceEntities`
+        for safe_args in [
+            vec![s("data")],
+            vec![s("data"), s("{ replaceEntities: false }")],
+            vec![s("data"), s("{ noent: false, replaceEntities: false }")],
+        ] {
+            assert!(
+                is_safe_xml_or_deser_call("typescript", "libxmljs.parsexmlasync", &safe_args),
+                "libxmljs.parseXmlAsync({safe_args:?}) must be safe"
+            );
+            assert_eq!(
+                classify_sink(
+                    "typescript",
+                    "libxmljs.parseXmlAsync",
+                    Some("libxmljs"),
+                    "parseXmlAsync",
+                    &safe_args,
+                    &vec![None; safe_args.len()],
+                ),
+                None
+            );
+        }
+        for unsafe_args in [
+            vec![s("data"), s("{ replaceEntities: true }")],
+            vec![s("data"), s("{ replaceEntities: dynVar }")],
+            vec![s("data"), s("{ replaceEntities }")],
+            vec![s("data"), s("opts")],
+        ] {
+            assert!(
+                !is_safe_xml_or_deser_call("typescript", "libxmljs.parsexmlasync", &unsafe_args),
+                "libxmljs.parseXmlAsync({unsafe_args:?}) MUST NOT be safe"
+            );
+            assert_eq!(
+                classify_sink(
+                    "typescript",
+                    "libxmljs.parseXmlAsync",
+                    Some("libxmljs"),
+                    "parseXmlAsync",
+                    &unsafe_args,
+                    &vec![None; unsafe_args.len()],
+                )
+                .map(|x| x.rule_id),
+                Some(7),
+                "libxmljs.parseXmlAsync({unsafe_args:?}) MUST fire XXE (rule 7)"
+            );
+        }
+
+        // 3. Rust Actix `_response.streaming(...)` XSS sink (rule 3)
+        for (recv, rtype) in [
+            ("_response", None),
+            ("HttpResponse::Ok()", Some("HttpResponseBuilder")),
+            ("res", None),
+            ("resp", None),
+        ] {
+            assert_eq!(
+                classify_sink_with_type(
+                    "rust",
+                    &format!("{recv}.streaming"),
+                    Some(recv),
+                    rtype,
+                    "streaming",
+                    &[s("body_stream")],
+                    &[None],
+                )
+                .map(|x| (x.rule_id, x.primary_arg)),
+                Some((3, Some(0))),
+                "Rust `{recv}.streaming(...)` must fire XSS (rule 3)"
+            );
+        }
+        assert_eq!(
+            classify_sink(
+                "rust",
+                "client.streaming",
+                Some("client"),
+                "streaming",
+                &[s("s")],
+                &[None],
+            ),
+            None
+        );
+        assert_eq!(
+            classify_sink(
+                "python",
+                "response.streaming",
+                Some("response"),
+                "streaming",
+                &[s("s")],
+                &[None],
+            ),
+            None
+        );
     }
 }

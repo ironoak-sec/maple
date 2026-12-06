@@ -36,6 +36,11 @@ pub struct LinkedWorkspace {
     pub resolved_calls: usize,
     /// Number of call sites left unresolved (external/stdlib/ambiguous).
     pub unresolved_calls: usize,
+    /// Exact closed-world call sites: `(caller_gid, cs.inst_idx)` pairs whose resolution
+    /// succeeded via exact closed-world provenance (path-anchored import / exact same-file /
+    /// exact `self`/`this`/`super`, non-external, non-variadic, non-overridden concrete body,
+    /// and non-builtin). Used by `engine.rs` to gate inter-procedural boolean validator summaries.
+    pub exact_closed_world_calls: HashSet<(u32, u32)>,
 }
 
 struct WorkspaceIndex {
@@ -45,6 +50,8 @@ struct WorkspaceIndex {
     by_file_class_method: HashMap<(usize, String, String), u32>,
     /// Normalized module key (e.g. `"db"`, `"services/db"`, `"services.db"`) -> `file_idx` list
     module_to_files: HashMap<String, Vec<usize>>,
+    /// Path-anchored exact module keys ONLY (no bare leaf-stem suffix for nested paths!).
+    exact_module_to_files: HashMap<String, Vec<usize>>,
     /// Directory path of each file (`"src/services"` or `""`)
     file_dirs: Vec<String>,
     /// Package / namespace of each file (if declared)
@@ -83,9 +90,12 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
     // 1. Assign contiguous global function IDs and build workspace indexes.
     let mut func_locations = Vec::new();
     let mut func_param_names: Vec<Vec<String>> = Vec::new();
+    let mut func_num_params: Vec<usize> = Vec::new();
+    let mut func_is_variadic: Vec<bool> = Vec::new();
     let mut by_file_name: HashMap<(usize, String), Vec<u32>> = HashMap::new();
     let mut by_file_class_method: HashMap<(usize, String, String), u32> = HashMap::new();
     let mut module_to_files: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut exact_module_to_files: HashMap<String, Vec<usize>> = HashMap::new();
     let mut file_dirs = Vec::with_capacity(files.len());
     let mut file_packages = Vec::with_capacity(files.len());
     let mut file_languages = Vec::with_capacity(files.len());
@@ -129,12 +139,29 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                 entry.push(file_idx);
             }
         }
+        for mkey in exact_module_keys_for_path(&file.path, file.package_or_module.as_deref()) {
+            let entry = exact_module_to_files.entry(mkey).or_default();
+            if !entry.contains(&file_idx) {
+                entry.push(file_idx);
+            }
+        }
 
         for (local_idx, func) in file.functions.iter_mut().enumerate() {
             let gid = func_locations.len() as u32;
             func.func_id = gid;
             func_locations.push((file_idx, local_idx));
             func_param_names.push(func.param_names.clone());
+            func_num_params.push(func.num_params as usize);
+            let is_variadic = func.param_names.iter().any(|p| {
+                let pt = p.trim();
+                pt.starts_with('*') || pt.starts_with("...") || pt.ends_with("...")
+            }) || func.call_sites.iter().any(|cs| {
+                matches!(
+                    cs.method_name.to_ascii_lowercase().as_str(),
+                    "func_get_args" | "func_get_arg" | "func_num_args"
+                )
+            });
+            func_is_variadic.push(is_variadic);
             func_languages.push(file.language);
             func_files.push(file_idx);
             func_has_body.push(func.has_body);
@@ -206,6 +233,7 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
         by_file_name,
         by_file_class_method,
         module_to_files,
+        exact_module_to_files,
         file_dirs,
         file_packages,
         file_languages,
@@ -229,6 +257,7 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
     let mut seen_edges: HashSet<(u32, u32)> = HashSet::new();
     let mut resolved_calls = 0usize;
     let mut unresolved_calls = 0usize;
+    let mut exact_closed_world_calls: HashSet<(u32, u32)> = HashSet::new();
 
     // 2. Resolve every PendingCallSite and patch `OP_CALL_SUMMARY.imm`.
     for (file_idx, file) in files.iter_mut().enumerate() {
@@ -246,7 +275,7 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
 
-                let targets = resolve_call_site_targets(
+                let resolution = resolve_call_site_targets(
                     &index,
                     file_idx,
                     caller_gid,
@@ -255,6 +284,7 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                     &func.call_sites[cs_idx],
                     factory_ret_types,
                 );
+                let targets = resolution.targets;
                 if let Some(&primary_gid) = targets.first() {
                     resolved_calls += 1;
                     resolved_cs_targets[cs_idx] = Some(primary_gid);
@@ -268,13 +298,17 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                     // Keyword-argument-to-parameter binding: remap `OP_ARG.aux` and
                     // `arg_param_map` from syntactic argument position to the callee's true
                     // formal parameter index, neutralizing unknown kwargs (`**kwargs`) to
-                    // `OP_NOP` so they never falsely bind to `param 0`.
+                    // `OP_NOP` so they never falsely bind to `param 0`. Synthetic lambda
+                    // capture parameters (`__capture_*` or index >= explicit param count)
+                    // are excluded from keyword-argument binding.
                     if func.call_sites[cs_idx]
                         .arg_kw_names
                         .iter()
                         .any(Option::is_some)
                     {
                         let callee_param_names = &func_param_names[primary_gid as usize];
+                        let explicit_param_count =
+                            func_num_params[primary_gid as usize].min(callee_param_names.len());
                         let arg_kw_names = &func.call_sites[cs_idx].arg_kw_names;
                         let old_param_map = func.call_sites[cs_idx].arg_param_map;
                         let mut new_arg_param_map = [MAPLE_ARG_NONE; MAPLE_MAX_PARAMS];
@@ -294,7 +328,13 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                                 let kw_norm = kw.trim_start_matches('$');
                                 let target_p = callee_param_names
                                     .iter()
-                                    .position(|p| p.trim_start_matches('$') == kw_norm);
+                                    .enumerate()
+                                    .take(explicit_param_count)
+                                    .find(|(_, p)| {
+                                        !p.starts_with("__capture_")
+                                            && p.trim_start_matches('$') == kw_norm
+                                    })
+                                    .map(|(idx, _)| idx);
                                 if let Some(tp) = target_p
                                     && tp < MAPLE_MAX_PARAMS
                                 {
@@ -328,6 +368,55 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
                             sinst.src1 = 0;
                             sinst.src2 = 0;
                             sinst.imm = 0;
+                        }
+                    }
+                    // Exact Closed-World Workspace-Definition Shadowing:
+                    // Neutralize deterministic catalog `OP_SINK` instructions at this call site's
+                    // exact span ONLY when resolution succeeded via exact closed-world provenance
+                    // (`this`/`self`/`super`/same-file-bare/exact-local-class or Layer 2 path-anchored
+                    // verified workspace import), the callee/receiver is NOT externally imported,
+                    // ALL resolved targets have concrete bodies (`has_body == true`), no subclass
+                    // overrides the receiver/target class, the callee is NOT variadic and accepts
+                    // all passed arguments, and the callee is NOT an unshadowable language builtin.
+                    // NEVER fires on Layer 4 RTA, Layer 4 bare fallback, Layer 1/3 unqualified
+                    // `by_file_name`/`by_pkg_name`, or open-world CHA!
+                    let cs_ref = &func.call_sites[cs_idx];
+                    let arity_or_variadic_unsafe = targets.iter().any(|&g| {
+                        let gi = g as usize;
+                        func_is_variadic[gi] || cs_ref.arg_vars.len() > func_num_params[gi]
+                    });
+                    let is_exact_verified = resolution.is_exact_closed_world
+                        && !arity_or_variadic_unsafe
+                        && targets.iter().all(|&g| index.func_has_body[g as usize])
+                        && !is_unshadowable_builtin(
+                            &cs_ref.method_name,
+                            cs_ref.receiver_name.is_some(),
+                        );
+                    if is_exact_verified {
+                        exact_closed_world_calls.insert((caller_gid, cs_inst_idx));
+                    }
+                    if is_exact_verified && cs_ref.end_byte > cs_ref.start_byte {
+                        let call_span = (cs_ref.start_byte, cs_ref.end_byte);
+                        let (scan_start, scan_end) = func
+                            .blocks
+                            .get(cs_ref.block_idx as usize)
+                            .map_or((0, func.insts.len()), |b| {
+                                let s = b.inst_start as usize;
+                                let e = s.saturating_add(b.inst_len as usize).min(func.insts.len());
+                                (s, e)
+                            });
+                        for sidx in scan_start..scan_end {
+                            if func.insts[sidx].op == OP_SINK
+                                && func.inst_spans.get(sidx).copied() == Some(call_span)
+                            {
+                                let sinst = &mut func.insts[sidx];
+                                sinst.op = OP_NOP;
+                                sinst.aux = 0;
+                                sinst.dst = 0;
+                                sinst.src1 = 0;
+                                sinst.src2 = 0;
+                                sinst.imm = 0;
+                            }
                         }
                     }
                 } else {
@@ -515,7 +604,19 @@ pub fn link_workspace(files: &mut [LoweredFile]) -> LinkedWorkspace {
         topo_order,
         resolved_calls,
         unresolved_calls,
+        exact_closed_world_calls,
     }
+}
+
+struct CallResolution {
+    targets: Vec<u32>,
+    is_exact_closed_world: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DirectResolution {
+    gid: u32,
+    is_exact_closed_world: bool,
 }
 
 fn resolve_call_site_targets(
@@ -526,7 +627,7 @@ fn resolve_call_site_targets(
     imports: &[FileImport],
     cs: &PendingCallSite,
     factory_ret_types: &[String],
-) -> Vec<u32> {
+) -> CallResolution {
     let caller_lang = index.file_languages[file_idx];
     let method = cs.method_name.as_str();
     let recv_type_clean = cs.receiver_type.as_deref().map(|t| {
@@ -554,15 +655,40 @@ fn resolve_call_site_targets(
             }
         }
         if !concrete_factory_targets.is_empty() {
-            return concrete_factory_targets;
+            return CallResolution {
+                targets: concrete_factory_targets,
+                is_exact_closed_world: false,
+            };
         }
     }
 
-    if let Some(direct_gid) =
-        resolve_call_site(index, file_idx, caller_gid, caller_class, imports, cs)
+    if let Some(direct) = resolve_call_site(index, file_idx, caller_gid, caller_class, imports, cs)
     {
+        let direct_gid = direct.gid;
         if index.func_has_body[direct_gid as usize] {
-            return vec![direct_gid];
+            // Subclass override soundness (2D): if the target's class OR receiver's static type
+            // has ANY subclass in `parent_to_children`, dynamic dispatch can override the method!
+            let has_subclass_override = index.func_class_names[direct_gid as usize]
+                .as_deref()
+                .is_some_and(|cls| {
+                    index
+                        .parent_to_children
+                        .get(cls)
+                        .is_some_and(|c| !c.is_empty())
+                })
+                || recv_type_clean.is_some_and(|rt| {
+                    index
+                        .parent_to_children
+                        .get(rt)
+                        .is_some_and(|c| !c.is_empty())
+                });
+            let exact = direct.is_exact_closed_world
+                && !has_subclass_override
+                && !is_callee_or_receiver_externally_imported(index, file_idx, imports, cs);
+            return CallResolution {
+                targets: vec![direct_gid],
+                is_exact_closed_world: exact,
+            };
         }
         // Interface / abstract / ambient / extern prototype (no body): perform CHA dispatch
         // to concrete subtypes when available; otherwise leave unresolved so speculative
@@ -574,10 +700,16 @@ fn resolve_call_site_targets(
             let cha =
                 resolve_cha_targets(index, caller_lang, file_idx, bt, method, factory_ret_types);
             if !cha.is_empty() {
-                return cha;
+                return CallResolution {
+                    targets: cha,
+                    is_exact_closed_world: false,
+                };
             }
         }
-        return Vec::new();
+        return CallResolution {
+            targets: Vec::new(),
+            is_exact_closed_world: false,
+        };
     }
 
     // Unresolved method call with known base/interface receiver type: try CHA dispatch!
@@ -588,19 +720,28 @@ fn resolve_call_site_targets(
             let cha =
                 resolve_cha_targets(index, caller_lang, file_idx, rt, method, factory_ret_types);
             if !cha.is_empty() {
-                return cha;
+                return CallResolution {
+                    targets: cha,
+                    is_exact_closed_world: false,
+                };
             }
         }
         for fty in factory_ret_types {
             let cha =
                 resolve_cha_targets(index, caller_lang, file_idx, fty, method, factory_ret_types);
             if !cha.is_empty() {
-                return cha;
+                return CallResolution {
+                    targets: cha,
+                    is_exact_closed_world: false,
+                };
             }
         }
     }
 
-    Vec::new()
+    CallResolution {
+        targets: Vec::new(),
+        is_exact_closed_world: false,
+    }
 }
 
 fn resolve_cha_targets(
@@ -796,7 +937,7 @@ fn resolve_call_site(
     caller_class: Option<&str>,
     imports: &[FileImport],
     cs: &PendingCallSite,
-) -> Option<u32> {
+) -> Option<DirectResolution> {
     let method = cs.method_name.as_str();
     let recv = cs.receiver_name.as_deref();
     let recv_type = cs.receiver_type.as_deref().map(|t| {
@@ -808,10 +949,13 @@ fn resolve_call_site(
     let mut fallback_proto: Option<u32> = None;
 
     macro_rules! accept_or_defer {
-        ($gid:expr) => {{
+        ($gid:expr, $exact:expr) => {{
             let g = $gid;
             if index.func_has_body[g as usize] {
-                return Some(g);
+                return Some(DirectResolution {
+                    gid: g,
+                    is_exact_closed_world: $exact,
+                });
             }
             fallback_proto.get_or_insert(g);
         }};
@@ -842,12 +986,12 @@ fn resolve_call_site(
                     .by_file_class_method
                     .get(&(file_idx, cls.to_string(), method.to_string()))
             {
-                accept_or_defer!(gid);
+                accept_or_defer!(gid, true);
             }
             if let Some(gid) =
                 resolve_ancestor_method(index, file_idx, caller_lang, caller_gid, cls, method, true)
             {
-                accept_or_defer!(gid);
+                accept_or_defer!(gid, true);
             }
         } else if is_super_receiver(r)
             && let Some(cls) = caller_class
@@ -861,7 +1005,7 @@ fn resolve_call_site(
                 false,
             )
         {
-            accept_or_defer!(gid);
+            accept_or_defer!(gid, true);
         }
         // Inline object construction in same file (`new Test().method(...)`,
         // `new com.foo.Helper(a, b).method(...)`, `new Inner<String>().method(...)`)
@@ -872,7 +1016,7 @@ fn resolve_call_site(
                 method.to_string(),
             ))
         {
-            accept_or_defer!(gid);
+            accept_or_defer!(gid, true);
         }
         // Static / qualified class call in same file (`MyClass.helper()`)
         if let Some(&gid) =
@@ -880,13 +1024,13 @@ fn resolve_call_site(
                 .by_file_class_method
                 .get(&(file_idx, r.to_string(), method.to_string()))
         {
-            accept_or_defer!(gid);
+            accept_or_defer!(gid, true);
         }
         // Ruby / Rust `Class.new(...)` constructor call in same file
         if method == "new"
             && let Some(gid) = resolve_constructor_in_file(index, file_idx, r)
         {
-            accept_or_defer!(gid);
+            accept_or_defer!(gid, true);
         }
         // Typed variable / field call in same file (`svc.helper()` where `svc: MyClass`)
         if let Some(rt) = recv_type
@@ -896,11 +1040,12 @@ fn resolve_call_site(
                     .by_file_class_method
                     .get(&(file_idx, rt.to_string(), method.to_string()))
         {
-            accept_or_defer!(gid);
+            accept_or_defer!(gid, true);
         }
         // Same-file expression with a single unique non-generic function in this file
         // (checked before falling out to noisy package/workspace-wide pools, while
-        // preserving explicitly imported module calls for Layer 2)
+        // preserving explicitly imported module calls for Layer 2).
+        // NEVER exact closed-world (`false`) because receiver type is unverified!
         if !is_generic_method_name(method)
             && !recv_matches_any_import(imports, r, recv_type)
             && let Some(cands) = index.by_file_name.get(&(file_idx, method.to_string()))
@@ -916,22 +1061,34 @@ fn resolve_call_site(
                 })
                 .collect();
             if let Some(gid) = pick_preferred_candidate(index, &non_self, false) {
-                accept_or_defer!(gid);
+                accept_or_defer!(gid, false);
             }
         }
     } else {
         // Prefer same-file constructor `Class.Class` / `Class.__init__` / `Class.constructor` for `new Class(...)`
         if let Some(gid) = resolve_constructor_in_file(index, file_idx, method) {
-            accept_or_defer!(gid);
+            accept_or_defer!(gid, true);
         }
         if let Some(cands) = index.by_file_name.get(&(file_idx, method.to_string())) {
+            // Bare calls inside a class method NEVER invoke `self`/`this`/`$this` instance
+            // methods in Python, PHP, JS/TS, Ruby, Go, Rust, or C (2B).
+            let lang_allows_implicit_this =
+                matches!(caller_lang, "java" | "kotlin" | "csharp" | "cpp" | "swift");
             let concrete: Vec<u32> = cands
                 .iter()
                 .copied()
                 .filter(|&g| index.func_has_body[g as usize])
                 .collect();
             if concrete.len() == 1 {
-                return Some(concrete[0]);
+                let g = concrete[0];
+                let exact = index.func_class_names[g as usize].is_none()
+                    || (lang_allows_implicit_this
+                        && caller_class.is_some()
+                        && index.func_class_names[g as usize].as_deref() == caller_class);
+                return Some(DirectResolution {
+                    gid: g,
+                    is_exact_closed_world: exact,
+                });
             }
             if !concrete.is_empty() {
                 // Prefer same-class concrete method if overloaded
@@ -943,9 +1100,17 @@ fn resolve_call_site(
                     ))
                     && index.func_has_body[gid as usize]
                 {
-                    return Some(gid);
+                    return Some(DirectResolution {
+                        gid,
+                        is_exact_closed_world: lang_allows_implicit_this,
+                    });
                 }
-                return Some(concrete[0]);
+                let g = concrete[0];
+                let exact = index.func_class_names[g as usize].is_none();
+                return Some(DirectResolution {
+                    gid: g,
+                    is_exact_closed_world: exact,
+                });
             }
             // Only forward declaration prototype(s) exist in this file: defer and keep searching
             // imported modules / package / workspace for a concrete definition (`has_body == true`).
@@ -964,6 +1129,10 @@ fn resolve_call_site(
         if target_files.is_empty() {
             continue;
         }
+        // Path-anchored exact import resolution (2A): never grant `is_exact_closed_world`
+        // via bare leaf-name collision (`import subprocess` vs `src/utils/subprocess.py`)!
+        let exact_target_files =
+            resolve_exact_import_target_files(index, caller_lang, caller_dir, &imp.module_path);
 
         if let Some(r) = recv {
             // Case 2a: Module/namespace-qualified call (`db.run_query()`, `alias.foo()`)
@@ -980,6 +1149,7 @@ fn resolve_call_site(
             });
             if recv_matches_import || type_matches_import {
                 for &tf in &target_files {
+                    let tf_exact = exact_target_files.contains(&tf);
                     if let Some(rt) = recv_type
                         && let Some(&gid) = index.by_file_class_method.get(&(
                             tf,
@@ -987,20 +1157,21 @@ fn resolve_call_site(
                             method.to_string(),
                         ))
                     {
-                        accept_or_defer!(gid);
+                        accept_or_defer!(gid, tf_exact);
                     }
                     if recv_matches_import {
                         if let Some(cands) = index.by_file_name.get(&(tf, method.to_string()))
                             && let Some(gid) = pick_preferred_candidate(index, cands, true)
                         {
-                            accept_or_defer!(gid);
+                            let exact = tf_exact && index.func_class_names[gid as usize].is_none();
+                            accept_or_defer!(gid, exact);
                         }
                         if let Some(&gid) =
                             index
                                 .by_file_class_method
                                 .get(&(tf, r.to_string(), method.to_string()))
                         {
-                            accept_or_defer!(gid);
+                            accept_or_defer!(gid, tf_exact);
                         }
                     }
                 }
@@ -1011,10 +1182,12 @@ fn resolve_call_site(
                 let local_name = alias.as_deref().unwrap_or(orig.as_str());
                 if local_name == method {
                     for &tf in &target_files {
+                        let tf_exact = exact_target_files.contains(&tf);
                         if let Some(cands) = index.by_file_name.get(&(tf, orig.clone()))
                             && let Some(gid) = pick_preferred_candidate(index, cands, true)
                         {
-                            accept_or_defer!(gid);
+                            let exact = tf_exact && index.func_class_names[gid as usize].is_none();
+                            accept_or_defer!(gid, exact);
                         }
                     }
                 }
@@ -1022,10 +1195,12 @@ fn resolve_call_site(
             // Case 2c: Wildcard import (`from db import *`, `#include "db.h"`)
             if imp.is_wildcard {
                 for &tf in &target_files {
+                    let tf_exact = exact_target_files.contains(&tf);
                     if let Some(cands) = index.by_file_name.get(&(tf, method.to_string()))
                         && let Some(gid) = pick_preferred_candidate(index, cands, false)
                     {
-                        accept_or_defer!(gid);
+                        let exact = tf_exact && index.func_class_names[gid as usize].is_none();
+                        accept_or_defer!(gid, exact);
                     }
                 }
             }
@@ -1057,7 +1232,7 @@ fn resolve_call_site(
                 })
                 .collect();
             if let Some(gid) = pick_preferred_candidate(index, &filtered, false) {
-                accept_or_defer!(gid);
+                accept_or_defer!(gid, false);
             }
         }
         let class_leaf = extract_inline_new_class(r)
@@ -1076,7 +1251,7 @@ fn resolve_call_site(
                 })
                 .collect();
             if let Some(gid) = pick_preferred_candidate(index, &filtered, false) {
-                accept_or_defer!(gid);
+                accept_or_defer!(gid, false);
             }
         }
     }
@@ -1099,7 +1274,7 @@ fn resolve_call_site(
         if (recv.is_none() || !is_generic_method_name(method))
             && let Some(gid) = pick_preferred_candidate(index, &filtered, false)
         {
-            accept_or_defer!(gid);
+            accept_or_defer!(gid, false);
         }
     }
 
@@ -1111,7 +1286,7 @@ fn resolve_call_site(
         if method == "new"
             && let Some(gid) = resolve_constructor_global(index, caller_lang, caller_gid, r)
         {
-            accept_or_defer!(gid);
+            accept_or_defer!(gid, false);
         }
         if let Some(rt) = recv_type
             && !rt.is_empty()
@@ -1125,7 +1300,7 @@ fn resolve_call_site(
                 .filter(|&g| same_language_family(caller_lang, index.func_languages[g as usize]))
                 .collect();
             if let Some(gid) = pick_preferred_candidate(index, &same_lang, false) {
-                accept_or_defer!(gid);
+                accept_or_defer!(gid, false);
             }
         }
         let class_leaf = extract_inline_new_class(r)
@@ -1140,13 +1315,14 @@ fn resolve_call_site(
                 .filter(|&g| same_language_family(caller_lang, index.func_languages[g as usize]))
                 .collect();
             if let Some(gid) = pick_preferred_candidate(index, &same_lang, false) {
-                accept_or_defer!(gid);
+                accept_or_defer!(gid, false);
             }
         }
         // Unique-Concrete-Method Static Devirtualization (RTA): when a non-generic receiver
         // method name (len >= 4) has EXACTLY 1 concrete workspace class implementation in the
         // same language family, resolve directly to it for sound inter-procedural summaries
         // (e.g. `wrapped.get_form_parameter(...)` -> `request_wrapper.get_form_parameter`).
+        // NEVER exact closed-world (`false`)!
         if !is_generic_method_name(method)
             && method.len() >= 4
             && let Some(cands) = index.by_global_name.get(method)
@@ -1165,15 +1341,18 @@ fn resolve_call_site(
                 })
                 .collect();
             if concrete_class_methods.len() == 1 {
-                accept_or_defer!(concrete_class_methods[0]);
+                accept_or_defer!(concrete_class_methods[0], false);
             }
         }
-        return fallback_proto;
+        return fallback_proto.map(|gid| DirectResolution {
+            gid,
+            is_exact_closed_world: false,
+        });
     }
 
     // Constructor call across workspace (`new Foo(arg)` / `Foo(arg)` -> `Foo.Foo`/`Foo.__init__`/etc.)
     if let Some(gid) = resolve_constructor_global(index, caller_lang, caller_gid, method) {
-        accept_or_defer!(gid);
+        accept_or_defer!(gid, false);
     }
 
     if !is_generic_method_name(method)
@@ -1188,11 +1367,14 @@ fn resolve_call_site(
             })
             .collect();
         if let Some(gid) = pick_preferred_candidate(index, &same_lang, false) {
-            accept_or_defer!(gid);
+            accept_or_defer!(gid, false);
         }
     }
 
-    fallback_proto
+    fallback_proto.map(|gid| DirectResolution {
+        gid,
+        is_exact_closed_world: false,
+    })
 }
 
 fn same_language_family(a: &str, b: &str) -> bool {
@@ -1271,6 +1453,121 @@ fn resolve_import_target_files(
     let mut out = Vec::new();
     for k in keys {
         if let Some(fids) = index.module_to_files.get(&k) {
+            for &fid in fids {
+                if !out.contains(&fid) {
+                    out.push(fid);
+                }
+            }
+            if !out.is_empty() {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Path-anchored exact module key builder for `exact_closed_world` provenance (2A):
+/// NEVER inserts bare 1-segment leaf stems for nested files (`src/utils/subprocess.py` yields
+/// `"src/utils/subprocess"` and `"utils/subprocess"`, NEVER `"subprocess"`!).
+fn exact_module_keys_for_path(path: &str, package: Option<&str>) -> Vec<String> {
+    let norm = path.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    let stripped = strip_known_ext(norm);
+    let mut keys = Vec::new();
+
+    if !stripped.is_empty() {
+        keys.push(stripped.clone());
+        keys.push(stripped.replace('/', "."));
+        let parts: Vec<&str> = stripped.split('/').filter(|p| !p.is_empty()).collect();
+        // Multi-segment suffix paths ONLY (length >= 2)
+        for start in 1..parts.len() {
+            if parts.len() - start < 2 {
+                break;
+            }
+            let sub = parts[start..].join("/");
+            keys.push(sub.clone());
+            keys.push(sub.replace('/', "."));
+        }
+        // Index / __init__ / mod files represent their parent directory module!
+        if let Some(last) = parts.last()
+            && matches!(*last, "index" | "__init__" | "mod")
+            && parts.len() >= 2
+        {
+            let dir_mod = parts[..parts.len() - 1].join("/");
+            keys.push(dir_mod.clone());
+            keys.push(dir_mod.replace('/', "."));
+        }
+    }
+
+    if let Some(pkg) = package {
+        keys.push(pkg.to_string());
+        keys.push(pkg.replace('.', "/"));
+    }
+
+    keys
+}
+
+/// Strictly path-anchored import resolution for `is_exact_closed_world` (2A):
+/// NEVER falls back to bare leaf-stem matching!
+fn resolve_exact_import_target_files(
+    index: &WorkspaceIndex,
+    caller_lang: &str,
+    caller_dir: &str,
+    module_path: &str,
+) -> Vec<usize> {
+    let mut keys = Vec::new();
+    let trimmed = module_path.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    if trimmed.starts_with("./") || trimmed.starts_with("../") {
+        let joined = join_relative_path(caller_dir, trimmed);
+        let stripped = strip_known_ext(&joined);
+        keys.push(stripped.clone());
+        keys.push(stripped.replace('/', "."));
+    } else if trimmed.starts_with('.') {
+        let dots = trimmed.bytes().take_while(|&b| b == b'.').count();
+        let rest = trimmed[dots..].replace('.', "/");
+        let mut base = caller_dir.to_string();
+        for _ in 1..dots {
+            base = parent_dir(&base);
+        }
+        let joined = if base.is_empty() {
+            rest
+        } else if rest.is_empty() {
+            base
+        } else {
+            format!("{base}/{rest}")
+        };
+        if !joined.is_empty() {
+            keys.push(joined.clone());
+            keys.push(joined.replace('/', "."));
+        }
+    } else {
+        let ext_stripped = strip_known_ext(
+            trimmed
+                .trim_start_matches("crate::")
+                .trim_start_matches("super::")
+                .trim_start_matches("self::"),
+        );
+        let norm_slash = ext_stripped.replace("::", "/").replace(['\\', '.'], "/");
+        if !norm_slash.is_empty() {
+            // For C/C++ `#include "local.h"` in a subdirectory, also check `caller_dir/norm_slash`.
+            if matches!(caller_lang, "c" | "cpp")
+                && !norm_slash.contains('/')
+                && !caller_dir.is_empty()
+            {
+                keys.push(format!("{caller_dir}/{norm_slash}"));
+            }
+            keys.push(norm_slash.clone());
+            keys.push(norm_slash.replace('/', "."));
+        }
+    }
+
+    let mut out = Vec::new();
+    for k in keys {
+        if let Some(fids) = index.exact_module_to_files.get(&k) {
             for &fid in fids {
                 if !out.contains(&fid) {
                     out.push(fid);
@@ -1400,25 +1697,147 @@ fn extract_inline_new_class(recv: &str) -> Option<&str> {
 /// from `imports` (so Layer 1 same-file fallback defers to Layer 2 explicit import resolution).
 fn recv_matches_any_import(imports: &[FileImport], recv: &str, recv_type: Option<&str>) -> bool {
     for imp in imports {
-        let mod_leaf = module_leaf(&imp.module_path);
-        if recv == mod_leaf
-            || imp.imported_names.iter().any(|(orig, alias)| {
-                alias.as_deref() == Some(recv) || (alias.is_none() && orig == recv)
-            })
-        {
+        if symbol_matches_import(imp, recv) {
             return true;
         }
         if let Some(rt) = recv_type
             && !rt.is_empty()
-            && (rt == mod_leaf
-                || imp.imported_names.iter().any(|(orig, alias)| {
-                    alias.as_deref() == Some(rt) || (alias.is_none() && orig == rt)
-                }))
+            && symbol_matches_import(imp, rt)
         {
             return true;
         }
     }
     false
+}
+
+fn symbol_matches_import(imp: &FileImport, sym: &str) -> bool {
+    let mod_leaf = module_leaf(&imp.module_path);
+    sym == mod_leaf
+        || imp
+            .imported_names
+            .iter()
+            .any(|(orig, alias)| alias.as_deref() == Some(sym) || (alias.is_none() && orig == sym))
+}
+
+fn is_external_imported_symbol(
+    index: &WorkspaceIndex,
+    caller_lang: &str,
+    caller_dir: &str,
+    imports: &[FileImport],
+    sym: &str,
+) -> bool {
+    let mut matched_external = false;
+    for imp in imports {
+        if symbol_matches_import(imp, sym) {
+            if !resolve_exact_import_target_files(index, caller_lang, caller_dir, &imp.module_path)
+                .is_empty()
+            {
+                return false;
+            }
+            matched_external = true;
+        }
+    }
+    matched_external
+}
+
+fn is_callee_or_receiver_externally_imported(
+    index: &WorkspaceIndex,
+    file_idx: usize,
+    imports: &[FileImport],
+    cs: &PendingCallSite,
+) -> bool {
+    let caller_dir = &index.file_dirs[file_idx];
+    let caller_lang = index.file_languages[file_idx];
+    if let Some(r) = cs.receiver_name.as_deref() {
+        if is_external_imported_symbol(index, caller_lang, caller_dir, imports, r) {
+            return true;
+        }
+        let root = r.split(['.', ':', '>']).next().unwrap_or(r);
+        if root != r && is_external_imported_symbol(index, caller_lang, caller_dir, imports, root) {
+            return true;
+        }
+        if let Some(rt) = cs.receiver_type.as_deref() {
+            let base = rt.split('<').next().unwrap_or(rt).trim();
+            let leaf = base.rsplit(['.', ':', '>']).next().unwrap_or(base).trim();
+            if !leaf.is_empty()
+                && is_external_imported_symbol(index, caller_lang, caller_dir, imports, leaf)
+            {
+                return true;
+            }
+        }
+    } else if is_external_imported_symbol(index, caller_lang, caller_dir, imports, &cs.method_name)
+    {
+        return true;
+    }
+    false
+}
+
+/// Unshadowable language builtins/constructs whose deterministic catalog `OP_SINK` must NEVER
+/// be neutralized even if a workspace file defines a function with the same name (2C).
+fn is_unshadowable_builtin(method_name: &str, has_receiver: bool) -> bool {
+    let lower = method_name.trim_start_matches('\\').to_ascii_lowercase();
+    // Ruby metaprogramming sinks can be invoked with or without receiver (`obj.instance_eval(...)`).
+    if matches!(
+        lower.as_str(),
+        "instance_eval" | "class_eval" | "module_eval"
+    ) {
+        return true;
+    }
+    if has_receiver {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        // Dynamic code / shell execution & file inclusion constructs
+        "eval"
+            | "exec"
+            | "include"
+            | "include_once"
+            | "require"
+            | "require_once"
+            | "system"
+            | "passthru"
+            | "shell_exec"
+            | "popen"
+            | "proc_open"
+            | "pcntl_exec"
+            | "create_function"
+            | "__import__"
+            | "execve"
+            | "execvp"
+            | "execv"
+            | "execl"
+            | "execlp"
+            // PHP unshadowable security-sensitive stdlib functions
+            | "unserialize"
+            | "file_get_contents"
+            | "fopen"
+            | "readfile"
+            | "assert"
+            | "preg_replace"
+            | "call_user_func"
+            | "call_user_func_array"
+            | "header"
+            // Python builtins
+            | "open"
+            | "compile"
+            // JS/TS global execution builtins
+            | "function"
+            | "settimeout"
+            | "setinterval"
+            // Ruby bare dynamic dispatch builtins
+            | "send"
+            | "public_send"
+            // C/C++ unsafe memory/string stdlib functions
+            | "strcpy"
+            | "sprintf"
+            | "memcpy"
+            | "gets"
+            | "strcat"
+            | "vsprintf"
+            | "scanf"
+            | "sscanf"
+    )
 }
 
 /// Generic method/function names that must never be linked blindly across unrelated files.
@@ -2223,5 +2642,393 @@ mod tests {
         assert_eq!(dotted_fn.insts[2].op, OP_NOP);
         assert_eq!(dotted_fn.insts[3].op, OP_MERGE);
         assert_eq!(dotted_fn.insts[4].op, OP_COPY);
+    }
+
+    #[test]
+    fn exact_closed_world_shadowing_neutralizes_imported_service_but_never_rta_or_builtins() {
+        let make_sink_call_insts = || {
+            vec![
+                MapleInst {
+                    op: OP_SINK,
+                    aux: 0,
+                    dst: 1,
+                    src1: 0,
+                    src2: 0,
+                    imm: maple_abi::HAZ_SQLI,
+                },
+                MapleInst {
+                    op: OP_CALL_SUMMARY,
+                    aux: 1,
+                    dst: 2,
+                    src1: 1,
+                    src2: 0,
+                    imm: u32::MAX as u64,
+                },
+            ]
+        };
+
+        // File 0: Workspace `DatabaseService.update(dto)` (concrete body, 1 param) + `JobRunner.execute`
+        let mut fn_db_update = dummy_func(
+            "update",
+            Some("DatabaseService"),
+            true,
+            Vec::new(),
+            Vec::new(),
+        );
+        fn_db_update.param_names = vec!["dto".to_string()];
+        fn_db_update.num_params = 1;
+        let f_svc = dummy_file(
+            0,
+            "src/database.service.ts",
+            "typescript",
+            Vec::new(),
+            vec![
+                fn_db_update,
+                dummy_func("execute", Some("JobRunner"), true, Vec::new(), Vec::new()),
+            ],
+        );
+
+        // File 1: Caller with explicit Layer 2 workspace import of `DatabaseService`, plus:
+        //  - Case A: `this.databaseService.update(...)` (`receiver_type = DatabaseService`, Layer 2 exact!)
+        //  - Case B: `cursor.execute(...)` (resolves via Layer 4 RTA to `JobRunner.execute` — MUST NOT shadow!)
+        //  - Case C: `eval(x)` matching a same-file `function eval(x)` (unshadowable builtin — MUST NOT shadow!)
+        //  - Case D: `extDb.update(...)` where `extDb` comes from external package `typeorm` (MUST NOT shadow!)
+        let mut cs_exact = dummy_call_site(1, Some("this.databaseService"), "update", Vec::new());
+        cs_exact.receiver_type = Some("DatabaseService".to_string());
+        cs_exact.start_byte = 10;
+        cs_exact.end_byte = 40;
+        let mut fn_exact = dummy_func(
+            "handleExact",
+            Some("UserController"),
+            true,
+            make_sink_call_insts(),
+            vec![cs_exact],
+        );
+        fn_exact.inst_spans = vec![(10, 40), (10, 40)];
+
+        let mut cs_rta = dummy_call_site(1, Some("cursor"), "execute", Vec::new());
+        cs_rta.start_byte = 50;
+        cs_rta.end_byte = 70;
+        let mut fn_rta = dummy_func(
+            "handleRta",
+            Some("UserController"),
+            true,
+            make_sink_call_insts(),
+            vec![cs_rta],
+        );
+        fn_rta.inst_spans = vec![(50, 70), (50, 70)];
+
+        let mut cs_eval = dummy_call_site(1, None, "eval", Vec::new());
+        cs_eval.start_byte = 80;
+        cs_eval.end_byte = 90;
+        let mut fn_eval = dummy_func(
+            "handleEval",
+            Some("UserController"),
+            true,
+            make_sink_call_insts(),
+            vec![cs_eval],
+        );
+        fn_eval.inst_spans = vec![(80, 90), (80, 90)];
+
+        let mut cs_ext = dummy_call_site(1, Some("extDb"), "update", Vec::new());
+        cs_ext.receiver_type = Some("ExtRepo".to_string());
+        cs_ext.start_byte = 100;
+        cs_ext.end_byte = 125;
+        let mut fn_ext = dummy_func(
+            "handleExt",
+            Some("UserController"),
+            true,
+            make_sink_call_insts(),
+            vec![cs_ext],
+        );
+        fn_ext.inst_spans = vec![(100, 125), (100, 125)];
+
+        let fn_local_eval = dummy_func("eval", None, true, Vec::new(), Vec::new());
+
+        let mut f_caller = dummy_file(
+            1,
+            "src/user.controller.ts",
+            "typescript",
+            Vec::new(),
+            vec![fn_exact, fn_rta, fn_eval, fn_ext, fn_local_eval],
+        );
+        f_caller.imports.push(FileImport {
+            module_path: "./database.service".to_string(),
+            imported_names: vec![("DatabaseService".to_string(), None)],
+            is_wildcard: false,
+            start_byte: 0,
+            end_byte: 1,
+        });
+        f_caller.imports.push(FileImport {
+            module_path: "typeorm".to_string(),
+            imported_names: vec![("ExtRepo".to_string(), None)],
+            is_wildcard: false,
+            start_byte: 2,
+            end_byte: 3,
+        });
+
+        let mut files = vec![f_svc, f_caller];
+        link_workspace(&mut files);
+
+        let update_gid = files[0].functions[0].func_id;
+        let execute_gid = files[0].functions[1].func_id;
+
+        // Case A: Layer 2 exact workspace import -> deterministic `OP_SINK` neutralized to `OP_NOP`!
+        assert_eq!(
+            files[1].functions[0].call_sites[0].resolved_targets,
+            vec![update_gid]
+        );
+        assert_eq!(files[1].functions[0].insts[0].op, OP_NOP);
+
+        // Case B: Layer 4 RTA (`cursor.execute` -> `JobRunner.execute`) -> `OP_SINK` PRESERVED!
+        assert_eq!(
+            files[1].functions[1].call_sites[0].resolved_targets,
+            vec![execute_gid]
+        );
+        assert_eq!(files[1].functions[1].insts[0].op, OP_SINK);
+
+        // Case C: Unshadowable builtin `eval` -> `OP_SINK` PRESERVED!
+        assert_eq!(files[1].functions[2].insts[0].op, OP_SINK);
+
+        // Case D: External package `typeorm` -> `OP_SINK` PRESERVED!
+        assert_eq!(files[1].functions[3].insts[0].op, OP_SINK);
+    }
+
+    #[test]
+    fn kwarg_remapping_excludes_synthetic_lambda_capture_params() {
+        let mut callee = dummy_func("__lambda_0", None, true, Vec::new(), Vec::new());
+        callee.param_names = vec![
+            "x".to_string(),
+            "__capture_env".to_string(),
+            "hidden_extra".to_string(),
+        ];
+        callee.num_params = 2; // explicit params cover indices 0..2; index 1 is `__capture_env`, index 2 exceeds `num_params`
+
+        let caller_insts = vec![
+            MapleInst {
+                op: OP_ARG,
+                aux: 0,
+                dst: 0,
+                src1: 10,
+                src2: 0,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_ARG,
+                aux: 1,
+                dst: 0,
+                src1: 11,
+                src2: 0,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_ARG,
+                aux: 2,
+                dst: 0,
+                src1: 12,
+                src2: 0,
+                imm: 0,
+            },
+            MapleInst {
+                op: OP_CALL_SUMMARY,
+                aux: 3,
+                dst: 20,
+                src1: u16::MAX,
+                src2: 0,
+                imm: u32::MAX as u64,
+            },
+        ];
+        let mut cs = dummy_call_site(3, None, "__lambda_0", Vec::new());
+        cs.arg_vars = vec![10, 11, 12];
+        cs.arg_kw_names = vec![
+            Some("__capture_env".to_string()),
+            Some("hidden_extra".to_string()),
+            Some("x".to_string()),
+        ];
+        cs.arg_param_map[0] = 0;
+        cs.arg_param_map[1] = 1;
+        cs.arg_param_map[2] = 2;
+
+        let caller = dummy_func("caller", None, true, caller_insts, vec![cs]);
+        let f = dummy_file(0, "app.py", "python", Vec::new(), vec![callee, caller]);
+        let mut files = vec![f];
+        link_workspace(&mut files);
+
+        let caller_fn = &files[0].functions[1];
+        // `__capture_env` and `hidden_extra` MUST be neutralized to `OP_NOP`, while `x` maps to param 0!
+        assert_eq!(caller_fn.insts[0].op, OP_NOP);
+        assert_eq!(caller_fn.insts[1].op, OP_NOP);
+        assert_eq!(caller_fn.insts[2].op, OP_ARG);
+        assert_eq!(caller_fn.insts[2].aux, 0);
+        assert_eq!(caller_fn.call_sites[0].arg_param_map[0], 2);
+        assert_eq!(caller_fn.call_sites[0].arg_param_map[1], MAPLE_ARG_NONE);
+        assert_eq!(caller_fn.call_sites[0].arg_param_map[2], MAPLE_ARG_NONE);
+    }
+
+    #[test]
+    fn red_team_closed_world_bypasses_2a_through_2e() {
+        let sink_pair = || {
+            vec![
+                MapleInst {
+                    op: OP_SINK,
+                    aux: 0,
+                    dst: 2,
+                    src1: 0,
+                    src2: 0,
+                    imm: maple_abi::HAZ_CMDI,
+                },
+                MapleInst {
+                    op: OP_CALL_SUMMARY,
+                    aux: 1,
+                    dst: 2,
+                    src1: 1,
+                    src2: 0,
+                    imm: u32::MAX as u64,
+                },
+            ]
+        };
+
+        // 2A: Leaf-name import collision: `import subprocess` in `app.py` MUST NOT be exact
+        //     closed-world just because `src/utils/subprocess.py` shares a bare stem!
+        let mut fake_run = dummy_func("run", None, true, Vec::new(), Vec::new());
+        fake_run.param_names = vec!["cmd".to_string()];
+        fake_run.num_params = 1;
+        let f_nested_subproc = dummy_file(
+            0,
+            "src/utils/subprocess.py",
+            "python",
+            Vec::new(),
+            vec![fake_run],
+        );
+
+        let mut cs_subproc = dummy_call_site(1, Some("subprocess"), "run", Vec::new());
+        cs_subproc.start_byte = 10;
+        cs_subproc.end_byte = 30;
+        let mut fn_subproc = dummy_func("call_subproc", None, true, sink_pair(), vec![cs_subproc]);
+        fn_subproc.inst_spans = vec![(10, 30), (10, 30)];
+
+        // 2B: Bare call `open(x)` inside Python class `FileMgr` that defines `def open(self, p)`:
+        //     bare call MUST NOT shadow builtin `open` or be exact closed-world!
+        let mut cls_open = dummy_func("open", Some("FileMgr"), true, Vec::new(), Vec::new());
+        cls_open.param_names = vec!["p".to_string()];
+        cls_open.num_params = 1;
+        let mut cs_bare_open = dummy_call_site(1, None, "open", Vec::new());
+        cs_bare_open.start_byte = 40;
+        cs_bare_open.end_byte = 55;
+        let mut fn_bare_open = dummy_func(
+            "read_it",
+            Some("FileMgr"),
+            true,
+            sink_pair(),
+            vec![cs_bare_open],
+        );
+        fn_bare_open.inst_spans = vec![(40, 55), (40, 55)];
+
+        // 2C: Unshadowable PHP/Python/JS/Ruby/C builtins (`unserialize`, `file_get_contents`,
+        //     `open`, `setTimeout`, `instance_eval`, `strcpy`) MUST NEVER be shadowed.
+        for b in [
+            "unserialize",
+            "file_get_contents",
+            "fopen",
+            "readfile",
+            "assert",
+            "preg_replace",
+            "call_user_func",
+            "header",
+            "open",
+            "compile",
+            "Function",
+            "setTimeout",
+            "setInterval",
+            "send",
+            "public_send",
+            "strcpy",
+            "sprintf",
+            "memcpy",
+            "gets",
+        ] {
+            assert!(
+                is_unshadowable_builtin(b, false),
+                "expected builtin {b} to be unshadowable"
+            );
+        }
+        assert!(is_unshadowable_builtin("instance_eval", true));
+        assert!(is_unshadowable_builtin("class_eval", true));
+
+        // 2D: Subclass override: `BaseRepo.update` extended by `SqlRepo` MUST NOT be exact!
+        let mut base_upd = dummy_func("update", Some("BaseRepo"), true, Vec::new(), Vec::new());
+        base_upd.param_names = vec!["q".to_string()];
+        base_upd.num_params = 1;
+        let mut cs_sub = dummy_call_site(1, Some("this"), "update", Vec::new());
+        cs_sub.start_byte = 60;
+        cs_sub.end_byte = 80;
+        let mut fn_sub = dummy_func("run_upd", Some("BaseRepo"), true, sink_pair(), vec![cs_sub]);
+        fn_sub.inst_spans = vec![(60, 80), (60, 80)];
+
+        // 2E: Variadic `*args` or extra arguments (> num_params) MUST NOT be exact!
+        let mut var_fn = dummy_func("custom_exec", None, true, Vec::new(), Vec::new());
+        var_fn.param_names = vec!["*args".to_string()];
+        var_fn.num_params = 1;
+        let mut cs_var = dummy_call_site(1, None, "custom_exec", Vec::new());
+        cs_var.start_byte = 90;
+        cs_var.end_byte = 110;
+        let mut fn_call_var = dummy_func("call_var", None, true, sink_pair(), vec![cs_var]);
+        fn_call_var.inst_spans = vec![(90, 110), (90, 110)];
+
+        let mut few_fn = dummy_func("few_exec", None, true, Vec::new(), Vec::new());
+        few_fn.param_names = vec!["a".to_string()];
+        few_fn.num_params = 1;
+        let mut cs_few = dummy_call_site(1, None, "few_exec", Vec::new());
+        cs_few.arg_vars = vec![0, 1]; // 2 args > 1 formal param!
+        cs_few.start_byte = 120;
+        cs_few.end_byte = 140;
+        let mut fn_call_few = dummy_func("call_few", None, true, sink_pair(), vec![cs_few]);
+        fn_call_few.inst_spans = vec![(120, 140), (120, 140)];
+
+        let mut f_app = dummy_file(
+            1,
+            "app.py",
+            "python",
+            vec![TypeHierarchy {
+                child: "SqlRepo".to_string(),
+                parent: "BaseRepo".to_string(),
+            }],
+            vec![
+                fn_subproc,
+                cls_open,
+                fn_bare_open,
+                base_upd,
+                fn_sub,
+                var_fn,
+                fn_call_var,
+                few_fn,
+                fn_call_few,
+            ],
+        );
+        f_app.imports.push(FileImport {
+            module_path: "subprocess".to_string(),
+            imported_names: Vec::new(),
+            is_wildcard: false,
+            start_byte: 0,
+            end_byte: 1,
+        });
+
+        let mut files = vec![f_nested_subproc, f_app];
+        let linked = link_workspace(&mut files);
+
+        // ALL 5 bypass call sites MUST retain `OP_SINK` AND NOT be in `exact_closed_world_calls`!
+        for &fn_idx in &[0usize, 2, 4, 6, 8] {
+            let f = &files[1].functions[fn_idx];
+            assert_eq!(
+                f.insts[0].op, OP_SINK,
+                "bypass function `{}` MUST preserve OP_SINK!",
+                f.name
+            );
+            assert!(
+                !linked.exact_closed_world_calls.contains(&(f.func_id, 1)),
+                "bypass function `{}` MUST NOT be marked exact_closed_world!",
+                f.name
+            );
+        }
     }
 }

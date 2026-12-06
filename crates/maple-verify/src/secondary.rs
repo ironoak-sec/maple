@@ -2718,6 +2718,26 @@ pub fn prove_path_containment(template: &str, holes: &[HoleConstraint]) -> PathV
                 }
             }
 
+            // NTFS Alternate Data Streams (`C:/data/report_foo:stream`, `report_foo:bar`) and
+            // Windows drive-letter discard (`Path(base) / "D:evil"`): reject surviving `:`
+            // whenever the path is Windows-rooted (`[A-Za-z]:` or contains `\`), OR the hole
+            // sits at the end of its segment (`occ.end == seg_end`), OR the segment has no
+            // non-dot literal (`!has_non_dot_literal`).
+            let tpl_bytes = template.as_bytes();
+            let is_windows_path = template.contains('\\')
+                || (tpl_bytes.len() >= 2
+                    && tpl_bytes[0].is_ascii_alphabetic()
+                    && tpl_bytes[1] == b':');
+            if cs.contains_byte(b':')
+                && (is_windows_path || !has_non_dot_literal || occ.end == seg_end)
+            {
+                return PathVerdict::PathEscapable {
+                    var_id: hole.var_id,
+                    witness_chars: vec![':'],
+                    detail: "path hole retains ':' (drive-letter / NTFS ADS escape)".to_string(),
+                };
+            }
+
             // If any literal character in this segment is not `.`, no separator-free
             // substitution can ever produce the bare `..` parent-traversal segment.
             if !has_non_dot_literal {
@@ -2915,7 +2935,8 @@ pub fn prove_url_origin_invariance(
     }
 
     // Case 2: Relative URL path (Open Redirect `rule_id == 11` only; relative paths are
-    // inconclusive for SSRF since the base origin is not known from the template alone).
+    // inconclusive for generic HTTP SSRF `rule_id == 5` since the base origin is unknown —
+    // dual-hazard filesystem/URL sinks use `is_non_scheme_local_fs_root` explicitly).
     if trimmed.starts_with('/') {
         // Protocol-relative `//...` or WHATWG backslash authority `/\...`.
         if trimmed.starts_with("//") || trimmed.starts_with("/\\") {
@@ -2967,24 +2988,58 @@ pub fn prove_url_origin_invariance(
         }
 
         // Subcase 2b: Leading `/` immediately followed by a hole (`/__MAPLE_H0__...`).
+        // Soundness:
+        // - If `H0` can be empty and is immediately followed by `/`, `\`, control/whitespace,
+        //   or another hole (e.g. `res.redirect("/" + h0 + "/evil.com")` -> `//evil.com`),
+        //   NEVER prove `OriginInvariant`!
+        // - WHATWG URL parsing ignores ASCII tab/newline/CR and C0 control bytes, so `H0` must
+        //   exclude `/`, `\`, and all bytes `<= 0x20` (`\t`, `\n`, `\r`, C0 controls, space).
         if first_occ.start == 1
             && let Some(h) = active_for_id(first_occ.hole_id)
         {
             if h.charset.is_empty() {
                 return UrlVerdict::Inconclusive;
             }
-            if h.charset.contains_byte(b'/') || h.charset.contains_byte(b'\\') {
-                let witness_chars = collect_witness_chars(h.charset, b"/\\");
+            let tail = &trimmed[first_occ.end..];
+            let tail_exposes_slash_if_empty = !tail.is_empty()
+                && (tail.starts_with(HOLE_SENTINEL_PREFIX)
+                    || tail
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|&b| b <= 0x20 || b == b'/' || b == b'\\'));
+            let has_slash = h.charset.contains_byte(b'/') || h.charset.contains_byte(b'\\');
+            let has_ctrl = !h
+                .charset
+                .intersect(MapleCharSet128::from_range(0, 0x20))
+                .is_empty();
+            if has_slash || has_ctrl {
+                let mut witness_chars = if has_slash {
+                    collect_witness_chars(h.charset, b"/\\")
+                } else {
+                    collect_witness_chars(h.charset, b"\t\n\r ")
+                };
+                if witness_chars.is_empty() {
+                    witness_chars = url_authority_witness_chars(h.charset, b"/\\");
+                }
                 return UrlVerdict::OriginMutable {
                     var_id: h.var_id,
                     witness_chars,
                     detail:
-                        "leading '/' followed by hole retaining '/' or '\\' allows protocol-relative redirect"
+                        "leading '/' followed by hole retaining '/', '\\', or control/whitespace allows protocol-relative redirect"
+                            .to_string(),
+                };
+            }
+            if tail_exposes_slash_if_empty {
+                return UrlVerdict::OriginMutable {
+                    var_id: h.var_id,
+                    witness_chars: vec!['/'],
+                    detail:
+                        "leading '/' followed by possibly-empty hole before '/' or another hole allows '//host' protocol-relative redirect"
                             .to_string(),
                 };
             }
             return UrlVerdict::OriginInvariant {
-                detail: "leading '/' followed by hole excluding '/' and '\\' stays same-origin"
+                detail: "leading '/' followed by hole excluding '/', '\\', and control bytes stays same-origin"
                     .to_string(),
             };
         }
@@ -3027,6 +3082,64 @@ pub fn prove_url_origin_invariance(
     }
 
     UrlVerdict::Inconclusive
+}
+
+/// Proves whether a template evaluated on a **dual-hazard filesystem/URL sink** (such as PHP
+/// `file_get_contents`, which is paired in IR with `OP_SINK(rule=4)` + `OP_SINK(rule=5)`) has a
+/// static non-scheme local-filesystem root prefix (`/` (not `//` or `/\`), `./`, `../`, `.\`,
+/// `..\`, or Windows drive `C:\` / `C:/` excluding `c://`) strictly before the first hole, making
+/// URL scheme injection (`http://`/`https://`/`ftp://`/`php://`) mathematically impossible.
+///
+/// MUST ONLY be applied to dual-hazard file/URL sinks — NEVER to generic HTTP clients with a
+/// `baseURL` (where `./` or `../` remain relative URL paths).
+pub fn is_non_scheme_local_fs_root(template: &str, holes: &[HoleConstraint]) -> bool {
+    let trimmed = template.trim_start();
+    let raw_occs = find_raw_hole_occurrences(trimmed);
+    let Some(first_occ) = raw_occs.first().copied() else {
+        return false;
+    };
+    if first_occ.start == 0 {
+        return false;
+    }
+
+    // 1. POSIX absolute root `/` (excluding protocol-relative `//` and `/\`)
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") && !trimmed.starts_with("/\\") {
+        if first_occ.start > 1 {
+            return trimmed.as_bytes()[1..first_occ.start]
+                .iter()
+                .any(|&b| b > 0x20 && b != b'/' && b != b'\\');
+        }
+        // Leading `/` immediately followed by hole (`/__MAPLE_H0__`): safe ONLY if the hole
+        // excludes `/`, `\`, and control/whitespace bytes AND tail doesn't expose `/` if empty.
+        let tail = &trimmed[first_occ.end..];
+        let tail_exposes_slash = !tail.is_empty()
+            && (tail.starts_with(HOLE_SENTINEL_PREFIX)
+                || tail
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|&b| b <= 0x20 || b == b'/' || b == b'\\'));
+        if tail_exposes_slash {
+            return false;
+        }
+        return holes.iter().any(|h| {
+            h.hole_id == first_occ.hole_id
+                && !h.charset.is_empty()
+                && !h.charset.contains_byte(b'/')
+                && !h.charset.contains_byte(b'\\')
+                && h.charset
+                    .intersect(MapleCharSet128::from_range(0, 0x20))
+                    .is_empty()
+        });
+    }
+
+    // 2. Relative `./` / `.\` or `../` / `..\` or Windows drive `C:\` / `C:/` (not `c://`)
+    let b = trimmed.as_bytes();
+    (first_occ.start >= 2 && (trimmed.starts_with("./") || trimmed.starts_with(".\\")))
+        || (first_occ.start >= 3 && (trimmed.starts_with("../") || trimmed.starts_with("..\\")))
+        || (first_occ.start >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || (b[2] == b'/' && b.get(3) != Some(&b'/'))))
 }
 
 #[cfg(test)]
@@ -3246,5 +3359,160 @@ mod tests {
                 "expected JavaScript AST mutation for `{mutated}`"
             );
         }
+    }
+
+    #[test]
+    fn path_containment_rejects_separator_and_colon_escape_in_joined_segments() {
+        // Challenger 1.9b: `Path("/var/data") / hole` (`base + "/" + hole`) MUST NOT be proven safe
+        // when `hole` retains `/`, `\`, or `:` (allowing `/etc/passwd` or `C:\...` / `C:secret`).
+        let all_hole = [HoleConstraint {
+            hole_id: 0,
+            var_id: 1,
+            taint_mask: maple_abi::BIT_HTTP_PARAM | maple_abi::HAZ_PATH,
+            charset: MapleCharSet128::ALL,
+        }];
+        assert!(matches!(
+            prove_path_containment("/var/data/__MAPLE_H0__", &all_hole),
+            PathVerdict::PathEscapable { .. }
+        ));
+
+        // Even if `/` and `\` and `.` are removed, retaining `:` still allows drive-letter discard
+        // (`Path("C:/data") / "D:secret"`) and NTFS ADS escape (`"C:/data/report_" + hole`).
+        let colon_hole = [HoleConstraint {
+            hole_id: 0,
+            var_id: 1,
+            taint_mask: maple_abi::BIT_HTTP_PARAM | maple_abi::HAZ_PATH,
+            charset: MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"/\\.\0")),
+        }];
+        assert!(matches!(
+            prove_path_containment("/var/data/__MAPLE_H0__", &colon_hole),
+            PathVerdict::PathEscapable { witness_chars, .. } if witness_chars.contains(&':')
+        ));
+        assert!(matches!(
+            prove_path_containment("C:/data/report___MAPLE_H0__", &colon_hole),
+            PathVerdict::PathEscapable { witness_chars, .. } if witness_chars.contains(&':')
+        ));
+        assert!(matches!(
+            prove_path_containment("C:/data/report___MAPLE_H0__.txt", &colon_hole),
+            PathVerdict::PathEscapable { witness_chars, .. } if witness_chars.contains(&':')
+        ));
+
+        // Strict alnum/underscore/hyphen filename under static base IS proven safe.
+        let safe_hole = [HoleConstraint {
+            hole_id: 0,
+            var_id: 1,
+            taint_mask: maple_abi::BIT_HTTP_PARAM | maple_abi::HAZ_PATH,
+            charset: MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(b"_-")),
+        }];
+        assert!(matches!(
+            prove_path_containment("/var/data/__MAPLE_H0__", &safe_hole),
+            PathVerdict::PathInvariant { .. }
+        ));
+        assert!(matches!(
+            prove_path_containment("C:/data/report___MAPLE_H0__", &safe_hole),
+            PathVerdict::PathInvariant { .. }
+        ));
+    }
+
+    #[test]
+    fn ssrf_origin_invariance_proves_local_fs_roots_safe_and_keeps_scheme_and_unprefixed_mutable() {
+        let ssrf_all = [HoleConstraint {
+            hole_id: 0,
+            var_id: 1,
+            taint_mask: maple_abi::BIT_HTTP_PARAM | maple_abi::HAZ_SSRF,
+            charset: MapleCharSet128::ALL,
+        }];
+        let ssrf_basename = [HoleConstraint {
+            hole_id: 0,
+            var_id: 1,
+            taint_mask: maple_abi::BIT_HTTP_PARAM | maple_abi::HAZ_SSRF,
+            charset: MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"/\\\0")),
+        }];
+
+        // Generic HTTP client SSRF (`prove_url_origin_invariance`, rule 5) MUST stay Inconclusive
+        // on relative paths (`./`, `../`, `/dir/`) since a baseURL may exist!
+        for rel_tpl in [
+            "/dir/__MAPLE_H0__",
+            "./uploads/__MAPLE_H0__",
+            "../data/__MAPLE_H0__",
+        ] {
+            assert_eq!(
+                prove_url_origin_invariance(rel_tpl, &ssrf_basename, 5),
+                UrlVerdict::Inconclusive,
+                "generic HTTP SSRF must stay Inconclusive on relative path `{rel_tpl}`"
+            );
+        }
+
+        // Dual-hazard file/URL local-filesystem root prover (`is_non_scheme_local_fs_root`):
+        for safe_tpl in [
+            "/dir/__MAPLE_H0__",
+            "./uploads/__MAPLE_H0__",
+            "../data/__MAPLE_H0__",
+            r"C:\data\__MAPLE_H0__",
+            "C:/data/__MAPLE_H0__",
+        ] {
+            assert!(
+                is_non_scheme_local_fs_root(safe_tpl, &ssrf_basename),
+                "expected local-fs root `{safe_tpl}` to prevent URL scheme injection"
+            );
+        }
+        for vuln_tpl in [
+            "__MAPLE_H0__",
+            "http://__MAPLE_H0__",
+            "https://__MAPLE_H0__/api",
+            "//__MAPLE_H0__",
+            "/__MAPLE_H0__",
+        ] {
+            assert!(
+                !is_non_scheme_local_fs_root(vuln_tpl, &ssrf_all),
+                "expected `{vuln_tpl}` NOT to be proven a safe local-fs root"
+            );
+        }
+
+        // Unprefixed hole (`file_get_contents($x)`), scheme-prefixed (`"http://" . $x`),
+        // and protocol-relative (`"//" . $x`) MUST remain OriginMutable for SSRF!
+        for vuln_tpl in [
+            "__MAPLE_H0__",
+            "http://__MAPLE_H0__",
+            "https://__MAPLE_H0__/api",
+            "//__MAPLE_H0__",
+        ] {
+            assert!(
+                matches!(
+                    prove_url_origin_invariance(vuln_tpl, &ssrf_all, 5),
+                    UrlVerdict::OriginMutable { .. }
+                ),
+                "expected SSRF OriginMutable for `{vuln_tpl}`"
+            );
+        }
+
+        // Red-Team 4A: Open Redirect (`rule_id = 11`) Subcase 2b empty-hole `//` & control-byte bypasses!
+        let redir_alnum = [HoleConstraint {
+            hole_id: 0,
+            var_id: 1,
+            taint_mask: maple_abi::BIT_HTTP_PARAM | maple_abi::HAZ_REDIRECT,
+            charset: MapleCharSet128::alnum(),
+        }];
+        // `res.redirect("/" + h0 + "/evil.com")`: if `h0 == ""`, becomes `"//evil.com"` -> OriginMutable!
+        assert!(matches!(
+            prove_url_origin_invariance("/__MAPLE_H0__/evil.com", &redir_alnum, 11),
+            UrlVerdict::OriginMutable { .. }
+        ));
+        // `res.redirect("/" + h0)` where `h0` retains `\t` (WHATWG strips tabs) -> OriginMutable!
+        let redir_with_tab = [HoleConstraint {
+            hole_id: 0,
+            var_id: 1,
+            taint_mask: maple_abi::BIT_HTTP_PARAM | maple_abi::HAZ_REDIRECT,
+            charset: MapleCharSet128::alnum().with_byte(b'\t'),
+        }];
+        assert!(matches!(
+            prove_url_origin_invariance("/__MAPLE_H0__", &redir_with_tab, 11),
+            UrlVerdict::OriginMutable { .. }
+        ));
+        // `res.redirect("/" + alnum)` with no trailing `/` and no control/slash chars -> OriginInvariant!
+        assert!(matches!(
+            prove_url_origin_invariance("/__MAPLE_H0__", &redir_alnum, 11),
+            UrlVerdict::OriginInvariant { .. }
+        ));
     }
 }

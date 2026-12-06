@@ -8,6 +8,8 @@
 //! contains wildcards (`.`), unsupported Unicode properties, or syntax errors, compilation
 //! returns `None` rather than falsely narrowing attacker-controllable characters.
 
+use std::borrow::Cow;
+
 use maple_abi::{
     HAZ_CMDI, HAZ_CODEI, HAZ_HEADER, HAZ_LDAPI, HAZ_LOGI, HAZ_PATH, HAZ_REDIRECT, HAZ_SQLI,
     HAZ_SSRF, HAZ_SSTI, HAZ_XPATHI, HAZ_XSS, MapleCharSet128,
@@ -27,41 +29,249 @@ fn fold_ascii_case(mut cs: MapleCharSet128) -> MapleCharSet128 {
     cs
 }
 
-/// Strips optional JS/Ruby `/pattern/flags` delimiters and extracts whether case-insensitive
-/// mode (`i`) was specified in trailing flags.
-fn strip_regex_delimiters(pattern: &str) -> (&str, bool) {
-    let trimmed = pattern.trim();
-    if let Some(rest) = trimmed.strip_prefix('/')
-        && let Some(last_slash) = rest.rfind('/')
-    {
-        let body = &rest[..last_slash];
-        let flags = &rest[last_slash + 1..];
-        if !body.is_empty()
-            && flags
-                .bytes()
-                .all(|b| matches!(b, b'i' | b'm' | b's' | b'u' | b'g' | b'x' | b'a' | b'd'))
-        {
-            let ci = flags.as_bytes().contains(&b'i');
-            return (body, ci);
+/// Parsed outer regex delimiter metadata (JS `/.../flags`, Ruby `/.../flags`, and PHP PCRE
+/// `#...#`, `~...~`, `%...%`, `@...@`, `!...!` delimiters with trailing flags).
+#[derive(Debug)]
+struct ParsedRegexDelim<'a> {
+    body: Cow<'a, str>,
+    delim: Option<u8>,
+    case_insensitive: bool,
+    multiline: bool,
+    extended: bool,
+    dollar_endonly: bool,
+    global: bool,
+}
+
+/// Unescapes escaped occurrences of the active outer delimiter `\<delim>` -> `<delim>` while
+/// preserving all other escape sequences (`\\`, `\-`, `\.`, `\d`, `\A`, `\z`, etc.) verbatim.
+fn unescape_regex_delimiter(raw_body: &str, delim: u8) -> Cow<'_, str> {
+    let bytes = raw_body.as_bytes();
+    let mut needs_unescape = false;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\\' {
+            if bytes[i + 1] == delim {
+                needs_unescape = true;
+                break;
+            }
+            i += 2;
+        } else {
+            i += 1;
         }
     }
-    (trimmed, false)
+    if !needs_unescape {
+        return Cow::Borrowed(raw_body);
+    }
+
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == delim {
+                out.push(delim);
+                i += 2;
+                continue;
+            }
+            out.push(b'\\');
+            out.push(bytes[i + 1]);
+            i += 2;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    // We only removed ASCII `\` immediately before ASCII `delim`, so UTF-8 validity is preserved.
+    Cow::Owned(String::from_utf8(out).unwrap_or_else(|_| raw_body.to_string()))
+}
+
+/// Strips optional JS/Ruby/PHP PCRE outer regex delimiters (`/`, `#`, `~`, `%`, `@`, `!`) by
+/// scanning left-to-right while tracking backslash escape parity (so `\\#` terminates at the
+/// unescaped `#`, whereas `\#` is treated as an escaped literal delimiter and unescaped to `#`).
+///
+/// Returns `None` if the input is empty or is a malformed delimited regex (e.g. broken closing
+/// delimiter `#^[a-z]+\\#$#` or unsupported trailing flags such as PHP `/e`).
+fn parse_regex_delimiters(pattern: &str) -> Option<ParsedRegexDelim<'_>> {
+    let trimmed = pattern.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+
+    let delim = bytes[0];
+    if matches!(delim, b'/' | b'#' | b'~' | b'%' | b'@' | b'!') {
+        let mut i = 1usize;
+        let mut close_pos = None;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                // Advance past `\` and the escaped byte, handling even vs odd backslash runs.
+                i += 2;
+                continue;
+            }
+            if bytes[i] == delim {
+                close_pos = Some(i);
+                break;
+            }
+            i += 1;
+        }
+
+        if let Some(end) = close_pos {
+            let raw_body = &trimmed[1..end];
+            let flags = &trimmed[end + 1..];
+            let all_known_flags = flags.bytes().all(|b| {
+                matches!(
+                    b,
+                    b'i' | b'm'
+                        | b's'
+                        | b'u'
+                        | b'g'
+                        | b'x'
+                        | b'a'
+                        | b'd'
+                        | b'D'
+                        | b'S'
+                        | b'U'
+                        | b'A'
+                        | b'J'
+                        | b'y'
+                )
+            });
+
+            if !raw_body.is_empty() && all_known_flags {
+                let fb = flags.as_bytes();
+                return Some(ParsedRegexDelim {
+                    body: unescape_regex_delimiter(raw_body, delim),
+                    delim: Some(delim),
+                    case_insensitive: fb.contains(&b'i'),
+                    multiline: fb.contains(&b'm'),
+                    extended: fb.contains(&b'x'),
+                    dollar_endonly: fb.contains(&b'D'),
+                    global: fb.contains(&b'g'),
+                });
+            }
+
+            // Reject malformed delimited regexes (e.g. `#^[a-z]+\\#$#` where trailing text is
+            // `$#`, empty `##`, or unknown trailing modifier letters like PHP `/e`).
+            if raw_body.is_empty()
+                || raw_body.starts_with('^')
+                || raw_body.starts_with("\\A")
+                || raw_body.starts_with("(?")
+                || flags.bytes().all(|b| b.is_ascii_alphabetic())
+            {
+                return None;
+            }
+        }
+    }
+
+    Some(ParsedRegexDelim {
+        body: Cow::Borrowed(trimmed),
+        delim: None,
+        case_insensitive: false,
+        multiline: false,
+        extended: false,
+        dollar_endonly: false,
+        global: false,
+    })
+}
+
+/// Returns `true` if `bytes` contains an unescaped `|` alternation operator at parenthesis depth
+/// `0` outside `[...]` character classes.
+///
+/// Such ungrouped top-level alternations break anchoring (e.g. `^admin|guest$` parses as
+/// `(^admin)|(guest$)`, which matches `"admin' OR 1=1--"`).
+fn has_top_level_alternation(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut in_class = false;
+    let mut class_first = false;
+    let mut class_start = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if b == b']' && !class_first {
+                in_class = false;
+                i += 1;
+                continue;
+            }
+            // In `[^]...]`, the `]` immediately after `^` is literal and does not close the class.
+            if b == b'^' && class_first && i == class_start + 1 {
+                i += 1;
+                continue;
+            }
+            // Skip nested POSIX character classes `[:alnum:]` so their `]` does not close `[...]`.
+            if b == b'['
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b':'
+                && let Some((_, next_i)) = parse_posix_class(bytes, i)
+            {
+                class_first = false;
+                i = next_i;
+                continue;
+            }
+            class_first = false;
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'[' => {
+                in_class = true;
+                class_first = true;
+                class_start = i;
+                i += 1;
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'|' if paren_depth == 0 => return true,
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    false
 }
 
 /// Parses an anchored/whitelisting regex pattern into the exact [`MapleCharSet128`] of ASCII
 /// characters that any matching string can contain.
 ///
-/// Handles optional `^`/`\A`, `$`/`\z`/`\Z`, inline `(?i)` flags, `/.../i` delimiters,
-/// character classes `[a-zA-Z0-9_.#%\-]`, negated classes `[^'"<>]`, POSIX classes (`[:alnum:]`),
-/// shorthand escapes (`\d`, `\w`, `\s`, `\D`, `\W`, `\S`), escaped literals (`\.`, `\-`, `\/`,
-/// `\r`, `\n`, `\t`, `\xHH`), groups `(?:...)`/`(...)`, lookaround assertions, alternations
-/// `(asc|desc|name|created)`, and quantifiers (`*`, `+`, `?`, `{m,n}`).
+/// Handles optional `^`/`\A`, `$`/`\z`/`\Z`, inline `(?i)` flags, JS/Ruby `/.../i` and PHP PCRE
+/// `#...#` / `~...~` / `%...%` / `@...@` / `!...!` delimiters (including safe PCRE flags `i`, `D`,
+/// `S`, `U`, `u`, `s`), character classes `[a-zA-Z0-9_.#%\-]`, negated classes `[^'"<>]`, POSIX
+/// classes (`[:alnum:]`), shorthand escapes (`\d`, `\w`, `\s`, `\D`, `\W`, `\S`), escaped literals
+/// (`\.`, `\-`, `\/`, `\#`, `\r`, `\n`, `\t`, `\xHH`), groups `(?:...)`/`(...)`, lookaround
+/// assertions, grouped alternations `(asc|desc|name|created)`, and quantifiers (`*`, `+`, `?`,
+/// `{m,n}`).
 ///
-/// Returns `None` if the pattern contains an unescaped `.` wildcard, unsupported constructs,
-/// syntax errors, or evaluates to an unconstrained (`ALL`) or empty charset.
+/// Returns `None` (conservative) if the pattern contains an unescaped `.` wildcard, extended mode
+/// `/x` or `(?x)`, multiline `/m` or `(?m)` combined with `^`/`$` anchors, ungrouped top-level
+/// alternation combined with anchors (e.g. `^admin|guest$`), unsupported constructs, syntax
+/// errors, or evaluates to an unconstrained (`ALL`) or empty charset.
 pub fn compile_regex_charset(pattern: &str) -> Option<MapleCharSet128> {
-    let (body, mut case_insensitive) = strip_regex_delimiters(pattern);
-    let bytes = body.as_bytes();
+    let parsed = parse_regex_delimiters(pattern)?;
+    compile_regex_charset_parsed(&parsed, false)
+}
+
+fn compile_regex_charset_parsed(
+    parsed: &ParsedRegexDelim<'_>,
+    force_multiline: bool,
+) -> Option<MapleCharSet128> {
+    // Reject extended whitespace/comment mode (`/x`): `#` comments and unescaped whitespace
+    // alter pattern semantics and cannot be compiled soundly without full PCRE `/x` parsing.
+    if parsed.extended {
+        return None;
+    }
+
+    let bytes = parsed.body.as_bytes();
     if bytes.is_empty() {
         return None;
     }
@@ -69,14 +279,30 @@ pub fn compile_regex_charset(pattern: &str) -> Option<MapleCharSet128> {
     let mut acc = MapleCharSet128::EMPTY;
     let mut i = 0usize;
     let mut paren_depth: usize = 0;
-    let mut flag_stack: Vec<bool> = Vec::new();
+    let mut case_insensitive = parsed.case_insensitive;
+    let mut multiline = parsed.multiline || force_multiline;
+    let mut flag_stack: Vec<(bool, bool)> = Vec::new();
     let mut saw_content = false;
+    let mut saw_anchor = false;
+    let mut saw_top_level_pipe = false;
 
     while i < bytes.len() {
         let b = bytes[i];
         match b {
-            // Anchors & alternation separator consume no characters
-            b'^' | b'$' | b'|' => {
+            // Line/string anchors consume no characters, but `^`/`$` under multiline mode
+            // match internal `\n` boundaries (allowing `"safe\n'; DROP TABLE--"`).
+            b'^' | b'$' => {
+                if multiline {
+                    return None;
+                }
+                saw_anchor = true;
+                i += 1;
+            }
+            // Alternation separator consumes no characters; track top-level `|` for anchor safety.
+            b'|' => {
+                if paren_depth == 0 {
+                    saw_top_level_pipe = true;
+                }
                 i += 1;
             }
             // Unescaped wildcard `.` matches virtually any byte -> conservative None
@@ -116,7 +342,7 @@ pub fn compile_regex_charset(pattern: &str) -> Option<MapleCharSet128> {
                     }
                     // Non-capturing `(?:...)`
                     if i + 2 < bytes.len() && bytes[i + 2] == b':' {
-                        flag_stack.push(case_insensitive);
+                        flag_stack.push((case_insensitive, multiline));
                         paren_depth += 1;
                         i += 3;
                         continue;
@@ -135,7 +361,7 @@ pub fn compile_regex_charset(pattern: &str) -> Option<MapleCharSet128> {
                         if k >= bytes.len() {
                             return None;
                         }
-                        flag_stack.push(case_insensitive);
+                        flag_stack.push((case_insensitive, multiline));
                         paren_depth += 1;
                         i = k + 1;
                         continue;
@@ -144,6 +370,7 @@ pub fn compile_regex_charset(pattern: &str) -> Option<MapleCharSet128> {
                     let mut k = i + 2;
                     let mut neg_flag = false;
                     let mut new_ci = case_insensitive;
+                    let mut new_ml = multiline;
                     let mut valid_flags = false;
                     while k < bytes.len() {
                         match bytes[k] {
@@ -156,7 +383,22 @@ pub fn compile_regex_charset(pattern: &str) -> Option<MapleCharSet128> {
                                 valid_flags = true;
                                 k += 1;
                             }
-                            b'm' | b's' | b'u' | b'a' | b'x' | b'L' => {
+                            b'm' => {
+                                // In languages where `^`/`$` are always multiline (Ruby),
+                                // `(?-m)` cannot disable line-anchor matching.
+                                new_ml = if force_multiline { true } else { !neg_flag };
+                                valid_flags = true;
+                                k += 1;
+                            }
+                            b'x' => {
+                                // Reject inline extended whitespace/comment mode `(?x)`.
+                                if !neg_flag {
+                                    return None;
+                                }
+                                valid_flags = true;
+                                k += 1;
+                            }
+                            b's' | b'u' | b'a' | b'L' | b'D' | b'U' | b'J' => {
                                 valid_flags = true;
                                 k += 1;
                             }
@@ -165,6 +407,7 @@ pub fn compile_regex_charset(pattern: &str) -> Option<MapleCharSet128> {
                                     return None;
                                 }
                                 case_insensitive = new_ci;
+                                multiline = new_ml;
                                 i = k + 1;
                                 break;
                             }
@@ -172,8 +415,9 @@ pub fn compile_regex_charset(pattern: &str) -> Option<MapleCharSet128> {
                                 if !valid_flags {
                                     return None;
                                 }
-                                flag_stack.push(case_insensitive);
+                                flag_stack.push((case_insensitive, multiline));
                                 case_insensitive = new_ci;
+                                multiline = new_ml;
                                 paren_depth += 1;
                                 i = k + 1;
                                 break;
@@ -186,7 +430,7 @@ pub fn compile_regex_charset(pattern: &str) -> Option<MapleCharSet128> {
                     }
                     continue;
                 }
-                flag_stack.push(case_insensitive);
+                flag_stack.push((case_insensitive, multiline));
                 paren_depth += 1;
                 i += 1;
             }
@@ -195,8 +439,9 @@ pub fn compile_regex_charset(pattern: &str) -> Option<MapleCharSet128> {
                     return None;
                 }
                 paren_depth -= 1;
-                if let Some(prev_ci) = flag_stack.pop() {
+                if let Some((prev_ci, prev_ml)) = flag_stack.pop() {
                     case_insensitive = prev_ci;
+                    multiline = prev_ml;
                 }
                 i += 1;
             }
@@ -214,8 +459,12 @@ pub fn compile_regex_charset(pattern: &str) -> Option<MapleCharSet128> {
                 }
                 let esc = bytes[i + 1];
                 match esc {
-                    // Zero-width anchors & word boundaries
-                    b'A' | b'Z' | b'z' | b'b' | b'B' => {
+                    // Zero-width start/end anchors & word boundaries
+                    b'A' | b'Z' | b'z' => {
+                        saw_anchor = true;
+                        i += 2;
+                    }
+                    b'b' | b'B' => {
                         i += 2;
                     }
                     // Backreferences `\1`..`\9` only match a subset of earlier atoms
@@ -290,7 +539,12 @@ pub fn compile_regex_charset(pattern: &str) -> Option<MapleCharSet128> {
         }
     }
 
-    if paren_depth != 0 || !saw_content || acc.is_empty() || acc == MapleCharSet128::ALL {
+    if paren_depth != 0
+        || !saw_content
+        || acc.is_empty()
+        || acc == MapleCharSet128::ALL
+        || (saw_anchor && saw_top_level_pipe)
+    {
         return None;
     }
 
@@ -313,38 +567,123 @@ fn is_escaped_at(bytes: &[u8], idx: usize) -> bool {
 ///
 /// - For `re.fullmatch` / `String.matches`: `(false, false)` (implicitly full-string).
 /// - For `re.match`: `(false, true)` (implicitly anchored at start; must be anchored at end).
-/// - For `re.search` / `regexp.MatchString` / `RegExp.test` / `=~`: `(true, true)`.
+/// - For `re.search` / `regexp.MatchString` / `RegExp.test` / `preg_match` / `=~`: `(true, true)`.
+///
+/// Security invariants enforced:
+/// - Rejects extended whitespace/comment mode (`/x` and inline `(?x)`).
+/// - Rejects multiline mode (`/m` and inline `(?m)`) whenever `^`/`$` anchors are used; under
+///   multiline mode, ONLY strict whole-string anchors `\A` and `\z` satisfy anchoring.
+/// - Rejects ungrouped top-level alternation (`^admin|guest$`) when anchoring is required.
+/// - Trailing-newline `$` / `\Z` semantics: `\Z` ALWAYS unions `b'\n'` into the resulting
+///   `MapleCharSet128`. When using [`compile_anchored_regex_charset_for_lang`] with a specific
+///   language, Python/Perl `$` and PHP PCRE `$` without `/D` (`PCRE_DOLLAR_ENDONLY`) also union
+///   `b'\n'` (so SQLi/XSS/Path remain cleared while CMDi/Header/Log soundly catch trailing `\n`
+///   unless `/D` or `\z` is used), and Ruby rejects `^`/`$` outright (requiring `\A` and `\z`).
+///   This legacy language-agnostic entrypoint delegates with `lang = ""`.
 pub fn compile_anchored_regex_charset(
     pattern: &str,
     require_start: bool,
     require_end: bool,
 ) -> Option<MapleCharSet128> {
-    let (body, _) = strip_regex_delimiters(pattern);
-    // Strip leading inline flags like `(?i)` when inspecting start anchor.
+    compile_anchored_regex_charset_for_lang(pattern, "", require_start, require_end)
+}
+
+/// Language-aware variant of [`compile_anchored_regex_charset`].
+///
+/// - Enforces Ruby's Onigmo multiline-anchor law: when `lang == "ruby"`, `^` and `$` are ALWAYS
+///   line anchors (matching internal `\n` boundaries and allowing `"safe\n'; DROP TABLE--"`), so
+///   `^`/`$` are rejected and ONLY `\A` and `\z` satisfy start/end anchoring.
+/// - Enforces trailing-newline end-anchor soundness: unions `b'\n'` into the resulting charset
+///   when the end anchor is `\Z`, OR `$` in Python/Perl, OR `$` in PHP PCRE without the `D`
+///   (`PCRE_DOLLAR_ENDONLY`) modifier.
+pub fn compile_anchored_regex_charset_for_lang(
+    pattern: &str,
+    lang: &str,
+    require_start: bool,
+    require_end: bool,
+) -> Option<MapleCharSet128> {
+    let parsed = parse_regex_delimiters(pattern)?;
+    if parsed.extended {
+        return None;
+    }
+
+    let body = parsed.body.as_ref();
+    // Strip leading standalone inline flags like `(?i)` when inspecting start anchor, while
+    // tracking `(?m)` and rejecting `(?x)`.
     let mut start_check = body;
+    let mut leading_ml = parsed.multiline;
     while start_check.starts_with("(?") {
-        if let Some(close) = start_check.find(')') {
-            let inner = &start_check[2..close];
-            if !inner.is_empty()
-                && inner
-                    .bytes()
-                    .all(|b| matches!(b, b'i' | b'm' | b's' | b'u' | b'a' | b'x' | b'-'))
-            {
-                start_check = &start_check[close + 1..];
-                continue;
+        let Some(close) = start_check.find(')') else {
+            break;
+        };
+        let inner = &start_check[2..close];
+        if inner.is_empty() {
+            break;
+        }
+        let mut neg = false;
+        let mut next_ml = leading_ml;
+        let mut pure_flags = true;
+        for &fb in inner.as_bytes() {
+            match fb {
+                b'-' => neg = true,
+                b'm' => next_ml = !neg,
+                b'x' => {
+                    if !neg {
+                        return None;
+                    }
+                }
+                b'i' | b's' | b'u' | b'a' | b'L' | b'D' | b'U' | b'J' => {}
+                _ => {
+                    pure_flags = false;
+                    break;
+                }
             }
         }
-        break;
+        if !pure_flags {
+            break;
+        }
+        leading_ml = next_ml;
+        start_check = &start_check[close + 1..];
     }
-    let has_start = start_check.starts_with('^') || start_check.starts_with("\\A");
+
+    let lang_lower = lang.to_ascii_lowercase();
+    let ruby_always_multiline = lang_lower == "ruby";
+    let strict_az_only = leading_ml || ruby_always_multiline;
+
+    let has_strict_start = start_check.starts_with("\\A");
+    let has_caret_start = start_check.starts_with('^');
+    let has_start = has_strict_start || (!strict_az_only && has_caret_start);
+
     let b = body.as_bytes();
-    let has_end = (!b.is_empty() && b[b.len() - 1] == b'$' && !is_escaped_at(b, b.len() - 1))
-        || (b.len() >= 2 && matches!(b[b.len() - 1], b'z' | b'Z') && is_escaped_at(b, b.len() - 1));
+    let has_strict_end = b.len() >= 2 && b[b.len() - 1] == b'z' && is_escaped_at(b, b.len() - 1);
+    let has_upper_z_end = b.len() >= 2 && b[b.len() - 1] == b'Z' && is_escaped_at(b, b.len() - 1);
+    let has_dollar_end = !b.is_empty() && b[b.len() - 1] == b'$' && !is_escaped_at(b, b.len() - 1);
+    let has_end = has_strict_end || (!strict_az_only && (has_dollar_end || has_upper_z_end));
 
     if (require_start && !has_start) || (require_end && !has_end) {
         return None;
     }
-    compile_regex_charset(pattern)
+
+    // Reject ungrouped top-level alternation (`^admin|guest$`) whenever anchoring is required.
+    if (require_start || require_end) && has_top_level_alternation(b) {
+        return None;
+    }
+
+    let mut cs = compile_regex_charset_parsed(&parsed, ruby_always_multiline)?;
+
+    // Sound trailing-newline modeling: `\Z`, Python/Perl `$`, and PHP PCRE `$` without `/D`
+    // (`PCRE_DOLLAR_ENDONLY`) match immediately before a trailing `\n`. Union `b'\n'` so CMDi
+    // and CRLF Header/Log sinks remain flagged unless `/D` or `\z` is used (while SQLi/XSS/Path
+    // remain unaffected).
+    let allows_trailing_newline = has_upper_z_end
+        || (has_dollar_end
+            && (matches!(lang_lower.as_str(), "python" | "perl")
+                || (matches!(lang_lower.as_str(), "php" | "php_only") && !parsed.dollar_endonly)));
+    if allows_trailing_newline {
+        cs = cs.with_byte(b'\n');
+    }
+
+    Some(cs)
 }
 
 /// Parses a bounded quantifier `{m}`, `{m,}`, `{m,n}` starting at `start` (`bytes[start] == b'{'`).
@@ -471,6 +810,23 @@ fn parse_escaped_byte(bytes: &[u8], pos: usize) -> Option<(Option<u8>, usize)> {
     }
 }
 
+/// Previous single-atom endpoint inside a `[...]` character class (distinguishing ASCII bytes
+/// `< 128` from non-ASCII bytes/scalars `>= 128` so ranges like `[\x20-\xff]` and `[^\x80-\xff]`
+/// are handled soundly).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrevClassAtom {
+    Ascii(u8),
+    NonAscii,
+}
+
+/// Parsed endpoint immediately following `-` inside a `[...]` character class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClassAtom {
+    Ascii(u8),
+    NonAscii,
+    Shorthand,
+}
+
 /// Parses a character class `[...]` or `[^...]` starting at `start` (`bytes[start] == b'['`).
 fn parse_char_class(
     bytes: &[u8],
@@ -490,7 +846,7 @@ fn parse_char_class(
 
     let mut inner = MapleCharSet128::EMPTY;
     let mut first = true;
-    let mut prev_single: Option<u8> = None;
+    let mut prev_single: Option<PrevClassAtom> = None;
 
     while k < bytes.len() {
         let b = bytes[k];
@@ -519,28 +875,51 @@ fn parse_char_class(
             continue;
         }
 
-        // Character range `a-z`
+        // Character range `a-z`, `\x20-\xff`, ` -ÿ`, `\x80-\xff`
         if b == b'-'
-            && let Some(range_start) = prev_single
+            && let Some(range_start_atom) = prev_single
             && k + 1 < bytes.len()
             && bytes[k + 1] != b']'
         {
-            let (end_opt, next_k) = parse_class_atom(bytes, k + 1)?;
-            if let Some(range_end) = end_opt {
-                if range_start <= range_end {
-                    inner = inner.union(MapleCharSet128::from_range(range_start, range_end));
-                } else {
-                    inner = inner.with_byte(b'-').with_byte(range_end);
+            match (range_start_atom, parse_class_atom(bytes, k + 1)?) {
+                (PrevClassAtom::Ascii(range_start), (ClassAtom::Ascii(range_end), next_k)) => {
+                    if range_start <= range_end {
+                        inner = inner.union(MapleCharSet128::from_range(range_start, range_end));
+                    } else {
+                        inner = inner.with_byte(b'-').with_byte(range_end);
+                    }
+                    prev_single = None;
+                    k = next_k;
+                    continue;
                 }
-                prev_single = None;
-                k = next_k;
-                continue;
+                (PrevClassAtom::Ascii(range_start), (ClassAtom::NonAscii, next_k)) => {
+                    // Range spans from ASCII `range_start` up into non-ASCII (>= 128), so EVERY
+                    // ASCII byte in `range_start..=127` is included (e.g. `[\x20-\xff]` includes
+                    // all printable ASCII `0x20..=0x7f`!).
+                    inner = inner.union(MapleCharSet128::from_range(range_start, 127));
+                    prev_single = None;
+                    k = next_k;
+                    continue;
+                }
+                (PrevClassAtom::NonAscii, (ClassAtom::NonAscii, next_k)) => {
+                    // Pure non-ASCII range (e.g. `\x80-\xff`): consumes range without adding `-`
+                    // as a literal (critical for negated classes like `[^\x80-\xff]`).
+                    prev_single = None;
+                    k = next_k;
+                    continue;
+                }
+                (PrevClassAtom::NonAscii, (ClassAtom::Ascii(_), _)) => {
+                    // Inverted/malformed non-ASCII-to-ASCII range -> conservative abort.
+                    return None;
+                }
+                (_, (ClassAtom::Shorthand, _)) => {
+                    // Next atom is a shorthand like `\d`; treat `-` as literal.
+                    inner = inner.with_byte(b'-');
+                    prev_single = None;
+                    k += 1;
+                    continue;
+                }
             }
-            // Next atom was a shorthand like `\d`; treat `-` as literal.
-            inner = inner.with_byte(b'-');
-            prev_single = None;
-            k += 1;
-            continue;
         }
 
         // Escape inside `[...]`
@@ -591,9 +970,9 @@ fn parse_char_class(
                     let (lit, next_k) = parse_escaped_byte(bytes, k)?;
                     if let Some(ch) = lit {
                         inner = inner.with_byte(ch);
-                        prev_single = Some(ch);
+                        prev_single = Some(PrevClassAtom::Ascii(ch));
                     } else {
-                        prev_single = None;
+                        prev_single = Some(PrevClassAtom::NonAscii);
                     }
                     k = next_k;
                 }
@@ -603,18 +982,23 @@ fn parse_char_class(
 
         if b < 128 {
             inner = inner.with_byte(b);
-            prev_single = Some(b);
+            prev_single = Some(PrevClassAtom::Ascii(b));
+            k += 1;
         } else {
-            prev_single = None;
+            // Advance past the entire non-ASCII UTF-8 scalar so multi-byte ranges like `[ -ÿ]`
+            // and `[é-ÿ]` do not split continuation bytes.
+            let rest = std::str::from_utf8(&bytes[k..]).ok()?;
+            let ch = rest.chars().next()?;
+            prev_single = Some(PrevClassAtom::NonAscii);
+            k += ch.len_utf8();
         }
-        k += 1;
     }
 
     // Unclosed `[`
     None
 }
 
-fn parse_class_atom(bytes: &[u8], pos: usize) -> Option<(Option<u8>, usize)> {
+fn parse_class_atom(bytes: &[u8], pos: usize) -> Option<(ClassAtom, usize)> {
     if pos >= bytes.len() {
         return None;
     }
@@ -623,12 +1007,25 @@ fn parse_class_atom(bytes: &[u8], pos: usize) -> Option<(Option<u8>, usize)> {
             return None;
         }
         if matches!(bytes[pos + 1], b'd' | b'D' | b'w' | b'W' | b's' | b'S') {
-            return Some((None, pos));
+            return Some((ClassAtom::Shorthand, pos));
         }
-        return parse_escaped_byte(bytes, pos);
+        if matches!(bytes[pos + 1], b'p' | b'P' | b'u' | b'U') {
+            return None;
+        }
+        let (lit, next_k) = parse_escaped_byte(bytes, pos)?;
+        return match lit {
+            Some(ch) => Some((ClassAtom::Ascii(ch), next_k)),
+            None => Some((ClassAtom::NonAscii, next_k)),
+        };
     }
     let b = bytes[pos];
-    Some(((b < 128).then_some(b), pos + 1))
+    if b < 128 {
+        Some((ClassAtom::Ascii(b), pos + 1))
+    } else {
+        let rest = std::str::from_utf8(&bytes[pos..]).ok()?;
+        let ch = rest.chars().next()?;
+        Some((ClassAtom::NonAscii, pos + ch.len_utf8()))
+    }
 }
 
 fn parse_posix_class(bytes: &[u8], pos: usize) -> Option<(MapleCharSet128, usize)> {
@@ -744,13 +1141,18 @@ pub fn unescape_literal_bytes(s: &str) -> Vec<u8> {
     out
 }
 
-/// Computes the surviving `MapleCharSet128` after removing or rejecting a literal substring `needle`.
+/// Computes the surviving `MapleCharSet128` after removing a single-byte literal `needle`.
 ///
 /// Examples:
 /// - `".replace(\"'\", \"\")"` -> `ALL \ { '\'' }`
 /// - `".replace(\"\\r\", \"\")"` -> `ALL \ { '\r' }`
 /// - `".replace(\"\\n\", \"\")"` -> `ALL \ { '\n' }`
-/// - `"if '../' in x: return"` / `".replace(\"../\", \"\")"` -> `ALL \ { '/', '\\' }`
+///
+/// All multi-byte removals (such as `replace("..", "")`, `replace("../", "")`, and
+/// `replace("\r\n", "")`) intentionally return `None`: single-pass multi-byte removal is
+/// trivially bypassed by nested payloads (`"....//etc/passwd"`, `"foo\r\r\n\nSet-Cookie: a=1"`)
+/// or bare single characters (`"\n"`), and never eliminates the constituent bytes from the
+/// output alphabet.
 pub fn charset_for_removed_substring(needle: &str) -> Option<MapleCharSet128> {
     if needle.is_empty() {
         return None;
@@ -759,24 +1161,45 @@ pub fn charset_for_removed_substring(needle: &str) -> Option<MapleCharSet128> {
     if unesc.len() == 1 && unesc[0] < 128 {
         return Some(MapleCharSet128::ALL.difference(MapleCharSet128::EMPTY.with_byte(unesc[0])));
     }
-    if needle.contains("..") {
-        return Some(MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"/\\")));
-    }
-    if unesc == b"\r\n" {
-        return Some(MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"\r\n")));
-    }
     None
 }
 
 /// Computes the surviving `MapleCharSet128` after stripping every match of a character-class
 /// regex `pattern` (e.g., `re.sub(r"[^a-zA-Z0-9_-]", "", x)` -> `alnum | '_' | '-'`, or
 /// `x.replaceAll("[\\r\\n]", "")` -> `ALL \ { '\r', '\n' }`).
+///
+/// For language-specific single-replacement APIs (such as JS/TS `s.replace(/.../, "")` which
+/// requires the `/g` flag to strip all occurrences), use [`charset_for_regex_strip_for_lang`].
 pub fn charset_for_regex_strip(pattern: &str) -> Option<MapleCharSet128> {
-    let (body, ci) = strip_regex_delimiters(pattern);
-    let trimmed = body.trim_end_matches(['+', '*']);
+    charset_for_regex_strip_for_lang(pattern, "", false)
+}
+
+/// Language-aware variant of [`charset_for_regex_strip`].
+///
+/// When `require_global_slash` is `true` (e.g. JS/TS `.replace(regex, "")` or Ruby `.sub`,
+/// as opposed to `.replaceAll` / `preg_replace` / `re.sub` / `.gsub`), regex literals without
+/// the `/g` flag replace ONLY the first match (bypassed by `<<script>` or `'' OR '1'='1`) and
+/// conservatively return `None`.
+pub fn charset_for_regex_strip_for_lang(
+    pattern: &str,
+    lang: &str,
+    require_global_slash: bool,
+) -> Option<MapleCharSet128> {
+    let parsed = parse_regex_delimiters(pattern)?;
+    if parsed.extended {
+        return None;
+    }
+    let is_js_ts = matches!(
+        lang.to_ascii_lowercase().as_str(),
+        "javascript" | "typescript" | "js" | "ts" | "jsx" | "tsx"
+    );
+    if require_global_slash && (is_js_ts || parsed.delim == Some(b'/')) && !parsed.global {
+        return None;
+    }
+    let trimmed = parsed.body.trim_end_matches(['+', '*']);
     if trimmed.starts_with('[') && trimmed.ends_with(']') {
         let bytes = trimmed.as_bytes();
-        let (removed, next_i) = parse_char_class(bytes, 0, ci)?;
+        let (removed, next_i) = parse_char_class(bytes, 0, parsed.case_insensitive)?;
         if next_i == bytes.len() {
             let remaining = MapleCharSet128::ALL.difference(removed);
             if !remaining.is_empty() && remaining != MapleCharSet128::ALL {
@@ -871,15 +1294,6 @@ pub fn charset_for_builtin_sanitizer(callee_lower: &str) -> Option<MapleCharSet1
             || callee_lower.contains("cursor")))
     {
         return Some(MapleCharSet128::after_sql_escape());
-    }
-
-    // External C/npm DB-driver SQL identifier-quoting primitives (`pg_escape_identifier`,
-    // `quote_ident`, `mysql2` `escapeId`, `pg` `escapeIdentifier`)
-    if matches!(
-        leaf,
-        "pg_escape_identifier" | "quote_ident" | "escapeid" | "escapeidentifier"
-    ) {
-        return Some(MapleCharSet128::alnum().with_byte(b'_'));
     }
 
     // Path / filename sanitizers
@@ -1185,26 +1599,367 @@ mod tests {
     }
 
     #[test]
-    fn sql_identifier_quoting_sanitizers_yield_ident_charset() {
-        let expected = MapleCharSet128::alnum().with_byte(b'_');
+    fn sql_identifier_quoting_sanitizers_do_not_yield_narrow_charset() {
+        // SQL identifier quoting wraps arbitrary strings in quotes (e.g. `"<script>"`, `"$(id)"`);
+        // it does NOT restrict characters to `[A-Za-z0-9_]` and MUST NOT clear XSS or CMDi!
+        // (`catalog.rs` clears ONLY `HAZ_SQLI` for these primitives.)
         for callee in [
             "pg_escape_identifier",
             "pg.quote_ident",
             "mysql.escapeid",
             "pg.escapeidentifier",
         ] {
-            let cs = charset_for_builtin_sanitizer(callee)
-                .unwrap_or_else(|| panic!("expected charset for {callee}"));
-            assert_eq!(cs, expected, "unexpected charset for {callee}");
-            assert_ne!(hazards_cleared_by_charset(cs) & HAZ_SQLI, 0);
-            assert!(!cs.contains_byte(b'\''));
-            assert!(!cs.contains_byte(b';'));
-            assert!(!cs.contains_byte(b' '));
+            assert_eq!(
+                charset_for_builtin_sanitizer(callee),
+                None,
+                "{callee} must NOT return an alnum/_ charset that would falsely clear XSS/CMDi"
+            );
         }
         let base_cs = charset_for_builtin_sanitizer("basename").expect("basename charset");
         assert!(!base_cs.contains_byte(b'/'));
         assert!(!base_cs.contains_byte(b'\\'));
         assert!(!base_cs.contains_byte(0));
         assert!(base_cs.contains_byte(b'.'));
+    }
+
+    #[test]
+    fn php_pcre_arbitrary_delimiters_and_escaped_delimiter_unescaping() {
+        // Safe PHP PCRE `#...#` with escaped `\#` delimiter inside `[...]`:
+        // MUST compile and MUST NOT leak `\` into the allowed charset!
+        let cs_hash = compile_anchored_regex_charset(r"#^[a-z0-9 _.\#%\-]+$#", true, true)
+            .expect("PHP PCRE #...# with escaped \\# must compile");
+        assert!(cs_hash.contains_byte(b'a'));
+        assert!(cs_hash.contains_byte(b'0'));
+        assert!(cs_hash.contains_byte(b' '));
+        assert!(cs_hash.contains_byte(b'_'));
+        assert!(cs_hash.contains_byte(b'.'));
+        assert!(cs_hash.contains_byte(b'#'));
+        assert!(cs_hash.contains_byte(b'%'));
+        assert!(cs_hash.contains_byte(b'-'));
+        assert!(!cs_hash.contains_byte(b'\\'));
+        assert!(!cs_hash.contains_byte(b'\''));
+        assert!(!cs_hash.contains_byte(b';'));
+        assert!(!cs_hash.contains_byte(b'<'));
+        assert!(!cs_hash.contains_byte(b'/'));
+        let cleared = hazards_cleared_by_charset(cs_hash);
+        assert_ne!(cleared & HAZ_SQLI, 0);
+        assert_ne!(cleared & HAZ_XSS, 0);
+        assert_ne!(cleared & HAZ_PATH, 0);
+        assert_ne!(cleared & HAZ_CMDI, 0);
+
+        // All arbitrary PCRE delimiters (`~`, `%`, `@`, `!`) + safe PCRE flags (`i`, `D`, `S`, `U`, `u`, `s`)
+        for (pat, expect_upper) in [
+            (r"~^[a-z0-9_\~-]+$~iD", true),
+            (r"%^[a-z0-9_\%]+$%uS", false),
+            (r"@^[a-z0-9_\@.-]+$@UDs", false),
+            (r"!^[a-z0-9_\!-]+$!i", true),
+            (r"/^[a-z0-9_\/-]+$/i", true),
+        ] {
+            let cs = compile_anchored_regex_charset(pat, true, true)
+                .unwrap_or_else(|| panic!("safe PCRE pattern {pat} must compile"));
+            assert!(cs.contains_byte(b'a'), "{pat} must allow 'a'");
+            assert_eq!(cs.contains_byte(b'A'), expect_upper, "{pat} case folding");
+            assert!(
+                !cs.contains_byte(b'\\'),
+                "{pat} must NOT add backslash from escaped delimiter"
+            );
+            assert!(!cs.contains_byte(b'\''), "{pat} must exclude single quote");
+        }
+
+        // Backslash parity test:
+        // - `#^[a-z]+\#$#`: odd (1) backslash escapes `#`, followed by `$` and closing `#` -> valid!
+        let cs_odd = compile_anchored_regex_charset(r"#^[a-z]+\#$#", true, true)
+            .expect("escaped delimiter before $ must compile");
+        assert!(cs_odd.contains_byte(b'#'));
+        assert!(!cs_odd.contains_byte(b'\\'));
+
+        // - `#^[a-z]+\\#$#`: even (2) backslashes escape `\`, so the first `#` closes the regex
+        //   early leaving invalid trailing `$#` -> MUST return None (not rfind)!
+        assert!(compile_anchored_regex_charset(r"#^[a-z]+\\#$#", true, true).is_none());
+        assert!(compile_regex_charset(r"#^[a-z]+\\#$#").is_none());
+
+        // - `#^[a-z]+\\$#`: even (2) backslashes before `$`, closing `#` -> valid!
+        let cs_even_bs = compile_anchored_regex_charset(r"#^[a-z]+\\$#", true, true)
+            .expect("escaped literal backslash before $ must compile");
+        assert!(cs_even_bs.contains_byte(b'\\'));
+        assert!(cs_even_bs.contains_byte(b'a'));
+
+        // - `#^[a-z]+\\\#$#`: 3 backslashes -> literal `\` + literal `#`, followed by `$` and `#` -> valid!
+        let cs_three = compile_anchored_regex_charset(r"#^[a-z]+\\\#$#", true, true)
+            .expect("escaped backslash + escaped delimiter must compile");
+        assert!(cs_three.contains_byte(b'\\'));
+        assert!(cs_three.contains_byte(b'#'));
+
+        // Deprecated/unknown trailing flags (e.g. PHP `/e`) MUST be rejected.
+        assert!(compile_anchored_regex_charset(r"#^[a-z]+$#e", true, true).is_none());
+        assert!(compile_anchored_regex_charset(r"/^[a-z]+$/e", true, true).is_none());
+
+        // Arbitrary PCRE delimiters in `charset_for_regex_strip` (e.g. `preg_replace('#[^a-z0-9]#', '', $x)`)
+        let stripped = charset_for_regex_strip(r"#[^a-z0-9_\#]+#i")
+            .expect("PCRE #...# char-class strip must compile");
+        assert!(stripped.contains_byte(b'a'));
+        assert!(stripped.contains_byte(b'A'));
+        assert!(stripped.contains_byte(b'#'));
+        assert!(!stripped.contains_byte(b'\\'));
+        assert!(!stripped.contains_byte(b'\''));
+    }
+
+    #[test]
+    fn rejects_multiline_extended_and_top_level_alternation_bypasses() {
+        // 1. Multiline `/m` and inline `(?m)` with `^`/`$` are live newline-injection bypasses!
+        for bypass in [
+            r"/^[a-z]+$/m",
+            r"/^[a-z]+$/im",
+            r"#^[a-z]+$#m",
+            r"~^[a-z0-9_]+$~mi",
+            r"(?m)^[a-z]+$",
+            r"(?im)^[a-z]+$",
+            r"(?i)(?m)^[a-z]+$",
+            r"^[a-z]+(?m)$",
+            r"(?m)\A[a-z]+$",
+            r"(?m)^[a-z]+\z",
+        ] {
+            assert!(
+                compile_anchored_regex_charset(bypass, true, true).is_none(),
+                "multiline bypass {bypass} MUST be rejected"
+            );
+            assert!(
+                compile_regex_charset(bypass).is_none(),
+                "multiline bypass {bypass} MUST also be rejected in compile_regex_charset"
+            );
+        }
+
+        // Multiline `/m` or `(?m)` IS safe ONLY when strictly anchored with `\A` and `\z`!
+        for safe_ml in [
+            r"/\A[a-z0-9_]+\z/m",
+            r"#\A[a-z0-9_]+\z#mi",
+            r"(?m)\A[a-z]+\z",
+        ] {
+            let cs = compile_anchored_regex_charset(safe_ml, true, true)
+                .unwrap_or_else(|| panic!("strict \\A...\\z under /m ({safe_ml}) must compile"));
+            assert!(cs.contains_byte(b'a'));
+            assert!(!cs.contains_byte(b'\n'));
+            assert!(!cs.contains_byte(b'\''));
+        }
+
+        // 2. Extended whitespace/comment mode `/x` and inline `(?x)` MUST be rejected!
+        for ext in [
+            r"/^[a-z]+$/x",
+            r"#^[a-z]+$#x",
+            r"(?x)^[a-z]+$",
+            r"(?ix)^[a-z]+$",
+            r"^(?x:[a-z]+)$",
+        ] {
+            assert!(
+                compile_anchored_regex_charset(ext, true, true).is_none(),
+                "extended mode {ext} MUST be rejected"
+            );
+            assert!(
+                compile_regex_charset(ext).is_none(),
+                "extended mode {ext} MUST be rejected in compile_regex_charset"
+            );
+        }
+        assert!(charset_for_regex_strip(r"/[^a-z]/x").is_none());
+
+        // 3. Top-level ungrouped alternation (`^admin|guest$` matches `"admin' OR 1=1--"`) MUST fail!
+        for alt_bypass in [
+            r"^admin|guest$",
+            r"/^admin|guest$/i",
+            r"#^[a-z]+|[0-9]+$#",
+            r"(?i)^admin|guest$",
+            r"^(a|b)|c$",
+        ] {
+            assert!(
+                compile_anchored_regex_charset(alt_bypass, true, true).is_none(),
+                "top-level alternation bypass {alt_bypass} MUST be rejected"
+            );
+            assert!(
+                compile_regex_charset(alt_bypass).is_none(),
+                "anchored top-level alternation {alt_bypass} MUST be rejected in compile_regex_charset"
+            );
+        }
+        // Also rejected when only end-anchored (`re.match(r"admin|guest$", x)` matches `"admin' OR 1=1"`!)
+        assert!(compile_anchored_regex_charset(r"admin|guest$", false, true).is_none());
+
+        // Properly grouped alternation, escaped `\|`, and `|` inside `[...]` / `[[:alnum:]|]` MUST compile!
+        for safe_alt in [
+            r"^(admin|guest)$",
+            r"^(?:admin|guest)$",
+            r"#^(admin|guest)$#i",
+            r"^admin\|guest$",
+            r"^[a-z|]+$",
+            r"^[[:alnum:]|]+$",
+            r"^[^]|a]+$",
+        ] {
+            assert!(
+                compile_anchored_regex_charset(safe_alt, true, true).is_some(),
+                "grouped/escaped/class alternation {safe_alt} must compile"
+            );
+        }
+        // Implicit full-string match (`re.fullmatch("admin|guest", x)`) IS fully anchored
+        assert!(compile_anchored_regex_charset(r"admin|guest", false, false).is_some());
+
+        // 4. Ruby Onigmo law: `^` and `$` are ALWAYS multiline in Ruby; only `\A` and `\z` anchor!
+        assert!(
+            compile_anchored_regex_charset_for_lang(r"/^[a-z]+$/", "ruby", true, true).is_none()
+        );
+        assert!(compile_anchored_regex_charset_for_lang(r"^[a-z]+$", "ruby", true, true).is_none());
+        assert!(
+            compile_anchored_regex_charset_for_lang(r"/\A[a-z]+\Z/", "ruby", true, true).is_none()
+        );
+        let ruby_safe =
+            compile_anchored_regex_charset_for_lang(r"/\A[a-z0-9_]+\z/i", "ruby", true, true)
+                .expect("Ruby \\A...\\z must compile");
+        assert!(ruby_safe.contains_byte(b'A'));
+        assert!(!ruby_safe.contains_byte(b'\n'));
+    }
+
+    #[test]
+    fn single_pass_multi_byte_removals_return_none() {
+        // Single-pass `replace("..", "")` / `replace("../", "")` is bypassed by `"....//etc/passwd"`
+        // and NEVER removes `/` or `\`. MUST return None!
+        assert!(charset_for_removed_substring("..").is_none());
+        assert!(charset_for_removed_substring("../").is_none());
+        assert!(charset_for_removed_substring("..\\").is_none());
+
+        // Single-pass `replace("\r\n", "")` is bypassed by `"foo\r\r\n\nSet-Cookie: admin=1"`
+        // and by bare `"\n"`. MUST return None!
+        assert!(charset_for_removed_substring("\\r\\n").is_none());
+        assert!(charset_for_removed_substring("\r\n").is_none());
+
+        // Single-character removals remain exact and sound.
+        let no_slash = charset_for_removed_substring("/").expect("single '/' removal");
+        assert!(!no_slash.contains_byte(b'/'));
+        assert!(no_slash.contains_byte(b'\\'));
+        let no_quote = charset_for_removed_substring("'").expect("single quote removal");
+        assert!(!no_quote.contains_byte(b'\''));
+        let no_cr = charset_for_removed_substring("\\r").expect("single '\\r' removal");
+        assert!(!no_cr.contains_byte(b'\r'));
+        let no_lf = charset_for_removed_substring("\\n").expect("single '\\n' removal");
+        assert!(!no_lf.contains_byte(b'\n'));
+    }
+
+    #[test]
+    fn non_ascii_char_class_upper_range_endpoint_does_not_drop_ascii_range() {
+        // PoC 2: `^[\x20-\xff]+$` MUST include all printable ASCII `0x20..=0x7f` (quotes, `<`,
+        // `>`, `;`, `|`, `/`, `\`, `$`, etc.) and clear ZERO injection hazards!
+        let cs = compile_anchored_regex_charset(r"^[\x20-\xff]+$", true, true)
+            .expect(r"^[\x20-\xff]+$ should produce printable ASCII charset");
+        for &ch in b" '\"<>;|&`$()/\\" {
+            assert!(
+                cs.contains_byte(ch),
+                r"^[\x20-\xff]+$ MUST include ASCII metacharacter {:?}",
+                ch as char
+            );
+        }
+        let cleared = hazards_cleared_by_charset(cs);
+        assert_eq!(cleared & HAZ_SQLI, 0);
+        assert_eq!(cleared & HAZ_XSS, 0);
+        assert_eq!(cleared & HAZ_CMDI, 0);
+        assert_eq!(cleared & HAZ_PATH, 0);
+        assert_eq!(cleared & HAZ_CODEI, 0);
+        assert_eq!(cleared & HAZ_SSRF, 0);
+
+        // Full byte range `^[\x00-\xff]+$` equals `ALL` -> conservatively returns None.
+        assert!(compile_anchored_regex_charset(r"^[\x00-\xff]+$", true, true).is_none());
+
+        // UTF-8 literal non-ASCII upper range endpoint `^[ -ÿ]+$` also covers `0x20..=0x7f`.
+        let cs_utf8 = compile_anchored_regex_charset("^[ -\u{00ff}]+$", true, true)
+            .expect("UTF-8 range [ -ÿ] must include all printable ASCII");
+        assert!(cs_utf8.contains_byte(b'\''));
+        assert!(cs_utf8.contains_byte(b'<'));
+        assert!(cs_utf8.contains_byte(b';'));
+        assert!(cs_utf8.contains_byte(b'/'));
+
+        // Negated pure non-ASCII range `^[^\x80-\xff]+$` allows ALL ASCII (including `-`) -> None.
+        assert!(compile_anchored_regex_charset(r"^[^\x80-\xff]+$", true, true).is_none());
+
+        // Unsupported `\u` escape inside range endpoint conservatively aborts -> None.
+        assert!(compile_anchored_regex_charset(r"^[a-\u00ff]+$", true, true).is_none());
+    }
+
+    #[test]
+    fn trailing_newline_modeled_for_upper_z_python_dollar_and_php_without_d() {
+        // `\Z` ALWAYS unions `b'\n'`: clears SQLi/XSS/Path, does NOT clear CMDi or Header/Log!
+        let cs_z = compile_anchored_regex_charset(r"/\A[a-z0-9]+\Z/i", true, true)
+            .expect("\\A...\\Z must compile");
+        assert!(cs_z.contains_byte(b'\n'));
+        let cleared_z = hazards_cleared_by_charset(cs_z);
+        assert_ne!(cleared_z & HAZ_SQLI, 0);
+        assert_ne!(cleared_z & HAZ_XSS, 0);
+        assert_ne!(cleared_z & HAZ_PATH, 0);
+        assert_eq!(cleared_z & HAZ_CMDI, 0);
+        assert_eq!(cleared_z & HAZ_HEADER, 0);
+        assert_eq!(cleared_z & HAZ_LOGI, 0);
+
+        // Python `$` matches before trailing `\n` -> unions `b'\n'`!
+        let cs_py = compile_anchored_regex_charset_for_lang(r"^[a-z0-9]+$", "python", true, true)
+            .expect("Python ^[a-z0-9]+$ must compile");
+        assert!(cs_py.contains_byte(b'\n'));
+        let cleared_py = hazards_cleared_by_charset(cs_py);
+        assert_ne!(cleared_py & HAZ_SQLI, 0);
+        assert_ne!(cleared_py & HAZ_XSS, 0);
+        assert_ne!(cleared_py & HAZ_PATH, 0);
+        assert_eq!(cleared_py & HAZ_CMDI, 0);
+        assert_eq!(cleared_py & HAZ_HEADER, 0);
+
+        // PHP PCRE `$` WITHOUT `/D` matches before trailing `\n` -> unions `b'\n'`!
+        let cs_php_no_d =
+            compile_anchored_regex_charset_for_lang(r"#^[a-z0-9]+$#", "php", true, true)
+                .expect("PHP #^[a-z0-9]+$# must compile");
+        assert!(cs_php_no_d.contains_byte(b'\n'));
+        let cleared_php_no_d = hazards_cleared_by_charset(cs_php_no_d);
+        assert_ne!(cleared_php_no_d & HAZ_SQLI, 0);
+        assert_ne!(cleared_php_no_d & HAZ_XSS, 0);
+        assert_ne!(cleared_php_no_d & HAZ_PATH, 0);
+        assert_eq!(cleared_php_no_d & HAZ_CMDI, 0);
+        assert_eq!(cleared_php_no_d & HAZ_HEADER, 0);
+
+        // PHP PCRE `$` WITH `/D` (`PCRE_DOLLAR_ENDONLY`) does NOT allow trailing `\n`!
+        let cs_php_d =
+            compile_anchored_regex_charset_for_lang(r"#^[a-z0-9]+$#D", "php", true, true)
+                .expect("PHP #^[a-z0-9]+$#D must compile");
+        assert!(!cs_php_d.contains_byte(b'\n'));
+        let cleared_php_d = hazards_cleared_by_charset(cs_php_d);
+        assert_ne!(cleared_php_d & HAZ_CMDI, 0);
+        assert_ne!(cleared_php_d & HAZ_HEADER, 0);
+
+        // Strict `\z` in PHP / Python never allows trailing `\n`!
+        let cs_php_z =
+            compile_anchored_regex_charset_for_lang(r"#\A[a-z0-9]+\z#", "php", true, true)
+                .expect("PHP \\A...\\z must compile");
+        assert!(!cs_php_z.contains_byte(b'\n'));
+        assert_ne!(hazards_cleared_by_charset(cs_php_z) & HAZ_CMDI, 0);
+        assert_ne!(hazards_cleared_by_charset(cs_php_z) & HAZ_HEADER, 0);
+
+        // JS `$` does NOT match trailing `\n`!
+        let cs_js =
+            compile_anchored_regex_charset_for_lang(r"/^[a-z0-9]+$/", "javascript", true, true)
+                .expect("JS /^[a-z0-9]+$/ must compile");
+        assert!(!cs_js.contains_byte(b'\n'));
+        assert_ne!(hazards_cleared_by_charset(cs_js) & HAZ_CMDI, 0);
+    }
+
+    #[test]
+    fn regex_strip_requires_global_flag_for_single_replace_apis() {
+        // PoC 5: JS/TS `s.replace(/[^a-z0-9]/, "")` WITHOUT `/g` only strips the FIRST match
+        // (bypassed by `<<script>` and `'' OR '1'='1`) -> MUST return None!
+        assert!(charset_for_regex_strip_for_lang(r"/[^a-z0-9]/", "javascript", true).is_none());
+        assert!(charset_for_regex_strip_for_lang(r"/[^a-z0-9]/i", "typescript", true).is_none());
+        assert!(charset_for_regex_strip_for_lang(r"[^a-z0-9]", "javascript", true).is_none());
+
+        // JS/TS WITH `/g` strips all matches -> MUST compile!
+        let cs_js_g = charset_for_regex_strip_for_lang(r"/[^a-z0-9]/g", "javascript", true)
+            .expect("JS /[^a-z0-9]/g must compile");
+        assert!(cs_js_g.contains_byte(b'a'));
+        assert!(!cs_js_g.contains_byte(b'<'));
+        assert!(!cs_js_g.contains_byte(b'\''));
+
+        // Global-by-default APIs (`replaceAll`, `preg_replace`, `re.sub`, `gsub`) pass
+        // `require_global_slash = false` and remain accepted!
+        assert!(charset_for_regex_strip_for_lang(r"/[^a-z0-9]/g", "javascript", false).is_some());
+        assert!(charset_for_regex_strip_for_lang(r"#[^a-z0-9]#", "php", false).is_some());
+        assert!(charset_for_regex_strip_for_lang(r"[^a-z0-9]", "python", false).is_some());
+        assert!(charset_for_regex_strip_for_lang(r"/[^a-z0-9]/", "ruby", false).is_some());
     }
 }

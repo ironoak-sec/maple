@@ -1200,6 +1200,193 @@ fn is_terminal_std_stream_receiver(receiver_raw: &str) -> bool {
         || recv_norm.ends_with("::stderr")
 }
 
+fn is_mnet_sink_class(cls: usize) -> bool {
+    matches!(
+        cls,
+        MNET_CLS_SINK_SQLI
+            | MNET_CLS_SINK_CMDI
+            | MNET_CLS_SINK_XSS
+            | MNET_CLS_SINK_PATH
+            | MNET_CLS_SINK_SSRF
+            | MNET_CLS_SINK_DESER
+            | MNET_CLS_SINK_XXE
+            | MNET_CLS_SINK_LDAPI
+            | MNET_CLS_SINK_XPATHI
+            | MNET_CLS_SINK_CODEI
+            | MNET_CLS_SINK_REDIRECT
+            | MNET_CLS_SINK_HEADER_LOG
+    )
+}
+
+fn effective_receiver_raw<'a>(ctx: &'a CallFeatureInput<'a>) -> &'a str {
+    let raw = ctx.receiver_raw.trim();
+    if !raw.is_empty() {
+        return raw;
+    }
+    let callee = ctx.callee_name.trim();
+    if let Some(pos) = callee.rfind(['.', ':', '>']) {
+        let prefix = callee[..pos].trim_end_matches([':', '-']).trim();
+        if !prefix.is_empty() {
+            return prefix;
+        }
+    }
+    ""
+}
+
+fn strip_type_wrappers(ty: &str) -> &str {
+    let base = ty
+        .split(['<', '['])
+        .next()
+        .unwrap_or(ty)
+        .trim()
+        .trim_matches(|c: char| matches!(c, '*' | '&' | '?'));
+    base.rsplit(['.', ':', '/']).next().unwrap_or(base).trim()
+}
+
+fn is_known_container_type(receiver_type: &str) -> bool {
+    let leaf = strip_type_wrappers(receiver_type).to_ascii_lowercase();
+    if leaf.is_empty() {
+        return false;
+    }
+    if matches!(
+        leaf.as_str(),
+        "map"
+            | "weakmap"
+            | "set"
+            | "weakset"
+            | "dict"
+            | "hashmap"
+            | "btreemap"
+            | "treemap"
+            | "hashtable"
+            | "dictionary"
+            | "cache"
+            | "lrucache"
+            | "list"
+            | "arraylist"
+            | "linkedlist"
+            | "array"
+            | "vec"
+            | "vector"
+            | "table"
+            | "headers"
+            | "params"
+            | "urlsearchparams"
+            | "ordereddict"
+            | "defaultdict"
+            | "unordered_map"
+            | "unordered_set"
+            | "concurrenthashmap"
+            | "linkedhashmap"
+            | "hashset"
+            | "treeset"
+            | "btreeset"
+    ) {
+        return true;
+    }
+    split_ident(strip_type_wrappers(receiver_type))
+        .last()
+        .is_some_and(|tok| {
+            matches!(
+                tok.as_str(),
+                "map"
+                    | "set"
+                    | "dict"
+                    | "dictionary"
+                    | "cache"
+                    | "list"
+                    | "array"
+                    | "vec"
+                    | "table"
+                    | "headers"
+                    | "params"
+            )
+        })
+}
+
+fn has_container_receiver_stem(receiver_raw: &str) -> bool {
+    let tail = receiver_raw
+        .trim()
+        .rsplit(['.', ':', '>'])
+        .next()
+        .unwrap_or(receiver_raw)
+        .trim()
+        .trim_end_matches("()");
+    if tail.is_empty() {
+        return false;
+    }
+    split_ident(tail).last().is_some_and(|tok| {
+        matches!(
+            tok.as_str(),
+            "map"
+                | "maps"
+                | "dict"
+                | "dicts"
+                | "cache"
+                | "caches"
+                | "set"
+                | "sets"
+                | "list"
+                | "lists"
+                | "table"
+                | "tables"
+                | "store"
+                | "stores"
+                | "config"
+                | "configs"
+                | "headers"
+                | "params"
+                | "registry"
+                | "index"
+                | "tree"
+                | "queue"
+                | "stack"
+        )
+    })
+}
+
+fn is_regex_pattern_type(receiver_type: &str) -> bool {
+    let raw_lower = receiver_type
+        .split(['<', '['])
+        .next()
+        .unwrap_or(receiver_type)
+        .trim()
+        .trim_matches(|c: char| matches!(c, '*' | '&' | '?'))
+        .to_ascii_lowercase();
+    if raw_lower.is_empty() {
+        return false;
+    }
+    if matches!(
+        raw_lower.as_str(),
+        "re.pattern" | "pattern" | "regex" | "regexp"
+    ) {
+        return true;
+    }
+    let leaf = raw_lower
+        .rsplit(['.', ':', '/'])
+        .next()
+        .unwrap_or(&raw_lower);
+    matches!(leaf, "pattern" | "regex" | "regexp")
+}
+
+fn has_ldap_receiver_stem(receiver_raw: &str, receiver_type: &str) -> bool {
+    const STEMS: &[&str] = &[
+        "ldap",
+        "dircontext",
+        "dir_context",
+        "directory",
+        "active_directory",
+        "activedirectory",
+        "ad_conn",
+        "adconn",
+    ];
+    let r_raw = receiver_raw.to_ascii_lowercase();
+    let r_type = receiver_type.to_ascii_lowercase();
+    STEMS
+        .iter()
+        .any(|s| r_raw.contains(s) || r_type.contains(s))
+}
+
 fn is_suppressed_mnet_sink(ctx: &CallFeatureInput<'_>, cls: usize) -> bool {
     let leaf = ctx
         .callee_name
@@ -1207,52 +1394,102 @@ fn is_suppressed_mnet_sink(ctx: &CallFeatureInput<'_>, cls: usize) -> bool {
         .next()
         .unwrap_or(ctx.callee_name)
         .to_ascii_lowercase();
+    let recv = effective_receiver_raw(ctx);
 
-    // Generic collection/container accessor guard for speculative SSRF:
-    // bare `.get`/`.set`/`.put`/`.delete`/etc. without a URL argument and without
-    // a network/HTTP client receiver stem are in-memory map/DOM lookups, not SSRF.
-    if cls == MNET_CLS_SINK_SSRF
-        && matches!(
+    // Complete C Free-Function Law: C has no external OO methods or namespaces; struct
+    // function-pointer callbacks (`bevf->process_in`, `mt->unlink`, `ops->open`,
+    // `mod->system`, etc.) are never POSIX/libc/external injection sinks.
+    // Strictly scoped to C (`ctx.lang == "c"`), preserving C++ (`"cpp"`).
+    if ctx.lang == "c" && !recv.is_empty() && is_mnet_sink_class(cls) {
+        return true;
+    }
+
+    // Container Accessor SSRF Law:
+    // - Non-HTTP-verb accessors (`.set`, `.has`, `.add`, `.push`, `.pop`, `.find`, `.lookup`)
+    //   never issue outbound HTTP requests even when storing/looking up a URL value.
+    // - HTTP-verb accessors (`.get`, `.put`, `.delete`) suppress SSRF when there is no URL arg
+    //   and no network receiver stem, OR when the receiver is a known container type or pure
+    //   container noun (e.g. `Map.get(href)`, `cache.get(url)`), while preserving unseen HTTP
+    //   clients such as `c.Get("https://" + host)`.
+    if cls == MNET_CLS_SINK_SSRF {
+        let has_network_type = has_network_receiver_stem("", ctx.receiver_type);
+        let is_container = is_known_container_type(ctx.receiver_type)
+            || (!has_network_type && has_container_receiver_stem(recv));
+        let is_network = has_network_receiver_stem(recv, ctx.receiver_type);
+
+        if matches!(
             leaf.as_str(),
-            "get" | "set" | "put" | "delete" | "has" | "add" | "push" | "pop" | "find" | "lookup"
-        )
-        && !ctx.has_url_arg
-        && !has_network_receiver_stem(ctx.receiver_raw, ctx.receiver_type)
+            "set" | "has" | "add" | "push" | "pop" | "find" | "lookup"
+        ) && (is_container || !is_network)
+        {
+            return true;
+        }
+
+        if matches!(leaf.as_str(), "get" | "put" | "delete")
+            && (is_container || (!ctx.has_url_arg && !is_network))
+        {
+            return true;
+        }
+    }
+
+    // Terminal stdout/stderr stream & Go `fmt.Print*` Non-XSS Invariant:
+    // Writing to stdout/stderr is never HTML browser XSS.
+    // Explicitly preserves Go `fmt.Fprintf`/`fmt.Fprint`/`fmt.Fprintln` (which write to an
+    // arbitrary `io.Writer` such as `http.ResponseWriter`), and for C `fprintf` suppresses
+    // ONLY `MNET_CLS_SINK_XSS` (never CWE-134 format string or other sink classes).
+    if cls == MNET_CLS_SINK_XSS {
+        let recv_norm = recv.to_ascii_lowercase();
+        let recv_norm = recv_norm.trim_end_matches("()");
+
+        if is_terminal_std_stream_receiver(recv)
+            && matches!(
+                leaf.as_str(),
+                "write" | "writeln" | "write_all" | "print" | "println" | "printf" | "format"
+            )
+        {
+            return true;
+        }
+
+        // Go `fmt.Print`, `fmt.Printf`, `fmt.Println` write strictly to `os.Stdout`.
+        if recv_norm == "fmt" && matches!(leaf.as_str(), "print" | "printf" | "println") {
+            return true;
+        }
+
+        // Bare stdout builtins (`print`, `println`, `puts`) when receiver is empty (excluding PHP
+        // where bare `print` writes to the HTTP response) or `fmt`/`io`/`console`/`stdout`/`stderr`.
+        if matches!(leaf.as_str(), "print" | "println" | "puts")
+            && ((recv_norm.is_empty() && !matches!(ctx.lang, "php" | "php_only"))
+                || matches!(recv_norm, "fmt" | "io" | "console" | "stdout" | "stderr")
+                || is_terminal_std_stream_receiver(recv))
+        {
+            return true;
+        }
+
+        // C `printf` / `fprintf` write to terminal/FILE* streams, never browser HTML DOM XSS.
+        if ctx.lang == "c" && matches!(leaf.as_str(), "printf" | "fprintf") {
+            return true;
+        }
+    }
+
+    // Domain-compatible receiver guard for speculative LDAPI:
+    // Regex/Pattern receivers (`re.Pattern`, `Pattern`, `Regex`, `Regexp`) and 0/1-arg
+    // boolean-condition `.search`/`.match` calls without an LDAP receiver stem are pattern
+    // matching, not LDAP queries (multi-arg `conn.search(base_dn, filter)` is preserved).
+    if cls == MNET_CLS_SINK_LDAPI
+        && (is_regex_pattern_type(ctx.receiver_type)
+            || (ctx.is_in_condition
+                && ctx.arg_count <= 1
+                && matches!(leaf.as_str(), "search" | "match")
+                && !has_ldap_receiver_stem(recv, ctx.receiver_type)))
     {
         return true;
     }
 
-    // C POSIX Free-Function Law: C struct function-pointer callbacks (`mt->unlink`,
-    // `conf.rename`, `ops->open`, `mod->system`, etc.) are never POSIX libc free functions.
-    if ctx.lang == "c"
-        && !ctx.receiver_raw.trim().is_empty()
-        && (cls == MNET_CLS_SINK_PATH
-            || (matches!(cls, MNET_CLS_SINK_CMDI | MNET_CLS_SINK_CODEI)
-                && matches!(
-                    leaf.as_str(),
-                    "system"
-                        | "popen"
-                        | "execl"
-                        | "execlp"
-                        | "execle"
-                        | "execv"
-                        | "execvp"
-                        | "execve"
-                        | "dlopen"
-                        | "dlsym"
-                        | "eval"
-                        | "exec"
-                )))
-    {
-        return true;
-    }
-
-    // Terminal stdout/stderr stream separation: writing to stdout/stderr is not HTML XSS.
-    if cls == MNET_CLS_SINK_XSS
-        && is_terminal_std_stream_receiver(ctx.receiver_raw)
+    // Pure in-memory buffer/slice mutations never perform filesystem path I/O.
+    if cls == MNET_CLS_SINK_PATH
         && matches!(
             leaf.as_str(),
-            "write" | "writeln" | "write_all" | "print" | "println" | "printf" | "format"
+            "extend_from_slice" | "copy_from_slice" | "push_str" | "append_bytes"
         )
     {
         return true;
@@ -1369,5 +1606,430 @@ pub fn infer_config_secret_with_model(
         MNET_CFG_HARDCODED_SECRET => Some(InferredConfigRole::HardcodedSecret),
         MNET_CFG_PLACEHOLDER_REF => Some(InferredConfigRole::PlaceholderRef),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c_free_function_law_suppresses_all_struct_fnptr_sinks_but_preserves_cpp() {
+        let c_cb = CallFeatureInput {
+            callee_name: "process_in",
+            receiver_raw: "bevf",
+            arg_count: 2,
+            lang: "c",
+            ..Default::default()
+        };
+        let all_sink_classes = [
+            MNET_CLS_SINK_SQLI,
+            MNET_CLS_SINK_CMDI,
+            MNET_CLS_SINK_XSS,
+            MNET_CLS_SINK_PATH,
+            MNET_CLS_SINK_SSRF,
+            MNET_CLS_SINK_DESER,
+            MNET_CLS_SINK_XXE,
+            MNET_CLS_SINK_LDAPI,
+            MNET_CLS_SINK_XPATHI,
+            MNET_CLS_SINK_CODEI,
+            MNET_CLS_SINK_REDIRECT,
+            MNET_CLS_SINK_HEADER_LOG,
+        ];
+        for cls in all_sink_classes {
+            assert!(
+                is_suppressed_mnet_sink(&c_cb, cls),
+                "C struct callback bevf->process_in must suppress speculative sink class {cls}"
+            );
+        }
+        // Protective / non-sink roles are NOT suppressed on C structs.
+        assert!(!is_suppressed_mnet_sink(&c_cb, MNET_CLS_SAN_HTML));
+        assert!(!is_suppressed_mnet_sink(&c_cb, MNET_CLS_SOURCE_HTTP));
+
+        // C free functions (empty receiver) MUST NOT be suppressed!
+        let c_free = CallFeatureInput {
+            callee_name: "exec_raw_sql",
+            receiver_raw: "",
+            arg_count: 1,
+            lang: "c",
+            has_sql_tpl: true,
+            ..Default::default()
+        };
+        assert!(!is_suppressed_mnet_sink(&c_free, MNET_CLS_SINK_SQLI));
+        assert!(!is_suppressed_mnet_sink(&c_free, MNET_CLS_SINK_CMDI));
+
+        // C++ OO methods MUST strictly be preserved (NOT suppressed by the C Free-Function Law)!
+        let cpp_method = CallFeatureInput {
+            callee_name: "exec_raw_sql",
+            receiver_raw: "db_conn",
+            receiver_type: "SqlConnection",
+            arg_count: 1,
+            lang: "cpp",
+            has_sql_tpl: true,
+            ..Default::default()
+        };
+        for cls in all_sink_classes {
+            assert!(
+                !is_suppressed_mnet_sink(&cpp_method, cls),
+                "C++ OO method must NOT be suppressed by C Free-Function Law (cls={cls})"
+            );
+        }
+    }
+
+    #[test]
+    fn container_accessor_ssrf_law_kills_containers_and_preserves_unseen_http_clients() {
+        // 1. Non-HTTP-verb accessors (.set, .has, .add, .push, .pop, .find, .lookup) are
+        //    suppressed EVEN when `has_url_arg == true`!
+        for method in ["set", "has", "add", "push", "pop", "find", "lookup"] {
+            let ctx = CallFeatureInput {
+                callee_name: method,
+                receiver_raw: "visited",
+                arg_count: 1,
+                lang: "javascript",
+                has_url_arg: true,
+                ..Default::default()
+            };
+            assert!(
+                is_suppressed_mnet_sink(&ctx, MNET_CLS_SINK_SSRF),
+                "non-HTTP-verb container accessor visited.{method}(url) must suppress SSRF"
+            );
+        }
+
+        // 2. HTTP-verb accessors (.get, .put, .delete) on known container types OR pure
+        //    container nouns MUST suppress SSRF even when `has_url_arg == true` (`Map.get(href)`).
+        for (recv, rtype, method) in [
+            ("Map", "", "get"),
+            ("routes", "Map", "get"),
+            ("seen", "WeakMap", "get"),
+            ("entries", "HashMap<String, String>", "put"),
+            ("url_cache", "", "get"),
+            ("urlMap", "", "delete"),
+            ("req_headers", "Headers", "get"),
+            ("queryParams", "URLSearchParams", "get"),
+            ("config_store", "", "get"),
+        ] {
+            let ctx = CallFeatureInput {
+                callee_name: method,
+                receiver_raw: recv,
+                receiver_type: rtype,
+                arg_count: 1,
+                lang: "typescript",
+                has_url_arg: true,
+                ..Default::default()
+            };
+            assert!(
+                is_suppressed_mnet_sink(&ctx, MNET_CLS_SINK_SSRF),
+                "container accessor {recv}:{rtype}.{method}(href) must suppress SSRF"
+            );
+        }
+
+        // 3. ADVERSARIAL RECALL CHECK: unseen HTTP client `c.Get("https://" + host)` and
+        //    explicit network types whose variable name ends in a container noun
+        //    (`http_cache: HttpClient`) MUST NOT be suppressed!
+        for (recv, rtype, method, lang) in [
+            ("c", "", "Get", "go"),
+            ("c", "", "get", "python"),
+            ("c", "", "put", "python"),
+            ("c", "", "delete", "javascript"),
+            ("httpClient", "HttpClient", "get", "java"),
+            ("http_cache", "HttpClient", "get", "go"),
+            ("url_store", "RestClient", "get", "python"),
+            ("mapClient", "CustomClient", "get", "go"),
+        ] {
+            let ctx = CallFeatureInput {
+                callee_name: method,
+                receiver_raw: recv,
+                receiver_type: rtype,
+                arg_count: 1,
+                lang,
+                has_url_arg: true,
+                ..Default::default()
+            };
+            assert!(
+                !is_suppressed_mnet_sink(&ctx, MNET_CLS_SINK_SSRF),
+                "unseen HTTP client {recv}.{method}(url) MUST NOT be suppressed for SSRF"
+            );
+        }
+    }
+
+    #[test]
+    fn go_stdout_print_non_xss_invariant_preserves_fprintf() {
+        // Go `fmt.Print`, `fmt.Printf`, `fmt.Println` write strictly to stdout -> suppress XSS
+        for callee in ["Print", "Printf", "Println"] {
+            let ctx = CallFeatureInput {
+                callee_name: callee,
+                receiver_raw: "fmt",
+                arg_count: 1,
+                lang: "go",
+                has_html_tpl: true,
+                ..Default::default()
+            };
+            assert!(
+                is_suppressed_mnet_sink(&ctx, MNET_CLS_SINK_XSS),
+                "Go fmt.{callee} must suppress speculative XSS"
+            );
+        }
+
+        // Bare stdout builtins with empty / console / io / stdout / stderr receiver -> suppress XSS
+        for (recv, callee, lang) in [
+            ("", "print", "python"),
+            ("", "println", "kotlin"),
+            ("", "puts", "ruby"),
+            ("console", "print", "javascript"),
+            ("io", "println", "go"),
+            ("os.Stdout", "Write", "go"),
+            ("sys.stderr", "write", "python"),
+        ] {
+            let ctx = CallFeatureInput {
+                callee_name: callee,
+                receiver_raw: recv,
+                arg_count: 1,
+                lang,
+                has_html_tpl: true,
+                ..Default::default()
+            };
+            assert!(
+                is_suppressed_mnet_sink(&ctx, MNET_CLS_SINK_XSS),
+                "stdout builtin {recv}.{callee} ({lang}) must suppress speculative XSS"
+            );
+        }
+
+        // ADVERSARIAL CHALLENGER REQUIREMENT:
+        // Go `fmt.Fprintf(w, ...)` writes to an arbitrary `io.Writer` (e.g. `http.ResponseWriter`)!
+        // MUST NOT suppress `MNET_CLS_SINK_XSS`!
+        for callee in ["Fprintf", "Fprint", "Fprintln"] {
+            let ctx = CallFeatureInput {
+                callee_name: callee,
+                receiver_raw: "fmt",
+                arg_count: 2,
+                lang: "go",
+                has_html_tpl: true,
+                ..Default::default()
+            };
+            assert!(
+                !is_suppressed_mnet_sink(&ctx, MNET_CLS_SINK_XSS),
+                "Go fmt.{callee}(w, ...) writes to io.Writer and MUST NOT suppress XSS"
+            );
+        }
+
+        // PHP bare `print` writes to the HTTP response body -> MUST NOT suppress XSS
+        let php_print = CallFeatureInput {
+            callee_name: "print",
+            receiver_raw: "",
+            arg_count: 1,
+            lang: "php",
+            has_html_tpl: true,
+            ..Default::default()
+        };
+        assert!(!is_suppressed_mnet_sink(&php_print, MNET_CLS_SINK_XSS));
+
+        // C `fprintf`: suppress ONLY `MNET_CLS_SINK_XSS`, NEVER format-string/code/other classes!
+        let c_fprintf = CallFeatureInput {
+            callee_name: "fprintf",
+            receiver_raw: "",
+            arg_count: 2,
+            lang: "c",
+            ..Default::default()
+        };
+        assert!(is_suppressed_mnet_sink(&c_fprintf, MNET_CLS_SINK_XSS));
+        assert!(!is_suppressed_mnet_sink(&c_fprintf, MNET_CLS_SINK_CODEI));
+        assert!(!is_suppressed_mnet_sink(&c_fprintf, MNET_CLS_SINK_CMDI));
+    }
+
+    #[test]
+    fn domain_compatible_receiver_guards_for_ldapi_and_path() {
+        // 1. Regex/Pattern receiver types suppress speculative LDAPI
+        for (recv, rtype, callee, lang) in [
+            ("pat", "re.Pattern", "search", "python"),
+            ("re_obj", "Pattern", "match", "java"),
+            ("rx", "regex::Regex", "search", "rust"),
+            ("re", "regexp.Regexp", "match", "go"),
+        ] {
+            let ctx = CallFeatureInput {
+                callee_name: callee,
+                receiver_raw: recv,
+                receiver_type: rtype,
+                arg_count: 1,
+                lang,
+                ..Default::default()
+            };
+            assert!(
+                is_suppressed_mnet_sink(&ctx, MNET_CLS_SINK_LDAPI),
+                "regex receiver {recv}:{rtype}.{callee} must suppress speculative LDAPI"
+            );
+        }
+
+        // 2. Boolean-condition `.search`/`.match` without LDAP stem suppresses speculative LDAPI
+        let cond_search = CallFeatureInput {
+            callee_name: "search",
+            receiver_raw: "matcher",
+            arg_count: 1,
+            lang: "python",
+            is_in_condition: true,
+            ..Default::default()
+        };
+        assert!(is_suppressed_mnet_sink(&cond_search, MNET_CLS_SINK_LDAPI));
+
+        // ADVERSARIAL RECALL CHECK: actual LDAP search (with LDAP stem OR outside condition
+        // on non-regex receiver) MUST NOT be suppressed!
+        let ldap_cond = CallFeatureInput {
+            callee_name: "search",
+            receiver_raw: "ldap_conn",
+            receiver_type: "LDAPConnection",
+            arg_count: 2,
+            lang: "python",
+            is_in_condition: true,
+            ..Default::default()
+        };
+        assert!(!is_suppressed_mnet_sink(&ldap_cond, MNET_CLS_SINK_LDAPI));
+
+        let ldap_non_cond = CallFeatureInput {
+            callee_name: "search",
+            receiver_raw: "conn",
+            arg_count: 2,
+            lang: "python",
+            is_in_condition: false,
+            ..Default::default()
+        };
+        assert!(!is_suppressed_mnet_sink(
+            &ldap_non_cond,
+            MNET_CLS_SINK_LDAPI
+        ));
+
+        // PoC 6b: Python `ldap3` `if conn.search(base_dn, f"(uid={user})"):` (>= 2 args in
+        // condition without an "ldap" stem in `conn`) MUST NOT be suppressed!
+        let ldap3_cond_multi_arg = CallFeatureInput {
+            callee_name: "search",
+            receiver_raw: "conn",
+            arg_count: 2,
+            lang: "python",
+            is_in_condition: true,
+            ..Default::default()
+        };
+        assert!(!is_suppressed_mnet_sink(
+            &ldap3_cond_multi_arg,
+            MNET_CLS_SINK_LDAPI
+        ));
+
+        // 3. Pure memory-buffer slice methods suppress speculative PATH (never real FS methods)
+        for method in [
+            "extend_from_slice",
+            "copy_from_slice",
+            "push_str",
+            "append_bytes",
+        ] {
+            let ctx = CallFeatureInput {
+                callee_name: method,
+                receiver_raw: "buf",
+                arg_count: 1,
+                lang: "rust",
+                ..Default::default()
+            };
+            assert!(
+                is_suppressed_mnet_sink(&ctx, MNET_CLS_SINK_PATH),
+                "memory buffer method {method} must suppress speculative PATH"
+            );
+        }
+        let real_fs = CallFeatureInput {
+            callee_name: "read_local_file",
+            receiver_raw: "corp_fs",
+            receiver_type: "CorpFileSystem",
+            arg_count: 1,
+            lang: "python",
+            ..Default::default()
+        };
+        assert!(!is_suppressed_mnet_sink(&real_fs, MNET_CLS_SINK_PATH));
+    }
+
+    #[test]
+    fn infer_unseen_api_e2e_respects_domain_invariants() {
+        // C struct callback: never inferred as an external sink
+        assert_eq!(
+            infer_unseen_api(&CallFeatureInput {
+                callee_name: "process_in",
+                receiver_raw: "bevf",
+                arg_count: 2,
+                lang: "c",
+                ..Default::default()
+            }),
+            None
+        );
+        // C struct `ops->open` / `mod->exec_raw_sql`: suppressed across all sink classes
+        assert_eq!(
+            infer_unseen_api(&CallFeatureInput {
+                callee_name: "exec_raw_sql",
+                receiver_raw: "ops",
+                arg_count: 1,
+                lang: "c",
+                has_sql_tpl: true,
+                ..Default::default()
+            }),
+            None
+        );
+        // Container `Map.get(href)` with URL arg: never inferred as SSRF
+        assert_eq!(
+            infer_unseen_api(&CallFeatureInput {
+                callee_name: "get",
+                receiver_raw: "Map",
+                receiver_type: "Map",
+                arg_count: 1,
+                lang: "javascript",
+                has_url_arg: true,
+                ..Default::default()
+            }),
+            None
+        );
+        // Go `fmt.Println(html)`: never inferred as XSS
+        assert_eq!(
+            infer_unseen_api(&CallFeatureInput {
+                callee_name: "Println",
+                receiver_raw: "fmt",
+                arg_count: 1,
+                lang: "go",
+                has_html_tpl: true,
+                ..Default::default()
+            }),
+            None
+        );
+        // `re.Pattern.search(x)`: never inferred as LDAPI
+        assert_eq!(
+            infer_unseen_api(&CallFeatureInput {
+                callee_name: "search",
+                receiver_raw: "pat",
+                receiver_type: "re.Pattern",
+                arg_count: 1,
+                lang: "python",
+                ..Default::default()
+            }),
+            None
+        );
+        // Memory buffer slice `extend_from_slice`: never inferred as PATH
+        assert_eq!(
+            infer_unseen_api(&CallFeatureInput {
+                callee_name: "extend_from_slice",
+                receiver_raw: "buf",
+                arg_count: 1,
+                lang: "rust",
+                ..Default::default()
+            }),
+            None
+        );
+        // Positive recall preserved: unseen HTTP client `ext_http.fetch_remote_url` still fires SSRF
+        assert_eq!(
+            infer_unseen_api(&CallFeatureInput {
+                callee_name: "fetch_remote_url",
+                receiver_raw: "ext_http",
+                receiver_type: "OutboundHttpClient",
+                arg_count: 1,
+                lang: "python",
+                has_url_arg: true,
+                ..Default::default()
+            }),
+            Some(InferredApiRole::Sink {
+                rule_id: 5,
+                hazard_mask: HAZ_SSRF,
+                secondary_lang: None,
+            })
+        );
     }
 }
