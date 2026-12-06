@@ -2270,7 +2270,7 @@ fn is_param_only_pass_through_wrapper(
     //    (`Const + Hole`) is a driver/renderer/logger primitive wrapper rather than a vulnerability.
     //    Whole-payload sinks (`Deser`, `XXE`, `SSRF`, `CmdI`, `CodeI`, `Path`) are NEVER blanket-
     //    suppressed for constructors — they must pass Section 2's structural self-delegate check!
-    if matches!(hit.rule_id, 1 | 3 | 12 | 14) {
+    if matches!(hit.rule_id, 1 | 3 | 12 | 13) {
         let constructs_shape = if is_call_hit {
             matches!(hit.rule_id, 1 | 3)
                 && func

@@ -1170,8 +1170,16 @@ pub fn classify_source_expr(language: &str, expr_text: &str) -> Option<u64> {
         if t == "params"
             || t.starts_with("params[")
             || matches_member_prefix(&lower, "request.params")
+            || matches_member_prefix(&lower, "request.query_parameters")
+            || matches_member_prefix(&lower, "request.request_parameters")
+            || matches_member_prefix(&lower, "request.path_parameters")
         {
             return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
+        }
+        if matches_member_prefix(&lower, "request.body")
+            || matches_member_prefix(&lower, "request.raw_post")
+        {
+            return Some(BIT_HTTP_BODY | ALL_INJECTION_HAZ);
         }
         if t == "cookies"
             || t.starts_with("cookies[")
@@ -1185,10 +1193,15 @@ pub fn classify_source_expr(language: &str, expr_text: &str) -> Option<u64> {
             || matches_member_prefix(&lower, "request.referrer")
             || matches_member_prefix(&lower, "request.user_agent")
             || matches_member_prefix(&lower, "request.content_type")
+            || matches_member_prefix(&lower, "request.host")
+            || matches_member_prefix(&lower, "request.raw_host_with_port")
+            || matches_member_prefix(&lower, "request.origin")
+            || matches_member_prefix(&lower, "request.fullpath")
+            || matches_member_prefix(&lower, "request.original_url")
         {
             return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
         }
-        if t == "ARGV" || t.starts_with("ARGV[") {
+        if t == "ARGV" || t.starts_with("ARGV[") || t == "STDIN" || t == "ARGF" {
             return Some(BIT_CLI_ARG | ALL_INJECTION_HAZ);
         }
         if t == "ENV" || t.starts_with("ENV[") {
@@ -1538,7 +1551,7 @@ pub fn classify_source_call_with_args(
     }
 
     // Environment variable lookups with static key classification
-    if is_env_lookup_call(&raw_lower, method) {
+    if is_env_lookup_call(&raw_lower, method) || (language == "ruby" && raw_lower == "env.fetch") {
         if let Some(Some(var_name)) = arg_const_strs.first() {
             return classify_env_var_taint(var_name);
         }
@@ -1609,12 +1622,21 @@ pub fn classify_source_call_with_type(
         return Some(BIT_IPC_NET | ALL_INJECTION_HAZ);
     }
 
-    // Ruby Rails strong parameters: `params.require(...).permit(...)`
-    if language == "ruby"
-        && matches!(method, "require" | "permit" | "fetch")
-        && (recv_lower == "params" || recv_lower.starts_with("params."))
-    {
-        return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
+    // Ruby Rails strong parameters & stdlib I/O sources
+    if language == "ruby" {
+        if matches!(method, "require" | "permit" | "fetch" | "dig")
+            && (recv_lower == "params" || recv_lower.starts_with("params."))
+        {
+            return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
+        }
+        if matches!(method, "read" | "gets" | "readline" | "readlines")
+            && matches!(recv_lower.as_str(), "stdin" | "$stdin" | "argf")
+        {
+            return Some(BIT_CLI_ARG | ALL_INJECTION_HAZ);
+        }
+        if matches!(method, "read" | "gets") && recv_lower == "request.body" {
+            return Some(BIT_HTTP_BODY | ALL_INJECTION_HAZ);
+        }
     }
 
     // Rust Axum `HeaderMap::get` / `get_all` and `Multipart::next_field`
@@ -1977,6 +1999,21 @@ pub fn classify_sanitizer(
         return Some(HAZ_SQLI | HAZ_XPATHI);
     }
 
+    // Ruby `CGI.escape` & `Rack::Utils.escape` / `Rack::Utils.set_cookie_header` perform
+    // RFC 3986 / RFC 6265 percent-encoding (eliminating `\r`, `\n`, `;`, `<`, `>`, `'`, `"`).
+    if language == "ruby"
+        && matches!(
+            raw_lower.as_str(),
+            "cgi.escape"
+                | "uri.encode_www_form_component"
+                | "erb::util.url_encode"
+                | "rack::utils.escape"
+                | "rack::utils.set_cookie_header"
+        )
+    {
+        return Some(HAZ_REDIRECT | HAZ_HEADER | HAZ_LOGI | HAZ_XSS);
+    }
+
     // 2. XSS / HTML contextual encoders -> HAZ_XSS
     if matches!(
         raw_lower.as_str(),
@@ -2097,7 +2134,7 @@ pub fn classify_sanitizer(
         return Some(HAZ_XPATHI);
     }
 
-    // 7. URL encoding -> clears SSRF/Redirect/Header injection
+    // 7. URL encoding -> clears Redirect/Header/Log/XSS injection
     if matches!(
         raw_lower.as_str(),
         "encodeuricomponent"
@@ -2108,11 +2145,18 @@ pub fn classify_sanitizer(
             | "urlencoder.encode"
             | "url.queryescape"
             | "url.pathescape"
+            | "uri.encode_www_form_component"
+            | "erb::util.url_encode"
     ) || matches!(
         method_lower.as_str(),
-        "encodeuricomponent" | "queryescape" | "pathescape" | "encodeforurl"
+        "encodeuricomponent"
+            | "queryescape"
+            | "pathescape"
+            | "encodeforurl"
+            | "encode_www_form_component"
+            | "url_encode"
     ) {
-        return Some(HAZ_REDIRECT | HAZ_HEADER | HAZ_XSS);
+        return Some(HAZ_REDIRECT | HAZ_HEADER | HAZ_LOGI | HAZ_XSS);
     }
 
     None
@@ -2188,6 +2232,9 @@ pub fn is_desanitizing_decoder(callee_lower: &str, method_lower: &str) -> bool {
             | "standard_b64decode"
             | "decodebase64"
             | "base64_decode"
+            | "decode64"
+            | "strict_decode64"
+            | "urlsafe_decode64"
             | "decodebuffer"
             | "atob"
             | "unquote"
@@ -2196,6 +2243,7 @@ pub fn is_desanitizing_decoder(callee_lower: &str, method_lower: &str) -> bool {
             | "rawurldecode"
             | "decodeuricomponent"
             | "decodeuri"
+            | "decode_www_form_component"
             | "queryunescape"
             | "pathunescape"
             | "unescapehtml"
@@ -2205,6 +2253,7 @@ pub fn is_desanitizing_decoder(callee_lower: &str, method_lower: &str) -> bool {
             | "htmlunescape"
             | "html_entity_decode"
             | "htmlspecialchars_decode"
+            | "pack"
     ) {
         return true;
     }
@@ -2266,6 +2315,7 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
             | "urllib.request.request"
             | "base64.b64decode"
             | "base64.b64encode"
+            | "uri.create"
             | "io.readall"
             | "ioutil.readall"
             | "json.newdecoder"
@@ -2296,9 +2346,32 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
             | "base64_encode"
             | "decodebase64"
             | "encodebase64"
+            | "encode64"
+            | "strict_encode64"
+            | "urlsafe_encode64"
             | "encodetostring"
             | "atob"
             | "btoa"
+            | "unicode_normalize"
+            | "force_encoding"
+            | "chomp"
+            | "chop"
+            | "downcase"
+            | "upcase"
+            | "capitalize"
+            | "swapcase"
+            | "tr"
+            | "tr_s"
+            | "sub"
+            | "squeeze"
+            | "scrub"
+            | "pack"
+            | "unpack"
+            | "unpack1"
+            | "values_at"
+            | "dig"
+            | "compact"
+            | "flatten"
             | "readall"
             | "charat"
             | "substring"
@@ -3779,6 +3852,280 @@ fn is_safe_ruby_nokogiri_options(expr: &str) -> bool {
 /// Validates a Ruby `Nokogiri::XML(doc) { |c| c.nonet.nodtdload }` configuration block:
 /// strips `#` comments and verifies every statement in the block is a chained call of closed-set
 /// safe `ParseOptions` setters on the block parameter `c`, including `nonet` or `nodtdload`.
+/// Strictly validates a single, non-interpolated Ruby quoted string literal (`"..."` or `'...'`),
+/// walking interior bytes with escape handling so `"<p>" + x + "</p>"` and `"<p>#{x}</p>"` are REJECTED.
+fn extract_exact_ruby_string_literal(raw: &str) -> Option<&str> {
+    let t = raw.trim();
+    let b = t.as_bytes();
+    if b.len() < 2 {
+        return None;
+    }
+    let q = b[0];
+    if (q != b'"' && q != b'\'') || b[b.len() - 1] != q {
+        return None;
+    }
+    let mut i = 1;
+    while i + 1 < b.len() {
+        if b[i] == b'\\' {
+            i += 2;
+            if i > b.len() - 1 {
+                return None;
+            }
+            continue;
+        }
+        if b[i] == q {
+            return None;
+        }
+        if q == b'"' && b[i] == b'#' && b[i + 1] == b'{' {
+            return None;
+        }
+        i += 1;
+    }
+    Some(&t[1..t.len() - 1])
+}
+
+/// Returns true iff `expr_lower` invokes a Rails HTML-escaping bypass (`raw(...)`, `raw x`,
+/// `.html_safe`, `SafeBuffer`).
+fn has_rails_raw_bypass(expr_lower: &str) -> bool {
+    let b = expr_lower.as_bytes();
+    if expr_lower.starts_with("raw") && (b.len() == 3 || b[3].is_ascii_whitespace() || b[3] == b'(')
+    {
+        return true;
+    }
+    if expr_lower.contains(".html_safe") || expr_lower.contains("safebuffer") {
+        return true;
+    }
+    // Word-bounded `raw(` anywhere in the expression (e.g. `"prefix" + raw(data)`)
+    let mut search = expr_lower;
+    let mut base_off = 0usize;
+    while let Some(pos) = search.find("raw(") {
+        let abs = base_off + pos;
+        let prev_is_ident =
+            abs > 0 && b[abs - 1].is_ascii_alphanumeric() || (abs > 0 && b[abs - 1] == b'_');
+        if !prev_is_ident {
+            return true;
+        }
+        base_off = abs + 4;
+        search = &expr_lower[base_off..];
+    }
+    false
+}
+
+/// Token-level ERB + HTML context safety inspector for constant Ruby ERB templates.
+///
+/// - Walks ALL `<% ... %>` tags (rejecting unclosed tags and ALL non-output Ruby code blocks
+///   such as `<% _erbout << data %>` or `<%- concat(data) %>`; skips only `<%# ... %>` comments).
+/// - Handles both `<%=` and trim `<%-=` output tags and rejects `<%==` / `<%-==` raw output tags.
+/// - Tracks HTML context across literal segments: rejects any output tag inside `<script>` /
+///   `<style>`, tag names (`<<%= x %>>`), unquoted attribute values (`<div class=<%= x %>>`),
+///   or dangerous URL/event/style attributes (`href`, `src`, `action`, `formaction`, `data`,
+///   `xlink:href`, `srcdoc`, `style`, `on*`).
+/// - When `require_explicit_escape == false` (Rails `render inline:`): rejects `raw`/`html_safe`/
+///   `SafeBuffer` bypasses inside output tags.
+/// - When `require_explicit_escape == true` (Sinatra/Ruby `erb`): requires every output tag's
+///   entire expression to be strictly wrapped in a single balanced-paren HTML escape call.
+fn is_ruby_erb_template_safe(tpl: &str, require_explicit_escape: bool) -> bool {
+    let mut in_script_or_style: Option<&'static str> = None;
+    let mut in_tag = false;
+    let mut in_tag_name = false;
+    let mut in_attr_val = false;
+    let mut attr_space_seen = false;
+    let mut quote: u8 = 0;
+    let mut cur_tag = String::new();
+    let mut cur_attr = String::new();
+
+    let advance_html = |chunk: &str,
+                        in_script_or_style: &mut Option<&'static str>,
+                        in_tag: &mut bool,
+                        in_tag_name: &mut bool,
+                        in_attr_val: &mut bool,
+                        attr_space_seen: &mut bool,
+                        quote: &mut u8,
+                        cur_tag: &mut String,
+                        cur_attr: &mut String| {
+        let bytes = chunk.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if let Some(close_name) = *in_script_or_style {
+                if bytes[i] == b'<'
+                    && i + 2 + close_name.len() <= bytes.len()
+                    && bytes[i + 1] == b'/'
+                    && bytes[i + 2..i + 2 + close_name.len()]
+                        .eq_ignore_ascii_case(close_name.as_bytes())
+                {
+                    let mut j = i + 2 + close_name.len();
+                    if j == bytes.len() || bytes[j].is_ascii_whitespace() || bytes[j] == b'>' {
+                        while j < bytes.len() && bytes[j] != b'>' {
+                            j += 1;
+                        }
+                        *in_script_or_style = None;
+                        i = (j + 1).min(bytes.len());
+                        continue;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            let b = bytes[i];
+            if *in_tag {
+                if *quote != 0 {
+                    if b == *quote {
+                        *quote = 0;
+                        *in_attr_val = false;
+                        *attr_space_seen = false;
+                        cur_attr.clear();
+                    }
+                } else if b == b'>' {
+                    *in_tag = false;
+                    *in_tag_name = false;
+                    *in_attr_val = false;
+                    *attr_space_seen = false;
+                    cur_attr.clear();
+                    if cur_tag == "script" {
+                        *in_script_or_style = Some("script");
+                    } else if cur_tag == "style" {
+                        *in_script_or_style = Some("style");
+                    }
+                    cur_tag.clear();
+                } else if *in_tag_name {
+                    if b.is_ascii_whitespace() || b == b'/' {
+                        *in_tag_name = false;
+                    } else {
+                        cur_tag.push((b as char).to_ascii_lowercase());
+                    }
+                } else if *in_attr_val {
+                    if b == b'"' || b == b'\'' {
+                        *quote = b;
+                    } else if b.is_ascii_whitespace() {
+                        *in_attr_val = false;
+                        *attr_space_seen = false;
+                        cur_attr.clear();
+                    }
+                } else if b == b'=' {
+                    *in_attr_val = true;
+                    *attr_space_seen = false;
+                } else if b.is_ascii_whitespace() || b == b'/' {
+                    *attr_space_seen = true;
+                } else {
+                    if *attr_space_seen {
+                        cur_attr.clear();
+                        *attr_space_seen = false;
+                    }
+                    cur_attr.push((b as char).to_ascii_lowercase());
+                }
+            } else if b == b'<' {
+                *in_tag = true;
+                *in_tag_name = true;
+                *in_attr_val = false;
+                *attr_space_seen = false;
+                *quote = 0;
+                cur_tag.clear();
+                cur_attr.clear();
+            }
+            i += 1;
+        }
+    };
+
+    let mut rest = tpl;
+    while let Some(pos) = rest.find("<%") {
+        advance_html(
+            &rest[..pos],
+            &mut in_script_or_style,
+            &mut in_tag,
+            &mut in_tag_name,
+            &mut in_attr_val,
+            &mut attr_space_seen,
+            &mut quote,
+            &mut cur_tag,
+            &mut cur_attr,
+        );
+        let after_open = &rest[pos + 2..];
+        let Some(end_pos) = after_open.find("%>") else {
+            // Unclosed ERB tag
+            return false;
+        };
+        let raw_tag_body = &after_open[..end_pos];
+        rest = &after_open[end_pos + 2..];
+
+        // 1. ERB comment `<%# ... %>`: safe, produces no output
+        if raw_tag_body.starts_with('#') {
+            continue;
+        }
+
+        // 2. Output tags (`<%=` or `<%-=`); reject raw `<%==` / `<%-==` AND all non-output
+        //    Ruby code execution blocks (`<% _erbout << data %>`, `<%- ... %>`)!
+        let after_eq = if let Some(s) = raw_tag_body.strip_prefix("-=") {
+            s
+        } else if let Some(s) = raw_tag_body.strip_prefix('=') {
+            s
+        } else {
+            return false;
+        };
+        if after_eq.starts_with('=') {
+            // `<%==` / `<%-==` raw unescaped output!
+            return false;
+        }
+
+        // 3. HTML context check: HTML entity escaping NEVER protects `<script>`, `<style>`,
+        //    tag names, unquoted attributes, or dangerous URL/event/style attributes!
+        if in_script_or_style.is_some() {
+            return false;
+        }
+        if in_tag {
+            if in_tag_name || quote == 0 {
+                return false;
+            }
+            let is_dangerous_attr = cur_attr.starts_with("on")
+                || matches!(
+                    cur_attr.as_str(),
+                    "href"
+                        | "src"
+                        | "action"
+                        | "formaction"
+                        | "data"
+                        | "xlink:href"
+                        | "srcdoc"
+                        | "style"
+                        | "poster"
+                        | "background"
+                        | "codebase"
+                        | "cite"
+                );
+            if is_dangerous_attr {
+                return false;
+            }
+        }
+
+        // 4. Inspect ERB output expression (strip optional trailing `-` trim marker)
+        let expr = after_eq.strip_suffix('-').unwrap_or(after_eq).trim();
+        let expr_lower = expr.to_ascii_lowercase();
+        if require_explicit_escape {
+            let esc_prefix_len = [
+                "rack::utils.escape_html(",
+                "cgi.escapehtml(",
+                "erb::util.html_escape(",
+                "erb::util.h(",
+                "html_escape(",
+                "escape_html(",
+                "h(",
+            ]
+            .iter()
+            .find(|p| expr_lower.starts_with(*p))
+            .map(|p| p.len());
+            let Some(plen) = esc_prefix_len else {
+                return false;
+            };
+            let open_paren_idx = plen - 1;
+            if matching_close_delim(expr, open_paren_idx) != Some(expr.len() - 1) {
+                return false;
+            }
+        } else if has_rails_raw_bypass(&expr_lower) {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn is_safe_ruby_nokogiri_block(block_text: &str) -> bool {
     let Some(no_comments) = strip_ruby_hash_comments(block_text) else {
         return false;
@@ -3975,6 +4322,40 @@ pub fn is_safe_non_sink_call(
         )
         && !arg_texts.is_empty()
         && arg_texts.iter().all(|a| a.trim_start().starts_with('&'))
+    {
+        return true;
+    }
+    // Ruby Rails auto-escaped `render`: `render json: ...`, `render plain: ...`, or
+    // `render inline: "<const>"` proven safe by token-level ERB + HTML context inspection,
+    // and Ruby `erb "<const>"` whose every output tag is strictly HTML-escaped in safe HTML context.
+    if lang == "ruby" && method == "render" && !arg_texts.is_empty() {
+        let has_unsafe = arg_texts.iter().any(|a| {
+            let trimmed = a.trim_start();
+            let al = trimmed.to_ascii_lowercase();
+            al.starts_with("html:")
+                || (al.starts_with("inline:") && {
+                    let rhs = trimmed[7..].trim();
+                    match extract_exact_ruby_string_literal(rhs) {
+                        Some(tpl) => !is_ruby_erb_template_safe(tpl, false),
+                        None => true,
+                    }
+                })
+        });
+        let has_safe_mode = arg_texts.iter().any(|a| {
+            let al = a.trim_start().to_ascii_lowercase();
+            al.starts_with("json:") || al.starts_with("plain:") || al.starts_with("inline:")
+        });
+        if has_safe_mode && !has_unsafe {
+            return true;
+        }
+    }
+    if lang == "ruby"
+        && method == "erb"
+        && !callee_lower.contains('.')
+        && !callee_lower.contains("::")
+        && let Some(a0) = arg_texts.first()
+        && let Some(tpl) = extract_exact_ruby_string_literal(a0)
+        && is_ruby_erb_template_safe(tpl, true)
     {
         return true;
     }
@@ -4777,6 +5158,13 @@ pub fn classify_sink_with_types(
                 | "raw_sql"
                 | "sql_query"
                 | "find_by_sql"
+                | "exec_query"
+                | "select_all"
+                | "select_value"
+                | "select_values"
+                | "select_one"
+                | "select_rows"
+                | "with_sql"
                 | "mysqli_query"
                 | "pg_query"
                 | "sqlite3_exec"
@@ -4804,6 +5192,12 @@ pub fn classify_sink_with_types(
             || is_php_laravel_db
             || is_csharp_sql_cmd_exec
             || is_csharp_sql_cmd_ctor
+            || (language == "ruby"
+                && method == "fetch"
+                && (recv_or_type("db")
+                    || recv_or_type("sequel")
+                    || recv_or_type("conn")
+                    || recv_or_type("database")))
             || (matches!(
                 method,
                 "execute" | "query" | "Query" | "Exec" | "raw" | "Raw" | "update"
@@ -4957,6 +5351,55 @@ pub fn classify_sink_with_types(
         || (matches!(method, "Command" | "CommandContext") && recv_lower.contains("exec"))
         || (language == "bash" && matches!(method, "eval" | "sh" | "bash"))
     {
+        // Ruby `Open3.*` / `system` / `exec` / `spawn` Direct `execve` Multi-Arg Law:
+        // Per Ruby stdlib `Process.spawn`, calling with 2+ positional non-keyword string args
+        // (`Open3.capture2e("echo", data)`, `system("ls", dir)`) invokes `execve` directly WITHOUT
+        // `/bin/sh`, provided arg 0 is a static literal non-shell executable! Single-arg strings,
+        // single positional arg + keyword opts (`chdir:`), dynamic arg 0, and shell binaries STILL FIRE!
+        if language == "ruby"
+            && matches!(
+                raw_lower.as_str(),
+                "open3.capture2"
+                    | "open3.capture2e"
+                    | "open3.capture3"
+                    | "open3.popen2"
+                    | "open3.popen2e"
+                    | "open3.popen3"
+                    | "kernel.system"
+                    | "kernel.exec"
+                    | "kernel.spawn"
+                    | "system"
+                    | "exec"
+                    | "spawn"
+            )
+        {
+            let is_ruby_kw_or_hash = |s: &str| {
+                let t = s.trim();
+                if t.starts_with('{') {
+                    return true;
+                }
+                if let Some((lhs, _)) = t.split_once(':') {
+                    let lt = lhs.trim();
+                    if !lt.is_empty() && lt.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        return true;
+                    }
+                }
+                t.contains("=>")
+            };
+            let pos_indices: Vec<usize> = arg_texts
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| !is_ruby_kw_or_hash(a))
+                .map(|(idx, _)| idx)
+                .collect();
+            if pos_indices.len() >= 2
+                && let Some(bin) = extract_quoted_arg(arg_const_strs, arg_texts, pos_indices[0])
+                && !is_shell_binary(bin)
+            {
+                return None;
+            }
+        }
         // For `subprocess.run(["ls", x])` without `shell=True`, argv list with literal binary is safe.
         if raw_lower.starts_with("subprocess.")
             && arg_texts
@@ -5093,6 +5536,30 @@ pub fn classify_sink_with_types(
         && arg_texts
             .iter()
             .any(|a| a.to_ascii_lowercase().contains("text/html"));
+    let is_ruby_render_html = language == "ruby"
+        && method == "render"
+        && arg_texts.iter().enumerate().any(|(idx, a)| {
+            let al = a.trim_start().to_ascii_lowercase();
+            if al.starts_with("html:") {
+                return true;
+            }
+            if al.starts_with("inline:") {
+                match arg_const_strs.get(idx).and_then(|o| o.as_deref()) {
+                    Some(tpl) => !is_ruby_erb_template_safe(tpl, false),
+                    None => true,
+                }
+            } else {
+                false
+            }
+        });
+    let is_ruby_sinatra_erb = language == "ruby"
+        && method == "erb"
+        && recv_lower.is_empty()
+        && !arg_texts.is_empty()
+        && !arg_const_strs
+            .first()
+            .and_then(|o| o.as_deref())
+            .is_some_and(|tpl| is_ruby_erb_template_safe(tpl, true));
     let is_go_fprintf_http = raw_lower == "fmt.fprintf"
         && !arg_texts.first().is_some_and(|a0| {
             let l = a0.trim().to_ascii_lowercase();
@@ -5162,6 +5629,8 @@ pub fn classify_sink_with_types(
             || is_go_fprintf_http
             || is_go_ctx_string_xss
             || is_ruby_send_data_html
+            || is_ruby_render_html
+            || is_ruby_sinatra_erb
             || is_rust_response_streaming
             || matches!(
                 method,
@@ -5362,10 +5831,17 @@ pub fn classify_sink_with_types(
             | "ofstream"
             | "fstream"
             | "file.read"
+            | "file.write"
             | "file.open"
             | "file.exists"
             | "file.delete"
+            | "file.unlink"
             | "file.create"
+            | "fileutils.rm"
+            | "fileutils.rm_rf"
+            | "fileutils.rm_r"
+            | "fileutils.cp"
+            | "fileutils.mv"
             | "file.readalltext"
             | "file.writealltext"
             | "file.readallbytes"
@@ -5554,6 +6030,28 @@ pub fn classify_sink_with_types(
             | "net::http.get_response"
             | "net::http.post_form"
             | "uri.open"
+            | "openuri.open_uri"
+            | "tcpsocket.new"
+            | "udpsocket.new"
+            | "socket.tcp"
+            | "httparty.get"
+            | "httparty.post"
+            | "httparty.put"
+            | "httparty.delete"
+            | "httparty.patch"
+            | "httparty.head"
+            | "faraday.get"
+            | "faraday.post"
+            | "faraday.put"
+            | "faraday.delete"
+            | "faraday.patch"
+            | "faraday.head"
+            | "restclient.get"
+            | "restclient.post"
+            | "restclient.put"
+            | "restclient.delete"
+            | "restclient.patch"
+            | "restclient.head"
             | "curl_setopt"
     ) || is_js_fetch
         || is_explicit_url_fetch
@@ -5640,6 +6138,7 @@ pub fn classify_sink_with_types(
             | "marshal.loads"
             | "shelve.open"
             | "marshal.load"
+            | "marshal.restore"
             | "binaryformatter.deserialize"
             | "soapformatter.deserialize"
             | "netdatacontractserializer.deserialize"
@@ -5691,6 +6190,7 @@ pub fn classify_sink_with_types(
                 | "nokogiri::xml"
                 | "nokogiri::xml.parse"
                 | "nokogiri::xml::document.parse"
+                | "nokogiri::xml::reader"
         ) || matches!(method, "loadXML" | "LoadXml")))
         || is_libxml_noent
         || is_c_libxml2_unsafe
@@ -5730,9 +6230,26 @@ pub fn classify_sink_with_types(
                 || recv_or_type("ctx")))
         || (matches!(
             method,
-            "compare" | "Compare" | "modify" | "Modify" | "replace_attribute" | "construct"
+            "compare"
+                | "Compare"
+                | "modify"
+                | "Modify"
+                | "replace_attribute"
+                | "bind_as"
+                | "add"
+                | "delete"
+                | "construct"
         ) && (recv_or_type("ldap") || recv_or_type("dircontext")))
     {
+        // Ruby `Net::LDAP#bind_as(base:, filter:, password:)`: `password:` is the bind credential,
+        // NOT an LDAP filter or DN; bind the sink to the `filter:` argument when present!
+        if method == "bind_as"
+            && let Some(filter_idx) = arg_texts
+                .iter()
+                .position(|a| a.trim_start().starts_with("filter:"))
+        {
+            return Some(sink_spec(8, Some(filter_idx)));
+        }
         return Some(sink_spec(8, None));
     }
 
@@ -5769,7 +6286,8 @@ pub fn classify_sink_with_types(
     ) || matches!(
         raw_lower.as_str(),
         "lxml.etree.xpath" | "domxpath::query" | "domxpath::evaluate"
-    ) || (language == "python" && matches!(method, "XPath" | "xpath"))
+    ) || (matches!(language, "python" | "ruby")
+        && matches!(method, "XPath" | "xpath" | "at_xpath"))
         || (matches!(
             method,
             "evaluate" | "Evaluate" | "compile" | "Compile" | "query" | "Select"
@@ -5852,7 +6370,10 @@ pub fn classify_sink_with_types(
     ) || raw_lower.ends_with("::redirect::to")
         || (language == "swift"
             && method == "open"
-            && (recv_or_type("uiapplication") || recv_lower.contains("uiapplication")))
+            && (recv_or_type("uiapplication")
+                || recv_lower.contains("uiapplication")
+                || recv_or_type("nsworkspace")
+                || recv_lower.contains("nsworkspace")))
     {
         let primary = if raw_lower == "http.redirect" {
             Some(2)
@@ -6323,6 +6844,17 @@ pub fn check_direct_call(
     let all_args_joined = arg_texts.join(", ");
     let all_args_lower = all_args_joined.to_ascii_lowercase();
     let compact_args = all_args_lower.replace([' ', '\t', '\n', '\r'], "");
+
+    // Rule 6: Unsafe Deserialization configuration (Jackson polymorphic default typing)
+    if mlower == "enabledefaulttyping"
+        || (mlower == "activatedefaulttyping"
+            && all_args_lower.contains("laissezfairesubtypevalidator"))
+    {
+        return Some(DirectMatch {
+            rule_id: 6,
+            message: format!("Unsafe polymorphic deserialization enabled via `{callee_raw}`"),
+        });
+    }
 
     // Rule 16: Weak Cipher / ECB Mode (CWE-327)
     if (raw_lower.contains("cipher.getinstance")

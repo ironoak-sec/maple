@@ -4030,3 +4030,364 @@ class KtTriple {
         rep_kt_triple.findings
     );
 }
+
+#[test]
+fn wave7_ruby_kotlin_swift_flat_lowerer_e2e() {
+    let scanner = Scanner::new(ScanConfig::default());
+
+    // 1. Kotlin E2E: `.use { it.readObject() }`, `.apply { enableDefaultTyping() }`,
+    //    `StringBuilder().apply { append(user) }`, `Template("inline", StringReader(x), cfg)` SSTI,
+    //    `"redirect:$x"`, `replace(Regex("[\r\n]"), " ")` SAFE vs `replace(Regex("[\r]"), "")` FIRES!
+    let kt_ssti_src = r#"
+import freemarker.template.Configuration
+import freemarker.template.Template
+import java.io.StringReader
+import java.io.StringWriter
+
+class TemplateRenderer(private val cfg: Configuration) {
+    fun renderCustom(userTemplate: String, model: Map<String, Any>): String {
+        val tpl = Template("inline", StringReader(userTemplate), cfg)
+        val out = StringWriter()
+        tpl.process(model, out)
+        return out.toString()
+    }
+}
+"#;
+    let rep_kt_ssti = scanner
+        .scan_in_memory(&[(
+            "TemplateRenderer.kt".to_string(),
+            "kotlin",
+            kt_ssti_src.into(),
+        )])
+        .expect("scan TemplateRenderer.kt");
+    assert!(
+        rep_kt_ssti
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/ssti"),
+        "Wave 7 E2E Kotlin FreeMarker Template(\"inline\", StringReader(userTemplate), cfg) MUST fire maple/ssti; got {:?}",
+        rep_kt_ssti.findings
+    );
+
+    let kt_src = r#"
+import com.fasterxml.jackson.databind.ObjectMapper
+import io.ktor.server.application.*
+import io.ktor.server.request.*
+import io.ktor.server.routing.*
+import java.io.ByteArrayInputStream
+import java.io.ObjectInputStream
+import org.slf4j.LoggerFactory
+import org.springframework.stereotype.Controller
+import org.springframework.web.bind.annotation.GetMapping
+import org.springframework.web.bind.annotation.RequestParam
+
+class CacheDeser {
+    private val mapper = ObjectMapper().apply {
+        enableDefaultTyping()
+    }
+}
+
+fun Route.jobs() {
+    post("/jobs") {
+        val payload = call.receive<ByteArray>()
+        ObjectInputStream(ByteArrayInputStream(payload)).use { it.readObject() }
+    }
+}
+
+@Controller
+class MixedController {
+    private val log = LoggerFactory.getLogger(MixedController::class.java)
+
+    @GetMapping("/sso")
+    fun sso(@RequestParam returnTo: String): String {
+        return "redirect:$returnTo"
+    }
+
+    @GetMapping("/log-safe")
+    fun logSafe(@RequestParam note: String) {
+        val clean = note.replace(Regex("[\r\n\t]"), " ").take(200)
+        log.info("Audit: {}", clean)
+    }
+
+    @GetMapping("/log-vuln")
+    fun logVuln(@RequestParam note: String) {
+        val weak = note.replace(Regex("[\r]"), "")
+        log.info("Audit: {}", weak)
+    }
+}
+"#;
+    let rep_kt = scanner
+        .scan_in_memory(&[("Wave7Kt.kt".to_string(), "kotlin", kt_src.into())])
+        .expect("scan Wave7Kt.kt");
+    assert!(
+        rep_kt
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "maple/unsafe-deserialization")
+            .count()
+            >= 2,
+        "Wave 7 E2E Kotlin `.apply {{ enableDefaultTyping() }}` AND `.use {{ it.readObject() }}` MUST BOTH fire maple/unsafe-deserialization; got {:?}",
+        rep_kt.findings
+    );
+    assert!(
+        rep_kt
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/open-redirect"),
+        "Wave 7 E2E Kotlin `return \"redirect:$returnTo\"` MUST fire maple/open-redirect; got {:?}",
+        rep_kt.findings
+    );
+    let kt_log_lines: Vec<u32> = rep_kt
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/log-injection")
+        .map(|f| f.location.start_line)
+        .collect();
+    assert_eq!(
+        kt_log_lines.len(),
+        1,
+        "Wave 7 E2E Kotlin logSafe (`replace(Regex(\"[\\r\\n\\t]\"), \" \").take(200)`) MUST be safe while logVuln (`replace(Regex(\"[\\r]\"), \"\")`) MUST fire once; got {:?}",
+        rep_kt.findings
+    );
+
+    // 2. Ruby E2E: auto-escaped `render inline:` / `erb` SAFE vs raw/concat/partial-escape bypasses MUST FIRE!
+    let rb_src = r#"
+class Wave7E2eController < ApplicationController
+  def safe_render
+    x = params[:q].to_s
+    render inline: "<p><%= comment %></p>", locals: { comment: x }
+  end
+
+  def vuln_render_raw
+    x = params[:q].to_s
+    render inline: "<p><%= raw comment %></p>", locals: { comment: x }
+  end
+
+  def vuln_render_concat
+    x = params[:q].to_s
+    render inline: "<p>" + x + "</p>"
+  end
+end
+
+class Wave7Sinatra < Sinatra::Base
+  post "/safe_erb" do
+    x = params[:q].to_s
+    content_type :html
+    erb "<p><%= Rack::Utils.escape_html(comment) %></p>", locals: { comment: x }
+  end
+
+  post "/vuln_erb_partial" do
+    x = params[:q].to_s
+    content_type :html
+    erb "<p><%= h(a) + b %></p>", locals: { a: x, b: x }
+  end
+end
+"#;
+    let rep_rb = scanner
+        .scan_in_memory(&[("wave7_e2e.rb".to_string(), "ruby", rb_src.into())])
+        .expect("scan wave7_e2e.rb");
+    let rb_xss_lines: Vec<u32> = rep_rb
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/xss")
+        .map(|f| f.location.start_line)
+        .collect();
+    assert!(
+        !rb_xss_lines.contains(&5) && !rb_xss_lines.contains(&23),
+        "Wave 7 E2E Ruby auto-escaped `render inline:` (line 5) and fully-escaped `erb` (line 23) MUST be safe; got {:?}",
+        rep_rb.findings
+    );
+    assert!(
+        rb_xss_lines.contains(&10) && rb_xss_lines.contains(&15) && rb_xss_lines.contains(&29),
+        "Wave 7 E2E Ruby raw ERB (line 10), concat inline (line 15), and partial-escape `h(a) + b` (line 29) MUST ALL fire maple/xss; got {:?}",
+        rep_rb.findings
+    );
+
+    // 3. Swift E2E: `if let url = URL(string: raw)` -> `UIApplication.shared.open` & `NSWorkspace.shared.open`
+    let sw_src = r#"
+import Foundation
+import UIKit
+
+struct DeepLinkRouter {
+    func forward(rawTarget: String) {
+        if let url = URL(string: rawTarget) {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        }
+    }
+    func forwardMac(rawTarget: String) {
+        if let url = URL(string: rawTarget) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}
+"#;
+    let rep_sw = scanner
+        .scan_in_memory(&[("DeepLinkRouter.swift".to_string(), "swift", sw_src.into())])
+        .expect("scan DeepLinkRouter.swift");
+    let sw_redir_count = rep_sw
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/open-redirect")
+        .count();
+    assert_eq!(
+        sw_redir_count, 2,
+        "Wave 7 E2E Swift `if let url = URL(string: raw)` into UIApplication.shared.open and NSWorkspace.shared.open MUST BOTH fire maple/open-redirect; got {:?}",
+        rep_sw.findings
+    );
+}
+
+#[test]
+fn wave7_red_team_pack_erb_context_utf8_and_regex_flags_e2e() {
+    let scanner = Scanner::new(ScanConfig::default());
+
+    // 1. Bypass 1: Ruby `[hex_validated].pack("H*")` decodes hex into raw `<script>` / shell bytes!
+    //    MUST STILL FIRE XSS & CMDi even after `\A[0-9a-fA-F]+\z` validation, while clean constant
+    //    `["68656c6c6f"].pack("H*")` remains SAFE!
+    let pack_src = r#"
+class PackRedTeamController < ApplicationController
+  def hex_pack_xss_and_cmdi
+    hex = params[:payload].to_s
+    return unless hex =~ /\A[0-9a-fA-F]+\z/
+    decoded = [hex].pack("H*")
+    send_data("<div>" + decoded + "</div>", type: "text/html")
+    system("echo " + decoded)
+  end
+
+  def clean_const_pack_safe
+    const_decoded = ["68656c6c6f"].pack("H*")
+    send_data("<div>" + const_decoded + "</div>", type: "text/html")
+    system("echo " + const_decoded)
+  end
+end
+"#;
+    let rep_pack = scanner
+        .scan_in_memory(&[("pack_rt.rb".to_string(), "ruby", pack_src.into())])
+        .expect("scan pack_rt.rb");
+    let pack_xss_lines: Vec<u32> = rep_pack
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/xss")
+        .map(|f| f.location.start_line)
+        .collect();
+    let pack_cmdi_lines: Vec<u32> = rep_pack
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/cmdi")
+        .map(|f| f.location.start_line)
+        .collect();
+    assert!(
+        pack_xss_lines.contains(&7) && pack_cmdi_lines.contains(&8),
+        "Bypass 1: `[hex_validated].pack(\"H*\")` MUST STILL fire XSS (line 7) and CMDi (line 8); got {:?}",
+        rep_pack.findings
+    );
+    assert!(
+        !pack_xss_lines.contains(&13) && !pack_cmdi_lines.contains(&14),
+        "Bypass 1 precision: clean constant `[\"68656c6c6f\"].pack(\"H*\")` MUST stay safe; got {:?}",
+        rep_pack.findings
+    );
+
+    // 2. Bypass 2: Rails `render inline:` & Sinatra `erb` token-level ERB + HTML context bypasses!
+    let erb_rt_src = r#"
+class ErbRedTeamController < ApplicationController
+  def render_two_space_raw
+    data = params[:q].to_s
+    render inline: "<p><%=  raw(data) %></p>", locals: { data: data }
+  end
+
+  def render_trim_tag_raw
+    data = params[:q].to_s
+    render inline: "<p><%-= raw(data) %></p>", locals: { data: data }
+  end
+
+  def render_code_tag_erbout
+    data = params[:q].to_s
+    render inline: "<p><% _erbout << data %></p>", locals: { data: data }
+  end
+
+  def render_script_context
+    data = params[:q].to_s
+    render inline: "<script>var x = '<%= data %>';</script>", locals: { data: data }
+  end
+
+  def render_href_context
+    data = params[:q].to_s
+    render inline: "<a href='<%= data %>'>x</a>", locals: { data: data }
+  end
+end
+
+class ErbRedTeamSinatra < Sinatra::Base
+  post "/erb_code_tag" do
+    data = params[:q].to_s
+    content_type :html
+    erb "<p><% _erbout << data %></p>", locals: { data: data }
+  end
+
+  post "/erb_trim_output" do
+    data = params[:q].to_s
+    content_type :html
+    erb "<%-= data %>", locals: { data: data }
+  end
+
+  post "/erb_href_escaped" do
+    data = params[:q].to_s
+    content_type :html
+    erb "<a href='<%= h(data) %>'>x</a>", locals: { data: data }
+  end
+end
+"#;
+    let rep_erb = scanner
+        .scan_in_memory(&[("erb_rt.rb".to_string(), "ruby", erb_rt_src.into())])
+        .expect("scan erb_rt.rb");
+    let erb_xss_lines: Vec<u32> = rep_erb
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/xss")
+        .map(|f| f.location.start_line)
+        .collect();
+    for (line, label) in [
+        (5u32, "render inline `<%=  raw(data) %>` (2 spaces)"),
+        (10, "render inline `<%-= raw(data) %>` (trim tag)"),
+        (15, "render inline `<% _erbout << data %>` (code tag)"),
+        (
+            20,
+            "render inline `<script>var x = '<%= data %>';</script>`",
+        ),
+        (25, "render inline `<a href='<%= data %>'>x</a>`"),
+        (33, "erb `<% _erbout << data %>` (code tag)"),
+        (39, "erb `<%-= data %>` (trim output tag)"),
+        (45, "erb `<a href='<%= h(data) %>'>x</a>` (href URL attr)"),
+    ] {
+        assert!(
+            erb_xss_lines.contains(&line),
+            "Bypass 2: {label} at line {line} MUST fire maple/xss; got {erb_xss_lines:?} (all={:?})",
+            rep_erb.findings
+        );
+    }
+
+    // 3. Bypass 3: UTF-8 safety (`# café`) + trailing `/x` flag MUST NOT be truncated!
+    let utf8_flag_src = r#"
+class Utf8FlagSinatra < Sinatra::Base
+  post "/schema_x_flag" do
+    data = params[:q].to_s
+    schema = Dry::Schema.Params do
+      # café résumé 日本語 comment before schema rule
+      required(:value).filled(:string, format?: /\A[a-z]+ \z/x) # café trailing comment
+    end
+    unless schema.call(value: data).success?
+      halt 400
+      return
+    end
+    ldap = Net::LDAP.new(host: "dir")
+    ldap.search(base: "dc=ex,dc=com", filter: "(cn=" + data + ")")
+  end
+end
+"#;
+    let rep_utf8 = scanner
+        .scan_in_memory(&[("utf8_flag_rt.rb".to_string(), "ruby", utf8_flag_src.into())])
+        .expect("scan utf8_flag_rt.rb");
+    assert!(
+        rep_utf8.findings.iter().any(|f| f.rule_id == "maple/ldapi"),
+        "Bypass 3: Ruby schema with UTF-8 `# café` comment + `/x` flag MUST reject `/x` and fire maple/ldapi; got {:?}",
+        rep_utf8.findings
+    );
+}

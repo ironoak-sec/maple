@@ -69,7 +69,7 @@ Maple MUST NEVER degenerate into a whack-a-mole pattern matcher. **The following
 9. **NO Recall-Weakening Shortcuts to Pad FP Numbers:**
    - Never remove real security sinks (`File.Exists`/`os.path.exists` existence oracles, loopback dynamic-port SSRF, whole-payload constructors) to lower FP counts. Fix FPs via sound containment, origin, or dataflow proofs.
 10. **UTF-8 Safety Everywhere:**
-    - Never slice `&str[byte_idx..]` at an unverified byte index; match on `&[u8]` or check `is_char_boundary`.
+    - Never slice `&str[byte_idx..]` at an unverified byte index and NEVER cast raw UTF-8 bytes via `b[i] as char` (Latin-1 corruption!). Match on `&[u8]` or slice at ASCII/verified `is_char_boundary` offsets.
 11. **NO Silent Fallthrough Preservation on Rejected Transforms & NO Cross-Function Local Constant Leakage:**
     - When a string/charset/sanitizer transform (e.g., `.replace(pat, repl)` / `re.sub`) is rejected because `repl` re-introduces previously stripped bytes or is dynamic, **NEVER** just return `None` and fall through to `OP_COPY` (which copies prior `OP_SANITIZE` hazard clears and `var_stripped_chars`!). Re-base from pre-sanitized provenance (`var_pre_strip_var`) and algebraically widen the surviving charset.
     - When proving path containment (`is_relative_to` / `startsWith`), reject **all** root & relative-dot bases (`"/"`, `"\\"`, `"C:\\"`, `"C:/"`, `"."`, `"./"`, `".."`, `"../"`, and local `base = Path("/")` variables), not just `"/"`.
@@ -100,7 +100,7 @@ When diagnosing ANY false negative (FN) or false positive (FP), fix it at the **
 
 Every new sanitizer, guard, charset rule, prover rule, lowering rule, or shadowing rule MUST ship with unit + end-to-end tests proving **BOTH**:
 - **Soundness (Exploit / Bypass PoCs MUST STILL FIRE):**
-  - Try concrete payloads: multiline `/m`, `^a|b$`, `$` trailing `\n`, `....//`, `\r\r\n\n`, `.replace("\r","").replace("\n","").replace("a","\r")`, `/var/www/uploads_secret` (prefix-boundary), `"/var/uploads" + attacker + "/"`, `C:\` / `./` / `../` / `base = Path("/")`, inter-procedural `writeUnder(entry, File(rawDir))`, Kotlin `"""\\."""` vs Python `"""\\."""`, `//evil.com`, `file://allowed.com/etc/passwd`, `http://127.0.0.1:{port}`, `C:\dir\x:ads`, mutated collections (`append`/`push`/`+=`/`\array_push`/`array_splice`), local shadowing, cross-function local `const` collision, dynamic `shell` options, `env -S`, `arg[0]` smuggling, `static_cast<char>`, PHP `$arr += $_GET`, De Morgan `!(valid(x) || is_admin)`.
+  - Try concrete payloads: multiline `/m`, `/x`, `^a|b$`, `$` trailing `\n`, `....//`, `\r\r\n\n`, `.replace("\r","").replace("\n","").replace("a","\r")`, `[hex].pack("H*")`, `render inline: "<%=  raw(x) %>"` / `<%-= x %>` / `<% _erbout << x %>` / `<a href='<%= h(x) %>'>`, `/var/www/uploads_secret` (prefix-boundary), `"/var/uploads" + attacker + "/"`, `C:\` / `./` / `../` / `base = Path("/")`, inter-procedural `writeUnder(entry, File(rawDir))`, Kotlin `"""\\."""` vs Python `"""\\."""`, `//evil.com`, `/\evil.com`, `file://allowed.com/etc/passwd`, `http://127.0.0.1:{port}`, `C:\dir\x:ads`, mutated collections (`append`/`push`/`+=`/`\array_push`/`array_splice`), local shadowing, cross-function local `const` collision, dynamic `shell` options, `env -S`, `arg[0]` smuggling, `static_cast<char>`, PHP `$arr += $_GET`, De Morgan `!(valid(x) || is_admin)`.
 - **Precision (Provably Safe Cases MUST BE SUPPRESSED):**
   - Verify the general theorem cleanly proves safety without framework/benchmark names.
 

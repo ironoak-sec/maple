@@ -13462,4 +13462,278 @@ class TripleRegexKotlin {
             "Fix 3: Kotlin RAW triple-quoted `\"\"\"^[a-z0-9]+\\\\.txt$\"\"\"` (wildcard `.`) MUST STILL fire CMDi; hits = {kt_t_hits:?}"
         );
     }
+
+    #[test]
+    fn wave7_flat_lowerer_ruby_kotlin_swift_and_red_team() {
+        // 1. Ruby lambdas, chains, hash.fetch, inline rescue, Base64, Nokogiri, LDAP, SQLi, CMDi
+        let ruby_vuln = r#"
+class Wave7Controller < ApplicationController
+  def lambda_and_sql
+    x = request.headers["X-Input"].to_s
+    t = ->(v) { v.to_s.unicode_normalize(:nfc) }
+    d = t.call(x)
+    ActiveRecord::Base.connection.exec_query("SELECT * FROM t WHERE id = '" + d + "'", "SQL", [], prepare: true)
+  end
+
+  def chain_and_xpath
+    x = request.query_parameters[:q].to_s
+    rec = { payload: x.then { |v| v.strip } }
+    d = rec.fetch(:payload)
+    Nokogiri::XML("<root/>").xpath("/root/item[@id='" + d + "']")
+  end
+
+  def rescue_and_xss
+    x = params.require(:req).permit(:payload)[:payload].to_s
+    d = JSON.parse(x)["value"] rescue ""
+    send_data("<div>" + d + "</div>", type: "text/html")
+  end
+
+  def decode_and_deser
+    x = cookies[:tok].to_s
+    d = Base64.decode64(x)
+    Marshal.load(d)
+  end
+
+  def parallel_and_path
+    x = request.referer.to_s
+    payload, _orig = x, "http"
+    File.write("/var/uploads/" + payload, "ok")
+  end
+
+  def unanchored_validator_bypass
+    x = request.headers["X-User"].to_s
+    validator = Class.new do
+      include ActiveModel::Validations
+      attr_accessor :value
+      validates :value, format: { with: /[a-z]+/ }
+    end.new
+    validator.value = x
+    return unless validator.valid?
+    ldap = Net::LDAP.new(host: "dir")
+    ldap.search(base: "dc=ex,dc=com", filter: "(cn=" + x + ")")
+  end
+
+  def open3_shell_and_kw_bypasses
+    x = request.user_agent.to_s
+    Open3.capture2e("echo " + x, chdir: "/tmp")
+    Open3.capture2e("sh", "-c", x)
+  end
+end
+"#;
+        let mut rb_vuln_files = vec![parse_and_lower(1, "wave7_vuln.rb", "ruby", ruby_vuln)];
+        let (_, rb_vuln_hits) = solve_linked_workspace(&mut rb_vuln_files);
+        for (rule, label) in [
+            (1u32, "SQLi via stabby lambda + exec_query"),
+            (9, "XPathi via .then + hash.fetch + Nokogiri.xpath"),
+            (3, "XSS via inline rescue + send_data"),
+            (6, "Deser via Base64.decode64 + Marshal.load"),
+            (4, "Path via parallel assignment + File.write"),
+            (8, "LDAPi bypass via unanchored Class.new validates"),
+            (2, "CMDi bypass via Open3 keyword arg / sh -c"),
+        ] {
+            assert!(
+                rb_vuln_hits.iter().any(|(_, h)| h.rule_id == rule),
+                "Wave 7 Ruby {label} (rule {rule}) MUST fire; hits = {rb_vuln_hits:?}"
+            );
+        }
+
+        // 2. Ruby provably safe cases MUST be suppressed!
+        let ruby_safe = r#"
+class Wave7SafeController < ApplicationController
+  def safe_cases
+    x = request.headers["X-User"].to_s
+    validator = Class.new do
+      include ActiveModel::Validations
+      attr_accessor :value
+      validates :value, format: { with: /\A[a-zA-Z0-9_-]+\z/ }
+    end.new
+    validator.value = x
+    unless validator.valid?
+      return
+    end
+    ldap = Net::LDAP.new(host: "dir")
+    ldap.search(base: "dc=ex,dc=com", filter: "(cn=" + x + ")")
+    Open3.capture2e("echo", x)
+    esc = CGI.escape(x)
+    response.set_header("Set-Cookie", "sid=" + esc)
+    ActiveRecord::Base.connection.exec_query("SELECT * FROM users WHERE id = ?", "SQL", [x])
+  end
+
+  def safe_redirect_host
+    x = request.query_parameters[:next].to_s
+    host = URI.parse(x).host rescue ""
+    unless host =~ /\A(api\.example\.com)\z/
+      return
+    end
+    response.set_header("Location", x)
+  end
+end
+"#;
+        let mut rb_safe_files = vec![parse_and_lower(2, "wave7_safe.rb", "ruby", ruby_safe)];
+        let (_, rb_safe_hits) = solve_linked_workspace(&mut rb_safe_files);
+        assert!(
+            rb_safe_hits.is_empty(),
+            "Wave 7 Ruby provably safe cases MUST NOT fire; hits = {rb_safe_hits:?}"
+        );
+
+        // 3. Kotlin `.use`, `.apply`, `URI.create`, `"redirect:$x"`, `Regex(...)` replace, JEP 290 filter, relative redirect
+        let kt_vuln = r#"
+import io.ktor.server.application.*
+import io.ktor.server.request.*
+import io.ktor.server.response.*
+import io.ktor.server.routing.*
+import java.io.ByteArrayInputStream
+import java.io.ObjectInputFilter
+import java.io.ObjectInputStream
+import java.net.URI
+import java.net.http.HttpRequest
+import org.slf4j.LoggerFactory
+import org.springframework.web.bind.annotation.GetMapping
+import org.springframework.web.bind.annotation.RequestParam
+
+fun Route.vulnKtor() {
+    post("/jobs") {
+        val payload = call.receive<ByteArray>()
+        ObjectInputStream(ByteArrayInputStream(payload)).use { it.readObject() }
+    }
+    post("/jobs-weak-filter") {
+        val payload = call.receive<ByteArray>()
+        ObjectInputStream(ByteArrayInputStream(payload)).use { ois ->
+            ois.objectInputFilter = ObjectInputFilter.Config.createFilter("com.acme.*")
+            ois.readObject()
+        }
+    }
+    get("/redir-backslash-bypass") {
+        val nextUrl = call.request.queryParameters["next"] ?: "/home"
+        val p = if (nextUrl.startsWith("/") && !nextUrl.startsWith("//")) nextUrl else "/home"
+        call.respondRedirect(p)
+    }
+}
+
+class KtController {
+    private val log = LoggerFactory.getLogger(KtController::class.java)
+
+    @GetMapping("/sso")
+    fun sso(@RequestParam returnTo: String): String {
+        return "redirect:$returnTo"
+    }
+
+    @GetMapping("/log-bypass")
+    fun logBypass(@RequestParam note: String) {
+        val weak = note.replace(Regex("[\r]"), "")
+        log.info("Note: {}", weak)
+    }
+
+    fun fetchMeta(issuerUrl: String) {
+        val req = HttpRequest.newBuilder(URI.create("$issuerUrl/.well-known")).GET().build()
+    }
+}
+"#;
+        let mut kt_vuln_files = vec![parse_and_lower(3, "Wave7Vuln.kt", "kotlin", kt_vuln)];
+        let (_, kt_vuln_hits) = solve_linked_workspace(&mut kt_vuln_files);
+        let deser_count = kt_vuln_hits.iter().filter(|(_, h)| h.rule_id == 6).count();
+        assert!(
+            deser_count >= 2,
+            "Wave 7 Kotlin `.use {{ it.readObject() }}` AND weak JEP 290 filter (no `;!*`) MUST BOTH fire rule 6; hits = {kt_vuln_hits:?}"
+        );
+        let redir_count = kt_vuln_hits.iter().filter(|(_, h)| h.rule_id == 11).count();
+        assert!(
+            redir_count >= 2,
+            "Wave 7 Kotlin `return \"redirect:$returnTo\"` AND backslash-bypassable redirect guard MUST BOTH fire rule 11; hits = {kt_vuln_hits:?}"
+        );
+        assert!(
+            kt_vuln_hits.iter().any(|(_, h)| h.rule_id == 13),
+            "Wave 7 Kotlin `replace(Regex(\"[\\r]\"), \"\")` (missing \\n!) MUST STILL fire rule 13; hits = {kt_vuln_hits:?}"
+        );
+        assert!(
+            kt_vuln_hits.iter().any(|(_, h)| h.rule_id == 5),
+            "Wave 7 Kotlin `HttpRequest.newBuilder(URI.create(\"$issuerUrl/...\"))` MUST fire rule 5; hits = {kt_vuln_hits:?}"
+        );
+
+        let kt_safe = r#"
+import io.ktor.server.application.*
+import io.ktor.server.request.*
+import io.ktor.server.response.*
+import io.ktor.server.routing.*
+import java.io.ByteArrayInputStream
+import java.io.ObjectInputFilter
+import java.io.ObjectInputStream
+import org.slf4j.LoggerFactory
+import org.springframework.web.bind.annotation.GetMapping
+import org.springframework.web.bind.annotation.RequestParam
+
+fun Route.safeKtor() {
+    post("/jobs-safe") {
+        val payload = call.receive<ByteArray>()
+        ObjectInputStream(ByteArrayInputStream(payload)).use { ois ->
+            ois.objectInputFilter = ObjectInputFilter.Config.createFilter("com.acme.JobSpec;!*")
+            ois.readObject()
+        }
+    }
+    get("/redir-safe") {
+        val nextUrl = call.request.queryParameters["next"] ?: "/home"
+        val p = if (nextUrl.startsWith("/") && !nextUrl.startsWith("//") && !nextUrl.contains("\\")) nextUrl else "/home"
+        call.respondRedirect(p)
+    }
+}
+
+class KtSafeController {
+    private val log = LoggerFactory.getLogger(KtSafeController::class.java)
+    private val allowed = mapOf("home" to "/app/home", "billing" to "/app/billing")
+
+    @GetMapping("/sso-safe")
+    fun ssoSafe(@RequestParam key: String): String {
+        val dest = allowed[key] ?: "/app/home"
+        return "redirect:$dest"
+    }
+
+    @GetMapping("/log-safe")
+    fun logSafe(@RequestParam note: String) {
+        val clean = note.replace(Regex("[\r\n\t]"), " ").take(200)
+        log.info("Note: {}", clean)
+    }
+}
+"#;
+        let mut kt_safe_files = vec![parse_and_lower(4, "Wave7Safe.kt", "kotlin", kt_safe)];
+        let (_, kt_safe_hits) = solve_linked_workspace(&mut kt_safe_files);
+        assert!(
+            kt_safe_hits.is_empty(),
+            "Wave 7 Kotlin provably safe cases (JEP 290 `;!*`, 3-part redirect guard, immutable mapOf redirect, Regex [\\r\\n\\t] strip) MUST NOT fire; hits = {kt_safe_hits:?}"
+        );
+
+        // 4. Swift `if let url = URL(string: raw)` + sound vs bypassable relative redirect guard
+        let swift_src = r#"
+import Foundation
+import UIKit
+import Vapor
+
+struct Wave7Swift {
+    func forward(rawTarget: String) {
+        if let url = URL(string: rawTarget) {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        }
+    }
+
+    func redirectBypass(req: Request) throws -> Response {
+        let next = (try? req.query.get(String.self, at: "next")) ?? "/home"
+        let target = (next.hasPrefix("/") && !next.hasPrefix("//")) ? next : "/home"
+        return req.redirect(to: target)
+    }
+
+    func redirectSafe(req: Request) throws -> Response {
+        let next = (try? req.query.get(String.self, at: "next")) ?? "/home"
+        let target = (next.hasPrefix("/") && !next.hasPrefix("//") && !next.contains("\\")) ? next : "/home"
+        return req.redirect(to: target)
+    }
+}
+"#;
+        let mut sw_files = vec![parse_and_lower(5, "Wave7Swift.swift", "swift", swift_src)];
+        let (_, sw_hits) = solve_linked_workspace(&mut sw_files);
+        let sw_redir_hits: Vec<_> = sw_hits.iter().filter(|(_, h)| h.rule_id == 11).collect();
+        assert_eq!(
+            sw_redir_hits.len(),
+            2,
+            "Wave 7 Swift `if let url = URL(string: raw)` AND bypassable 2-part redirect guard MUST fire (2 hits), while 3-part guard MUST be safe; hits = {sw_hits:?}"
+        );
+    }
 }

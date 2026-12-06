@@ -1232,6 +1232,24 @@ pub fn charset_for_literal_allowlist(literals: &[String]) -> Option<MapleCharSet
 /// Maps a standard-library sanitizer, encoder, or validator name (lowercased) to the exact
 /// `MapleCharSet128` of ASCII bytes its output (or accepted input) can contain.
 pub fn charset_for_builtin_sanitizer(callee_lower: &str) -> Option<MapleCharSet128> {
+    charset_for_builtin_sanitizer_for_lang(callee_lower, "")
+}
+
+/// Language-aware variant of [`charset_for_builtin_sanitizer`] that accounts for
+/// stdlib functions whose semantics differ by language (e.g. Ruby `CGI.escape` is
+/// RFC 3986 URL percent-encoding, whereas legacy Python `cgi.escape` was HTML-escaping).
+pub fn charset_for_builtin_sanitizer_for_lang(
+    callee_lower: &str,
+    language: &str,
+) -> Option<MapleCharSet128> {
+    if language == "ruby"
+        && matches!(
+            callee_lower,
+            "cgi.escape" | "rack::utils.escape" | "rack::utils.set_cookie_header"
+        )
+    {
+        return Some(MapleCharSet128::urlencoded_alphabet());
+    }
     let leaf = callee_lower
         .rsplit(['.', ':', '>'])
         .next()
@@ -1317,6 +1335,8 @@ pub fn charset_for_builtin_sanitizer(callee_lower: &str) -> Option<MapleCharSet1
             | "urlencoder.encode"
             | "url.queryescape"
             | "url.pathescape"
+            | "uri.encode_www_form_component"
+            | "erb::util.url_encode"
     ) || matches!(
         leaf,
         "urlencode"
@@ -1326,6 +1346,8 @@ pub fn charset_for_builtin_sanitizer(callee_lower: &str) -> Option<MapleCharSet1
             | "encodeuricomponent"
             | "queryescape"
             | "pathescape"
+            | "encode_www_form_component"
+            | "url_encode"
     ) {
         // Avoid matching `shlex.quote` / `pipes.quote` (which keep single quotes)
         if leaf == "quote"
@@ -1341,7 +1363,14 @@ pub fn charset_for_builtin_sanitizer(callee_lower: &str) -> Option<MapleCharSet1
     // Standard / URL-safe Base64 encoding
     if matches!(
         leaf,
-        "b64encode" | "encodebase64" | "base64_encode" | "encodetostring" | "btoa"
+        "b64encode"
+            | "encodebase64"
+            | "base64_encode"
+            | "encodetostring"
+            | "btoa"
+            | "encode64"
+            | "strict_encode64"
+            | "urlsafe_encode64"
     ) && (leaf != "encodetostring"
         || callee_lower.contains("base64")
         || callee_lower.contains("enc"))

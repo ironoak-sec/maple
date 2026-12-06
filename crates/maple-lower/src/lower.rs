@@ -47,6 +47,7 @@ const STR_FLAG_URL_PREFIX: u8 = 1 << 2;
 const STR_FLAG_HINT_SQL: u8 = 1 << 3;
 const STR_FLAG_HINT_HTML: u8 = 1 << 4;
 const STR_FLAG_HINT_BASH: u8 = 1 << 5;
+const STR_FLAG_HINT_REDIRECT: u8 = 1 << 6;
 
 /// Maximum ordered element registers tracked per list/array variable for IR-native joins and indexing.
 const MAX_LIST_TRACKED_ITEMS: usize = 16;
@@ -1093,6 +1094,7 @@ struct FlowSnapshot {
     c_uninit_vars: HashSet<u16>,
     validated_field_charsets: HashMap<(u16, String), MapleCharSet128>,
     path_confined_to_base: HashMap<u16, u16>,
+    safe_deser_vars: HashSet<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1216,6 +1218,12 @@ struct FnBuilder<'s> {
     /// Python `xml.sax.make_parser()` safe parser instances (cleared if external entities are enabled).
     safe_xml_parsers: HashSet<u16>,
     safe_deser_vars: HashSet<u16>,
+    /// JEP 290 `ObjectInputFilter` objects proven to end with `;!*` reject-all wildcard.
+    safe_deser_filter_vars: HashSet<u16>,
+    /// Anonymous Ruby `Class.new { validates :field, format: { with: /\A...\z/ } }.new` charsets.
+    var_validator_field_charsets: HashMap<u16, Vec<(String, MapleCharSet128)>>,
+    /// True inside a Ruby route handler that declared `content_type :html`.
+    ruby_html_content_type: bool,
     /// Constant-value allowlist maps/dicts/arrays whose every entry is a clean constant literal.
     const_value_maps: HashSet<u16>,
     /// Proven numeric scalar variables (PHP `(int)`/`(float)` casts, numeric literals, arithmetic).
@@ -1400,6 +1408,9 @@ impl<'s> FnBuilder<'s> {
             xml_parser_vars: HashSet::new(),
             safe_xml_parsers: HashSet::new(),
             safe_deser_vars: HashSet::new(),
+            safe_deser_filter_vars: HashSet::new(),
+            var_validator_field_charsets: HashMap::new(),
+            ruby_html_content_type: false,
             const_value_maps: HashSet::new(),
             var_numeric_scalar: HashSet::new(),
             var_resolved_type: HashMap::new(),
@@ -1527,6 +1538,7 @@ impl<'s> FnBuilder<'s> {
             c_uninit_vars: self.c_uninit_vars.clone(),
             validated_field_charsets: self.validated_field_charsets.clone(),
             path_confined_to_base: self.path_confined_to_base.clone(),
+            safe_deser_vars: self.safe_deser_vars.clone(),
         }
     }
 
@@ -1538,6 +1550,7 @@ impl<'s> FnBuilder<'s> {
         self.c_uninit_vars = snap.c_uninit_vars.clone();
         self.validated_field_charsets = snap.validated_field_charsets.clone();
         self.path_confined_to_base = snap.path_confined_to_base.clone();
+        self.safe_deser_vars = snap.safe_deser_vars.clone();
     }
 
     fn join_flow_states(&mut self, a: &FlowSnapshot, b: &FlowSnapshot) {
@@ -1583,6 +1596,11 @@ impl<'s> FnBuilder<'s> {
                 confined.insert(k, ba);
             }
         }
+        let safe_deser: HashSet<u16> = a
+            .safe_deser_vars
+            .intersection(&b.safe_deser_vars)
+            .copied()
+            .collect();
         self.var_const_str = strs;
         self.var_const_int = ints;
         self.var_list_items = lists;
@@ -1590,6 +1608,7 @@ impl<'s> FnBuilder<'s> {
         self.c_uninit_vars = uninit;
         self.validated_field_charsets = val_fields;
         self.path_confined_to_base = confined;
+        self.safe_deser_vars = safe_deser;
     }
 
     fn lookup_allowlist_charset(&self, raw_name: &str) -> Option<MapleCharSet128> {
@@ -1890,6 +1909,9 @@ impl<'s> FnBuilder<'s> {
             flags |= STR_FLAG_URL_PREFIX;
             self.url_derived_vars.insert(dst);
         }
+        if trimmed_lower.starts_with("redirect:") {
+            flags |= STR_FLAG_HINT_REDIRECT;
+        }
         if looks_like_sql_text(val)
             || trimmed_lower.starts_with("select ")
             || trimmed_lower.starts_with("insert into ")
@@ -2090,6 +2112,16 @@ impl<'s> FnBuilder<'s> {
         } else {
             self.safe_deser_vars.remove(&dst);
         }
+        if self.safe_deser_filter_vars.contains(&src) {
+            self.safe_deser_filter_vars.insert(dst);
+        } else {
+            self.safe_deser_filter_vars.remove(&dst);
+        }
+        if let Some(vf) = self.var_validator_field_charsets.get(&src).cloned() {
+            self.var_validator_field_charsets.insert(dst, vf);
+        } else {
+            self.var_validator_field_charsets.remove(&dst);
+        }
         if self.const_value_maps.contains(&src) {
             self.const_value_maps.insert(dst);
         } else {
@@ -2259,8 +2291,8 @@ impl<'s> FnBuilder<'s> {
         let is_dynamic = !self.var_const_str.contains_key(&lhs)
             || !self.var_const_str.contains_key(&rhs)
             || ((lf | rf) & STR_FLAG_DYNAMIC) != 0;
-        let combined = ((lf | rf) & !STR_FLAG_URL_PREFIX)
-            | (lf & STR_FLAG_URL_PREFIX)
+        let combined = ((lf | rf) & !(STR_FLAG_URL_PREFIX | STR_FLAG_HINT_REDIRECT))
+            | (lf & (STR_FLAG_URL_PREFIX | STR_FLAG_HINT_REDIRECT))
             | STR_FLAG_IS_STR
             | if is_dynamic { STR_FLAG_DYNAMIC } else { 0 };
         if self.url_derived_vars.contains(&lhs) || (lf & STR_FLAG_URL_PREFIX) != 0 {
@@ -5558,9 +5590,26 @@ fn emit_return_inst(fb: &mut FnBuilder<'_>, ret_var: u16, span: (u32, u32)) {
         && !fb.var_const_str.contains_key(&ret_var)
         && !ret_is_non_html_obj
         && (flags & STR_FLAG_DYNAMIC) != 0
-        && ((flags & STR_FLAG_HINT_HTML) != 0 || py_route_str_return)
+        && ((flags & STR_FLAG_HINT_HTML) != 0 || py_route_str_return || fb.ruby_html_content_type)
     {
         emit_sink_inst(fb, 3, HAZ_XSS, Some("html"), ret_var, span);
+    }
+    let has_http_mapping_dec = fb.decorators.iter().any(|d| {
+        let dl = d.to_ascii_lowercase();
+        dl.contains("getmapping")
+            || dl.contains("postmapping")
+            || dl.contains("putmapping")
+            || dl.contains("deletemapping")
+            || dl.contains("patchmapping")
+            || dl.contains("requestmapping")
+    });
+    if matches!(fb.language, "java" | "kotlin")
+        && (fb.is_entrypoint || has_http_mapping_dec)
+        && !fb.var_const_str.contains_key(&ret_var)
+        && (flags & STR_FLAG_DYNAMIC) != 0
+        && (flags & STR_FLAG_HINT_REDIRECT) != 0
+    {
+        emit_sink_inst(fb, 11, HAZ_REDIRECT, None, ret_var, span);
     }
     if let Some(&cs_idx) = fb.var_from_call.get(&ret_var)
         && let Some(cs) = fb.call_sites.get_mut(cs_idx)
@@ -18267,7 +18316,9 @@ fn lower_call_expr(
         // Apply Plane-1 charset intersection for alphabet-restricting encoders (`b64encode`, etc.)
         // and record `encoded_vars[narrowed] -> pre_encode_var` so reversible decoders restore
         // the exact original taint, `param_tag_bit`, and `MapleCharSet128`.
-        if let Some(cs) = charset::charset_for_builtin_sanitizer(&callee_lower) {
+        if let Some(cs) =
+            charset::charset_for_builtin_sanitizer_for_lang(&callee_lower, fb.language)
+        {
             let pre_encode = fb.encoded_vars.get(&res).copied().unwrap_or(res);
             let mask_idx = fb.intern_charset_mask(cs);
             let narrowed = fb.alloc_tmp();
@@ -19794,52 +19845,81 @@ fn try_lower_charset_strip_call(
         return None;
     }
 
-    let (input_var, pat_opt, repl_opt, repl_var_opt, is_regex) =
-        if callee_lower == "re.sub" && arg_vars.len() >= 3 {
-            (
-                arg_vars[2],
-                arg_const_strs[0].as_deref(),
-                arg_const_strs[1].as_deref(),
-                Some(arg_vars[1]),
-                true,
-            )
-        } else if method_lower == "str_replace" && arg_vars.len() >= 3 {
-            (
-                arg_vars[2],
-                arg_const_strs[0].as_deref(),
-                arg_const_strs[1].as_deref(),
-                Some(arg_vars[1]),
-                false,
-            )
-        } else if matches!(callee_lower, "strings.replaceall" | "strings.replace")
-            && arg_vars.len() >= 3
-        {
-            (
-                arg_vars[0],
-                arg_const_strs[1].as_deref(),
-                arg_const_strs[2].as_deref(),
-                Some(arg_vars[2]),
-                false,
-            )
-        } else if matches!(method_lower, "replaceall" | "gsub") && arg_vars.len() >= 2 {
-            (
-                recv_var?,
-                arg_const_strs[0].as_deref(),
-                arg_const_strs[1].as_deref(),
-                Some(arg_vars[1]),
-                true,
-            )
-        } else if method_lower == "replace" && arg_vars.len() >= 2 {
-            (
-                recv_var?,
-                arg_const_strs[0].as_deref(),
-                arg_const_strs[1].as_deref(),
-                Some(arg_vars[1]),
-                false,
-            )
-        } else {
-            return None;
-        };
+    // 1a. Kotlin `s.replace(Regex("..."), repl)` / `s.replace(Regex("""..."""), repl)`:
+    //     Kotlin's `String.replace(Regex, String)` replaces ALL matches globally. Strictly require
+    //     a single-arg `Regex(lit)` with a proven quoted literal (rejecting `RegexOption.*` or
+    //     dynamic patterns) and decode escapes via `unquote_regex_literal_for_lang("kotlin", ...)`.
+    let kotlin_inline_regex_pat: Option<String> = if fb.language == "kotlin"
+        && method_lower == "replace"
+        && arg_vars.len() >= 2
+        && let Some(raw0) = arg_texts.first().map(|s| s.trim())
+        && let Some(inner) = raw0
+            .strip_prefix("Regex(")
+            .and_then(|s| s.strip_suffix(')'))
+    {
+        let inner_t = inner.trim();
+        is_quoted_string_literal_text(inner_t)
+            .then(|| unquote_regex_literal_for_lang("kotlin", inner_t))
+    } else {
+        None
+    };
+
+    let (input_var, pat_opt, repl_opt, repl_var_opt, is_regex) = if callee_lower == "re.sub"
+        && arg_vars.len() >= 3
+    {
+        (
+            arg_vars[2],
+            arg_const_strs[0].as_deref(),
+            arg_const_strs[1].as_deref(),
+            Some(arg_vars[1]),
+            true,
+        )
+    } else if method_lower == "str_replace" && arg_vars.len() >= 3 {
+        (
+            arg_vars[2],
+            arg_const_strs[0].as_deref(),
+            arg_const_strs[1].as_deref(),
+            Some(arg_vars[1]),
+            false,
+        )
+    } else if matches!(callee_lower, "strings.replaceall" | "strings.replace")
+        && arg_vars.len() >= 3
+    {
+        (
+            arg_vars[0],
+            arg_const_strs[1].as_deref(),
+            arg_const_strs[2].as_deref(),
+            Some(arg_vars[2]),
+            false,
+        )
+    } else if matches!(method_lower, "replaceall" | "gsub") && arg_vars.len() >= 2 {
+        (
+            recv_var?,
+            arg_const_strs[0].as_deref(),
+            arg_const_strs[1].as_deref(),
+            Some(arg_vars[1]),
+            true,
+        )
+    } else if method_lower == "replace" && arg_vars.len() >= 2 && kotlin_inline_regex_pat.is_some()
+    {
+        (
+            recv_var?,
+            kotlin_inline_regex_pat.as_deref(),
+            arg_const_strs[1].as_deref(),
+            Some(arg_vars[1]),
+            true,
+        )
+    } else if method_lower == "replace" && arg_vars.len() >= 2 {
+        (
+            recv_var?,
+            arg_const_strs[0].as_deref(),
+            arg_const_strs[1].as_deref(),
+            Some(arg_vars[1]),
+            false,
+        )
+    } else {
+        return None;
+    };
 
     let prev_stripped = fb
         .var_stripped_chars
@@ -20225,7 +20305,29 @@ fn lower_taint_preserving_transformer(
     let orig_call = fb.var_from_call.get(&acc).copied();
     let orig_san = fb.var_sanitize_mask.get(&acc).copied();
 
-    if arg_vars.len() <= start_idx {
+    // Substring/prefix/encoding-preserving unary receiver methods (`s.take(200)`, `s.substring(0, n)`,
+    // `s.unicode_normalize(:nfc)`, `s.force_encoding("UTF-8")`): output alphabet is a subset of
+    // `recv_val`'s alphabet, so emit `OP_COPY` directly to preserve `OP_CHARSET_INTERSECT` & sanitize state!
+    let is_subset_slice_method = recv_val.is_some()
+        && matches!(
+            method_lower,
+            "take"
+                | "drop"
+                | "substring"
+                | "substr"
+                | "slice"
+                | "unicode_normalize"
+                | "force_encoding"
+                | "chomp"
+                | "chop"
+                | "strip"
+                | "lstrip"
+                | "rstrip"
+                | "squeeze"
+                | "scrub"
+        );
+
+    if arg_vars.len() <= start_idx || is_subset_slice_method {
         // Unary transformer (e.g. `x.trim()`, `String(data)`, `load(x).unwrap_or_default()`, `x.decode()`):
         // emit `OP_COPY` preserving all metadata including `var_from_call` and `var_str_flags`,
         // and link `derived_from` so `new URL(String(data)).hostname` tracks back to `data`.
@@ -24613,6 +24715,208 @@ fn lower_flat_one_stmt(
     let txt = node_text(node).trim();
     let span = node_span(node);
 
+    // Ruby nested `def foo(v) ... end` inside a method or route block:
+    // lift into `fb.nested_functions` so Maple's inter-procedural linker summarizes it!
+    if lang == FlatLang::Ruby && kind == "method_definition" {
+        let name = find_first(node, |n| n.kind() == "_def_target")
+            .map(|t| {
+                let s = node_text(t).trim();
+                s.rsplit('.').next().unwrap_or(s).to_string()
+            })
+            .unwrap_or_default();
+        if !name.is_empty() {
+            let mut params = Vec::new();
+            if let Some(pnode) = find_first(node, |n| n.kind() == "method_parameters") {
+                for p in flatten_flat_items(pnode, lang) {
+                    if p.kind() == "identifier" {
+                        let pn = node_text(p).trim().to_string();
+                        if !params.iter().any(|(x, _)| x == &pn) {
+                            params.push((pn, String::new()));
+                        }
+                    }
+                }
+            }
+            let qualified = format!("{}.{name}", fb.qualified_name);
+            let mut child_fb = FnBuilder::new(
+                "",
+                "ruby",
+                fb.file_id,
+                name,
+                qualified,
+                fb.class_name.clone(),
+                span,
+                false,
+                Vec::new(),
+                fb.file_ctx,
+            );
+            child_fb.is_non_public = true;
+            child_fb.var_types = fb.var_types.clone();
+            child_fb.module_allowlists = fb.collect_named_allowlists();
+            child_fb.module_allowlist_has_empty = fb.collect_named_allowlist_has_empty();
+            child_fb.module_regexes = fb.collect_named_regexes();
+            child_fb.seed_inherited_immutable_bindings(fb, &params);
+            child_fb.seed_params(&params, false);
+            let inner = flat_block_inner(node, lang);
+            lower_flat_fn_body(&mut child_fb, &inner, lang);
+            let (func, nested, direct) = child_fb.finish(0);
+            fb.direct_findings.extend(direct);
+            fb.nested_functions.push(func);
+            fb.nested_functions.extend(nested);
+        }
+        return (1, None);
+    }
+
+    // Ruby `begin ... rescue ... ensure ... end`
+    if lang == FlatLang::Ruby && kind == "begin_expression" {
+        let inner = flat_block_inner(node, lang);
+        let mut cur = 0usize;
+        while cur < inner.len() && !fb.is_cur_terminated() {
+            let ct = node_text(inner[cur]).trim();
+            if matches!(ct, "rescue" | "ensure" | "else") {
+                // Skip `rescue [ExceptionClass] [=> err_var]` header line
+                cur = find_flat_stmt_end(&inner, cur);
+                continue;
+            }
+            let (c, _) = lower_flat_one_stmt(fb, &inner, cur, lang, depth + 1);
+            cur += c.max(1);
+        }
+        return (1, None);
+    }
+
+    // Ruby `while cond ... end` / `until cond ... end`
+    if lang == FlatLang::Ruby && matches!(kind, "while_expression" | "until_expression") {
+        let inner = flat_block_inner(node, lang);
+        if !inner.is_empty() {
+            let cond_end = find_flat_stmt_end(&inner, 0);
+            let entry_tail = fb.cur_block;
+            let hdr_blk = fb.new_block();
+            let body_blk = fb.new_block();
+            let exit_blk = fb.new_block();
+            fb.connect_fallthrough(entry_tail, hdr_blk);
+            fb.switch_to(hdr_blk);
+            let cond_var = lower_flat_expr(fb, &inner[..cond_end], lang, span, depth + 1);
+            fb.emit(
+                MapleInst {
+                    op: OP_BRANCH_CONST,
+                    aux: 0,
+                    dst: 0,
+                    src1: cond_var,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            let htail = fb.cur_block;
+            fb.set_branch_edges(htail, body_blk, exit_blk);
+            fb.switch_to(body_blk);
+            lower_flat_stmts(fb, &inner[cond_end..], lang, depth + 1);
+            let btail = fb.cur_block;
+            fb.connect_fallthrough(btail, hdr_blk);
+            fb.switch_to(exit_blk);
+        }
+        return (1, None);
+    }
+
+    // Ruby `case expr when "a", "b" ... else ... end` (with sound constant-literal `when` charset narrowing!)
+    if lang == FlatLang::Ruby && kind == "case_expression" {
+        let inner = flat_block_inner(node, lang);
+        if !inner.is_empty() {
+            let scrut_end = find_flat_stmt_end(&inner, 0);
+            let scrut_slice = &inner[..scrut_end];
+            let scrut_target = resolve_flat_guarded_target(fb, scrut_slice, lang);
+            let _ = lower_flat_expr(fb, scrut_slice, lang, span, depth + 1);
+            // Locate all top-level `when` / `else` arm starts
+            let mut arm_starts: Vec<(usize, bool)> = Vec::new();
+            for (idx, n) in inner.iter().enumerate().skip(scrut_end) {
+                let nt = node_text(*n).trim();
+                if nt == "when" {
+                    arm_starts.push((idx, false));
+                } else if nt == "else" {
+                    arm_starts.push((idx, true));
+                }
+            }
+            if !arm_starts.is_empty() {
+                let entry_blk = fb.cur_block;
+                let merge_blk = fb.new_block();
+                let pre_snap = fb.snapshot_flow_state();
+                let mut cur_cond_blk = entry_blk;
+                for (ai, &(arm_idx, is_else)) in arm_starts.iter().enumerate() {
+                    let arm_end = arm_starts
+                        .get(ai + 1)
+                        .map_or(inner.len(), |&(next_idx, _)| next_idx);
+                    if is_else {
+                        fb.restore_flow_state(&pre_snap);
+                        let else_blk = fb.new_block();
+                        fb.connect_fallthrough(cur_cond_blk, else_blk);
+                        fb.switch_to(else_blk);
+                        lower_flat_stmts(fb, &inner[arm_idx + 1..arm_end], lang, depth + 1);
+                        let tail = fb.cur_block;
+                        fb.connect_fallthrough(tail, merge_blk);
+                        cur_cond_blk = merge_blk;
+                    } else {
+                        let pat_end = find_flat_stmt_end(&inner, arm_idx);
+                        let pat_slices = split_flat_args(&inner[arm_idx + 1..pat_end]);
+                        let mut const_pats: Vec<String> = Vec::new();
+                        let mut all_const = !pat_slices.is_empty();
+                        for ps in &pat_slices {
+                            let pt: String = ps.iter().map(|n| node_text(*n)).collect();
+                            let ptt = pt.trim();
+                            if is_quoted_string_literal_text(ptt) {
+                                const_pats.push(unquote_string(ptt));
+                            } else {
+                                all_const = false;
+                            }
+                        }
+                        fb.switch_to(cur_cond_blk);
+                        let cv = fb.emit_unknown_clean(span);
+                        fb.emit(
+                            MapleInst {
+                                op: OP_BRANCH_CONST,
+                                aux: 0,
+                                dst: 0,
+                                src1: cv,
+                                src2: 0,
+                                imm: 0,
+                            },
+                            span,
+                        );
+                        let arm_blk = fb.new_block();
+                        let next_blk = fb.new_block();
+                        fb.set_branch_edges(cur_cond_blk, arm_blk, next_blk);
+
+                        fb.restore_flow_state(&pre_snap);
+                        fb.switch_to(arm_blk);
+                        if all_const
+                            && let Some((sv, spvar, _, _)) = scrut_target
+                            && let Some(cs) = charset::charset_for_literal_allowlist(&const_pats)
+                        {
+                            let g = GuardSpec {
+                                var_id: sv,
+                                parent_var: spvar,
+                                clear_mask: charset::hazards_cleared_by_charset(cs),
+                                charset_mask: Some(cs),
+                                clear_typestate: 0,
+                                remerge_base_var: None,
+                                on_true: true,
+                            };
+                            emit_guard_spec(fb, &g, span);
+                        }
+                        lower_flat_stmts(fb, &inner[pat_end..arm_end], lang, depth + 1);
+                        let tail = fb.cur_block;
+                        fb.connect_fallthrough(tail, merge_blk);
+                        cur_cond_blk = next_blk;
+                    }
+                }
+                if cur_cond_blk != merge_blk {
+                    fb.connect_fallthrough(cur_cond_blk, merge_blk);
+                }
+                fb.restore_flow_state(&pre_snap);
+                fb.switch_to(merge_blk);
+            }
+        }
+        return (1, None);
+    }
+
     // Ruby structured `if_expression` and `unless_expression` (negated conditional!)
     if lang == FlatLang::Ruby && matches!(kind, "if_expression" | "unless_expression") {
         let is_unless = kind == "unless_expression";
@@ -24684,6 +24988,88 @@ fn lower_flat_one_stmt(
         fb.connect_fallthrough(ftail, mblk);
         fb.switch_to(mblk);
         return (1, None);
+    }
+
+    // Ruby trailing statement modifiers (`return unless cond`, `halt 400 if cond`,
+    // `data = pending.shift until pending.empty?`, `arg = "safe" unless ok`):
+    // MUST run BEFORE `halt`/`raise`/`return` so conditional early exits branch cleanly!
+    if lang == FlatLang::Ruby {
+        let mod_stmt_end = find_flat_stmt_end(items, i);
+        if mod_stmt_end > i + 2
+            && let Some(mod_rel) = items[i + 1..mod_stmt_end].iter().rposition(|n| {
+                matches!(
+                    n.kind(),
+                    "until_mod" | "while_mod" | "if_mod" | "unless_mod"
+                )
+            })
+        {
+            let mod_idx = i + 1 + mod_rel;
+            let mod_kind = items[mod_idx].kind();
+            let body_sl = &items[i..mod_idx];
+            let cond_sl = &items[mod_idx + 1..mod_stmt_end];
+            if !body_sl.is_empty() && !cond_sl.is_empty() {
+                let prev_cond = fb.in_condition;
+                fb.in_condition = true;
+                let cond_var = lower_flat_expr(fb, cond_sl, lang, span, depth + 1);
+                fb.in_condition = prev_cond;
+                let guards = extract_flat_guard_sanitizers(fb, cond_sl, lang);
+                let is_neg = matches!(mod_kind, "unless_mod" | "until_mod");
+                let cblk = fb.cur_block;
+                fb.emit(
+                    MapleInst {
+                        op: OP_BRANCH_CONST,
+                        aux: 0,
+                        dst: 0,
+                        src1: cond_var,
+                        src2: 0,
+                        imm: 0,
+                    },
+                    span,
+                );
+                let tblk = fb.new_block();
+                let fblk = fb.new_block();
+                let mblk = fb.new_block();
+                fb.set_branch_edges(cblk, tblk, fblk);
+                let pre_snap = fb.snapshot_flow_state();
+
+                fb.switch_to(tblk);
+                for g in &guards {
+                    if g.on_true {
+                        emit_guard_spec(fb, g, span);
+                    }
+                }
+                if !is_neg {
+                    lower_flat_stmts(fb, body_sl, lang, depth + 1);
+                }
+                let ttail = fb.cur_block;
+                let tterm = fb.is_cur_terminated();
+                let tsnap = fb.snapshot_flow_state();
+                fb.connect_fallthrough(ttail, mblk);
+
+                fb.restore_flow_state(&pre_snap);
+                fb.switch_to(fblk);
+                for g in &guards {
+                    if !g.on_true {
+                        emit_guard_spec(fb, g, span);
+                    }
+                }
+                if is_neg {
+                    lower_flat_stmts(fb, body_sl, lang, depth + 1);
+                }
+                let ftail = fb.cur_block;
+                let fterm = fb.is_cur_terminated();
+                let fsnap = fb.snapshot_flow_state();
+                fb.connect_fallthrough(ftail, mblk);
+
+                match (tterm, fterm) {
+                    (true, false) => fb.restore_flow_state(&fsnap),
+                    (false, true) => fb.restore_flow_state(&tsnap),
+                    _ => fb.join_flow_states(&tsnap, &fsnap),
+                }
+                fb.switch_to(mblk);
+                return (mod_stmt_end - i, None);
+            }
+        }
     }
 
     // Ruby terminating statements (`halt 400`, `raise ...`, `exit`, `abort`)
@@ -24914,9 +25300,58 @@ fn lower_flat_one_stmt(
                 };
             let prev_cond = fb.in_condition;
             fb.in_condition = true;
-            let cond_var = lower_flat_expr(fb, cond_eff, lang, span, depth + 1);
+            // Swift optional-binding `if let x = expr, ... { ... }` / `if var x = expr { ... }`:
+            // split comma-separated clauses so `let`/`var` bindings populate `tblk` cleanly
+            // (preserving taint, `var_resolved_type`, `url_derived_vars`, `path_vars`, `derived_from`)
+            // while boolean clauses contribute guards!
+            let mut swift_if_bindings: Vec<(Vec<String>, u16, Option<String>)> = Vec::new();
+            let mut guards: Vec<GuardSpec> = Vec::new();
+            let cond_var = if lang == FlatLang::Swift
+                && cond_eff
+                    .iter()
+                    .any(|n| matches!(node_text(*n).trim(), "let" | "var"))
+            {
+                for cl in split_flat_args(cond_eff) {
+                    if cl.is_empty() {
+                        continue;
+                    }
+                    let c0 = node_text(cl[0]).trim();
+                    if matches!(c0, "let" | "var")
+                        && let Some(eq_pos) = cl.iter().position(|n| node_text(*n).trim() == "=")
+                        && eq_pos >= 2
+                        && eq_pos + 1 < cl.len()
+                    {
+                        let mut lhs_names = Vec::new();
+                        if cl[1].kind() == "parenthesized" {
+                            let inner_t = flat_block_inner(cl[1], lang);
+                            for seg in split_flat_args(&inner_t) {
+                                if let Some(id_node) = seg.first()
+                                    && is_ident_node(*id_node)
+                                {
+                                    lhs_names.push(node_text(*id_node).trim().to_string());
+                                }
+                            }
+                        } else if is_ident_node(cl[1]) {
+                            lhs_names.push(node_text(cl[1]).trim().to_string());
+                        }
+                        let rhs_slice = &cl[eq_pos + 1..];
+                        let rhs_raw: String = rhs_slice.iter().map(|n| node_text(*n)).collect();
+                        let rhs_var = lower_flat_expr(fb, rhs_slice, lang, span, depth + 1);
+                        let inferred_ty = infer_type_from_rhs_text(rhs_raw.trim())
+                            .or_else(|| fb.var_resolved_type.get(&rhs_var).cloned());
+                        swift_if_bindings.push((lhs_names, rhs_var, inferred_ty));
+                    } else {
+                        let _ = lower_flat_expr(fb, cl, lang, span, depth + 1);
+                        guards.extend(extract_flat_guard_sanitizers(fb, cl, lang));
+                    }
+                }
+                fb.emit_unknown_clean(span)
+            } else {
+                let cv = lower_flat_expr(fb, cond_eff, lang, span, depth + 1);
+                guards = extract_flat_guard_sanitizers(fb, cond_eff, lang);
+                cv
+            };
             fb.in_condition = prev_cond;
-            let guards = extract_flat_guard_sanitizers(fb, cond_eff, lang);
 
             let then_block_node = items[j];
             let mut next_i = j + 1;
@@ -24954,6 +25389,34 @@ fn lower_flat_one_stmt(
 
             let pre_snap = fb.snapshot_flow_state();
             fb.switch_to(tblk);
+            for (lhs_names, rhs_var, inferred_ty) in &swift_if_bindings {
+                for name in lhs_names {
+                    let dst = fb.get_or_alloc_var(name);
+                    fb.emit(
+                        MapleInst {
+                            op: OP_COPY,
+                            aux: 0,
+                            dst,
+                            src1: *rhs_var,
+                            src2: 0,
+                            imm: 0,
+                        },
+                        span,
+                    );
+                    fb.emit_copy_metadata(dst, *rhs_var);
+                    if let Some(ty) = inferred_ty {
+                        fb.record_var_type(name, ty);
+                        fb.var_resolved_type.insert(dst, ty.clone());
+                    }
+                    if fb.url_derived_vars.contains(rhs_var) {
+                        fb.url_derived_vars.insert(dst);
+                    }
+                    if fb.path_vars.contains(rhs_var) {
+                        fb.path_vars.insert(dst);
+                    }
+                    fb.record_derived_from(dst, *rhs_var);
+                }
+            }
             for g in &guards {
                 if g.on_true {
                     emit_guard_spec(fb, g, span);
@@ -25182,6 +25645,12 @@ fn lower_flat_one_stmt(
         if key_inner.len() == 1
             && let Some(sk) = extract_static_key_bytes(key_inner[0])
         {
+            if lang == FlatLang::Ruby && txt == "headers" {
+                if sk.eq_ignore_ascii_case("location") {
+                    emit_sink_inst(fb, 11, HAZ_REDIRECT, None, rhs_var, span);
+                }
+                emit_sink_inst(fb, 12, HAZ_HEADER, None, rhs_var, span);
+            }
             fb.emit(
                 MapleInst {
                     op: OP_STORE_KEY,
@@ -25195,6 +25664,9 @@ fn lower_flat_one_stmt(
             );
         } else {
             let kv = lower_flat_expr(fb, &key_inner, lang, span, depth + 1);
+            if lang == FlatLang::Ruby && txt == "headers" {
+                emit_sink_inst(fb, 12, HAZ_HEADER, None, rhs_var, span);
+            }
             fb.emit(
                 MapleInst {
                     op: OP_STORE_KEY,
@@ -25308,6 +25780,24 @@ fn lower_flat_one_stmt(
                 );
             }
         }
+        // Track Kotlin JEP 290 `ois.objectInputFilter = ObjectInputFilter.Config.createFilter("...;!*")`
+        if lang == FlatLang::Kotlin
+            && field_name == "objectInputFilter"
+            && fb.safe_deser_filter_vars.contains(&rhs_var)
+        {
+            fb.emit(
+                MapleInst {
+                    op: OP_TYPESTATE,
+                    aux: TS_OP_SET,
+                    dst: obj_var,
+                    src1: 0,
+                    src2: 0,
+                    imm: TS_DESER_SAFE,
+                },
+                span,
+            );
+            fb.safe_deser_vars.insert(obj_var);
+        }
         // Track Kotlin `XMLInputFactory` property syntax: `factory.isSupportingExternalEntities = false`
         if lang == FlatLang::Kotlin
             && matches!(
@@ -25340,6 +25830,74 @@ fn lower_flat_one_stmt(
                 },
                 span,
             );
+        }
+        return (stmt_end - i, None);
+    }
+
+    // Ruby parallel / multiple assignment: `a, b = expr1, expr2` or `a, b = arr`
+    if lang == FlatLang::Ruby
+        && kind == "identifier"
+        && let Some(eq_rel) = items[i..stmt_end]
+            .iter()
+            .position(|n| node_text(*n).trim() == "=")
+        && eq_rel >= 3
+        && items[i..i + eq_rel].iter().enumerate().all(|(idx, n)| {
+            if idx % 2 == 0 {
+                is_ident_node(*n)
+            } else {
+                node_text(*n).trim() == ","
+            }
+        })
+    {
+        let lhs_names: Vec<&str> = items[i..i + eq_rel]
+            .iter()
+            .step_by(2)
+            .map(|n| node_text(*n).trim())
+            .collect();
+        let rhs_slices = split_flat_args(&items[i + eq_rel + 1..stmt_end]);
+        if rhs_slices.len() == 1 && lhs_names.len() > 1 {
+            let rv = lower_flat_expr(fb, rhs_slices[0], lang, span, depth + 1);
+            let items_opt = fb.var_list_items.get(&rv).cloned();
+            for (idx, lname) in lhs_names.iter().enumerate() {
+                let dst = fb.get_or_alloc_var(lname);
+                let src_v = items_opt
+                    .as_ref()
+                    .and_then(|v| v.get(idx).copied())
+                    .unwrap_or(rv);
+                fb.emit(
+                    MapleInst {
+                        op: OP_COPY,
+                        aux: 0,
+                        dst,
+                        src1: src_v,
+                        src2: 0,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_copy_metadata(dst, src_v);
+            }
+        } else {
+            for (idx, lname) in lhs_names.iter().enumerate() {
+                let dst = fb.get_or_alloc_var(lname);
+                let rv = if let Some(rsl) = rhs_slices.get(idx) {
+                    lower_flat_expr(fb, rsl, lang, span, depth + 1)
+                } else {
+                    fb.emit_unknown_clean(span)
+                };
+                fb.emit(
+                    MapleInst {
+                        op: OP_COPY,
+                        aux: 0,
+                        dst,
+                        src1: rv,
+                        src2: 0,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_copy_metadata(dst, rv);
+            }
         }
         return (stmt_end - i, None);
     }
@@ -25573,6 +26131,12 @@ fn lower_flat_expr(
                 },
                 span,
             );
+            if let Some(&sm) = fb.var_source_mask.get(&ev) {
+                *fb.var_source_mask.entry(obj_var).or_insert(0) |= sm;
+            }
+            if let Some(&pidx) = fb.var_param_origin.get(&ev) {
+                fb.var_param_origin.entry(obj_var).or_insert(pidx);
+            }
         }
         fb.var_list_items.insert(obj_var, elem_vars);
         if let Some(lits) = all_const
@@ -25922,11 +26486,13 @@ fn lower_flat_expr(
     }
 
     // Ruby / Kotlin / Swift standalone closure expressions (Hybrid Lambda Lifting in flat lowerer):
-    // - Ruby: `->(x) { body }`, `lambda { |x| body }`, `proc { |x| body }`
+    // - Ruby: `->(x) { body }`, `-> x { body }`, `lambda { |x| body }`, `lambda do |x| ... end`, `proc { |x| body }`
     // - Kotlin / Swift: `{ x -> body }` / `{ (x: T) in body }` / `{ body }`
     if (lang == FlatLang::Ruby
         && slice.len() >= 2
-        && slice.last().is_some_and(|n| n.kind() == "block")
+        && slice
+            .last()
+            .is_some_and(|n| matches!(n.kind(), "block" | "do_block"))
         && matches!(
             slice.first().map(|n| node_text(*n).trim()),
             Some("->" | "lambda" | "proc")
@@ -25941,8 +26507,78 @@ fn lower_flat_expr(
         return tmp;
     }
 
+    // Ruby inline `expr1 rescue expr2` modifier (lowest expression precedence):
+    // result is `expr1 ⊔ expr2` so taint in `expr1` is preserved across `rescue fallback`!
+    if lang == FlatLang::Ruby
+        && let Some(r_idx) = slice.iter().rposition(|n| {
+            matches!(n.kind(), "rescue_mod" | "rescue") || node_text(*n).trim() == "rescue"
+        })
+        && r_idx > 0
+        && r_idx + 1 < slice.len()
+    {
+        let lhs = lower_flat_expr(fb, &slice[..r_idx], lang, span, depth + 1);
+        let rhs = lower_flat_expr(fb, &slice[r_idx + 1..], lang, span, depth + 1);
+        let dst = fb.alloc_tmp();
+        fb.emit(
+            MapleInst {
+                op: OP_MERGE,
+                aux: 0,
+                dst,
+                src1: lhs,
+                src2: rhs,
+                imm: 0,
+            },
+            span,
+        );
+        fb.emit_merge_metadata(dst, lhs, rhs);
+        if fb.derived_from.contains_key(&lhs) || fb.url_derived_vars.contains(&lhs) {
+            fb.record_derived_from(dst, lhs);
+        }
+        if fb.url_derived_vars.contains(&lhs) {
+            fb.url_derived_vars.insert(dst);
+        }
+        if fb.url_host_vars.contains(&lhs) {
+            fb.url_host_vars.insert(dst);
+        }
+        return dst;
+    }
+
     // Trailing lambda / route block (`get("/orders/search") { ... }`, `routing { ... }`, `get '/s' do ... end`)
+    // SOUNDNESS: In Ruby, a `{ ... }` (`block`) immediately preceded by an operator (`||`, `&&`,
+    // `or`, `and`, `:`, `=>`, `,`, `?`, `=`, `rescue`, etc.) or keyword label (`locals:`) is a
+    // Hash literal operand/argument — NEVER a trailing lambda block!
+    let ruby_block_is_hash_arg = lang == FlatLang::Ruby
+        && slice.len() >= 2
+        && slice.last().is_some_and(|n| n.kind() == "block")
+        && {
+            let pt = node_text(slice[slice.len() - 2]).trim();
+            pt.ends_with(':')
+                || matches!(
+                    pt,
+                    ":" | "=>"
+                        | ","
+                        | "("
+                        | "["
+                        | "||"
+                        | "&&"
+                        | "or"
+                        | "and"
+                        | "="
+                        | "+="
+                        | "=="
+                        | "!="
+                        | "?"
+                        | "+"
+                        | "-"
+                        | "*"
+                        | "/"
+                        | "%"
+                        | "<<"
+                        | "rescue"
+                )
+        };
     if slice.len() >= 2
+        && !ruby_block_is_hash_arg
         && slice
             .last()
             .is_some_and(|n| matches!(n.kind(), "block" | "do_block"))
@@ -25952,15 +26588,55 @@ fn lower_flat_expr(
         return lower_flat_trailing_lambda(fb, head, blk, lang, span, depth + 1);
     }
 
-    // Ruby shovel-append mutator (`allowed << x`): invalidate container allowlist immutability
-    // and merge the appended element into the receiver container!
+    // Kotlin Ktor `call.receive<T>()` / `call.parameters[...]` / `call.request.headers[...]`:
+    // MUST run BEFORE `PREC_LEVELS` so `<` and `>` type arguments in `call.receive<ByteArray>()`
+    // are NOT mis-parsed as less-than / greater-than comparison operators!
+    if lang == FlatLang::Kotlin {
+        let joined_kt: String = slice.iter().map(|n| node_text(*n)).collect();
+        let joined_kt_compact = joined_kt.replace([' ', '\t'], "").to_ascii_lowercase();
+        let ktor_early_mask = if joined_kt_compact.starts_with("call.receive<")
+            || joined_kt_compact == "call.receive()"
+            || joined_kt_compact == "call.receivetext()"
+            || joined_kt_compact == "call.receivechannel()"
+        {
+            Some(maple_abi::BIT_HTTP_BODY | ALL_INJECTION_HAZ)
+        } else {
+            None
+        };
+        if let Some(mask) = ktor_early_mask {
+            let dst = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_SOURCE,
+                    aux: 0,
+                    dst,
+                    src1: 0,
+                    src2: 0,
+                    imm: mask,
+                },
+                span,
+            );
+            fb.var_source_mask.insert(dst, mask);
+            return dst;
+        }
+    }
+
+    // Ruby shovel-append mutator (`allowed << x`) & Sinatra streaming output (`out << "<div>" + x`):
+    // invalidate container allowlist immutability, emit XSS if streaming HTML, and merge into receiver!
     if lang == FlatLang::Ruby
         && slice.len() >= 3
         && node_text(slice[1]).trim() == "<<"
         && is_ident_node(slice[0])
     {
-        let rv = fb.get_or_alloc_var(node_text(slice[0]).trim());
+        let recv_name = node_text(slice[0]).trim();
+        let rv = fb.get_or_alloc_var(recv_name);
         let av = lower_flat_expr(fb, &slice[2..], lang, span, depth + 1);
+        let av_flags = fb.var_str_flags.get(&av).copied().unwrap_or(0);
+        if (fb.ruby_html_content_type || (av_flags & STR_FLAG_HINT_HTML) != 0)
+            && matches!(recv_name, "out" | "stream" | "io" | "body" | "response")
+        {
+            emit_sink_inst(fb, 3, HAZ_XSS, Some("html"), av, span);
+        }
         fb.invalidate_container_immutability(rv);
         if let Some(items) = fb.var_list_items.get_mut(&rv)
             && items.len() < MAX_LIST_TRACKED_ITEMS
@@ -25980,6 +26656,125 @@ fn lower_flat_expr(
         );
         fb.emit_merge_metadata(rv, rv, av);
         return rv;
+    }
+
+    // Ruby parenthesis-free calls (`render inline: "<p>" + x + "</p>"`, `system "echo " + x`,
+    // `redirect data`, `redirect_to data, allow_other_host: true`, `erb "...", locals: { ... }`,
+    // `content_type :html`, `eval data`): per Ruby grammar, `foo a + b` binds looser than binary
+    // operators (`foo(a + b)`), so this MUST run BEFORE `PREC_LEVELS` while strictly rejecting
+    // operators, `(`, `[`, and Ruby keywords so `a + b`, `f(x) + y`, and `a[i] + y` still split!
+    if lang == FlatLang::Ruby
+        && slice.len() >= 2
+        && is_ident_node(slice[0])
+        && !matches!(
+            node_text(slice[0]).trim(),
+            "not"
+                | "and"
+                | "or"
+                | "if"
+                | "unless"
+                | "while"
+                | "until"
+                | "case"
+                | "when"
+                | "begin"
+                | "rescue"
+                | "ensure"
+                | "end"
+                | "def"
+                | "class"
+                | "module"
+                | "do"
+                | "then"
+                | "else"
+                | "elsif"
+                | "return"
+                | "for"
+                | "in"
+                | "true"
+                | "false"
+                | "nil"
+                | "self"
+        )
+    {
+        let mut callee_end = 1usize;
+        while callee_end + 1 < slice.len()
+            && matches!(node_text(slice[callee_end]).trim(), "." | "?." | "::")
+            && is_ident_node(slice[callee_end + 1])
+        {
+            callee_end += 2;
+        }
+        if callee_end < slice.len() {
+            let next_node = slice[callee_end];
+            let next_tok = node_text(next_node).trim();
+            let next_is_non_arg = matches!(
+                next_node.kind(),
+                "parenthesized" | "bracketed" | "array" | "do_block"
+            ) || matches!(
+                next_tok,
+                "=" | "+="
+                    | "-="
+                    | "*="
+                    | "/="
+                    | "||="
+                    | "&&="
+                    | "=="
+                    | "!="
+                    | "==="
+                    | "<=>"
+                    | "=~"
+                    | "!~"
+                    | "<"
+                    | "<="
+                    | ">"
+                    | ">="
+                    | "+"
+                    | "-"
+                    | "*"
+                    | "/"
+                    | "%"
+                    | "**"
+                    | "&&"
+                    | "||"
+                    | "and"
+                    | "or"
+                    | "<<"
+                    | ">>"
+                    | "&"
+                    | "|"
+                    | "^"
+                    | "."
+                    | "?."
+                    | "::"
+                    | "?"
+                    | ":"
+                    | "=>"
+                    | ","
+                    | "rescue"
+                    | "if"
+                    | "unless"
+                    | "while"
+                    | "until"
+            );
+            if !next_is_non_arg {
+                let callee_raw: String = slice[..callee_end]
+                    .iter()
+                    .map(|n| node_text(*n).trim())
+                    .collect();
+                let arg_slices = split_flat_args(&slice[callee_end..]);
+                if !arg_slices.is_empty() {
+                    return lower_flat_call(
+                        fb,
+                        &callee_raw,
+                        None,
+                        &arg_slices,
+                        lang,
+                        span,
+                        depth + 1,
+                    );
+                }
+            }
+        }
     }
 
     // Precedence levels (lowest to highest, split at rightmost operator of lowest precedence)
@@ -26049,12 +26844,24 @@ fn lower_flat_expr(
                         || fb.var_const_str.contains_key(&rhs)
                         || fb.var_str_flags.contains_key(&lhs)
                         || fb.var_str_flags.contains_key(&rhs));
-                let is_merge_op = matches!(t, "?:" | "??") || is_str_plus;
+                let is_ruby_str_fmt = lang == FlatLang::Ruby
+                    && t == "%"
+                    && (fb.var_const_str.contains_key(&lhs) || fb.var_str_flags.contains_key(&lhs));
+                let is_ruby_or_fallback =
+                    lang == FlatLang::Ruby && matches!(t, "||" | "or") && !fb.in_condition;
+                let is_merge_op = matches!(t, "?:" | "??")
+                    || is_str_plus
+                    || is_ruby_str_fmt
+                    || is_ruby_or_fallback;
                 if is_merge_op {
                     fb.emit(
                         MapleInst {
                             op: OP_MERGE,
-                            aux: if is_str_plus { MERGE_STR_CONCAT } else { 0 },
+                            aux: if is_str_plus || is_ruby_str_fmt {
+                                MERGE_STR_CONCAT
+                            } else {
+                                0
+                            },
                             dst,
                             src1: lhs,
                             src2: rhs,
@@ -26269,6 +27076,29 @@ fn lower_flat_expr(
             );
         } else {
             let kv = lower_flat_expr(fb, &key_inner, lang, span, depth + 1);
+            // Ruby Sequel `DB["SELECT * FROM users WHERE id = '" + data + "'"]`:
+            // subscripting a SQL database handle with a dynamic SQL query string is an SQLi sink!
+            if lang == FlatLang::Ruby {
+                let obj_txt: String = obj_slice.iter().map(|n| node_text(*n).trim()).collect();
+                let obj_lower = obj_txt.to_ascii_lowercase();
+                let obj_ty_lower = fb
+                    .var_resolved_type
+                    .get(&obj_var)
+                    .or_else(|| fb.var_types.get(&normalize_var_name("ruby", &obj_txt)))
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let is_db_handle = obj_ty_lower.contains("sequel")
+                    || obj_ty_lower.contains("database")
+                    || obj_ty_lower.contains("connection")
+                    || matches!(obj_lower.as_str(), "db" | "conn" | "connection");
+                let kv_flags = fb.var_str_flags.get(&kv).copied().unwrap_or(0);
+                if is_db_handle
+                    && !fb.var_const_str.contains_key(&kv)
+                    && (kv_flags & STR_FLAG_HINT_SQL) != 0
+                {
+                    emit_sink_inst(fb, 1, HAZ_SQLI, Some("sql"), kv, span);
+                }
+            }
             fb.emit(
                 MapleInst {
                     op: OP_LOAD_KEY,
@@ -26346,6 +27176,53 @@ fn lower_flat_expr(
             let recv_name = node_text(slice[0]).trim();
             let full_callee = format!("{recv_name}.{field_name}");
             return lower_flat_call(fb, &full_callee, Some(obj_var), &[], lang, span, depth + 1);
+        }
+        // Ruby zero-arg parenthesis-free methods (`data.to_s`, `data.strip`, `Class.new do ... end.new`,
+        // `URI.open(x).read`): copy value + full metadata (preserving `derived_from`,
+        // `var_validator_field_charsets`, `var_sanitize_mask`, `var_stripped_chars`, `var_const_str`)!
+        if lang == FlatLang::Ruby
+            && matches!(
+                fl.as_str(),
+                "to_s"
+                    | "to_str"
+                    | "strip"
+                    | "lstrip"
+                    | "rstrip"
+                    | "chomp"
+                    | "chop"
+                    | "downcase"
+                    | "upcase"
+                    | "capitalize"
+                    | "swapcase"
+                    | "squeeze"
+                    | "scrub"
+                    | "freeze"
+                    | "dup"
+                    | "clone"
+                    | "first"
+                    | "last"
+                    | "compact"
+                    | "flatten"
+                    | "new"
+                    | "read"
+                    | "all"
+            )
+        {
+            let dst = fb.alloc_tmp();
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst,
+                    src1: obj_var,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(dst, obj_var);
+            fb.record_derived_from(dst, obj_var);
+            return dst;
         }
         let dst = fb.alloc_tmp();
         fb.emit(
@@ -26728,18 +27605,37 @@ fn lower_flat_trailing_lambda(
 ) -> u16 {
     let inner = flat_block_inner(blk, lang);
     // Detect HTTP route verb call (`get("/orders/search")`, `post("/...")`, `app.get("/...")`,
-    // `get '/search'`, etc.)
-    let verb_leaf = head
+    // `get '/search'`, etc.) vs chained trailing method (`ObjectInputStream(...).use`, `ObjectMapper().apply`,
+    // `user_input.split(',').each`, `expr.then`, `expr.tap`).
+    let route_verb_leaf = head
         .iter()
         .take_while(|n| !matches!(n.kind(), "parenthesized" | "string" | "string_literal"))
         .filter(|n| is_ident_node(**n))
         .last()
         .map(|n| node_text(*n).trim().to_ascii_lowercase())
         .unwrap_or_default();
-    let is_http_route_verb = matches!(
-        verb_leaf.as_str(),
-        "get" | "post" | "put" | "delete" | "patch" | "route" | "head" | "options"
-    );
+    let chained_method_leaf: Option<String> = head
+        .iter()
+        .rposition(|n| matches!(node_text(*n).trim(), "." | "?."))
+        .filter(|&dot_idx| dot_idx > 0 && dot_idx + 1 == head.len() - 1)
+        .and_then(|_| head.last().filter(|n| is_ident_node(**n)))
+        .map(|n| node_text(*n).trim().to_ascii_lowercase());
+    let verb_leaf = chained_method_leaf.unwrap_or_else(|| route_verb_leaf.clone());
+    let has_trailing_chained_method = head
+        .iter()
+        .rposition(|n| matches!(node_text(*n).trim(), "." | "?."))
+        .is_some_and(|dot_idx| {
+            dot_idx > 0
+                && dot_idx + 1 == head.len() - 1
+                && head[..dot_idx]
+                    .iter()
+                    .any(|n| matches!(n.kind(), "parenthesized" | "bracketed" | "array" | "block"))
+        });
+    let is_http_route_verb = !has_trailing_chained_method
+        && matches!(
+            route_verb_leaf.as_str(),
+            "get" | "post" | "put" | "delete" | "patch" | "route" | "head" | "options"
+        );
 
     if is_http_route_verb {
         // Lower route handler trailing block as an independent entrypoint function so its `return`
@@ -26791,10 +27687,42 @@ fn lower_flat_trailing_lambda(
         return fb.emit_unknown_clean(span);
     }
 
-    // Ruby `Nokogiri::XML(data) { |c| c.nonet.nodtdload }` safe configuration block:
-    // suppresses XXE when the config block disables network / DTD loading without enabling `noent`.
     let head_text: String = head.iter().map(|n| node_text(*n)).collect();
     let blk_text = node_text(blk).to_ascii_lowercase();
+
+    // Ruby anonymous validator class `Class.new do ... validates :field, format: { with: /\A...\z/ } ... end`:
+    // compile ONLY strictly anchored `\A...\z` format regexes via `compile_anchored_regex_charset_for_lang`
+    // (rejecting `if:`, `unless:`, `on:`, `allow_blank:`, `allow_nil:`), and attach them to the returned class!
+    if lang == FlatLang::Ruby && head_text.replace([' ', '\t'], "") == "Class.new" {
+        let mut field_charsets: Vec<(String, MapleCharSet128)> = Vec::new();
+        let blk_src = node_text(blk);
+        let mut tmp_classes = HashSet::new();
+        let mut tmp_map = HashMap::new();
+        let synthetic = format!("class __AnonValidator\n{blk_src}\nend\n");
+        prescan_rails_validates_fields(&synthetic, &mut tmp_classes, &mut tmp_map);
+        for ((_, fname), cs) in tmp_map {
+            field_charsets.push((fname, cs));
+        }
+        let dst = fb.emit_unknown_clean(span);
+        if !field_charsets.is_empty() {
+            fb.var_validator_field_charsets.insert(dst, field_charsets);
+        }
+        return dst;
+    }
+
+    // Ruby schema declaration block (`schema = Dry::Schema.Params { required(:value).filled(:string, format?: /\A...\z/) }`):
+    // compile ONLY strictly anchored `\A...\z` `format?: /.../` regexes via `compile_anchored_regex_charset_for_lang`!
+    if lang == FlatLang::Ruby && blk_text.contains("format?:") && blk_text.contains("required(") {
+        let field_charsets = extract_ruby_schema_format_charsets(node_text(blk));
+        let dst = fb.emit_unknown_clean(span);
+        if !field_charsets.is_empty() {
+            fb.var_validator_field_charsets.insert(dst, field_charsets);
+        }
+        return dst;
+    }
+
+    // Ruby `Nokogiri::XML(data) { |c| c.nonet.nodtdload }` safe configuration block:
+    // suppresses XXE when the config block disables network / DTD loading without enabling `noent`.
     if lang == FlatLang::Ruby
         && head_text.to_ascii_lowercase().contains("nokogiri::xml")
         && (blk_text.contains("nonet") || blk_text.contains("nodtdload"))
@@ -26926,8 +27854,12 @@ fn lower_flat_trailing_lambda(
             | "flat_map"
             | "select"
             | "filter"
+            | "reject"
             | "collect"
             | "foreach"
+            | "then"
+            | "yield_self"
+            | "tap"
     );
     let is_kotlin_scope = lang == FlatLang::Kotlin
         && matches!(
@@ -26949,25 +27881,32 @@ fn lower_flat_trailing_lambda(
         let recv_var = lower_flat_expr(fb, recv_sl, lang, span, depth + 1);
         recv_var_opt = Some(recv_var);
 
-        // Infer common receiver types (e.g. `conn.createStatement().use { st -> ... }`)
+        // Infer receiver type from `fb.var_resolved_type` first, then fallback to common JVM factories
         let recv_lower = recv_raw.to_ascii_lowercase();
-        let inferred_param_type: Option<&str> = if recv_lower.contains("preparestatement") {
-            Some("PreparedStatement")
-        } else if recv_lower.contains("createstatement") {
-            Some("Statement")
-        } else if recv_lower.contains("documentbuilderfactory") {
-            Some("DocumentBuilderFactory")
-        } else if recv_lower.contains("newdocumentbuilder") {
-            Some("DocumentBuilder")
-        } else {
-            None
-        };
+        let inferred_param_type: Option<String> =
+            fb.var_resolved_type.get(&recv_var).cloned().or_else(|| {
+                if recv_lower.contains("preparestatement") {
+                    Some("PreparedStatement".to_string())
+                } else if recv_lower.contains("createstatement") {
+                    Some("Statement".to_string())
+                } else if recv_lower.contains("documentbuilderfactory") {
+                    Some("DocumentBuilderFactory".to_string())
+                } else if recv_lower.contains("newdocumentbuilder") {
+                    Some("DocumentBuilder".to_string())
+                } else if recv_lower.contains("objectinputstream") {
+                    Some("ObjectInputStream".to_string())
+                } else if recv_lower.contains("objectmapper") {
+                    Some("ObjectMapper".to_string())
+                } else {
+                    None
+                }
+            });
 
         if lang == FlatLang::Kotlin && matches!(verb_leaf.as_str(), "apply" | "run") {
             is_apply_like = true;
         } else if !block_params.is_empty() {
             for bp in &block_params {
-                if let Some(ty) = inferred_param_type {
+                if let Some(ref ty) = inferred_param_type {
                     fb.record_var_type(bp, ty);
                 }
                 let dst = fb.get_or_alloc_var(bp);
@@ -26983,10 +27922,13 @@ fn lower_flat_trailing_lambda(
                     span,
                 );
                 fb.emit_copy_metadata(dst, recv_var);
+                if let Some(ref ty) = inferred_param_type {
+                    fb.var_resolved_type.insert(dst, ty.clone());
+                }
             }
         } else if is_kotlin_scope {
             // Implicit Kotlin `it` parameter when no explicit `x ->` header is given
-            if let Some(ty) = inferred_param_type {
+            if let Some(ref ty) = inferred_param_type {
                 fb.record_var_type("it", ty);
             }
             let it_var = fb.get_or_alloc_var("it");
@@ -27002,6 +27944,9 @@ fn lower_flat_trailing_lambda(
                 span,
             );
             fb.emit_copy_metadata(it_var, recv_var);
+            if let Some(ref ty) = inferred_param_type {
+                fb.var_resolved_type.insert(it_var, ty.clone());
+            }
         }
     } else if lang == FlatLang::Kotlin
         && verb_leaf == "with"
@@ -27064,6 +28009,21 @@ fn lower_flat_trailing_lambda(
     }
     if lang == FlatLang::Kotlin
         && matches!(verb_leaf.as_str(), "let" | "run" | "use" | "with")
+        && let Some(lv) = last_body_val
+    {
+        return lv;
+    }
+    if lang == FlatLang::Ruby
+        && matches!(verb_leaf.as_str(), "tap" | "each" | "each_with_index")
+        && let Some(rv) = recv_var_opt
+    {
+        return rv;
+    }
+    if lang == FlatLang::Ruby
+        && matches!(
+            verb_leaf.as_str(),
+            "then" | "yield_self" | "map" | "collect" | "flat_map" | "select" | "filter" | "reject"
+        )
         && let Some(lv) = last_body_val
     {
         return lv;
@@ -27343,6 +28303,133 @@ fn resolve_flat_regex_charset(
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelRedirectTerm {
+    StartsSingleSlash,
+    StartsDoubleSlash,
+    ContainsBackslash,
+}
+
+/// Verifies a JEP 290 `ObjectInputFilter` pattern string is a strict reject-by-default allowlist
+/// (e.g. `"com.acme.JobSpec;!*"`): MUST end with `"!*"` and NEVER contain a preceding bare `"*"` / `"**"`.
+fn is_strict_jep290_allowlist_filter(pat: &str) -> bool {
+    let clauses: Vec<&str> = pat
+        .split(';')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .collect();
+    let Some((&last, prefix)) = clauses.split_last() else {
+        return false;
+    };
+    if last != "!*" {
+        return false;
+    }
+    !prefix.iter().any(|c| matches!(*c, "*" | "**"))
+}
+
+/// Splits a top-level conjunction (`&&` / `and`, or negated De Morgan `||` / `or`) into
+/// `(term_slice, term_is_negated)` pairs. Returns empty if top-level is a disjunction.
+fn split_flat_conjunction_terms<'a, 't, 'g>(
+    slice: &'a [NodeRef<'t, 'g>],
+    outer_negated: bool,
+) -> Vec<(&'a [NodeRef<'t, 'g>], bool)> {
+    let split_ops: &[&str] = if outer_negated {
+        &["||", "or"]
+    } else {
+        &["&&", "and"]
+    };
+    let forbidden_ops: &[&str] = if outer_negated {
+        &["&&", "and"]
+    } else {
+        &["||", "or"]
+    };
+    if slice
+        .iter()
+        .any(|n| forbidden_ops.contains(&node_text(*n).trim()))
+    {
+        return Vec::new();
+    }
+    let mut terms = Vec::new();
+    let mut start = 0usize;
+    for (idx, n) in slice.iter().enumerate() {
+        if split_ops.contains(&node_text(*n).trim()) {
+            if idx > start {
+                terms.push(&slice[start..idx]);
+            }
+            start = idx + 1;
+        }
+    }
+    if start < slice.len() {
+        terms.push(&slice[start..]);
+    }
+    if terms.len() < 2 {
+        return Vec::new();
+    }
+    terms
+        .into_iter()
+        .map(|mut t| {
+            let mut neg = outer_negated;
+            while !t.is_empty() && matches!(node_text(t[0]).trim(), "!" | "not") {
+                neg = !neg;
+                t = &t[1..];
+            }
+            (t, neg)
+        })
+        .collect()
+}
+
+/// Classifies a single relative-path redirect predicate term (`v.startsWith("/")`,
+/// `v.hasPrefix("//")`, `v.contains("\\")`, `v.start_with?("/")`, `v.include?("\\")`).
+fn classify_flat_relative_redirect_term(
+    fb: &mut FnBuilder<'_>,
+    term: &[NodeRef<'_, '_>],
+    lang: FlatLang,
+) -> Option<(u16, Option<u16>, RelRedirectTerm)> {
+    let s = term;
+    if s.len() == 1 && s[0].kind() == "parenthesized" {
+        let inner = flat_block_inner(s[0], lang);
+        return classify_flat_relative_redirect_term(fb, &inner, lang);
+    }
+    if s.len() < 4 || s.last()?.kind() != "parenthesized" {
+        return None;
+    }
+    let method_idx = s.len() - 2;
+    let dot_idx = s.len() - 3;
+    if !matches!(node_text(s[dot_idx]).trim(), "." | "?.") {
+        return None;
+    }
+    let mlower = node_text(s[method_idx]).trim().to_ascii_lowercase();
+    let arg_inner = flat_block_inner(*s.last()?, lang);
+    let args = split_flat_args(&arg_inner);
+    if args.len() != 1 {
+        return None;
+    }
+    let arg_txt: String = args[0].iter().map(|n| node_text(*n)).collect();
+    let at = arg_txt.trim();
+    if !is_quoted_string_literal_text(at) {
+        return None;
+    }
+    let unq = unquote_string(at);
+    let bytes = charset::unescape_literal_bytes(&unq);
+    let kind = if matches!(mlower.as_str(), "startswith" | "hasprefix" | "start_with?") {
+        if bytes == b"/" {
+            RelRedirectTerm::StartsSingleSlash
+        } else if bytes == b"//" {
+            RelRedirectTerm::StartsDoubleSlash
+        } else if bytes == b"/\\" {
+            RelRedirectTerm::ContainsBackslash
+        } else {
+            return None;
+        }
+    } else if matches!(mlower.as_str(), "contains" | "include?") && bytes == b"\\" {
+        RelRedirectTerm::ContainsBackslash
+    } else {
+        return None;
+    };
+    let (v, pvar, _, _) = resolve_flat_guarded_target(fb, &s[..dot_idx], lang)?;
+    Some((v, pvar, kind))
+}
+
 /// Extracts guard sanitizers / charset allowlists from flat-grammar conditions (Kotlin `if`/`require`/`check`,
 /// Swift `if`/`guard`, Ruby `unless`/`if`), supporting De Morgan `&&`/`||`, regexes, allowlists,
 /// path prefix checks, Swift `range(of:options:.regularExpression)`, and Ruby `validator.valid?`.
@@ -27382,6 +28469,52 @@ fn extract_flat_guard_sanitizers_rec(
     }
 
     // 0. Compound boolean clauses via De Morgan's Law (`&&`/`and`, `||`/`or`)
+    //    First check for a sound 3-part relative-path redirect conjunction on the SAME variable `v`:
+    //      `v.startsWith("/") && !v.startsWith("//") && !v.contains("\\")`
+    //      (also Swift `hasPrefix("/") && !hasPrefix("//") && !contains("\\")`,
+    //       Ruby `start_with?("/") && !start_with?("//") && !include?("\\")`,
+    //       or `!startsWith("/\\")` in place of `!contains("\\")`).
+    //    SOUNDNESS (WHATWG URL Standard): NEVER clear `HAZ_REDIRECT` when backslash rejection is
+    //    absent (e.g. `startsWith("/") && !startsWith("//")` alone is bypassable by `/\evil.com`!).
+    {
+        let conj_parts = split_flat_conjunction_terms(slice, negated);
+        if conj_parts.len() >= 3 {
+            let mut has_single_slash: HashMap<u16, Option<u16>> = HashMap::new();
+            let mut blocks_double_slash: HashSet<u16> = HashSet::new();
+            let mut blocks_backslash: HashSet<u16> = HashSet::new();
+            for &(term_sl, term_neg) in &conj_parts {
+                if let Some((v, pvar, pred_kind)) =
+                    classify_flat_relative_redirect_term(fb, term_sl, lang)
+                {
+                    match (pred_kind, term_neg) {
+                        (RelRedirectTerm::StartsSingleSlash, false) => {
+                            has_single_slash.insert(v, pvar);
+                        }
+                        (RelRedirectTerm::StartsDoubleSlash, true) => {
+                            blocks_double_slash.insert(v);
+                        }
+                        (RelRedirectTerm::ContainsBackslash, true) => {
+                            blocks_backslash.insert(v);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (v, pvar) in has_single_slash {
+                if blocks_double_slash.contains(&v) && blocks_backslash.contains(&v) {
+                    guards.push(GuardSpec {
+                        var_id: v,
+                        parent_var: pvar,
+                        clear_mask: HAZ_REDIRECT,
+                        charset_mask: None,
+                        clear_typestate: 0,
+                        remerge_base_var: None,
+                        on_true: !negated,
+                    });
+                }
+            }
+        }
+    }
     for (op_set, is_and) in [(&["||", "or"][..], false), (&["&&", "and"][..], true)] {
         if let Some(op_idx) = slice
             .iter()
@@ -27810,8 +28943,86 @@ fn extract_flat_guard_sanitizers_rec(
             }
             return;
         }
+        if let Some(anon_fields) = fb.var_validator_field_charsets.get(&v).cloned() {
+            // Anonymous `Class.new { validates :field, format: { with: /\A...\z/ } }.new` validator:
+            // ONLY narrow fields whose anchored `\A...\z` format regex compiled to a closed `CharSet128`!
+            for (fname, cs) in anon_fields {
+                let target_v = fb
+                    .field_write_targets
+                    .get(&(v, fname.clone()))
+                    .copied()
+                    .unwrap_or_else(|| fb.alloc_tmp());
+                fb.jakarta_field_guard_targets
+                    .entry(target_v)
+                    .or_default()
+                    .push((v, fname.clone()));
+                guards.push(GuardSpec {
+                    var_id: target_v,
+                    parent_var: fb.root_parent_var(target_v),
+                    clear_mask: charset::hazards_cleared_by_charset(cs),
+                    charset_mask: Some(cs),
+                    clear_typestate: 0,
+                    remerge_base_var: None,
+                    on_true: !negated,
+                });
+            }
+            return;
+        }
         // SOUNDNESS (Red-Team 7): NEVER fall back to unconditional `ALL_INJECTION_HAZ` on
         // unknown Ruby `obj.valid?` (e.g. `ActiveRecord#valid?` with `presence: true` only)!
+        return;
+    }
+
+    // 6b. Ruby schema validation guard `schema.call(field: expr).success?`:
+    //     ONLY narrows `expr` when `schema` has a proven anchored `\A...\z` `format?:` charset
+    //     for `field` recorded in `fb.var_validator_field_charsets`!
+    if lang == FlatLang::Ruby
+        && slice.len() >= 6
+        && node_text(*slice.last().unwrap()).trim() == "success?"
+        && node_text(slice[slice.len() - 2]).trim() == "."
+        && slice[slice.len() - 3].kind() == "parenthesized"
+        && node_text(slice[slice.len() - 4]).trim() == "call"
+        && node_text(slice[slice.len() - 5]).trim() == "."
+        && let Some((schema_v, _, _, _)) =
+            resolve_flat_guarded_target(fb, &slice[..slice.len() - 5], lang)
+        && let Some(schema_fields) = fb.var_validator_field_charsets.get(&schema_v).cloned()
+    {
+        let call_inner = flat_block_inner(slice[slice.len() - 3], lang);
+        for arg_sl in split_flat_args(&call_inner) {
+            let (fname_opt, val_sl): (Option<String>, &[NodeRef<'_, '_>]) =
+                if arg_sl.len() >= 3 && node_text(arg_sl[1]).trim() == ":" {
+                    (
+                        Some(node_text(arg_sl[0]).trim().to_ascii_lowercase()),
+                        &arg_sl[2..],
+                    )
+                } else if arg_sl.len() >= 2 && node_text(arg_sl[0]).trim().ends_with(':') {
+                    (
+                        Some(
+                            node_text(arg_sl[0])
+                                .trim()
+                                .trim_end_matches(':')
+                                .to_ascii_lowercase(),
+                        ),
+                        &arg_sl[1..],
+                    )
+                } else {
+                    (None, arg_sl)
+                };
+            if let Some(fname) = fname_opt
+                && let Some((_, cs)) = schema_fields.iter().find(|(f, _)| *f == fname)
+                && let Some((tv, tpvar, _, _)) = resolve_flat_guarded_target(fb, val_sl, lang)
+            {
+                guards.push(GuardSpec {
+                    var_id: tv,
+                    parent_var: tpvar,
+                    clear_mask: charset::hazards_cleared_by_charset(*cs),
+                    charset_mask: Some(*cs),
+                    clear_typestate: 0,
+                    remerge_base_var: None,
+                    on_true: !negated,
+                });
+            }
+        }
         return;
     }
 
@@ -27834,8 +29045,15 @@ fn extract_flat_guard_sanitizers_rec(
             )
         {
             let is_inline_url_host_proj = is_url_host && !fb.url_host_vars.contains(&v);
+            // Ruby stdlib `URI.parse` strictly raises `URI::InvalidURIError` on raw `\r`/`\n`;
+            // a non-empty anchored host match on `URI.parse(data).host` proves `data` contains
+            // neither raw CR/LF nor an untrusted host!
             let clear_mask = if is_url_host && (pvar.is_some() || is_inline_url_host_proj) {
-                HAZ_SSRF | HAZ_REDIRECT
+                if lang == FlatLang::Ruby {
+                    HAZ_SSRF | HAZ_REDIRECT | HAZ_HEADER
+                } else {
+                    HAZ_SSRF | HAZ_REDIRECT
+                }
             } else {
                 charset::hazards_cleared_by_charset(cs)
             };
@@ -28091,11 +29309,14 @@ fn lower_flat_call(
     let mut arg_texts = Vec::new();
     let mut arg_const_strs = Vec::new();
     for sl in arg_slices {
-        // Keep full labeled text (`contentsOf: url`, `contentsOfFile: p`, `body: x`, `sql: q`)
-        // in `arg_texts` for catalog matching, while stripping `label:` for expression lowering!
+        // Keep full labeled text (`contentsOf: url`, `contentsOfFile: p`, `body: x`, `sql: q`,
+        // Ruby `filter: ...`, `locals: { ... }`) in `arg_texts` for catalog matching, while
+        // stripping both 2-token `label : expr` and Ruby 1-token `label: expr` for lowering!
         let full_text: String = sl.iter().map(|n| node_text(*n)).collect();
         let expr_sl = if sl.len() >= 3 && node_text(sl[1]).trim() == ":" {
             &sl[2..]
+        } else if sl.len() >= 2 && node_text(sl[0]).trim().ends_with(':') {
+            &sl[1..]
         } else {
             *sl
         };
@@ -28105,8 +29326,53 @@ fn lower_flat_call(
         arg_vars.push(v);
     }
 
+    // Ruby Sinatra `content_type :html` / `content_type "text/html"`: track HTML response mode
+    // so subsequent `stream do |out| out << ... end` and tail string returns emit XSS cleanly!
+    if lang == FlatLang::Ruby
+        && callee_lower == "content_type"
+        && arg_texts
+            .first()
+            .is_some_and(|a| a.to_ascii_lowercase().contains("html"))
+    {
+        fb.ruby_html_content_type = true;
+        return fb.emit_unknown_clean(span);
+    }
+
     let resolved_recv_var = recv_expr_var
         .or_else(|| recv_str.and_then(|r| is_simple_ident(r).then(|| fb.get_or_alloc_var(r))));
+
+    // Kotlin `.apply { append(user) }` / `.run { ... }`: when an unqualified mutator method
+    // executes inside an implicit-receiver scope block, propagate argument taint into `apply_recv_var`!
+    if lang == FlatLang::Kotlin
+        && resolved_recv_var.is_none()
+        && let Some(apply_rv) = fb.apply_recv_var
+        && matches!(
+            method_lower.as_str(),
+            "append" | "appendline" | "write" | "add" | "addall" | "put" | "putall" | "set"
+        )
+        && !arg_vars.is_empty()
+    {
+        let merge_aux = if matches!(method_lower.as_str(), "append" | "appendline" | "write") {
+            MERGE_STR_CONCAT
+        } else {
+            0
+        };
+        for &av in &arg_vars {
+            fb.emit(
+                MapleInst {
+                    op: OP_MERGE,
+                    aux: merge_aux,
+                    dst: apply_rv,
+                    src1: apply_rv,
+                    src2: av,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_merge_metadata(apply_rv, apply_rv, av);
+        }
+        return apply_rv;
+    }
 
     // SOUNDNESS (Red-Team Parity): Any in-place container mutator in Ruby / Kotlin / Swift
     // invalidates constant-allowlist / constant-map immutability on its receiver!
@@ -28360,6 +29626,42 @@ fn lower_flat_call(
         );
         fb.safe_deser_vars.insert(dst);
         return dst;
+    }
+    // JEP 290 `ObjectInputFilter.Config.createFilter("com.acme.JobSpec;!*")`:
+    // Provably safe ONLY when pattern is a constant string whose semicolon-separated clauses end
+    // with reject-all `!*` and contain no preceding bare accept-all `*`!
+    if lang == FlatLang::Kotlin
+        && method_lower == "createfilter"
+        && callee_lower.contains("objectinputfilter")
+    {
+        let dst = fb.emit_unknown_clean(span);
+        if let Some(Some(pat)) = arg_const_strs.first()
+            && is_strict_jep290_allowlist_filter(pat)
+        {
+            fb.safe_deser_filter_vars.insert(dst);
+        }
+        return dst;
+    }
+    if lang == FlatLang::Kotlin
+        && method_lower == "setobjectinputfilter"
+        && let Some(rv) = resolved_recv_var.or(fb.apply_recv_var)
+        && arg_vars
+            .first()
+            .is_some_and(|f| fb.safe_deser_filter_vars.contains(f))
+    {
+        fb.emit(
+            MapleInst {
+                op: OP_TYPESTATE,
+                aux: TS_OP_SET,
+                dst: rv,
+                src1: 0,
+                src2: 0,
+                imm: TS_DESER_SAFE,
+            },
+            span,
+        );
+        fb.safe_deser_vars.insert(rv);
+        return rv;
     }
 
     // 1b. Compiled regex tracking (`Regex(pat)`, `NSRegularExpression(pattern: pat)`, `Pattern.compile(pat)`, `Regexp.new(pat)`)
@@ -28726,6 +30028,61 @@ fn lower_flat_call(
         return dst;
     }
 
+    // 1c-2. Kotlin `mapOf("k" to v, ...)` / `mutableMapOf(...)` / `hashMapOf(...)`
+    if lang == FlatLang::Kotlin
+        && matches!(
+            method_lower.as_str(),
+            "mapof" | "mutablemapof" | "hashmapof" | "linkedmapof"
+        )
+    {
+        let dst = fb.emit_unknown_clean(span);
+        let mut all_const_vals = !arg_slices.is_empty();
+        for sl in arg_slices {
+            if let Some(to_pos) = sl.iter().position(|n| node_text(*n).trim() == "to")
+                && to_pos > 0
+                && to_pos + 1 < sl.len()
+            {
+                let k_txt: String = sl[..to_pos].iter().map(|n| node_text(*n)).collect();
+                let kt = k_txt.trim();
+                let vv = lower_flat_expr(fb, &sl[to_pos + 1..], lang, span, depth + 1);
+                if !fb.var_const_str.contains_key(&vv) && !fb.var_const_int.contains_key(&vv) {
+                    all_const_vals = false;
+                }
+                if is_quoted_string_literal_text(kt) {
+                    let sk = unquote_string(kt);
+                    fb.emit(
+                        MapleInst {
+                            op: OP_STORE_KEY,
+                            aux: 1,
+                            dst,
+                            src1: 0,
+                            src2: vv,
+                            imm: fnv1a_56(sk.as_bytes()),
+                        },
+                        span,
+                    );
+                }
+                fb.emit(
+                    MapleInst {
+                        op: OP_MERGE,
+                        aux: 0,
+                        dst,
+                        src1: dst,
+                        src2: vv,
+                        imm: 0,
+                    },
+                    span,
+                );
+            } else {
+                all_const_vals = false;
+            }
+        }
+        if method_lower == "mapof" && all_const_vals {
+            fb.const_value_maps.insert(dst);
+        }
+        return dst;
+    }
+
     // 1d-sandbox. Exact stdlib/OS non-root app-sandbox directory calls (ONLY when untainted!):
     //   - Android `getFilesDir()`, `getCacheDir()`, `getExternalFilesDir(...)`, `getNoBackupFilesDir()`
     //   - Apple Foundation `FileManager.default.urls(for: .documentDirectory | .cachesDirectory | ...)`
@@ -28746,10 +30103,12 @@ fn lower_flat_call(
         return dst;
     }
 
-    // 1d. Relational URL / Path parser projections (`URI.parse(data)`, `URL(string: s)`,
+    // 1d. Relational URL / Path parser projections (`URI.parse(data)`, `URI.create(data)`, `URL(string: s)`,
     //     `URL(fileURLWithPath: p)`, `url.appendingPathComponent(x)`, `.host`, `.canonicalFile`, etc.)
-    if (matches!(callee_lower.as_str(), "uri.parse" | "uri" | "url")
-        || matches!(method.as_str(), "URL" | "URI") && recv_str.is_none())
+    if (matches!(
+        callee_lower.as_str(),
+        "uri.parse" | "uri.create" | "uri" | "url"
+    ) || matches!(method.as_str(), "URL" | "URI") && recv_str.is_none())
         && let Some(&src_v) = arg_vars.first()
     {
         let is_file_url = arg_texts
@@ -29046,7 +30405,9 @@ fn lower_flat_call(
         if clear != ALL_INJECTION_HAZ {
             fb.encoded_vars.insert(san_var, pre_encode);
         }
-        if let Some(cs) = charset::charset_for_builtin_sanitizer(&callee_lower) {
+        if let Some(cs) =
+            charset::charset_for_builtin_sanitizer_for_lang(&callee_lower, fb.language)
+        {
             let mask_idx = fb.intern_charset_mask(cs);
             let dst = fb.alloc_tmp();
             fb.emit(
@@ -29155,9 +30516,12 @@ fn lower_flat_call(
             spec
         };
 
-        // Typestate override 2: SnakeYAML `Yaml(SafeConstructor(...))` -> `TS_DESER_SAFE`
+        // Typestate override 2: SnakeYAML `Yaml(SafeConstructor(...))` & JEP 290 `ObjectInputFilter` -> `TS_DESER_SAFE`
         if spec.rule_id == 6
-            && method_lower == "load"
+            && matches!(
+                method_lower.as_str(),
+                "load" | "readobject" | "readunshared"
+            )
             && let Some(rv) = resolved_recv_var
             && fb.safe_deser_vars.contains(&rv)
         {
@@ -29438,31 +30802,84 @@ fn lower_flat_call(
         return dst;
     }
 
-    // Pure taint-preserving transformers & reversible de-sanitizing decoders in Kotlin/Swift/Ruby
+    // Pure taint-preserving transformers & reversible de-sanitizing decoders in Kotlin/Swift/Ruby.
+    // SOUNDNESS: Decoders (`Array#pack`, `Base64.decode64`, `CGI.unescape`, etc.) can synthesize
+    // arbitrary breakout bytes from restricted-alphabet inputs (e.g. `[hex_validated].pack("H*")`),
+    // so they MUST NEVER inherit narrowed charsets or cleared hazards from their input!
     let is_flat_desan_decoder = catalog::is_desanitizing_decoder(&callee_lower, &method_lower)
         || (method_lower == "decode"
             && recv_type_opt
                 .as_deref()
                 .is_some_and(|t| t.to_ascii_lowercase().contains("base64")));
     if is_flat_desan_decoder {
-        let arg_var = arg_vars.first().copied().or(resolved_recv_var);
-        if let Some(av) = arg_var
-            && let Some(&pre_encode_var) = fb.encoded_vars.get(&av)
-        {
-            let dst = fb.alloc_tmp();
-            fb.emit(
-                MapleInst {
-                    op: OP_COPY,
-                    aux: 0,
-                    dst,
-                    src1: pre_encode_var,
-                    src2: 0,
-                    imm: 0,
-                },
-                span,
-            );
-            fb.emit_copy_metadata(dst, pre_encode_var);
-            return dst;
+        let payload_var = if method_lower == "pack" && resolved_recv_var.is_some() {
+            resolved_recv_var
+        } else {
+            arg_vars.first().copied().or(resolved_recv_var)
+        };
+        if let Some(av) = payload_var {
+            let pre_encode_opt = fb.encoded_vars.get(&av).copied().or_else(|| {
+                fb.var_list_items
+                    .get(&av)
+                    .and_then(|items| items.iter().find_map(|iv| fb.encoded_vars.get(iv).copied()))
+            });
+            if let Some(pre_encode_var) = pre_encode_opt {
+                let dst = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_COPY,
+                        aux: 0,
+                        dst,
+                        src1: pre_encode_var,
+                        src2: 0,
+                        imm: 0,
+                    },
+                    span,
+                );
+                fb.emit_copy_metadata(dst, pre_encode_var);
+                return dst;
+            }
+            // If input (or a list element in `[x].pack("H*")`) originates from an attacker source
+            // or parameter (even if previously narrowed by a hex/base64 regex guard!), decoding
+            // widens the surviving alphabet back to `MapleCharSet128::ALL` and `ALL_INJECTION_HAZ`!
+            let mut src_bits =
+                fb.var_source_mask.get(&av).copied().unwrap_or(0) & maple_abi::ALL_SOURCE_BITS;
+            let mut param_bits = fb
+                .var_param_origin
+                .get(&av)
+                .map(|&p| param_tag_bit(p))
+                .unwrap_or(0);
+            if let Some(items) = fb.var_list_items.get(&av) {
+                for &iv in items {
+                    src_bits |= fb.var_source_mask.get(&iv).copied().unwrap_or(0)
+                        & maple_abi::ALL_SOURCE_BITS;
+                    if let Some(&p) = fb.var_param_origin.get(&iv) {
+                        param_bits |= param_tag_bit(p);
+                    }
+                }
+            }
+            if src_bits != 0 || param_bits != 0 {
+                let restored_mask = src_bits | param_bits | ALL_INJECTION_HAZ;
+                let dst = fb.alloc_tmp();
+                fb.emit(
+                    MapleInst {
+                        op: OP_SOURCE,
+                        aux: 0,
+                        dst,
+                        src1: 0,
+                        src2: 0,
+                        imm: restored_mask,
+                    },
+                    span,
+                );
+                if src_bits != 0 {
+                    fb.var_source_mask.insert(dst, src_bits | ALL_INJECTION_HAZ);
+                }
+                if let Some(&p) = fb.var_param_origin.get(&av) {
+                    fb.var_param_origin.insert(dst, p);
+                }
+                return dst;
+            }
         }
     }
     if is_flat_desan_decoder
@@ -29517,7 +30934,9 @@ fn lower_flat_call(
                 fb.record_derived_from(res, rv);
             }
         }
-        if let Some(cs) = charset::charset_for_builtin_sanitizer(&callee_lower) {
+        if let Some(cs) =
+            charset::charset_for_builtin_sanitizer_for_lang(&callee_lower, fb.language)
+        {
             let pre_encode = fb.encoded_vars.get(&res).copied().unwrap_or(res);
             let mask_idx = fb.intern_charset_mask(cs);
             let narrowed = fb.alloc_tmp();
@@ -29668,7 +31087,28 @@ fn lower_flat_call(
         }
     }
     if is_ctor_call && !arg_vars.is_empty() {
-        for &av in &arg_vars {
+        for (idx, &av) in arg_vars.iter().enumerate() {
+            // For Ruby keyword args (`OpenStruct.new(payload: x)`, `Data.define(:payload).new(payload: x)`),
+            // also emit key-sensitive `OP_STORE_KEY` so `.payload` reads `x`'s taint accurately!
+            if lang == FlatLang::Ruby
+                && let Some(atxt) = arg_texts.get(idx)
+                && let Some((k_raw, _)) = atxt.split_once(':')
+            {
+                let kt = k_raw.trim();
+                if is_simple_ident(kt) {
+                    fb.emit(
+                        MapleInst {
+                            op: OP_STORE_KEY,
+                            aux: 1,
+                            dst: ret_var,
+                            src1: 0,
+                            src2: av,
+                            imm: fnv1a_56(kt.as_bytes()),
+                        },
+                        span,
+                    );
+                }
+            }
             fb.emit(
                 MapleInst {
                     op: OP_MERGE,
@@ -31879,6 +33319,18 @@ fn lower_flat_lifted_closure(
                         }
                     }
                 }
+            } else if slice.first().is_some_and(|n| node_text(*n).trim() == "->")
+                && slice.len() >= 3
+            {
+                // Bare-param stabby lambda: `-> v { ... }` or `-> a, b { ... }`
+                for &pn in &slice[1..slice.len() - 1] {
+                    if is_ident_node(pn) {
+                        let pn_s = node_text(pn).trim().to_string();
+                        if !params.iter().any(|(n, _)| n == &pn_s) {
+                            params.push((pn_s, String::new()));
+                        }
+                    }
+                }
             }
             if blk_inner
                 .first()
@@ -32355,10 +33807,108 @@ fn prescan_jakarta_pattern_fields(
     }
 }
 
+/// UTF-8-safe Ruby line comment stripper: scans raw bytes outside strings/`/.../` regexes to
+/// locate `#` (which as an ASCII byte is guaranteed to lie on a UTF-8 char boundary) and returns
+/// `&raw_line[..comment_end]` without byte-to-char Latin-1 corruption (Law 10).
+fn strip_ruby_line_comment_utf8(raw_line: &str) -> &str {
+    let b = raw_line.as_bytes();
+    let mut idx = 0usize;
+    let mut quote: u8 = 0;
+    while idx < b.len() {
+        if quote != 0 {
+            if b[idx] == b'\\' && idx + 1 < b.len() {
+                idx += 2;
+                continue;
+            }
+            if b[idx] == quote {
+                quote = 0;
+            }
+            idx += 1;
+            continue;
+        }
+        if matches!(b[idx], b'"' | b'\'' | b'/') {
+            quote = b[idx];
+            idx += 1;
+            continue;
+        }
+        if b[idx] == b'#' {
+            return &raw_line[..idx];
+        }
+        idx += 1;
+    }
+    raw_line
+}
+
+/// Extracts a `/.../<flags>` Ruby slash regex literal including ALL trailing ASCII alphabetic
+/// flags (`/m`, `/x`, `/i`, etc.) so `compile_anchored_regex_charset_for_lang` faithfully
+/// evaluates and rejects unsafe modifiers like `/x` or `/m`.
+fn extract_ruby_slash_regex_with_flags(pat_rest: &str) -> Option<&str> {
+    let after_slash = pat_rest.strip_prefix('/')?;
+    let bytes = after_slash.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'/' {
+            // `i + 2` is the byte offset in `pat_rest` immediately after the closing `/`.
+            let full_bytes = pat_rest.as_bytes();
+            let mut end = i + 2;
+            while end < full_bytes.len() && full_bytes[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            return Some(&pat_rest[..end]);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extracts `(field_name, CharSet128)` pairs from Ruby schema blocks declaring
+/// `required(:field).filled(:string, format?: /\A...\z/)`.
+/// SOUNDNESS: ONLY accepts `required(:field)` (never `optional`/`maybe`), strips `#` comments
+/// UTF-8-safely, preserves trailing regex flags (`/m`, `/x`, `/i`), and strictly enforces Ruby
+/// `\A...\z` anchoring via `compile_anchored_regex_charset_for_lang`.
+fn extract_ruby_schema_format_charsets(blk_src: &str) -> Vec<(String, MapleCharSet128)> {
+    let mut out = Vec::new();
+    for raw_line in blk_src.lines() {
+        let line = strip_ruby_line_comment_utf8(raw_line);
+        let Some(req_pos) = line.find("required(") else {
+            continue;
+        };
+        let rest = line[req_pos + "required(".len()..].trim_start();
+        if rest.contains("maybe(") {
+            continue;
+        }
+        let Some(after_colon) = rest.strip_prefix(':') else {
+            continue;
+        };
+        let Some(fname) = after_colon
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(fmt_pos) = rest.find("format?:") else {
+            continue;
+        };
+        let pat_rest = rest[fmt_pos + "format?:".len()..].trim_start();
+        if let Some(full_re) = extract_ruby_slash_regex_with_flags(pat_rest)
+            && let Some(cs) =
+                charset::compile_anchored_regex_charset_for_lang(full_re, "ruby", true, true)
+        {
+            out.push((fname.to_ascii_lowercase(), cs));
+        }
+    }
+    out
+}
+
 /// Pre-scans Ruby source for Rails `validates :field, format: { with: /\A...\z/ }` declarations,
 /// strictly enforcing Ruby `\A...\z` anchoring via `compile_anchored_regex_charset_for_lang`.
-/// SOUNDNESS (Red-Team 7): strips `#` comments and rejects conditional/nullable validations
-/// (`if:`, `unless:`, `on:`, `allow_blank:`, `allow_nil:`).
+/// SOUNDNESS (Red-Team 7): strips `#` comments UTF-8-safely, preserves trailing regex flags,
+/// and rejects conditional/nullable validations (`if:`, `unless:`, `on:`, `allow_blank:`, `allow_nil:`).
 fn prescan_rails_validates_fields(
     source: &str,
     classes: &mut HashSet<String>,
@@ -32366,36 +33916,7 @@ fn prescan_rails_validates_fields(
 ) {
     let mut cur_class = String::new();
     for raw_line in source.lines() {
-        // Strip Ruby `#` comments outside strings and `/.../` regexes
-        let mut line = String::with_capacity(raw_line.len());
-        let b = raw_line.as_bytes();
-        let mut idx = 0;
-        let mut quote: u8 = 0;
-        while idx < b.len() {
-            if quote != 0 {
-                line.push(b[idx] as char);
-                if b[idx] == b'\\' && idx + 1 < b.len() {
-                    idx += 1;
-                    line.push(b[idx] as char);
-                } else if b[idx] == quote {
-                    quote = 0;
-                }
-                idx += 1;
-                continue;
-            }
-            if matches!(b[idx], b'"' | b'\'' | b'/') {
-                quote = b[idx];
-                line.push(b[idx] as char);
-                idx += 1;
-                continue;
-            }
-            if b[idx] == b'#' {
-                break;
-            }
-            line.push(b[idx] as char);
-            idx += 1;
-        }
-        let t = line.trim();
+        let t = strip_ruby_line_comment_utf8(raw_line).trim();
         if let Some(rest) = t.strip_prefix("class ")
             && let Some(cname) = rest
                 .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -32425,25 +33946,12 @@ fn prescan_rails_validates_fields(
                 && let Some(with_pos) = rest.find("with:")
             {
                 let pat_rest = rest[with_pos + 5..].trim_start();
-                if let Some(after_slash) = pat_rest.strip_prefix('/') {
-                    let bytes = after_slash.as_bytes();
-                    let mut i = 0;
-                    while i < bytes.len() {
-                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                            i += 2;
-                            continue;
-                        }
-                        if bytes[i] == b'/' {
-                            let full_re = &pat_rest[..=i + 1];
-                            if let Some(cs) = charset::compile_anchored_regex_charset_for_lang(
-                                full_re, "ruby", true, true,
-                            ) {
-                                out.insert((cur_class.clone(), fname.to_ascii_lowercase()), cs);
-                            }
-                            break;
-                        }
-                        i += 1;
-                    }
+                if let Some(full_re) = extract_ruby_slash_regex_with_flags(pat_rest)
+                    && let Some(cs) = charset::compile_anchored_regex_charset_for_lang(
+                        full_re, "ruby", true, true,
+                    )
+                {
+                    out.insert((cur_class.clone(), fname.to_ascii_lowercase()), cs);
                 }
             }
         }
