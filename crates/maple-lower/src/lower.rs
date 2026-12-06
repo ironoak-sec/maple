@@ -134,6 +134,9 @@ pub struct LoweredFunction {
     pub charset_masks: Vec<MapleCharSet128>,
     /// Basic block indices directly terminated by a built-in `noreturn` call (`abort`, `exit`, etc.).
     pub noreturn_blocks: Vec<u16>,
+    /// Bitmask of `param_tag_bit(p)` for compile-time typed directory parameters (`File`, `Path`,
+    /// `URL`, `PathBuf`, `Dir`) proven as relational path confinement bases (`cand ⊆ destDir`).
+    pub guarded_dir_param_bits: u64,
 }
 
 /// Call site emitted with `OP_CALL_SUMMARY.imm = u32::MAX` pending cross-file linking.
@@ -513,11 +516,13 @@ fn prescan_file_lower_ctx<'s>(
                     "init_declarator" | "init_declarator_list" | "unresolved_init_declarator"
                 ) {
                     if let Some((alias, target)) = extract_c_fn_ptr_alias(node_text(ch)) {
+                        file_global_vars.insert(alias.clone());
                         c_fn_ptr_aliases.insert(alias, target);
                         matched_fn_ptr = true;
-                    }
-                    for id in collect_identifiers_vec(ch) {
-                        file_global_vars.insert(id);
+                    } else if !node_text(ch).contains('(') {
+                        for id in collect_identifiers_vec(ch) {
+                            file_global_vars.insert(id);
+                        }
                     }
                 }
             }
@@ -1072,6 +1077,10 @@ struct GuardSpec {
     clear_mask: u64,
     charset_mask: Option<MapleCharSet128>,
     clear_typestate: u64,
+    /// When a canonicalized path-containment guard proves `cand ⊆ B` against a typed directory
+    /// parameter `B`, re-emit `OP_SINK(HAZ_PATH, B)` at downstream path sinks so inter-procedural
+    /// taint flowing into `B` STILL fires while `entry` taint is confined!
+    remerge_base_var: Option<u16>,
     on_true: bool,
 }
 
@@ -1083,6 +1092,7 @@ struct FlowSnapshot {
     var_str_flags: HashMap<u16, u8>,
     c_uninit_vars: HashSet<u16>,
     validated_field_charsets: HashMap<(u16, String), MapleCharSet128>,
+    path_confined_to_base: HashMap<u16, u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1177,6 +1187,31 @@ struct FnBuilder<'s> {
     /// Variables produced by a path canonicalizer (`path.resolve`, `realpath`, `filepath.Clean`,
     /// `normalize`, `getCanonicalPath`, `toRealPath`) so `..` segments are eliminated!
     canonicalized_path_vars: HashSet<u16>,
+    /// Variables produced by exact untainted stdlib/OS non-root app-sandbox directory APIs
+    /// (Android `context.filesDir`/`cacheDir`, Apple `FileManager.default.urls(for: .documentDirectory, ...)`,
+    /// .NET `Environment.GetFolderPath(...)`, Go `os.UserHomeDir()`/`UserConfigDir()`/`UserCacheDir()`).
+    trusted_non_root_dir_vars: HashSet<u16>,
+    /// Untainted typed directory parameters (`File`/`java.io.File`/`Path`/`java.nio.file.Path`/
+    /// `URL`/`Foundation.URL`/`PathBuf`/`Dir` — NEVER raw `String`!) with `var_source_mask == 0`,
+    /// for relational path confinement guards (`cand.startsWith(B + sep)` / `Path.startsWith(B)`).
+    typed_dir_param_vars: HashSet<u16>,
+    /// Clean non-root base directory variables that provably end with a strict directory separator
+    /// (e.g., `val prefix = baseDir.canonicalPath + File.separator`, `let prefix = baseURL.path + "/"`),
+    /// mapped to the optional typed directory parameter base variable they derive from.
+    trusted_base_prefix_with_sep_vars: HashMap<u16, Option<u16>>,
+    /// Path-sensitive map from a relationally confined canonical path var (`cand ⊆ B`) to its
+    /// typed directory parameter base var `B`, so downstream `HAZ_PATH` sinks preserve `B`'s
+    /// inter-procedural taint while keeping the confined entry safe.
+    path_confined_to_base: HashMap<u16, u16>,
+    /// Bitmask of `param_tag_bit(p)` for typed directory params proven as confinement bases.
+    guarded_dir_param_bits: u64,
+    /// Immutable (`val` in Kotlin, `let` in Swift — NEVER `var` or `open val`) constant string,
+    /// resolved type, and trusted non-root dir bindings in the current flat scope, inherited by
+    /// inner methods and trailing-lambda closures when unshadowed and untainted.
+    immutable_const_strs: HashMap<String, String>,
+    immutable_var_types: HashMap<String, String>,
+    immutable_trusted_dirs: HashSet<String>,
+    immutable_trusted_prefixes: HashSet<String>,
     xml_parser_vars: HashSet<u16>,
     /// Python `xml.sax.make_parser()` safe parser instances (cleared if external entities are enabled).
     safe_xml_parsers: HashSet<u16>,
@@ -1353,6 +1388,15 @@ impl<'s> FnBuilder<'s> {
             url_scheme_vars: HashSet::new(),
             path_vars: HashSet::new(),
             canonicalized_path_vars: HashSet::new(),
+            trusted_non_root_dir_vars: HashSet::new(),
+            typed_dir_param_vars: HashSet::new(),
+            trusted_base_prefix_with_sep_vars: HashMap::new(),
+            path_confined_to_base: HashMap::new(),
+            guarded_dir_param_bits: 0,
+            immutable_const_strs: HashMap::new(),
+            immutable_var_types: HashMap::new(),
+            immutable_trusted_dirs: HashSet::new(),
+            immutable_trusted_prefixes: HashSet::new(),
             xml_parser_vars: HashSet::new(),
             safe_xml_parsers: HashSet::new(),
             safe_deser_vars: HashSet::new(),
@@ -1482,6 +1526,7 @@ impl<'s> FnBuilder<'s> {
             var_str_flags: self.var_str_flags.clone(),
             c_uninit_vars: self.c_uninit_vars.clone(),
             validated_field_charsets: self.validated_field_charsets.clone(),
+            path_confined_to_base: self.path_confined_to_base.clone(),
         }
     }
 
@@ -1492,6 +1537,7 @@ impl<'s> FnBuilder<'s> {
         self.var_str_flags = snap.var_str_flags.clone();
         self.c_uninit_vars = snap.c_uninit_vars.clone();
         self.validated_field_charsets = snap.validated_field_charsets.clone();
+        self.path_confined_to_base = snap.path_confined_to_base.clone();
     }
 
     fn join_flow_states(&mut self, a: &FlowSnapshot, b: &FlowSnapshot) {
@@ -1531,12 +1577,19 @@ impl<'s> FnBuilder<'s> {
                 val_fields.insert(k.clone(), cs_a.union(cs_b));
             }
         }
+        let mut confined = HashMap::new();
+        for (&k, &ba) in &a.path_confined_to_base {
+            if b.path_confined_to_base.get(&k) == Some(&ba) {
+                confined.insert(k, ba);
+            }
+        }
         self.var_const_str = strs;
         self.var_const_int = ints;
         self.var_list_items = lists;
         self.var_str_flags = sflags;
         self.c_uninit_vars = uninit;
         self.validated_field_charsets = val_fields;
+        self.path_confined_to_base = confined;
     }
 
     fn lookup_allowlist_charset(&self, raw_name: &str) -> Option<MapleCharSet128> {
@@ -1615,6 +1668,97 @@ impl<'s> FnBuilder<'s> {
                 self.var_types
                     .insert(format!("self.{fname}"), ftype.clone());
             }
+        }
+    }
+
+    /// Propagates immutable (`val` in Kotlin, `let` in Swift — NEVER `var`) enclosing/class-scope
+    /// constant string, resolved type, and trusted non-root dir bindings into an inner method or
+    /// trailing-lambda `FnBuilder`, skipping any name shadowed by `shadowed_params`.
+    fn seed_inherited_immutable_bindings(
+        &mut self,
+        parent: &FnBuilder<'_>,
+        shadowed_params: &[(String, String)],
+    ) {
+        let shadowed: HashSet<String> = shadowed_params
+            .iter()
+            .map(|(n, _)| normalize_var_name(self.language, n))
+            .collect();
+        for (name, cs) in &parent.immutable_const_strs {
+            if shadowed.contains(name) {
+                continue;
+            }
+            self.immutable_const_strs.insert(name.clone(), cs.clone());
+            let v = self.get_or_alloc_var(name);
+            self.var_const_str.insert(v, cs.clone());
+        }
+        for (name, ty) in &parent.immutable_var_types {
+            if shadowed.contains(name) {
+                continue;
+            }
+            self.immutable_var_types.insert(name.clone(), ty.clone());
+            self.var_types.insert(name.clone(), ty.clone());
+            let v = self.get_or_alloc_var(name);
+            self.var_resolved_type.insert(v, ty.clone());
+            if matches!(ty.as_str(), "Path" | "File" | "URL" | "PathBuf" | "Dir") {
+                self.path_vars.insert(v);
+            }
+        }
+        for name in &parent.immutable_trusted_dirs {
+            if shadowed.contains(name) {
+                continue;
+            }
+            self.immutable_trusted_dirs.insert(name.clone());
+            let v = self.get_or_alloc_var(name);
+            self.trusted_non_root_dir_vars.insert(v);
+            self.path_vars.insert(v);
+        }
+        for name in &parent.immutable_trusted_prefixes {
+            if shadowed.contains(name) {
+                continue;
+            }
+            self.immutable_trusted_prefixes.insert(name.clone());
+            let v = self.get_or_alloc_var(name);
+            self.trusted_base_prefix_with_sep_vars.insert(v, None);
+            self.path_vars.insert(v);
+        }
+    }
+
+    fn clear_immutable_binding(&mut self, name: &str) {
+        let norm = normalize_var_name(self.language, name);
+        self.immutable_const_strs.remove(&norm);
+        self.immutable_var_types.remove(&norm);
+        self.immutable_trusted_dirs.remove(&norm);
+        self.immutable_trusted_prefixes.remove(&norm);
+    }
+
+    fn record_immutable_binding_from_var(&mut self, name: &str, v: u16) {
+        let norm = normalize_var_name(self.language, name);
+        self.clear_immutable_binding(&norm);
+        if self.var_source_mask.get(&v).copied().unwrap_or(0) != 0
+            || self.var_param_origin.contains_key(&v)
+        {
+            return;
+        }
+        if let Some(cs) = self.var_const_str.get(&v).cloned() {
+            self.immutable_const_strs.insert(norm.clone(), cs);
+        }
+        if let Some(ty) = self
+            .var_resolved_type
+            .get(&v)
+            .cloned()
+            .or_else(|| self.var_types.get(&norm).cloned())
+        {
+            self.immutable_var_types.insert(norm.clone(), ty);
+        }
+        if self.trusted_non_root_dir_vars.contains(&v) {
+            self.immutable_trusted_dirs.insert(norm.clone());
+        }
+        if self
+            .trusted_base_prefix_with_sep_vars
+            .get(&v)
+            .is_some_and(|base_opt| base_opt.is_none())
+        {
+            self.immutable_trusted_prefixes.insert(norm);
         }
     }
 
@@ -1911,6 +2055,26 @@ impl<'s> FnBuilder<'s> {
         } else {
             self.canonicalized_path_vars.remove(&dst);
         }
+        if self.trusted_non_root_dir_vars.contains(&src) {
+            self.trusted_non_root_dir_vars.insert(dst);
+        } else {
+            self.trusted_non_root_dir_vars.remove(&dst);
+        }
+        if self.typed_dir_param_vars.contains(&src) {
+            self.typed_dir_param_vars.insert(dst);
+        } else {
+            self.typed_dir_param_vars.remove(&dst);
+        }
+        if let Some(&base_opt) = self.trusted_base_prefix_with_sep_vars.get(&src) {
+            self.trusted_base_prefix_with_sep_vars.insert(dst, base_opt);
+        } else {
+            self.trusted_base_prefix_with_sep_vars.remove(&dst);
+        }
+        if let Some(&base_v) = self.path_confined_to_base.get(&src) {
+            self.path_confined_to_base.insert(dst, base_v);
+        } else {
+            self.path_confined_to_base.remove(&dst);
+        }
         if self.xml_parser_vars.contains(&src) {
             self.xml_parser_vars.insert(dst);
         } else {
@@ -2104,6 +2268,10 @@ impl<'s> FnBuilder<'s> {
         }
         self.var_const_str.remove(&dst);
         self.var_const_int.remove(&dst);
+        self.trusted_non_root_dir_vars.remove(&dst);
+        self.typed_dir_param_vars.remove(&dst);
+        self.trusted_base_prefix_with_sep_vars.remove(&dst);
+        self.path_confined_to_base.remove(&dst);
         self.var_str_flags.insert(dst, combined);
     }
 
@@ -2280,6 +2448,19 @@ impl<'s> FnBuilder<'s> {
                     .and_modify(|m| *m |= maple_abi::BIT_HTTP_PARAM | ALL_INJECTION_HAZ)
                     .or_insert(maple_abi::BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
             }
+            // Relational path confinement: track compile-time-typed directory parameters
+            // (`File`, `java.io.File`, `Path`, `java.nio.file.Path`, `URL`, `Foundation.URL`,
+            // `PathBuf`, `Dir` — NEVER raw `String`!) ONLY when untainted (`var_source_mask == 0`).
+            if self.var_source_mask.get(&v).copied().unwrap_or(0) == 0
+                && let Some(dir_ty) = typed_dir_param_leaf_type(self.language, &norm, ptype)
+            {
+                self.typed_dir_param_vars.insert(v);
+                self.path_vars.insert(v);
+                self.var_resolved_type.insert(v, dir_ty.to_string());
+                self.var_types
+                    .entry(norm.clone())
+                    .or_insert_with(|| dir_ty.to_string());
+            }
         }
     }
 
@@ -2376,6 +2557,7 @@ impl<'s> FnBuilder<'s> {
             call_sites: self.call_sites,
             charset_masks: self.charset_masks,
             noreturn_blocks,
+            guarded_dir_param_bits: self.guarded_dir_param_bits,
         };
         (func, self.nested_functions, self.direct_findings)
     }
@@ -2415,6 +2597,18 @@ fn emit_guard_spec(fb: &mut FnBuilder<'_>, g: &GuardSpec, span: (u32, u32)) {
                 },
                 span,
             );
+        }
+        if let Some(base_var) = g.remerge_base_var {
+            fb.path_confined_to_base.insert(g.var_id, base_var);
+            for &pvar in &ancestors {
+                fb.path_confined_to_base.insert(pvar, base_var);
+            }
+            if let Some(&pidx) = fb.var_param_origin.get(&base_var).or_else(|| {
+                fb.root_parent_var(base_var)
+                    .and_then(|r| fb.var_param_origin.get(&r))
+            }) {
+                fb.guarded_dir_param_bits |= param_tag_bit(pidx);
+            }
         }
     }
     if let Some(cs) = g.charset_mask {
@@ -3382,7 +3576,7 @@ fn emit_c_memory_leak_checks(
         .filter_map(|(name, &vid)| {
             if fb.heap_alloc_vars.contains(&vid)
                 && !fb.param_names.iter().any(|p| p == name)
-                && !fb.file_ctx.file_global_vars.contains(name)
+                && (!fb.file_ctx.file_global_vars.contains(name) || fb.var_types.contains_key(name))
             {
                 Some((vid, name.clone()))
             } else {
@@ -6615,6 +6809,7 @@ fn lower_switch(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
                     clear_mask,
                     charset_mask: Some(cs),
                     clear_typestate: 0,
+                    remerge_base_var: None,
                     on_true: true,
                 },
                 parsed_cases[idx].cspan,
@@ -6923,6 +7118,7 @@ fn extract_try_validator_guards(
                         clear_mask,
                         charset_mask: Some(raw_int_cs),
                         clear_typestate: 0,
+                        remerge_base_var: None,
                         on_true: true,
                     });
                 }
@@ -6942,6 +7138,7 @@ fn extract_try_validator_guards(
                         clear_mask,
                         charset_mask: Some(raw_float_cs),
                         clear_typestate: 0,
+                        remerge_base_var: None,
                         on_true: true,
                     });
                 }
@@ -6955,6 +7152,7 @@ fn extract_try_validator_guards(
                         clear_mask,
                         charset_mask: Some(uuid_cs),
                         clear_typestate: 0,
+                        remerge_base_var: None,
                         on_true: true,
                     });
                 }
@@ -7016,6 +7214,7 @@ fn extract_try_validator_guards(
                                 clear_mask: charset::hazards_cleared_by_charset(cs),
                                 charset_mask: Some(cs),
                                 clear_typestate: 0,
+                                remerge_base_var: None,
                                 on_true: true,
                             });
                         } else if !field_cs.is_empty()
@@ -7029,6 +7228,7 @@ fn extract_try_validator_guards(
                                         clear_mask: charset::hazards_cleared_by_charset(cs),
                                         charset_mask: Some(cs),
                                         clear_typestate: 0,
+                                        remerge_base_var: None,
                                         on_true: true,
                                     });
                                 }
@@ -7060,6 +7260,7 @@ fn extract_try_validator_guards(
                                 clear_mask: charset::hazards_cleared_by_charset(cs),
                                 charset_mask: Some(cs),
                                 clear_typestate: 0,
+                                remerge_base_var: None,
                                 on_true: true,
                             });
                         }
@@ -7656,6 +7857,7 @@ fn lower_loop(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>, depth: u32) {
                     clear_mask,
                     charset_mask: Some(allowed_cs),
                     clear_typestate: 0,
+                    remerge_base_var: None,
                     on_true: true,
                 },
                 span,
@@ -11779,6 +11981,17 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
                 fb.path_vars.insert(dst);
             }
         }
+        // Android stdlib non-root app-sandbox directory properties (`context.filesDir`, `context.cacheDir`,
+        // `context.externalFilesDir`, `context.noBackupFilesDir`) when receiver is untainted.
+        if matches!(
+            fl.as_str(),
+            "filesdir" | "cachedir" | "externalfilesdir" | "nobackupfilesdir"
+        ) && fb.var_source_mask.get(&obj_var).copied().unwrap_or(0) == 0
+        {
+            fb.trusted_non_root_dir_vars.insert(dst);
+            fb.path_vars.insert(dst);
+            fb.var_resolved_type.insert(dst, "File".to_string());
+        }
         return dst;
     }
 
@@ -11833,6 +12046,15 @@ fn lower_expr(fb: &mut FnBuilder<'_>, mut node: NodeRef<'_, '_>, depth: u32) -> 
                 if is_path_comp || fb.path_vars.contains(&obj_var) {
                     fb.path_vars.insert(dst);
                 }
+            }
+            if matches!(
+                fl.as_str(),
+                "filesdir" | "cachedir" | "externalfilesdir" | "nobackupfilesdir"
+            ) && fb.var_source_mask.get(&obj_var).copied().unwrap_or(0) == 0
+            {
+                fb.trusted_non_root_dir_vars.insert(dst);
+                fb.path_vars.insert(dst);
+                fb.var_resolved_type.insert(dst, "File".to_string());
             }
             return dst;
         }
@@ -12705,6 +12927,14 @@ fn try_lower_binary_expr(
                 span,
             );
             fb.emit_merge_metadata(dst, acc, rhs);
+            if matches!(op_str, "+" | ".")
+                && is_var_clean_non_root_base(fb, acc)
+                && is_dir_sep_rhs_expr(fb, rhs, rhs_txt)
+            {
+                let base_param_opt = fb.typed_dir_param_vars.contains(&acc).then_some(acc);
+                fb.trusted_base_prefix_with_sep_vars
+                    .insert(dst, base_param_opt);
+            }
 
             // Body-Driven Closed-Delimiter Token Synthesis (concrete & symbolic):
             //   Step 1: `open_D + escape_D(x)` -> records `var_open_delim[dst] = close_D`
@@ -13339,7 +13569,7 @@ fn lower_string_expr(
         }
     }
 
-    let unquoted = unquote_regex_literal(raw);
+    let unquoted = unquote_regex_literal_for_lang(fb.language, raw);
     fb.emit_const_str(&unquoted, span)
 }
 
@@ -13618,7 +13848,7 @@ fn lower_dict_literal(
                 if matches!(key_lower.as_str(), "anyof" | "oneof" | "not") {
                     schema_has_union = true;
                 } else if key_txt == "pattern" && is_quoted_string_literal_text(val_txt) {
-                    let pat = unquote_regex_literal(val_txt);
+                    let pat = unquote_regex_literal_for_lang(fb.language, val_txt);
                     if let Some(cs) = charset::compile_anchored_regex_charset_for_lang(
                         &pat,
                         fb.language,
@@ -15724,7 +15954,8 @@ fn lower_call_expr(
             .get(1)
             .and_then(|raw| {
                 let t = raw.trim();
-                is_quoted_string_literal_text(t).then(|| unquote_regex_literal(t))
+                is_quoted_string_literal_text(t)
+                    .then(|| unquote_regex_literal_for_lang(fb.language, t))
             })
             .or_else(|| arg_const_strs.get(1).and_then(|o| o.clone()));
         if flags_provably_safe
@@ -15753,7 +15984,8 @@ fn lower_call_expr(
             .first()
             .and_then(|raw| {
                 let t = raw.trim();
-                is_quoted_string_literal_text(t).then(|| unquote_regex_literal(t))
+                is_quoted_string_literal_text(t)
+                    .then(|| unquote_regex_literal_for_lang(fb.language, t))
             })
             .or_else(|| arg_const_strs.first().and_then(|o| o.clone()));
         if let Some(pat) = pat_opt {
@@ -16535,6 +16767,37 @@ fn lower_call_expr(
         if clear_mask != ALL_INJECTION_HAZ {
             fb.encoded_vars.insert(san_var, pre_encode);
         }
+        // Preserve constant path, trusted OS sandbox dir, typed dir param, and accurate resolved
+        // type through stdlib path canonicalization sanitizers (`getCanonicalPath`, `toRealPath`,
+        // `realpath`, `canonicalize`, `filepath.Clean`) when untainted!
+        if matches!(
+            method_lower.as_str(),
+            "getcanonicalpath" | "torealpath" | "canonicalize" | "realpath" | "clean"
+        ) {
+            fb.canonicalized_path_vars.insert(san_var);
+            fb.path_vars.insert(san_var);
+            let input_src_mask = fb.var_source_mask.get(&input_var).copied().unwrap_or(0);
+            if input_src_mask == 0 {
+                if !fb.var_param_origin.contains_key(&input_var) {
+                    if let Some(cs) = fb.var_const_str.get(&input_var).cloned() {
+                        fb.var_const_str.insert(san_var, cs);
+                    }
+                    if fb.trusted_non_root_dir_vars.contains(&input_var) {
+                        fb.trusted_non_root_dir_vars.insert(san_var);
+                    }
+                }
+                if fb.typed_dir_param_vars.contains(&input_var) {
+                    fb.typed_dir_param_vars.insert(san_var);
+                }
+            }
+            if method_lower == "getcanonicalpath" {
+                fb.var_resolved_type.insert(san_var, "String".to_string());
+            } else if method_lower == "torealpath" {
+                fb.var_resolved_type.insert(san_var, "Path".to_string());
+            } else if let Some(ty) = fb.var_resolved_type.get(&input_var).cloned() {
+                fb.var_resolved_type.insert(san_var, ty);
+            }
+        }
 
         if let Some(cs) = charset::charset_for_builtin_sanitizer(&callee_lower) {
             let mask_idx = fb.intern_charset_mask(cs);
@@ -16560,6 +16823,27 @@ fn lower_call_expr(
             return dst;
         }
         return san_var;
+    }
+
+    // 4-sandbox. Exact stdlib/OS non-root app-sandbox directory APIs (ONLY when untainted!):
+    //   - Android `getFilesDir()`, `getCacheDir()`, `getExternalFilesDir(...)`, `getNoBackupFilesDir()`
+    //   - .NET `Environment.GetFolderPath(...)`
+    //   - Go `os.UserHomeDir()`, `os.UserConfigDir()`, `os.UserCacheDir()`
+    if let Some(dir_ty) = classify_trusted_os_sandbox_dir_call(
+        fb,
+        &callee_lower,
+        &method_lower,
+        resolved_recv_var,
+        &arg_vars,
+        &arg_texts,
+    ) {
+        let dst = fb.emit_unknown_clean(span);
+        fb.trusted_non_root_dir_vars.insert(dst);
+        fb.path_vars.insert(dst);
+        if let Some(ty) = dir_ty {
+            fb.var_resolved_type.insert(dst, ty.to_string());
+        }
+        return dst;
     }
 
     // 4-crypto. Authenticated decryption trust boundary (`encrypter->decrypt(x)`, `Fernet.decrypt(x)`,
@@ -16720,7 +17004,8 @@ fn lower_call_expr(
                 .first()
                 .and_then(|t| {
                     let tr = t.trim();
-                    is_quoted_string_literal_text(tr).then(|| unquote_regex_literal(tr))
+                    is_quoted_string_literal_text(tr)
+                        .then(|| unquote_regex_literal_for_lang(fb.language, tr))
                 })
                 .or_else(|| arg_const_strs.first().and_then(|o| o.clone()))
             && is_redos_pattern(&pat)
@@ -16942,10 +17227,7 @@ fn lower_call_expr(
         // so a subsequent prefix guard can clear `HAZ_PATH` before actual file I/O sinks!
         let suppress_path_ctor_sink = spec.rule_id == 4
             && fb.suppress_eager_path_ctor_sink
-            && matches!(
-                callee_lower.as_str(),
-                "file" | "java.io.file" | "paths.get" | "path.of" | "path" | "pathlib.path"
-            );
+            && catalog::canonical_path_factory_callee(&callee_lower).is_some();
 
         // Python `pathlib.Path` receiver methods (`p.read_text()`, `p.open("r")`, `p.exists()`)
         let is_py_path_recv_sink = spec.rule_id == 4
@@ -17099,7 +17381,13 @@ fn lower_call_expr(
         if catalog::is_value_returning_sink(&callee_lower, method_unslashed) {
             let first_arg_only =
                 is_sql_command_ctor(method_unslashed) || method_unslashed == "unserialize";
-            let mut acc_opt = if first_arg_only { None } else { recv_expr_var };
+            let static_path_factory =
+                static_path_factory_kind(&callee_lower, recv_str, fb.language);
+            let mut acc_opt = if first_arg_only || static_path_factory.is_some() {
+                None
+            } else {
+                recv_expr_var
+            };
             let prop_args: &[u16] = if first_arg_only {
                 &arg_vars[..arg_vars.len().min(1)]
             } else {
@@ -17127,12 +17415,50 @@ fn lower_call_expr(
                 });
             }
             if let Some(acc) = acc_opt {
-                if method_lower == "path"
-                    || method_lower == "file"
-                    || callee_lower == "pathlib.path"
-                    || callee_lower == "paths.get"
-                    || callee_lower == "path.of"
-                {
+                if let Some(pf) = static_path_factory {
+                    fb.path_vars.insert(acc);
+                    let all_clean_const = !arg_vars.is_empty()
+                        && arg_vars.iter().enumerate().all(|(idx, &av)| {
+                            arg_const_strs.get(idx).and_then(|o| o.as_ref()).is_some()
+                                && fb.var_source_mask.get(&av).copied().unwrap_or(0) == 0
+                                && !fb.var_param_origin.contains_key(&av)
+                        });
+                    if all_clean_const
+                        && let Some(joined) = join_const_path_segments(&arg_const_strs)
+                    {
+                        fb.var_const_str.insert(acc, joined);
+                    } else if arg_vars.len() >= 2
+                        && fb.trusted_non_root_dir_vars.contains(&arg_vars[0])
+                        && fb.var_source_mask.get(&arg_vars[0]).copied().unwrap_or(0) == 0
+                        && !fb.var_param_origin.contains_key(&arg_vars[0])
+                        && arg_vars[1..].iter().enumerate().all(|(rel, &av)| {
+                            fb.var_source_mask.get(&av).copied().unwrap_or(0) == 0
+                                && !fb.var_param_origin.contains_key(&av)
+                                && arg_const_strs
+                                    .get(rel + 1)
+                                    .and_then(|o| o.as_deref())
+                                    .is_some_and(|s| {
+                                        is_non_root_path_bytes(&charset::unescape_literal_bytes(s))
+                                    })
+                        })
+                    {
+                        fb.trusted_non_root_dir_vars.insert(acc);
+                    }
+                    let factory_ty = match pf {
+                        "paths.get" | "path.of" | "path" => "Path",
+                        "file" => "File",
+                        _ => "Path",
+                    };
+                    fb.var_resolved_type.insert(acc, factory_ty.to_string());
+                    if let Some(&target_arg) = arg_vars
+                        .iter()
+                        .rev()
+                        .find(|av| !fb.var_const_str.contains_key(av))
+                        .or_else(|| arg_vars.first())
+                    {
+                        fb.record_derived_from(acc, target_arg);
+                    }
+                } else if method_lower == "path" || method_lower == "file" {
                     fb.path_vars.insert(acc);
                     if let Some(&target_arg) = arg_vars
                         .iter()
@@ -17853,23 +18179,84 @@ fn lower_call_expr(
                 | "path.getfullpath"
         ) || matches!(
             method_lower.as_str(),
-            "resolve"
-                | "normalize"
+            "normalize"
                 | "getcanonicalpath"
                 | "getcanonicalfile"
+                | "canonicalpath"
+                | "canonicalfile"
                 | "torealpath"
                 | "canonicalize"
-        );
+                | "standardizedfileurl"
+                | "standardized"
+        ) || (method_lower == "resolve"
+            && (arg_vars.is_empty() || fb.language == "python"));
         if is_path_canonicalizer {
             fb.canonicalized_path_vars.insert(res);
             fb.path_vars.insert(res);
         }
+        // Preserve accurate path/file/string resolved types through normalization & conversion methods
+        match method_lower.as_str() {
+            "toabsolutepath" | "normalize" | "torealpath" | "topath" => {
+                fb.path_vars.insert(res);
+                fb.var_resolved_type.insert(res, "Path".to_string());
+            }
+            "getcanonicalfile" | "canonicalfile" | "absolutefile" | "tofile" => {
+                fb.path_vars.insert(res);
+                fb.var_resolved_type.insert(res, "File".to_string());
+            }
+            "getcanonicalpath" | "canonicalpath" | "getabsolutepath" | "absolutepath" => {
+                fb.path_vars.insert(res);
+                fb.var_resolved_type.insert(res, "String".to_string());
+            }
+            "standardizedfileurl" | "standardized" => {
+                fb.path_vars.insert(res);
+                fb.var_resolved_type.insert(res, "URL".to_string());
+            }
+            "resolve" if !arg_vars.is_empty() => {
+                fb.path_vars.insert(res);
+                let recv_is_path = resolved_recv_var.is_some_and(|rv| {
+                    fb.var_resolved_type
+                        .get(&rv)
+                        .is_some_and(|t| t.eq_ignore_ascii_case("Path"))
+                }) || recv_type_opt
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("Path"));
+                if recv_is_path {
+                    fb.var_resolved_type.insert(res, "Path".to_string());
+                }
+                if let Some(rv) = resolved_recv_var
+                    && fb.var_source_mask.get(&rv).copied().unwrap_or(0) == 0
+                    && !fb.var_param_origin.contains_key(&rv)
+                    && arg_vars.len() == 1
+                    && fb.var_source_mask.get(&arg_vars[0]).copied().unwrap_or(0) == 0
+                    && !fb.var_param_origin.contains_key(&arg_vars[0])
+                    && let Some(seg) = arg_const_strs.first().and_then(|o| o.as_deref())
+                    && is_non_root_path_bytes(&charset::unescape_literal_bytes(seg))
+                {
+                    if let Some(base_cs) = fb.var_const_str.get(&rv).cloned()
+                        && let Some(joined) =
+                            join_const_path_segments(&[Some(base_cs), Some(seg.to_string())])
+                    {
+                        fb.var_const_str.insert(res, joined);
+                    } else if fb.trusted_non_root_dir_vars.contains(&rv) {
+                        fb.trusted_non_root_dir_vars.insert(res);
+                    }
+                }
+            }
+            _ => {}
+        }
         if matches!(
             callee_lower.as_str(),
-            "os.path.join" | "path.join" | "path.resolve" | "filepath.join"
+            "os.path.join" | "path.join" | "path.combine" | "path.resolve" | "filepath.join"
         ) || is_path_canonicalizer
+            || method_lower == "resolve"
         {
-            if let Some(rv) = resolved_recv_var {
+            if let Some(&a0) = arg_vars.last()
+                && !fb.var_const_str.contains_key(&a0)
+            {
+                fb.record_derived_from(res, a0);
+                fb.path_vars.insert(res);
+            } else if let Some(rv) = resolved_recv_var {
                 fb.record_derived_from(res, rv);
                 fb.path_vars.insert(res);
             } else if let Some(&a0) = arg_vars.last() {
@@ -18055,20 +18442,28 @@ fn lower_call_expr(
     if is_c_or_cpp(fb.language) {
         apply_c_addr_of_arg_clears(fb, &arg_texts, span);
         let takes_ownership = fb.file_ctx.c_freeing_fns.contains(&method_name)
-            || method_lower.contains("free")
-            || method_lower.contains("release")
-            || method_lower.contains("destroy")
-            || method_lower.contains("delete")
-            || method_lower.contains("close")
-            || method_lower.contains("cleanup")
-            || method_lower.contains("push")
-            || method_lower.contains("insert")
-            || method_lower.contains("append")
-            || method_lower.contains("enqueue")
-            || method_lower.contains("register")
-            || method_lower.contains("store")
-            || method_lower.contains("add_")
-            || method_lower.contains("set_");
+            || matches!(
+                method_lower.as_str(),
+                "free"
+                    | "realloc"
+                    | "fclose"
+                    | "pclose"
+                    | "closedir"
+                    | "munmap"
+                    | "dlclose"
+                    | "regfree"
+                    | "freeaddrinfo"
+                    | "delete"
+                    | "push_back"
+                    | "emplace_back"
+                    | "push_front"
+                    | "emplace_front"
+                    | "emplace"
+                    | "insert"
+                    | "reset"
+                    | "unique_ptr"
+                    | "shared_ptr"
+            );
         if takes_ownership {
             for &av in &arg_vars {
                 if fb.heap_alloc_vars.contains(&av) {
@@ -20059,6 +20454,22 @@ fn emit_sink_inst(
         arg_var
     };
 
+    if (hazard_mask & HAZ_PATH) != 0
+        && let Some(&base_var) = fb.path_confined_to_base.get(&sink_var)
+    {
+        fb.emit(
+            MapleInst {
+                op: OP_SINK,
+                aux: 0,
+                dst: rule_id as u16,
+                src1: base_var,
+                src2: 0,
+                imm: hazard_mask,
+            },
+            span,
+        );
+    }
+
     fb.emit(
         MapleInst {
             op: OP_SINK,
@@ -20308,6 +20719,7 @@ fn try_extract_python_plain_string_literal_guard(
                 clear_mask: HAZ_CODEI,
                 charset_mask: None,
                 clear_typestate: 0,
+                remerge_base_var: None,
                 on_true,
             });
         }
@@ -20412,21 +20824,34 @@ fn resolve_guarded_target(
                 continue;
             }
         }
-        // Unwrap JS/Python string conversion calls: `String(data)`, `str(data)`, `data.toString()`, `data.trim()`
+        // Unwrap JS/Python/Java string/path accessor calls: `String(data)`, `str(data)`,
+        // `data.toString()`, `data.trim()`, `canon.getPath()`, `canon.getAbsolutePath()`
         if let Some(parts) = decompose_call(expr) {
             let cl = parts.callee_raw.to_ascii_lowercase();
-            let (_, m) = split_callee(&parts.callee_raw);
+            let (recv_opt, m) = split_callee(&parts.callee_raw);
             let ml = m.to_ascii_lowercase();
             if matches!(cl.as_str(), "string" | "str" | "tostring") && parts.args.len() == 1 {
                 expr = parts.args[0];
                 continue;
             }
-            if matches!(ml.as_str(), "tostring" | "trim" | "strip")
-                && parts.args.is_empty()
-                && let Some(rn) = parts.receiver_node
+            if matches!(
+                ml.as_str(),
+                "tostring" | "trim" | "strip" | "getpath" | "getabsolutepath"
+            ) && parts.args.is_empty()
             {
-                expr = rn;
-                continue;
+                if let Some(rn) = parts.receiver_node {
+                    expr = rn;
+                    continue;
+                }
+                if let Some(r) = recv_opt.as_deref()
+                    && is_simple_ident(r.trim_start_matches('$'))
+                {
+                    let v = fb.get_or_alloc_var(r);
+                    let pvar = fb
+                        .root_parent_var(v)
+                        .or_else(|| fb.copy_alias_parent.get(&v).copied());
+                    return Some((v, pvar, fb.url_host_vars.contains(&v)));
+                }
             }
         }
         break;
@@ -20549,7 +20974,7 @@ fn try_extract_c_zero_return_guard(
             (None, None)
         };
         if let (Some((v, pvar, _)), Some(lit_raw)) = (target_opt, lit_opt) {
-            let unq = unquote_regex_literal(lit_raw);
+            let unq = unquote_regex_literal_for_lang(fb.language, lit_raw);
             let cs = MapleCharSet128::from_bytes(unq.as_bytes());
             guards.push(GuardSpec {
                 var_id: v,
@@ -20557,6 +20982,7 @@ fn try_extract_c_zero_return_guard(
                 clear_mask: ALL_INJECTION_HAZ,
                 charset_mask: Some(cs),
                 clear_typestate: 0,
+                remerge_base_var: None,
                 on_true: match_on_true,
             });
             return true;
@@ -20576,6 +21002,7 @@ fn try_extract_c_zero_return_guard(
                 clear_mask,
                 charset_mask: Some(cs),
                 clear_typestate: 0,
+                remerge_base_var: None,
                 on_true: match_on_true,
             });
             return true;
@@ -20680,6 +21107,251 @@ fn extract_literal_allowlist_strings(node: NodeRef<'_, '_>) -> Option<Vec<String
     (!lits.is_empty()).then_some(lits)
 }
 
+/// Returns the canonical leaf type name (`"File"`, `"Path"`, `"PathBuf"`, `"URL"`, `"Dir"`)
+/// if a parameter in a statically typed language is an exact typed directory parameter (NEVER raw
+/// `String`/`str`/`CharSequence`/`Object`/`Any`, NEVER arrays/collections, NEVER HTTP-annotated).
+fn typed_dir_param_leaf_type(
+    language: &str,
+    param_name: &str,
+    raw_ptype: &str,
+) -> Option<&'static str> {
+    if !matches!(
+        language,
+        "java" | "kotlin" | "swift" | "rust" | "csharp" | "go"
+    ) {
+        return None;
+    }
+    let t = raw_ptype.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let tl = t.to_ascii_lowercase();
+    if tl.contains("@requestparam")
+        || tl.contains("@pathvariable")
+        || tl.contains("@queryparam")
+        || tl.contains("@requestbody")
+        || tl.contains("@requestheader")
+        || tl.contains("[fromquery")
+        || tl.contains("[fromroute")
+        || tl.contains("[frombody")
+        || tl.contains("[fromheader")
+    {
+        return None;
+    }
+    let before_default = t.split('=').next().unwrap_or(t).trim();
+    let ty_tok = if let Some((_, after_colon)) = before_default.split_once(':') {
+        after_colon.trim()
+    } else {
+        let parts: Vec<&str> = before_default
+            .split_whitespace()
+            .filter(|tok| {
+                !tok.starts_with('@')
+                    && !tok.starts_with('[')
+                    && !matches!(
+                        *tok,
+                        "final" | "const" | "var" | "val" | "in" | "out" | "ref" | "mut"
+                    )
+            })
+            .collect();
+        if parts.len() >= 2 {
+            if parts[0] == param_name {
+                parts[1]
+            } else if *parts.last().unwrap() == param_name {
+                parts[parts.len() - 2]
+            } else {
+                return None;
+            }
+        } else if parts.len() == 1 && parts[0] != param_name {
+            parts[0]
+        } else {
+            return None;
+        }
+    };
+    if ty_tok.contains(['[', ']', '<', '>', ',', '(', ')']) {
+        return None;
+    }
+    let clean = ty_tok
+        .trim_start_matches('&')
+        .trim_start_matches("mut ")
+        .trim_start_matches('*')
+        .trim_end_matches(['?', '!'])
+        .trim();
+    match clean {
+        "File" | "java.io.File" => Some("File"),
+        "Path" | "java.nio.file.Path" | "std::path::Path" => Some("Path"),
+        "PathBuf" | "std::path::PathBuf" => Some("PathBuf"),
+        "URL" | "Foundation.URL" => Some("URL"),
+        "Dir" => Some("Dir"),
+        _ => None,
+    }
+}
+
+/// Returns the canonical static path factory kind when a call invokes a static path constructor
+/// (`Paths.get`, `java.nio.file.Paths.get`, `Path.of`, `java.nio.file.Path.of`, `File`,
+/// `java.io.File`, `Path`, `pathlib.Path`), ensuring receiver expressions are never merged.
+fn static_path_factory_kind(
+    callee_lower: &str,
+    recv_str: Option<&str>,
+    language: &str,
+) -> Option<&'static str> {
+    let pf = catalog::canonical_path_factory_callee(callee_lower)?;
+    let recv_ok = match pf {
+        "paths.get" | "path.of" => true,
+        "file" => {
+            recv_str.is_none() || recv_str.is_some_and(|r| r.trim().eq_ignore_ascii_case("java.io"))
+        }
+        "path" => {
+            (language == "python" && recv_str.is_none())
+                || recv_str.is_some_and(|r| r.trim().eq_ignore_ascii_case("pathlib"))
+        }
+        _ => false,
+    };
+    recv_ok.then_some(pf)
+}
+
+/// Joins compile-time constant string path segments with `'/'` (preserving root/relative markers
+/// untouched so `"/"` / `"C:\\"` / `".."` remain faithfully rejected by `is_non_root_path_bytes`).
+fn join_const_path_segments(segs: &[Option<String>]) -> Option<String> {
+    if segs.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for (i, seg_opt) in segs.iter().enumerate() {
+        let seg = seg_opt.as_deref()?;
+        if i == 0 {
+            out.push_str(seg);
+        } else if !seg.is_empty() {
+            if !out.is_empty() && !out.ends_with(['/', '\\']) && !seg.starts_with(['/', '\\']) {
+                out.push('/');
+            }
+            out.push_str(seg);
+        }
+    }
+    Some(out)
+}
+
+/// Returns `true` when variable `v` is an untainted non-root base directory (compile-time non-root
+/// constant string, trusted stdlib OS app-sandbox dir, or untainted typed directory parameter).
+fn is_var_clean_non_root_base(fb: &FnBuilder<'_>, v: u16) -> bool {
+    if fb.var_source_mask.get(&v).copied().unwrap_or(0) != 0 {
+        return false;
+    }
+    if fb.typed_dir_param_vars.contains(&v) {
+        return true;
+    }
+    if fb.var_param_origin.contains_key(&v) {
+        return false;
+    }
+    if fb.trusted_non_root_dir_vars.contains(&v) {
+        return true;
+    }
+    fb.var_const_str
+        .get(&v)
+        .is_some_and(|cs| is_non_root_path_bytes(&charset::unescape_literal_bytes(cs)))
+}
+
+/// Returns `true` when an RHS expression of string concatenation is a strict directory separator
+/// (`"/"`, `"\\"`, `File.separator`, `os.sep`, `path.sep`, `DIRECTORY_SEPARATOR`, etc.).
+fn is_dir_sep_rhs_expr(fb: &FnBuilder<'_>, rhs_var: u16, rhs_txt: &str) -> bool {
+    if let Some(cs) = fb.var_const_str.get(&rhs_var) {
+        let unesc = charset::unescape_literal_bytes(cs);
+        if unesc.last().is_some_and(|&b| b == b'/' || b == b'\\') {
+            return true;
+        }
+    }
+    let rhs_t = rhs_txt.trim();
+    if is_quoted_string_literal_text(rhs_t) {
+        let u = unquote_string(rhs_t);
+        let unesc = charset::unescape_literal_bytes(&u);
+        if unesc.last().is_some_and(|&b| b == b'/' || b == b'\\') {
+            return true;
+        }
+    }
+    let rhs_low = rhs_t.to_ascii_lowercase().replace([' ', '\t'], "");
+    matches!(
+        rhs_low.as_str(),
+        "os.sep"
+            | "path.sep"
+            | "file.separator"
+            | "file.separatorchar"
+            | "directory_separator"
+            | "path.directoryseparatorchar"
+            | "string(os.pathseparator)"
+            | "string(filepath.separator)"
+    )
+}
+
+/// Recognizes exact stdlib/OS non-root app-sandbox directory calls (ONLY when receiver & args are
+/// untainted):
+/// - Android `getFilesDir()`, `getCacheDir()`, `getExternalFilesDir(...)`, `getNoBackupFilesDir()`
+/// - Apple Foundation `FileManager.default.urls(for: .documentDirectory | .cachesDirectory |
+///   .applicationSupportDirectory | .libraryDirectory, ...)`
+/// - .NET `Environment.GetFolderPath(...)`
+/// - Go `os.UserHomeDir()`, `os.UserConfigDir()`, `os.UserCacheDir()`
+fn classify_trusted_os_sandbox_dir_call(
+    fb: &FnBuilder<'_>,
+    callee_lower: &str,
+    method_lower: &str,
+    resolved_recv_var: Option<u16>,
+    arg_vars: &[u16],
+    arg_texts: &[String],
+) -> Option<Option<&'static str>> {
+    let recv_tainted =
+        resolved_recv_var.is_some_and(|rv| fb.var_source_mask.get(&rv).copied().unwrap_or(0) != 0);
+    if recv_tainted {
+        return None;
+    }
+    let any_arg_tainted = arg_vars.iter().any(|av| {
+        fb.var_source_mask.get(av).copied().unwrap_or(0) != 0
+            || fb.var_param_origin.contains_key(av)
+    });
+    if any_arg_tainted {
+        return None;
+    }
+    // Android `getFilesDir()`, `getCacheDir()`, `getExternalFilesDir(...)`, `getNoBackupFilesDir()`
+    if matches!(fb.language, "java" | "kotlin")
+        && matches!(
+            method_lower,
+            "getfilesdir" | "getcachedir" | "getexternalfilesdir" | "getnobackupfilesdir"
+        )
+    {
+        return Some(Some("File"));
+    }
+    // Apple Foundation `FileManager.default.urls(for: .documentDirectory | ...)`
+    if fb.language == "swift"
+        && method_lower == "urls"
+        && callee_lower.contains("filemanager")
+        && arg_texts.first().is_some_and(|a0| {
+            let low = a0.to_ascii_lowercase();
+            low.contains(".documentdirectory")
+                || low.contains(".cachesdirectory")
+                || low.contains(".applicationsupportdirectory")
+                || low.contains(".librarydirectory")
+        })
+    {
+        return Some(Some("URL"));
+    }
+    // .NET `Environment.GetFolderPath(...)`
+    if fb.language == "csharp"
+        && matches!(
+            callee_lower,
+            "environment.getfolderpath" | "system.environment.getfolderpath"
+        )
+    {
+        return Some(Some("String"));
+    }
+    // Go `os.UserHomeDir()`, `os.UserConfigDir()`, `os.UserCacheDir()`
+    if fb.language == "go"
+        && matches!(
+            callee_lower,
+            "os.userhomedir" | "os.userconfigdir" | "os.usercachedir"
+        )
+    {
+        return Some(None);
+    }
+    None
+}
+
 /// Returns `true` if `bytes` represents a non-root path containing at least one concrete
 /// directory/file segment after stripping an optional Windows drive prefix (`[A-Za-z]:`).
 ///
@@ -20714,8 +21386,92 @@ fn is_non_root_dir_with_trailing_sep(s: &str) -> bool {
         && is_non_root_path_bytes(&unesc[..unesc.len() - 1])
 }
 
-/// Returns `true` if `expr_txt` is a clean (untainted, non-parameter) constant non-root base
-/// path expression suitable as the base argument of `Path.is_relative_to(base)` or
+/// If a clean base path expression (`base`, `base.canonicalPath`, `base.path + "/"`,
+/// `"${base.path}/"`, or a pre-built `basePrefix` variable) derives from an untainted typed
+/// directory parameter (`typed_dir_param_vars` with `var_source_mask == 0`), returns that base
+/// variable so `emit_guard_spec` preserves inter-procedural taint on the directory parameter.
+fn resolve_typed_dir_param_base_var(fb: &FnBuilder<'_>, expr_txt: &str) -> Option<u16> {
+    let t = expr_txt.trim();
+    if t.is_empty() || is_quoted_string_literal_text(t) {
+        return None;
+    }
+    if is_simple_ident(t.trim_start_matches('$')) {
+        let norm = normalize_var_name(fb.language, t);
+        if let Some(&bv) = fb.var_ids.get(&norm) {
+            if fb.var_source_mask.get(&bv).copied().unwrap_or(0) != 0 {
+                return None;
+            }
+            if fb.typed_dir_param_vars.contains(&bv) {
+                return Some(bv);
+            }
+            if let Some(&base_opt) = fb.trusted_base_prefix_with_sep_vars.get(&bv) {
+                return base_opt;
+            }
+        }
+        return None;
+    }
+    for sep_op in [" + ", "+", " . "] {
+        if let Some((lhs, _)) = t.rsplit_once(sep_op)
+            && let Some(bv) = resolve_typed_dir_param_base_var(fb, lhs)
+        {
+            return Some(bv);
+        }
+    }
+    if (t.starts_with("f\"") || t.starts_with("f'") || t.starts_with('`') || t.starts_with('"'))
+        && (t.ends_with("/\"") || t.ends_with("/'") || t.ends_with("/`"))
+    {
+        let inner = t
+            .trim_start_matches(['f', '"', '\'', '`'])
+            .trim_end_matches(['"', '\'', '`'])
+            .trim_end_matches('/');
+        if let Some(var_inner) = inner
+            .strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+            .or_else(|| inner.strip_prefix("${").and_then(|s| s.strip_suffix('}')))
+            .or_else(|| inner.strip_prefix("\\(").and_then(|s| s.strip_suffix(')')))
+            .or_else(|| inner.strip_prefix('$').filter(|s| is_simple_ident(s)))
+        {
+            return resolve_typed_dir_param_base_var(fb, var_inner);
+        }
+    }
+    if let Some((recv, member)) = t.rsplit_once('.') {
+        let m = member.trim().trim_end_matches("()").to_ascii_lowercase();
+        if matches!(
+            m.as_str(),
+            "canonicalpath"
+                | "getcanonicalpath"
+                | "canonicalfile"
+                | "getcanonicalfile"
+                | "absolutepath"
+                | "getabsolutepath"
+                | "absolutefile"
+                | "getabsolutefile"
+                | "toabsolutepath"
+                | "normalize"
+                | "torealpath"
+                | "standardizedfileurl"
+                | "standardized"
+                | "resolvingsymlinksinpath"
+                | "path"
+                | "topath"
+                | "tofile"
+                | "resolve"
+        ) {
+            return resolve_typed_dir_param_base_var(fb, recv);
+        }
+    }
+    if let Some(open) = t.find('(')
+        && t.ends_with(')')
+    {
+        let inner = t[open + 1..t.len() - 1].trim();
+        return resolve_typed_dir_param_base_var(fb, inner);
+    }
+    None
+}
+
+/// Returns `true` if `expr_txt` is a clean (untainted, non-parameter — or untainted typed
+/// directory parameter) constant/trusted non-root base path expression suitable as the base
+/// argument of `Path.is_relative_to(base)`, `Path.startsWith(base)`, or
 /// `canonicalized.starts_with(base + sep)`.
 fn is_clean_base_path_expr(fb: &FnBuilder<'_>, expr_txt: &str) -> bool {
     let t = expr_txt.trim();
@@ -20730,15 +21486,22 @@ fn is_clean_base_path_expr(fb: &FnBuilder<'_>, expr_txt: &str) -> bool {
     if is_simple_ident(t.trim_start_matches('$')) {
         let norm = normalize_var_name(fb.language, t);
         if let Some(&bv) = fb.var_ids.get(&norm) {
-            let tainted = fb.var_source_mask.get(&bv).copied().unwrap_or(0) != 0
-                || fb.var_param_origin.contains_key(&bv);
-            if tainted {
-                return false;
-            }
-            return fb
-                .var_const_str
-                .get(&bv)
-                .is_some_and(|cs| is_non_root_path_bytes(&charset::unescape_literal_bytes(cs)));
+            return is_var_clean_non_root_base(fb, bv);
+        }
+        // Bare Android Activity/Context property (`filesDir`, `cacheDir`, etc.) when unshadowed
+        if matches!(fb.language, "kotlin" | "java")
+            && matches!(
+                t.to_ascii_lowercase().as_str(),
+                "filesdir" | "cachedir" | "externalfilesdir" | "nobackupfilesdir"
+            )
+        {
+            return true;
+        }
+        if fb.immutable_trusted_dirs.contains(&norm) {
+            return true;
+        }
+        if let Some(cs) = fb.immutable_const_strs.get(&norm) {
+            return is_non_root_path_bytes(&charset::unescape_literal_bytes(cs));
         }
         return fb
             .file_ctx
@@ -20748,13 +21511,56 @@ fn is_clean_base_path_expr(fb: &FnBuilder<'_>, expr_txt: &str) -> bool {
     }
     if let Some((recv, member)) = t.rsplit_once('.') {
         let m = member.trim().trim_end_matches("()").to_ascii_lowercase();
+        // Android `context.filesDir` / `context.cacheDir` / `context.getFilesDir()` etc.
+        if matches!(fb.language, "kotlin" | "java")
+            && matches!(
+                m.as_str(),
+                "filesdir"
+                    | "cachedir"
+                    | "externalfilesdir"
+                    | "nobackupfilesdir"
+                    | "getfilesdir"
+                    | "getcachedir"
+                    | "getexternalfilesdir"
+                    | "getnobackupfilesdir"
+            )
+        {
+            let recv_norm = normalize_var_name(fb.language, recv.trim());
+            let recv_tainted = fb
+                .var_ids
+                .get(&recv_norm)
+                .is_some_and(|rv| fb.var_source_mask.get(rv).copied().unwrap_or(0) != 0);
+            return !recv_tainted;
+        }
+        // Immutable `this.baseDir` / `self.baseDir` class property
+        if matches!(recv.trim(), "this" | "self" | "Self") {
+            let mn = normalize_var_name(fb.language, member.trim());
+            if fb.immutable_trusted_dirs.contains(&mn) {
+                return true;
+            }
+            if let Some(cs) = fb.immutable_const_strs.get(&mn) {
+                return is_non_root_path_bytes(&charset::unescape_literal_bytes(cs));
+            }
+        }
         if matches!(
             m.as_str(),
             "canonicalpath"
                 | "getcanonicalpath"
+                | "canonicalfile"
+                | "getcanonicalfile"
                 | "absolutepath"
                 | "getabsolutepath"
+                | "absolutefile"
+                | "getabsolutefile"
+                | "toabsolutepath"
+                | "normalize"
+                | "torealpath"
+                | "standardizedfileurl"
+                | "standardized"
+                | "resolvingsymlinksinpath"
                 | "path"
+                | "topath"
+                | "tofile"
                 | "resolve"
         ) {
             return is_clean_base_path_expr(fb, recv);
@@ -20765,6 +21571,15 @@ fn is_clean_base_path_expr(fb: &FnBuilder<'_>, expr_txt: &str) -> bool {
     {
         let callee = t[..open].trim().to_ascii_lowercase();
         let inner = t[open + 1..t.len() - 1].trim();
+        if callee == "url" {
+            let inner_low = inner.to_ascii_lowercase();
+            if inner_low.starts_with("fileurlwithpath:")
+                && let Some((_, after_colon)) = inner.split_once(':')
+            {
+                let first_arg = after_colon.split(',').next().unwrap_or(after_colon).trim();
+                return is_clean_base_path_expr(fb, first_arg);
+            }
+        }
         if matches!(
             callee.as_str(),
             "str"
@@ -20778,8 +21593,12 @@ fn is_clean_base_path_expr(fb: &FnBuilder<'_>, expr_txt: &str) -> bool {
                 | "filepath.abs"
                 | "file"
                 | "new file"
+                | "java.io.file"
+                | "new java.io.file"
                 | "paths.get"
+                | "java.nio.file.paths.get"
                 | "path.of"
+                | "java.nio.file.path.of"
         ) {
             return is_clean_base_path_expr(fb, inner);
         }
@@ -20802,15 +21621,25 @@ fn is_clean_base_path_with_trailing_sep(fb: &FnBuilder<'_>, expr_txt: &str) -> b
     if is_simple_ident(t.trim_start_matches('$')) {
         let norm = normalize_var_name(fb.language, t);
         if let Some(&bv) = fb.var_ids.get(&norm) {
-            let tainted = fb.var_source_mask.get(&bv).copied().unwrap_or(0) != 0
-                || fb.var_param_origin.contains_key(&bv);
-            if tainted {
+            if fb.var_source_mask.get(&bv).copied().unwrap_or(0) != 0 {
+                return false;
+            }
+            if fb.trusted_base_prefix_with_sep_vars.contains_key(&bv) {
+                return true;
+            }
+            if fb.var_param_origin.contains_key(&bv) {
                 return false;
             }
             return fb
                 .var_const_str
                 .get(&bv)
                 .is_some_and(|cs| is_non_root_dir_with_trailing_sep(cs));
+        }
+        if fb.immutable_trusted_prefixes.contains(&norm) {
+            return true;
+        }
+        if let Some(cs) = fb.immutable_const_strs.get(&norm) {
+            return is_non_root_dir_with_trailing_sep(cs);
         }
         return fb
             .file_ctx
@@ -20821,7 +21650,7 @@ fn is_clean_base_path_with_trailing_sep(fb: &FnBuilder<'_>, expr_txt: &str) -> b
     for sep_op in [" + ", "+", " . "] {
         if let Some((lhs, rhs)) = t.rsplit_once(sep_op) {
             let rhs_t = rhs.trim();
-            let rhs_low = rhs_t.to_ascii_lowercase();
+            let rhs_low = rhs_t.to_ascii_lowercase().replace([' ', '\t'], "");
             let is_dir_sep = (is_quoted_string_literal_text(rhs_t) && {
                 let u = unquote_string(rhs_t);
                 let unesc = charset::unescape_literal_bytes(&u);
@@ -20854,6 +21683,7 @@ fn is_clean_base_path_with_trailing_sep(fb: &FnBuilder<'_>, expr_txt: &str) -> b
             .and_then(|s| s.strip_suffix('}'))
             .or_else(|| inner.strip_prefix("${").and_then(|s| s.strip_suffix('}')))
             .or_else(|| inner.strip_prefix("\\(").and_then(|s| s.strip_suffix(')')))
+            .or_else(|| inner.strip_prefix('$').filter(|s| is_simple_ident(s)))
         {
             return is_clean_base_path_expr(fb, var_inner);
         }
@@ -21004,6 +21834,7 @@ fn extract_guard_sanitizers_rec(
                                     clear_mask: ALL_INJECTION_HAZ,
                                     charset_mask: Some(lcs.union(rcs)),
                                     clear_typestate: 0,
+                                    remerge_base_var: None,
                                     on_true: false,
                                 });
                             }
@@ -21049,6 +21880,7 @@ fn extract_guard_sanitizers_rec(
                     clear_mask: 0,
                     charset_mask: None,
                     clear_typestate: TS_MAYBE_NULL,
+                    remerge_base_var: None,
                     on_true: !negated,
                 });
                 if is_c_or_cpp(fb.language) {
@@ -21059,6 +21891,7 @@ fn extract_guard_sanitizers_rec(
                         clear_mask: 0,
                         charset_mask: None,
                         clear_typestate: TS_ALLOCATED,
+                        remerge_base_var: None,
                         on_true: negated,
                     });
                 }
@@ -21078,6 +21911,7 @@ fn extract_guard_sanitizers_rec(
                         clear_mask: ALL_INJECTION_HAZ,
                         charset_mask: Some(cs),
                         clear_typestate: 0,
+                        remerge_base_var: None,
                         on_true: !negated,
                     });
                 }
@@ -21100,6 +21934,7 @@ fn extract_guard_sanitizers_rec(
                 clear_mask: ALL_INJECTION_HAZ,
                 charset_mask: Some(cs),
                 clear_typestate: 0,
+                remerge_base_var: None,
                 on_true: !negated,
             });
             return;
@@ -21130,7 +21965,7 @@ fn extract_guard_sanitizers_rec(
             let re_txt = node_text(args[1]).trim();
             let re_cs = if is_simple_ident(re_txt) {
                 fb.lookup_regex_charset(re_txt)
-            } else if let Some(pat) = extract_inline_regex_arg(re_txt) {
+            } else if let Some(pat) = extract_inline_regex_arg(fb.language, re_txt) {
                 charset::compile_anchored_regex_charset_for_lang(&pat, fb.language, false, false)
             } else {
                 None
@@ -21146,6 +21981,7 @@ fn extract_guard_sanitizers_rec(
                     clear_mask,
                     charset_mask: Some(cs),
                     clear_typestate: 0,
+                    remerge_base_var: None,
                     on_true: !negated,
                 });
                 return;
@@ -21175,6 +22011,7 @@ fn extract_guard_sanitizers_rec(
                     clear_mask: 0,
                     charset_mask: None,
                     clear_typestate: TS_MAYBE_NULL,
+                    remerge_base_var: None,
                     on_true: (method == "is_some") != negated,
                 });
                 return;
@@ -21248,6 +22085,7 @@ fn extract_guard_sanitizers_rec(
                     Some(cs)
                 },
                 clear_typestate: 0,
+                remerge_base_var: None,
                 on_true: !negated,
             });
             return;
@@ -21299,6 +22137,7 @@ fn extract_guard_sanitizers_rec(
                         clear_mask: charset::hazards_cleared_by_charset(cs),
                         charset_mask: Some(cs),
                         clear_typestate: 0,
+                        remerge_base_var: None,
                         on_true: !negated,
                     });
                     matched_any = true;
@@ -21359,6 +22198,7 @@ fn extract_guard_sanitizers_rec(
                     clear_mask: charset::hazards_cleared_by_charset(cs),
                     charset_mask: Some(cs),
                     clear_typestate: 0,
+                    remerge_base_var: None,
                     on_true: !negated,
                 });
                 return;
@@ -21403,7 +22243,7 @@ fn extract_guard_sanitizers_rec(
                 let pat_txt = node_text(args[0]).trim();
                 if is_quoted_string_literal_text(pat_txt) {
                     saw_const_regex_pattern = true;
-                    let pat = unquote_regex_literal(pat_txt);
+                    let pat = unquote_regex_literal_for_lang(fb.language, pat_txt);
                     regex_cs = charset::compile_anchored_regex_charset_for_lang(
                         &pat,
                         fb.language,
@@ -21439,7 +22279,7 @@ fn extract_guard_sanitizers_rec(
                 let pat_txt = node_text(args[0]).trim();
                 if is_quoted_string_literal_text(pat_txt) {
                     saw_const_regex_pattern = true;
-                    let pat = unquote_regex_literal(pat_txt);
+                    let pat = unquote_regex_literal_for_lang(fb.language, pat_txt);
                     regex_cs = charset::compile_anchored_regex_charset_for_lang(
                         &pat,
                         fb.language,
@@ -21485,7 +22325,7 @@ fn extract_guard_sanitizers_rec(
                             require_start,
                             require_end,
                         );
-                    } else if let Some(pat) = extract_inline_regex_arg(rtrim) {
+                    } else if let Some(pat) = extract_inline_regex_arg(fb.language, rtrim) {
                         saw_const_regex_pattern = true;
                         regex_cs = charset::compile_anchored_regex_charset_for_lang(
                             &pat,
@@ -21499,6 +22339,33 @@ fn extract_guard_sanitizers_rec(
                 }
                 target_info = resolve_guarded_target(fb, args[0]);
             }
+            // Case D: Java `p.matcher(x).matches()` / `Pattern.compile(pat).matcher(x).matches()`
+            else if args.is_empty()
+                && method_lower == "matches"
+                && let Some(rn) = parts.receiver_node
+                && let Some(matcher_call) = decompose_call(unwrap_transparent_expr(rn))
+                && split_callee(&matcher_call.callee_raw)
+                    .1
+                    .eq_ignore_ascii_case("matcher")
+                && let Some(&target_arg) = matcher_call.args.first()
+            {
+                let (mrecv, _) = split_callee(&matcher_call.callee_raw);
+                if let Some(mr) = mrecv.as_deref() {
+                    let mr_trim = mr.trim();
+                    if let Some(pat) = extract_inline_regex_arg(fb.language, mr_trim) {
+                        saw_const_regex_pattern = true;
+                        regex_cs = charset::compile_anchored_regex_charset_for_lang(
+                            &pat,
+                            fb.language,
+                            require_start,
+                            require_end,
+                        );
+                    } else if is_simple_ident(mr_trim) {
+                        regex_cs = fb.lookup_regex_charset(mr_trim);
+                    }
+                }
+                target_info = resolve_guarded_target(fb, target_arg);
+            }
 
             if let (Some(cs), Some((v, pvar, is_url))) = (regex_cs, target_info) {
                 let mut clear_mask = charset::hazards_cleared_by_charset(cs);
@@ -21511,6 +22378,7 @@ fn extract_guard_sanitizers_rec(
                     clear_mask,
                     charset_mask: Some(cs),
                     clear_typestate: 0,
+                    remerge_base_var: None,
                     on_true: !negated,
                 });
                 return;
@@ -21542,6 +22410,7 @@ fn extract_guard_sanitizers_rec(
                                 clear_mask: maple_abi::HAZ_DESER,
                                 charset_mask: None,
                                 clear_typestate: 0,
+                                remerge_base_var: None,
                                 on_true: !negated,
                             });
                         }
@@ -21574,6 +22443,7 @@ fn extract_guard_sanitizers_rec(
                             clear_mask,
                             charset_mask: Some(cs),
                             clear_typestate: 0,
+                            remerge_base_var: None,
                             on_true: negated,
                         });
                         return;
@@ -21596,6 +22466,7 @@ fn extract_guard_sanitizers_rec(
                 clear_mask,
                 charset_mask: Some(cs),
                 clear_typestate: 0,
+                remerge_base_var: None,
                 on_true: !negated,
             });
             return;
@@ -21623,6 +22494,7 @@ fn extract_guard_sanitizers_rec(
                     clear_mask,
                     charset_mask: Some(cs),
                     clear_typestate: 0,
+                    remerge_base_var: None,
                     on_true: negated,
                 });
                 return;
@@ -21648,6 +22520,7 @@ fn extract_guard_sanitizers_rec(
                         clear_mask,
                         charset_mask: cs,
                         clear_typestate: 0,
+                        remerge_base_var: None,
                         on_true: negated,
                     });
                     return;
@@ -21691,6 +22564,7 @@ fn extract_guard_sanitizers_rec(
                             clear_mask,
                             charset_mask: cs,
                             clear_typestate: 0,
+                            remerge_base_var: None,
                             on_true: negated,
                         });
                     }
@@ -21742,6 +22616,7 @@ fn extract_guard_sanitizers_rec(
                         Some(cs)
                     },
                     clear_typestate: 0,
+                    remerge_base_var: None,
                     on_true: !negated,
                 });
                 return;
@@ -21782,6 +22657,7 @@ fn extract_guard_sanitizers_rec(
                 clear_mask: ALL_INJECTION_HAZ,
                 charset_mask: Some(type_cs),
                 clear_typestate: 0,
+                remerge_base_var: None,
                 on_true: !negated,
             });
             return;
@@ -21801,6 +22677,7 @@ fn extract_guard_sanitizers_rec(
                 clear_mask: HAZ_SQLI | HAZ_XSS | HAZ_CMDI | HAZ_PATH | HAZ_SSRF | HAZ_REDIRECT,
                 charset_mask: None,
                 clear_typestate: 0,
+                remerge_base_var: None,
                 on_true: negated,
             });
             return;
@@ -21851,9 +22728,14 @@ fn extract_guard_sanitizers_rec(
                     && recv_opt.as_deref().is_some_and(|r| {
                         let rl = r.to_ascii_lowercase();
                         !rl.contains(".getpath")
+                            && !rl.contains(".getcanonicalpath")
+                            && !rl.contains(".getabsolutepath")
                             && !rl.contains(".tostring")
                             && fb
-                                .lookup_var_type(Some(r))
+                                .var_resolved_type
+                                .get(&v)
+                                .cloned()
+                                .or_else(|| fb.lookup_var_type(Some(r)))
                                 .is_some_and(|ty| ty.eq_ignore_ascii_case("Path"))
                     })
                     && is_clean_base_path_expr(fb, base_txt);
@@ -21863,12 +22745,14 @@ fn extract_guard_sanitizers_rec(
                     is_clean_base_path_with_trailing_sep(fb, base_txt)
                 };
                 if is_canonicalized && !is_url && !fb.url_derived_vars.contains(&v) && base_ok {
+                    let remerge_base_var = resolve_typed_dir_param_base_var(fb, base_txt);
                     guards.push(GuardSpec {
                         var_id: v,
                         parent_var: pvar,
                         clear_mask: HAZ_PATH,
                         charset_mask: None,
                         clear_typestate: 0,
+                        remerge_base_var,
                         on_true: !negated,
                     });
                 }
@@ -21904,6 +22788,7 @@ fn extract_guard_sanitizers_rec(
                     clear_mask: ALL_INJECTION_HAZ,
                     charset_mask: Some(cs),
                     clear_typestate: 0,
+                    remerge_base_var: None,
                     on_true: !negated,
                 });
                 return;
@@ -21940,6 +22825,7 @@ fn extract_guard_sanitizers_rec(
                     clear_mask,
                     charset_mask: guard_cs,
                     clear_typestate: 0,
+                    remerge_base_var: None,
                     on_true: !negated,
                 });
             }
@@ -22034,6 +22920,7 @@ fn extract_guard_sanitizers_rec(
                         clear_mask: mask,
                         charset_mask: Some(guard_cs),
                         clear_typestate: 0,
+                        remerge_base_var: None,
                         on_true: !negated,
                     });
                 }
@@ -22058,6 +22945,7 @@ fn extract_guard_sanitizers_rec(
                     clear_mask: 0,
                     charset_mask: None,
                     clear_typestate: TS_MAYBE_NULL,
+                    remerge_base_var: None,
                     on_true: !negated,
                 });
             }
@@ -22110,6 +22998,7 @@ fn extract_guard_sanitizers_rec(
                         clear_mask,
                         charset_mask: Some(cs),
                         clear_typestate: 0,
+                        remerge_base_var: None,
                         on_true: !negated,
                     });
                 }
@@ -22130,6 +23019,7 @@ fn extract_guard_sanitizers_rec(
                         clear_mask: HAZ_PATH,
                         charset_mask: None,
                         clear_typestate: 0,
+                        remerge_base_var: None,
                         on_true: if is_eq { negated } else { !negated },
                     });
                 } else if rhs_unq.ends_with('*') && rhs_unq.starts_with('/') {
@@ -22140,6 +23030,7 @@ fn extract_guard_sanitizers_rec(
                         clear_mask: HAZ_PATH,
                         charset_mask: None,
                         clear_typestate: 0,
+                        remerge_base_var: None,
                         on_true: if is_eq { !negated } else { negated },
                     });
                 } else if !rhs_unq.contains('*')
@@ -22153,6 +23044,7 @@ fn extract_guard_sanitizers_rec(
                         clear_mask: ALL_INJECTION_HAZ,
                         charset_mask: Some(cs),
                         clear_typestate: 0,
+                        remerge_base_var: None,
                         on_true: if is_eq { !negated } else { negated },
                     });
                 }
@@ -22170,6 +23062,7 @@ fn extract_guard_sanitizers_rec(
                     clear_mask: 0,
                     charset_mask: None,
                     clear_typestate: TS_MAYBE_NULL,
+                    remerge_base_var: None,
                     on_true: negated,
                 });
             }
@@ -22232,6 +23125,7 @@ fn extract_guard_sanitizers_rec(
                         clear_mask,
                         charset_mask: None,
                         clear_typestate: 0,
+                        remerge_base_var: None,
                         on_true: effective_on_true,
                     });
                 }
@@ -22241,6 +23135,7 @@ fn extract_guard_sanitizers_rec(
                     clear_mask: 0,
                     charset_mask: None,
                     clear_typestate: TS_MAYBE_NULL,
+                    remerge_base_var: None,
                     on_true: !effective_on_true,
                 });
                 if is_c_or_cpp(fb.language) {
@@ -22250,6 +23145,7 @@ fn extract_guard_sanitizers_rec(
                         clear_mask: 0,
                         charset_mask: None,
                         clear_typestate: TS_ALLOCATED,
+                        remerge_base_var: None,
                         on_true: effective_on_true,
                     });
                 }
@@ -22268,6 +23164,7 @@ fn extract_guard_sanitizers_rec(
                         clear_mask,
                         charset_mask: None,
                         clear_typestate: 0,
+                        remerge_base_var: None,
                         on_true: effective_on_true,
                     });
                 }
@@ -22277,6 +23174,7 @@ fn extract_guard_sanitizers_rec(
                     clear_mask: 0,
                     charset_mask: None,
                     clear_typestate: TS_MAYBE_NULL,
+                    remerge_base_var: None,
                     on_true: !effective_on_true,
                 });
                 if is_c_or_cpp(fb.language) {
@@ -22286,6 +23184,7 @@ fn extract_guard_sanitizers_rec(
                         clear_mask: 0,
                         charset_mask: None,
                         clear_typestate: TS_ALLOCATED,
+                        remerge_base_var: None,
                         on_true: effective_on_true,
                     });
                 }
@@ -22337,6 +23236,7 @@ fn extract_guard_sanitizers_rec(
                         clear_mask: HAZ_PATH,
                         charset_mask: None,
                         clear_typestate: 0,
+                        remerge_base_var: None,
                         on_true: effective_on_true,
                     });
                 }
@@ -22374,6 +23274,7 @@ fn extract_guard_sanitizers_rec(
                         clear_mask,
                         charset_mask: eff_cs,
                         clear_typestate: 0,
+                        remerge_base_var: None,
                         on_true: effective_on_true,
                     });
                 }
@@ -22403,6 +23304,7 @@ fn extract_guard_sanitizers_rec(
                         clear_mask,
                         charset_mask: eff_cs,
                         clear_typestate: 0,
+                        remerge_base_var: None,
                         on_true: effective_on_true,
                     });
                 }
@@ -22452,6 +23354,7 @@ fn extract_guard_sanitizers_rec(
                     clear_mask: HAZ_MEM_OOB,
                     charset_mask: None,
                     clear_typestate: 0,
+                    remerge_base_var: None,
                     on_true: if bounded_on_true { !negated } else { negated },
                 });
             } else if lhs_is_bound_const && let Some(v) = resolve_len_or_var(fb, kids[2]) {
@@ -22463,6 +23366,7 @@ fn extract_guard_sanitizers_rec(
                     clear_mask: HAZ_MEM_OOB,
                     charset_mask: None,
                     clear_typestate: 0,
+                    remerge_base_var: None,
                     on_true: if bounded_on_true { !negated } else { negated },
                 });
             }
@@ -22496,6 +23400,7 @@ fn extract_in_guard(
                 clear_mask,
                 charset_mask: cs,
                 clear_typestate: 0,
+                remerge_base_var: None,
                 on_true: negated,
             });
         }
@@ -22558,6 +23463,7 @@ fn extract_in_guard(
                 Some(cs)
             },
             clear_typestate: 0,
+            remerge_base_var: None,
             on_true: !negated,
         });
     }
@@ -22565,7 +23471,7 @@ fn extract_in_guard(
 
 /// Extracts a quoted regex literal from an inline compiled-regex receiver expression such as
 /// `regexp.MustCompile("^[a-z]+$")` or `Pattern.compile("^[a-z]+$")`.
-fn extract_inline_regex_arg(recv_text: &str) -> Option<String> {
+fn extract_inline_regex_arg(language: &str, recv_text: &str) -> Option<String> {
     let open = recv_text.find('(')?;
     let close = recv_text.rfind(')')?;
     if close <= open + 1 {
@@ -22573,7 +23479,7 @@ fn extract_inline_regex_arg(recv_text: &str) -> Option<String> {
     }
     let inner = recv_text[open + 1..close].trim();
     if is_quoted_string_literal_text(inner) {
-        Some(unquote_regex_literal(inner))
+        Some(unquote_regex_literal_for_lang(language, inner))
     } else {
         None
     }
@@ -22729,9 +23635,116 @@ fn extract_immutable_flat_allowlist_rhs(
     }
 }
 
-/// Pre-scans direct immutable Swift `let` and Kotlin `val` constant string-collection properties
-/// in the current flat scope (including Kotlin unnamed `companion object { ... }` blocks) so
-/// methods declared either before or after the property see it via `fb.module_allowlists`.
+/// Extracts `(const_str, resolved_type, is_trusted_non_root_dir)` from a pure static flat RHS
+/// expression for immutable Kotlin `val` / Swift `let` properties declared in class/companion-object
+/// scope (even when declared after methods that reference them).
+fn extract_immutable_flat_const_path_rhs(
+    rhs: &[NodeRef<'_, '_>],
+    lang: FlatLang,
+) -> Option<(Option<String>, Option<&'static str>, bool)> {
+    let raw: String = rhs.iter().map(|n| node_text(*n)).collect();
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if is_quoted_string_literal_text(t) {
+        return Some((Some(unquote_string(t)), Some("String"), false));
+    }
+    // Strip pure normalization/canonicalization suffix chains (`.toAbsolutePath()`, `.normalize()`,
+    // `.toRealPath()`, `.canonicalFile`, `.getCanonicalFile()`, `.standardizedFileURL`, `.standardized`)
+    let mut head = t;
+    let mut override_ty: Option<&'static str> = None;
+    loop {
+        let mut stripped = None;
+        for (suffix, ty) in [
+            (".toAbsolutePath()", Some("Path")),
+            (".normalize()", Some("Path")),
+            (".toRealPath()", Some("Path")),
+            (".toPath()", Some("Path")),
+            (".toFile()", Some("File")),
+            (".getCanonicalFile()", Some("File")),
+            (".canonicalFile", Some("File")),
+            (".getCanonicalPath()", Some("String")),
+            (".canonicalPath", Some("String")),
+            (".standardizedFileURL", Some("URL")),
+            (".standardized", Some("URL")),
+            (".resolvingSymlinksInPath()", Some("URL")),
+            (".first!", None),
+            (".first", None),
+            ("[0]", None),
+        ] {
+            if let Some(rest) = head.strip_suffix(suffix) {
+                if override_ty.is_none() {
+                    override_ty = ty;
+                }
+                stripped = Some(rest.trim());
+                break;
+            }
+        }
+        if let Some(next) = stripped {
+            head = next;
+        } else {
+            break;
+        }
+    }
+    let head_low = head.to_ascii_lowercase();
+    if lang == FlatLang::Swift
+        && head_low.contains("filemanager")
+        && head_low.contains(".urls(")
+        && (head_low.contains(".documentdirectory")
+            || head_low.contains(".cachesdirectory")
+            || head_low.contains(".applicationsupportdirectory")
+            || head_low.contains(".librarydirectory"))
+    {
+        return Some((None, Some(override_ty.unwrap_or("URL")), true));
+    }
+    if let Some(open) = head.find('(')
+        && head.ends_with(')')
+    {
+        let callee_low = head[..open].trim().to_ascii_lowercase();
+        let inner = head[open + 1..head.len() - 1].trim();
+        if lang == FlatLang::Swift && callee_low == "url" {
+            let inner_low = inner.to_ascii_lowercase();
+            if inner_low.starts_with("fileurlwithpath:")
+                && let Some((_, after_colon)) = inner.split_once(':')
+            {
+                let first_arg = after_colon.split(',').next().unwrap_or(after_colon).trim();
+                if is_quoted_string_literal_text(first_arg) {
+                    return Some((
+                        Some(unquote_string(first_arg)),
+                        Some(override_ty.unwrap_or("URL")),
+                        false,
+                    ));
+                }
+            }
+        }
+        if let Some(pf) = catalog::canonical_path_factory_callee(&callee_low) {
+            let mut segs: Vec<Option<String>> = Vec::new();
+            for part in inner.split(',') {
+                let p = part.trim();
+                if is_quoted_string_literal_text(p) {
+                    segs.push(Some(unquote_string(p)));
+                } else {
+                    return None;
+                }
+            }
+            if let Some(joined) = join_const_path_segments(&segs) {
+                let base_ty = match pf {
+                    "paths.get" | "path.of" | "path" => "Path",
+                    "file" => "File",
+                    _ => "Path",
+                };
+                return Some((Some(joined), Some(override_ty.unwrap_or(base_ty)), false));
+            }
+        }
+    }
+    None
+}
+
+/// Pre-scans direct immutable Swift `let` and Kotlin `val` constant string-collection and
+/// path-factory properties in the current flat scope (including Kotlin unnamed
+/// `companion object { ... }` blocks) so methods declared either before or after the property
+/// see them via `fb.module_allowlists` and `fb.immutable_*`.
 /// STRICTLY ignores `var` declarations and mutable collection constructors!
 fn seed_flat_immutable_allowlists(
     top: &mut FnBuilder<'_>,
@@ -22842,6 +23855,28 @@ fn seed_flat_immutable_allowlists(
                 }
                 top.module_allowlists.remove(&norm);
                 top.module_allowlist_has_empty.remove(&norm);
+            }
+            if is_immutable_decl
+                && let Some(eq_rel) = eq_opt
+                && let Some((cs_opt, ty_opt, is_trusted_dir)) =
+                    extract_immutable_flat_const_path_rhs(
+                        &items[i + 2 + eq_rel + 1..stmt_end],
+                        lang,
+                    )
+            {
+                let norm = normalize_var_name(top.language, fname);
+                top.clear_immutable_binding(&norm);
+                if let Some(cs) = cs_opt {
+                    top.immutable_const_strs.insert(norm.clone(), cs);
+                }
+                if let Some(ty) = ty_opt {
+                    top.immutable_var_types.insert(norm.clone(), ty.to_string());
+                }
+                if is_trusted_dir {
+                    top.immutable_trusted_dirs.insert(norm);
+                }
+            } else {
+                top.clear_immutable_binding(fname);
             }
             i = stmt_end;
             continue;
@@ -23090,6 +24125,7 @@ fn lower_flat_top_items<'t, 'g>(
                     fb.module_allowlist_has_empty = top.collect_named_allowlist_has_empty();
                     fb.module_regexes = top.collect_named_regexes();
                     fb.seed_class_fields(class_fields);
+                    fb.seed_inherited_immutable_bindings(top, &params);
                     fb.seed_params(&params, has_route);
                     let inner = flat_block_inner(node, lang);
                     lower_flat_fn_body(&mut fb, &inner, lang);
@@ -23201,7 +24237,11 @@ fn lower_flat_top_items<'t, 'g>(
                 let saved_allowlist_empty = top.var_allowlist_has_empty.clone();
                 let saved_mod_allowlists = top.module_allowlists.clone();
                 let saved_mod_empty = top.module_allowlist_has_empty.clone();
-                // Kotlin primary constructor parameters shadow any outer file-level allowlists!
+                let saved_imm_const = top.immutable_const_strs.clone();
+                let saved_imm_types = top.immutable_var_types.clone();
+                let saved_imm_dirs = top.immutable_trusted_dirs.clone();
+                let saved_imm_prefixes = top.immutable_trusted_prefixes.clone();
+                // Kotlin primary constructor parameters shadow any outer file-level allowlists & immutable bindings!
                 for pname in &primary_ctor_params {
                     let norm = normalize_var_name(top.language, pname);
                     if let Some(&fvar) = top.var_ids.get(&norm) {
@@ -23209,6 +24249,7 @@ fn lower_flat_top_items<'t, 'g>(
                     }
                     top.module_allowlists.remove(&norm);
                     top.module_allowlist_has_empty.remove(&norm);
+                    top.clear_immutable_binding(&norm);
                 }
                 let inner = flat_block_inner(items[bidx], lang);
                 lower_flat_top_items(file, top, class_stack, class_fields, &inner, lang);
@@ -23216,6 +24257,10 @@ fn lower_flat_top_items<'t, 'g>(
                 top.var_allowlist_has_empty = saved_allowlist_empty;
                 top.module_allowlists = saved_mod_allowlists;
                 top.module_allowlist_has_empty = saved_mod_empty;
+                top.immutable_const_strs = saved_imm_const;
+                top.immutable_var_types = saved_imm_types;
+                top.immutable_trusted_dirs = saved_imm_dirs;
+                top.immutable_trusted_prefixes = saved_imm_prefixes;
                 class_fields.pop();
                 class_stack.pop();
                 pending_decs.clear();
@@ -23295,6 +24340,17 @@ fn lower_flat_top_items<'t, 'g>(
                     }
                 } else {
                     top.invalidate_container_immutability(fvar);
+                }
+                if is_immutable_decl {
+                    if let Some(ty) = top.var_resolved_type.get(&fvar).cloned() {
+                        top.record_var_type(&fname, &ty);
+                        if let Some(fields_map) = class_fields.last_mut() {
+                            fields_map.entry(fname.clone()).or_insert(ty);
+                        }
+                    }
+                    top.record_immutable_binding_from_var(&fname, fvar);
+                } else {
+                    top.clear_immutable_binding(&fname);
                 }
                 if let Some(cls) = class_stack.last().cloned() {
                     let sm = top.var_source_mask.get(&rhs_var).copied().unwrap_or(0);
@@ -23410,6 +24466,7 @@ fn lower_flat_top_items<'t, 'g>(
                     fb.module_allowlist_has_empty = top.collect_named_allowlist_has_empty();
                     fb.module_regexes = top.collect_named_regexes();
                     fb.seed_class_fields(class_fields);
+                    fb.seed_inherited_immutable_bindings(top, &params);
                     fb.seed_params(&params, has_route);
                     lower_flat_fn_body(&mut fb, &inner, lang);
                     if fb.is_constructor && !fb.is_cur_terminated() {
@@ -23486,6 +24543,7 @@ fn lower_flat_top_items<'t, 'g>(
                     fb.module_allowlist_has_empty = top.collect_named_allowlist_has_empty();
                     fb.module_regexes = top.collect_named_regexes();
                     fb.seed_class_fields(class_fields);
+                    fb.seed_inherited_immutable_bindings(top, &params);
                     fb.seed_params(&params, has_route);
                     if let Some(ty) = infer_type_from_rhs_text(&rhs_txt) {
                         fb.record_factory_return_type(&ty);
@@ -23715,6 +24773,15 @@ fn lower_flat_one_stmt(
                             span,
                         );
                         fb.emit_copy_metadata(dst, rhs_var);
+                        let is_guard_let = node_text(cl[0]).trim() == "let";
+                        if is_guard_let {
+                            if let Some(resolved_ty) = fb.var_resolved_type.get(&rhs_var).cloned() {
+                                fb.record_var_type(name, &resolved_ty);
+                            }
+                            fb.record_immutable_binding_from_var(name, dst);
+                        } else {
+                            fb.clear_immutable_binding(name);
+                        }
                         if !fb.derived_from.contains_key(&dst) {
                             fb.record_derived_from(dst, rhs_var);
                         }
@@ -24036,6 +25103,12 @@ fn lower_flat_one_stmt(
             return (end - i, None);
         }
         let name = node_text(items[i + 1]).trim();
+        let norm = normalize_var_name(fb.language, name);
+        // Any local declaration shadows enclosing/outer immutable bindings & types!
+        fb.clear_immutable_binding(&norm);
+        fb.module_allowlists.remove(&norm);
+        fb.module_allowlist_has_empty.remove(&norm);
+        fb.var_types.remove(&norm);
         if i + 3 < end && node_text(items[i + 2]).trim() == ":" {
             fb.record_var_type(name, node_text(items[i + 3]).trim());
         }
@@ -24064,26 +25137,33 @@ fn lower_flat_one_stmt(
                 span,
             );
             fb.emit_copy_metadata(dst, rhs_var);
-            // ANY local declaration shadows the bare module/property name so mutating the local
-            // later can NEVER fall back to an outer immutable property allowlist!
-            let norm = normalize_var_name(fb.language, name);
-            fb.module_allowlists.remove(&norm);
-            fb.module_allowlist_has_empty.remove(&norm);
-            mark_captured_var_mutated(fb, txt);
+            mark_captured_var_mutated(fb, name);
             let rhs_compact = rhs_raw
                 .replace(" . ", ".")
                 .replace(" .", ".")
                 .replace(". ", ".");
             if let Some(inferred_ty) = infer_type_from_rhs_text(&rhs_compact) {
-                fb.record_var_type(txt, &inferred_ty);
+                fb.record_var_type(name, &inferred_ty);
             }
             if let Some(resolved_ty) = fb.var_resolved_type.get(&rhs_var).cloned() {
-                fb.record_var_type(txt, &resolved_ty);
+                fb.record_var_type(name, &resolved_ty);
+            }
+            if (lang == FlatLang::Kotlin && txt == "val")
+                || (lang == FlatLang::Swift && txt == "let")
+            {
+                fb.record_immutable_binding_from_var(name, dst);
             }
             if let Some(lname) = fb.tmp_lambda_fn.get(&rhs_var).cloned() {
-                let norm = normalize_var_name(fb.language, name);
                 fb.var_lambda_fn.insert(norm, lname);
             }
+        } else {
+            // Uninitialized local declaration (`var x: String`) clears any inherited metadata!
+            let dst = fb.get_or_alloc_var(name);
+            fb.var_const_str.remove(&dst);
+            fb.var_resolved_type.remove(&dst);
+            fb.trusted_non_root_dir_vars.remove(&dst);
+            fb.typed_dir_param_vars.remove(&dst);
+            fb.trusted_base_prefix_with_sep_vars.remove(&dst);
         }
         return (end - i, None);
     }
@@ -24278,6 +25358,7 @@ fn lower_flat_one_stmt(
             fb.record_var_type(txt, &inferred_ty);
         }
         let dst = fb.get_or_alloc_var(txt);
+        fb.clear_immutable_binding(txt);
         if op == "+=" {
             fb.invalidate_container_immutability(dst);
             fb.invalidate_copy_aliases(dst);
@@ -24949,6 +26030,19 @@ fn lower_flat_expr(
                 }
                 let lhs = lower_flat_expr(fb, &slice[..idx], lang, span, depth + 1);
                 let rhs = lower_flat_expr(fb, &slice[idx + 1..], lang, span, depth + 1);
+                if t == "+"
+                    && fb.var_source_mask.get(&lhs).copied().unwrap_or(0) == 0
+                    && !fb.var_param_origin.contains_key(&lhs)
+                    && fb.var_source_mask.get(&rhs).copied().unwrap_or(0) == 0
+                    && !fb.var_param_origin.contains_key(&rhs)
+                    && let (Some(ls), Some(rs)) = (
+                        fb.var_const_str.get(&lhs).cloned(),
+                        fb.var_const_str.get(&rhs).cloned(),
+                    )
+                {
+                    let joined = format!("{ls}{rs}");
+                    return fb.emit_const_str(&joined, span);
+                }
                 let dst = fb.alloc_tmp();
                 let is_str_plus = t == "+"
                     && (fb.var_const_str.contains_key(&lhs)
@@ -24981,6 +26075,14 @@ fn lower_flat_expr(
                         },
                         span,
                     );
+                }
+                if t == "+" && is_var_clean_non_root_base(fb, lhs) {
+                    let rhs_raw: String = slice[idx + 1..].iter().map(|n| node_text(*n)).collect();
+                    if is_dir_sep_rhs_expr(fb, rhs, &rhs_raw) {
+                        let base_param_opt = fb.typed_dir_param_vars.contains(&lhs).then_some(lhs);
+                        fb.trusted_base_prefix_with_sep_vars
+                            .insert(dst, base_param_opt);
+                    }
                 }
                 return dst;
             }
@@ -25179,6 +26281,18 @@ fn lower_flat_expr(
                 span,
             );
         }
+        // Propagate trusted OS sandbox directory metadata through `[0]` indexing
+        // (e.g. Swift `FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]`).
+        if fb.trusted_non_root_dir_vars.contains(&obj_var)
+            && fb.var_source_mask.get(&obj_var).copied().unwrap_or(0) == 0
+            && !fb.var_param_origin.contains_key(&obj_var)
+        {
+            fb.trusted_non_root_dir_vars.insert(dst);
+            fb.path_vars.insert(dst);
+            if let Some(ty) = fb.var_resolved_type.get(&obj_var).cloned() {
+                fb.var_resolved_type.insert(dst, ty);
+            }
+        }
         return dst;
     }
 
@@ -25249,6 +26363,68 @@ fn lower_flat_expr(
             fb.canonicalized_path_vars.insert(dst);
             fb.path_vars.insert(dst);
         }
+        // Preserve constant path, trusted OS sandbox dir, typed dir param, canonicalized status,
+        // and accurate resolved type through path normalization/projection properties.
+        if is_path_canon_prop || fl == "path" {
+            let obj_src_mask = fb.var_source_mask.get(&obj_var).copied().unwrap_or(0);
+            if obj_src_mask == 0 {
+                if !fb.var_param_origin.contains_key(&obj_var) {
+                    if let Some(cs) = fb.var_const_str.get(&obj_var).cloned() {
+                        fb.var_const_str.insert(dst, cs);
+                    }
+                    if fb.trusted_non_root_dir_vars.contains(&obj_var) {
+                        fb.trusted_non_root_dir_vars.insert(dst);
+                    }
+                }
+                if fb.typed_dir_param_vars.contains(&obj_var) {
+                    fb.typed_dir_param_vars.insert(dst);
+                    if let Some(&pidx) = fb.var_param_origin.get(&obj_var) {
+                        fb.var_param_origin.insert(dst, pidx);
+                    }
+                }
+            }
+            if fl == "path" && fb.canonicalized_path_vars.contains(&obj_var) {
+                fb.canonicalized_path_vars.insert(dst);
+            }
+            match fl.as_str() {
+                "canonicalpath" | "absolutepath" | "path" => {
+                    fb.var_resolved_type.insert(dst, "String".to_string());
+                }
+                "canonicalfile" | "absolutefile" => {
+                    fb.var_resolved_type.insert(dst, "File".to_string());
+                }
+                "standardizedfileurl" | "standardized" | "resolvingsymlinksinpath" => {
+                    fb.var_resolved_type.insert(dst, "URL".to_string());
+                }
+                _ => {}
+            }
+        }
+        // Android stdlib non-root app-sandbox directory properties (`context.filesDir`,
+        // `context.cacheDir`, `context.externalFilesDir`, `context.noBackupFilesDir`).
+        if lang == FlatLang::Kotlin
+            && matches!(
+                fl.as_str(),
+                "filesdir" | "cachedir" | "externalfilesdir" | "nobackupfilesdir"
+            )
+            && fb.var_source_mask.get(&obj_var).copied().unwrap_or(0) == 0
+        {
+            fb.trusted_non_root_dir_vars.insert(dst);
+            fb.path_vars.insert(dst);
+            fb.var_resolved_type.insert(dst, "File".to_string());
+        }
+        // Apple Foundation `FileManager.default.urls(for: .documentDirectory, ...).first`
+        if lang == FlatLang::Swift
+            && fl == "first"
+            && fb.trusted_non_root_dir_vars.contains(&obj_var)
+            && fb.var_source_mask.get(&obj_var).copied().unwrap_or(0) == 0
+            && !fb.var_param_origin.contains_key(&obj_var)
+        {
+            fb.trusted_non_root_dir_vars.insert(dst);
+            fb.path_vars.insert(dst);
+            if let Some(ty) = fb.var_resolved_type.get(&obj_var).cloned() {
+                fb.var_resolved_type.insert(dst, ty);
+            }
+        }
         if is_c_or_cpp(fb.language) {
             fb.loaded_field_vars.insert(dst);
         }
@@ -25287,26 +26463,50 @@ fn lower_flat_expr(
         if dot_idx == 1
             && matches!(node_text(slice[0]).trim(), "self" | "this")
             && !fb.is_constructor
-            && let Some(ref cls) = fb.class_name
-            && let Some(&ff) = fb
-                .class_field_flows
-                .get(&(cls.clone(), field_name.to_string()))
-            && ff.source_mask != 0
         {
-            let seed_mask =
-                ff.source_mask | ALL_INJECTION_HAZ | param_tag_bit(ff.from_ctor_param.unwrap_or(0));
-            fb.emit(
-                MapleInst {
-                    op: OP_SOURCE,
-                    aux: 0,
-                    dst,
-                    src1: 0,
-                    src2: 0,
-                    imm: seed_mask,
-                },
-                span,
-            );
-            fb.var_source_mask.insert(dst, seed_mask);
+            let has_tainted_field = fb.class_name.as_ref().is_some_and(|cls| {
+                fb.class_field_flows
+                    .get(&(cls.clone(), field_name.to_string()))
+                    .is_some_and(|ff| ff.source_mask != 0)
+            });
+            if has_tainted_field
+                && let Some(ref cls) = fb.class_name
+                && let Some(&ff) = fb
+                    .class_field_flows
+                    .get(&(cls.clone(), field_name.to_string()))
+            {
+                let seed_mask = ff.source_mask
+                    | ALL_INJECTION_HAZ
+                    | param_tag_bit(ff.from_ctor_param.unwrap_or(0));
+                fb.emit(
+                    MapleInst {
+                        op: OP_SOURCE,
+                        aux: 0,
+                        dst,
+                        src1: 0,
+                        src2: 0,
+                        imm: seed_mask,
+                    },
+                    span,
+                );
+                fb.var_source_mask.insert(dst, seed_mask);
+            } else {
+                let fn_norm = normalize_var_name(fb.language, field_name);
+                if let Some(cs) = fb.immutable_const_strs.get(&fn_norm).cloned() {
+                    fb.var_const_str.insert(dst, cs);
+                }
+                if let Some(ty) = fb.immutable_var_types.get(&fn_norm).cloned() {
+                    fb.var_resolved_type.insert(dst, ty);
+                }
+                if fb.immutable_trusted_dirs.contains(&fn_norm) {
+                    fb.trusted_non_root_dir_vars.insert(dst);
+                    fb.path_vars.insert(dst);
+                }
+                if fb.immutable_trusted_prefixes.contains(&fn_norm) {
+                    fb.trusted_base_prefix_with_sep_vars.insert(dst, None);
+                    fb.path_vars.insert(dst);
+                }
+            }
         }
         let is_url_host = matches!(
             fl.as_str(),
@@ -25559,11 +26759,6 @@ fn lower_flat_trailing_lambda(
             vec![format!("@{verb_leaf}")],
             fb.file_ctx,
         );
-        child_fb.var_types = fb.var_types.clone();
-        child_fb.module_allowlists = fb.collect_named_allowlists();
-        child_fb.module_allowlist_has_empty = fb.collect_named_allowlist_has_empty();
-        child_fb.module_regexes = fb.collect_named_regexes();
-
         // Parse optional closure header (`req in ...` for Swift, `param -> ...` for Kotlin)
         let mut body_start = 0usize;
         let mut closure_params: Vec<(String, String)> = Vec::new();
@@ -25580,6 +26775,11 @@ fn lower_flat_trailing_lambda(
             }
             body_start = in_pos + 1;
         }
+        child_fb.var_types = fb.var_types.clone();
+        child_fb.module_allowlists = fb.collect_named_allowlists();
+        child_fb.module_allowlist_has_empty = fb.collect_named_allowlist_has_empty();
+        child_fb.module_regexes = fb.collect_named_regexes();
+        child_fb.seed_inherited_immutable_bindings(fb, &closure_params);
         if !closure_params.is_empty() {
             child_fb.seed_params(&closure_params, true);
         }
@@ -26087,7 +27287,7 @@ fn resolve_flat_regex_charset(
     if slice.len() == 1 {
         let t = node_text(slice[0]).trim();
         if is_quoted_string_literal_text(t) {
-            let pat = unquote_regex_literal(t);
+            let pat = unquote_regex_literal_for_lang(fb.language, t);
             return charset::compile_anchored_regex_charset_for_lang(
                 &pat,
                 fb.language,
@@ -26129,7 +27329,7 @@ fn resolve_flat_regex_charset(
             {
                 let t = node_text(first_seg[0]).trim();
                 if is_quoted_string_literal_text(t) {
-                    let pat = unquote_regex_literal(t);
+                    let pat = unquote_regex_literal_for_lang(fb.language, t);
                     return charset::compile_anchored_regex_charset_for_lang(
                         &pat,
                         fb.language,
@@ -26263,6 +27463,7 @@ fn extract_flat_guard_sanitizers_rec(
                         Some(cs)
                     },
                     clear_typestate: 0,
+                    remerge_base_var: None,
                     on_true: if is_not_nil { !negated } else { negated },
                 });
                 return;
@@ -26306,6 +27507,7 @@ fn extract_flat_guard_sanitizers_rec(
                             Some(cs)
                         },
                         clear_typestate: 0,
+                        remerge_base_var: None,
                         on_true: if is_not_nil { !negated } else { negated },
                     });
                     return;
@@ -26346,6 +27548,7 @@ fn extract_flat_guard_sanitizers_rec(
                         Some(cs)
                     },
                     clear_typestate: 0,
+                    remerge_base_var: None,
                     on_true: !negated,
                 });
                 return;
@@ -26371,6 +27574,7 @@ fn extract_flat_guard_sanitizers_rec(
                         Some(cs)
                     },
                     clear_typestate: 0,
+                    remerge_base_var: None,
                     on_true: !negated,
                 });
                 return;
@@ -26381,8 +27585,11 @@ fn extract_flat_guard_sanitizers_rec(
     }
 
     // 3. Kotlin `path.startsWith(base)` and Swift `path.hasPrefix(base)`:
-    //    SOUNDNESS: clear `HAZ_PATH` ONLY when candidate is canonicalized AND base is clean
-    //    with a strict trailing directory separator (`/` / `\` / `File.separator`)!
+    //    SOUNDNESS: clear `HAZ_PATH` ONLY when candidate is canonicalized AND either:
+    //    (a) JVM `java.nio.file.Path.startsWith(Path)` (component-wise, receiver type is `Path`,
+    //        NOT `.path`/`.toString()`/`String`!) with a clean non-root base, OR
+    //    (b) String prefix check with a clean non-root base ending in a strict directory separator
+    //        (`/` / `\` / `File.separator`)!
     if let Some(p_pos) = slice
         .iter()
         .rposition(|n| matches!(node_text(*n).trim(), "startsWith" | "hasPrefix"))
@@ -26390,24 +27597,46 @@ fn extract_flat_guard_sanitizers_rec(
         && let Some(arg_paren) = slice.get(p_pos + 1)
         && arg_paren.kind() == "parenthesized"
     {
-        if let Some((v, pvar, is_url, _)) =
-            resolve_flat_guarded_target(fb, &slice[..p_pos - 1], lang)
-        {
+        let recv_sl = &slice[..p_pos - 1];
+        if let Some((v, pvar, is_url, _)) = resolve_flat_guarded_target(fb, recv_sl, lang) {
             let arg_inner = flat_block_inner(*arg_paren, lang);
             let base_txt: String = arg_inner.iter().map(|n| node_text(*n)).collect();
+            let method_txt = node_text(slice[p_pos]).trim();
+            let recv_txt: String = recv_sl.iter().map(|n| node_text(*n)).collect();
             let is_canonicalized = fb.canonicalized_path_vars.contains(&v)
                 || pvar.is_some_and(|p| fb.canonicalized_path_vars.contains(&p));
-            if is_canonicalized
-                && !is_url
-                && !fb.url_derived_vars.contains(&v)
-                && is_clean_base_path_with_trailing_sep(fb, base_txt.trim())
-            {
+            let is_kotlin_nio_path_starts_with =
+                lang == FlatLang::Kotlin && method_txt == "startsWith" && {
+                    let rl = recv_txt.trim().to_ascii_lowercase();
+                    let is_str_proj = rl.contains(".path")
+                        || rl.contains(".getpath")
+                        || rl.contains(".canonicalpath")
+                        || rl.contains(".getcanonicalpath")
+                        || rl.contains(".absolutepath")
+                        || rl.contains(".getabsolutepath")
+                        || rl.contains(".tostring");
+                    !is_str_proj
+                        && fb
+                            .var_resolved_type
+                            .get(&v)
+                            .cloned()
+                            .or_else(|| fb.lookup_var_type(Some(recv_txt.trim())))
+                            .is_some_and(|ty| ty.eq_ignore_ascii_case("Path"))
+                };
+            let base_ok = if is_kotlin_nio_path_starts_with {
+                is_clean_base_path_expr(fb, base_txt.trim())
+            } else {
+                is_clean_base_path_with_trailing_sep(fb, base_txt.trim())
+            };
+            if is_canonicalized && !is_url && !fb.url_derived_vars.contains(&v) && base_ok {
+                let remerge_base_var = resolve_typed_dir_param_base_var(fb, base_txt.trim());
                 guards.push(GuardSpec {
                     var_id: v,
                     parent_var: pvar,
                     clear_mask: HAZ_PATH,
                     charset_mask: None,
                     clear_typestate: 0,
+                    remerge_base_var,
                     on_true: !negated,
                 });
             }
@@ -26456,6 +27685,7 @@ fn extract_flat_guard_sanitizers_rec(
                     Some(cs)
                 },
                 clear_typestate: 0,
+                remerge_base_var: None,
                 on_true: !negated,
             });
             return;
@@ -26504,6 +27734,7 @@ fn extract_flat_guard_sanitizers_rec(
                     Some(cs)
                 },
                 clear_typestate: 0,
+                remerge_base_var: None,
                 on_true: if is_not_in { negated } else { !negated },
             });
             return;
@@ -26530,6 +27761,7 @@ fn extract_flat_guard_sanitizers_rec(
                         clear_mask: charset::hazards_cleared_by_charset(cs),
                         charset_mask: Some(cs),
                         clear_typestate: 0,
+                        remerge_base_var: None,
                         on_true: !negated,
                     });
                 }
@@ -26571,6 +27803,7 @@ fn extract_flat_guard_sanitizers_rec(
                         clear_mask: charset::hazards_cleared_by_charset(cs),
                         charset_mask: Some(cs),
                         clear_typestate: 0,
+                        remerge_base_var: None,
                         on_true: !negated,
                     });
                 }
@@ -26616,6 +27849,7 @@ fn extract_flat_guard_sanitizers_rec(
                     Some(cs)
                 },
                 clear_typestate: 0,
+                remerge_base_var: None,
                 on_true: if is_not_match { negated } else { !negated },
             });
             return;
@@ -26673,6 +27907,7 @@ fn extract_flat_guard_sanitizers_rec(
                     Some(cs)
                 },
                 clear_typestate: 0,
+                remerge_base_var: None,
                 on_true: if is_eq { !negated } else { negated },
             });
             return;
@@ -26769,6 +28004,7 @@ fn extract_flat_guard_sanitizers_rec(
                             clear_mask: mask,
                             charset_mask: guard_cs,
                             clear_typestate: 0,
+                            remerge_base_var: None,
                             on_true: !negated,
                         });
                     }
@@ -27127,19 +28363,30 @@ fn lower_flat_call(
     }
 
     // 1b. Compiled regex tracking (`Regex(pat)`, `NSRegularExpression(pattern: pat)`, `Pattern.compile(pat)`, `Regexp.new(pat)`)
+    //     Resolve `pat_opt` from `arg_texts.first()` via `unquote_regex_literal` FIRST (matching
+    //     structured `lower_call_expr`) so escaped literals (`"\\."` -> `\.`) are unescaped while
+    //     raw triple-quoted literals (`"""\\."""` -> `\\.`) remain raw!
     if matches!(
         callee_lower.as_str(),
         "regex" | "pattern.compile" | "regexp.new" | "regexp" | "nsregularexpression"
     ) {
-        let pat_opt = arg_const_strs.first().and_then(|o| o.clone()).or_else(|| {
-            arg_texts.first().and_then(|raw| {
-                let t = raw
-                    .split_once(':')
-                    .map_or(raw.as_str(), |(_, rhs)| rhs)
-                    .trim();
-                is_quoted_string_literal_text(t).then(|| unquote_regex_literal(t))
+        let pat_opt = arg_texts
+            .first()
+            .and_then(|raw| {
+                let trimmed = raw.trim();
+                let t = if is_quoted_string_literal_text(trimmed) {
+                    trimmed
+                } else if let Some((lhs, rhs)) = trimmed.split_once(':')
+                    && is_simple_ident(lhs.trim())
+                {
+                    rhs.trim()
+                } else {
+                    trimmed
+                };
+                is_quoted_string_literal_text(t)
+                    .then(|| unquote_regex_literal_for_lang(fb.language, t))
             })
-        });
+            .or_else(|| arg_const_strs.first().and_then(|o| o.clone()));
         if let Some(pat) = pat_opt {
             let dst = fb.emit_unknown_clean(span);
             if let Some(cs) =
@@ -27479,6 +28726,26 @@ fn lower_flat_call(
         return dst;
     }
 
+    // 1d-sandbox. Exact stdlib/OS non-root app-sandbox directory calls (ONLY when untainted!):
+    //   - Android `getFilesDir()`, `getCacheDir()`, `getExternalFilesDir(...)`, `getNoBackupFilesDir()`
+    //   - Apple Foundation `FileManager.default.urls(for: .documentDirectory | .cachesDirectory | ...)`
+    if let Some(dir_ty) = classify_trusted_os_sandbox_dir_call(
+        fb,
+        &callee_lower,
+        &method_lower,
+        resolved_recv_var,
+        &arg_vars,
+        &arg_texts,
+    ) {
+        let dst = fb.emit_unknown_clean(span);
+        fb.trusted_non_root_dir_vars.insert(dst);
+        fb.path_vars.insert(dst);
+        if let Some(ty) = dir_ty {
+            fb.var_resolved_type.insert(dst, ty.to_string());
+        }
+        return dst;
+    }
+
     // 1d. Relational URL / Path parser projections (`URI.parse(data)`, `URL(string: s)`,
     //     `URL(fileURLWithPath: p)`, `url.appendingPathComponent(x)`, `.host`, `.canonicalFile`, etc.)
     if (matches!(callee_lower.as_str(), "uri.parse" | "uri" | "url")
@@ -27488,22 +28755,60 @@ fn lower_flat_call(
         let is_file_url = arg_texts
             .first()
             .is_some_and(|a| a.to_ascii_lowercase().starts_with("fileurlwithpath"));
+        let rel_arg = arg_texts
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, a)| a.to_ascii_lowercase().starts_with("relativeto:"))
+            .and_then(|(idx, _)| arg_vars.get(idx).copied());
         let dst = fb.alloc_tmp();
-        fb.emit(
-            MapleInst {
-                op: OP_COPY,
-                aux: 0,
-                dst,
-                src1: src_v,
-                src2: 0,
-                imm: 0,
-            },
-            span,
-        );
-        fb.emit_copy_metadata(dst, src_v);
+        if let Some(rel_v) = rel_arg {
+            fb.emit(
+                MapleInst {
+                    op: OP_MERGE,
+                    aux: 0,
+                    dst,
+                    src1: rel_v,
+                    src2: src_v,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_merge_metadata(dst, rel_v, src_v);
+            if fb.var_source_mask.get(&rel_v).copied().unwrap_or(0) == 0
+                && !fb.var_param_origin.contains_key(&rel_v)
+                && fb.var_source_mask.get(&src_v).copied().unwrap_or(0) == 0
+                && !fb.var_param_origin.contains_key(&src_v)
+                && let Some(sub) = arg_const_strs.first().and_then(|o| o.as_deref())
+                && is_non_root_path_bytes(&charset::unescape_literal_bytes(sub))
+            {
+                if let Some(base_cs) = fb.var_const_str.get(&rel_v).cloned()
+                    && let Some(joined) =
+                        join_const_path_segments(&[Some(base_cs), Some(sub.to_string())])
+                {
+                    fb.var_const_str.insert(dst, joined);
+                } else if fb.trusted_non_root_dir_vars.contains(&rel_v) {
+                    fb.trusted_non_root_dir_vars.insert(dst);
+                }
+            }
+        } else {
+            fb.emit(
+                MapleInst {
+                    op: OP_COPY,
+                    aux: 0,
+                    dst,
+                    src1: src_v,
+                    src2: 0,
+                    imm: 0,
+                },
+                span,
+            );
+            fb.emit_copy_metadata(dst, src_v);
+        }
         fb.record_derived_from(dst, src_v);
         if is_file_url {
             fb.path_vars.insert(dst);
+            fb.var_resolved_type.insert(dst, "URL".to_string());
         } else {
             fb.url_derived_vars.insert(dst);
         }
@@ -27526,6 +28831,22 @@ fn lower_flat_call(
                 span,
             );
             fb.emit_merge_metadata(dst, rv, arg0);
+            if fb.var_source_mask.get(&rv).copied().unwrap_or(0) == 0
+                && !fb.var_param_origin.contains_key(&rv)
+                && fb.var_source_mask.get(&arg0).copied().unwrap_or(0) == 0
+                && !fb.var_param_origin.contains_key(&arg0)
+                && let Some(seg) = arg_const_strs.first().and_then(|o| o.as_deref())
+                && is_non_root_path_bytes(&charset::unescape_literal_bytes(seg))
+            {
+                if let Some(base_cs) = fb.var_const_str.get(&rv).cloned()
+                    && let Some(joined) =
+                        join_const_path_segments(&[Some(base_cs), Some(seg.to_string())])
+                {
+                    fb.var_const_str.insert(dst, joined);
+                } else if fb.trusted_non_root_dir_vars.contains(&rv) {
+                    fb.trusted_non_root_dir_vars.insert(dst);
+                }
+            }
         } else {
             fb.emit(
                 MapleInst {
@@ -27541,6 +28862,7 @@ fn lower_flat_call(
             fb.emit_copy_metadata(dst, arg0);
         }
         fb.path_vars.insert(dst);
+        fb.var_resolved_type.insert(dst, "URL".to_string());
         if !fb.var_const_str.contains_key(&arg0) {
             fb.record_derived_from(dst, arg0);
         } else if let Some(rv) = resolved_recv_var {
@@ -27586,11 +28908,14 @@ fn lower_flat_call(
             | "getcanonicalpath"
             | "absolutefile"
             | "absolutepath"
+            | "toabsolutepath"
             | "normalize"
             | "torealpath"
             | "standardizedfileurl"
             | "standardized"
             | "lastpathcomponent"
+            | "topath"
+            | "tofile"
     ) && arg_vars.is_empty()
         && let Some(rv) = resolved_recv_var
     {
@@ -27611,9 +28936,29 @@ fn lower_flat_call(
         fb.path_vars.insert(dst);
         if !matches!(
             method_lower.as_str(),
-            "absolutefile" | "absolutepath" | "lastpathcomponent"
+            "absolutefile"
+                | "absolutepath"
+                | "toabsolutepath"
+                | "lastpathcomponent"
+                | "topath"
+                | "tofile"
         ) {
             fb.canonicalized_path_vars.insert(dst);
+        }
+        match method_lower.as_str() {
+            "canonicalpath" | "getcanonicalpath" | "absolutepath" | "lastpathcomponent" => {
+                fb.var_resolved_type.insert(dst, "String".to_string());
+            }
+            "canonicalfile" | "getcanonicalfile" | "absolutefile" | "tofile" => {
+                fb.var_resolved_type.insert(dst, "File".to_string());
+            }
+            "toabsolutepath" | "normalize" | "torealpath" | "topath" => {
+                fb.var_resolved_type.insert(dst, "Path".to_string());
+            }
+            "standardizedfileurl" | "standardized" => {
+                fb.var_resolved_type.insert(dst, "URL".to_string());
+            }
+            _ => {}
         }
         return dst;
     }
@@ -27882,10 +29227,7 @@ fn lower_flat_call(
         // when immediately chained with `.canonicalFile` / `.canonicalPath` / `.normalize()` / `.toRealPath()`.
         let suppress_path_ctor_sink = spec.rule_id == 4
             && fb.suppress_eager_path_ctor_sink
-            && matches!(
-                callee_lower.as_str(),
-                "file" | "java.io.file" | "paths.get" | "path.of" | "path" | "pathlib.path"
-            );
+            && catalog::canonical_path_factory_callee(&callee_lower).is_some();
 
         if suppress_path_ctor_sink {
             // Skip eager sink emission; propagate taint + `derived_from` below!
@@ -27961,7 +29303,13 @@ fn lower_flat_call(
         }
 
         if catalog::is_value_returning_sink(&callee_lower, &method_lower) {
-            let mut acc_opt = recv_expr_var;
+            let static_path_factory =
+                static_path_factory_kind(&callee_lower, recv_str, fb.language);
+            let mut acc_opt = if static_path_factory.is_some() {
+                None
+            } else {
+                recv_expr_var
+            };
             for &av in &arg_vars {
                 acc_opt = Some(match acc_opt {
                     None => av,
@@ -27984,11 +29332,41 @@ fn lower_flat_call(
                 });
             }
             if let Some(acc) = acc_opt {
-                if matches!(
-                    callee_lower.as_str(),
-                    "file" | "java.io.file" | "paths.get" | "path.of"
-                ) {
+                if let Some(pf) = static_path_factory {
                     fb.path_vars.insert(acc);
+                    let all_clean_const = !arg_vars.is_empty()
+                        && arg_vars.iter().enumerate().all(|(idx, &av)| {
+                            arg_const_strs.get(idx).and_then(|o| o.as_ref()).is_some()
+                                && fb.var_source_mask.get(&av).copied().unwrap_or(0) == 0
+                                && !fb.var_param_origin.contains_key(&av)
+                        });
+                    if all_clean_const
+                        && let Some(joined) = join_const_path_segments(&arg_const_strs)
+                    {
+                        fb.var_const_str.insert(acc, joined);
+                    } else if arg_vars.len() >= 2
+                        && fb.trusted_non_root_dir_vars.contains(&arg_vars[0])
+                        && fb.var_source_mask.get(&arg_vars[0]).copied().unwrap_or(0) == 0
+                        && !fb.var_param_origin.contains_key(&arg_vars[0])
+                        && arg_vars[1..].iter().enumerate().all(|(rel, &av)| {
+                            fb.var_source_mask.get(&av).copied().unwrap_or(0) == 0
+                                && !fb.var_param_origin.contains_key(&av)
+                                && arg_const_strs
+                                    .get(rel + 1)
+                                    .and_then(|o| o.as_deref())
+                                    .is_some_and(|s| {
+                                        is_non_root_path_bytes(&charset::unescape_literal_bytes(s))
+                                    })
+                        })
+                    {
+                        fb.trusted_non_root_dir_vars.insert(acc);
+                    }
+                    let factory_ty = match pf {
+                        "paths.get" | "path.of" | "path" => "Path",
+                        "file" => "File",
+                        _ => "Path",
+                    };
+                    fb.var_resolved_type.insert(acc, factory_ty.to_string());
                     if let Some(&target_arg) = arg_vars
                         .iter()
                         .rev()
@@ -28099,6 +29477,46 @@ fn lower_flat_call(
             &arg_const_strs,
             span,
         );
+        if method_lower == "resolve" {
+            fb.path_vars.insert(res);
+            let recv_is_path = resolved_recv_var.is_some_and(|rv| {
+                fb.var_resolved_type
+                    .get(&rv)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("Path"))
+            }) || recv_type_opt
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("Path"));
+            if recv_is_path {
+                fb.var_resolved_type.insert(res, "Path".to_string());
+            }
+            if arg_vars.is_empty() {
+                fb.canonicalized_path_vars.insert(res);
+            } else if let Some(rv) = resolved_recv_var
+                && fb.var_source_mask.get(&rv).copied().unwrap_or(0) == 0
+                && !fb.var_param_origin.contains_key(&rv)
+                && arg_vars.len() == 1
+                && fb.var_source_mask.get(&arg_vars[0]).copied().unwrap_or(0) == 0
+                && !fb.var_param_origin.contains_key(&arg_vars[0])
+                && let Some(seg) = arg_const_strs.first().and_then(|o| o.as_deref())
+                && is_non_root_path_bytes(&charset::unescape_literal_bytes(seg))
+            {
+                if let Some(base_cs) = fb.var_const_str.get(&rv).cloned()
+                    && let Some(joined) =
+                        join_const_path_segments(&[Some(base_cs), Some(seg.to_string())])
+                {
+                    fb.var_const_str.insert(res, joined);
+                } else if fb.trusted_non_root_dir_vars.contains(&rv) {
+                    fb.trusted_non_root_dir_vars.insert(res);
+                }
+            }
+            if let Some(&a0) = arg_vars.last()
+                && !fb.var_const_str.contains_key(&a0)
+            {
+                fb.record_derived_from(res, a0);
+            } else if let Some(rv) = resolved_recv_var {
+                fb.record_derived_from(res, rv);
+            }
+        }
         if let Some(cs) = charset::charset_for_builtin_sanitizer(&callee_lower) {
             let pre_encode = fb.encoded_vars.get(&res).copied().unwrap_or(res);
             let mask_idx = fb.intern_charset_mask(cs);
@@ -29744,6 +31162,26 @@ fn unquote_string(raw: &str) -> String {
             }
         }
     }
+    // Swift extended raw string (`#"..."#`, `##"..."##`, `#"""..."""#`)
+    if orig.starts_with('#') {
+        let hashes = orig.bytes().take_while(|&b| b == b'#').count();
+        let triple_prefix = format!("{}\"\"\"", "#".repeat(hashes));
+        let triple_suffix = format!("\"\"\"{}", "#".repeat(hashes));
+        if let Some(inner) = orig
+            .strip_prefix(&triple_prefix)
+            .and_then(|t| t.strip_suffix(&triple_suffix))
+        {
+            return inner.to_string();
+        }
+        let prefix = format!("{}\"", "#".repeat(hashes));
+        let suffix = format!("\"{}", "#".repeat(hashes));
+        if let Some(inner) = orig
+            .strip_prefix(&prefix)
+            .and_then(|t| t.strip_suffix(&suffix))
+        {
+            return inner.to_string();
+        }
+    }
     let after_prefix = orig.trim_start_matches(['b', 'B', 'r', 'R', 'f', 'F', 'u', 'U']);
     if let Some(inner) = after_prefix
         .strip_prefix("\"\"\"")
@@ -29766,11 +31204,22 @@ fn unquote_string(raw: &str) -> String {
 }
 
 /// Detects whether a quoted string or regex literal is raw (does not interpret `\X` escapes):
-/// Python `r"..."`/`r'...'`/`rb"..."`, Rust `r"..."`/`r#"..."#`, Go backtick `` `...` ``,
-/// C# `@"..."`, JS/TS/Ruby `/.../` regex literal.
-fn is_raw_string_or_regex_literal(raw: &str) -> bool {
+/// Python `r"..."`/`r'...'`/`rb"..."`/`r"""..."""`, Rust `r"..."`/`r#"..."#`, Go backtick `` `...` ``,
+/// C# `@"..."`, Kotlin/C# triple-quoted `"""..."""` (ONLY Kotlin & C# — Python/Java/Swift bare
+/// `"""..."""` IS escaped!), Swift `#"..."#`/`#"""..."""#`, JS/TS/Ruby `/.../` regex literal.
+fn is_raw_string_or_regex_literal(language: &str, raw: &str) -> bool {
     let s = raw.trim();
     if s.starts_with('`') && s.ends_with('`') {
+        return true;
+    }
+    if matches!(language, "kotlin" | "csharp")
+        && s.starts_with("\"\"\"")
+        && s.ends_with("\"\"\"")
+        && s.len() >= 6
+    {
+        return true;
+    }
+    if s.starts_with('#') && s.ends_with('#') && s.contains('"') {
         return true;
     }
     if s.starts_with('/') && s.len() >= 2 && s[1..].contains('/') {
@@ -29793,10 +31242,22 @@ fn is_raw_string_or_regex_literal(raw: &str) -> bool {
 }
 
 /// Unquotes a string literal and unescapes non-raw string escapes via
-/// `charset::unescape_string_literal` so regex compilation receives the true runtime pattern.
-fn unquote_regex_literal(raw: &str) -> String {
-    let is_raw = is_raw_string_or_regex_literal(raw);
-    let inner = unquote_string(raw);
+/// `charset::unescape_string_literal` using language-exact raw-literal rules so regex compilation
+/// receives the true runtime pattern.
+fn unquote_regex_literal_for_lang(language: &str, raw: &str) -> String {
+    let is_raw = is_raw_string_or_regex_literal(language, raw);
+    let mut inner = unquote_string(raw);
+    // JLS §3.10.6: Java text blocks (`"""\n..."""`) discard horizontal whitespace and the single
+    // mandatory line terminator immediately following the opening `"""`.
+    if language == "java" && raw.trim().starts_with("\"\"\"") {
+        let trimmed = inner.trim_start_matches([' ', '\t']);
+        if let Some(rest) = trimmed
+            .strip_prefix("\r\n")
+            .or_else(|| trimmed.strip_prefix('\n'))
+        {
+            inner = rest.to_string();
+        }
+    }
     charset::unescape_string_literal(&inner, is_raw)
 }
 
@@ -30686,7 +32147,7 @@ fn parse_inline_json_schema_node(
                 if matches!(key_lower.as_str(), "anyof" | "oneof" | "not") {
                     has_union = true;
                 } else if key_txt == "pattern" && is_quoted_string_literal_text(val_txt) {
-                    let pat = unquote_regex_literal(val_txt);
+                    let pat = unquote_regex_literal_for_lang(lang, val_txt);
                     if let Some(cs) =
                         charset::compile_anchored_regex_charset_for_lang(&pat, lang, true, true)
                     {
@@ -31818,7 +33279,8 @@ fn record_c_local_decl_metadata(fb: &mut FnBuilder<'_>, node: NodeRef<'_, '_>) {
             {
                 let vname = lhs_name.trim();
                 if is_simple_ident(vname)
-                    && let Some(pat) = extract_inline_regex_arg(&format!("({paren_rest}"))
+                    && let Some(pat) =
+                        extract_inline_regex_arg(fb.language, &format!("({paren_rest}"))
                 {
                     let v = fb.get_or_alloc_var(vname);
                     if let Some(cs) = charset::compile_anchored_regex_charset_for_lang(
@@ -31961,27 +33423,148 @@ fn infer_type_from_rhs_text(rhs: &str) -> Option<String> {
     None
 }
 
-fn is_quoted_string_literal_text(s: &str) -> bool {
+/// Lexically exact check that `s` is a SINGLE self-contained quoted string literal (rejecting
+/// concatenated expressions like `"/var/uploads" + user + "/"` or `#"/var"# + u + #"/"#` and
+/// overlapping degenerate delimiters like `#"#`).
+pub(crate) fn is_quoted_string_literal_text(s: &str) -> bool {
     let t = s.trim();
-    if (t.starts_with("@\"") || t.starts_with("$@\"") || t.starts_with("@$\"")) && t.ends_with('"')
-    {
-        return true;
+    // 1. C# verbatim raw string (`@"..."`, `$@"..."`, `@$"..."`): interior `""` is an escaped quote;
+    //    any lone `"` before the closing delimiter rejects the literal.
+    for prefix in ["@\"", "$@\"", "@$\""] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            if rest.is_empty() || !rest.ends_with('"') {
+                return false;
+            }
+            let inner = &rest.as_bytes()[..rest.len() - 1];
+            let mut i = 0;
+            while i < inner.len() {
+                if inner[i] == b'"' {
+                    if inner.get(i + 1) == Some(&b'"') {
+                        i += 2;
+                        continue;
+                    }
+                    return false;
+                }
+                i += 1;
+            }
+            return true;
+        }
     }
-    if let Some(after_r) = t.strip_prefix("br").or_else(|| t.strip_prefix('r')) {
+    // 2. Rust raw string (`r#"..."#`, `br#"..."#`, `rb#"..."#`, `r##"..."##`):
+    //    require non-overlapping prefix/suffix and no premature closing delimiter in interior.
+    if let Some(after_r) = t
+        .strip_prefix("br")
+        .or_else(|| t.strip_prefix("rb"))
+        .or_else(|| t.strip_prefix('r'))
+    {
         let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
         if hashes > 0 {
             let prefix = format!("{}\"", "#".repeat(hashes));
             let suffix = format!("\"{}", "#".repeat(hashes));
-            if after_r.starts_with(&prefix) && after_r.ends_with(&suffix) {
-                return true;
-            }
+            return after_r.len() >= prefix.len() + suffix.len()
+                && after_r.starts_with(&prefix)
+                && after_r.ends_with(&suffix)
+                && !after_r[prefix.len()..after_r.len() - suffix.len()].contains(&suffix);
         }
     }
-    let t = t.trim_start_matches(['b', 'B', 'r', 'R', 'u', 'U']);
-    t.len() >= 2
-        && ((t.starts_with('"') && t.ends_with('"'))
-            || (t.starts_with('\'') && t.ends_with('\''))
-            || (t.starts_with('`') && t.ends_with('`') && !t.contains("${")))
+    // 3. Swift extended raw string (`#"""..."""#`, `#"..."#`, `##"..."##`):
+    //    require non-overlapping prefix/suffix and no premature closing delimiter in interior.
+    if t.starts_with('#') {
+        let hashes = t.bytes().take_while(|&b| b == b'#').count();
+        let triple_prefix = format!("{}\"\"\"", "#".repeat(hashes));
+        let triple_suffix = format!("\"\"\"{}", "#".repeat(hashes));
+        if t.len() >= triple_prefix.len() + triple_suffix.len()
+            && t.starts_with(&triple_prefix)
+            && t.ends_with(&triple_suffix)
+        {
+            return !t[triple_prefix.len()..t.len() - triple_suffix.len()].contains(&triple_suffix);
+        }
+        let prefix = format!("{}\"", "#".repeat(hashes));
+        let suffix = format!("\"{}", "#".repeat(hashes));
+        return t.len() >= prefix.len() + suffix.len()
+            && t.starts_with(&prefix)
+            && t.ends_with(&suffix)
+            && !t[prefix.len()..t.len() - suffix.len()].contains(&suffix);
+    }
+    // 4. Optional Python/Rust single-letter prefix (`b`/`r`/`u`) followed by triple or single quotes.
+    let prefix_len = t
+        .bytes()
+        .take_while(|b| matches!(b, b'b' | b'B' | b'r' | b'R' | b'u' | b'U'))
+        .count();
+    let prefix = &t[..prefix_len];
+    let is_raw_prefix = prefix.contains(['r', 'R']);
+    let body = &t[prefix_len..];
+
+    // 4a. Triple-quoted strings (`"""..."""` / `'''...'''`): require len >= 6 and no premature
+    //     unescaped closing triple-quote in interior.
+    for (delim, q) in [("\"\"\"", b'"'), ("'''", b'\'')] {
+        if body.starts_with(delim) {
+            if body.len() < 6 || !body.ends_with(delim) {
+                return false;
+            }
+            let inner = &body.as_bytes()[3..body.len() - 3];
+            let mut i = 0;
+            while i < inner.len() {
+                if !is_raw_prefix && inner[i] == b'\\' {
+                    if i + 1 < inner.len() {
+                        i += 2;
+                        continue;
+                    }
+                    return false;
+                }
+                if i + 2 < inner.len() && inner[i] == q && inner[i + 1] == q && inner[i + 2] == q {
+                    return false;
+                }
+                i += 1;
+            }
+            return true;
+        }
+    }
+
+    // 4b. Standard `"..."`, `'...'`, or backtick `` `...` `` (no `${` template interpolation):
+    //     walk interior skipping `\.` escapes (when not backtick) and reject any premature unescaped quote!
+    if body.len() < 2 {
+        return false;
+    }
+    let b = body.as_bytes();
+    let q = b[0];
+    if !matches!(q, b'"' | b'\'' | b'`') || b[b.len() - 1] != q {
+        return false;
+    }
+    if q == b'`' {
+        if body.contains("${") {
+            return false;
+        }
+        let inner = &b[1..b.len() - 1];
+        let mut i = 0;
+        while i < inner.len() {
+            if inner[i] == b'\\' && inner.get(i + 1) == Some(&b'`') {
+                i += 2;
+                continue;
+            }
+            if inner[i] == b'`' {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    let inner = &b[1..b.len() - 1];
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] == b'\\' {
+            if i + 1 < inner.len() {
+                i += 2;
+                continue;
+            }
+            return false;
+        }
+        if inner[i] == q {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Returns true if an unresolved method call returns a boolean predicate or numeric/size scalar

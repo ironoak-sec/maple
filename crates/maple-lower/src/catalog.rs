@@ -2241,6 +2241,7 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
             | "os.path.abspath"
             | "os.path.normpath"
             | "path.join"
+            | "path.combine"
             | "path.resolve"
             | "path.normalize"
             | "path.getfullpath"
@@ -2383,8 +2384,15 @@ pub fn is_taint_preserving_transformer(callee_lower: &str, method_lower: &str) -
             | "tourl"
             | "touri"
             | "canonicalfile"
+            | "canonicalpath"
+            | "getcanonicalfile"
             | "absolutefile"
+            | "toabsolutepath"
+            | "normalize"
+            | "topath"
+            | "tofile"
             | "standardizedfileurl"
+            | "standardized"
             | "lastpathcomponent"
             | "appendingpathcomponent"
             | "resolve"
@@ -2721,51 +2729,63 @@ pub fn classify_out_param_call_with_const_args(
     classify_out_param_call(callee_lower, method_lower)
 }
 
+/// Canonicalizes fully-qualified stdlib path factory callees to their short canonical form
+/// (`java.nio.file.paths.get` -> `paths.get`, `java.nio.file.path.of` -> `path.of`,
+/// `java.io.file` -> `file`, `pathlib.path` -> `path`).
+pub fn canonical_path_factory_callee(callee_lower: &str) -> Option<&'static str> {
+    let c = callee_lower
+        .strip_prefix("new ")
+        .unwrap_or(callee_lower)
+        .trim();
+    match c {
+        "paths.get" | "java.nio.file.paths.get" => Some("paths.get"),
+        "path.of" | "java.nio.file.path.of" => Some("path.of"),
+        "file" | "java.io.file" => Some("file"),
+        "path" | "pathlib.path" => Some("path"),
+        _ => None,
+    }
+}
+
 /// Returns true if a sink call is also a value-returning constructor/builder expression
 /// (such as `new File(x)`, `Paths.get(x)`, `Command::new(x)`, `ProcessBuilder(x)`) whose
 /// return value should continue propagating taint into enclosing calls.
 pub fn is_value_returning_sink(callee_lower: &str, method_lower: &str) -> bool {
-    matches!(
-        callee_lower,
-        "paths.get"
-            | "path.of"
-            | "pathlib.path"
-            | "java.io.file"
-            | "command::new"
-            | "std::process::command::new"
-            | "sqlalchemy.text"
-            | "sa.text"
-    ) || matches!(
-        method_lower,
-        "file"
-            | "path"
-            | "processbuilder"
-            | "arg"
-            | "args"
-            | "command"
-            | "fileinputstream"
-            | "filereader"
-            | "text"
-            | "raw"
-            | "prepare"
-            | "sqlcommand"
-            | "oledbcommand"
-            | "odbccommand"
-            | "npgsqlcommand"
-            | "mysqlcommand"
-            | "directorysearcher"
-            | "newsearchrequest"
-            | "shell_exec"
-            | "system"
-            | "unserialize"
-            | "newbuilder"
-            | "httpget"
-            | "httppost"
-            | "httpput"
-            | "httpdelete"
-            | "httppatch"
-            | "httphead"
-    )
+    canonical_path_factory_callee(callee_lower).is_some()
+        || matches!(
+            callee_lower,
+            "command::new" | "std::process::command::new" | "sqlalchemy.text" | "sa.text"
+        )
+        || matches!(
+            method_lower,
+            "file"
+                | "path"
+                | "processbuilder"
+                | "arg"
+                | "args"
+                | "command"
+                | "fileinputstream"
+                | "filereader"
+                | "text"
+                | "raw"
+                | "prepare"
+                | "sqlcommand"
+                | "oledbcommand"
+                | "odbccommand"
+                | "npgsqlcommand"
+                | "mysqlcommand"
+                | "directorysearcher"
+                | "newsearchrequest"
+                | "shell_exec"
+                | "system"
+                | "unserialize"
+                | "newbuilder"
+                | "httpget"
+                | "httppost"
+                | "httpput"
+                | "httpdelete"
+                | "httppatch"
+                | "httphead"
+        )
 }
 
 // -----------------------------------------------------------------------------
@@ -5284,7 +5304,9 @@ pub fn classify_sink_with_types(
             | "send_file"
             | "send_from_directory"
             | "paths.get"
+            | "java.nio.file.paths.get"
             | "path.of"
+            | "java.nio.file.path.of"
             | "files.readallbytes"
             | "files.readstring"
             | "files.readalllines"
@@ -5394,7 +5416,9 @@ pub fn classify_sink_with_types(
             || matches!(
                 raw_lower.as_str(),
                 "paths.get"
+                    | "java.nio.file.paths.get"
                     | "path.of"
+                    | "java.nio.file.path.of"
                     | "send_from_directory"
                     | "java.io.file"
                     | "pathlib.path"

@@ -74,6 +74,10 @@ Maple MUST NEVER degenerate into a whack-a-mole pattern matcher. **The following
     - When a string/charset/sanitizer transform (e.g., `.replace(pat, repl)` / `re.sub`) is rejected because `repl` re-introduces previously stripped bytes or is dynamic, **NEVER** just return `None` and fall through to `OP_COPY` (which copies prior `OP_SANITIZE` hazard clears and `var_stripped_chars`!). Re-base from pre-sanitized provenance (`var_pre_strip_var`) and algebraically widen the surviving charset.
     - When proving path containment (`is_relative_to` / `startsWith`), reject **all** root & relative-dot bases (`"/"`, `"\\"`, `"C:\\"`, `"C:/"`, `"."`, `"./"`, `".."`, `"../"`, and local `base = Path("/")` variables), not just `"/"`.
     - File-level constant prescans (`module_const_strs`) MUST NEVER capture method-local indented `const`/`final` declarations or keep conflicting multi-definition constants across sibling functions.
+12. **Lexical Literal Exactness & Relational Confinement Taint Transfer:**
+    - Never validate a quoted string literal using bare `starts_with(q) && ends_with(q)` (which matches `"/var/uploads" + attacker + "/"` and `#"a"# + u + #"/"#`!): walk the interior bytes respecting escapes and reject premature closing delimiters or overlapping prefix/suffix lengths.
+    - Raw-literal syntax is strictly language-specific: `"""..."""` is raw in Kotlin/C# ONLY, NEVER in Python/Java/Swift (which require `r"""..."""` or `#"""..."""#`).
+    - Relational path confinement (`canonical(join(B, U)).startsWith(B + sep)`) proves `cand ⊆ B`, NOT that `B` itself is untainted: when `B` is a typed directory parameter (`File`/`Path`/`URL`), transfer `B`'s taint onto `cand` (`cand := sanitize(cand, HAZ_PATH) ⊔ B`) so inter-procedural callers passing attacker-controlled `File(rawDir)` STILL fire Path Traversal!
 
 ---
 
@@ -96,7 +100,7 @@ When diagnosing ANY false negative (FN) or false positive (FP), fix it at the **
 
 Every new sanitizer, guard, charset rule, prover rule, lowering rule, or shadowing rule MUST ship with unit + end-to-end tests proving **BOTH**:
 - **Soundness (Exploit / Bypass PoCs MUST STILL FIRE):**
-  - Try concrete payloads: multiline `/m`, `^a|b$`, `$` trailing `\n`, `....//`, `\r\r\n\n`, `.replace("\r","").replace("\n","").replace("a","\r")`, `/var/www/uploads_secret` (prefix-boundary), `C:\` / `./` / `../` / `base = Path("/")`, `//evil.com`, `file://allowed.com/etc/passwd`, `http://127.0.0.1:{port}`, `C:\dir\x:ads`, mutated collections (`append`/`push`/`+=`/`\array_push`/`array_splice`), local shadowing, cross-function local `const` collision, dynamic `shell` options, `env -S`, `arg[0]` smuggling, `static_cast<char>`, PHP `$arr += $_GET`, De Morgan `!(valid(x) || is_admin)`.
+  - Try concrete payloads: multiline `/m`, `^a|b$`, `$` trailing `\n`, `....//`, `\r\r\n\n`, `.replace("\r","").replace("\n","").replace("a","\r")`, `/var/www/uploads_secret` (prefix-boundary), `"/var/uploads" + attacker + "/"`, `C:\` / `./` / `../` / `base = Path("/")`, inter-procedural `writeUnder(entry, File(rawDir))`, Kotlin `"""\\."""` vs Python `"""\\."""`, `//evil.com`, `file://allowed.com/etc/passwd`, `http://127.0.0.1:{port}`, `C:\dir\x:ads`, mutated collections (`append`/`push`/`+=`/`\array_push`/`array_splice`), local shadowing, cross-function local `const` collision, dynamic `shell` options, `env -S`, `arg[0]` smuggling, `static_cast<char>`, PHP `$arr += $_GET`, De Morgan `!(valid(x) || is_admin)`.
 - **Precision (Provably Safe Cases MUST BE SUPPRESSED):**
   - Verify the general theorem cleanly proves safety without framework/benchmark names.
 

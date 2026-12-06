@@ -2144,6 +2144,7 @@ mod tests {
             call_sites,
             charset_masks: Vec::new(),
             noreturn_blocks: Vec::new(),
+            guarded_dir_param_bits: 0,
         }
     }
 

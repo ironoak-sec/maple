@@ -1389,6 +1389,21 @@ fn analyze_function_pass3(
         if !has_explicit_source && !is_typestate_hit && !allow_library_root_param_hits {
             continue;
         }
+        // Relational Path Confinement: for uncalled standalone library helpers with NO explicit
+        // attacker source, a `HAZ_PATH` hit whose ONLY surviving parameter provenance is a typed
+        // directory parameter proven as the confinement base (`func.guarded_dir_param_bits`) is
+        // relationally safe (`cand ⊆ destDir`). Any caller passing an attacker-controlled `destDir`
+        // (`has_explicit_source == true`) STILL fires via `summary.param_to_sink`!
+        let hit_param_bits = hit.taint_mask & maple_abi::PARAM_TAG_MASK;
+        if !has_explicit_source
+            && !is_typestate_hit
+            && hit.rule_id == 4
+            && hit_param_bits != 0
+            && (hit_param_bits & !func.guarded_dir_param_bits) == 0
+        {
+            *sec_suppressed += 1;
+            continue;
+        }
         // Pass-Through Wrapper Theorem: for uncalled library functions with NO explicit attacker
         // source (`!has_explicit_source && !is_typestate_hit`), suppress bare pass-through
         // framework primitives (`executemany(query, args)`, `fetchInternal(input, init)`,
@@ -3179,12 +3194,12 @@ fn is_public_library_api_name(name: &str) -> bool {
         )
 }
 
-/// Returns `true` when a function is clearly a unit test harness method — recognized via
+/// Returns `true` when a function is clearly a unit test harness method — recognized strictly via
 /// true AST/type/annotation/inheritance test-framework semantics (Go `*testing.T`/`*testing.B`/
-/// `*testing.F` param types, `@Test`/`[Fact]`/`[Theory]`/`[TestMethod]`/`#[test]`/`@pytest.mark.*`
-/// attributes, `TestCase`/`UnitTest` class inheritance in `lf.hierarchies`, or `test*` inside
-/// `*Test` classes) — so uncalled test methods are never promoted as speculative public library
-/// roots (`allow_library_root_param_hits`). Functions with explicit attacker sources
+/// `*testing.F`/`testing.TB` param types, `@Test`/`[Fact]`/`[Theory]`/`[TestMethod]`/`#[test]`/
+/// `@pytest.mark.*` attributes, or `TestCase`/`UnitTest` class inheritance in `lf.hierarchies`) —
+/// so uncalled test methods are never promoted as speculative public library roots
+/// (`allow_library_root_param_hits`). Functions with explicit attacker sources
 /// (`has_explicit_source`) are unaffected.
 fn is_unit_test_function(
     _path: &str,
@@ -3216,14 +3231,7 @@ fn is_unit_test_function(
         return true;
     }
 
-    let name = func.name.as_str();
-    let is_test_method_name = name.starts_with("test_")
-        || (name.starts_with("test") && name.as_bytes().get(4).is_some_and(u8::is_ascii_uppercase));
-    let is_test_class = func
-        .class_name
-        .as_deref()
-        .is_some_and(|c| c.ends_with("Test") || c.ends_with("Tests"));
-    is_test_method_name && is_test_class
+    false
 }
 
 fn is_test_framework_attr(raw: &str) -> bool {

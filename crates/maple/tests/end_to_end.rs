@@ -3596,3 +3596,437 @@ def rt_local_path_root(user):
         );
     }
 }
+
+#[test]
+fn wave3_de_whack_a_mole_and_five_theorems_e2e() {
+    let scanner = Scanner::new(ScanConfig::default());
+
+    // 1. Part 1.1: `ConnectivityTest.testConnection(String host)` (NO `@Test`, NO `extends TestCase`)
+    //    MUST NOT be skipped as a unit test and MUST STILL fire SSRF / CMDi!
+    let java_conn_src = r#"
+import java.net.URL;
+
+public class ConnectivityTest {
+    public void testConnection(String host) throws Exception {
+        new URL("http://" + host + "/health").openConnection();
+        Runtime.getRuntime().exec("ping -c 1 " + host);
+    }
+}
+"#;
+    let rep_conn = scanner
+        .scan_in_memory(&[(
+            "ConnectivityTest.java".to_string(),
+            "java",
+            java_conn_src.into(),
+        )])
+        .expect("scan ConnectivityTest.java");
+    assert!(
+        rep_conn
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/ssrf" || f.rule_id == "maple/cmdi"),
+        "Part 1.1: `ConnectivityTest.testConnection` (NO @Test, NO extends TestCase) MUST NOT be skipped and MUST fire SSRF/CMDi; got {:?}",
+        rep_conn.findings
+    );
+
+    // Contrast: true AST `@Test` annotation and `extends TestCase` ARE still recognized as unit tests!
+    let java_real_test_src = r#"
+import org.junit.jupiter.api.Test;
+import junit.framework.TestCase;
+import java.net.URL;
+
+public class RealAnnotatedSuite {
+    @Test
+    public void testConnection(String host) throws Exception {
+        new URL("http://" + host + "/health").openConnection();
+    }
+}
+
+public class RealInheritedSuite extends TestCase {
+    public void testConnection(String host) throws Exception {
+        new URL("http://" + host + "/health").openConnection();
+    }
+}
+"#;
+    let rep_real_test = scanner
+        .scan_in_memory(&[(
+            "RealSuite.java".to_string(),
+            "java",
+            java_real_test_src.into(),
+        )])
+        .expect("scan RealSuite.java");
+    assert!(
+        !rep_real_test
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/ssrf"),
+        "True AST `@Test` and `extends TestCase` unit test methods must still suppress speculative library-root hits; got {:?}",
+        rep_real_test.findings
+    );
+
+    // 2. Part 1.2: C `set_label(malloc(64))` MUST STILL detect memory leak!
+    let c_leak_src = r#"
+#include <stdlib.h>
+
+extern void set_label(char *p);
+
+void leak_fn(void) {
+    char *p = (char *)malloc(64);
+    set_label(p);
+    return;
+}
+"#;
+    let rep_c = scanner
+        .scan_in_memory(&[("leak_set_label.c".to_string(), "c", c_leak_src.into())])
+        .expect("scan leak_set_label.c");
+    assert!(
+        rep_c
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/memory-leak"),
+        "Part 1.2: C `set_label(malloc(64))` MUST fire maple/memory-leak; got {:?}",
+        rep_c.findings
+    );
+
+    // 3. Theorems A + B + C + D end-to-end in Kotlin:
+    //    Safe cases produce 0 findings; every Red-Team bypass MUST fire!
+    let kt_e2e_src = r#"
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.Path
+
+class FileController {
+    private val baseDir = java.nio.file.Paths.get("/var/app/uploads").toAbsolutePath().normalize()
+    private var mutBaseDir = java.nio.file.Paths.get("/var/app/uploads").toAbsolutePath().normalize()
+
+    @GetMapping("/safe-nio")
+    fun safeNio(@RequestParam name: String): String {
+        val target = baseDir.resolve(name).normalize()
+        if (!target.startsWith(baseDir)) {
+            throw SecurityException("escape")
+        }
+        return Files.readString(target)
+    }
+
+    @GetMapping("/vuln-mut")
+    fun vulnMut(@RequestParam name: String): String {
+        val target = mutBaseDir.resolve(name).normalize()
+        if (!target.startsWith(mutBaseDir)) {
+            throw SecurityException("escape")
+        }
+        return Files.readString(target)
+    }
+
+    @GetMapping("/safe-ip")
+    fun safeIp(@RequestParam host: String) {
+        val re = Regex("^((25[0-5]|2[0-4]\\d|[01]?\\d\\d?)\\.){3}(25[0-5]|2[0-4]\\d|[01]?\\d\\d?)$")
+        if (!re.matches(host)) {
+            throw IllegalArgumentException("bad")
+        }
+        Runtime.getRuntime().exec("ping -c 1 $host")
+    }
+
+    @GetMapping("/vuln-raw-ip")
+    fun vulnRawIp(@RequestParam host: String) {
+        val re = Regex("""^((25[0-5])\\.){3}$""")
+        if (!re.matches(host)) {
+            throw IllegalArgumentException("bad")
+        }
+        Runtime.getRuntime().exec("ping -c 1 $host")
+    }
+}
+"#;
+    let rep_kt = scanner
+        .scan_in_memory(&[("FileController.kt".to_string(), "kotlin", kt_e2e_src.into())])
+        .expect("scan FileController.kt");
+    let kt_path_lines: Vec<u32> = rep_kt
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/path-traversal")
+        .map(|f| f.location.start_line)
+        .collect();
+    // Line 16: `Files.readString(target)` inside `safeNio` (MUST be safe!)
+    // Line 25: `Files.readString(target)` inside `vulnMut` (MUST fire!)
+    assert!(
+        !kt_path_lines.contains(&16),
+        "Kotlin `safeNio` (Theorems A+B) at line 16 MUST be safe; got {kt_path_lines:?} (all={:?})",
+        rep_kt.findings
+    );
+    assert!(
+        kt_path_lines.contains(&25),
+        "Kotlin mutable `var mutBaseDir` at line 25 MUST STILL fire path-traversal; got {kt_path_lines:?} (all={:?})",
+        rep_kt.findings
+    );
+    let kt_cmdi_lines: Vec<u32> = rep_kt
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/cmdi")
+        .map(|f| f.location.start_line)
+        .collect();
+    // Line 34: `Runtime.getRuntime().exec(...)` inside `safeIp` (MUST be safe!)
+    // Line 43: `Runtime.getRuntime().exec(...)` inside `vulnRawIp` (MUST fire!)
+    assert!(
+        !kt_cmdi_lines.contains(&34),
+        "Kotlin escaped IPv4 Regex `safeIp` (Theorem D) at line 34 MUST be safe; got {kt_cmdi_lines:?} (all={:?})",
+        rep_kt.findings
+    );
+    assert!(
+        kt_cmdi_lines.contains(&43),
+        "Kotlin raw triple-quoted `\"\"\"\\\\.\"\"\"` `vulnRawIp` at line 43 MUST STILL fire command-injection; got {kt_cmdi_lines:?} (all={:?})",
+        rep_kt.findings
+    );
+
+    // 4. Red-Team Fix 1 (concatenated string bypass), Fix 2 (inter-procedural relational
+    //    confinement in Kotlin & Swift + standalone helper zero-FP), and Fix 3 (language-exact
+    //    triple-quoted regex rawness) end-to-end through full `Scanner`:
+    let py_concat_e2e = r#"
+import os
+
+@app.get("/bypass")
+def py_bypass(user, attacker):
+    p = os.path.realpath(user)
+    if p.startswith("/var/uploads" + attacker + "/"):
+        return open(p)
+"#;
+    let rep_py_bypass = scanner
+        .scan_in_memory(&[(
+            "py_concat_bypass.py".to_string(),
+            "python",
+            py_concat_e2e.into(),
+        )])
+        .expect("scan py_concat_bypass.py");
+    assert!(
+        rep_py_bypass
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/path-traversal"),
+        "E2E Fix 1: Python concatenated `startswith(\"/var/uploads\" + attacker + \"/\")` MUST fire maple/path-traversal; got {:?}",
+        rep_py_bypass.findings
+    );
+
+    let swift_concat_e2e = r###"
+import Foundation
+
+func swiftBypass(user: String, attacker: String) throws -> String {
+    let cand = URL(fileURLWithPath: user).standardizedFileURL
+    guard cand.path.hasPrefix(#"/var/uploads"# + attacker + #"/"#) else {
+        throw NSError(domain: "sec", code: 403)
+    }
+    return try String(contentsOf: cand)
+}
+"###;
+    let rep_sw_bypass = scanner
+        .scan_in_memory(&[(
+            "swift_concat_bypass.swift".to_string(),
+            "swift",
+            swift_concat_e2e.into(),
+        )])
+        .expect("scan swift_concat_bypass.swift");
+    assert!(
+        rep_sw_bypass
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/path-traversal"),
+        "E2E Fix 1: Swift concatenated `hasPrefix(#\"/var/uploads\"# + attacker + #\"/\"#)` MUST fire maple/path-traversal; got {:?}",
+        rep_sw_bypass.findings
+    );
+
+    // Fix 2 (Kotlin): standalone uncalled `writeUnder` MUST be safe (0 hits);
+    // inter-procedural `exploit` MUST fire; inter-procedural `safeCaller` MUST be safe!
+    let kt_standalone = r#"
+import java.io.File
+
+fun writeUnder(entry: String, destDir: File): String {
+    val canonicalDest = destDir.canonicalFile
+    val outFile = File(canonicalDest, entry).canonicalFile
+    if (!outFile.path.startsWith(canonicalDest.path + File.separator)) return ""
+    return outFile.readText()
+}
+"#;
+    let rep_kt_standalone = scanner
+        .scan_in_memory(&[(
+            "StandaloneWriteUnder.kt".to_string(),
+            "kotlin",
+            kt_standalone.into(),
+        )])
+        .expect("scan StandaloneWriteUnder.kt");
+    assert!(
+        !rep_kt_standalone
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/path-traversal"),
+        "E2E Fix 2: Standalone uncalled `writeUnder(entry: String, destDir: File)` MUST be safe (0 path-traversal hits); got {:?}",
+        rep_kt_standalone.findings
+    );
+
+    let kt_interproc_e2e = r#"
+import java.io.File
+
+fun writeUnder(entry: String, destDir: File): String {
+    val canonicalDest = destDir.canonicalFile
+    val outFile = File(canonicalDest, entry).canonicalFile
+    if (!outFile.path.startsWith(canonicalDest.path + File.separator)) return ""
+    return outFile.readText()
+}
+
+@GetMapping("/exploit")
+fun exploit(@RequestParam rawDir: String, @RequestParam entry: String): String {
+    val dir = File(rawDir).canonicalFile
+    return writeUnder(entry, dir)
+}
+
+@GetMapping("/safe")
+fun safeCaller(@RequestParam entry: String): String {
+    return writeUnder(entry, File("/var/uploads"))
+}
+"#;
+    let rep_kt_interproc = scanner
+        .scan_in_memory(&[(
+            "InterprocWriteUnder.kt".to_string(),
+            "kotlin",
+            kt_interproc_e2e.into(),
+        )])
+        .expect("scan InterprocWriteUnder.kt");
+    let kt_ip_lines: Vec<u32> = rep_kt_interproc
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/path-traversal")
+        .map(|f| f.location.start_line)
+        .collect();
+    // Line 14: `return writeUnder(entry, dir)` inside `exploit` (MUST fire!)
+    // Line 19: `return writeUnder(entry, File("/var/uploads"))` inside `safeCaller` (MUST be safe!)
+    assert!(
+        kt_ip_lines.contains(&14),
+        "E2E Fix 2: Kotlin `exploit` calling `writeUnder(entry, File(rawDir).canonicalFile)` at line 14 MUST fire path-traversal; got {kt_ip_lines:?} (all={:?})",
+        rep_kt_interproc.findings
+    );
+    assert!(
+        !kt_ip_lines.contains(&19),
+        "E2E Fix 2: Kotlin `safeCaller` calling `writeUnder(entry, File(\"/var/uploads\"))` at line 19 MUST be safe; got {kt_ip_lines:?}"
+    );
+
+    // Fix 2 (Swift): standalone `readUnder` safe, inter-procedural `exploit` fires, `safeCaller` safe!
+    let swift_standalone = r#"
+import Foundation
+
+func readUnder(entry: String, baseDir: URL) throws -> String {
+    let base = baseDir.standardizedFileURL
+    let cand = base.appendingPathComponent(entry).standardizedFileURL
+    guard cand.path.hasPrefix(base.path + "/") else {
+        throw NSError(domain: "sec", code: 403)
+    }
+    return try String(contentsOf: cand)
+}
+"#;
+    let rep_sw_standalone = scanner
+        .scan_in_memory(&[(
+            "StandaloneReadUnder.swift".to_string(),
+            "swift",
+            swift_standalone.into(),
+        )])
+        .expect("scan StandaloneReadUnder.swift");
+    assert!(
+        !rep_sw_standalone
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/path-traversal"),
+        "E2E Fix 2: Standalone uncalled Swift `readUnder(entry: String, baseDir: URL)` MUST be safe; got {:?}",
+        rep_sw_standalone.findings
+    );
+
+    let swift_interproc_e2e = r#"
+import Foundation
+
+func readUnder(entry: String, baseDir: URL) throws -> String {
+    let base = baseDir.standardizedFileURL
+    let cand = base.appendingPathComponent(entry).standardizedFileURL
+    guard cand.path.hasPrefix(base.path + "/") else {
+        throw NSError(domain: "sec", code: 403)
+    }
+    return try String(contentsOf: cand)
+}
+
+func configure(_ app: Application) {
+    app.get("exploit") { req in
+        let rawDir = req.query["dir"] ?? ""
+        let entry = req.query["entry"] ?? ""
+        let dirUrl = URL(fileURLWithPath: rawDir)
+        return try readUnder(entry: entry, baseDir: dirUrl)
+    }
+    app.get("safe") { req in
+        let entry = req.query["entry"] ?? ""
+        let safeUrl = URL(fileURLWithPath: "/var/uploads")
+        return try readUnder(entry: entry, baseDir: safeUrl)
+    }
+}
+"#;
+    let rep_sw_interproc = scanner
+        .scan_in_memory(&[(
+            "InterprocReadUnder.swift".to_string(),
+            "swift",
+            swift_interproc_e2e.into(),
+        )])
+        .expect("scan InterprocReadUnder.swift");
+    let sw_ip_lines: Vec<u32> = rep_sw_interproc
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "maple/path-traversal")
+        .map(|f| f.location.start_line)
+        .collect();
+    // Line 18: `return try readUnder(entry: entry, baseDir: dirUrl)` (MUST fire!)
+    // Line 23: `return try readUnder(entry: entry, baseDir: safeUrl)` (MUST be safe!)
+    assert!(
+        sw_ip_lines.contains(&18),
+        "E2E Fix 2: Swift `exploit` route passing `URL(fileURLWithPath: rawDir)` to `readUnder` at line 18 MUST fire path-traversal; got {sw_ip_lines:?} (all={:?})",
+        rep_sw_interproc.findings
+    );
+    assert!(
+        !sw_ip_lines.contains(&23),
+        "E2E Fix 2: Swift `safe` route passing `URL(fileURLWithPath: \"/var/uploads\")` at line 23 MUST be safe; got {sw_ip_lines:?}"
+    );
+
+    // Fix 3: Python/Java triple-quoted `"""^[a-z0-9]+\\.txt$"""` (escaped -> `\.txt` -> SAFE)
+    //        vs Kotlin triple-quoted `"""^[a-z0-9]+\\.txt$"""` (raw -> `\\` + wildcard `.` -> FIRES CMDi)!
+    let py_triple_e2e = r#"
+import os, re
+
+@app.get("/py-triple")
+def py_triple(name):
+    if not re.fullmatch("""[a-z0-9]+\\.txt""", name):
+        return "bad"
+    os.system("cat " + name)
+"#;
+    let rep_py_triple = scanner
+        .scan_in_memory(&[("py_triple.py".to_string(), "python", py_triple_e2e.into())])
+        .expect("scan py_triple.py");
+    assert!(
+        !rep_py_triple
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/cmdi"),
+        "E2E Fix 3: Python escaped triple-quoted regex MUST be safe; got {:?}",
+        rep_py_triple.findings
+    );
+
+    let kt_triple_e2e = r#"
+class KtTriple {
+    @GetMapping("/kt-triple")
+    fun ktTriple(@RequestParam name: String) {
+        val re = Regex("""^[a-z0-9]+\\.txt$""")
+        if (!re.matches(name)) return
+        Runtime.getRuntime().exec("cat $name")
+    }
+}
+"#;
+    let rep_kt_triple = scanner
+        .scan_in_memory(&[("KtTriple.kt".to_string(), "kotlin", kt_triple_e2e.into())])
+        .expect("scan KtTriple.kt");
+    assert!(
+        rep_kt_triple
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/cmdi"),
+        "E2E Fix 3: Kotlin raw triple-quoted `\"\"\"^[a-z0-9]+\\\\.txt$\"\"\"` MUST STILL fire maple/cmdi; got {:?}",
+        rep_kt_triple.findings
+    );
+}

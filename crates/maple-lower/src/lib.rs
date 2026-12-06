@@ -5309,7 +5309,7 @@ public class JavaFeatures {
         response.getWriter().println(pSafe);
 
         File canon = new File(BASE_DIR, param).getCanonicalFile();
-        if (!canon.getPath().startsWith(BASE_DIR)) {
+        if (!canon.getPath().startsWith(BASE_DIR + File.separator)) {
             return;
         }
         new java.io.FileInputStream(canon);
@@ -12613,6 +12613,853 @@ public class SiblingFinalCtrl {
                 .iter()
                 .any(|(g, h)| *g == java_fid("handlerB") && h.rule_id == 4),
             "Bypass 4 Java `handlerB` MUST fire Path Traversal (rule 4) — `handlerA`'s local `final String BASE_DIR` MUST NOT leak; hits = {java_hits:?}"
+        );
+    }
+
+    #[test]
+    fn wave3_de_whack_a_mole_and_five_path_regex_theorems() {
+        // ---------------------------------------------------------------------
+        // Part 1.2: C/C++ `takes_ownership` — exact stdlib/STL & body-proven ONLY
+        // ---------------------------------------------------------------------
+        let c_src = r#"
+#include <stdlib.h>
+
+extern void set_label(char *p);
+extern void add_header(char *p);
+
+static void body_proven_free(char *x) {
+    free(x);
+}
+
+void leak_via_set_label(void) {
+    char *p = (char *)malloc(64);
+    set_label(p);
+    return;
+}
+
+void leak_via_add_header(void) {
+    char *p = (char *)malloc(64);
+    add_header(p);
+    return;
+}
+
+void safe_via_stdlib_free(void) {
+    char *p = (char *)malloc(64);
+    free(p);
+    return;
+}
+
+void safe_via_body_proven_free(void) {
+    char *p = (char *)malloc(64);
+    body_proven_free(p);
+    return;
+}
+"#;
+        let mut c_files = vec![parse_and_lower(0, "c_ownership.c", "c", c_src)];
+        let (_, c_hits) = solve_linked_workspace(&mut c_files);
+        let c_fid = |n: &str| {
+            c_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing c fn {n}"))
+                .func_id
+        };
+        assert!(
+            c_hits
+                .iter()
+                .any(|(g, h)| *g == c_fid("leak_via_set_label") && h.rule_id == 29),
+            "C `set_label(malloc(64))` MUST STILL detect memory leak (rule 29); hits = {c_hits:?}"
+        );
+        assert!(
+            c_hits
+                .iter()
+                .any(|(g, h)| *g == c_fid("leak_via_add_header") && h.rule_id == 29),
+            "C `add_header(malloc(64))` MUST STILL detect memory leak (rule 29); hits = {c_hits:?}"
+        );
+        assert!(
+            !c_hits
+                .iter()
+                .any(|(g, h)| *g == c_fid("safe_via_stdlib_free") && h.rule_id == 29),
+            "C `free(p)` must not leak; hits = {c_hits:?}"
+        );
+        assert!(
+            !c_hits
+                .iter()
+                .any(|(g, h)| *g == c_fid("safe_via_body_proven_free") && h.rule_id == 29),
+            "C body-proven `body_proven_free(p)` must not leak; hits = {c_hits:?}"
+        );
+
+        // ---------------------------------------------------------------------
+        // Theorem A: Qualified static path factories + normalization preservation
+        //            AND soundness against root / dynamic / unnormalized bypasses
+        // ---------------------------------------------------------------------
+        let java_src = r#"
+import javax.servlet.http.HttpServletRequest;
+import java.io.File;
+import java.io.FileInputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+public class PathFactoryTheorem {
+    public String safeQualifiedPathsGet(HttpServletRequest req) throws Exception {
+        String user = req.getParameter("f");
+        Path base = java.nio.file.Paths.get("/var/app/uploads").toAbsolutePath().normalize();
+        Path target = base.resolve(user).normalize();
+        if (!target.startsWith(base)) {
+            throw new SecurityException("escape");
+        }
+        return Files.readString(target);
+    }
+
+    public String safeMultiArgPathOf(HttpServletRequest req) throws Exception {
+        String user = req.getParameter("f");
+        Path base = java.nio.file.Path.of("/var/app", "uploads").toAbsolutePath().normalize();
+        Path target = base.resolve(user).normalize();
+        if (!target.startsWith(base)) {
+            throw new SecurityException("escape");
+        }
+        return Files.readString(target);
+    }
+
+    public void safeQualifiedFile(HttpServletRequest req) throws Exception {
+        String user = req.getParameter("f");
+        File base = new java.io.File("/var/app/uploads").getCanonicalFile();
+        File target = new java.io.File(base, user).getCanonicalFile();
+        if (!target.getPath().startsWith(base.getCanonicalPath() + File.separator)) {
+            throw new SecurityException("escape");
+        }
+        new FileInputStream(target);
+    }
+
+    public String vulnRootBase(HttpServletRequest req) throws Exception {
+        String user = req.getParameter("f");
+        Path base = java.nio.file.Paths.get("/").toAbsolutePath().normalize();
+        Path target = base.resolve(user).normalize();
+        if (!target.startsWith(base)) {
+            throw new SecurityException("escape");
+        }
+        return Files.readString(target);
+    }
+
+    public String vulnUnnormalizedResolve(HttpServletRequest req) throws Exception {
+        String user = req.getParameter("f");
+        Path base = java.nio.file.Paths.get("/var/app/uploads").toAbsolutePath().normalize();
+        Path target = base.resolve(user);
+        if (!target.startsWith(base)) {
+            throw new SecurityException("escape");
+        }
+        return Files.readString(target);
+    }
+
+    public void vulnStringStartsWithNoSep(HttpServletRequest req) throws Exception {
+        String user = req.getParameter("f");
+        File base = new java.io.File("/var/app/uploads").getCanonicalFile();
+        File target = new java.io.File(base, user).getCanonicalFile();
+        if (!target.getPath().startsWith(base.getCanonicalPath())) {
+            throw new SecurityException("escape");
+        }
+        new FileInputStream(target);
+    }
+}
+"#;
+        let mut java_files = vec![parse_and_lower(
+            1,
+            "PathFactoryTheorem.java",
+            "java",
+            java_src,
+        )];
+        let (_, java_hits) = solve_linked_workspace(&mut java_files);
+        let jfid = |n: &str| {
+            java_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing java fn {n}"))
+                .func_id
+        };
+        for safe_fn in [
+            "safeQualifiedPathsGet",
+            "safeMultiArgPathOf",
+            "safeQualifiedFile",
+        ] {
+            assert!(
+                !java_hits
+                    .iter()
+                    .any(|(g, h)| *g == jfid(safe_fn) && h.rule_id == 4),
+                "Theorem A Java `{safe_fn}` MUST have 0 Path Traversal hits; hits = {java_hits:?}"
+            );
+        }
+        for vuln_fn in [
+            "vulnRootBase",
+            "vulnUnnormalizedResolve",
+            "vulnStringStartsWithNoSep",
+        ] {
+            assert!(
+                java_hits
+                    .iter()
+                    .any(|(g, h)| *g == jfid(vuln_fn) && h.rule_id == 4),
+                "Theorem A Java Red-Team `{vuln_fn}` MUST STILL fire Path Traversal (rule 4); hits = {java_hits:?}"
+            );
+        }
+
+        // ---------------------------------------------------------------------
+        // Theorems A + B + C + D (Kotlin):
+        //  - Immutable class-level `val` & enclosing-fn `val` into Ktor `get {}`
+        //  - Mutable `var` MUST NOT propagate
+        //  - `Path.startsWith(Path)` vs `candidate.path.startsWith(base.path)` (no sep!)
+        //  - Android `context.filesDir`
+        //  - Typed dir params (`File` / `Path`) vs raw `String` param vs `File("/")`
+        //  - `Regex("...\\....")` (escaped dot SAFE) vs `Regex("""...\\....""")` (raw wildcard FIRES!)
+        // ---------------------------------------------------------------------
+        let kt_src = r#"
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.Path
+
+class KotlinTheorems {
+    private val classBase = java.nio.file.Paths.get("/var/app/uploads").toAbsolutePath().normalize()
+    private var mutableBase = java.nio.file.Paths.get("/var/app/uploads").toAbsolutePath().normalize()
+
+    @GetMapping("/safe-class-val")
+    fun safeClassVal(@RequestParam name: String): String {
+        val target = classBase.resolve(name).normalize()
+        if (!target.startsWith(classBase)) {
+            throw SecurityException("escape")
+        }
+        return Files.readString(target)
+    }
+
+    @GetMapping("/vuln-mutable-var")
+    fun vulnMutableVar(@RequestParam name: String): String {
+        val target = mutableBase.resolve(name).normalize()
+        if (!target.startsWith(mutableBase)) {
+            throw SecurityException("escape")
+        }
+        return Files.readString(target)
+    }
+
+    @GetMapping("/vuln-string-no-sep")
+    fun vulnStringStartsWithNoSep(@RequestParam name: String): String {
+        val base = File("/var/app/uploads").canonicalFile
+        val candidate = File(base, name).canonicalFile
+        if (!candidate.path.startsWith(base.path)) {
+            throw SecurityException("escape")
+        }
+        return candidate.readText()
+    }
+
+    @GetMapping("/vuln-file-root")
+    fun vulnFileRoot(@RequestParam name: String): String {
+        val base = File("/").canonicalFile
+        val candidate = File(base, name).canonicalFile
+        if (!candidate.path.startsWith(base.path + File.separator)) {
+            throw SecurityException("escape")
+        }
+        return candidate.readText()
+    }
+
+    fun safeAndroidFilesDir(context: Context, name: String): String {
+        val base = context.filesDir.canonicalFile
+        val candidate = File(base, name).canonicalFile
+        if (!candidate.path.startsWith(base.path + File.separator)) {
+            throw SecurityException("escape")
+        }
+        return candidate.readText()
+    }
+
+    fun safeTypedFileParam(baseDir: File, name: String): String {
+        val canonBase = baseDir.canonicalFile
+        val candidate = File(canonBase, name).canonicalFile
+        if (!candidate.path.startsWith(canonBase.path + File.separator)) {
+            throw SecurityException("escape")
+        }
+        return candidate.readText()
+    }
+
+    fun safeTypedPathParam(baseDir: Path, name: String): String {
+        val candidate = baseDir.resolve(name).normalize()
+        if (!candidate.startsWith(baseDir)) {
+            throw SecurityException("escape")
+        }
+        return Files.readString(candidate)
+    }
+
+    fun vulnRawStringBaseParam(base: String, name: String): String {
+        val canonBase = File(base).canonicalFile
+        val candidate = File(canonBase, name).canonicalFile
+        if (!candidate.path.startsWith(canonBase.path + File.separator)) {
+            throw SecurityException("escape")
+        }
+        return candidate.readText()
+    }
+
+    @GetMapping("/vuln-tainted-file-param")
+    fun vulnTaintedFileParam(@RequestParam baseDir: File, @RequestParam name: String): String {
+        val canonBase = baseDir.canonicalFile
+        val candidate = File(canonBase, name).canonicalFile
+        if (!candidate.path.startsWith(canonBase.path + File.separator)) {
+            throw SecurityException("escape")
+        }
+        return candidate.readText()
+    }
+
+    @GetMapping("/safe-ipv4-escaped")
+    fun safeIpv4Escaped(@RequestParam host: String) {
+        val ipRegex = Regex("^((25[0-5]|2[0-4]\\d|[01]?\\d\\d?)\\.){3}(25[0-5]|2[0-4]\\d|[01]?\\d\\d?)$")
+        if (!ipRegex.matches(host)) {
+            throw IllegalArgumentException("bad ip")
+        }
+        Runtime.getRuntime().exec("ping -c 1 $host")
+    }
+
+    @GetMapping("/vuln-raw-triple-wildcard")
+    fun vulnRawTripleWildcard(@RequestParam host: String) {
+        val badRegex = Regex("""^((25[0-5])\\.){3}$""")
+        if (!badRegex.matches(host)) {
+            throw IllegalArgumentException("bad ip")
+        }
+        Runtime.getRuntime().exec("ping -c 1 $host")
+    }
+
+    @GetMapping("/safe-companion-below")
+    fun safeCompanionBelow(@RequestParam name: String): String {
+        val target = COMPANION_BASE.resolve(name).normalize()
+        if (!target.startsWith(COMPANION_BASE)) {
+            throw SecurityException("escape")
+        }
+        return Files.readString(target)
+    }
+
+    @GetMapping("/vuln-local-shadow")
+    fun vulnLocalShadow(@RequestParam userBase: String, @RequestParam name: String): String {
+        val classBase = java.nio.file.Paths.get(userBase).toAbsolutePath().normalize()
+        val target = classBase.resolve(name).normalize()
+        if (!target.startsWith(classBase)) {
+            throw SecurityException("escape")
+        }
+        return Files.readString(target)
+    }
+
+    companion object {
+        private val COMPANION_BASE = java.nio.file.Paths.get("/var/app/companion").toAbsolutePath().normalize()
+    }
+}
+
+fun configureKtorRoutes() {
+    val baseDir = java.nio.file.Paths.get("/var/app/uploads").toAbsolutePath().normalize()
+    get("/ktor-safe") {
+        val name = call.parameters["f"] ?: ""
+        val target = baseDir.resolve(name).normalize()
+        if (!target.startsWith(baseDir)) {
+            throw SecurityException("escape")
+        }
+        Files.readString(target)
+    }
+}
+"#;
+        let mut kt_files = vec![parse_and_lower(2, "KotlinTheorems.kt", "kotlin", kt_src)];
+        let (_, kt_hits) = solve_linked_workspace(&mut kt_files);
+        let kfid = |n: &str| {
+            kt_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing kt fn {n}"))
+                .func_id
+        };
+        for safe_fn in [
+            "safeClassVal",
+            "safeCompanionBelow",
+            "safeAndroidFilesDir",
+            "__route_get_0",
+        ] {
+            assert!(
+                !kt_hits
+                    .iter()
+                    .any(|(g, h)| *g == kfid(safe_fn) && h.rule_id == 4),
+                "Kotlin `{safe_fn}` MUST have 0 Path Traversal hits; hits = {kt_hits:?}"
+            );
+        }
+        // Relational confinement on typed dir params (`File` / `Path`):
+        // param 0 (`baseDir`) is recorded in `guarded_dir_param_bits` AND retains `HAZ_PATH` for
+        // inter-procedural callers, while param 1 (`name`) is confined (NO `param_tag_bit(1)` in hit)!
+        for rel_fn in ["safeTypedFileParam", "safeTypedPathParam"] {
+            let f = kt_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == rel_fn)
+                .unwrap();
+            assert_eq!(
+                f.guarded_dir_param_bits,
+                maple_abi::param_tag_bit(0),
+                "Kotlin `{rel_fn}` must record baseDir (param 0) in guarded_dir_param_bits"
+            );
+            assert!(
+                kt_hits
+                    .iter()
+                    .filter(|(g, h)| *g == f.func_id && h.rule_id == 4)
+                    .all(|(_, h)| (h.taint_mask & maple_abi::param_tag_bit(1)) == 0),
+                "Kotlin `{rel_fn}` must confine `name` (param 1) while preserving `baseDir` (param 0); hits = {kt_hits:?}"
+            );
+        }
+        for vuln_fn in [
+            "vulnMutableVar",
+            "vulnLocalShadow",
+            "vulnStringStartsWithNoSep",
+            "vulnFileRoot",
+            "vulnRawStringBaseParam",
+            "vulnTaintedFileParam",
+        ] {
+            assert!(
+                kt_hits
+                    .iter()
+                    .any(|(g, h)| *g == kfid(vuln_fn) && h.rule_id == 4),
+                "Kotlin Red-Team `{vuln_fn}` MUST STILL fire Path Traversal (rule 4); hits = {kt_hits:?}"
+            );
+        }
+        assert!(
+            !kt_hits
+                .iter()
+                .any(|(g, h)| *g == kfid("safeIpv4Escaped") && h.rule_id == 2),
+            "Theorem D Kotlin escaped IPv4 Regex MUST be safe (0 CMDi hits); hits = {kt_hits:?}"
+        );
+        assert!(
+            kt_hits
+                .iter()
+                .any(|(g, h)| *g == kfid("vulnRawTripleWildcard") && h.rule_id == 2),
+            "Theorem D Kotlin raw triple-quoted `\"\"\"\\\\.\"\"\"` wildcard MUST STILL fire CMDi (rule 2); hits = {kt_hits:?}"
+        );
+
+        // ---------------------------------------------------------------------
+        // Theorems B + C (Swift):
+        //  - Apple `FileManager.default.urls(for: .documentDirectory, ...)[0]` & `.first`
+        //  - Enclosing `let` URL into Vapor route closure vs mutable `var`
+        //  - Typed `URL` parameter relational confinement vs raw `String` param
+        // ---------------------------------------------------------------------
+        let swift_src = r#"
+import Foundation
+
+func safeFoundationIndex(name: String) throws -> String {
+    let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].standardizedFileURL
+    let candidate = base.appendingPathComponent(name).standardizedFileURL
+    guard candidate.path.hasPrefix(base.path + "/") else {
+        throw NSError(domain: "sec", code: 403)
+    }
+    return try String(contentsOf: candidate)
+}
+
+func safeFoundationFirst(name: String) throws -> String {
+    guard let docs = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+        throw NSError(domain: "sec", code: 500)
+    }
+    let base = docs.standardizedFileURL
+    let candidate = base.appendingPathComponent(name).standardizedFileURL
+    guard candidate.path.hasPrefix(base.path + "/") else {
+        throw NSError(domain: "sec", code: 403)
+    }
+    return try String(contentsOf: candidate)
+}
+
+func safeTypedUrlParam(baseDir: URL, name: String) throws -> String {
+    let base = baseDir.standardizedFileURL
+    let candidate = base.appendingPathComponent(name).standardizedFileURL
+    guard candidate.path.hasPrefix(base.path + "/") else {
+        throw NSError(domain: "sec", code: 403)
+    }
+    return try String(contentsOf: candidate)
+}
+
+func vulnRawStringSwift(base: String, name: String) throws -> String {
+    let baseUrl = URL(fileURLWithPath: base).standardizedFileURL
+    let candidate = baseUrl.appendingPathComponent(name).standardizedFileURL
+    guard candidate.path.hasPrefix(baseUrl.path + "/") else {
+        throw NSError(domain: "sec", code: 403)
+    }
+    return try String(contentsOf: candidate)
+}
+
+func configureVapor(_ app: Application) {
+    let safeBase = URL(fileURLWithPath: "/var/app/uploads").standardizedFileURL
+    var mutBase = URL(fileURLWithPath: "/var/app/uploads").standardizedFileURL
+    app.get("safe") { req in
+        let name = req.query["f"] ?? ""
+        let candidate = safeBase.appendingPathComponent(name).standardizedFileURL
+        guard candidate.path.hasPrefix(safeBase.path + "/") else {
+            throw NSError(domain: "sec", code: 403)
+        }
+        return try String(contentsOf: candidate)
+    }
+    app.get("vuln") { req in
+        let name = req.query["f"] ?? ""
+        let candidate = mutBase.appendingPathComponent(name).standardizedFileURL
+        guard candidate.path.hasPrefix(mutBase.path + "/") else {
+            throw NSError(domain: "sec", code: 403)
+        }
+        return try String(contentsOf: candidate)
+    }
+}
+"#;
+        let mut swift_files = vec![parse_and_lower(
+            3,
+            "SwiftTheorems.swift",
+            "swift",
+            swift_src,
+        )];
+        let (_, swift_hits) = solve_linked_workspace(&mut swift_files);
+        let sfid = |n: &str| {
+            swift_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing swift fn {n}"))
+                .func_id
+        };
+        for safe_fn in [
+            "safeFoundationIndex",
+            "safeFoundationFirst",
+            "__route_get_0",
+        ] {
+            assert!(
+                !swift_hits
+                    .iter()
+                    .any(|(g, h)| *g == sfid(safe_fn) && h.rule_id == 4),
+                "Swift `{safe_fn}` MUST have 0 Path Traversal hits; hits = {swift_hits:?}"
+            );
+        }
+        {
+            let f = swift_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == "safeTypedUrlParam")
+                .unwrap();
+            assert_eq!(
+                f.guarded_dir_param_bits,
+                maple_abi::param_tag_bit(0),
+                "Swift `safeTypedUrlParam` must record baseDir (param 0) in guarded_dir_param_bits"
+            );
+            assert!(
+                swift_hits
+                    .iter()
+                    .filter(|(g, h)| *g == f.func_id && h.rule_id == 4)
+                    .all(|(_, h)| (h.taint_mask & maple_abi::param_tag_bit(1)) == 0),
+                "Swift `safeTypedUrlParam` must confine `name` (param 1) while preserving `baseDir` (param 0); hits = {swift_hits:?}"
+            );
+        }
+        for vuln_fn in ["vulnRawStringSwift", "__route_get_1"] {
+            assert!(
+                swift_hits
+                    .iter()
+                    .any(|(g, h)| *g == sfid(vuln_fn) && h.rule_id == 4),
+                "Swift Red-Team `{vuln_fn}` MUST STILL fire Path Traversal (rule 4); hits = {swift_hits:?}"
+            );
+        }
+
+        // ---------------------------------------------------------------------
+        // Theorem C (.NET `Environment.GetFolderPath` + Go `os.UserHomeDir`)
+        // ---------------------------------------------------------------------
+        let cs_src = r#"
+using System;
+using System.IO;
+
+public class AppStorage {
+    public string SafeRead(string name) {
+        var baseDir = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        var full = Path.GetFullPath(Path.Combine(baseDir, name));
+        if (!full.StartsWith(baseDir + Path.DirectorySeparatorChar)) {
+            throw new UnauthorizedAccessException();
+        }
+        return File.ReadAllText(full);
+    }
+
+    public string VulnReadNoSep(string name) {
+        var baseDir = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        var full = Path.GetFullPath(Path.Combine(baseDir, name));
+        if (!full.StartsWith(baseDir)) {
+            throw new UnauthorizedAccessException();
+        }
+        return File.ReadAllText(full);
+    }
+}
+"#;
+        let mut cs_files = vec![parse_and_lower(4, "AppStorage.cs", "csharp", cs_src)];
+        let (_, cs_hits) = solve_linked_workspace(&mut cs_files);
+        let csfid = |n: &str| {
+            cs_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing cs fn {n}"))
+                .func_id
+        };
+        assert!(
+            !cs_hits
+                .iter()
+                .any(|(g, h)| *g == csfid("SafeRead") && h.rule_id == 4),
+            "C# `Environment.GetFolderPath` + trailing sep MUST be safe; hits = {cs_hits:?}"
+        );
+        assert!(
+            cs_hits
+                .iter()
+                .any(|(g, h)| *g == csfid("VulnReadNoSep") && h.rule_id == 4),
+            "C# `Environment.GetFolderPath` WITHOUT trailing sep MUST STILL fire Path Traversal; hits = {cs_hits:?}"
+        );
+
+        let go_src = r#"
+package main
+
+import (
+    "errors"
+    "os"
+    "path/filepath"
+    "strings"
+)
+
+func SafeReadHome(name string) ([]byte, error) {
+    home, err := os.UserHomeDir()
+    if err != nil {
+        return nil, err
+    }
+    full, err := filepath.Abs(filepath.Join(home, name))
+    if err != nil {
+        return nil, err
+    }
+    if !strings.HasPrefix(full, home+string(os.PathSeparator)) {
+        return nil, errors.New("escape")
+    }
+    return os.ReadFile(full)
+}
+
+func VulnReadHomeNoSep(name string) ([]byte, error) {
+    home, err := os.UserHomeDir()
+    if err != nil {
+        return nil, err
+    }
+    full, err := filepath.Abs(filepath.Join(home, name))
+    if err != nil {
+        return nil, err
+    }
+    if !strings.HasPrefix(full, home) {
+        return nil, errors.New("escape")
+    }
+    return os.ReadFile(full)
+}
+"#;
+        let mut go_files = vec![parse_and_lower(5, "home_storage.go", "go", go_src)];
+        let (_, go_hits) = solve_linked_workspace(&mut go_files);
+        let gfid = |n: &str| {
+            go_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing go fn {n}"))
+                .func_id
+        };
+        assert!(
+            !go_hits
+                .iter()
+                .any(|(g, h)| *g == gfid("SafeReadHome") && h.rule_id == 4),
+            "Go `os.UserHomeDir()` + trailing sep MUST be safe; hits = {go_hits:?}"
+        );
+        assert!(
+            go_hits
+                .iter()
+                .any(|(g, h)| *g == gfid("VulnReadHomeNoSep") && h.rule_id == 4),
+            "Go `os.UserHomeDir()` WITHOUT trailing sep MUST STILL fire Path Traversal; hits = {go_hits:?}"
+        );
+    }
+
+    #[test]
+    fn wave3_red_team_three_soundness_fixes() {
+        // ---------------------------------------------------------------------
+        // Fix 1: Lexically exact `is_quoted_string_literal_text`
+        // ---------------------------------------------------------------------
+        assert!(!lower::is_quoted_string_literal_text(
+            "\"/var/uploads\" + user + \"/\""
+        ));
+        assert!(!lower::is_quoted_string_literal_text(
+            "#\"/var\"# + u + #\"/\"#"
+        ));
+        assert!(!lower::is_quoted_string_literal_text("#\"#"));
+        assert!(!lower::is_quoted_string_literal_text(
+            "r#\"a\"# + u + r#\"b\"#"
+        ));
+        assert!(!lower::is_quoted_string_literal_text("@\"a\" + u + @\"b\""));
+        assert!(!lower::is_quoted_string_literal_text(
+            "\"\"\"a\"\"\" + u + \"\"\"b\"\"\""
+        ));
+        assert!(!lower::is_quoted_string_literal_text("`a` + u + `b`"));
+        assert!(lower::is_quoted_string_literal_text("\"/var/uploads/\""));
+        assert!(lower::is_quoted_string_literal_text(
+            "\"hello \\\"world\\\"\""
+        ));
+        assert!(lower::is_quoted_string_literal_text("#\"/var/uploads/\"#"));
+        assert!(lower::is_quoted_string_literal_text("r#\"/var/\"#"));
+        assert!(lower::is_quoted_string_literal_text("@\"C:\\uploads\\\""));
+        assert!(lower::is_quoted_string_literal_text("@\"a\"\"b\""));
+        assert!(lower::is_quoted_string_literal_text("\"\"\"abc\"\"\""));
+
+        // Python & Swift concatenated prefix bypasses MUST STILL FIRE Path Traversal!
+        let py_concat_bypass = r#"
+import os
+
+@app.get("/bypass")
+def py_bypass(user, attacker):
+    p = os.path.realpath(user)
+    if p.startswith("/var/uploads" + attacker + "/"):
+        return open(p)
+"#;
+        let mut py_files = vec![parse_and_lower(
+            0,
+            "py_bypass.py",
+            "python",
+            py_concat_bypass,
+        )];
+        let (_, py_hits) = solve_linked_workspace(&mut py_files);
+        assert!(
+            py_hits.iter().any(|(_, h)| h.rule_id == 4),
+            "Fix 1: Python `startswith(\"/var/uploads\" + attacker + \"/\")` MUST fire Path Traversal; hits = {py_hits:?}"
+        );
+
+        let swift_concat_bypass = r###"
+import Foundation
+
+func swiftBypass(user: String, attacker: String) throws -> String {
+    let cand = URL(fileURLWithPath: user).standardizedFileURL
+    guard cand.path.hasPrefix(#"/var/uploads"# + attacker + #"/"#) else {
+        throw NSError(domain: "sec", code: 403)
+    }
+    return try String(contentsOf: cand)
+}
+"###;
+        let mut sw_files = vec![parse_and_lower(
+            1,
+            "sw_bypass.swift",
+            "swift",
+            swift_concat_bypass,
+        )];
+        let (_, sw_hits) = solve_linked_workspace(&mut sw_files);
+        assert!(
+            sw_hits.iter().any(|(_, h)| h.rule_id == 4),
+            "Fix 1: Swift `hasPrefix(#\"/var/uploads\"# + attacker + #\"/\"#)` MUST fire Path Traversal; hits = {sw_hits:?}"
+        );
+
+        // ---------------------------------------------------------------------
+        // Fix 2: Inter-Procedural Relational Confinement (`writeUnder` / `readUnder`)
+        // ---------------------------------------------------------------------
+        let kt_interproc = r#"
+import java.io.File
+
+fun writeUnder(entry: String, destDir: File): String {
+    val canonicalDest = destDir.canonicalFile
+    val outFile = File(canonicalDest, entry).canonicalFile
+    if (!outFile.path.startsWith(canonicalDest.path + File.separator)) return ""
+    return outFile.readText()
+}
+
+@GetMapping("/exploit")
+fun exploit(@RequestParam rawDir: String, @RequestParam entry: String): String {
+    val dir = File(rawDir).canonicalFile
+    return writeUnder(entry, dir)
+}
+
+@GetMapping("/safe")
+fun safeCaller(@RequestParam entry: String): String {
+    return writeUnder(entry, File("/var/uploads"))
+}
+"#;
+        let mut kt_files = vec![parse_and_lower(2, "Interproc.kt", "kotlin", kt_interproc)];
+        let (_, kt_hits) = solve_linked_workspace(&mut kt_files);
+        let kfid = |n: &str| {
+            kt_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing kt fn {n}"))
+                .func_id
+        };
+        assert!(
+            kt_hits.iter().any(|(g, h)| *g == kfid("exploit")
+                && h.rule_id == 4
+                && (h.taint_mask & maple_abi::ALL_SOURCE_BITS) != 0),
+            "Fix 2: Kotlin `exploit` passing tainted `destDir` into `writeUnder` MUST fire Path Traversal; hits = {kt_hits:?}"
+        );
+        assert!(
+            !kt_hits
+                .iter()
+                .any(|(g, h)| *g == kfid("safeCaller") && h.rule_id == 4),
+            "Fix 2: Kotlin `safeCaller` passing constant `File(\"/var/uploads\")` MUST be safe; hits = {kt_hits:?}"
+        );
+
+        // ---------------------------------------------------------------------
+        // Fix 3: Language-exact raw vs escaped triple-quoted strings
+        // ---------------------------------------------------------------------
+        let py_triple = r#"
+import os, re
+
+@app.get("/py-triple-safe")
+def py_triple_safe(name):
+    if not re.fullmatch("""[a-z0-9]+\\.txt""", name):
+        return "bad"
+    os.system("cat " + name)
+"#;
+        let mut py_t_files = vec![parse_and_lower(3, "py_triple.py", "python", py_triple)];
+        let (_, py_t_hits) = solve_linked_workspace(&mut py_t_files);
+        assert!(
+            !py_t_hits.iter().any(|(_, h)| h.rule_id == 2),
+            "Fix 3: Python escaped triple-quoted `\"\"\"^[a-z0-9]+\\\\.txt$\"\"\"` MUST be safe; hits = {py_t_hits:?}"
+        );
+
+        let java_triple = r#"
+import javax.servlet.http.HttpServletRequest;
+import java.util.regex.Pattern;
+
+public class TripleRegexJava {
+    public void safeTriple(HttpServletRequest req) throws Exception {
+        String name = req.getParameter("f");
+        Pattern p = Pattern.compile("""
+^[a-z0-9]+\\.txt$""");
+        if (!p.matcher(name).matches()) {
+            return;
+        }
+        Runtime.getRuntime().exec("cat " + name);
+    }
+}
+"#;
+        let mut java_t_files = vec![parse_and_lower(
+            4,
+            "TripleRegexJava.java",
+            "java",
+            java_triple,
+        )];
+        let (_, java_t_hits) = solve_linked_workspace(&mut java_t_files);
+        assert!(
+            !java_t_hits.iter().any(|(_, h)| h.rule_id == 2),
+            "Fix 3: Java escaped triple-quoted `\"\"\"^[a-z0-9]+\\\\.txt$\"\"\"` MUST be safe; hits = {java_t_hits:?}"
+        );
+
+        let kt_triple = r#"
+class TripleRegexKotlin {
+    @GetMapping("/kt-triple-vuln")
+    fun vulnTriple(@RequestParam name: String) {
+        val re = Regex("""^[a-z0-9]+\\.txt$""")
+        if (!re.matches(name)) {
+            return
+        }
+        Runtime.getRuntime().exec("cat $name")
+    }
+}
+"#;
+        let mut kt_t_files = vec![parse_and_lower(
+            5,
+            "TripleRegexKotlin.kt",
+            "kotlin",
+            kt_triple,
+        )];
+        let (_, kt_t_hits) = solve_linked_workspace(&mut kt_t_files);
+        assert!(
+            kt_t_hits.iter().any(|(_, h)| h.rule_id == 2),
+            "Fix 3: Kotlin RAW triple-quoted `\"\"\"^[a-z0-9]+\\\\.txt$\"\"\"` (wildcard `.`) MUST STILL fire CMDi; hits = {kt_t_hits:?}"
         );
     }
 }
