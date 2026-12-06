@@ -6547,11 +6547,10 @@ fn find_natural_loop_exit_edge(
         // Belt-and-suspenders CFG check against `break`: no interior block `b != hdr` in
         // `loop_nodes` may jump directly to `exit_blk`!
         let mut has_interior_break = false;
-        for b in 0..nblocks {
+        for (b, &blk) in func.blocks.iter().enumerate().take(nblocks) {
             if b == hdr || (loop_nodes & (1u128 << b)) == 0 {
                 continue;
             }
-            let blk = func.blocks[b];
             if blk.succ_true == exit_blk as u32 || blk.succ_false == exit_blk as u32 {
                 has_interior_break = true;
                 break;
