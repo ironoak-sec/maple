@@ -14557,4 +14557,587 @@ safe_url_origin_strict_charset() {
             );
         }
     }
+
+    #[test]
+    fn wave11_closures_getters_anon_classes_records_multi_return_and_stdlibs() {
+        // 1. JavaScript & TypeScript: closures, curried closures, getters, object methods,
+        //    Promise executor resolve, destructuring, spread, Buffer/util.format/array transforms
+        let js_src = r#"
+const cp = require("child_process");
+const util = require("util");
+
+function vuln_arrow(req) {
+  const raw = req.query.x;
+  const trim = (v) => String(v).trim();
+  cp.exec(trim(raw));
+}
+function vuln_curried(req) {
+  const raw = req.query.x;
+  const make = (v) => () => v;
+  const g = make(raw);
+  cp.exec(g());
+}
+function vuln_getter_local(req) {
+  const raw = req.query.x;
+  const box = { get value() { const t = raw.trim(); return t; } };
+  cp.exec(box.value);
+}
+function vuln_obj_method(req) {
+  const raw = req.query.x;
+  const box = { get() { return raw; } };
+  cp.exec(box.get());
+}
+async function vuln_promise_resolve(req) {
+  const raw = req.query.x;
+  const data = await new Promise((resolve) => { resolve(raw); });
+  cp.exec(data);
+}
+function vuln_destructure_and_spread(req) {
+  const raw = req.query.x;
+  const obj = { a: "safe", b: raw };
+  const copy = { ...obj };
+  const { b } = copy;
+  cp.exec(b);
+}
+function vuln_array_spread_at(req) {
+  const raw = req.query.x;
+  const arr = [...[raw]];
+  cp.exec(arr.at(0));
+}
+function vuln_buf_util(req) {
+  const raw = req.query.x;
+  const data = util.format("%s", Buffer.from(raw, "hex").toString());
+  cp.exec(data);
+}
+function vuln_map_third_arg_array(req) {
+  const raw = req.query.x;
+  const out = [raw].map((_, __, arr) => arr[0]);
+  cp.exec(out[0]);
+}
+function safe_map_second_arg_index(req) {
+  const raw = req.query.x;
+  const out = [raw].map((_, idx) => idx);
+  cp.exec(out.join(","));
+}
+function safe_arrow_const(req) {
+  const raw = req.query.x;
+  const f = (v) => "safe";
+  cp.exec(f(raw));
+}
+function safe_curried_const(req) {
+  const raw = req.query.x;
+  const make = (v) => () => "safe";
+  cp.exec(make(raw)());
+}
+function safe_getter_const(req) {
+  const raw = req.query.x;
+  const box = { get value() { return "safe"; }, other: raw };
+  cp.exec(box.value);
+}
+function safe_obj_method_const(req) {
+  const raw = req.query.x;
+  const box = { get() { return "safe"; } };
+  cp.exec(box.get());
+}
+function safe_destructure_clean_slot(req) {
+  const raw = req.query.x;
+  const obj = { a: "safe", b: raw };
+  const { a, b } = obj;
+  cp.exec(a);
+}
+function safe_map_const(req) {
+  const raw = req.query.x;
+  const out = [raw].map((v) => "safe");
+  cp.exec(out.join(","));
+}
+async function safe_promise_const(req) {
+  const raw = req.query.x;
+  const data = await new Promise((resolve) => { resolve("safe"); });
+  cp.exec(data);
+}
+"#;
+        let mut js_files = vec![parse_and_lower(1, "wave11.js", "javascript", js_src)];
+        let (_, js_hits) = solve_linked_workspace(&mut js_files);
+        let jfid = |n: &str| {
+            js_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing js fn {n}"))
+                .func_id
+        };
+        for vuln_fn in [
+            "vuln_arrow",
+            "vuln_curried",
+            "vuln_getter_local",
+            "vuln_obj_method",
+            "vuln_promise_resolve",
+            "vuln_destructure_and_spread",
+            "vuln_array_spread_at",
+            "vuln_buf_util",
+            "vuln_map_third_arg_array",
+        ] {
+            assert!(
+                js_hits
+                    .iter()
+                    .any(|(g, h)| *g == jfid(vuln_fn) && h.rule_id == 2),
+                "JS `{vuln_fn}` MUST fire CMDi (rule 2); hits = {js_hits:?}"
+            );
+        }
+        for safe_fn in [
+            "safe_arrow_const",
+            "safe_curried_const",
+            "safe_getter_const",
+            "safe_obj_method_const",
+            "safe_destructure_clean_slot",
+            "safe_map_const",
+            "safe_map_second_arg_index",
+            "safe_promise_const",
+        ] {
+            assert!(
+                !js_hits
+                    .iter()
+                    .any(|(g, h)| *g == jfid(safe_fn) && h.rule_id == 2),
+                "JS `{safe_fn}` MUST have 0 CMDi hits; hits = {js_hits:?}"
+            );
+        }
+
+        // 2. Python: IIFE lambda, nested curried def, list.pop(0), deque.popleft(),
+        //    next(iter(...)), bytes.fromhex, comprehensions vs safe constant forms
+        let py_src = r#"
+import os
+from collections import deque
+
+def make_reader(raw):
+    def read():
+        return raw.strip()
+    return read
+
+def make_safe(raw):
+    def read():
+        return "safe"
+    return read
+
+def vuln_curried(request):
+    raw = request.GET.get("x")
+    os.system(make_reader(raw)())
+
+def vuln_iife_lambda(request):
+    raw = request.GET.get("x")
+    data = (lambda v: v.strip())(raw)
+    os.system(data)
+
+def vuln_list_pop_zero(request):
+    raw = request.GET.get("x")
+    pending = list(str(raw).split(","))
+    os.system(pending.pop(0))
+
+def vuln_deque_popleft(request):
+    raw = request.GET.get("x")
+    q = deque([raw])
+    os.system(q.popleft())
+
+def vuln_comprehension(request):
+    raw = request.GET.get("x")
+    data = [x.strip() for x in [raw]][0]
+    os.system(data)
+
+def vuln_fromhex(request):
+    raw = request.GET.get("x")
+    os.system(bytes.fromhex(raw).decode("utf-8"))
+
+def vuln_nested_comp_in_list(request):
+    raw = request.GET.get("x")
+    items = ["safe", [y for y in [raw]]]
+    os.system(items[1][0])
+
+def vuln_nested_comp_in_dict(request):
+    raw = request.GET.get("x")
+    d = {"a": "safe", "b": [y for y in [raw]]}
+    os.system(d["b"][0])
+
+def safe_nested_comp_in_list_clean_idx(request):
+    raw = request.GET.get("x")
+    items = ["safe", [y for y in [raw]]]
+    os.system(items[0])
+
+def safe_nested_comp_in_dict_clean_key(request):
+    raw = request.GET.get("x")
+    d = {"a": "safe", "b": [y for y in [raw]]}
+    os.system(d["a"])
+
+def safe_curried_const(request):
+    raw = request.GET.get("x")
+    os.system(make_safe(raw)())
+
+def safe_lambda_const(request):
+    raw = request.GET.get("x")
+    os.system((lambda v: "safe")(raw))
+
+def safe_comprehension_const(request):
+    raw = request.GET.get("x")
+    data = ["safe" for x in [raw]][0]
+    os.system(data)
+"#;
+        let mut py_files = vec![parse_and_lower(2, "wave11.py", "python", py_src)];
+        let (_, py_hits) = solve_linked_workspace(&mut py_files);
+        let pfid = |n: &str| {
+            py_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing py fn {n}"))
+                .func_id
+        };
+        for vuln_fn in [
+            "vuln_curried",
+            "vuln_iife_lambda",
+            "vuln_list_pop_zero",
+            "vuln_deque_popleft",
+            "vuln_comprehension",
+            "vuln_fromhex",
+            "vuln_nested_comp_in_list",
+            "vuln_nested_comp_in_dict",
+        ] {
+            assert!(
+                py_hits
+                    .iter()
+                    .any(|(g, h)| *g == pfid(vuln_fn) && h.rule_id == 2),
+                "Python `{vuln_fn}` MUST fire CMDi (rule 2); hits = {py_hits:?}"
+            );
+        }
+        for safe_fn in [
+            "safe_curried_const",
+            "safe_lambda_const",
+            "safe_comprehension_const",
+            "safe_nested_comp_in_list_clean_idx",
+            "safe_nested_comp_in_dict_clean_key",
+        ] {
+            assert!(
+                !py_hits
+                    .iter()
+                    .any(|(g, h)| *g == pfid(safe_fn) && h.rule_id == 2),
+                "Python `{safe_fn}` MUST have 0 CMDi hits; hits = {py_hits:?}"
+            );
+        }
+
+        // 3. PHP: typed closures, `use ($raw)`, typed arrow fns, anonymous classes (promoted &
+        //    traditional ctor), vsprintf, json_decode, explode/implode, array_shift vs safe forms
+        let php_src = r#"<?php
+function vuln_typed_closure() {
+    $raw = $_GET['x'];
+    $fn = function (string $v): string { return trim($v); };
+    system($fn($raw));
+}
+function vuln_use_closure() {
+    $raw = $_GET['x'];
+    $fn = function () use ($raw) { return trim($raw); };
+    system($fn());
+}
+function vuln_typed_arrow() {
+    $raw = $_GET['x'];
+    $fn = fn(string $v): string => trim($v);
+    system($fn($raw));
+}
+function vuln_anon_promoted() {
+    $raw = $_GET['x'];
+    $box = new class($raw) {
+        public function __construct(private string $v) {}
+        public function get(): string { return $this->v; }
+    };
+    system($box->get());
+}
+function vuln_anon_traditional() {
+    $raw = $_GET['x'];
+    $box = new class($raw) {
+        private string $v;
+        public function __construct(string $in) { $this->v = $in; }
+        public function get(): string { return $this->v; }
+    };
+    system($box->get());
+}
+function vuln_vsprintf_json_array() {
+    $raw = $_GET['x'];
+    $d = json_decode($raw, true);
+    $first = array_shift($d);
+    system(vsprintf('%1$s', [$first]));
+}
+function vuln_anon_getter_mutation() {
+    $box = new class("safe") {
+        public function __construct(private string $v) {}
+        public function get(): string { $this->v = $_GET['cmd']; return $this->v; }
+    };
+    system($box->get());
+}
+function vuln_anon_getter_sink() {
+    $box = new class($_GET['cmd']) {
+        public function __construct(private string $v) {}
+        public function get(): string { system($this->v); return $this->v; }
+    };
+    $box->get();
+}
+function safe_anon_getter_sink_const() {
+    $box = new class("safe") {
+        public function __construct(private string $v) {}
+        public function get(): string { system($this->v); return $this->v; }
+    };
+    $box->get();
+}
+function safe_anon_const() {
+    $raw = $_GET['x'];
+    $box = new class($raw) {
+        public function __construct(private string $v) {}
+        public function get(): string { return "safe"; }
+    };
+    system($box->get());
+}
+function safe_anon_clean_field() {
+    $raw = $_GET['x'];
+    $box = new class($raw, "safe") {
+        public function __construct(private string $a, private string $b) {}
+        public function getB(): string { return $this->b; }
+    };
+    system($box->getB());
+}
+function safe_closure_const() {
+    $raw = $_GET['x'];
+    $fn = function (string $v): string { return "safe"; };
+    system($fn($raw));
+}
+function safe_closure_no_use() {
+    $raw = $_GET['x'];
+    $fn = function (): string { return $raw; };
+    system($fn());
+}
+"#;
+        let mut php_files = vec![parse_and_lower(3, "wave11.php", "php", php_src)];
+        let (_, php_hits) = solve_linked_workspace(&mut php_files);
+        let phpfid = |n: &str| {
+            php_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing php fn {n}"))
+                .func_id
+        };
+        for vuln_fn in [
+            "vuln_typed_closure",
+            "vuln_use_closure",
+            "vuln_typed_arrow",
+            "vuln_anon_promoted",
+            "vuln_anon_traditional",
+            "vuln_vsprintf_json_array",
+            "vuln_anon_getter_mutation",
+            "vuln_anon_getter_sink",
+        ] {
+            assert!(
+                php_hits
+                    .iter()
+                    .any(|(g, h)| *g == phpfid(vuln_fn) && h.rule_id == 2),
+                "PHP `{vuln_fn}` MUST fire CMDi (rule 2); hits = {php_hits:?}"
+            );
+        }
+        for safe_fn in [
+            "safe_anon_const",
+            "safe_anon_clean_field",
+            "safe_anon_getter_sink_const",
+            "safe_closure_const",
+            "safe_closure_no_use",
+        ] {
+            assert!(
+                !php_hits
+                    .iter()
+                    .any(|(g, h)| *g == phpfid(safe_fn) && h.rule_id == 2),
+                "PHP `{safe_fn}` MUST have 0 CMDi hits; hits = {php_hits:?}"
+            );
+        }
+
+        // 4. Java: Supplier/Function/Consumer lambdas, curried lambdas, Java 16+ record per-slot
+        //    components, anonymous inner classes, Optional.ofNullable().map().orElse()
+        let java_src = r#"
+import jakarta.servlet.http.HttpServletRequest;
+import java.util.*;
+import java.util.function.*;
+
+public class Wave11Java {
+    record Pair(String a, String b) {}
+
+    public void vulnSupplier(HttpServletRequest req) throws Exception {
+        String raw = req.getParameter("x");
+        Supplier<String> s = () -> raw.trim();
+        Runtime.getRuntime().exec(s.get());
+    }
+    public void vulnConsumer(HttpServletRequest req) throws Exception {
+        String raw = req.getParameter("x");
+        Consumer<String> run = v -> {
+            try { Runtime.getRuntime().exec(v); } catch (Exception e) {}
+        };
+        run.accept(raw);
+    }
+    public void vulnRecordTaintedSlot(HttpServletRequest req) throws Exception {
+        String raw = req.getParameter("x");
+        Pair p = new Pair("safe", raw);
+        Runtime.getRuntime().exec(p.b());
+    }
+    public void vulnAnonClass(HttpServletRequest req) throws Exception {
+        String raw = req.getParameter("x");
+        Supplier<String> s = new Supplier<String>() {
+            public String get() { return raw; }
+        };
+        Runtime.getRuntime().exec(s.get());
+    }
+    public void vulnOptional(HttpServletRequest req) throws Exception {
+        String raw = req.getParameter("x");
+        String d = Optional.ofNullable(raw).map(String::trim).orElse("");
+        Runtime.getRuntime().exec(d);
+    }
+    public void safeRecordCleanSlot(HttpServletRequest req) throws Exception {
+        String raw = req.getParameter("x");
+        Pair p = new Pair("safe", raw);
+        Runtime.getRuntime().exec(p.a());
+    }
+    public void safeAnonClassConst(HttpServletRequest req) throws Exception {
+        String raw = req.getParameter("x");
+        Supplier<String> s = new Supplier<String>() {
+            public String get() { return "safe"; }
+        };
+        Runtime.getRuntime().exec(s.get());
+    }
+    public void safeOptionalMapConst(HttpServletRequest req) throws Exception {
+        String raw = req.getParameter("x");
+        String d = Optional.ofNullable(raw).map(v -> "safe").orElse("");
+        Runtime.getRuntime().exec(d);
+    }
+}
+"#;
+        let mut java_files = vec![parse_and_lower(4, "Wave11Java.java", "java", java_src)];
+        let (_, java_hits) = solve_linked_workspace(&mut java_files);
+        let jvfid = |n: &str| {
+            java_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing java fn {n}"))
+                .func_id
+        };
+        for vuln_fn in [
+            "vulnSupplier",
+            "vulnRecordTaintedSlot",
+            "vulnAnonClass",
+            "vulnOptional",
+        ] {
+            assert!(
+                java_hits
+                    .iter()
+                    .any(|(g, h)| *g == jvfid(vuln_fn) && h.rule_id == 2),
+                "Java `{vuln_fn}` MUST fire CMDi (rule 2); hits = {java_hits:?}"
+            );
+        }
+        assert!(
+            java_hits
+                .iter()
+                .any(|(g, h)| *g == jvfid("vulnConsumer") && h.rule_id == 2),
+            "Java `vulnConsumer` (`c.accept(raw)`) MUST fire CMDi (rule 2); hits = {java_hits:?}"
+        );
+        for safe_fn in [
+            "safeRecordCleanSlot",
+            "safeAnonClassConst",
+            "safeOptionalMapConst",
+        ] {
+            assert!(
+                !java_hits
+                    .iter()
+                    .any(|(g, h)| *g == jvfid(safe_fn) && h.rule_id == 2),
+                "Java `{safe_fn}` MUST have 0 CMDi hits; hits = {java_hits:?}"
+            );
+        }
+
+        // 5. Go: local closures (incl. var named `apply`), curried closures, per-slot multi-return
+        //    (`return "safe", v` -> slot 0 CLEAN, slot 1 TAINTED!), and stdlib reader/buffer/fieldsfunc
+        let go_src = r#"
+package main
+import (
+    "bytes"
+    "io"
+    "net/http"
+    "os/exec"
+    "strings"
+)
+func splitCleanFirst(v string) (string, string) {
+    return "safe", v
+}
+func vulnClosureNamedApply(r *http.Request) {
+    raw := r.URL.Query().Get("x")
+    apply := func(v string) string { return strings.TrimSpace(v) }
+    exec.Command("sh", "-c", apply(raw))
+}
+func vulnMultiRetSlot1(r *http.Request) {
+    raw := r.URL.Query().Get("x")
+    _, tainted := splitCleanFirst(raw)
+    exec.Command("sh", "-c", tainted)
+}
+func vulnLocalClosureMultiRetSlot1(r *http.Request) {
+    raw := r.URL.Query().Get("x")
+    split := func(v string) (string, string) { return "safe", v }
+    _, tainted := split(raw)
+    exec.Command("sh", "-c", tainted)
+}
+func vulnReaderBufferFields(r *http.Request) {
+    raw := r.URL.Query().Get("x")
+    b, _ := io.ReadAll(bytes.NewBufferString(strings.Join(strings.FieldsFunc(raw, func(c rune) bool { return c == ',' }), " ")))
+    exec.Command("sh", "-c", string(b))
+}
+func safeMultiRetSlot0(r *http.Request) {
+    raw := r.URL.Query().Get("x")
+    clean, _ := splitCleanFirst(raw)
+    exec.Command("sh", "-c", clean)
+}
+func safeLocalClosureMultiRetSlot0(r *http.Request) {
+    raw := r.URL.Query().Get("x")
+    split := func(v string) (string, string) { return "safe", v }
+    clean, _ := split(raw)
+    exec.Command("sh", "-c", clean)
+}
+func safeClosureConst(r *http.Request) {
+    raw := r.URL.Query().Get("x")
+    f := func(v string) string { return "safe" }
+    exec.Command("sh", "-c", f(raw))
+}
+"#;
+        let mut go_files = vec![parse_and_lower(5, "wave11.go", "go", go_src)];
+        let (_, go_hits) = solve_linked_workspace(&mut go_files);
+        let gfid = |n: &str| {
+            go_files[0]
+                .functions
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("missing go fn {n}"))
+                .func_id
+        };
+        for vuln_fn in [
+            "vulnClosureNamedApply",
+            "vulnMultiRetSlot1",
+            "vulnLocalClosureMultiRetSlot1",
+            "vulnReaderBufferFields",
+        ] {
+            assert!(
+                go_hits
+                    .iter()
+                    .any(|(g, h)| *g == gfid(vuln_fn) && h.rule_id == 2),
+                "Go `{vuln_fn}` MUST fire CMDi (rule 2); hits = {go_hits:?}"
+            );
+        }
+        for safe_fn in [
+            "safeMultiRetSlot0",
+            "safeLocalClosureMultiRetSlot0",
+            "safeClosureConst",
+        ] {
+            assert!(
+                !go_hits
+                    .iter()
+                    .any(|(g, h)| *g == gfid(safe_fn) && h.rule_id == 2),
+                "Go `{safe_fn}` MUST have 0 CMDi hits; hits = {go_hits:?}"
+            );
+        }
+    }
 }

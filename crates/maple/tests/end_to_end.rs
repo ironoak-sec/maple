@@ -5925,3 +5925,293 @@ class C {
         );
     }
 }
+
+#[test]
+fn wave11_closures_getters_records_anon_classes_and_multi_return_e2e() {
+    let scanner = Scanner::new(ScanConfig::default());
+
+    // Positive vulnerable cases across all 6 target languages (JS, TS, Python, PHP, Java, Go)
+    let vuln_cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "w11_js_curried_getter.js",
+            "javascript",
+            r#"
+const cp = require("child_process");
+function handle(req) {
+  const raw = req.query.cmd;
+  const make = (v) => () => v;
+  const box = { get value() { const t = make(raw)(); return t; } };
+  cp.exec(box.value);
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "w11_ts_typed_arrow_promise.ts",
+            "typescript",
+            r#"
+import * as cp from "child_process";
+export const handle = async (req: any): Promise<void> => {
+  const raw = (req.query.cmd as string) || "";
+  const wrap = (v: string): string => v.trim();
+  const resolved = await new Promise<string>((resolve) => { resolve(wrap(raw)); });
+  cp.exec(resolved);
+};
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "w11_py_iife_pop_comp.py",
+            "python",
+            r#"
+import os
+def handle(request):
+    raw = request.GET.get("cmd")
+    pending = list((lambda v: v.strip())(raw).split(","))
+    items = [x for x in [pending.pop(0)]]
+    os.system(items[0])
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "w11_php_anon_class_closure.php",
+            "php",
+            r#"<?php
+function handle() {
+    $raw = $_GET['cmd'];
+    $fn = function (string $v): string { return trim($v); };
+    $box = new class($fn($raw)) {
+        public function __construct(private string $v) {}
+        public function get(): string { return $this->v; }
+    };
+    system(vsprintf('%1$s', [$box->get()]));
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "W11JavaRecordAnonOptional.java",
+            "java",
+            r#"
+import jakarta.servlet.http.HttpServletRequest;
+import java.util.*;
+import java.util.function.*;
+public class W11JavaRecordAnonOptional {
+    record Box(String clean, String dirty) {}
+    public void handle(HttpServletRequest req) throws Exception {
+        String raw = Optional.ofNullable(req.getParameter("cmd")).map(String::trim).orElse("");
+        Box box = new Box("safe", raw);
+        Supplier<String> s = new Supplier<String>() {
+            public String get() { return box.dirty(); }
+        };
+        Runtime.getRuntime().exec(s.get());
+    }
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "w11_go_multi_ret_closure.go",
+            "go",
+            r#"
+package main
+import (
+    "net/http"
+    "os/exec"
+    "strings"
+)
+func split(v string) (string, string) { return "safe", v }
+func handle(r *http.Request) {
+    raw := r.URL.Query().Get("cmd")
+    apply := func(v string) string { return strings.TrimSpace(v) }
+    _, dirty := split(apply(raw))
+    exec.Command("sh", "-c", dirty)
+}
+"#,
+            "maple/cmdi",
+        ),
+        // Red-Team Pass 1 Audit Regression Bypasses (MUST ALL FIRE!)
+        (
+            "w11_rt_php_anon_getter_mutation.php",
+            "php",
+            r#"<?php
+function handle() {
+    $box = new class("safe") {
+        public function __construct(private string $v) {}
+        public function get(): string { $this->v = $_GET['cmd']; return $this->v; }
+    };
+    system($box->get());
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "w11_rt_php_anon_getter_sink.php",
+            "php",
+            r#"<?php
+function handle() {
+    $box = new class($_GET['cmd']) {
+        public function __construct(private string $v) {}
+        public function get(): string { system($this->v); return $this->v; }
+    };
+    $box->get();
+}
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "w11_rt_py_nested_comp_in_list.py",
+            "python",
+            r#"
+import os
+def handle(request):
+    raw = request.GET.get("cmd")
+    items = ["safe", [y for y in [raw]]]
+    os.system(items[1][0])
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "w11_rt_py_nested_comp_in_dict.py",
+            "python",
+            r#"
+import os
+def handle(request):
+    raw = request.GET.get("cmd")
+    d = {"a": "safe", "b": [y for y in [raw]]}
+    os.system(d["b"][0])
+"#,
+            "maple/cmdi",
+        ),
+        (
+            "w11_rt_js_map_third_arg_array.js",
+            "javascript",
+            r#"
+const cp = require("child_process");
+function handle(req) {
+  const raw = req.query.cmd;
+  const out = [raw].map((_, __, arr) => arr[0]);
+  cp.exec(out[0]);
+}
+"#,
+            "maple/cmdi",
+        ),
+    ];
+
+    for &(fname, lang, src, expected_rule) in vuln_cases {
+        let rep = scanner
+            .scan_in_memory(&[(fname.to_string(), lang, src.into())])
+            .unwrap_or_else(|e| panic!("scan {fname}: {e}"));
+        assert!(
+            rep.findings.iter().any(|f| f.rule_id == expected_rule),
+            "Wave 11 vuln E2E `{fname}` MUST fire `{expected_rule}`; got {:?}",
+            rep.findings
+        );
+    }
+
+    // Adversarial precision (SAFE) cases across all 6 target languages — MUST produce 0 findings!
+    let safe_cases: &[(&str, &str, &str)] = &[
+        (
+            "w11_js_safe.js",
+            "javascript",
+            r#"
+const cp = require("child_process");
+function handle(req) {
+  const raw = req.query.cmd;
+  const f = (v) => "safe";
+  const make = (v) => () => "safe";
+  const box = { get value() { return "safe"; }, get() { return "safe"; }, dirty: raw };
+  const { value } = box;
+  cp.exec(f(raw));
+  cp.exec(make(raw)());
+  cp.exec(value);
+  cp.exec(box.get());
+}
+"#,
+        ),
+        (
+            "w11_py_safe.py",
+            "python",
+            r#"
+import os
+def handle(request):
+    raw = request.GET.get("cmd")
+    def f(v): return "safe"
+    os.system(f(raw))
+    os.system((lambda v: "safe")(raw))
+    os.system(["safe" for x in [raw]][0])
+"#,
+        ),
+        (
+            "w11_php_safe.php",
+            "php",
+            r#"<?php
+function handle() {
+    $raw = $_GET['cmd'];
+    $box = new class($raw, "safe") {
+        public function __construct(private string $dirty, private string $clean) {}
+        public function getConst(): string { return "safe"; }
+        public function getClean(): string { return $this->clean; }
+    };
+    system($box->getConst());
+    system($box->getClean());
+    $fn = function (string $v): string { return escapeshellarg($v); };
+    system("ls " . $fn($raw));
+}
+"#,
+        ),
+        (
+            "W11JavaSafe.java",
+            "java",
+            r#"
+import jakarta.servlet.http.HttpServletRequest;
+import java.util.*;
+import java.util.function.*;
+public class W11JavaSafe {
+    record Box(String clean, String dirty) {}
+    public void handle(HttpServletRequest req) throws Exception {
+        String raw = req.getParameter("cmd");
+        Box box = new Box("safe", raw);
+        Runtime.getRuntime().exec(box.clean());
+        String d = Optional.ofNullable(raw).map(v -> "safe").orElse("");
+        Runtime.getRuntime().exec(d);
+        Supplier<String> s = new Supplier<String>() {
+            public String get() { return "safe"; }
+        };
+        Runtime.getRuntime().exec(s.get());
+    }
+}
+"#,
+        ),
+        (
+            "w11_go_safe.go",
+            "go",
+            r#"
+package main
+import (
+    "net/http"
+    "os/exec"
+)
+func split(v string) (string, string) { return "safe", v }
+func handle(r *http.Request) {
+    raw := r.URL.Query().Get("cmd")
+    clean, _ := split(raw)
+    exec.Command("sh", "-c", clean)
+    f := func(v string) string { return "safe" }
+    exec.Command("sh", "-c", f(raw))
+}
+"#,
+        ),
+    ];
+
+    for &(fname, lang, src) in safe_cases {
+        let rep = scanner
+            .scan_in_memory(&[(fname.to_string(), lang, src.into())])
+            .unwrap_or_else(|e| panic!("scan {fname}: {e}"));
+        assert!(
+            rep.findings.is_empty(),
+            "Wave 11 safe E2E `{fname}` MUST produce 0 findings; got {:?}",
+            rep.findings
+        );
+    }
+}
