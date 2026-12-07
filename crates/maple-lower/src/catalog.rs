@@ -14,6 +14,10 @@ use maple_abi::{
 };
 use maple_verify::TemplateSyntax;
 
+/// Compiler-internal typestate bit for XML factories/parsers proven hardened against XXE
+/// (lives in `ts_must_safe`, AND-joined across CFG branches).
+pub const TS_XML_HARDENED: u64 = 1u64 << 50;
+
 // -----------------------------------------------------------------------------
 // Rule Registry (Exact 38 Built-in Maple SAST Rules, rule_id = 1..=38)
 // -----------------------------------------------------------------------------
@@ -923,7 +927,7 @@ pub const SINK_RULES: &[SinkRule] = &[
             "execfile execfilesync spawn spawnsync processbuilder processstartinfo proc_open",
             "subprocess.run subprocess.popen subprocess.call subprocess.check_call \
              subprocess.check_output child_process.execfile child_process.spawn \
-             child_process.spawnsync runtime.getruntime.exec runtime.exec processbuilder \
+             child_process.spawnsync processbuilder \
              process.start processstartinfo exec.command exec.commandcontext command::new \
              open3.capture2 open3.capture3 open3.popen3",
             "",
@@ -931,6 +935,19 @@ pub const SINK_RULES: &[SinkRule] = &[
             HAZ_CMDI,
             Some("bash"),
             Some(0),
+        )
+    },
+    SinkRule {
+        array_execve_safe: true,
+        ..sink_rule(
+            "java kotlin",
+            "exec",
+            "runtime.getruntime.exec runtime.exec",
+            "runtime",
+            2,
+            HAZ_CMDI,
+            Some("bash"),
+            None,
         )
     },
     SinkRule {
@@ -1007,8 +1024,8 @@ pub const SINK_RULES: &[SinkRule] = &[
          os.path.exists ioutil.readfile fs.stat fs.statsync fs.access fs.existssync res.download \
          std::fs::read std::fs::read_to_string std::fs::write std::fs::file::open \
          std::fs::file::create std::fs::remove_file fs::read fs::read_to_string fs::write \
-         file::open file::create file.open file.openread file.openwrite file.create file.read \
-         file.delete file.exists files.readallbytes files.readalllines files.readstring \
+         file::open file::create file.openread file.openwrite file.create file.read \
+         files.readallbytes files.readalllines files.readstring \
          files.write files.writestring files.newinputstream files.newoutputstream \
          files.newbufferedreader files.newbufferedwriter files.delete files.deleteifexists \
          files.copy files.move files.exists directory.getfiles shutil.copy shutil.move io.read",
@@ -1021,10 +1038,10 @@ pub const SINK_RULES: &[SinkRule] = &[
     SinkRule {
         check_recv: true,
         ..sink_rule(
-            "java kotlin python",
+            "java kotlin python rust csharp",
             "readtext readbytes writetext writebytes read_text read_bytes write_text write_bytes \
-             createnewfile",
-            "",
+             createnewfile exists is_file isfile is_dir isdir isdirectory delete open",
+            "file.open file.delete file.exists",
             "file path",
             4,
             HAZ_PATH,
@@ -1091,7 +1108,8 @@ pub const SINK_RULES: &[SinkRule] = &[
         "simplexml_load_string simplexml_load_file loadxml parsexml parsestring",
         "lxml.etree.parse lxml.etree.fromstring xml.etree.elementtree.parse \
          xml.etree.elementtree.fromstring xml.sax.parse xml.sax.parsestring \
-         minidom.parsestring pulldom.parsestring nokogiri::xml rexml::document.new \
+         minidom.parse minidom.parsestring pulldom.parse pulldom.parsestring \
+         nokogiri::xml rexml::document.new \
          xmlreader.create xmldocument.load xmldocument.loadxml",
         "",
         7,
@@ -1242,7 +1260,7 @@ pub const SINK_RULES: &[SinkRule] = &[
         15,
         HAZ_TRUSTBOUND,
         None,
-        Some(1),
+        None,
     ),
 ];
 
@@ -1586,13 +1604,19 @@ pub const TYPESTATE_RULES: &[TypestateRule] = &[
         action: TypestateAction::SetRet(TS_XML_UNSAFE),
     },
     TypestateRule {
-        langs: "java kotlin",
-        methods: "setfeature setproperty setattribute",
+        langs: "python",
+        methods: "make_parser",
+        callees: "xml.sax.make_parser",
+        action: TypestateAction::SetRet(TS_XML_HARDENED),
+    },
+    TypestateRule {
+        langs: "java kotlin python",
+        methods: "setfeature setproperty setattribute setexpandentityreferences",
         callees: "",
         action: TypestateAction::XmlFeatureToggle,
     },
     TypestateRule {
-        langs: "java kotlin",
+        langs: "java kotlin python",
         methods: "parse transform createxmlstreamreader createxmleventreader",
         callees: "",
         action: TypestateAction::CheckRecv {

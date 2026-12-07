@@ -1319,3 +1319,678 @@ func HandlerSafe(w http.ResponseWriter, r *http.Request) {
         rep_path.findings
     );
 }
+
+#[test]
+fn theorem6_const_folding_small_str_eval_dead_branches_and_single_byte_guards() {
+    // TN: Dead-branch elimination via arithmetic & string constant folding
+    let java_dead = r#"
+class ConstFoldSafe {
+    void doGet(HttpServletRequest req, Statement stmt) {
+        String param = req.getParameter("q");
+        int num = 7 * 42 - 200;
+        String bar = (num > 200) ? param : "safe";
+        stmt.executeQuery("SELECT * FROM users WHERE name = '" + bar + "'");
+    }
+}
+"#;
+    assert!(
+        !has_rule(
+            &scan_one("ConstFoldSafe.java", "java", java_dead),
+            "maple/sqli"
+        ),
+        "dead tainted ternary branch must be folded away"
+    );
+
+    // TP: Constant folding selects the tainted branch -> MUST FIRE!
+    let java_live = r#"
+class ConstFoldVuln {
+    void doGet(HttpServletRequest req, Statement stmt) {
+        String param = req.getParameter("q");
+        int num = 7 * 42;
+        String bar = (num > 200) ? param : "safe";
+        stmt.executeQuery("SELECT * FROM users WHERE name = '" + bar + "'");
+    }
+}
+"#;
+    assert!(
+        has_rule(
+            &scan_one("ConstFoldVuln.java", "java", java_live),
+            "maple/sqli"
+        ),
+        "live tainted ternary branch must still fire SQLi"
+    );
+
+    // TN: Small-string micro-evaluator (`contains`, `charAt`, `substring`, `Base64`, `switch`)
+    let java_str_safe = r#"
+class StrEvalSafe {
+    void doGet(HttpServletRequest req, Statement stmt) {
+        String param = req.getParameter("q");
+        String target = "This should never happen";
+        String bar = target.contains("should") ? "safe" : param;
+        String b64 = Base64.getEncoder().encodeToString("hello".getBytes());
+        String dec = new String(Base64.getDecoder().decode(b64));
+        if (!dec.equals("hello")) {
+            bar = param;
+        }
+        String sw = "ABC";
+        char c = sw.charAt(1);
+        switch (c) {
+            case 'A':
+                bar = param;
+                break;
+            case 'B':
+                bar = "const_ok";
+                break;
+            default:
+                bar = param;
+                break;
+        }
+        stmt.executeQuery("SELECT * FROM users WHERE name = '" + bar + "'");
+    }
+}
+"#;
+    assert!(
+        !has_rule(
+            &scan_one("StrEvalSafe.java", "java", java_str_safe),
+            "maple/sqli"
+        ),
+        "constant string evaluator + constant switch folding must suppress FP"
+    );
+
+    // TP: Constant switch fallthrough into tainted arm MUST FIRE!
+    let java_sw_fallthrough = r#"
+class StrSwitchFallthrough {
+    void doGet(HttpServletRequest req, Statement stmt) {
+        String param = req.getParameter("q");
+        String bar = "safe";
+        switch ("ABC".charAt(0)) {
+            case 'A':
+            case 'B':
+                bar = param;
+                break;
+            default:
+                bar = "safe";
+                break;
+        }
+        stmt.executeQuery("SELECT * FROM users WHERE name = '" + bar + "'");
+    }
+}
+"#;
+    assert!(
+        has_rule(
+            &scan_one("StrSwitchFallthrough.java", "java", java_sw_fallthrough),
+            "maple/sqli"
+        ),
+        "constant switch fallthrough into tainted arm MUST fire SQLi"
+    );
+
+    // TP: Dynamic Base64 roundtrip on tainted input MUST STILL FIRE!
+    let java_b64_vuln = r#"
+class B64Vuln {
+    void doGet(HttpServletRequest req, Statement stmt) {
+        String param = req.getParameter("q");
+        String enc = Base64.getEncoder().encodeToString(param.getBytes());
+        String dec = new String(Base64.getDecoder().decode(enc));
+        stmt.executeQuery("SELECT * FROM users WHERE name = '" + dec + "'");
+    }
+}
+"#;
+    assert!(
+        has_rule(
+            &scan_one("B64Vuln.java", "java", java_b64_vuln),
+            "maple/sqli"
+        ),
+        "dynamic Base64 encode+decode roundtrip MUST still fire SQLi"
+    );
+
+    // TN: Python `"should" in "This should never happen"` constant fold
+    let py_in_safe = r#"
+def view(request):
+    raw = request.args["q"]
+    if "should" in "This should never happen":
+        bar = "safe"
+    else:
+        bar = raw
+    cursor.execute("SELECT * FROM t WHERE k = '" + bar + "'")
+"#;
+    assert!(
+        !has_rule(&scan_one("in_safe.py", "python", py_in_safe), "maple/sqli"),
+        "constant string `in` folding must prune dead tainted else branch"
+    );
+
+    // TN: Single-byte ASCII denylist guard suppresses single-quoted XPath
+    let py_xpath_safe = r#"
+def search(request, doc):
+    bar = request.args["u"]
+    if "'" in bar:
+        return None
+    return xpath.evaluate("//user[@name='" + bar + "']", doc)
+"#;
+    assert!(
+        !has_rule(
+            &scan_one("xp_safe.py", "python", py_xpath_safe),
+            "maple/xpathi"
+        ),
+        "single-byte `'` denylist must prove single-quoted XPath invariant"
+    );
+
+    let java_xpath_idx_safe = r#"
+class XPathSafe {
+    void find(HttpServletRequest req, XPath xpath, Document doc) {
+        String bar = req.getParameter("u");
+        if (bar.indexOf('\'') != -1) {
+            return;
+        }
+        xpath.evaluate("//user[@name='" + bar + "']", doc);
+    }
+}
+"#;
+    assert!(
+        !has_rule(
+            &scan_one("XPathSafe.java", "java", java_xpath_idx_safe),
+            "maple/xpathi"
+        ),
+        "`indexOf('\\'') != -1` guard must prove single-quoted XPath invariant"
+    );
+
+    // TP (Adversarial Bypass): Unquoted XPath with `'` stripped MUST STILL FIRE!
+    let py_xpath_unquoted = r#"
+def search_unquoted(request, doc):
+    bar = request.args["u"]
+    if "'" in bar:
+        return None
+    return xpath.evaluate("//user[@id=" + bar + "]", doc)
+"#;
+    assert!(
+        has_rule(
+            &scan_one("xp_unq.py", "python", py_xpath_unquoted),
+            "maple/xpathi"
+        ),
+        "unquoted XPath slot with `'` stripped MUST still fire XPathi!"
+    );
+
+    // TP (Adversarial Bypass): Double-quoted XPath with `'` stripped MUST STILL FIRE!
+    let py_xpath_dq = r#"
+def search_dq(request, doc):
+    bar = request.args["u"]
+    if "'" in bar:
+        return None
+    return xpath.evaluate('//user[@name="' + bar + '"]', doc)
+"#;
+    assert!(
+        has_rule(&scan_one("xp_dq.py", "python", py_xpath_dq), "maple/xpathi"),
+        "double-quoted XPath slot with `'` stripped MUST still fire XPathi!"
+    );
+
+    // TP (Adversarial Bypass — Law 7): Multi-byte `"../"` denylist MUST NOT clear Path Traversal!
+    let py_path_multibyte = r#"
+def read_file(request):
+    bar = request.args["f"]
+    if "../" in bar:
+        return None
+    return open("/var/uploads/" + bar)
+"#;
+    assert!(
+        has_rule(
+            &scan_one("path_mb.py", "python", py_path_multibyte),
+            "maple/path-traversal"
+        ),
+        "multi-byte `../` denylist guard MUST NOT clear Path Traversal (Law 7)!"
+    );
+}
+
+#[test]
+fn theorem7_break_exit_cfg_joins_in_loops_and_switches() {
+    // TP: Java cookie loop with `break` inside `if` must preserve `param` taint across loop exit!
+    let java_cookie_loop = r#"
+class CookieLoop {
+    void doGet(HttpServletRequest req, Statement stmt) {
+        Cookie[] cookies = req.getCookies();
+        String param = "default";
+        for (Cookie c : cookies) {
+            if ("user".equals(c.getName())) {
+                param = c.getValue();
+                break;
+            }
+        }
+        stmt.executeQuery("SELECT * FROM users WHERE name = '" + param + "'");
+    }
+}
+"#;
+    assert!(
+        has_rule(
+            &scan_one("CookieLoop.java", "java", java_cookie_loop),
+            "maple/sqli"
+        ),
+        "break-exit in Java cookie loop must preserve taint to post-loop SQLi sink"
+    );
+
+    // TP: Dynamic switch where every arm ends with `break;` must keep post-switch code reachable!
+    let java_dyn_switch = r#"
+class DynSwitch {
+    void doGet(HttpServletRequest req, Statement stmt) {
+        String kind = req.getParameter("k");
+        String param = req.getParameter("v");
+        String bar = "safe";
+        switch (kind) {
+            case "a":
+                bar = param;
+                break;
+            default:
+                bar = "safe";
+                break;
+        }
+        stmt.executeQuery("SELECT * FROM users WHERE name = '" + bar + "'");
+    }
+}
+"#;
+    assert!(
+        has_rule(
+            &scan_one("DynSwitch.java", "java", java_dyn_switch),
+            "maple/sqli"
+        ),
+        "dynamic switch with break in all arms must wire break exits to join block"
+    );
+}
+
+#[test]
+fn theorem8_xml_typestate_hardening_propagation_and_python_sax_make_parser() {
+    // TN: Java DocumentBuilderFactory hardened before newDocumentBuilder() -> 0 FP!
+    let java_xxe_safe = r#"
+class XmlHardened {
+    void parseSafe(InputStream in) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        DocumentBuilder db = dbf.newDocumentBuilder();
+        db.parse(in);
+    }
+}
+"#;
+    assert!(
+        !has_rule(
+            &scan_one("XmlHardened.java", "java", java_xxe_safe),
+            "maple/xxe"
+        ),
+        "hardened DocumentBuilderFactory must propagate TS_XML_HARDENED to DocumentBuilder"
+    );
+
+    // TP (Adversarial Bypass): Conditional hardening MUST STILL FIRE XXE!
+    let java_xxe_cond = r#"
+class XmlCondBypass {
+    void parseCond(InputStream in, boolean harden) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        if (harden) {
+            dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        }
+        DocumentBuilder db = dbf.newDocumentBuilder();
+        db.parse(in);
+    }
+}
+"#;
+    assert!(
+        has_rule(
+            &scan_one("XmlCondBypass.java", "java", java_xxe_cond),
+            "maple/xxe"
+        ),
+        "conditional XXE hardening MUST still fire XXE via dual-lattice AND-join!"
+    );
+
+    // TN: Python xml.sax.make_parser() is default-safe in Python 3.7.1+
+    let py_sax_safe = r#"
+import xml.sax
+import xml.dom.minidom
+
+def parse_safe(request):
+    data = request.args["xml"]
+    parser = xml.sax.make_parser()
+    return xml.dom.minidom.parseString(data, parser)
+"#;
+    assert!(
+        !has_rule(&scan_one("sax_safe.py", "python", py_sax_safe), "maple/xxe"),
+        "default Python xml.sax.make_parser() passed to minidom.parseString must be safe"
+    );
+
+    // TP (Adversarial Bypass): Python make_parser() + feature_external_ges=True MUST FIRE!
+    let py_sax_vuln = r#"
+import xml.sax
+import xml.dom.minidom
+
+def parse_vuln(request):
+    data = request.args["xml"]
+    parser = xml.sax.make_parser()
+    parser.setFeature(xml.sax.handler.feature_external_ges, True)
+    return xml.dom.minidom.parseString(data, parser)
+"#;
+    assert!(
+        has_rule(&scan_one("sax_vuln.py", "python", py_sax_vuln), "maple/xxe"),
+        "xml.sax.make_parser() with feature_external_ges=True MUST fire XXE!"
+    );
+}
+
+#[test]
+fn theorem9_pathlib_div_file_exists_runtime_exec_envp_and_index_sinks() {
+    // TP: Python `pathlib.Path("/var/uploads") / fname` + `.exists()` fires Path Traversal (not div-by-zero!)
+    let py_pathlib_vuln = r#"
+import pathlib
+
+def check_file(request):
+    fname = request.args["f"]
+    p = pathlib.Path("/var/uploads") / fname
+    return p.exists()
+"#;
+    let r_pl = scan_one("pl_vuln.py", "python", py_pathlib_vuln);
+    assert!(
+        has_rule(&r_pl, "maple/path-traversal"),
+        "pathlib.Path / tainted + .exists() MUST fire Path Traversal: {:?}",
+        r_pl.findings
+    );
+    assert!(
+        !has_rule(&r_pl, "maple/div-by-zero"),
+        "pathlib.Path `/` must NOT be lowered as integer division: {:?}",
+        r_pl.findings
+    );
+
+    // TN: Python `pathlib.Path("/var/uploads") / "readme.txt"` is constant clean
+    let py_pathlib_safe = r#"
+import pathlib
+
+def check_safe():
+    p = pathlib.Path("/var/uploads") / "readme.txt"
+    return p.exists()
+"#;
+    assert!(
+        !has_rule(
+            &scan_one("pl_safe.py", "python", py_pathlib_safe),
+            "maple/path-traversal"
+        ),
+        "constant pathlib.Path join must be safe"
+    );
+
+    // TP: Java `new File("/var/uploads/" + param).exists()` existence oracle MUST fire!
+    let java_exists = r#"
+class FileOracle {
+    boolean check(HttpServletRequest req) {
+        String name = req.getParameter("f");
+        File f = new File("/var/uploads/" + name);
+        return f.exists();
+    }
+}
+"#;
+    assert!(
+        has_rule(
+            &scan_one("FileOracle.java", "java", java_exists),
+            "maple/path-traversal"
+        ),
+        "File.exists() on tainted path MUST fire Path Traversal (Law 9)"
+    );
+
+    // TP: Java `Runtime.getRuntime().exec(safeCmd, taintedEnvp)` MUST fire CMDi on envp!
+    let java_rt_envp = r#"
+class RtEnvp {
+    void run(HttpServletRequest req) throws Exception {
+        String bar = req.getParameter("env");
+        Runtime r = Runtime.getRuntime();
+        r.exec(new String[]{"echo", "hello"}, new String[]{bar});
+    }
+}
+"#;
+    assert!(
+        has_rule(&scan_one("RtEnvp.java", "java", java_rt_envp), "maple/cmdi"),
+        "Runtime.exec with tainted envp (arg 1) MUST fire CMDi"
+    );
+
+    // TP: Python `flask.session[bar] = '12345'` index-key trust boundary MUST fire!
+    let py_sess_key = r#"
+def store_key(request):
+    bar = request.args["k"]
+    flask.session[bar] = "12345"
+"#;
+    assert!(
+        has_rule(
+            &scan_one("sess_key.py", "python", py_sess_key),
+            "maple/trust-boundary"
+        ),
+        "tainted key in flask.session[bar] = const MUST fire Trust Boundary"
+    );
+}
+
+#[test]
+fn theorem10_ts_crossfile_async_await_template_sqli() {
+    let controller = r#"
+import express, { Request, Response } from "express";
+import { fetchOrderByCode } from "./service";
+
+const app = express();
+
+export async function handleOrder(req: Request, res: Response) {
+  const code = String(req.query.code || "");
+  const rows = await fetchOrderByCode(code);
+  res.json(rows);
+}
+
+app.get("/orders", handleOrder);
+export default app;
+"#;
+    let service = r#"
+import { executeRaw } from "./repo";
+
+export async function fetchOrderByCode(code: string) {
+  const cleaned = code.trim();
+  return executeRaw(cleaned);
+}
+"#;
+    let repo_vuln = r#"
+import { Pool } from "pg";
+
+const pool = new Pool();
+
+export async function executeRaw(filterCode: string) {
+  const sql = `SELECT * FROM orders WHERE order_code = '${filterCode}'`;
+  return pool.query(sql);
+}
+"#;
+    let rep_vuln = scan_many(
+        &[
+            ("app/controller.ts", "typescript", controller),
+            ("app/service.ts", "typescript", service),
+            ("app/repo.ts", "typescript", repo_vuln),
+        ],
+        ScanConfig::default(),
+    );
+    assert!(
+        has_rule(&rep_vuln, "maple/sqli"),
+        "3-file TypeScript async/await template-string SQLi MUST fire: {:?}",
+        rep_vuln.findings
+    );
+    assert!(rep_vuln.stats.cross_file_edges >= 2);
+
+    // TN: Same 3-file TypeScript topology with parameterized query -> 0 FP!
+    let repo_safe = r#"
+import { Pool } from "pg";
+
+const pool = new Pool();
+
+export async function executeRaw(filterCode: string) {
+  return pool.query("SELECT * FROM orders WHERE order_code = $1", [filterCode]);
+}
+"#;
+    let rep_safe = scan_many(
+        &[
+            ("safe/controller.ts", "typescript", controller),
+            ("safe/service.ts", "typescript", service),
+            ("safe/repo.ts", "typescript", repo_safe),
+        ],
+        ScanConfig::default(),
+    );
+    assert!(
+        !has_rule(&rep_safe, "maple/sqli"),
+        "parameterized 3-file TS repo MUST NOT fire SQLi: {:?}",
+        rep_safe.findings
+    );
+}
+
+#[test]
+fn theorem11_key_sensitive_containers_and_eq_allowlist_chains() {
+    // Python dict literal & index assignment key sensitivity: keyA clean, keyB tainted!
+    let py_map_safe = r#"
+def ok(request):
+    raw = request.args["x"]
+    m = {"keyA": "safe", "keyB": raw}
+    bar = m["keyA"]
+    cursor.execute("SELECT * FROM t WHERE k = '" + bar + "'")
+"#;
+    assert!(
+        !has_rule(&scan_one("m_safe.py", "python", py_map_safe), "maple/sqli"),
+        "reading clean keyA from dict literal containing tainted keyB must be safe"
+    );
+
+    let py_map_vuln = r#"
+def bad(request):
+    raw = request.args["x"]
+    m = {"keyA": "safe", "keyB": raw}
+    bar = m["keyB"]
+    cursor.execute("SELECT * FROM t WHERE k = '" + bar + "'")
+"#;
+    assert!(
+        has_rule(&scan_one("m_vuln.py", "python", py_map_vuln), "maple/sqli"),
+        "reading tainted keyB from dict literal MUST fire SQLi"
+    );
+
+    // Java HashMap put/get key sensitivity
+    let java_map_safe = r#"
+class MapSafe {
+    void doGet(HttpServletRequest req, Statement stmt) {
+        String raw = req.getParameter("x");
+        HashMap<String, Object> m = new HashMap<>();
+        m.put("keyA", "safe");
+        m.put("keyB", raw);
+        String bar = (String) m.get("keyA");
+        stmt.executeQuery("SELECT * FROM t WHERE k = '" + bar + "'");
+    }
+}
+"#;
+    assert!(
+        !has_rule(
+            &scan_one("MapSafe.java", "java", java_map_safe),
+            "maple/sqli"
+        ),
+        "HashMap.get(\"keyA\") must stay clean when keyB is tainted"
+    );
+
+    let java_map_vuln = r#"
+class MapVuln {
+    void doGet(HttpServletRequest req, Statement stmt) {
+        String raw = req.getParameter("x");
+        HashMap<String, Object> m = new HashMap<>();
+        m.put("keyA", "safe");
+        m.put("keyB", raw);
+        String bar = (String) m.get("keyB");
+        stmt.executeQuery("SELECT * FROM t WHERE k = '" + bar + "'");
+    }
+}
+"#;
+    assert!(
+        has_rule(
+            &scan_one("MapVuln.java", "java", java_map_vuln),
+            "maple/sqli"
+        ),
+        "HashMap.get(\"keyB\") MUST fire SQLi"
+    );
+
+    // Equality-chain allowlist guards: `.equals` chain, Yoda `.equals` chain, and De Morgan early return
+    let java_eq_safe = r#"
+class EqChainSafe {
+    void doGet(HttpServletRequest req, Statement stmt) {
+        String x = req.getParameter("col");
+        if ("name".equals(x) || "email".equals(x)) {
+            stmt.executeQuery("SELECT * FROM users ORDER BY " + x);
+        }
+        String y = req.getParameter("dir");
+        if (!y.equals("asc") && !y.equals("desc")) {
+            return;
+        }
+        stmt.executeQuery("SELECT * FROM users ORDER BY id " + y);
+    }
+}
+"#;
+    assert!(
+        !has_rule(
+            &scan_one("EqChainSafe.java", "java", java_eq_safe),
+            "maple/sqli"
+        ),
+        "`.equals` allowlist chain & De Morgan early return must prove safety"
+    );
+
+    // TP (Adversarial Bypass): Disjunction with unrelated condition (`x.equals("asc") || isAdmin`) MUST STILL FIRE!
+    let java_eq_bypass = r#"
+class EqChainBypass {
+    void doGet(HttpServletRequest req, Statement stmt, boolean isAdmin) {
+        String x = req.getParameter("dir");
+        if (x.equals("asc") || isAdmin) {
+            stmt.executeQuery("SELECT * FROM users ORDER BY id " + x);
+        }
+    }
+}
+"#;
+    assert!(
+        has_rule(
+            &scan_one("EqChainBypass.java", "java", java_eq_bypass),
+            "maple/sqli"
+        ),
+        "`x.equals(\"asc\") || isAdmin` bypass MUST still fire SQLi!"
+    );
+
+    // Same-file class resolution precedence over sibling-file class-name collision:
+    // Both files define `Helper.transform`, one returns constant safe, one returns param!
+    let sibling_safe = r#"
+class FileA {
+    void doGet(HttpServletRequest req, Statement stmt) {
+        String p = req.getParameter("q");
+        String bar = new Helper().transform(p);
+        stmt.executeQuery("SELECT * FROM t WHERE k = '" + bar + "'");
+    }
+}
+class Helper {
+    String transform(String x) {
+        return (7 * 18) + 106 > 200 ? "safe" : x;
+    }
+}
+"#;
+    let sibling_vuln = r#"
+class FileB {
+    void doGet(HttpServletRequest req, Statement stmt) {
+        String p = req.getParameter("q");
+        String bar = new Helper().transform(p);
+        stmt.executeQuery("SELECT * FROM t WHERE k = '" + bar + "'");
+    }
+}
+class Helper {
+    String transform(String x) {
+        return x;
+    }
+}
+"#;
+    let rep_sib = scan_many(
+        &[
+            ("pkg/FileA.java", "java", sibling_safe),
+            ("pkg/FileB.java", "java", sibling_vuln),
+        ],
+        ScanConfig::default(),
+    );
+    assert!(
+        !rep_sib
+            .findings
+            .iter()
+            .any(|f| f.location.path.ends_with("FileA.java")),
+        "same-file safe Helper.transform must resolve cleanly despite sibling Helper collision: {:?}",
+        rep_sib.findings
+    );
+    assert!(
+        rep_sib
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli" && f.location.path.ends_with("FileB.java")),
+        "same-file vulnerable Helper.transform MUST still fire SQLi: {:?}",
+        rep_sib.findings
+    );
+}

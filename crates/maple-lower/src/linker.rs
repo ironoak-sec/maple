@@ -326,9 +326,15 @@ impl SymbolIndex {
         }
 
         // 4. Static receiver type match (`PendingCallSite::receiver_type`) or explicit `Class.method`
-        //    (prefer same-directory / same-package class before workspace-wide unique lookup!)
+        //    (prefer same-file class > same-directory/package class > workspace-wide unique class!)
         if let Some(rty) = &call.receiver_type {
             let ty_leaf = type_leaf_lower(rty);
+            if let Some(&gid) =
+                self.by_file_class_method
+                    .get(&(caller.file_id, ty_leaf.clone(), leaf_low.clone()))
+            {
+                return Some(gid);
+            }
             if let Some(cands) = self.by_dir_class_method.get(&(
                 caller_dir.to_string(),
                 ty_leaf.clone(),
@@ -347,6 +353,13 @@ impl SymbolIndex {
             && !is_self_recv
         {
             let qual_leaf = qual.rsplit(['.', ':']).next().unwrap_or(qual).to_string();
+            if let Some(&gid) = self.by_file_class_method.get(&(
+                caller.file_id,
+                qual_leaf.clone(),
+                leaf_low.clone(),
+            )) {
+                return Some(gid);
+            }
             if let Some(cands) = self.by_dir_class_method.get(&(
                 caller_dir.to_string(),
                 qual_leaf.clone(),

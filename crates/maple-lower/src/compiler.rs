@@ -29,12 +29,12 @@ use maple_abi::{
 use maple_verify::{SinkVerdict, verify_template_xss};
 
 use crate::catalog::{
-    CharsetEffect, SinkRule, TypestateAction, is_entrypoint_fn, is_hardcoded_secret_assignment,
-    is_non_exec_for_zero_catalog, is_prepared_param_setter, is_pure_predicate_or_numeric,
-    is_request_param, is_reversible_decoder, is_shell_binary, is_string_view_passthrough,
-    is_tls_disable_kv, is_typed_scalar_safe, lookup_direct_call, lookup_field_sink,
-    lookup_index_sink, lookup_sanitizer, lookup_sink, lookup_source_call, lookup_source_expr,
-    lookup_template_rule, lookup_typestate,
+    CharsetEffect, SinkRule, TS_XML_HARDENED, TypestateAction, is_entrypoint_fn,
+    is_hardcoded_secret_assignment, is_non_exec_for_zero_catalog, is_prepared_param_setter,
+    is_pure_predicate_or_numeric, is_request_param, is_reversible_decoder, is_shell_binary,
+    is_string_view_passthrough, is_tls_disable_kv, is_typed_scalar_safe, lookup_direct_call,
+    lookup_field_sink, lookup_index_sink, lookup_sanitizer, lookup_sink, lookup_source_call,
+    lookup_source_expr, lookup_template_rule, lookup_typestate,
 };
 use crate::charset::{
     charset_for_literal_allowlist, charset_for_php_html_escape, charset_for_regex_strip_for_lang,
@@ -647,6 +647,13 @@ impl BlockBuf {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwitchArmConstMatch {
+    Matched,
+    NotMatched,
+    Unknown,
+}
+
 #[derive(Clone, Debug)]
 enum GuardAction {
     Charset {
@@ -704,7 +711,9 @@ struct FnCompiler<'a> {
     alloc_vars: Vec<(u16, (u32, u32))>,
     escaped_allocs: HashSet<u16>,
     state: FlowState,
-    loop_stack: Vec<(u32, u32)>,
+    loop_stack: Vec<u32>,
+    /// Stack of active loop/switch `break` exit collectors (`(block_id, flow_state)`).
+    break_exits: Vec<Vec<(u32, FlowState)>>,
     nested_fns: Vec<LoweredFunction>,
     closure_counter: u32,
     module_consts: &'a HashMap<String, HirLiteral>,
@@ -768,6 +777,7 @@ impl<'a> FnCompiler<'a> {
             escaped_allocs: HashSet::new(),
             state: FlowState::default(),
             loop_stack: Vec::new(),
+            break_exits: Vec::new(),
             nested_fns: Vec::new(),
             closure_counter: 0,
             module_consts,
@@ -1152,14 +1162,16 @@ impl<'a> FnCompiler<'a> {
                 self.blocks[self.cur_block as usize].terminated = true;
             }
             HirStmt::Break { .. } => {
-                if let Some(&(_, exit_blk)) = self.loop_stack.last() {
-                    self.set_jump(exit_blk);
-                } else {
-                    self.blocks[self.cur_block as usize].terminated = true;
+                if !self.is_cur_terminated() {
+                    let cur = self.cur_block;
+                    if let Some(frame) = self.break_exits.last_mut() {
+                        frame.push((cur, self.state.clone()));
+                    }
+                    self.blocks[cur as usize].terminated = true;
                 }
             }
             HirStmt::Continue { .. } => {
-                if let Some(&(header_blk, _)) = self.loop_stack.last() {
+                if let Some(&header_blk) = self.loop_stack.last() {
                     self.set_jump(header_blk);
                 } else {
                     self.blocks[self.cur_block as usize].terminated = true;
@@ -1434,6 +1446,7 @@ impl<'a> FnCompiler<'a> {
             base_expr_low.as_deref(),
             base_type_low.as_deref(),
         ) {
+            self.emit_sink_with_meta(irule.rule_id, irule.hazard_mask, None, idx_v, sp);
             self.emit_sink_with_meta(irule.rule_id, irule.hazard_mask, None, val_v, sp);
         }
         if matches!(self.language, "c" | "cpp") {
@@ -1450,18 +1463,19 @@ impl<'a> FnCompiler<'a> {
                 );
             }
         }
+        let key_obj = self.state.resolve_alias(base_v);
         if let Some(ks) = self.state.const_strs.get(&idx_v).cloned() {
             self.emit_op(
                 OP_STORE_KEY,
                 1,
-                base_v,
+                key_obj,
                 0,
                 val_v,
                 fnv1a_56(ks.as_bytes()),
                 sp,
             );
         } else {
-            self.emit_op(OP_STORE_KEY, 0, base_v, idx_v, val_v, 0, sp);
+            self.emit_op(OP_STORE_KEY, 0, key_obj, idx_v, val_v, 0, sp);
         }
     }
 
@@ -1474,6 +1488,17 @@ impl<'a> FnCompiler<'a> {
     ) {
         let sp = (span.start, span.end);
         let cond_v = self.lower_expr(cond);
+        // Theorem 6: Dead-branch elimination when condition folds to a known constant.
+        let const_branch = self
+            .state
+            .const_bools
+            .get(&cond_v)
+            .copied()
+            .or_else(|| self.state.const_ints.get(&cond_v).map(|&i| i != 0));
+        if let Some(take_then) = const_branch {
+            self.compile_body(if take_then { then_body } else { else_body });
+            return;
+        }
         let then_guards = self.extract_guards(cond, false);
         let else_guards = self.extract_guards(cond, true);
 
@@ -1520,20 +1545,89 @@ impl<'a> FnCompiler<'a> {
     ) {
         let sp = (span.start, span.end);
         let scrut_v = self.lower_expr(scrutinee);
+
+        // Theorem 6: Constant-scrutinee dead-branch elimination (following `falls_through`
+        // until `break`/`return`/`throw` in fallthrough languages).
+        let scrut_str = self.state.const_strs.get(&scrut_v).cloned();
+        let scrut_int = self.state.const_ints.get(&scrut_v).copied();
+        if scrut_str.is_some() || scrut_int.is_some() {
+            let mut matched_idx: Option<usize> = None;
+            let mut saw_unknown = false;
+            for (i, arm) in arms.iter().enumerate() {
+                match self.match_switch_arm_const(arm, scrut_str.as_deref(), scrut_int) {
+                    SwitchArmConstMatch::Matched => {
+                        matched_idx = Some(i);
+                        break;
+                    }
+                    SwitchArmConstMatch::NotMatched => {}
+                    SwitchArmConstMatch::Unknown => {
+                        saw_unknown = true;
+                        break;
+                    }
+                }
+            }
+            if !saw_unknown {
+                self.break_exits.push(Vec::new());
+                if let Some(start_idx) = matched_idx {
+                    let mut fell_past_end = false;
+                    for arm in &arms[start_idx..] {
+                        self.compile_body(&arm.body);
+                        if self.is_cur_terminated() || !arm.falls_through {
+                            fell_past_end = false;
+                            break;
+                        }
+                        fell_past_end = true;
+                    }
+                    if fell_past_end && !self.is_cur_terminated() {
+                        self.compile_body(default);
+                    }
+                } else {
+                    self.compile_body(default);
+                }
+                let breaks = self.break_exits.pop().unwrap_or_default();
+                if !breaks.is_empty() {
+                    let join_blk = self.new_block();
+                    let mut reachable = Vec::new();
+                    if !self.is_cur_terminated() {
+                        self.set_jump(join_blk);
+                        reachable.push(self.state.clone());
+                    }
+                    for (brk_blk, brk_state) in breaks {
+                        self.blocks[brk_blk as usize].succ_true = join_blk;
+                        self.blocks[brk_blk as usize].succ_false = MAPLE_NO_BLOCK;
+                        reachable.push(brk_state);
+                    }
+                    self.switch_to(join_blk);
+                    if let Some(first) = reachable.first() {
+                        self.state = reachable[1..]
+                            .iter()
+                            .fold(first.clone(), |acc, s| merge_snapshots(&acc, s));
+                    } else {
+                        self.blocks[join_blk as usize].terminated = true;
+                    }
+                }
+                return;
+            }
+        }
+
         let entry_state = self.state.clone();
         let join_blk = self.new_block();
+        let arm_body_blks: Vec<u32> = (0..arms.len()).map(|_| self.new_block()).collect();
+        let default_blk = self.new_block();
         let mut reachable = Vec::new();
         let mut prev_dispatch = self.cur_block;
+        let mut fallthrough_state: Option<FlowState> = None;
 
-        for arm in arms {
-            let arm_blk = self.new_block();
+        self.break_exits.push(Vec::new());
+        for (i, arm) in arms.iter().enumerate() {
+            let arm_guard_blk = self.new_block();
             let next_dispatch = self.new_block();
             self.switch_to(prev_dispatch);
             let cmp_v = self.alloc_clean(CONST_TOP_VAL, sp);
-            self.set_branch(cmp_v, arm_blk, next_dispatch, sp);
+            self.set_branch(cmp_v, arm_guard_blk, next_dispatch, sp);
 
             self.state = entry_state.clone();
-            self.switch_to(arm_blk);
+            self.switch_to(arm_guard_blk);
             let mut pat_lits = Vec::new();
             let mut all_const_pats = !arm.patterns.is_empty();
             for p in &arm.patterns {
@@ -1572,20 +1666,52 @@ impl<'a> FnCompiler<'a> {
                     sp,
                 );
             }
+            let guarded_state = self.state.clone();
+            self.set_jump(arm_body_blks[i]);
+
+            self.switch_to(arm_body_blks[i]);
+            self.state = match fallthrough_state.take() {
+                Some(ft) => merge_snapshots(&guarded_state, &ft),
+                None => guarded_state,
+            };
             self.compile_body(&arm.body);
             if !self.is_cur_terminated() {
-                self.set_jump(join_blk);
-                reachable.push(self.state.clone());
+                if arm.falls_through {
+                    let next_body = if i + 1 < arms.len() {
+                        arm_body_blks[i + 1]
+                    } else {
+                        default_blk
+                    };
+                    self.set_jump(next_body);
+                    fallthrough_state = Some(self.state.clone());
+                } else {
+                    self.set_jump(join_blk);
+                    reachable.push(self.state.clone());
+                }
             }
             prev_dispatch = next_dispatch;
         }
 
-        self.state = entry_state;
         self.switch_to(prev_dispatch);
+        self.set_jump(default_blk);
+
+        self.switch_to(default_blk);
+        self.state = match fallthrough_state.take() {
+            Some(ft) => merge_snapshots(&entry_state, &ft),
+            None => entry_state,
+        };
         self.compile_body(default);
         if !self.is_cur_terminated() {
             self.set_jump(join_blk);
             reachable.push(self.state.clone());
+        }
+
+        // Theorem 7: Wire all `break` exits from switch arms into `join_blk` and merge states.
+        let breaks = self.break_exits.pop().unwrap_or_default();
+        for (brk_blk, brk_state) in breaks {
+            self.blocks[brk_blk as usize].succ_true = join_blk;
+            self.blocks[brk_blk as usize].succ_false = MAPLE_NO_BLOCK;
+            reachable.push(brk_state);
         }
 
         self.switch_to(join_blk);
@@ -1596,6 +1722,63 @@ impl<'a> FnCompiler<'a> {
         } else {
             self.blocks[join_blk as usize].terminated = true;
         }
+    }
+
+    fn match_switch_arm_const(
+        &self,
+        arm: &ironoak_hir::HirSwitchArm,
+        scrut_str: Option<&str>,
+        scrut_int: Option<i64>,
+    ) -> SwitchArmConstMatch {
+        if arm.patterns.is_empty() {
+            return SwitchArmConstMatch::Unknown;
+        }
+        let mut saw_unknown = false;
+        for p in &arm.patterns {
+            if let HirExpr::List { elements, .. } = p {
+                for el in elements {
+                    match self.match_switch_pat_const(el, scrut_str, scrut_int) {
+                        SwitchArmConstMatch::Matched => return SwitchArmConstMatch::Matched,
+                        SwitchArmConstMatch::NotMatched => {}
+                        SwitchArmConstMatch::Unknown => saw_unknown = true,
+                    }
+                }
+            } else {
+                match self.match_switch_pat_const(p, scrut_str, scrut_int) {
+                    SwitchArmConstMatch::Matched => return SwitchArmConstMatch::Matched,
+                    SwitchArmConstMatch::NotMatched => {}
+                    SwitchArmConstMatch::Unknown => saw_unknown = true,
+                }
+            }
+        }
+        if saw_unknown {
+            SwitchArmConstMatch::Unknown
+        } else {
+            SwitchArmConstMatch::NotMatched
+        }
+    }
+
+    fn match_switch_pat_const(
+        &self,
+        pat: &HirExpr,
+        scrut_str: Option<&str>,
+        scrut_int: Option<i64>,
+    ) -> SwitchArmConstMatch {
+        if let Some(ps) = self.const_str_of_expr(pat) {
+            return if scrut_str == Some(ps.as_str()) {
+                SwitchArmConstMatch::Matched
+            } else {
+                SwitchArmConstMatch::NotMatched
+            };
+        }
+        if let Some(pi) = self.const_int_of_expr(pat) {
+            return if scrut_int == Some(pi) {
+                SwitchArmConstMatch::Matched
+            } else {
+                SwitchArmConstMatch::NotMatched
+            };
+        }
+        SwitchArmConstMatch::Unknown
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1638,7 +1821,8 @@ impl<'a> FnCompiler<'a> {
         if let (Some(target), Some(src)) = (iter_var, iter_src) {
             self.bind_target(target, src, sp);
         }
-        self.loop_stack.push((header_blk, exit_blk));
+        self.loop_stack.push(header_blk);
+        self.break_exits.push(Vec::new());
         self.compile_body(body);
         if let Some(upd) = update
             && !self.is_cur_terminated()
@@ -1646,13 +1830,29 @@ impl<'a> FnCompiler<'a> {
             self.lower_stmt(upd);
         }
         self.loop_stack.pop();
+        let breaks = self.break_exits.pop().unwrap_or_default();
+        let body_ok = !self.is_cur_terminated();
         let body_state = self.state.clone();
-        if !self.is_cur_terminated() {
+        if body_ok {
             self.set_jump(header_blk);
         }
 
+        // Theorem 7: Wire every recorded `break` block into `exit_blk` and merge all exit FlowStates.
+        for &(brk_blk, _) in &breaks {
+            self.blocks[brk_blk as usize].succ_true = exit_blk;
+            self.blocks[brk_blk as usize].succ_false = MAPLE_NO_BLOCK;
+        }
+
         self.switch_to(exit_blk);
-        self.state = merge_snapshots(&pre_loop, &body_state);
+        let mut exit_state = if body_ok {
+            merge_snapshots(&pre_loop, &body_state)
+        } else {
+            pre_loop
+        };
+        for (_, brk_state) in breaks {
+            exit_state = merge_snapshots(&exit_state, &brk_state);
+        }
+        self.state = exit_state;
     }
 
     fn lower_try(
@@ -1799,10 +1999,25 @@ impl<'a> FnCompiler<'a> {
                     self.state.copy_meta(ev, dst);
                     return dst;
                 }
+                // Theorem 6: Constant string indexing (e.g. `"ABC"[1]` -> `"B"`, UTF-8 safe).
+                if let Some(cs) = self.state.const_strs.get(&base_v)
+                    && cs.len() <= 256
+                    && let Some(&idx_i) = self.state.const_ints.get(&idx_v)
+                    && let Some(ch) = eval_str_char_at(cs, idx_i, self.language == "python")
+                {
+                    let out = ch.to_string();
+                    self.emit_kill(dst, pack_const_str(fnv1a_56(out.as_bytes())), sp);
+                    self.state.const_strs.insert(dst, out.clone());
+                    self.state
+                        .var_templates
+                        .insert(dst, TemplateVal::from_literal(out));
+                    return dst;
+                }
+                let key_obj = self.state.resolve_alias(base_v);
                 if let Some(ks) = self.state.const_strs.get(&idx_v).cloned() {
-                    self.emit_op(OP_LOAD_KEY, 1, dst, base_v, 0, fnv1a_56(ks.as_bytes()), sp);
+                    self.emit_op(OP_LOAD_KEY, 1, dst, key_obj, 0, fnv1a_56(ks.as_bytes()), sp);
                 } else {
-                    self.emit_op(OP_LOAD_KEY, 0, dst, base_v, idx_v, 0, sp);
+                    self.emit_op(OP_LOAD_KEY, 0, dst, key_obj, idx_v, 0, sp);
                 }
                 dst
             }
@@ -1813,7 +2028,13 @@ impl<'a> FnCompiler<'a> {
                 match op {
                     UnaryOp::Not => {
                         if let Some(&b) = self.state.const_bools.get(&v) {
-                            self.state.const_bools.insert(dst, !b);
+                            let res = !b;
+                            self.emit_kill(dst, pack_const_int(i64::from(res)), sp);
+                            self.state.const_bools.insert(dst, res);
+                        } else if let Some(&i) = self.state.const_ints.get(&v) {
+                            let res = i == 0;
+                            self.emit_kill(dst, pack_const_int(i64::from(res)), sp);
+                            self.state.const_bools.insert(dst, res);
                         }
                     }
                     UnaryOp::Neg => {
@@ -1825,9 +2046,9 @@ impl<'a> FnCompiler<'a> {
                     }
                     UnaryOp::BitNot | UnaryOp::Plus => {
                         if let Some(&i) = self.state.const_ints.get(&v) {
-                            self.state
-                                .const_ints
-                                .insert(dst, if *op == UnaryOp::BitNot { !i } else { i });
+                            let res = if *op == UnaryOp::BitNot { !i } else { i };
+                            self.emit_kill(dst, pack_const_int(res), sp);
+                            self.state.const_ints.insert(dst, res);
                         }
                     }
                 }
@@ -1843,6 +2064,16 @@ impl<'a> FnCompiler<'a> {
                 ..
             } => {
                 let cond_v = self.lower_expr(cond);
+                // Theorem 6: Dead-branch elimination on constant ternary conditions.
+                let const_branch = self
+                    .state
+                    .const_bools
+                    .get(&cond_v)
+                    .copied()
+                    .or_else(|| self.state.const_ints.get(&cond_v).map(|&i| i != 0));
+                if let Some(take_then) = const_branch {
+                    return self.lower_expr(if take_then { then_expr } else { else_expr });
+                }
                 let (tg, eg) = (
                     self.extract_guards(cond, false),
                     self.extract_guards(cond, true),
@@ -2013,6 +2244,27 @@ impl<'a> FnCompiler<'a> {
         let rv = self.lower_expr(right);
         let dst = self.alloc_var();
 
+        // Theorem 9: Python `pathlib.Path` `/` operator joins paths (NOT integer division!).
+        if op == BinOp::Div && self.is_path_typed_var(lv) {
+            if let (Some(ls), Some(rs)) = (
+                self.state.const_strs.get(&lv).cloned(),
+                self.state.const_strs.get(&rv).cloned(),
+            ) {
+                let joined = join_const_paths(&ls, &rs);
+                self.emit_kill(dst, pack_const_str(fnv1a_56(joined.as_bytes())), sp);
+                self.state.const_strs.insert(dst, joined.clone());
+                self.state
+                    .var_templates
+                    .insert(dst, TemplateVal::from_literal(joined));
+            } else {
+                let tpl = self.combine_path_templates(lv, rv);
+                self.emit_merge(MERGE_STR_CONCAT, dst, lv, rv, sp);
+                self.state.var_templates.insert(dst, tpl);
+            }
+            self.state.var_types.insert(dst, "Path".to_string());
+            return dst;
+        }
+
         if op == BinOp::Mod && self.state.const_strs.contains_key(&lv) {
             let fmt = self.state.const_strs[&lv].clone();
             let (tpl, used_vars) = build_printf_template(&fmt, &[rv], &self.state.const_strs);
@@ -2069,6 +2321,86 @@ impl<'a> FnCompiler<'a> {
             return dst;
         }
 
+        // Theorem 6: Constant folding for ints, bools, and strings (including `in` / `not in`).
+        if let (Some(&a), Some(&b)) = (
+            self.state.const_ints.get(&lv),
+            self.state.const_ints.get(&rv),
+        ) {
+            let folded_int = match op {
+                BinOp::Add => Some(a.wrapping_add(b)),
+                BinOp::Sub => Some(a.wrapping_sub(b)),
+                BinOp::Mul => Some(a.wrapping_mul(b)),
+                BinOp::Div if b != 0 && !(a == i64::MIN && b == -1) => Some(a / b),
+                BinOp::Mod if b != 0 && !(a == i64::MIN && b == -1) => Some(a % b),
+                BinOp::BitAnd => Some(a & b),
+                BinOp::BitOr => Some(a | b),
+                BinOp::BitXor => Some(a ^ b),
+                BinOp::Shl if (0..64).contains(&b) => Some(a.wrapping_shl(b as u32)),
+                BinOp::Shr if (0..64).contains(&b) => Some(a.wrapping_shr(b as u32)),
+                _ => None,
+            };
+            if let Some(res) = folded_int {
+                self.emit_kill(dst, pack_const_int(res), sp);
+                self.state.const_ints.insert(dst, res);
+                return dst;
+            }
+            let folded_bool = match op {
+                BinOp::Eq | BinOp::Is => Some(a == b),
+                BinOp::Ne | BinOp::IsNot => Some(a != b),
+                BinOp::Lt => Some(a < b),
+                BinOp::Le => Some(a <= b),
+                BinOp::Gt => Some(a > b),
+                BinOp::Ge => Some(a >= b),
+                _ => None,
+            };
+            if let Some(res) = folded_bool {
+                self.emit_kill(dst, pack_const_int(i64::from(res)), sp);
+                self.state.const_bools.insert(dst, res);
+                return dst;
+            }
+        }
+        if let (Some(&a), Some(&b)) = (
+            self.state.const_bools.get(&lv),
+            self.state.const_bools.get(&rv),
+        ) {
+            let folded = match op {
+                BinOp::And => Some(a && b),
+                BinOp::Or => Some(a || b),
+                BinOp::Eq | BinOp::Is => Some(a == b),
+                BinOp::Ne | BinOp::IsNot => Some(a != b),
+                _ => None,
+            };
+            if let Some(res) = folded {
+                self.emit_kill(dst, pack_const_int(i64::from(res)), sp);
+                self.state.const_bools.insert(dst, res);
+                return dst;
+            }
+        }
+        if let Some(ls) = self.state.const_strs.get(&lv) {
+            if let Some(rs) = self.state.const_strs.get(&rv) {
+                let folded = match op {
+                    BinOp::Eq | BinOp::Is => Some(ls == rs),
+                    BinOp::Ne | BinOp::IsNot => Some(ls != rs),
+                    BinOp::In => Some(rs.contains(ls.as_str())),
+                    BinOp::NotIn => Some(!rs.contains(ls.as_str())),
+                    _ => None,
+                };
+                if let Some(res) = folded {
+                    self.emit_kill(dst, pack_const_int(i64::from(res)), sp);
+                    self.state.const_bools.insert(dst, res);
+                    return dst;
+                }
+            } else if let Some(list) = self.state.const_allowlists.get(&rv)
+                && matches!(op, BinOp::In | BinOp::NotIn)
+            {
+                let found = list.iter().any(|item| item == ls);
+                let res = if op == BinOp::In { found } else { !found };
+                self.emit_kill(dst, pack_const_int(i64::from(res)), sp);
+                self.state.const_bools.insert(dst, res);
+                return dst;
+            }
+        }
+
         let abi_op = match op {
             BinOp::Add => Some(BIN_ADD),
             BinOp::Sub => Some(BIN_SUB),
@@ -2088,47 +2420,6 @@ impl<'a> FnCompiler<'a> {
         };
         if let Some(aux) = abi_op {
             self.emit_op(OP_CONST_BINOP, aux, dst, lv, rv, 0, sp);
-            if let (Some(&a), Some(&b)) = (
-                self.state.const_ints.get(&lv),
-                self.state.const_ints.get(&rv),
-            ) {
-                match op {
-                    BinOp::Add => {
-                        self.state.const_ints.insert(dst, a.wrapping_add(b));
-                    }
-                    BinOp::Sub => {
-                        self.state.const_ints.insert(dst, a.wrapping_sub(b));
-                    }
-                    BinOp::Mul => {
-                        self.state.const_ints.insert(dst, a.wrapping_mul(b));
-                    }
-                    BinOp::Div if b != 0 => {
-                        self.state.const_ints.insert(dst, a / b);
-                    }
-                    BinOp::Mod if b != 0 => {
-                        self.state.const_ints.insert(dst, a % b);
-                    }
-                    BinOp::Eq => {
-                        self.state.const_bools.insert(dst, a == b);
-                    }
-                    BinOp::Ne => {
-                        self.state.const_bools.insert(dst, a != b);
-                    }
-                    BinOp::Lt => {
-                        self.state.const_bools.insert(dst, a < b);
-                    }
-                    BinOp::Le => {
-                        self.state.const_bools.insert(dst, a <= b);
-                    }
-                    BinOp::Gt => {
-                        self.state.const_bools.insert(dst, a > b);
-                    }
-                    BinOp::Ge => {
-                        self.state.const_bools.insert(dst, a >= b);
-                    }
-                    _ => {}
-                }
-            }
         } else {
             self.emit_merge(0, dst, lv, rv, sp);
         }
@@ -2455,10 +2746,25 @@ impl<'a> FnCompiler<'a> {
                     self.state.list_elems.remove(&rv);
                 }
             }
+            let key_obj = self.state.resolve_alias(rv);
             if let Some(ks) = self.state.const_strs.get(&kv).cloned() {
-                self.emit_op(OP_STORE_KEY, 1, rv, 0, vv, fnv1a_56(ks.as_bytes()), sp);
+                self.emit_op(OP_STORE_KEY, 1, key_obj, 0, vv, fnv1a_56(ks.as_bytes()), sp);
             } else {
-                self.emit_op(OP_STORE_KEY, 0, rv, kv, vv, 0, sp);
+                self.emit_op(OP_STORE_KEY, 0, key_obj, kv, vv, 0, sp);
+            }
+            // Theorem 11: Return early for ordinary map/container `put`/`set` (never emit whole-map
+            // speculative merges), while letting sink-matched calls (`session.set`, `res.set`, etc.)
+            // continue to declarative sink lowering!
+            if lookup_sink(
+                self.language,
+                &full_callee,
+                &method_leaf,
+                recv_expr_lower.as_deref(),
+                recv_type_lower.as_deref(),
+            )
+            .is_none()
+            {
+                return self.alloc_clean(CONST_TOP_VAL, sp);
             }
         } else if leaf_low == "remove"
             && let Some(rv) = recv_var
@@ -2638,6 +2944,13 @@ impl<'a> FnCompiler<'a> {
             sp,
         ) {
             return fmt_dst;
+        }
+
+        // 6b. Theorem 6: Small-string constant micro-evaluator (`<= 256` bytes, UTF-8 safe).
+        if let Some(const_dst) = self.try_eval_const_string_call(
+            &full_low, &leaf_low, ctor_leaf, recv_var, &arg_vars, is_new, sp,
+        ) {
+            return const_dst;
         }
 
         // 7. Single-byte `.replace` & regex strip (Law 7 & Law 11)
@@ -2852,10 +3165,11 @@ impl<'a> FnCompiler<'a> {
                 self.state.copy_meta(ev, dst);
                 return dst;
             }
+            let key_obj = self.state.resolve_alias(rv);
             if let Some(ks) = self.state.const_strs.get(&arg_vars[0]).cloned() {
-                self.emit_op(OP_LOAD_KEY, 1, dst, rv, 0, fnv1a_56(ks.as_bytes()), sp);
+                self.emit_op(OP_LOAD_KEY, 1, dst, key_obj, 0, fnv1a_56(ks.as_bytes()), sp);
             } else {
-                self.emit_op(OP_LOAD_KEY, 0, dst, rv, arg_vars[0], 0, sp);
+                self.emit_op(OP_LOAD_KEY, 0, dst, key_obj, arg_vars[0], 0, sp);
             }
             if arg_vars.len() == 1 && leaf_low == "get" {
                 self.emit_ts(TS_OP_SET, dst, 0, TS_MAYBE_NULL, sp);
@@ -2881,6 +3195,19 @@ impl<'a> FnCompiler<'a> {
             && let Some(rv) = recv_var
             && let Some(&a0) = arg_vars.first()
         {
+            if let (Some(ls), Some(rs)) = (
+                self.state.const_strs.get(&rv).cloned(),
+                self.state.const_strs.get(&a0).cloned(),
+            ) && ls.len() + rs.len() <= 256
+            {
+                let joined = format!("{ls}{rs}");
+                self.emit_kill(rv, pack_const_str(fnv1a_56(joined.as_bytes())), sp);
+                self.state.const_strs.insert(rv, joined.clone());
+                self.state
+                    .var_templates
+                    .insert(rv, TemplateVal::from_literal(joined));
+                return rv;
+            }
             let combined_tpl = self.combine_templates(rv, a0);
             self.emit_merge(MERGE_STR_CONCAT, rv, rv, a0, sp);
             self.state.const_strs.remove(&rv);
@@ -2949,6 +3276,8 @@ impl<'a> FnCompiler<'a> {
         }
         if is_new && !ctor_leaf.is_empty() {
             self.state.var_types.insert(dst, ctor_leaf.to_string());
+        } else if full_low == "runtime.getruntime" {
+            self.state.var_types.insert(dst, "Runtime".to_string());
         }
         dst
     }
@@ -3071,16 +3400,38 @@ impl<'a> FnCompiler<'a> {
                 return false;
             }
         }
-        if rule.rule_id == 7
-            && matches!(self.language, "php" | "php_only")
-            && args.len() >= 2
-            && php_xml_args_safe_nonet(&args[1..])
-        {
-            return false;
+        if rule.rule_id == 7 {
+            if matches!(self.language, "php" | "php_only")
+                && args.len() >= 2
+                && php_xml_args_safe_nonet(&args[1..])
+            {
+                return false;
+            }
+            // Theorem 8: Suppress XXE when receiver OR any parser argument (e.g. Python
+            // `xml.sax.make_parser()`) carries MUST-safe `TS_XML_HARDENED` without `TS_XML_UNSAFE`.
+            if recv_var.is_some_and(|rv| self.is_xml_hardened(rv))
+                || arg_vars.iter().any(|&av| self.is_xml_hardened(av))
+            {
+                return false;
+            }
         }
         if rule.rule_id == 2 && rule.array_execve_safe {
             let is_shell_builder = self.execve_invokes_shell_binary(full_low, args, arg_vars);
             if self.is_execve_call_safe(full_low, args, arg_vars) {
+                // Theorem 9: Java `Runtime.exec(cmdarray, envp)` — even when `cmdarray` is a
+                // safe constant non-shell binary, attacker-controlled `envp` (arg 1) is a CMDi sink!
+                if leaf_low == "exec"
+                    && matches!(self.language, "java" | "kotlin")
+                    && let Some(&envp_v) = arg_vars.get(1)
+                {
+                    self.emit_sink_with_meta(
+                        rule.rule_id,
+                        rule.hazard_mask,
+                        rule.secondary_lang,
+                        envp_v,
+                        sp,
+                    );
+                }
                 return false;
             }
             // Unsafe execve / shell invocation (e.g. `exec.Command("sh", "-c", cmd)`,
@@ -3276,7 +3627,21 @@ impl<'a> FnCompiler<'a> {
     ) -> Option<u16> {
         match action {
             TypestateAction::SetRet(bits) => {
+                // Theorem 8: If creating a parser/builder/transformer from a factory carrying
+                // MUST-safe `TS_XML_HARDENED` (and not `TS_XML_UNSAFE`), inherit `TS_XML_HARDENED`
+                // and do NOT re-set `TS_XML_UNSAFE` onto the returned builder!
+                if (bits & TS_XML_UNSAFE) != 0
+                    && recv_var.is_some_and(|rv| self.is_xml_hardened(rv))
+                {
+                    let dst = self.alloc_clean(CONST_TOP_VAL, sp);
+                    *self.state.ts_must_safe.entry(dst).or_insert(0) |= TS_XML_HARDENED;
+                    return Some(dst);
+                }
                 let dst = self.alloc_clean(CONST_TOP_VAL, sp);
+                if (bits & TS_XML_HARDENED) != 0 {
+                    *self.state.ts_must_safe.entry(dst).or_insert(0) |= bits;
+                    return Some(dst);
+                }
                 self.emit_ts(TS_OP_SET, dst, 0, bits, sp);
                 if (bits & TS_ALLOCATED) != 0 {
                     self.emit_ts(TS_OP_CLEAR, dst, 0, TS_FREED | TS_PTR_OFFSET, sp);
@@ -3373,35 +3738,72 @@ impl<'a> FnCompiler<'a> {
                 None
             }
             TypestateAction::XmlFeatureToggle => {
-                if let (Some(rv), Some(feat)) =
-                    (recv_var, const_arg_strs.first().and_then(|s| s.as_deref()))
-                {
-                    let fl = feat.to_ascii_lowercase();
-                    let val_bool = arg_vars
-                        .get(1)
-                        .and_then(|v| self.state.const_bools.get(v).copied());
-                    let val_str = const_arg_strs.get(1).and_then(|s| s.as_deref());
-                    let ext_ent = fl.contains("external-general-entities")
-                        || fl.contains("external-parameter-entities")
-                        || fl.contains("support_dtd")
-                        || fl.contains("is_supporting_external_entities");
-                    let hardens = (fl.contains("disallow-doctype-decl") && val_bool == Some(true))
-                        || (ext_ent && val_bool == Some(false))
-                        || ((fl.contains("access_external_dtd")
-                            || fl.contains("access_external_stylesheet")
-                            || fl.contains("access_external_schema"))
-                            && val_str == Some(""));
-                    let re_enables = (fl.contains("disallow-doctype-decl")
-                        && val_bool == Some(false))
-                        || (ext_ent && val_bool == Some(true));
-                    if hardens {
-                        self.emit_ts(TS_OP_CLEAR, rv, 0, TS_XML_UNSAFE, sp);
-                        if let Some(e) = self.state.ts_may_unsafe.get_mut(&rv) {
-                            *e &= !TS_XML_UNSAFE;
+                if let Some(rv) = recv_var {
+                    // Support 1-arg `setExpandEntityReferences(false)` as well as 2-arg
+                    // `setFeature(feat, bool)` / `setProperty(prop, val)` / `setAttribute(attr, val)`
+                    // where arg 0 may be a string literal OR a constant identifier (e.g.
+                    // `XMLConstants.ACCESS_EXTERNAL_DTD`, `xml.sax.handler.feature_external_ges`).
+                    if args.len() == 1 {
+                        if let Some(&b) =
+                            arg_vars.first().and_then(|v| self.state.const_bools.get(v))
+                        {
+                            if !b {
+                                self.emit_ts(TS_OP_CLEAR, rv, 0, TS_XML_UNSAFE, sp);
+                                if let Some(e) = self.state.ts_may_unsafe.get_mut(&rv) {
+                                    *e &= !TS_XML_UNSAFE;
+                                }
+                                *self.state.ts_must_safe.entry(rv).or_insert(0) |= TS_XML_HARDENED;
+                            } else {
+                                self.emit_ts(TS_OP_SET, rv, 0, TS_XML_UNSAFE, sp);
+                                *self.state.ts_may_unsafe.entry(rv).or_insert(0) |= TS_XML_UNSAFE;
+                                if let Some(e) = self.state.ts_must_safe.get_mut(&rv) {
+                                    *e &= !TS_XML_HARDENED;
+                                }
+                            }
                         }
-                    } else if re_enables {
-                        self.emit_ts(TS_OP_SET, rv, 0, TS_XML_UNSAFE, sp);
-                        *self.state.ts_may_unsafe.entry(rv).or_insert(0) |= TS_XML_UNSAFE;
+                        return None;
+                    }
+                    let feat_opt = const_arg_strs
+                        .first()
+                        .and_then(|s| s.as_deref())
+                        .map(str::to_string)
+                        .or_else(|| args.first().and_then(|a| expr_dotted_path(&a.value)));
+                    if let Some(feat) = feat_opt {
+                        let fl = feat.to_ascii_lowercase().replace('_', "-");
+                        let val_bool = arg_vars
+                            .get(1)
+                            .and_then(|v| self.state.const_bools.get(v).copied());
+                        let val_str = const_arg_strs.get(1).and_then(|s| s.as_deref());
+                        let ext_ent = fl.contains("external-general-entities")
+                            || fl.contains("external-parameter-entities")
+                            || fl.contains("feature-external-ges")
+                            || fl.contains("feature-external-pes")
+                            || fl.contains("support-dtd")
+                            || fl.contains("is-supporting-external-entities")
+                            || fl.contains("load-external-dtd");
+                        let hardens = (fl.contains("disallow-doctype-decl")
+                            && val_bool == Some(true))
+                            || (ext_ent && val_bool == Some(false))
+                            || ((fl.contains("access-external-dtd")
+                                || fl.contains("access-external-stylesheet")
+                                || fl.contains("access-external-schema"))
+                                && val_str == Some(""));
+                        let re_enables = (fl.contains("disallow-doctype-decl")
+                            && val_bool == Some(false))
+                            || (ext_ent && val_bool == Some(true));
+                        if hardens {
+                            self.emit_ts(TS_OP_CLEAR, rv, 0, TS_XML_UNSAFE, sp);
+                            if let Some(e) = self.state.ts_may_unsafe.get_mut(&rv) {
+                                *e &= !TS_XML_UNSAFE;
+                            }
+                            *self.state.ts_must_safe.entry(rv).or_insert(0) |= TS_XML_HARDENED;
+                        } else if re_enables {
+                            self.emit_ts(TS_OP_SET, rv, 0, TS_XML_UNSAFE, sp);
+                            *self.state.ts_may_unsafe.entry(rv).or_insert(0) |= TS_XML_UNSAFE;
+                            if let Some(e) = self.state.ts_must_safe.get_mut(&rv) {
+                                *e &= !TS_XML_HARDENED;
+                            }
+                        }
                     }
                 }
                 None
@@ -3549,21 +3951,33 @@ impl<'a> FnCompiler<'a> {
             return Some(dst);
         }
 
-        // Path joining (`os.path.join`, `filepath.Join`, `Path::new(a).join(b)`, `Paths.get(a, b)`, `new File(a, b)`)
-        let is_static_path_join = matches!(
-            full_low,
-            "os.path.join"
-                | "path.join"
-                | "filepath.join"
-                | "path.combine"
-                | "file.join"
-                | "paths.get"
-                | "path.of"
-                | "path::new"
-        ) || (is_new && leaf_low == "file" && !arg_vars.is_empty());
+        // Path joining & Path constructors (`os.path.join`, `filepath.Join`, `Path::new(a)`,
+        // `PathBuf::from(a)`, `pathlib.Path(a, b)`, `Paths.get(a, b)`, `new File(a, b)`).
+        let is_py_path_ctor = self.language == "python"
+            && matches!(
+                leaf_low,
+                "path"
+                    | "purepath"
+                    | "posixpath"
+                    | "windowspath"
+                    | "pureposixpath"
+                    | "purewindowspath"
+            );
+        let is_path_obj_ctor = is_py_path_ctor
+            || matches!(
+                full_low,
+                "paths.get" | "path.of" | "path::new" | "pathbuf::from"
+            );
+        let is_static_path_join = is_path_obj_ctor
+            || matches!(
+                full_low,
+                "os.path.join" | "path.join" | "filepath.join" | "path.combine" | "file.join"
+            )
+            || (is_new && leaf_low == "file" && !arg_vars.is_empty());
         if is_static_path_join && !arg_vars.is_empty() {
             let dst = self.alloc_var();
             self.emit_copy(dst, arg_vars[0], sp);
+            let mut all_const = self.state.const_strs.get(&arg_vars[0]).cloned();
             let mut tpl = self
                 .state
                 .var_templates
@@ -3572,19 +3986,35 @@ impl<'a> FnCompiler<'a> {
                 .unwrap_or_else(|| TemplateVal::from_var(arg_vars[0]));
             for &av in &arg_vars[1..] {
                 self.emit_merge(MERGE_STR_CONCAT, dst, dst, av, sp);
+                if let (Some(acc), Some(seg_s)) =
+                    (all_const.as_ref(), self.state.const_strs.get(&av))
+                {
+                    all_const = Some(join_const_paths(acc, seg_s));
+                } else {
+                    all_const = None;
+                }
                 let seg = self
                     .state
                     .var_templates
                     .get(&av)
                     .cloned()
                     .unwrap_or_else(|| TemplateVal::from_var(av));
-                tpl = tpl
-                    .concat(&TemplateVal::from_literal("/".to_string()))
-                    .concat(&seg);
+                tpl = if tpl.text.ends_with('/') || tpl.text.ends_with('\\') {
+                    tpl.concat(&seg)
+                } else {
+                    tpl.concat(&TemplateVal::from_literal("/".to_string()))
+                        .concat(&seg)
+                };
+            }
+            if let Some(cs) = all_const {
+                self.emit_kill(dst, pack_const_str(fnv1a_56(cs.as_bytes())), sp);
+                self.state.const_strs.insert(dst, cs);
             }
             self.state.var_templates.insert(dst, tpl);
             if is_new && leaf_low == "file" {
                 self.state.var_types.insert(dst, "File".to_string());
+            } else if is_path_obj_ctor {
+                self.state.var_types.insert(dst, "Path".to_string());
             }
             return Some(dst);
         }
@@ -3772,6 +4202,245 @@ impl<'a> FnCompiler<'a> {
         Some(dst)
     }
 
+    fn is_xml_hardened(&self, var: u16) -> bool {
+        (self.state.ts_must_safe.get(&var).copied().unwrap_or(0) & TS_XML_HARDENED) != 0
+            && (self.state.ts_may_unsafe.get(&var).copied().unwrap_or(0) & TS_XML_UNSAFE) == 0
+    }
+
+    fn is_path_typed_var(&self, var: u16) -> bool {
+        self.state.var_types.get(&var).is_some_and(|t| {
+            let tl = t.to_ascii_lowercase();
+            matches!(
+                tl.as_str(),
+                "path"
+                    | "pathbuf"
+                    | "posixpath"
+                    | "windowspath"
+                    | "purepath"
+                    | "pureposixpath"
+                    | "purewindowspath"
+            ) || tl.ends_with(".path")
+                || tl.ends_with("::path")
+                || tl.ends_with("::pathbuf")
+        })
+    }
+
+    fn combine_path_templates(&self, lv: u16, rv: u16) -> TemplateVal {
+        let lt = self
+            .state
+            .var_templates
+            .get(&lv)
+            .cloned()
+            .unwrap_or_else(|| TemplateVal::from_var(lv));
+        let rt = self
+            .state
+            .var_templates
+            .get(&rv)
+            .cloned()
+            .unwrap_or_else(|| TemplateVal::from_var(rv));
+        if lt.text.ends_with('/') || lt.text.ends_with('\\') {
+            lt.concat(&rt)
+        } else {
+            lt.concat(&TemplateVal::from_literal("/".to_string()))
+                .concat(&rt)
+        }
+    }
+
+    /// Theorem 6: Small-string constant micro-evaluator (`<= 256` bytes, UTF-8 safe).
+    /// Evaluates pure string operations and RFC 4648 base64 encode/decode ONLY when all
+    /// inputs are known constants, emitting `OP_KILL` with the packed constant so dead
+    /// branches fold cleanly without touching any tainted/dynamic flows.
+    #[allow(clippy::too_many_arguments)]
+    fn try_eval_const_string_call(
+        &mut self,
+        full_low: &str,
+        leaf_low: &str,
+        ctor_leaf: &str,
+        recv_var: Option<u16>,
+        arg_vars: &[u16],
+        is_new: bool,
+        sp: (u32, u32),
+    ) -> Option<u16> {
+        const MAX_EVAL_BYTES: usize = 256;
+
+        let emit_str = |this: &mut Self, s: String| -> Option<u16> {
+            if s.len() > MAX_EVAL_BYTES {
+                return None;
+            }
+            let dst = this.alloc_clean(pack_const_str(fnv1a_56(s.as_bytes())), sp);
+            this.state.const_strs.insert(dst, s.clone());
+            this.state
+                .var_templates
+                .insert(dst, TemplateVal::from_literal(s));
+            Some(dst)
+        };
+        let emit_int = |this: &mut Self, n: i64| -> Option<u16> {
+            let dst = this.alloc_clean(pack_const_int(n), sp);
+            this.state.const_ints.insert(dst, n);
+            Some(dst)
+        };
+        let emit_bool = |this: &mut Self, b: bool| -> Option<u16> {
+            let dst = this.alloc_clean(pack_const_int(i64::from(b)), sp);
+            this.state.const_bools.insert(dst, b);
+            Some(dst)
+        };
+
+        // `new String(const_bytes[, charset])`
+        if is_new
+            && ctor_leaf == "string"
+            && let Some(&a0) = arg_vars.first()
+            && let Some(s) = self.state.const_strs.get(&a0).cloned()
+            && s.len() <= MAX_EVAL_BYTES
+        {
+            return emit_str(self, s);
+        }
+
+        // RFC 4648 Base64 encode/decode on constant strings
+        let is_b64_enc = matches!(leaf_low, "b64encode" | "base64_encode" | "btoa")
+            || (full_low.contains("base64")
+                && matches!(leaf_low, "encodetostring" | "encode" | "encodebase64"));
+        if is_b64_enc
+            && let Some(&a0) = arg_vars.first()
+            && let Some(s) = self.state.const_strs.get(&a0).cloned()
+            && s.len() <= MAX_EVAL_BYTES
+        {
+            return emit_str(self, base64_encode_str(s.as_bytes()));
+        }
+        let is_b64_dec = matches!(leaf_low, "b64decode" | "base64_decode" | "atob")
+            || (full_low.contains("base64")
+                && matches!(leaf_low, "decode" | "decodebase64" | "frombase64string"));
+        if is_b64_dec
+            && let Some(&a0) = arg_vars.first()
+            && let Some(s) = self.state.const_strs.get(&a0).cloned()
+            && s.len() <= MAX_EVAL_BYTES
+            && let Some(dec) = base64_decode_str(&s)
+        {
+            return emit_str(self, dec);
+        }
+
+        // Free-function `len(s)` / `str(x)` / `String.valueOf(x)` on constant inputs
+        if recv_var.is_none() || full_low == "string.valueof" {
+            if matches!(leaf_low, "len" | "strlen")
+                && arg_vars.len() == 1
+                && let Some(s) = self.state.const_strs.get(&arg_vars[0])
+                && s.len() <= MAX_EVAL_BYTES
+            {
+                return emit_int(self, s.chars().count() as i64);
+            }
+            if matches!(leaf_low, "str" | "string" | "valueof") && arg_vars.len() == 1 {
+                if let Some(s) = self.state.const_strs.get(&arg_vars[0]).cloned()
+                    && s.len() <= MAX_EVAL_BYTES
+                {
+                    return emit_str(self, s);
+                }
+                if let Some(&n) = self.state.const_ints.get(&arg_vars[0]) {
+                    return emit_str(self, n.to_string());
+                }
+            }
+        }
+
+        // Receiver-based string methods when receiver is a known constant string (`<= 256` bytes)
+        let rv = recv_var?;
+        let s = self.state.const_strs.get(&rv)?.clone();
+        if s.len() > MAX_EVAL_BYTES {
+            return None;
+        }
+        match leaf_low {
+            "charat" if arg_vars.len() == 1 => {
+                let &idx = self.state.const_ints.get(&arg_vars[0])?;
+                let ch = eval_str_char_at(&s, idx, false)?;
+                emit_str(self, ch.to_string())
+            }
+            "substring" if arg_vars.len() == 1 || arg_vars.len() == 2 => {
+                let &start = self.state.const_ints.get(&arg_vars[0])?;
+                let end = match arg_vars.get(1) {
+                    Some(v) => Some(*self.state.const_ints.get(v)?),
+                    None => None,
+                };
+                let is_js = matches!(self.language, "javascript" | "typescript");
+                let sub = eval_str_slice(&s, start, end, false, is_js)?;
+                emit_str(self, sub)
+            }
+            "slice" if arg_vars.len() == 1 || arg_vars.len() == 2 => {
+                let &start = self.state.const_ints.get(&arg_vars[0])?;
+                let end = match arg_vars.get(1) {
+                    Some(v) => Some(*self.state.const_ints.get(v)?),
+                    None => None,
+                };
+                let sub = eval_str_slice(&s, start, end, true, false)?;
+                emit_str(self, sub)
+            }
+            "indexof" | "find" if arg_vars.len() == 1 || arg_vars.len() == 2 => {
+                let needle = self.state.const_strs.get(&arg_vars[0])?;
+                let from_chars = match arg_vars.get(1) {
+                    Some(v) => (*self.state.const_ints.get(v)?).max(0) as usize,
+                    None => 0,
+                };
+                let byte_start = s
+                    .char_indices()
+                    .nth(from_chars)
+                    .map(|(i, _)| i)
+                    .unwrap_or(s.len());
+                let pos = match s[byte_start..].find(needle.as_str()) {
+                    Some(rel) => {
+                        (from_chars + s[byte_start..byte_start + rel].chars().count()) as i64
+                    }
+                    None => -1,
+                };
+                emit_int(self, pos)
+            }
+            "len" | "length" | "size" if arg_vars.is_empty() => {
+                emit_int(self, s.chars().count() as i64)
+            }
+            "tolowercase" | "lower" | "to_lowercase" if arg_vars.is_empty() => {
+                emit_str(self, s.to_lowercase())
+            }
+            "touppercase" | "upper" | "to_uppercase" if arg_vars.is_empty() => {
+                emit_str(self, s.to_uppercase())
+            }
+            "trim" | "strip" if arg_vars.is_empty() => emit_str(self, s.trim().to_string()),
+            "startswith" | "starts_with" if arg_vars.len() == 1 => {
+                let pat = self.state.const_strs.get(&arg_vars[0])?;
+                emit_bool(self, s.starts_with(pat.as_str()))
+            }
+            "endswith" | "ends_with" if arg_vars.len() == 1 => {
+                let pat = self.state.const_strs.get(&arg_vars[0])?;
+                emit_bool(self, s.ends_with(pat.as_str()))
+            }
+            "contains" | "includes" if arg_vars.len() == 1 => {
+                let pat = self.state.const_strs.get(&arg_vars[0])?;
+                emit_bool(self, s.contains(pat.as_str()))
+            }
+            "equals" if arg_vars.len() == 1 => {
+                let other = self.state.const_strs.get(&arg_vars[0])?;
+                emit_bool(self, s == *other)
+            }
+            "equalsignorecase" if arg_vars.len() == 1 => {
+                let other = self.state.const_strs.get(&arg_vars[0])?;
+                emit_bool(self, s.eq_ignore_ascii_case(other))
+            }
+            "replace" if arg_vars.len() == 2 => {
+                let pat = self.state.const_strs.get(&arg_vars[0])?;
+                let repl = self.state.const_strs.get(&arg_vars[1])?;
+                if pat.is_empty() {
+                    return None;
+                }
+                let out = if matches!(self.language, "javascript" | "typescript") {
+                    s.replacen(pat.as_str(), repl.as_str(), 1)
+                } else {
+                    s.replace(pat.as_str(), repl.as_str())
+                };
+                emit_str(self, out)
+            }
+            "getbytes" | "encode" | "decode" | "tostring" | "to_string"
+                if arg_vars.len() <= 1 && !full_low.contains("base64") =>
+            {
+                emit_str(self, s)
+            }
+            _ => None,
+        }
+    }
+
     fn combine_templates(&self, lv: u16, rv: u16) -> Option<TemplateVal> {
         let lt = self
             .state
@@ -3828,7 +4497,7 @@ impl<'a> FnCompiler<'a> {
                 out
             }
             HirExpr::Binary { op: BinOp::Or, .. } if !negated => {
-                if let Some((var, lits)) = self.extract_eq_allowlist_chain(cond)
+                if let Some((var, lits)) = self.extract_eq_allowlist_chain(cond, false)
                     && let Some(cs) = charset_for_literal_allowlist(&lits)
                 {
                     return vec![GuardAction::Charset {
@@ -3840,7 +4509,21 @@ impl<'a> FnCompiler<'a> {
                 }
                 Vec::new()
             }
-            HirExpr::Binary { op: BinOp::And, .. } if negated => Vec::new(),
+            HirExpr::Binary { op: BinOp::And, .. } if negated => {
+                // De Morgan's Law: `!(x != "a" && x != "b")` ≡ `x == "a" || x == "b"`,
+                // `!(!x.equals("a") && !x.equals("b"))` ≡ `x.equals("a") || x.equals("b")`.
+                if let Some((var, lits)) = self.extract_eq_allowlist_chain(cond, true)
+                    && let Some(cs) = charset_for_literal_allowlist(&lits)
+                {
+                    return vec![GuardAction::Charset {
+                        var,
+                        charset: cs,
+                        clear_hazards: hazards_cleared_by_charset(cs),
+                        trailing_only_nl: false,
+                    }];
+                }
+                Vec::new()
+            }
             HirExpr::Binary {
                 op: op @ (BinOp::Eq | BinOp::Ne | BinOp::Is | BinOp::IsNot),
                 left,
@@ -3853,11 +4536,28 @@ impl<'a> FnCompiler<'a> {
                 right,
                 ..
             } => {
-                if ((*op == BinOp::In) ^ negated)
-                    && let Some(target_v) = self.resolve_expr_var(left)
-                    && let Some(lits) = self.resolve_allowlist(right)
-                    && let Some(cs) = charset_for_literal_allowlist(&lits)
+                let is_member = (*op == BinOp::In) ^ negated;
+                if is_member {
+                    if let Some(target_v) = self.resolve_expr_var(left)
+                        && let Some(lits) = self.resolve_allowlist(right)
+                        && let Some(cs) = charset_for_literal_allowlist(&lits)
+                    {
+                        return vec![GuardAction::Charset {
+                            var: target_v,
+                            charset: cs,
+                            clear_hazards: hazards_cleared_by_charset(cs),
+                            trailing_only_nl: false,
+                        }];
+                    }
+                } else if let Some(s) = self.const_str_of_expr(left)
+                    && s.len() == 1
+                    && s.as_bytes()[0] < 128
+                    && let Some(target_v) = self.resolve_expr_var(right)
                 {
+                    // Theorem 6: Negated single-byte ASCII membership (`if "'" in bar: return`,
+                    // `"'" not in bar`) soundly excludes that byte from `bar`'s CharSet128 (Law 7).
+                    let cs = MapleCharSet128::ALL
+                        .difference(MapleCharSet128::from_bytes(&[s.as_bytes()[0]]));
                     return vec![GuardAction::Charset {
                         var: target_v,
                         charset: cs,
@@ -3882,19 +4582,40 @@ impl<'a> FnCompiler<'a> {
                 Vec::new()
             }
             HirExpr::Binary {
-                op: BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+                op: op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
                 left,
                 right,
                 ..
-            } if !negated => [self.resolve_expr_var(left), self.resolve_expr_var(right)]
-                .into_iter()
-                .flatten()
-                .map(|var| GuardAction::Sanitize {
-                    var,
-                    clear_hazards: HAZ_MEM_OOB,
-                })
-                .collect(),
+            } => {
+                // Theorem 6: `bar.indexOf('\'') < 0`, `bar.indexOf('\'') <= -1`,
+                // `!(bar.indexOf('\'') >= 0)`, `!(bar.indexOf('\'') > -1)` -> single-byte exclude!
+                if let Some((target_v, byte)) =
+                    self.extract_indexof_cmp_exclude(*op, left, right, negated)
+                {
+                    let cs = MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(&[byte]));
+                    return vec![GuardAction::Charset {
+                        var: target_v,
+                        charset: cs,
+                        clear_hazards: hazards_cleared_by_charset(cs),
+                        trailing_only_nl: false,
+                    }];
+                }
+                if !negated {
+                    return [self.resolve_expr_var(left), self.resolve_expr_var(right)]
+                        .into_iter()
+                        .flatten()
+                        .map(|var| GuardAction::Sanitize {
+                            var,
+                            clear_hazards: HAZ_MEM_OOB,
+                        })
+                        .collect();
+                }
+                Vec::new()
+            }
             HirExpr::Call { callee, args, .. } if !negated => self.extract_call_guard(callee, args),
+            HirExpr::Call { callee, args, .. } if negated => {
+                self.extract_negated_call_guard(callee, args)
+            }
             HirExpr::Ident { name, .. } if !negated => self
                 .var_table
                 .get(name)
@@ -3958,6 +4679,17 @@ impl<'a> FnCompiler<'a> {
                     trailing_only_nl: false,
                 }];
             }
+        }
+        // Theorem 6: `bar.indexOf('\'') == -1` / `!(bar.indexOf('\'') != -1)` /
+        // `strpos($bar, "'") === false` -> exclude that single ASCII byte!
+        if let Some((target_v, byte)) = self.extract_indexof_eq_not_found(left, right) {
+            let cs = MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(&[byte]));
+            return vec![GuardAction::Charset {
+                var: target_v,
+                charset: cs,
+                clear_hazards: hazards_cleared_by_charset(cs),
+                trailing_only_nl: false,
+            }];
         }
         if let HirExpr::Call { callee, args, .. } = left {
             let (full, leaf, _) = decompose_callee(callee);
@@ -4181,7 +4913,147 @@ impl<'a> FnCompiler<'a> {
             }];
         }
 
+        // 5. Theorem 11: String equality predicate (`x.equals("a")`, `"a".equals(x)`,
+        //    `x.equalsIgnoreCase("a")`, `u.getHost().equals("allowed.example")`).
+        if matches!(
+            leaf_low.as_str(),
+            "equals" | "equalsignorecase" | "eq_ignore_ascii_case"
+        ) && args.len() == 1
+        {
+            if let Some(re_expr) = recv
+                && let Some(lit) = self.const_str_of_expr(&args[0].value)
+                && let Some(url_guard) = self.extract_url_host_guard(re_expr, &lit)
+            {
+                return vec![url_guard];
+            }
+            if let Some(re_expr) = recv
+                && let Some(lit) = self.const_str_of_expr(re_expr)
+                && let Some(url_guard) = self.extract_url_host_guard(&args[0].value, &lit)
+            {
+                return vec![url_guard];
+            }
+            if let Some((var, lits)) = self.extract_single_str_eq_call(callee, args)
+                && let Some(cs) = charset_for_literal_allowlist(&lits)
+            {
+                return vec![GuardAction::Charset {
+                    var,
+                    charset: cs,
+                    clear_hazards: hazards_cleared_by_charset(cs),
+                    trailing_only_nl: false,
+                }];
+            }
+        }
+
         Vec::new()
+    }
+
+    /// Theorem 6: Negated call guards (`if (bar.contains("'")) return;`, `if (!bar.includes("\n"))`).
+    /// Strictly restricted to single-byte ASCII needles (`unesc.len() == 1 && b < 128`, Law 7).
+    fn extract_negated_call_guard(&self, callee: &HirExpr, args: &[HirArg]) -> Vec<GuardAction> {
+        let (_, leaf, recv) = decompose_callee(callee);
+        let leaf_low = leaf.to_ascii_lowercase();
+        if matches!(leaf_low.as_str(), "contains" | "includes")
+            && let (Some(re_expr), Some(a0)) = (recv, args.first())
+            && let Some(target_v) = self.resolve_expr_var(re_expr)
+            && let Some(needle) = self.const_str_of_expr(&a0.value)
+            && needle.len() == 1
+            && needle.as_bytes()[0] < 128
+        {
+            let cs = MapleCharSet128::ALL
+                .difference(MapleCharSet128::from_bytes(&[needle.as_bytes()[0]]));
+            return vec![GuardAction::Charset {
+                var: target_v,
+                charset: cs,
+                clear_hazards: hazards_cleared_by_charset(cs),
+                trailing_only_nl: false,
+            }];
+        }
+        Vec::new()
+    }
+
+    fn extract_indexof_single_byte(&self, expr: &HirExpr) -> Option<(u16, u8, bool)> {
+        let HirExpr::Call { callee, args, .. } = expr else {
+            return None;
+        };
+        let (_, leaf, recv) = decompose_callee(callee);
+        let leaf_low = leaf.to_ascii_lowercase();
+        if matches!(leaf_low.as_str(), "indexof" | "find")
+            && let Some(re_expr) = recv
+            && args.len() == 1
+        {
+            let target_v = self.resolve_expr_var(re_expr)?;
+            let needle = self.const_str_of_expr(&args[0].value)?;
+            if needle.len() == 1 && needle.as_bytes()[0] < 128 {
+                return Some((target_v, needle.as_bytes()[0], false));
+            }
+        } else if matches!(leaf_low.as_str(), "strpos" | "stripos") && args.len() == 2 {
+            let target_v = self.resolve_expr_var(&args[0].value)?;
+            let needle = self.const_str_of_expr(&args[1].value)?;
+            if needle.len() == 1 && needle.as_bytes()[0] < 128 {
+                return Some((target_v, needle.as_bytes()[0], true));
+            }
+        }
+        None
+    }
+
+    fn extract_indexof_eq_not_found(&self, left: &HirExpr, right: &HirExpr) -> Option<(u16, u8)> {
+        let is_not_found_rhs = |e: &HirExpr, is_php_strpos: bool| -> bool {
+            if is_php_strpos {
+                matches!(
+                    e,
+                    HirExpr::Lit {
+                        value: HirLiteral::Bool(false),
+                        ..
+                    }
+                )
+            } else {
+                self.const_int_of_expr(e) == Some(-1)
+            }
+        };
+        if let Some((v, b, is_php)) = self.extract_indexof_single_byte(left)
+            && is_not_found_rhs(right, is_php)
+        {
+            return Some((v, b));
+        }
+        if let Some((v, b, is_php)) = self.extract_indexof_single_byte(right)
+            && is_not_found_rhs(left, is_php)
+        {
+            return Some((v, b));
+        }
+        None
+    }
+
+    fn extract_indexof_cmp_exclude(
+        &self,
+        op: BinOp,
+        left: &HirExpr,
+        right: &HirExpr,
+        negated: bool,
+    ) -> Option<(u16, u8)> {
+        let eff_op = if negated {
+            match op {
+                BinOp::Lt => BinOp::Ge,
+                BinOp::Le => BinOp::Gt,
+                BinOp::Gt => BinOp::Le,
+                BinOp::Ge => BinOp::Lt,
+                other => other,
+            }
+        } else {
+            op
+        };
+        if let Some((v, b, false)) = self.extract_indexof_single_byte(left)
+            && let Some(rhs_i) = self.const_int_of_expr(right)
+            && ((eff_op == BinOp::Lt && rhs_i == 0) || (eff_op == BinOp::Le && rhs_i == -1))
+        {
+            return Some((v, b));
+        }
+        if let Some((v, b, false)) = self.extract_indexof_single_byte(right)
+            && let Some(lhs_i) = self.const_int_of_expr(left)
+            && ((eff_op == BinOp::Gt && lhs_i == 0) || (eff_op == BinOp::Ge && lhs_i == -1))
+        {
+            return Some((v, b));
+        }
+        None
     }
 
     fn regex_guard_action(
@@ -4278,6 +5150,34 @@ impl<'a> FnCompiler<'a> {
         }
     }
 
+    fn const_int_of_expr(&self, expr: &HirExpr) -> Option<i64> {
+        match expr {
+            HirExpr::Lit {
+                value: HirLiteral::Int(i),
+                ..
+            } => Some(*i),
+            HirExpr::Unary {
+                op: UnaryOp::Neg,
+                operand,
+                ..
+            } => self.const_int_of_expr(operand).map(i64::wrapping_neg),
+            HirExpr::Unary {
+                op: UnaryOp::Plus,
+                operand,
+                ..
+            } => self.const_int_of_expr(operand),
+            HirExpr::Ident { name, .. } => self
+                .var_table
+                .get(name)
+                .and_then(|v| self.state.const_ints.get(v).copied())
+                .or_else(|| match self.module_consts.get(name) {
+                    Some(HirLiteral::Int(i)) => Some(*i),
+                    _ => None,
+                }),
+            _ => None,
+        }
+    }
+
     fn const_str_of_expr(&self, expr: &HirExpr) -> Option<String> {
         match expr {
             HirExpr::Lit {
@@ -4341,10 +5241,71 @@ impl<'a> FnCompiler<'a> {
         None
     }
 
-    fn extract_eq_allowlist_chain(&self, expr: &HirExpr) -> Option<(u16, Vec<String>)> {
+    fn extract_single_str_eq_call(
+        &self,
+        callee: &HirExpr,
+        args: &[HirArg],
+    ) -> Option<(u16, Vec<String>)> {
+        let (_, leaf, recv) = decompose_callee(callee);
+        let leaf_low = leaf.to_ascii_lowercase();
+        let case_insensitive = match leaf_low.as_str() {
+            "equals" => false,
+            "equalsignorecase" | "eq_ignore_ascii_case" => true,
+            _ => return None,
+        };
+        if args.len() != 1 {
+            return None;
+        }
+        let re_expr = recv?;
+        let (var, lit) = self.extract_single_eq_str(re_expr, &args[0].value)?;
+        let lits = if case_insensitive {
+            vec![lit.to_ascii_lowercase(), lit.to_ascii_uppercase()]
+        } else {
+            vec![lit]
+        };
+        Some((var, lits))
+    }
+
+    fn extract_eq_allowlist_chain(
+        &self,
+        expr: &HirExpr,
+        negated_chain: bool,
+    ) -> Option<(u16, Vec<String>)> {
+        if negated_chain {
+            return match expr {
+                HirExpr::Binary {
+                    op: BinOp::Ne | BinOp::IsNot,
+                    left,
+                    right,
+                    ..
+                } => {
+                    let (v, s) = self.extract_single_eq_str(left, right)?;
+                    Some((v, vec![s]))
+                }
+                HirExpr::Unary {
+                    op: UnaryOp::Not,
+                    operand,
+                    ..
+                } => self.extract_eq_allowlist_chain(operand, false),
+                HirExpr::Binary {
+                    op: BinOp::And,
+                    left,
+                    right,
+                    ..
+                } => {
+                    let (v1, mut l1) = self.extract_eq_allowlist_chain(left, true)?;
+                    let (v2, l2) = self.extract_eq_allowlist_chain(right, true)?;
+                    (v1 == v2).then(|| {
+                        l1.extend(l2);
+                        (v1, l1)
+                    })
+                }
+                _ => None,
+            };
+        }
         match expr {
             HirExpr::Binary {
-                op: BinOp::Eq,
+                op: BinOp::Eq | BinOp::Is,
                 left,
                 right,
                 ..
@@ -4352,14 +5313,15 @@ impl<'a> FnCompiler<'a> {
                 let (v, s) = self.extract_single_eq_str(left, right)?;
                 Some((v, vec![s]))
             }
+            HirExpr::Call { callee, args, .. } => self.extract_single_str_eq_call(callee, args),
             HirExpr::Binary {
                 op: BinOp::Or,
                 left,
                 right,
                 ..
             } => {
-                let (v1, mut l1) = self.extract_eq_allowlist_chain(left)?;
-                let (v2, l2) = self.extract_eq_allowlist_chain(right)?;
+                let (v1, mut l1) = self.extract_eq_allowlist_chain(left, false)?;
+                let (v2, l2) = self.extract_eq_allowlist_chain(right, false)?;
                 (v1 == v2).then(|| {
                     l1.extend(l2);
                     (v1, l1)
@@ -4373,6 +5335,129 @@ impl<'a> FnCompiler<'a> {
 // -----------------------------------------------------------------------------
 // Pure Helper Functions
 // -----------------------------------------------------------------------------
+
+fn join_const_paths(base: &str, seg: &str) -> String {
+    if base.ends_with('/') || base.ends_with('\\') {
+        format!("{base}{seg}")
+    } else {
+        format!("{base}/{seg}")
+    }
+}
+
+fn eval_str_char_at(s: &str, idx: i64, allow_negative: bool) -> Option<char> {
+    let char_len = s.chars().count();
+    let pos = if idx < 0 {
+        if !allow_negative {
+            return None;
+        }
+        let adjusted = char_len as i64 + idx;
+        if adjusted < 0 {
+            return None;
+        }
+        adjusted as usize
+    } else {
+        idx as usize
+    };
+    s.chars().nth(pos)
+}
+
+fn eval_str_slice(
+    s: &str,
+    start: i64,
+    end: Option<i64>,
+    allow_negative: bool,
+    swap_if_reversed: bool,
+) -> Option<String> {
+    let char_len = s.chars().count() as i64;
+    let norm = |idx: i64| -> usize {
+        let v = if idx < 0 && allow_negative {
+            (char_len + idx).max(0)
+        } else {
+            idx.max(0)
+        };
+        v.min(char_len) as usize
+    };
+    let mut a = norm(start);
+    let mut b = end.map_or(char_len as usize, norm);
+    if a > b {
+        if swap_if_reversed {
+            std::mem::swap(&mut a, &mut b);
+        } else {
+            return Some(String::new());
+        }
+    }
+    Some(s.chars().skip(a).take(b - a).collect())
+}
+
+fn base64_encode_str(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn base64_decode_str(input: &str) -> Option<String> {
+    let mut vals = Vec::with_capacity(input.len());
+    let mut pad = 0usize;
+    for &b in input.as_bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad += 1;
+            vals.push(0u8);
+            continue;
+        }
+        if pad > 0 {
+            return None;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    if vals.is_empty() || !vals.len().is_multiple_of(4) || pad > 2 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity((vals.len() / 4) * 3);
+    for (ci, chunk) in vals.chunks_exact(4).enumerate() {
+        let is_last = (ci + 1) * 4 == vals.len();
+        let n = ((chunk[0] as u32) << 18)
+            | ((chunk[1] as u32) << 12)
+            | ((chunk[2] as u32) << 6)
+            | (chunk[3] as u32);
+        bytes.push(((n >> 16) & 0xFF) as u8);
+        if !is_last || pad < 2 {
+            bytes.push(((n >> 8) & 0xFF) as u8);
+        }
+        if !is_last || pad == 0 {
+            bytes.push((n & 0xFF) as u8);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
 
 fn format_regex_with_flags(pattern: &str, flags: &str) -> String {
     if flags.is_empty() {

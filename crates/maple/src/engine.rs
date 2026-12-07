@@ -1060,6 +1060,10 @@ fn verify_sink_meta(
         };
     }
 
+    if meta.rule_id == 9 {
+        return verify_xpath_quoted_slots(tpl, &holes);
+    }
+
     if let Some(sl) = meta.secondary_lang
         && let Some(elang) = EmbeddedLang::from_name(sl)
     {
@@ -1079,6 +1083,61 @@ fn verify_sink_meta(
     }
 
     VerifyDecision::KeepUnverified
+}
+
+/// W3C XPath 1.0/2.0/3.1 quoted string literal verifier: XPath string literals (`'...'` and
+/// `"..."`) have NO backslash escape sequences, so a hole strictly inside a closed `'...'`
+/// (respectively `"..."`) is syntax-invariant iff its solved `MapleCharSet128` excludes `'`
+/// (respectively `"`). Unquoted slots (e.g. `[@id=__MAPLE_H0__]`) or mismatched quotes ALWAYS fire.
+fn verify_xpath_quoted_slots(tpl: &str, holes: &[HoleConstraint]) -> VerifyDecision {
+    let bytes = tpl.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut seen_holes = 0usize;
+    let mut saw_tainted = false;
+
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"__MAPLE_H") {
+            let mut j = i + 9;
+            let num_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > num_start
+                && j + 2 <= bytes.len()
+                && &bytes[j..j + 2] == b"__"
+                && let Ok(hid) = tpl[num_start..j].parse::<u8>()
+            {
+                if let Some(hole) = holes.iter().find(|h| h.hole_id == hid) {
+                    seen_holes += 1;
+                    if (hole.taint_mask & ALL_SOURCE_BITS) != 0 {
+                        saw_tainted = true;
+                        match quote {
+                            Some(q) if !hole.charset.contains_byte(q) => {}
+                            _ => return VerifyDecision::KeepUnverified,
+                        }
+                    }
+                }
+                i = j + 2;
+                continue;
+            }
+        }
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            match quote {
+                None => quote = Some(b),
+                Some(q) if q == b => quote = None,
+                Some(_) => {}
+            }
+        }
+        i += 1;
+    }
+
+    if quote.is_none() && saw_tainted && seen_holes >= holes.len() {
+        VerifyDecision::Suppress
+    } else {
+        VerifyDecision::KeepUnverified
+    }
 }
 
 fn build_hole_constraints(
