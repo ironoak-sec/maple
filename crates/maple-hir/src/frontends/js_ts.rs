@@ -595,6 +595,7 @@ fn lower_closure(cx: Ctx<'_>, n: NodeRef<'_, '_>, d: usize) -> HirExpr {
     } else if let Some(id) = cx
         .child(n, "identifier_token")
         .or_else(|| cx.child(n, "identifier"))
+        .or_else(|| cx.child(n, "identifier_name"))
     {
         vec![param_new(cx.trim(id).into(), None, None, cx.span(id))]
     } else {

@@ -619,7 +619,12 @@ impl<'a> FnCompiler<'a> {
     }
 
     fn emit_source(&mut self, dst: u16, mask: u64, sp: (u32, u32)) {
-        self.emit_op(OP_SOURCE, 0, dst, 0, 0, mask, sp);
+        let full = if (mask & ALL_INJECTION_HAZ) != 0 {
+            mask | HAZ_MEM_OOB
+        } else {
+            mask
+        };
+        self.emit_op(OP_SOURCE, 0, dst, 0, 0, full, sp);
     }
 
     fn emit_merge(&mut self, aux: u8, dst: u16, src1: u16, src2: u16, sp: (u32, u32)) {
@@ -994,7 +999,9 @@ impl<'a> FnCompiler<'a> {
             if let Some(src) = init_var {
                 self.emit_copy(dst, src, sp);
                 self.state.copy_meta(src, dst);
-                if ty.is_some_and(|t| is_typed_scalar_safe(self.language, t)) {
+                if ty.is_some_and(|t| is_typed_scalar_safe(self.language, t))
+                    && !self.state.const_ints.contains_key(&src)
+                {
                     self.emit_cs_inter(dst, dst, NUMERIC_CHARSET, sp);
                     self.emit_san(dst, dst, ALL_INJECTION_HAZ, sp);
                 }

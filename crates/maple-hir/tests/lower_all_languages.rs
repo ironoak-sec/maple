@@ -1119,3 +1119,93 @@ fn edge_cases_utf8_empty_errors_and_php_superglobals() {
     assert_eq!(fallback.language, "json");
     assert_eq!(fallback.top_stmts.len(), 1);
 }
+
+#[test]
+fn c_expression_statements_and_php_free_calls_lower_cleanly() {
+    let c_src = r#"
+void work(char *p, char *r, const char *user, int idx) {
+    char buf[16];
+    free(p);
+    buf[idx] = 'a';
+    r = r + 4;
+    printf(user);
+}
+"#;
+    let chir = parse_and_lower("c", c_src);
+    let work = chir
+        .functions
+        .iter()
+        .find(|f| f.name == "work")
+        .expect("work fn");
+    assert!(
+        has_stmt(&work.body, &|s| matches!(
+            s,
+            HirStmt::Expr {
+                expr: HirExpr::Call { callee, args, .. },
+                ..
+            } if matches!(callee.as_ref(), HirExpr::Ident { name, .. } if name == "free")
+                && args.len() == 1
+        )),
+        "free(p); must lower to HirStmt::Expr(HirExpr::Call(Ident(free)))"
+    );
+    assert!(
+        has_stmt(&work.body, &|s| matches!(
+            s,
+            HirStmt::Expr {
+                expr: HirExpr::Call { callee, args, .. },
+                ..
+            } if matches!(callee.as_ref(), HirExpr::Ident { name, .. } if name == "printf")
+                && args.len() == 1
+        )),
+        "printf(user); must lower to HirStmt::Expr(HirExpr::Call(Ident(printf)))"
+    );
+    assert!(
+        has_stmt(&work.body, &|s| matches!(
+            s,
+            HirStmt::Assign {
+                target: HirTarget::Index { base, index },
+                ..
+            } if matches!(base.as_ref(), HirExpr::Ident { name, .. } if name == "buf")
+                && matches!(index.as_ref(), HirExpr::Ident { name, .. } if name == "idx")
+        )),
+        "buf[idx] = 'a'; must lower to HirStmt::Assign with HirTarget::Index"
+    );
+    assert!(
+        has_stmt(&work.body, &|s| matches!(
+            s,
+            HirStmt::Assign {
+                target: HirTarget::Ident(t),
+                value: HirExpr::Binary { op: BinOp::Add, .. },
+                ..
+            } if t == "r"
+        )),
+        "r = r + 4; must lower to HirStmt::Assign with Binary Add"
+    );
+
+    let php_src = r#"<?php
+function run($conn) {
+    $x = $_GET['q'];
+    $esc = mysqli_real_escape_string($conn, $x);
+    $safe = htmlspecialchars($x);
+    system($x);
+    \system($esc);
+    return $safe;
+}
+"#;
+    let phir = parse_and_lower("php", php_src);
+    let run = phir
+        .functions
+        .iter()
+        .find(|f| f.name == "run")
+        .expect("run fn");
+    for expected in ["mysqli_real_escape_string", "htmlspecialchars", "system"] {
+        assert!(
+            has_expr(&run.body, &|e| matches!(
+                e,
+                HirExpr::Call { callee, .. }
+                    if matches!(callee.as_ref(), HirExpr::Ident { name, .. } if name == expected)
+            )),
+            "PHP free call `{expected}` must populate HirExpr::Call.callee as Ident (not Raw)"
+        );
+    }
+}

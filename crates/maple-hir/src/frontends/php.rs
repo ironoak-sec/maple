@@ -6,7 +6,7 @@ use super::{
     Ctx, MAX_DEPTH, assign_or_expr, bin_e, call_e, class_new, collect_matching, collect_pos_args,
     expr_stmt, expr_to_target, field_new, find_first, flatten_kinds, fld_e, fn_new, id_e, idx_e,
     is_test_annotation, lit_e, loop_new, lower_c_switch, lower_common_expr, lower_paren_if,
-    lower_paren_while, param_new, parse_assign_op, pos_arg, raw_e,
+    lower_paren_while, param_new, parse_assign_op, parse_literal, pos_arg, raw_e,
 };
 use crate::ir::{
     BinOp, HirCatch, HirClass, HirExpr, HirFile, HirFn, HirImport, HirLiteral, HirParam, HirStmt,
@@ -420,11 +420,17 @@ fn lower_expr(cx: Ctx<'_>, n: NodeRef<'_, '_>, d: usize) -> HirExpr {
     if d >= MAX_DEPTH || text.is_empty() {
         return raw_e(text, span);
     }
-    let (kind, kids) = (n.kind(), cx.kids(n));
+    let (kind, kids) = (n.kind(), cx.non_empty_kids(n));
     let ap = |c: NodeRef<'_, '_>| c.kind() == "argument";
     match kind {
         "variable_name" | "parameter_variable" => return id_e(norm_var(text), span),
         "identifier" => return cx.lit_or_id(n),
+        "qualified_name" => {
+            let clean = text.trim_start_matches('\\');
+            return parse_literal(cx.lang, clean)
+                .map(|v| lit_e(v, span))
+                .unwrap_or_else(|| id_e(clean, span));
+        }
         "double_quoted_string" | "string" if text.starts_with('"') && text.contains('$') => {
             return parse_php_interp(text, span);
         }
@@ -502,6 +508,9 @@ fn lower_expr(cx: Ctx<'_>, n: NodeRef<'_, '_>, d: usize) -> HirExpr {
     }
     if kids.len() == 2 && cx.trim(kids[0]) == "$" {
         return id_e(norm_var(text), span);
+    }
+    if kids.len() == 2 && cx.trim(kids[0]) == "\\" {
+        return lower_expr(cx, kids[1], d + 1);
     }
     if kids.len() >= 2 && cx.trim(kids[0]) == "new" {
         let args = kids

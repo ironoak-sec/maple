@@ -223,6 +223,19 @@ fn lower_stmt(cx: Ctx<'_>, n: NodeRef<'_, '_>, d: usize) -> Vec<HirStmt> {
             stmts: lower_block(cx, n, d + 1),
             span,
         }],
+        "expression_statement"
+        | "coroutine_expression_statement"
+        | "top_level_expression_statement"
+        | "unresolved_macro_invocation" => {
+            if let Some(expr_node) = n.children().find(|c| {
+                let t = cx.trim(*c);
+                !t.is_empty() && t != ";"
+            }) {
+                vec![assign_or_expr(lower_expr(cx, expr_node, d + 1))]
+            } else {
+                Vec::new()
+            }
+        }
         "declaration" => lower_decl(cx, n, d + 1),
         "if_statement" | "unmatched_if_statement" | "selection_statement"
             if text.starts_with("if") =>
@@ -371,6 +384,9 @@ fn lower_expr(cx: Ctx<'_>, n: NodeRef<'_, '_>, d: usize) -> HirExpr {
         return raw_e(text, span);
     }
     let (kind, kids) = (n.kind(), cx.non_empty_kids(n));
+    if kids.len() == 2 && cx.trim(kids[1]) == ";" {
+        return lower_expr(cx, kids[0], d + 1);
+    }
     let ap = |c: NodeRef<'_, '_>| ["assignment_expression", "expression"].contains(&c.kind());
     if kind.contains("string")
         && let Some(s) = unescape_string(cx.lang, text)
