@@ -270,7 +270,11 @@ impl SymbolIndex {
                 found.extend(cands.iter().copied());
             }
         }
-        (found.len() == 1).then_some(found[0])
+        if found.len() == 1 {
+            Some(found[0])
+        } else {
+            None
+        }
     }
 }
 
