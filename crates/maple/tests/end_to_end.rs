@@ -953,3 +953,369 @@ fn cli_binary_smoke_and_parallel_determinism() {
     assert!(stdout.contains("maple/cmdi"));
     assert!(rep_1.exceeds_threshold(Severity::High));
 }
+
+// =============================================================================
+// Primitive #1 Core Compiler & Prover Pass Tests (Theorems 1..5)
+// =============================================================================
+
+#[test]
+fn theorem1_external_propagation_decoders_formatters_and_linker_neutralization() {
+    // 1A + 1B: Python 2-arg `.get(key, default)` + `.strip().lower()` + `html.escape` into SQLi (must fire!)
+    let py_vuln = r#"
+import html
+def search(request):
+    term = html.escape(request.args.get("q", "").strip().lower())
+    cursor.execute("SELECT * FROM users WHERE name LIKE '%" + term + "%'")
+"#;
+    assert!(
+        has_rule(&scan_one("search.py", "python", py_vuln), "maple/sqli"),
+        "html.escape after .get(k, '') and .strip().lower() MUST still fire SQLi"
+    );
+
+    // 1C: Reversible decoders restore ALL_INJECTION_HAZ + ALL charset after sanitization,
+    // while decoding a constant string stays clean!
+    let py_decode_bypass = r#"
+import urllib.parse
+def decode_bypass(request):
+    raw = request.args.get("q", "")
+    enc = urllib.parse.quote(raw)
+    dec = urllib.parse.unquote_plus(enc)
+    cursor.execute("SELECT * FROM t WHERE k = '" + dec + "'")
+"#;
+    assert!(
+        has_rule(
+            &scan_one("dec.py", "python", py_decode_bypass),
+            "maple/sqli"
+        ),
+        "unquote_plus(quote(raw)) MUST restore SQLi hazard"
+    );
+    let py_decode_safe = r#"
+import urllib.parse
+def decode_const():
+    dec = urllib.parse.unquote_plus("hello%20world")
+    cursor.execute("SELECT * FROM t WHERE k = '" + dec + "'")
+"#;
+    assert!(
+        !has_rule(
+            &scan_one("dec_safe.py", "python", py_decode_safe),
+            "maple/sqli"
+        ),
+        "unquote_plus on constant string MUST remain clean"
+    );
+
+    // 1D: Speculative merges neutralized when callee resolves internally to constant-returning helper,
+    // AND pure predicates (`.is_empty()`, `.len()`) never propagate taint!
+    let py_neutralized = r#"
+def always_safe(x):
+    return "fixed_const"
+
+def handler(request):
+    u = request.args.get("u", "")
+    v = always_safe(u)
+    cursor.execute("SELECT * FROM t WHERE k = '" + v + "'")
+"#;
+    assert!(
+        !has_rule(&scan_one("neut.py", "python", py_neutralized), "maple/sqli"),
+        "linker must neutralize speculative merges for resolved internal helper returning constant"
+    );
+
+    // 1A + Java StringBuilder + String.format + HashMap/ArrayList precision
+    let java_sb_vuln = r#"
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+class SbVuln {
+    public void doGet(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+        String u = req.getParameter("u").trim();
+        StringBuilder sb = new StringBuilder("SELECT * FROM users WHERE name = '");
+        sb.append(u).append("'");
+        stmt.executeQuery(sb.toString());
+    }
+}
+"#;
+    assert!(
+        has_rule(&scan_one("SbVuln.java", "java", java_sb_vuln), "maple/sqli"),
+        "StringBuilder.append().toString() must propagate taint + SQL template"
+    );
+
+    let java_map_list_safe = r#"
+import java.util.*;
+import javax.servlet.http.*;
+class ContainerSafe {
+    public void doPost(HttpServletRequest req, HttpServletResponse resp) throws Exception {
+        String p = req.getParameter("x");
+        HashMap<String, String> m = new HashMap<String, String>();
+        m.put("safe", "ok");
+        m.put("bad", p);
+        String bar = m.get("safe");
+        List<String> lst = new ArrayList<String>();
+        lst.add("a");
+        lst.add(p);
+        lst.add("b");
+        lst.remove(0);
+        String bar2 = lst.get(1);
+        resp.getWriter().println(bar);
+        resp.getWriter().println(bar2);
+    }
+}
+"#;
+    let rep_cs = scan_one("ContainerSafe.java", "java", java_map_list_safe);
+    assert!(
+        !has_rule(&rep_cs, "maple/xss"),
+        "key-sensitive HashMap and element-sensitive ArrayList safe reads must not FP: {:?}",
+        rep_cs.findings
+    );
+}
+
+#[test]
+fn theorem2_zero_catalog_embedded_sink_prover() {
+    // Unknown C SQL wire wrapper: %s fires SQLi, %ld after strtol is safe!
+    let c_vuln = r#"
+#include <stdio.h>
+extern int custom_wire_send(const char *sql);
+int lookup(const char *user_key) {
+    char buf[256];
+    snprintf(buf, sizeof(buf), "SELECT value FROM kv WHERE k = '%s'", user_key);
+    return custom_wire_send(buf);
+}
+"#;
+    let rep_c_v = scan_one("wire.c", "c", c_vuln);
+    assert!(
+        has_rule(&rep_c_v, "maple/sqli"),
+        "zero-catalog C snprintf SQL wrapper must fire SQLi: {:?}",
+        rep_c_v.findings
+    );
+    assert!(rep_c_v.stats.secondary_verified >= 1);
+
+    let c_safe = r#"
+#include <stdio.h>
+#include <stdlib.h>
+extern int custom_wire_send(const char *sql);
+int lookup_id(const char *raw_id) {
+    char *end = NULL;
+    long id = strtol(raw_id, &end, 10);
+    if (end == raw_id || *end != '\0') return -1;
+    char buf[128];
+    snprintf(buf, sizeof(buf), "SELECT value FROM kv WHERE id = %ld", id);
+    return custom_wire_send(buf);
+}
+"#;
+    let rep_c_s = scan_one("wire_safe.c", "c", c_safe);
+    assert!(
+        rep_c_s.findings.is_empty(),
+        "strtol + %ld C wrapper must be clean (no SQLi, no null-deref): {:?}",
+        rep_c_s.findings
+    );
+
+    // Unknown Rust FFI SQL wrapper: format! + .as_ptr() fires, .parse::<u64>() is safe!
+    let rs_vuln = r#"
+unsafe extern "C" {
+    fn raw_sql_bridge(sql_ptr: *const u8, sql_len: usize) -> i32;
+}
+pub fn revoke_token(user_token: &str) -> i32 {
+    let q = format!("DELETE FROM sessions WHERE token = '{}'", user_token);
+    unsafe { raw_sql_bridge(q.as_ptr(), q.len()) }
+}
+"#;
+    assert!(
+        has_rule(&scan_one("bridge.rs", "rust", rs_vuln), "maple/sqli"),
+        "zero-catalog Rust FFI SQL wrapper must fire SQLi"
+    );
+
+    let rs_safe = r#"
+unsafe extern "C" {
+    fn raw_sql_bridge(sql_ptr: *const u8, sql_len: usize) -> i32;
+}
+pub fn revoke_id(raw_id: &str) -> i32 {
+    let id: u64 = raw_id.parse().unwrap_or(0);
+    let q = format!("DELETE FROM sessions WHERE id = {}", id);
+    unsafe { raw_sql_bridge(q.as_ptr(), q.len()) }
+}
+"#;
+    assert!(
+        !has_rule(&scan_one("bridge_safe.rs", "rust", rs_safe), "maple/sqli"),
+        "Rust numeric typed parse() into SQL wrapper must be safe"
+    );
+
+    // Adversarial bypass: `parse()` into `String` MUST STILL FIRE SQLi!
+    let rs_parse_str_bypass = r#"
+unsafe extern "C" {
+    fn raw_sql_bridge(sql_ptr: *const u8, sql_len: usize) -> i32;
+}
+pub fn revoke_str(raw_tok: &str) -> i32 {
+    let tok: String = raw_tok.parse().unwrap_or_default();
+    let q = format!("DELETE FROM sessions WHERE token = '{}'", tok);
+    unsafe { raw_sql_bridge(q.as_ptr(), q.len()) }
+}
+"#;
+    assert!(
+        has_rule(
+            &scan_one("bridge_bypass.rs", "rust", rs_parse_str_bypass),
+            "maple/sqli"
+        ),
+        "Rust parse() into String MUST NOT clear injection hazards"
+    );
+}
+
+#[test]
+fn theorem3_4_5_stdlib_sinks_crossfile_entrypoints_and_execve_builders() {
+    // Theorem 3 + 4D: C# SqlCommand + CommandText field sink on uncalled public method
+    let cs_vuln = r#"
+using System.Data.SqlClient;
+public class Repo {
+    public void Find(SqlConnection conn, string userId) {
+        var cmd = new SqlCommand("SELECT * FROM Orders WHERE UserId = '" + userId + "'", conn);
+        cmd.ExecuteReader();
+    }
+}
+"#;
+    assert!(has_rule(
+        &scan_one("Repo.cs", "csharp", cs_vuln),
+        "maple/sqli"
+    ));
+
+    let cs_safe = r#"
+using System.Data.SqlClient;
+public class RepoSafe {
+    public void Find(SqlConnection conn, string userId) {
+        var cmd = new SqlCommand("SELECT * FROM Orders WHERE UserId = @uid", conn);
+        cmd.Parameters.AddWithValue("@uid", userId);
+        cmd.ExecuteReader();
+    }
+}
+"#;
+    assert!(!has_rule(
+        &scan_one("RepoSafe.cs", "csharp", cs_safe),
+        "maple/sqli"
+    ));
+
+    // Theorem 4: Same-directory sibling linking disambiguates colliding filenames across folders
+    let files = [
+        (
+            "dir_a/routes.py",
+            "python",
+            "from service import lookup\ndef h(request):\n    return lookup(request.args.get('q', ''))\n",
+        ),
+        (
+            "dir_a/service.py",
+            "python",
+            "def lookup(x):\n    cursor.execute(\"SELECT * FROM t WHERE k = '\" + x.strip() + \"'\")\n",
+        ),
+        (
+            "dir_b/routes.py",
+            "python",
+            "from service import lookup\ndef h(request):\n    return lookup(request.args.get('q', ''))\n",
+        ),
+        (
+            "dir_b/service.py",
+            "python",
+            "def lookup(x):\n    cursor.execute(\"SELECT * FROM t WHERE k = %s\", (x.strip(),))\n",
+        ),
+    ];
+    let rep_multi = scan_many(&files, ScanConfig::default());
+    assert!(
+        rep_multi
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/sqli" && f.location.path.starts_with("dir_a/")),
+        "dir_a must fire SQLi: {:?}",
+        rep_multi.findings
+    );
+    assert!(
+        !rep_multi
+            .findings
+            .iter()
+            .any(|f| f.location.path.starts_with("dir_b/")),
+        "dir_b parameterized helper must NOT fire: {:?}",
+        rep_multi.findings
+    );
+
+    // Theorem 5: Rust Command::new("sh").arg("-c").arg(cmd) fires CMDi; Command::new("ls").arg(x) is safe!
+    let rs_cmd_vuln = r#"
+use std::process::Command;
+pub fn deploy(env_name: &str) {
+    let cmd = format!("deploy-tool --env {}", env_name);
+    let _ = Command::new("sh").arg("-c").arg(cmd).status();
+}
+"#;
+    assert!(
+        has_rule(&scan_one("deploy.rs", "rust", rs_cmd_vuln), "maple/cmdi"),
+        "Command::new(\"sh\").arg(\"-c\").arg(cmd) must fire CMDi"
+    );
+
+    let rs_cmd_safe = r#"
+use std::process::Command;
+pub fn list_dir(name: &str) {
+    let _ = Command::new("ls").arg("-la").arg(name).status();
+}
+"#;
+    assert!(
+        !has_rule(&scan_one("ls.rs", "rust", rs_cmd_safe), "maple/cmdi"),
+        "Command::new(\"ls\").arg(name) direct execve must be safe"
+    );
+
+    // Theorem 5: Go exec.Command("sh", "-c", cmd) fires CMDi; exec.Command("ping", "-c", "1", host) is safe!
+    let go_cmd_vuln = r#"
+package app
+import ("net/http"; "os/exec")
+func Handler(w http.ResponseWriter, r *http.Request) {
+    h := r.URL.Query().Get("host")
+    _, _ = exec.Command("sh", "-c", "ping -c 1 " + h).CombinedOutput()
+}
+"#;
+    assert!(has_rule(&scan_one("h.go", "go", go_cmd_vuln), "maple/cmdi"));
+
+    let go_cmd_safe = r#"
+package app
+import ("net/http"; "os/exec")
+func HandlerSafe(w http.ResponseWriter, r *http.Request) {
+    h := r.URL.Query().Get("host")
+    _, _ = exec.Command("ping", "-c", "1", "--", h).CombinedOutput()
+}
+"#;
+    assert!(!has_rule(
+        &scan_one("h_safe.go", "go", go_cmd_safe),
+        "maple/cmdi"
+    ));
+
+    // Theorem 4D + Law 12 exact relational path confinement:
+    // constant base + tainted rel is SAFE; tainted base + rel STILL FIRES Path Traversal!
+    let rs_path_files = [
+        (
+            "p_safe/api.rs",
+            "rust",
+            "use crate::store::read_safe;\npub fn endpoint(rel: String) -> String { read_safe(\"/var/data\", &rel).unwrap_or_default() }\n",
+        ),
+        (
+            "p_safe/store.rs",
+            "rust",
+            "use std::fs;\nuse std::path::Path;\npub fn read_safe(base: &str, rel: &str) -> std::io::Result<String> {\n    let root = fs::canonicalize(base)?;\n    let target = fs::canonicalize(Path::new(&root).join(rel))?;\n    if !target.starts_with(&root) { return Err(std::io::Error::other(\"escape\")); }\n    fs::read_to_string(target)\n}\n",
+        ),
+        (
+            "p_bad/api.rs",
+            "rust",
+            "use crate::store::read_safe;\npub fn endpoint_bad(raw_base: String) -> String { read_safe(&raw_base, \"file.txt\").unwrap_or_default() }\n",
+        ),
+        (
+            "p_bad/store.rs",
+            "rust",
+            "use std::fs;\nuse std::path::Path;\npub fn read_safe(base: &str, rel: &str) -> std::io::Result<String> {\n    let root = fs::canonicalize(base)?;\n    let target = fs::canonicalize(Path::new(&root).join(rel))?;\n    if !target.starts_with(&root) { return Err(std::io::Error::other(\"escape\")); }\n    fs::read_to_string(target)\n}\n",
+        ),
+    ];
+    let rep_path = scan_many(&rs_path_files, ScanConfig::default());
+    assert!(
+        !rep_path
+            .findings
+            .iter()
+            .any(|f| f.location.path.starts_with("p_safe/")),
+        "const base + canonicalized Path::starts_with(&root) must be safe: {:?}",
+        rep_path.findings
+    );
+    assert!(
+        rep_path
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/path-traversal" && f.location.path.starts_with("p_bad/")),
+        "attacker-controlled base passed into confined helper MUST still fire Path Traversal (Law 12): {:?}",
+        rep_path.findings
+    );
+}

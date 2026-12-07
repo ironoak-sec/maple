@@ -43,8 +43,8 @@ use maple_runtime::{
 use maple_verify::{
     DifferentialVerdict, EmbeddedLang, HoleConstraint, IacFinding, PathVerdict, UrlVerdict,
     all_iac_rules, all_polyglot_static_rules, analyze_iac_file, analyze_polyglot_static_file,
-    format_witness_chars, prove_differential_ast, prove_path_containment,
-    prove_url_origin_invariance,
+    detect_and_prove_embedded_shape, format_witness_chars, prove_differential_ast,
+    prove_path_containment, prove_url_origin_invariance,
 };
 
 use crate::ioq::evaluate_ioq_rules;
@@ -878,6 +878,88 @@ fn analyze_function_final(
                 sink_mask: HAZ_XSS,
                 charset_lo: holes[0].charset.lo,
                 charset_hi: holes[0].charset.hi,
+            };
+            if let Some(finding) = hit_to_finding(
+                fn_idx,
+                func,
+                &synth_hit,
+                OP_SINK,
+                linked,
+                files,
+                frec,
+                Confidence::High,
+                Some(&detail),
+            ) {
+                out.push(finding);
+            }
+        }
+    }
+
+    // Theorem 2: Zero-catalog embedded-sink verification via Ironoak differential AST provers
+    // (`detect_and_prove_embedded_shape`) on unresolved external calls carrying dynamic SQL/HTML/Bash templates.
+    for zs in &func.zero_catalog_sinks {
+        if hit_insts.contains(&zs.call_inst_idx) || zs.holes.is_empty() {
+            continue;
+        }
+        let Some(b_idx) = block_containing_inst(func, zs.call_inst_idx) else {
+            continue;
+        };
+        if scratch.block_reach().get(b_idx).copied().unwrap_or(0) == 0 {
+            continue;
+        }
+
+        let mut holes = Vec::with_capacity(zs.holes.len());
+        let mut any_tainted = false;
+        for &(hole_id, var_id) in &zs.holes {
+            let Some(slot) = scratch.block_out_slot(b_idx, var_id) else {
+                continue;
+            };
+            if (slot.taint & ALL_SOURCE_BITS) != 0 && !slot.charset.is_empty() {
+                any_tainted = true;
+                holes.push(HoleConstraint {
+                    hole_id,
+                    var_id,
+                    taint_mask: slot.taint,
+                    charset: slot.charset,
+                    trailing_only_nl: zs.trailing_only_nl,
+                });
+            }
+        }
+        if !any_tainted {
+            continue;
+        }
+
+        if let Some(DifferentialVerdict::AstMutated {
+            lang,
+            var_id,
+            slot_description,
+            witness_chars,
+            ..
+        }) = detect_and_prove_embedded_shape(&zs.template, &zs.const_skeleton, &holes)
+        {
+            *verified += 1;
+            let origin_inst = scratch
+                .origins()
+                .get(var_id as usize)
+                .copied()
+                .unwrap_or(MAPLE_NO_ORIGIN);
+            let hole_slot = scratch.block_out_slot(b_idx, var_id);
+            let sample_taint = hole_slot.map_or(0, |s| s.taint);
+            let sample_cs = hole_slot.map_or(MapleCharSet128::ALL, |s| s.charset);
+            let detail = format!(
+                "{} Zero-Catalog Differential AST prover confirmed breakout in {slot_description} (surviving chars: {})",
+                lang.lang_name().to_ascii_uppercase(),
+                format_witness_chars(witness_chars)
+            );
+            let synth_hit = MapleHit {
+                rule_id: lang.rule_id(),
+                inst_idx: zs.call_inst_idx,
+                var_id: var_id as u32,
+                origin_inst,
+                taint_mask: sample_taint,
+                sink_mask: lang.hazard_bit(),
+                charset_lo: sample_cs.lo,
+                charset_hi: sample_cs.hi,
             };
             if let Some(finding) = hit_to_finding(
                 fn_idx,

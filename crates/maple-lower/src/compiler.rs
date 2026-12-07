@@ -10,28 +10,31 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 use ironoak_hir::{
-    AssignOp, BinOp, HirArg, HirClass, HirExpr, HirFile, HirFn, HirImport, HirLiteral, HirParam,
-    HirStmt, HirTarget, HirTemplatePart, Span, UnaryOp,
+    AssignOp, BinOp, HirArg, HirClass, HirExpr, HirField, HirFile, HirFn, HirImport, HirLiteral,
+    HirParam, HirStmt, HirTarget, HirTemplatePart, Span, UnaryOp,
 };
 use maple_abi::{
     ALL_INJECTION_HAZ, BIN_ADD, BIN_AND, BIN_DIV, BIN_EQ, BIN_GE, BIN_GT, BIN_LE, BIN_LT, BIN_MOD,
     BIN_MUL, BIN_NE, BIN_OR, BIN_SUB, BIN_XOR, BIT_CLI_ARG, BIT_HTTP_BODY, BIT_HTTP_PARAM,
-    CONST_TOP_VAL, HAZ_MEM_OOB, HAZ_PATH, HAZ_REDIRECT, HAZ_SSRF, HAZ_XSS, INT_CHECK_IN_BOUNDS,
-    INT_CHECK_NONZERO, INT_CHECK_SIZE_LE, MAPLE_MAX_PARAMS, MAPLE_NO_BLOCK, MERGE_STR_CONCAT,
-    MapleBlock, MapleCharSet128, MapleInst, OP_ARG, OP_BRANCH_CONST, OP_CALL_SUMMARY,
-    OP_CHARSET_GUARD, OP_CHARSET_INTERSECT, OP_CONST_BINOP, OP_COPY, OP_GUARD_SANITIZE,
-    OP_INT_CHECK, OP_KILL, OP_LOAD_KEY, OP_MERGE, OP_RETURN, OP_SANITIZE, OP_SINK, OP_SOURCE,
-    OP_STORE_FIELD_SUMMARY, OP_STORE_KEY, OP_TYPESTATE, TS_ALLOCATED, TS_DESER_SAFE, TS_FIXED_BUF,
-    TS_FREED, TS_MAYBE_NULL, TS_OP_CHECK, TS_OP_CLEAR, TS_OP_SET, TS_PTR_OFFSET, TS_URL_VALIDATED,
-    TS_XML_UNSAFE, fnv1a_56, pack_const_int, pack_const_str, param_tag_bit,
+    CONST_TOP_VAL, HAZ_CMDI, HAZ_MEM_OOB, HAZ_PATH, HAZ_REDIRECT, HAZ_SSRF, HAZ_XSS,
+    INT_CHECK_IN_BOUNDS, INT_CHECK_NONZERO, INT_CHECK_SIZE_LE, MAPLE_MAX_PARAMS, MAPLE_NO_BLOCK,
+    MERGE_STR_CONCAT, MapleBlock, MapleCharSet128, MapleInst, OP_ARG, OP_BRANCH_CONST,
+    OP_CALL_SUMMARY, OP_CHARSET_GUARD, OP_CHARSET_INTERSECT, OP_CONST_BINOP, OP_COPY,
+    OP_GUARD_SANITIZE, OP_INT_CHECK, OP_KILL, OP_LOAD_KEY, OP_MERGE, OP_RETURN, OP_SANITIZE,
+    OP_SINK, OP_SOURCE, OP_STORE_FIELD_SUMMARY, OP_STORE_KEY, OP_TYPESTATE, TS_ALLOCATED,
+    TS_DESER_SAFE, TS_FIXED_BUF, TS_FREED, TS_MAYBE_NULL, TS_OP_CHECK, TS_OP_CLEAR, TS_OP_SET,
+    TS_PTR_OFFSET, TS_URL_VALIDATED, TS_XML_UNSAFE, fnv1a_56, pack_const_int, pack_const_str,
+    param_tag_bit,
 };
 use maple_verify::{SinkVerdict, verify_template_xss};
 
 use crate::catalog::{
     CharsetEffect, SinkRule, TypestateAction, is_entrypoint_fn, is_hardcoded_secret_assignment,
-    is_request_param, is_tls_disable_kv, is_typed_scalar_safe, lookup_direct_call,
-    lookup_sanitizer, lookup_sink, lookup_source_call, lookup_source_expr, lookup_template_rule,
-    lookup_typestate,
+    is_non_exec_for_zero_catalog, is_prepared_param_setter, is_pure_predicate_or_numeric,
+    is_request_param, is_reversible_decoder, is_shell_binary, is_string_view_passthrough,
+    is_tls_disable_kv, is_typed_scalar_safe, lookup_direct_call, lookup_field_sink,
+    lookup_index_sink, lookup_sanitizer, lookup_sink, lookup_source_call, lookup_source_expr,
+    lookup_template_rule, lookup_typestate,
 };
 use crate::charset::{
     charset_for_literal_allowlist, charset_for_php_html_escape, charset_for_regex_strip_for_lang,
@@ -42,6 +45,8 @@ use crate::charset::{
 const MAX_FUNC_VARS: u16 = 4096;
 const MAX_HOLES: usize = 8;
 const NUMERIC_CHARSET: MapleCharSet128 = MapleCharSet128::digits().with_byte(b'-').with_byte(b'.');
+/// Compiler-internal typestate bit for fluent shell command builders (`Command::new("sh")`, etc.).
+const TS_SHELL_CMD: u64 = 1u64 << 49;
 
 // -----------------------------------------------------------------------------
 // Public Output IR Types
@@ -66,18 +71,38 @@ pub struct LoweredFunction {
     pub class_name: Option<String>,
     pub is_entrypoint: bool,
     pub is_test: bool,
+    pub has_body: bool,
+    pub has_explicit_source: bool,
     pub span: (u32, u32),
     pub num_params: u32,
     pub num_vars: u16,
     pub param_names: Vec<String>,
+    pub param_types: Vec<Option<String>>,
     pub blocks: Vec<MapleBlock>,
     pub insts: Vec<MapleInst>,
     pub inst_spans: Vec<(u32, u32)>,
     pub charset_masks: Vec<MapleCharSet128>,
     pub call_sites: Vec<PendingCallSite>,
     pub sink_meta: HashMap<u32, SinkMeta>,
+    /// Speculative external-call taint propagation merges keyed by `call_inst_idx`,
+    /// neutralized to `OP_NOP` by `linker.rs` whenever `call_inst_idx` resolves internally.
+    pub speculative_merge_insts: HashMap<u32, Vec<u32>>,
+    /// Unresolved external call arguments carrying dynamic embedded-language templates
+    /// (verified in Pass 3 via `maple_verify::detect_and_prove_embedded_shape`).
+    pub zero_catalog_sinks: Vec<ZeroCatalogSink>,
     pub direct_findings: Vec<DirectFinding>,
     pub has_leak_check_vars: Vec<(u16, (u32, u32))>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZeroCatalogSink {
+    pub call_inst_idx: u32,
+    pub arg_var: u16,
+    pub template: String,
+    pub const_skeleton: String,
+    pub holes: Vec<(u8, u16)>,
+    pub trailing_only_nl: bool,
+    pub span: (u32, u32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,6 +139,8 @@ pub struct DirectFinding {
 /// Compiles a unified [`HirFile`] into a [`LoweredFile`] of Micro-IR CFGs.
 pub fn lower_hir_file(file_id: u32, path: &str, hir: &HirFile) -> LoweredFile {
     let module_consts = collect_unique_module_consts(&hir.consts);
+    let registered_handlers = collect_route_handlers(hir);
+    let mut imports = hir.imports.clone();
     let mut functions = Vec::new();
     let mut direct_findings = Vec::new();
 
@@ -135,13 +162,24 @@ pub fn lower_hir_file(file_id: u32, path: &str, hir: &HirFile) -> LoweredFile {
             hir.language,
             func,
             None,
+            &[],
+            &registered_handlers,
             &module_consts,
             &mut functions,
+            &mut imports,
         );
     }
 
     for cls in &hir.classes {
-        compile_class_into(file_id, hir.language, cls, &module_consts, &mut functions);
+        compile_class_into(
+            file_id,
+            hir.language,
+            cls,
+            &registered_handlers,
+            &module_consts,
+            &mut functions,
+            &mut imports,
+        );
     }
 
     if !hir.top_stmts.is_empty() {
@@ -170,20 +208,22 @@ pub fn lower_hir_file(file_id: u32, path: &str, hir: &HirFile) -> LoweredFile {
             &module_fn,
             "<module>".to_string(),
             None,
+            &[],
             is_script_entry,
             &module_consts,
         );
         compiler.compile_body(&module_fn.body);
-        let (main_fn, nested) = compiler.finish();
+        let (main_fn, nested, syn_imps) = compiler.finish();
         functions.push(main_fn);
         functions.extend(nested);
+        imports.extend(syn_imps);
     }
 
     LoweredFile {
         file_id,
         language: hir.language,
         path: path.to_string(),
-        imports: hir.imports.clone(),
+        imports,
         functions,
         direct_findings,
     }
@@ -202,12 +242,103 @@ fn collect_unique_module_consts(consts: &[(String, HirLiteral)]) -> HashMap<Stri
         .collect()
 }
 
+/// Pre-scans route-registration calls (e.g. `app.get("/path", handler)`, `http.HandleFunc("/p", fn)`)
+/// so referenced callback handlers are marked as entrypoints when compiled.
+fn collect_route_handlers(hir: &HirFile) -> HashSet<String> {
+    let mut out = HashSet::new();
+    collect_route_handlers_stmts(&hir.top_stmts, &mut out);
+    for f in &hir.functions {
+        collect_route_handlers_stmts(&f.body, &mut out);
+    }
+    for c in &hir.classes {
+        for m in &c.methods {
+            collect_route_handlers_stmts(&m.body, &mut out);
+        }
+    }
+    out
+}
+
+fn is_route_registration_call(leaf_low: &str, args: &[HirArg]) -> bool {
+    let is_verb = matches!(
+        leaf_low,
+        "get"
+            | "post"
+            | "put"
+            | "delete"
+            | "patch"
+            | "head"
+            | "options"
+            | "all"
+            | "route"
+            | "handle"
+            | "handlefunc"
+            | "add_url_rule"
+    );
+    if !is_verb || args.len() < 2 {
+        return false;
+    }
+    if matches!(leaf_low, "handlefunc" | "add_url_rule") {
+        return true;
+    }
+    matches!(
+        &args[0].value,
+        HirExpr::Lit {
+            value: HirLiteral::Str(s),
+            ..
+        } if s.starts_with('/')
+    )
+}
+
+fn collect_route_handlers_stmts(stmts: &[HirStmt], out: &mut HashSet<String>) {
+    for s in stmts {
+        match s {
+            HirStmt::Expr { expr, .. }
+            | HirStmt::VarDecl {
+                init: Some(expr), ..
+            }
+            | HirStmt::Assign { value: expr, .. } => collect_route_handlers_expr(expr, out),
+            HirStmt::Block { stmts, .. } => collect_route_handlers_stmts(stmts, out),
+            HirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_route_handlers_stmts(then_body, out);
+                collect_route_handlers_stmts(else_body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_route_handlers_expr(expr: &HirExpr, out: &mut HashSet<String>) {
+    if let HirExpr::Call { callee, args, .. } = expr {
+        let (_, leaf, _) = decompose_callee(callee);
+        if is_route_registration_call(&leaf.to_ascii_lowercase(), args) {
+            for a in args.iter().skip(1) {
+                if let HirExpr::Ident { name, .. } = &a.value {
+                    out.insert(name.to_ascii_lowercase());
+                } else if let HirExpr::Field { field, .. } = &a.value {
+                    out.insert(field.to_ascii_lowercase());
+                }
+            }
+        }
+        collect_route_handlers_expr(callee, out);
+        for a in args {
+            collect_route_handlers_expr(&a.value, out);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compile_class_into(
     file_id: u32,
     language: &'static str,
     cls: &HirClass,
+    registered_handlers: &HashSet<String>,
     module_consts: &HashMap<String, HirLiteral>,
     out: &mut Vec<LoweredFunction>,
+    imports: &mut Vec<HirImport>,
 ) {
     let class_is_test = cls.bases.iter().any(|b| {
         let low = b.to_ascii_lowercase();
@@ -225,17 +356,31 @@ fn compile_class_into(
         let mut all_anns = cls.annotations.clone();
         all_anns.extend(m.annotations.clone());
         m.annotations = all_anns;
-        compile_fn_into(file_id, language, &m, Some(&cls.name), module_consts, out);
+        compile_fn_into(
+            file_id,
+            language,
+            &m,
+            Some(&cls.name),
+            &cls.fields,
+            registered_handlers,
+            module_consts,
+            out,
+            imports,
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_fn_into(
     file_id: u32,
     language: &'static str,
     func: &HirFn,
     class_name: Option<&str>,
+    class_fields: &[HirField],
+    registered_handlers: &HashSet<String>,
     module_consts: &HashMap<String, HirLiteral>,
     out: &mut Vec<LoweredFunction>,
+    imports: &mut Vec<HirImport>,
 ) {
     let cls = class_name.or(func.class_name.as_deref());
     let qname = match cls {
@@ -247,7 +392,8 @@ fn compile_fn_into(
         .iter()
         .map(|p| (p.name.clone(), p.ty.clone(), p.annotations.clone()))
         .collect();
-    let is_entry = is_entrypoint_fn(language, &func.name, &func.annotations, &param_meta);
+    let is_entry = is_entrypoint_fn(language, &func.name, &func.annotations, &param_meta)
+        || registered_handlers.contains(&func.name.to_ascii_lowercase());
 
     let mut compiler = FnCompiler::new(
         file_id,
@@ -255,13 +401,15 @@ fn compile_fn_into(
         func,
         qname,
         cls.map(str::to_string),
+        class_fields,
         is_entry,
         module_consts,
     );
     compiler.compile_body(&func.body);
-    let (lowered, nested) = compiler.finish();
+    let (lowered, nested, syn_imps) = compiler.finish();
     out.push(lowered);
     out.extend(nested);
+    imports.extend(syn_imps);
 }
 
 // -----------------------------------------------------------------------------
@@ -318,6 +466,10 @@ struct FlowState {
     const_strs: HashMap<u16, String>,
     const_regexes: HashMap<u16, String>,
     const_allowlists: HashMap<u16, Vec<String>>,
+    /// Exact element variable IDs for small locally constructed lists (`ArrayList`, `[]`)
+    /// so `list.add`/`remove(const)`/`get(const)` are element-sensitive while dynamic indexing
+    /// falls back to whole-list merged taint.
+    list_elems: HashMap<u16, Vec<u16>>,
     var_templates: HashMap<u16, TemplateVal>,
     var_types: HashMap<u16, String>,
     copy_alias: HashMap<u16, u16>,
@@ -326,6 +478,9 @@ struct FlowState {
     var_html_escaped: HashSet<u16>,
     var_trailing_nl: HashSet<u16>,
     var_canonical_path_src: HashMap<u16, u16>,
+    /// Relational path confinement base (`canon(join(base, rel)) ⊆ base`): tracks `base`
+    /// separately so clearing `HAZ_PATH` on `rel` does not lose `base`'s taint (Law 12).
+    var_confined_base: HashMap<u16, u16>,
     var_url_parsed_from: HashMap<u16, u16>,
     buf_cap_vars: HashMap<u16, u16>,
     /// Dual-lattice typestate: MUST-safe bits (AND-joined across branches).
@@ -343,6 +498,7 @@ impl FlowState {
         self.const_strs.remove(&v);
         self.const_regexes.remove(&v);
         self.const_allowlists.remove(&v);
+        self.list_elems.remove(&v);
         self.var_templates.remove(&v);
         self.copy_alias.remove(&v);
         self.var_pre_strip_var.remove(&v);
@@ -350,6 +506,7 @@ impl FlowState {
         self.var_html_escaped.remove(&v);
         self.var_trailing_nl.remove(&v);
         self.var_canonical_path_src.remove(&v);
+        self.var_confined_base.remove(&v);
         self.var_url_parsed_from.remove(&v);
         self.closure_bindings.remove(&v);
         self.copy_alias.retain(|_, &mut target| target != v);
@@ -365,11 +522,13 @@ impl FlowState {
         copy_entry(&mut self.const_strs, src, dst);
         copy_entry(&mut self.const_regexes, src, dst);
         copy_entry(&mut self.const_allowlists, src, dst);
+        copy_entry(&mut self.list_elems, src, dst);
         copy_entry(&mut self.var_templates, src, dst);
         copy_entry(&mut self.var_types, src, dst);
         copy_entry(&mut self.var_pre_strip_var, src, dst);
         copy_entry(&mut self.var_stripped_chars, src, dst);
         copy_entry(&mut self.var_canonical_path_src, src, dst);
+        copy_entry(&mut self.var_confined_base, src, dst);
         copy_entry(&mut self.var_url_parsed_from, src, dst);
         copy_entry(&mut self.buf_cap_vars, src, dst);
         copy_entry(&mut self.ts_must_safe, src, dst);
@@ -443,6 +602,7 @@ fn merge_snapshots(a: &FlowState, b: &FlowState) -> FlowState {
         const_strs: intersect_map(&a.const_strs, &b.const_strs),
         const_regexes: intersect_map(&a.const_regexes, &b.const_regexes),
         const_allowlists: intersect_map(&a.const_allowlists, &b.const_allowlists),
+        list_elems: intersect_map(&a.list_elems, &b.list_elems),
         var_templates: intersect_map(&a.var_templates, &b.var_templates),
         var_types: intersect_map(&a.var_types, &b.var_types),
         copy_alias: intersect_map(&a.copy_alias, &b.copy_alias),
@@ -459,6 +619,7 @@ fn merge_snapshots(a: &FlowState, b: &FlowState) -> FlowState {
             .copied()
             .collect(),
         var_canonical_path_src: intersect_map(&a.var_canonical_path_src, &b.var_canonical_path_src),
+        var_confined_base: intersect_map(&a.var_confined_base, &b.var_confined_base),
         var_url_parsed_from: intersect_map(&a.var_url_parsed_from, &b.var_url_parsed_from),
         buf_cap_vars: intersect_map(&a.buf_cap_vars, &b.buf_cap_vars),
         ts_must_safe,
@@ -512,6 +673,8 @@ enum GuardAction {
 // Function Compiler (`FnCompiler`)
 // -----------------------------------------------------------------------------
 
+type InstLoc = (u32, u32);
+
 struct FnCompiler<'a> {
     file_id: u32,
     language: &'static str,
@@ -520,9 +683,13 @@ struct FnCompiler<'a> {
     class_name: Option<String>,
     is_entrypoint: bool,
     is_test: bool,
+    has_body: bool,
+    has_explicit_source: bool,
     span: (u32, u32),
     num_params: u32,
     param_names: Vec<String>,
+    param_types: Vec<Option<String>>,
+    field_types: HashMap<String, String>,
     blocks: Vec<BlockBuf>,
     cur_block: u32,
     var_table: HashMap<String, u16>,
@@ -530,6 +697,9 @@ struct FnCompiler<'a> {
     charset_masks: Vec<MapleCharSet128>,
     pending_calls: Vec<(u32, u32, PendingCallSite)>,
     pending_sinks: Vec<(u32, u32, SinkMeta)>,
+    pending_speculative_merges: Vec<(u32, u32, Vec<InstLoc>)>,
+    pending_zero_sinks: Vec<(u32, u32, ZeroCatalogSink)>,
+    synthetic_imports: Vec<HirImport>,
     direct_findings: Vec<DirectFinding>,
     alloc_vars: Vec<(u16, (u32, u32))>,
     escaped_allocs: HashSet<u16>,
@@ -541,15 +711,33 @@ struct FnCompiler<'a> {
 }
 
 impl<'a> FnCompiler<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         file_id: u32,
         language: &'static str,
         func: &HirFn,
         qualified_name: String,
         class_name: Option<String>,
+        class_fields: &[HirField],
         is_entrypoint: bool,
         module_consts: &'a HashMap<String, HirLiteral>,
     ) -> Self {
+        let mut field_types = HashMap::new();
+        for fld in class_fields {
+            if let Some(ty) = &fld.ty {
+                field_types.insert(fld.name.clone(), ty.clone());
+            } else if let Some(HirExpr::Call {
+                callee,
+                is_new: true,
+                ..
+            }) = &fld.init
+            {
+                let (_, leaf, _) = decompose_callee(callee);
+                if !leaf.is_empty() {
+                    field_types.insert(fld.name.clone(), leaf);
+                }
+            }
+        }
         let mut compiler = Self {
             file_id,
             language,
@@ -558,9 +746,13 @@ impl<'a> FnCompiler<'a> {
             class_name,
             is_entrypoint,
             is_test: func.is_test,
+            has_body: !func.body.is_empty(),
+            has_explicit_source: false,
             span: (func.span.start, func.span.end),
             num_params: func.params.len() as u32,
             param_names: func.params.iter().map(|p| p.name.clone()).collect(),
+            param_types: func.params.iter().map(|p| p.ty.clone()).collect(),
+            field_types,
             blocks: vec![BlockBuf::new()],
             cur_block: 0,
             var_table: HashMap::new(),
@@ -568,6 +760,9 @@ impl<'a> FnCompiler<'a> {
             charset_masks: Vec::new(),
             pending_calls: Vec::new(),
             pending_sinks: Vec::new(),
+            pending_speculative_merges: Vec::new(),
+            pending_zero_sinks: Vec::new(),
+            synthetic_imports: Vec::new(),
             direct_findings: Vec::new(),
             alloc_vars: Vec::new(),
             escaped_allocs: HashSet::new(),
@@ -687,7 +882,7 @@ impl<'a> FnCompiler<'a> {
             if is_c_argv {
                 mask |= BIT_CLI_ARG;
             } else if self.is_entrypoint
-                || is_request_param(param.ty.as_deref(), &param.annotations)
+                || is_request_param(self.language, param.ty.as_deref(), &param.annotations)
             {
                 let low = param.name.to_ascii_lowercase();
                 if !matches!(
@@ -707,6 +902,9 @@ impl<'a> FnCompiler<'a> {
         }
         let v = self.alloc_var();
         self.var_table.insert(name.to_string(), v);
+        if let Some(ty) = self.field_types.get(name).cloned() {
+            self.state.var_types.insert(v, ty);
+        }
         if let Some(lit) = self.module_consts.get(name) {
             match lit {
                 HirLiteral::Int(i) => {
@@ -786,7 +984,7 @@ impl<'a> FnCompiler<'a> {
         }
     }
 
-    fn finish(self) -> (LoweredFunction, Vec<LoweredFunction>) {
+    fn finish(self) -> (LoweredFunction, Vec<LoweredFunction>, Vec<HirImport>) {
         let mut flat_blocks = Vec::with_capacity(self.blocks.len());
         let mut flat_insts = Vec::new();
         let mut flat_spans = Vec::new();
@@ -821,6 +1019,26 @@ impl<'a> FnCompiler<'a> {
                 c
             })
             .collect();
+        let speculative_merge_insts = self
+            .pending_speculative_merges
+            .into_iter()
+            .map(|(cb, cli, merges)| {
+                let call_idx = blk_offsets[cb as usize] + cli;
+                let flat_merges = merges
+                    .into_iter()
+                    .map(|(mb, mli)| blk_offsets[mb as usize] + mli)
+                    .collect();
+                (call_idx, flat_merges)
+            })
+            .collect();
+        let zero_catalog_sinks = self
+            .pending_zero_sinks
+            .into_iter()
+            .map(|(cb, cli, mut zs)| {
+                zs.call_inst_idx = blk_offsets[cb as usize] + cli;
+                zs
+            })
+            .collect();
         let has_leak_check_vars = self
             .alloc_vars
             .into_iter()
@@ -835,20 +1053,25 @@ impl<'a> FnCompiler<'a> {
             class_name: self.class_name,
             is_entrypoint: self.is_entrypoint,
             is_test: self.is_test,
+            has_body: self.has_body,
+            has_explicit_source: self.has_explicit_source,
             span: self.span,
             num_params: self.num_params,
             num_vars: self.next_var.max(1),
             param_names: self.param_names,
+            param_types: self.param_types,
             blocks: flat_blocks,
             insts: flat_insts,
             inst_spans: flat_spans,
             charset_masks: self.charset_masks,
             call_sites,
             sink_meta,
+            speculative_merge_insts,
+            zero_catalog_sinks,
             direct_findings: self.direct_findings,
             has_leak_check_vars,
         };
-        (func, self.nested_fns)
+        (func, self.nested_fns, self.synthetic_imports)
     }
 
     // -------------------------------------------------------------------------
@@ -951,13 +1174,15 @@ impl<'a> FnCompiler<'a> {
                     local_fn,
                     qname,
                     self.class_name.clone(),
+                    &[],
                     false,
                     self.module_consts,
                 );
                 sub.compile_body(&local_fn.body);
-                let (lfn, nested) = sub.finish();
+                let (lfn, nested, syn_imps) = sub.finish();
                 self.nested_fns.push(lfn);
                 self.nested_fns.extend(nested);
+                self.synthetic_imports.extend(syn_imps);
             }
         }
     }
@@ -1032,7 +1257,7 @@ impl<'a> FnCompiler<'a> {
             HirTarget::Index { base, index } => {
                 let base_v = self.lower_expr(base);
                 let idx_v = self.lower_expr(index);
-                self.store_index(base_v, idx_v, src, sp);
+                self.store_index(base, base_v, idx_v, src, sp);
             }
             HirTarget::Wildcard => {}
         }
@@ -1108,7 +1333,7 @@ impl<'a> FnCompiler<'a> {
             HirTarget::Index { base, index } => {
                 let base_v = self.lower_expr(base);
                 let idx_v = self.lower_expr(index);
-                self.store_index(base_v, idx_v, rhs_v, sp);
+                self.store_index(base, base_v, idx_v, rhs_v, sp);
                 rhs_v
             }
             HirTarget::Destructure(items) => {
@@ -1138,12 +1363,38 @@ impl<'a> FnCompiler<'a> {
                 message: format!("TLS certificate verification disabled via `{field}`."),
             });
         }
-        let flow = field.to_ascii_lowercase();
-        if matches!(
-            flow.as_str(),
-            "innerhtml" | "outerhtml" | "dangerouslysetinnerhtml"
+        let base_expr_low = expr_dotted_path(base_expr).map(|s| s.to_ascii_lowercase());
+        let base_type_low = self
+            .state
+            .var_types
+            .get(&base_v)
+            .map(|s| s.to_ascii_lowercase());
+        if let Some(frule) = lookup_field_sink(
+            self.language,
+            field,
+            base_expr_low.as_deref(),
+            base_type_low.as_deref(),
         ) {
-            self.emit_sink_with_meta(3, HAZ_XSS, Some("html"), val_v, sp);
+            self.emit_sink_with_meta(
+                frule.rule_id,
+                frule.hazard_mask,
+                frule.secondary_lang,
+                val_v,
+                sp,
+            );
+        } else if field.eq_ignore_ascii_case("arguments")
+            && (self.state.ts_may_unsafe.get(&base_v).copied().unwrap_or(0) & TS_SHELL_CMD) != 0
+        {
+            self.emit_sink_with_meta(2, HAZ_CMDI, Some("bash"), val_v, sp);
+        }
+        if field.eq_ignore_ascii_case("filename")
+            && self
+                .state
+                .const_strs
+                .get(&val_v)
+                .is_some_and(|s| is_shell_binary(s))
+        {
+            *self.state.ts_may_unsafe.entry(base_v).or_insert(0) |= TS_SHELL_CMD;
         }
         self.escaped_allocs.insert(val_v);
         self.escaped_allocs.insert(self.state.resolve_alias(val_v));
@@ -1162,9 +1413,29 @@ impl<'a> FnCompiler<'a> {
         }
     }
 
-    fn store_index(&mut self, base_v: u16, idx_v: u16, val_v: u16, sp: (u32, u32)) {
+    fn store_index(
+        &mut self,
+        base_expr: &HirExpr,
+        base_v: u16,
+        idx_v: u16,
+        val_v: u16,
+        sp: (u32, u32),
+    ) {
         self.state.const_allowlists.remove(&base_v);
         self.escaped_allocs.insert(val_v);
+        let base_expr_low = expr_dotted_path(base_expr).map(|s| s.to_ascii_lowercase());
+        let base_type_low = self
+            .state
+            .var_types
+            .get(&base_v)
+            .map(|s| s.to_ascii_lowercase());
+        if let Some(irule) = lookup_index_sink(
+            self.language,
+            base_expr_low.as_deref(),
+            base_type_low.as_deref(),
+        ) {
+            self.emit_sink_with_meta(irule.rule_id, irule.hazard_mask, None, val_v, sp);
+        }
         if matches!(self.language, "c" | "cpp") {
             self.emit_uaf_check(base_v, sp);
             if let Some(&cap_v) = self.state.buf_cap_vars.get(&base_v) {
@@ -1263,19 +1534,32 @@ impl<'a> FnCompiler<'a> {
 
             self.state = entry_state.clone();
             self.switch_to(arm_blk);
-            let pat_lits: Vec<String> = arm
-                .patterns
-                .iter()
-                .filter_map(|p| match p {
+            let mut pat_lits = Vec::new();
+            let mut all_const_pats = !arm.patterns.is_empty();
+            for p in &arm.patterns {
+                match p {
                     HirExpr::Lit {
                         value: HirLiteral::Str(s),
                         ..
-                    } => Some(s.clone()),
-                    _ => None,
-                })
-                .collect();
-            if !pat_lits.is_empty()
-                && pat_lits.len() == arm.patterns.len()
+                    } => pat_lits.push(s.clone()),
+                    HirExpr::List { elements, .. } if !elements.is_empty() => {
+                        for el in elements {
+                            if let HirExpr::Lit {
+                                value: HirLiteral::Str(s),
+                                ..
+                            } = el
+                            {
+                                pat_lits.push(s.clone());
+                            } else {
+                                all_const_pats = false;
+                            }
+                        }
+                    }
+                    _ => all_const_pats = false,
+                }
+            }
+            if all_const_pats
+                && !pat_lits.is_empty()
                 && let Some(cs) = charset_for_literal_allowlist(&pat_lits)
             {
                 self.apply_guards(
@@ -1437,6 +1721,7 @@ impl<'a> FnCompiler<'a> {
             HirExpr::Ident { name, .. } => {
                 if let Some(mask) = lookup_source_expr(self.language, name) {
                     let v = self.alloc_var();
+                    self.has_explicit_source = true;
                     self.emit_source(v, mask, sp);
                     return v;
                 }
@@ -1447,6 +1732,7 @@ impl<'a> FnCompiler<'a> {
                     && let Some(mask) = lookup_source_expr(self.language, &path)
                 {
                     let v = self.alloc_var();
+                    self.has_explicit_source = true;
                     self.emit_source(v, mask, sp);
                     return v;
                 }
@@ -1469,6 +1755,11 @@ impl<'a> FnCompiler<'a> {
                     fnv1a_56(field.as_bytes()),
                     sp,
                 );
+                if matches!(base.as_ref(), HirExpr::Ident { name, .. } if matches!(name.as_str(), "this" | "self"))
+                    && let Some(ty) = self.field_types.get(field).cloned()
+                {
+                    self.state.var_types.insert(dst, ty);
+                }
                 dst
             }
             HirExpr::Index { base, index, .. } => {
@@ -1477,6 +1768,7 @@ impl<'a> FnCompiler<'a> {
                 {
                     let _ = self.lower_expr(index);
                     let v = self.alloc_var();
+                    self.has_explicit_source = true;
                     self.emit_source(v, mask, sp);
                     return v;
                 }
@@ -1497,6 +1789,16 @@ impl<'a> FnCompiler<'a> {
                     }
                 }
                 let dst = self.alloc_var();
+                if let Some(elems) = self.state.list_elems.get(&base_v).cloned()
+                    && let Some(&idx_i) = self.state.const_ints.get(&idx_v)
+                    && idx_i >= 0
+                    && (idx_i as usize) < elems.len()
+                {
+                    let ev = elems[idx_i as usize];
+                    self.emit_copy(dst, ev, sp);
+                    self.state.copy_meta(ev, dst);
+                    return dst;
+                }
                 if let Some(ks) = self.state.const_strs.get(&idx_v).cloned() {
                     self.emit_op(OP_LOAD_KEY, 1, dst, base_v, 0, fnv1a_56(ks.as_bytes()), sp);
                 } else {
@@ -1581,9 +1883,11 @@ impl<'a> FnCompiler<'a> {
             HirExpr::List { elements, .. } => {
                 let dst = self.alloc_clean(CONST_TOP_VAL, sp);
                 let mut lits = Vec::new();
+                let mut elem_vars = Vec::with_capacity(elements.len());
                 let mut all_const = !elements.is_empty();
                 for el in elements {
                     let ev = self.lower_expr(el);
+                    elem_vars.push(ev);
                     if let Some(s) = self.state.const_strs.get(&ev) {
                         lits.push(s.clone());
                     } else {
@@ -1593,6 +1897,9 @@ impl<'a> FnCompiler<'a> {
                 }
                 if all_const {
                     self.state.const_allowlists.insert(dst, lits);
+                }
+                if elem_vars.len() <= 32 {
+                    self.state.list_elems.insert(dst, elem_vars);
                 }
                 dst
             }
@@ -1708,8 +2015,16 @@ impl<'a> FnCompiler<'a> {
 
         if op == BinOp::Mod && self.state.const_strs.contains_key(&lv) {
             let fmt = self.state.const_strs[&lv].clone();
-            let tpl = build_printf_template(&fmt, &[rv], &self.state.const_strs);
-            self.emit_merge(MERGE_STR_CONCAT, dst, lv, rv, sp);
+            let (tpl, used_vars) = build_printf_template(&fmt, &[rv], &self.state.const_strs);
+            if used_vars.is_empty() {
+                self.emit_kill(dst, pack_const_str(fnv1a_56(tpl.text.as_bytes())), sp);
+                self.state.const_strs.insert(dst, tpl.text.clone());
+            } else {
+                self.emit_copy(dst, lv, sp);
+                for av in used_vars {
+                    self.emit_merge(MERGE_STR_CONCAT, dst, dst, av, sp);
+                }
+            }
             self.state.var_templates.insert(dst, tpl);
             return dst;
         }
@@ -1907,13 +2222,15 @@ impl<'a> FnCompiler<'a> {
             &closure_fn,
             qname.clone(),
             self.class_name.clone(),
+            &[],
             false,
             self.module_consts,
         );
         sub.compile_body(&closure_fn.body);
-        let (lfn, nested) = sub.finish();
+        let (lfn, nested, syn_imps) = sub.finish();
         self.nested_fns.push(lfn);
         self.nested_fns.extend(nested);
+        self.synthetic_imports.extend(syn_imps);
 
         let dst = self.alloc_clean(CONST_TOP_VAL, sp);
         self.state.closure_bindings.insert(dst, (qname, captured));
@@ -1942,8 +2259,76 @@ impl<'a> FnCompiler<'a> {
 
         let mut arg_vars = Vec::with_capacity(args.len());
         let mut const_arg_strs = Vec::with_capacity(args.len());
-        for a in args {
+        let is_route_reg = is_route_registration_call(&method_leaf.to_ascii_lowercase(), args);
+        for (arg_idx, a) in args.iter().enumerate() {
+            // Inline route handler closures (`app.get("/x", (req, res) => ...)`) are HTTP entrypoints.
+            if is_route_reg
+                && arg_idx >= 1
+                && let HirExpr::Closure { params, body, .. } = &a.value
+            {
+                let prev_len = self.nested_fns.len();
+                let own_param_count = params.len().min(MAPLE_MAX_PARAMS);
+                let av = self.lift_closure(params, body, sp);
+                let captured_outer = self
+                    .state
+                    .closure_bindings
+                    .get(&av)
+                    .map(|(_, caps)| caps.clone())
+                    .unwrap_or_default();
+                if let Some(lifted) = self.nested_fns.get_mut(prev_len) {
+                    lifted.is_entrypoint = true;
+                    // Seed ONLY the closure's own declared parameters — NEVER captured outer variables!
+                    for p in 0..own_param_count {
+                        let p_low = lifted
+                            .param_names
+                            .get(p)
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if !matches!(
+                            p_low.as_str(),
+                            "self" | "this" | "cls" | "res" | "resp" | "response" | "w" | "out"
+                        ) && let Some(inst) = lifted.insts.get_mut(p)
+                            && inst.op == OP_SOURCE
+                        {
+                            inst.imm |= BIT_HTTP_PARAM;
+                        }
+                    }
+                    // For captured outer constants (e.g. `const BASE = path.resolve("/srv/docs")`),
+                    // kill placeholder `ALL_INJECTION_HAZ` so merging with a sanitized param cannot
+                    // fabricate a false hazard bit!
+                    for (ci, &outer_v) in captured_outer.iter().enumerate() {
+                        let p = own_param_count + ci;
+                        if let Some(inst) = lifted.insts.get_mut(p)
+                            && inst.op == OP_SOURCE
+                        {
+                            if let Some(cs) = self.state.const_strs.get(&outer_v) {
+                                inst.op = OP_KILL;
+                                inst.imm = pack_const_str(fnv1a_56(cs.as_bytes())) as u64;
+                            } else if let Some(&ci_val) = self.state.const_ints.get(&outer_v) {
+                                inst.op = OP_KILL;
+                                inst.imm = pack_const_int(ci_val) as u64;
+                            } else if let Some(&cb_val) = self.state.const_bools.get(&outer_v) {
+                                inst.op = OP_KILL;
+                                inst.imm = pack_const_int(i64::from(cb_val)) as u64;
+                            }
+                        }
+                    }
+                }
+                const_arg_strs.push(None);
+                arg_vars.push(av);
+                continue;
+            }
             let av = self.lower_expr(&a.value);
+            // C/C++ `&out_ptr` passed as an out-parameter may initialize the pointer (e.g. `strtol(s, &end, 10)`).
+            if matches!(self.language, "c" | "cpp")
+                && let HirExpr::AddressOf { expr: inner, .. } = &a.value
+                && let Some(iv) = self.resolve_expr_var(inner)
+            {
+                self.emit_ts(TS_OP_CLEAR, iv, 0, TS_MAYBE_NULL, sp);
+                if let Some(e) = self.state.ts_may_unsafe.get_mut(&iv) {
+                    *e &= !TS_MAYBE_NULL;
+                }
+            }
             if let Some(aname) = &a.name {
                 let bv = self.state.const_bools.get(&av).copied();
                 let iv = self.state.const_ints.get(&av).copied();
@@ -1961,6 +2346,76 @@ impl<'a> FnCompiler<'a> {
 
         let leaf_low = method_leaf.to_ascii_lowercase();
         let full_low = full_callee.to_ascii_lowercase();
+
+        // Record PHP `require_once`/`include` and CommonJS `require` with constant path as workspace imports
+        if matches!(
+            leaf_low.as_str(),
+            "require" | "require_once" | "include" | "include_once"
+        ) && let Some(Some(mod_path)) = const_arg_strs.first()
+        {
+            self.synthetic_imports.push(HirImport {
+                module: mod_path.clone(),
+                names: Vec::new(),
+                span: Span::new(sp.0, sp.1),
+            });
+        }
+
+        // Rust numeric `.parse::<T>()` (`i8`..`u128`/`usize`/`isize`/`f32`/`f64`) -> numeric sanitizer
+        if self.language == "rust"
+            && let Some(rv) = recv_var
+            && (leaf_low == "parse" || leaf_low.starts_with("parse::<"))
+            && arg_vars.is_empty()
+            && is_rust_numeric_parse(&full_low, &leaf_low)
+        {
+            let dst = self.alloc_var();
+            self.emit_copy(dst, rv, sp);
+            self.emit_san(dst, dst, ALL_INJECTION_HAZ, sp);
+            self.emit_cs_inter(dst, dst, NUMERIC_CHARSET, sp);
+            return dst;
+        }
+
+        let ctor_leaf = leaf_low.split('<').next().unwrap_or(&leaf_low).trim();
+
+        // Empty list/map constructors (`new ArrayList<>()`, `new LinkedList<>()`, `new HashMap<>()`)
+        if is_new
+            && matches!(
+                ctor_leaf,
+                "arraylist"
+                    | "linkedlist"
+                    | "vector"
+                    | "list"
+                    | "hashmap"
+                    | "treemap"
+                    | "linkedhashmap"
+                    | "concurrenthashmap"
+                    | "hashtable"
+                    | "map"
+                    | "dictionary"
+            )
+            && arg_vars.is_empty()
+        {
+            let dst = self.alloc_clean(CONST_TOP_VAL, sp);
+            self.state.var_types.insert(dst, ctor_leaf.to_string());
+            if matches!(ctor_leaf, "arraylist" | "linkedlist" | "vector" | "list") {
+                self.state.list_elems.insert(dst, Vec::new());
+            }
+            return dst;
+        }
+
+        // In-memory string builder constructors (`new StringBuilder("SELECT ")`, `new StringBuffer(...)`)
+        if is_new && matches!(ctor_leaf, "stringbuilder" | "stringbuffer" | "stringwriter") {
+            let dst = self.alloc_clean(CONST_TOP_VAL, sp);
+            self.state.var_types.insert(dst, ctor_leaf.to_string());
+            if let Some(&a0) = arg_vars.first() {
+                self.emit_copy(dst, a0, sp);
+                self.state.copy_meta(a0, dst);
+            } else {
+                self.state
+                    .var_templates
+                    .insert(dst, TemplateVal::from_literal(String::new()));
+            }
+            return dst;
+        }
 
         // PHP `curl_setopt` TLS bypass & SSRF
         if leaf_low == "curl_setopt" && args.len() >= 3 {
@@ -1981,8 +2436,46 @@ impl<'a> FnCompiler<'a> {
             }
         }
 
-        // 1. Container mutators invalidate immutable constant allowlists
-        if matches!(
+        // 1. Container mutators: key-sensitive `OP_STORE_KEY` for `map.put(k, v)`/`map.set(k, v)`,
+        //    element-sensitive tracking for small lists (`add`/`remove(idx)`), and allowlist invalidation.
+        if matches!(leaf_low.as_str(), "put" | "set")
+            && let Some(rv) = recv_var
+            && arg_vars.len() == 2
+        {
+            self.state.const_allowlists.remove(&rv);
+            let kv = arg_vars[0];
+            let vv = arg_vars[1];
+            if let Some(elems) = self.state.list_elems.get_mut(&rv) {
+                if let Some(&idx_i) = self.state.const_ints.get(&kv)
+                    && idx_i >= 0
+                    && (idx_i as usize) < elems.len()
+                {
+                    elems[idx_i as usize] = vv;
+                } else {
+                    self.state.list_elems.remove(&rv);
+                }
+            }
+            if let Some(ks) = self.state.const_strs.get(&kv).cloned() {
+                self.emit_op(OP_STORE_KEY, 1, rv, 0, vv, fnv1a_56(ks.as_bytes()), sp);
+            } else {
+                self.emit_op(OP_STORE_KEY, 0, rv, kv, vv, 0, sp);
+            }
+        } else if leaf_low == "remove"
+            && let Some(rv) = recv_var
+            && arg_vars.len() == 1
+        {
+            self.state.const_allowlists.remove(&rv);
+            if let Some(elems) = self.state.list_elems.get_mut(&rv) {
+                if let Some(&idx_i) = self.state.const_ints.get(&arg_vars[0])
+                    && idx_i >= 0
+                    && (idx_i as usize) < elems.len()
+                {
+                    elems.remove(idx_i as usize);
+                } else {
+                    self.state.list_elems.remove(&rv);
+                }
+            }
+        } else if matches!(
             leaf_low.as_str(),
             "append"
                 | "push"
@@ -1991,14 +2484,23 @@ impl<'a> FnCompiler<'a> {
                 | "insert"
                 | "unshift"
                 | "splice"
-                | "put"
-                | "set"
                 | "array_push"
                 | "array_unshift"
                 | "array_splice"
         ) {
             if let Some(rv) = recv_var {
                 self.state.const_allowlists.remove(&rv);
+                if matches!(leaf_low.as_str(), "add" | "append" | "push") && arg_vars.len() == 1 {
+                    if let Some(elems) = self.state.list_elems.get_mut(&rv) {
+                        if elems.len() < 32 {
+                            elems.push(arg_vars[0]);
+                        } else {
+                            self.state.list_elems.remove(&rv);
+                        }
+                    }
+                } else {
+                    self.state.list_elems.remove(&rv);
+                }
                 for &av in &arg_vars {
                     self.emit_merge(0, rv, rv, av, sp);
                 }
@@ -2009,6 +2511,7 @@ impl<'a> FnCompiler<'a> {
                 )
             {
                 self.state.const_allowlists.remove(&a0);
+                self.state.list_elems.remove(&a0);
                 for &av in &arg_vars[1..] {
                     self.emit_merge(0, a0, a0, av, sp);
                 }
@@ -2088,10 +2591,20 @@ impl<'a> FnCompiler<'a> {
             let dst = self.alloc_var();
             self.emit_copy(dst, sv, sp);
             self.state.copy_meta(sv, dst);
+            // Multi-arg `path.resolve(base, rel, ...)` joins all segments before canonicalizing!
+            if arg_vars.len() > 1 {
+                self.state.const_strs.remove(&dst);
+                for &extra in &arg_vars[1..] {
+                    self.emit_merge(MERGE_STR_CONCAT, dst, dst, extra, sp);
+                }
+            }
             if leaf_low != "clean" {
-                self.state
-                    .var_canonical_path_src
-                    .insert(dst, self.state.resolve_alias(sv));
+                let src_root = if arg_vars.len() > 1 {
+                    self.state.resolve_alias(*arg_vars.last().unwrap())
+                } else {
+                    self.state.resolve_alias(sv)
+                };
+                self.state.var_canonical_path_src.insert(dst, src_root);
             }
             return dst;
         }
@@ -2109,16 +2622,22 @@ impl<'a> FnCompiler<'a> {
             return dst;
         }
 
-        // 5. String formatting & path joining
-        if let Some(fmt_dst) =
-            self.try_lower_string_format(&full_low, &leaf_low, recv_var, &arg_vars, sp)
-        {
-            return fmt_dst;
-        }
-
-        // 6. C/C++ format string & memory-copy bounds checks
+        // 5. C/C++ format string & memory-copy bounds checks (MUST run before format lowering!)
         if matches!(self.language, "c" | "cpp") {
             self.check_c_memory_and_format_calls(&leaf_low, &arg_vars, &const_arg_strs, sp);
+        }
+
+        // 6. String formatting & path joining (Theorem 1A)
+        if let Some(fmt_dst) = self.try_lower_string_format(
+            &full_low,
+            &leaf_low,
+            recv_var,
+            recv_expr_lower.as_deref(),
+            &arg_vars,
+            is_new,
+            sp,
+        ) {
+            return fmt_dst;
         }
 
         // 7. Single-byte `.replace` & regex strip (Law 7 & Law 11)
@@ -2182,6 +2701,13 @@ impl<'a> FnCompiler<'a> {
             if let Some(payload_v) = payload_opt {
                 let dst = self.alloc_var();
                 self.emit_copy(dst, payload_v, sp);
+                let pre_origin = self
+                    .state
+                    .var_pre_strip_var
+                    .get(&payload_v)
+                    .copied()
+                    .unwrap_or(payload_v);
+                self.state.var_pre_strip_var.insert(dst, pre_origin);
                 if san_rule.clear_mask != 0 {
                     self.emit_san(dst, dst, san_rule.clear_mask, sp);
                 }
@@ -2211,6 +2737,27 @@ impl<'a> FnCompiler<'a> {
             }
         }
 
+        // 10b. Reversible Decoders (Theorem 1C): propagate taint & restore ALL_INJECTION_HAZ + ALL charset
+        // from pre-encoded/pre-guarded provenance while keeping clean inputs clean!
+        if is_reversible_decoder(&full_callee, &method_leaf)
+            && let Some(payload_v) = arg_vars.first().copied().or(recv_var)
+        {
+            let dst = self.alloc_var();
+            let origin_v = self
+                .state
+                .var_pre_strip_var
+                .get(&payload_v)
+                .copied()
+                .unwrap_or(payload_v);
+            if origin_v != payload_v {
+                self.emit_merge(0, dst, payload_v, origin_v, sp);
+            } else {
+                self.emit_copy(dst, payload_v, sp);
+            }
+            self.state.var_pre_strip_var.insert(dst, origin_v);
+            return dst;
+        }
+
         // 11. PHP `file_get_contents("php://input")` is an HTTP body source
         if leaf_low == "file_get_contents"
             && const_arg_strs
@@ -2219,6 +2766,7 @@ impl<'a> FnCompiler<'a> {
                 .is_some_and(|s| s.eq_ignore_ascii_case("php://input"))
         {
             let dst = self.alloc_var();
+            self.has_explicit_source = true;
             self.emit_source(dst, BIT_HTTP_BODY | ALL_INJECTION_HAZ, sp);
             return dst;
         }
@@ -2226,8 +2774,22 @@ impl<'a> FnCompiler<'a> {
         // 12. Source calls (`catalog::lookup_source_call`)
         if let Some(src_mask) = lookup_source_call(self.language, &full_callee, &method_leaf) {
             let dst = self.alloc_var();
+            self.has_explicit_source = true;
             self.emit_source(dst, src_mask, sp);
             if matches!(leaf_low.as_str(), "gets" | "fgets")
+                && let Some(&buf_v) = arg_vars.first()
+            {
+                self.emit_source(buf_v, src_mask, sp);
+            } else if self.language == "bash" && leaf_low == "read" {
+                for (i, a) in args.iter().enumerate() {
+                    if let HirExpr::Ident { name, .. } = &a.value
+                        && !name.starts_with('-')
+                    {
+                        self.emit_source(arg_vars[i], src_mask, sp);
+                    }
+                }
+            } else if self.language == "rust"
+                && leaf_low == "read_line"
                 && let Some(&buf_v) = arg_vars.first()
             {
                 self.emit_source(buf_v, src_mask, sp);
@@ -2235,33 +2797,97 @@ impl<'a> FnCompiler<'a> {
             return dst;
         }
 
-        // 13. Declarative Sink calls (`catalog::lookup_sink`) — MUST run before generic `dict.get(k)`!
-        let matched_sink = if let Some(sink_rule) = lookup_sink(
+        // 13. Declarative Sink calls (`catalog::lookup_sink`) — MUST run before generic `.get(k)`!
+        let (matched_sink, is_shell_builder_ret) = if let Some(sink_rule) = lookup_sink(
             self.language,
             &full_callee,
             &method_leaf,
             recv_expr_lower.as_deref(),
             recv_type_lower.as_deref(),
         ) {
-            self.lower_sink_call(
+            let shell_ret = self.lower_sink_call(
                 sink_rule, &full_low, &leaf_low, recv_var, args, &arg_vars, sp,
             );
-            true
+            (true, shell_ret)
         } else {
-            false
+            (false, false)
         };
 
-        // Single-arg dictionary `.get(key)` may return None/null -> TS_MAYBE_NULL
+        // Fluent shell command builder `.arg(x)` / `.args(xs)` (Theorem 5)
         if !matched_sink
-            && leaf_low == "get"
+            && matches!(leaf_low.as_str(), "arg" | "args")
             && let Some(rv) = recv_var
-            && arg_vars.len() == 1
+        {
+            if (self.state.ts_may_unsafe.get(&rv).copied().unwrap_or(0) & TS_SHELL_CMD) != 0 {
+                for &av in &arg_vars {
+                    self.emit_sink_with_meta(2, HAZ_CMDI, Some("bash"), av, sp);
+                }
+                let dst = self.alloc_clean(CONST_TOP_VAL, sp);
+                *self.state.ts_may_unsafe.entry(dst).or_insert(0) |= TS_SHELL_CMD;
+                return dst;
+            }
+            // Safe non-shell command builder (`Command::new("ls").arg(user)`): propagate clean builder
+            let dst = self.alloc_clean(CONST_TOP_VAL, sp);
+            return dst;
+        }
+
+        // Single-arg and 2-arg `.get(key, [default])` / `.getOrDefault(key, default)` / `.fetch` (Theorem 1B)
+        if !matched_sink
+            && matches!(
+                leaf_low.as_str(),
+                "get" | "getordefault" | "get_or_default" | "fetch"
+            )
+            && let Some(rv) = recv_var
+            && (arg_vars.len() == 1 || arg_vars.len() == 2)
         {
             let dst = self.alloc_var();
-            self.emit_op(OP_LOAD_KEY, 0, dst, rv, arg_vars[0], 0, sp);
-            self.emit_ts(TS_OP_SET, dst, 0, TS_MAYBE_NULL, sp);
-            *self.state.ts_may_unsafe.entry(dst).or_insert(0) |= TS_MAYBE_NULL;
+            if arg_vars.len() == 1
+                && let Some(elems) = self.state.list_elems.get(&rv).cloned()
+                && let Some(&idx_i) = self.state.const_ints.get(&arg_vars[0])
+                && idx_i >= 0
+                && (idx_i as usize) < elems.len()
+            {
+                let ev = elems[idx_i as usize];
+                self.emit_copy(dst, ev, sp);
+                self.state.copy_meta(ev, dst);
+                return dst;
+            }
+            if let Some(ks) = self.state.const_strs.get(&arg_vars[0]).cloned() {
+                self.emit_op(OP_LOAD_KEY, 1, dst, rv, 0, fnv1a_56(ks.as_bytes()), sp);
+            } else {
+                self.emit_op(OP_LOAD_KEY, 0, dst, rv, arg_vars[0], 0, sp);
+            }
+            if arg_vars.len() == 1 && leaf_low == "get" {
+                self.emit_ts(TS_OP_SET, dst, 0, TS_MAYBE_NULL, sp);
+                *self.state.ts_may_unsafe.entry(dst).or_insert(0) |= TS_MAYBE_NULL;
+            } else if arg_vars.len() == 2 {
+                let def_v = arg_vars[1];
+                let is_const_def = self.state.const_strs.contains_key(&def_v)
+                    || self.state.const_ints.contains_key(&def_v)
+                    || self.state.const_bools.contains_key(&def_v);
+                if !is_const_def {
+                    self.emit_merge(0, dst, dst, def_v, sp);
+                }
+            }
             return dst;
+        }
+
+        // In-memory string builder `.append(x)` / `.push_str(x)` / `.write_str(x)` / `.writestring(x)` (Theorem 1D)
+        if !matched_sink
+            && matches!(
+                leaf_low.as_str(),
+                "append" | "push_str" | "write_str" | "writestring"
+            )
+            && let Some(rv) = recv_var
+            && let Some(&a0) = arg_vars.first()
+        {
+            let combined_tpl = self.combine_templates(rv, a0);
+            self.emit_merge(MERGE_STR_CONCAT, rv, rv, a0, sp);
+            self.state.const_strs.remove(&rv);
+            if let Some(tpl) = combined_tpl {
+                self.state.var_templates.insert(rv, tpl);
+            }
+            return rv;
         }
 
         // 14. Higher-order callback invocation (e.g. `[raw].map(x => eval(x))`)
@@ -2274,7 +2900,7 @@ impl<'a> FnCompiler<'a> {
         {
             let mut cb_args = vec![rv];
             cb_args.extend(captured);
-            return self.emit_user_call(&closure_qname, None, None, &cb_args, sp);
+            return self.emit_user_call(&closure_qname, None, None, &cb_args, false, false, sp);
         }
 
         // 15. User-defined / inter-procedural call site (or direct local closure call)
@@ -2285,22 +2911,57 @@ impl<'a> FnCompiler<'a> {
         {
             let mut all_args = arg_vars;
             all_args.extend(captured);
-            return self.emit_user_call(&closure_qname, None, None, &all_args, sp);
+            return self.emit_user_call(&closure_qname, None, None, &all_args, false, false, sp);
         }
 
-        let dst = self.emit_user_call(&full_callee, recv_var, recv_type_lower, &arg_vars, sp);
-        if is_new && !method_leaf.is_empty() {
-            self.state.var_types.insert(dst, method_leaf);
+        let allow_speculative = !matched_sink
+            && !is_pure_predicate_or_numeric(&leaf_low)
+            && !is_prepared_param_setter(&leaf_low);
+        let allow_zero_cat = !matched_sink && !is_non_exec_for_zero_catalog(&full_low, &leaf_low);
+        let dst = self.emit_user_call(
+            &full_callee,
+            recv_var,
+            recv_type_lower,
+            &arg_vars,
+            allow_speculative,
+            allow_zero_cat,
+            sp,
+        );
+        if is_shell_builder_ret {
+            *self.state.ts_may_unsafe.entry(dst).or_insert(0) |= TS_SHELL_CMD;
+        }
+        if !matched_sink && is_string_view_passthrough(&leaf_low) {
+            let src_tpl = recv_var
+                .and_then(|rv| self.state.var_templates.get(&rv).cloned())
+                .or_else(|| {
+                    arg_vars
+                        .first()
+                        .and_then(|av| self.state.var_templates.get(av).cloned())
+                });
+            if let Some(tpl) = src_tpl {
+                self.state.var_templates.insert(dst, tpl);
+            }
+            if let Some(rv) = recv_var
+                && self.state.var_html_escaped.contains(&rv)
+            {
+                self.state.var_html_escaped.insert(dst);
+            }
+        }
+        if is_new && !ctor_leaf.is_empty() {
+            self.state.var_types.insert(dst, ctor_leaf.to_string());
         }
         dst
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_user_call(
         &mut self,
         callee_name: &str,
         recv_var: Option<u16>,
         receiver_type: Option<String>,
         arg_vars: &[u16],
+        allow_speculative: bool,
+        allow_zero_catalog: bool,
         sp: (u32, u32),
     ) -> u16 {
         for (i, &av) in arg_vars.iter().take(MAPLE_MAX_PARAMS).enumerate() {
@@ -2328,9 +2989,60 @@ impl<'a> FnCompiler<'a> {
                 span: sp,
             },
         ));
+
+        // Theorem 1D: Speculative external-call value propagation (neutralized to OP_NOP by
+        // `linker.rs` whenever `OP_CALL_SUMMARY` resolves to an internal workspace function!).
+        if allow_speculative {
+            let mut spec_merges = Vec::new();
+            if let Some(rv) = recv_var {
+                let m = self.emit_op(OP_MERGE, 0, dst, dst, rv, 0, sp);
+                spec_merges.push(m);
+            }
+            for &av in arg_vars {
+                let is_const = self.state.const_strs.contains_key(&av)
+                    || self.state.const_ints.contains_key(&av)
+                    || self.state.const_bools.contains_key(&av);
+                if !is_const {
+                    let m = self.emit_op(OP_MERGE, 0, dst, dst, av, 0, sp);
+                    spec_merges.push(m);
+                }
+            }
+            if !spec_merges.is_empty() {
+                self.pending_speculative_merges
+                    .push((blk_id, local_idx, spec_merges));
+            }
+        }
+
+        // Theorem 2: Zero-catalog embedded-sink candidate recording (removed by `linker.rs`
+        // if the call resolves internally; proven in Pass 3 by `detect_and_prove_embedded_shape`).
+        if allow_zero_catalog {
+            for &av in arg_vars {
+                if let Some(tpl) = self.state.var_templates.get(&av)
+                    && !tpl.holes.is_empty()
+                {
+                    let skel = strip_hole_sentinels(&tpl.text);
+                    self.pending_zero_sinks.push((
+                        blk_id,
+                        local_idx,
+                        ZeroCatalogSink {
+                            call_inst_idx: 0,
+                            arg_var: av,
+                            template: tpl.text.clone(),
+                            const_skeleton: skel,
+                            holes: tpl.holes.clone(),
+                            trailing_only_nl: self.state.var_trailing_nl.contains(&av),
+                            span: sp,
+                        },
+                    ));
+                }
+            }
+        }
+
         dst
     }
 
+    /// Lowers a matched declarative sink call; returns `true` if this call constructs a
+    /// shell command builder (`Command::new("sh")`, `new ProcessBuilder("sh")`, etc.).
     #[allow(clippy::too_many_arguments)]
     fn lower_sink_call(
         &mut self,
@@ -2341,26 +3053,55 @@ impl<'a> FnCompiler<'a> {
         args: &[HirArg],
         arg_vars: &[u16],
         sp: (u32, u32),
-    ) {
-        if rule.rule_id == 1
-            && let Some(param_idx) = rule.param_sql_arg
-            && arg_vars.len() > param_idx
-            && let Some(&sql_v) = arg_vars.first()
-            && self.state.const_strs.contains_key(&sql_v)
-        {
-            return;
+    ) -> bool {
+        if rule.rule_id == 1 {
+            // Parameterized query with constant SQL string (`cursor.execute("SELECT %s", [x])`)
+            if let Some(param_idx) = rule.param_sql_arg
+                && arg_vars.len() > param_idx
+                && let Some(&sql_v) = arg_vars.first()
+                && self.state.const_strs.contains_key(&sql_v)
+            {
+                return false;
+            }
+            // Prepared-statement bind-parameter array (`$stmt->execute([$sku])` in PHP PDO)
+            if args
+                .first()
+                .is_some_and(|a| matches!(a.value, HirExpr::List { .. } | HirExpr::Map { .. }))
+            {
+                return false;
+            }
         }
-        if rule.rule_id == 2
-            && rule.array_execve_safe
-            && self.is_execve_call_safe(full_low, args, arg_vars)
+        if rule.rule_id == 7
+            && matches!(self.language, "php" | "php_only")
+            && args.len() >= 2
+            && php_xml_args_safe_nonet(&args[1..])
         {
-            return;
+            return false;
+        }
+        if rule.rule_id == 2 && rule.array_execve_safe {
+            let is_shell_builder = self.execve_invokes_shell_binary(full_low, args, arg_vars);
+            if self.is_execve_call_safe(full_low, args, arg_vars) {
+                return false;
+            }
+            // Unsafe execve / shell invocation (e.g. `exec.Command("sh", "-c", cmd)`,
+            // `subprocess.run("cmd " + x, shell=True)`, `Command::new(tainted)`):
+            // check ALL arguments (not just arg 0 which may be `"sh"`!).
+            for &av in arg_vars {
+                self.emit_sink_with_meta(
+                    rule.rule_id,
+                    rule.hazard_mask,
+                    rule.secondary_lang,
+                    av,
+                    sp,
+                );
+            }
+            return is_shell_builder;
         }
         if rule.rule_id == 6 {
             if let Some(rv) = recv_var
                 && (self.state.ts_must_safe.get(&rv).copied().unwrap_or(0) & TS_DESER_SAFE) != 0
             {
-                return;
+                return false;
             }
             if full_low.contains("yaml.load")
                 && args.iter().skip(1).any(|a| {
@@ -2372,14 +3113,19 @@ impl<'a> FnCompiler<'a> {
                     })
                 })
             {
-                return;
+                return false;
             }
             if leaf_low == "unserialize"
                 && let Some(opt_arg) = args.get(1)
                 && is_php_allowed_classes_false(&opt_arg.value)
             {
-                return;
+                return false;
             }
+        }
+        if rule.check_recv
+            && let Some(rv) = recv_var
+        {
+            self.emit_sink_with_meta(rule.rule_id, rule.hazard_mask, rule.secondary_lang, rv, sp);
         }
         if let Some(idx) = rule.primary_arg {
             if let Some(&pv) = arg_vars.get(idx) {
@@ -2402,6 +3148,28 @@ impl<'a> FnCompiler<'a> {
                 );
             }
         }
+        false
+    }
+
+    fn execve_invokes_shell_binary(
+        &self,
+        full_low: &str,
+        args: &[HirArg],
+        arg_vars: &[u16],
+    ) -> bool {
+        let bin_idx = usize::from(full_low.contains("commandcontext"));
+        let Some(a_bin) = args.get(bin_idx) else {
+            return false;
+        };
+        let bin_str = match &a_bin.value {
+            HirExpr::List { elements, .. } => {
+                elements.first().and_then(|e| self.const_str_of_expr(e))
+            }
+            _ => arg_vars
+                .get(bin_idx)
+                .and_then(|v| self.state.const_strs.get(v).cloned()),
+        };
+        bin_str.as_deref().is_some_and(is_shell_binary)
     }
 
     fn is_execve_call_safe(&self, full_low: &str, args: &[HirArg], arg_vars: &[u16]) -> bool {
@@ -2423,7 +3191,8 @@ impl<'a> FnCompiler<'a> {
                 return false;
             }
         }
-        let Some(a0) = args.first() else {
+        let bin_idx = usize::from(full_low.contains("commandcontext"));
+        let Some(a0) = args.get(bin_idx) else {
             return false;
         };
         let (bin_str, second_str) = match &a0.value {
@@ -2432,13 +3201,16 @@ impl<'a> FnCompiler<'a> {
                 elements.get(1).and_then(|e| self.const_str_of_expr(e)),
             ),
             _ => {
-                if full_low.contains("subprocess") {
+                // Python `subprocess.*` and PHP `proc_open` MUST pass a list/argv array (never a string!)
+                if full_low.contains("subprocess") || full_low.ends_with("proc_open") {
                     return false;
                 }
                 (
-                    self.state.const_strs.get(&arg_vars[0]).cloned(),
                     arg_vars
-                        .get(1)
+                        .get(bin_idx)
+                        .and_then(|v| self.state.const_strs.get(v).cloned()),
+                    arg_vars
+                        .get(bin_idx + 1)
                         .and_then(|v| self.state.const_strs.get(v).cloned()),
                 )
             }
@@ -2446,31 +3218,14 @@ impl<'a> FnCompiler<'a> {
         let Some(bin) = bin_str else {
             return false;
         };
+        if is_shell_binary(&bin) {
+            return false;
+        }
         let bin_leaf = bin
             .rsplit(['/', '\\'])
             .next()
             .unwrap_or(&bin)
             .to_ascii_lowercase();
-        if matches!(
-            bin_leaf.as_str(),
-            "sh" | "bash"
-                | "zsh"
-                | "dash"
-                | "ksh"
-                | "csh"
-                | "cmd"
-                | "cmd.exe"
-                | "powershell"
-                | "pwsh"
-                | "python"
-                | "python3"
-                | "perl"
-                | "ruby"
-                | "node"
-                | "php"
-        ) {
-            return false;
-        }
         !(bin_leaf == "env" && second_str.as_deref().is_some_and(|s| s.starts_with("-S")))
     }
 
@@ -2500,6 +3255,14 @@ impl<'a> FnCompiler<'a> {
                 trailing_only_nl: self.state.var_trailing_nl.contains(&payload_var),
             },
         ));
+        // Law 12 exact relational path confinement: if `payload_var` was confined under a dynamic
+        // base `bv`, check `bv` independently so an attacker-controlled base STILL fires Path Traversal
+        // without blaming the confined relative child parameter!
+        if rule_id == 4
+            && let Some(&base_v) = self.state.var_confined_base.get(&payload_var)
+        {
+            self.emit_op(OP_SINK, 0, rule_id as u16, base_v, 0, hazard_mask, sp);
+        }
     }
 
     fn apply_typestate_rule(
@@ -2669,53 +3432,136 @@ impl<'a> FnCompiler<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_lower_string_format(
         &mut self,
         full_low: &str,
         leaf_low: &str,
         recv_var: Option<u16>,
+        recv_expr_lower: Option<&str>,
         arg_vars: &[u16],
+        is_new: bool,
         sp: (u32, u32),
     ) -> Option<u16> {
-        let is_printf_fmt = matches!(
-            full_low,
-            "fmt.sprintf" | "string.format" | "sprintf" | "format!" | "format"
-        ) && recv_var.is_none();
-        if is_printf_fmt && let Some(&fmt_v) = arg_vars.first() {
-            let dst = self.alloc_var();
-            self.emit_copy(dst, fmt_v, sp);
-            for &av in &arg_vars[1..] {
-                self.emit_merge(MERGE_STR_CONCAT, dst, dst, av, sp);
+        // C/C++ in-place buffer formatting: `sprintf(buf, fmt, ...)` & `snprintf(buf, n, fmt, ...)`
+        if matches!(self.language, "c" | "cpp")
+            && matches!(leaf_low, "sprintf" | "snprintf" | "vsprintf" | "vsnprintf")
+        {
+            let fmt_idx = if leaf_low.contains("snprintf") { 2 } else { 1 };
+            if let (Some(&buf_v), Some(&fmt_v)) = (arg_vars.first(), arg_vars.get(fmt_idx)) {
+                let val_args = arg_vars.get(fmt_idx + 1..).unwrap_or(&[]);
+                if let Some(fmt_str) = self.state.const_strs.get(&fmt_v).cloned() {
+                    let (tpl, used_vars) =
+                        build_printf_template(&fmt_str, val_args, &self.state.const_strs);
+                    if used_vars.is_empty() {
+                        self.emit_kill(buf_v, pack_const_str(fnv1a_56(tpl.text.as_bytes())), sp);
+                        self.state.invalidate_var(buf_v);
+                        self.state.const_strs.insert(buf_v, tpl.text.clone());
+                    } else {
+                        self.emit_copy(buf_v, fmt_v, sp);
+                        for av in used_vars {
+                            self.emit_merge(MERGE_STR_CONCAT, buf_v, buf_v, av, sp);
+                        }
+                        self.state.invalidate_var(buf_v);
+                    }
+                    self.state.var_templates.insert(buf_v, tpl);
+                } else {
+                    self.emit_copy(buf_v, fmt_v, sp);
+                    for &av in val_args {
+                        self.emit_merge(MERGE_STR_CONCAT, buf_v, buf_v, av, sp);
+                    }
+                    self.state.invalidate_var(buf_v);
+                }
+                return Some(self.alloc_clean(CONST_TOP_VAL, sp));
             }
+        }
+
+        // Value-returning printf/brace formatters across all languages
+        let is_static_printf = matches!(
+            full_low,
+            "fmt.sprintf"
+                | "string.format"
+                | "util.format"
+                | "strings.format"
+                | "str.format"
+                | "format!"
+                | "format"
+                | "sprintf"
+                | "vsprintf"
+        ) || (recv_var.is_none()
+            && matches!(leaf_low, "sprintf" | "vsprintf" | "format!" | "format"));
+        let is_http_writer_recv = recv_expr_lower
+            .is_some_and(|r| r.contains("writer") || r.contains("response") || r.contains("resp"));
+        if is_static_printf
+            && !is_http_writer_recv
+            && let Some(&fmt_v) = arg_vars.first()
+        {
+            let val_args = &arg_vars[1..];
+            let dst = self.alloc_var();
             if let Some(fmt_str) = self.state.const_strs.get(&fmt_v).cloned() {
-                self.state.var_templates.insert(
-                    dst,
-                    build_printf_template(&fmt_str, &arg_vars[1..], &self.state.const_strs),
-                );
+                let (tpl, used_vars) =
+                    build_printf_template(&fmt_str, val_args, &self.state.const_strs);
+                if used_vars.is_empty() {
+                    self.emit_kill(dst, pack_const_str(fnv1a_56(tpl.text.as_bytes())), sp);
+                    self.state.const_strs.insert(dst, tpl.text.clone());
+                } else {
+                    self.emit_copy(dst, fmt_v, sp);
+                    for av in used_vars {
+                        self.emit_merge(MERGE_STR_CONCAT, dst, dst, av, sp);
+                    }
+                }
+                self.state.var_templates.insert(dst, tpl);
+            } else {
+                self.emit_copy(dst, fmt_v, sp);
+                for &av in val_args {
+                    self.emit_merge(MERGE_STR_CONCAT, dst, dst, av, sp);
+                }
             }
             return Some(dst);
         }
+
+        // Python `"SELECT {}".format(x)` receiver-based format (never intercept Java writer.format!)
         if leaf_low == "format"
+            && !is_http_writer_recv
             && let Some(rv) = recv_var
+            && (self.language == "python" || self.state.const_strs.contains_key(&rv))
         {
             let dst = self.alloc_var();
-            self.emit_copy(dst, rv, sp);
-            for &av in arg_vars {
-                self.emit_merge(MERGE_STR_CONCAT, dst, dst, av, sp);
-            }
             if let Some(fmt_str) = self.state.const_strs.get(&rv).cloned() {
-                self.state.var_templates.insert(
-                    dst,
-                    build_printf_template(&fmt_str, arg_vars, &self.state.const_strs),
-                );
+                let (tpl, used_vars) =
+                    build_printf_template(&fmt_str, arg_vars, &self.state.const_strs);
+                if used_vars.is_empty() {
+                    self.emit_kill(dst, pack_const_str(fnv1a_56(tpl.text.as_bytes())), sp);
+                    self.state.const_strs.insert(dst, tpl.text.clone());
+                } else {
+                    self.emit_copy(dst, rv, sp);
+                    for av in used_vars {
+                        self.emit_merge(MERGE_STR_CONCAT, dst, dst, av, sp);
+                    }
+                }
+                self.state.var_templates.insert(dst, tpl);
+            } else {
+                self.emit_copy(dst, rv, sp);
+                for &av in arg_vars {
+                    self.emit_merge(MERGE_STR_CONCAT, dst, dst, av, sp);
+                }
             }
             return Some(dst);
         }
-        if matches!(
+
+        // Path joining (`os.path.join`, `filepath.Join`, `Path::new(a).join(b)`, `Paths.get(a, b)`, `new File(a, b)`)
+        let is_static_path_join = matches!(
             full_low,
-            "os.path.join" | "path.join" | "filepath.join" | "path.combine" | "file.join"
-        ) && !arg_vars.is_empty()
-        {
+            "os.path.join"
+                | "path.join"
+                | "filepath.join"
+                | "path.combine"
+                | "file.join"
+                | "paths.get"
+                | "path.of"
+                | "path::new"
+        ) || (is_new && leaf_low == "file" && !arg_vars.is_empty());
+        if is_static_path_join && !arg_vars.is_empty() {
             let dst = self.alloc_var();
             self.emit_copy(dst, arg_vars[0], sp);
             let mut tpl = self
@@ -2737,6 +3583,37 @@ impl<'a> FnCompiler<'a> {
                     .concat(&seg);
             }
             self.state.var_templates.insert(dst, tpl);
+            if is_new && leaf_low == "file" {
+                self.state.var_types.insert(dst, "File".to_string());
+            }
+            return Some(dst);
+        }
+        if matches!(leaf_low, "join" | "joinpath")
+            && let Some(rv) = recv_var
+            && arg_vars.len() == 1
+            && !self.state.const_strs.contains_key(&rv)
+        {
+            let av = arg_vars[0];
+            let dst = self.alloc_var();
+            self.emit_merge(MERGE_STR_CONCAT, dst, rv, av, sp);
+            let base_tpl = self
+                .state
+                .var_templates
+                .get(&rv)
+                .cloned()
+                .unwrap_or_else(|| TemplateVal::from_var(rv));
+            let seg = self
+                .state
+                .var_templates
+                .get(&av)
+                .cloned()
+                .unwrap_or_else(|| TemplateVal::from_var(av));
+            self.state.var_templates.insert(
+                dst,
+                base_tpl
+                    .concat(&TemplateVal::from_literal("/".to_string()))
+                    .concat(&seg),
+            );
             return Some(dst);
         }
         None
@@ -3242,7 +4119,10 @@ impl<'a> FnCompiler<'a> {
                 && let Some(cand_v) = self.resolve_expr_var(ce)
                 && let Some(&src_v) = self.state.var_canonical_path_src.get(&cand_v)
             {
-                let req_sep = leaf_low != "is_relative_to";
+                // `Path.is_relative_to` (Python) and `std::path::Path::starts_with` (Rust on a
+                // canonicalized `PathBuf`, NOT `.to_string_lossy()`) are component-aware!
+                let is_rust_path_starts_with = self.language == "rust" && leaf_low == "starts_with";
+                let req_sep = leaf_low != "is_relative_to" && !is_rust_path_starts_with;
                 if let Some(base_lit) = self.const_str_of_expr(be) {
                     if is_safe_containment_base(&base_lit, req_sep) {
                         return vec![
@@ -3335,6 +4215,11 @@ impl<'a> FnCompiler<'a> {
                     clear_hazards,
                     trailing_only_nl,
                 } => {
+                    if !self.state.var_pre_strip_var.contains_key(&var) {
+                        let pre = self.alloc_var();
+                        self.emit_copy(pre, var, sp);
+                        self.state.var_pre_strip_var.insert(var, pre);
+                    }
                     let mask_idx = self.intern_charset(charset);
                     let parent = self.state.resolve_alias(var);
                     let has_parent = parent != var;
@@ -3370,7 +4255,7 @@ impl<'a> FnCompiler<'a> {
                 GuardAction::PathContain { var, base_var } => {
                     self.emit_guard_san(var, HAZ_PATH, sp);
                     if let Some(bv) = base_var {
-                        self.emit_merge(0, var, var, bv, sp);
+                        self.state.var_confined_base.insert(var, bv);
                     }
                 }
                 GuardAction::ClearTypestate { var, mask } => {
@@ -3388,6 +4273,7 @@ impl<'a> FnCompiler<'a> {
     fn resolve_expr_var(&self, expr: &HirExpr) -> Option<u16> {
         match expr {
             HirExpr::Ident { name, .. } => self.var_table.get(name).copied(),
+            HirExpr::AddressOf { expr: inner, .. } => self.resolve_expr_var(inner),
             _ => None,
         }
     }
@@ -3517,6 +4403,7 @@ fn expr_dotted_path(expr: &HirExpr) -> Option<String> {
             prefix.push_str(field);
             Some(prefix)
         }
+        HirExpr::Call { callee, .. } => expr_dotted_path(callee),
         _ => None,
     }
 }
@@ -3524,10 +4411,11 @@ fn expr_dotted_path(expr: &HirExpr) -> Option<String> {
 fn decompose_callee(callee: &HirExpr) -> (String, String, Option<&HirExpr>) {
     match callee {
         HirExpr::Ident { name, .. } => {
-            let leaf = name
+            let no_gen = name.split('<').next().unwrap_or(name).trim();
+            let leaf = no_gen
                 .rsplit(['.', ':', '>'])
                 .next()
-                .unwrap_or(name)
+                .unwrap_or(no_gen)
                 .to_string();
             (name.clone(), leaf, None)
         }
@@ -3537,10 +4425,11 @@ fn decompose_callee(callee: &HirExpr) -> (String, String, Option<&HirExpr>) {
         }
         HirExpr::Raw { text, .. } => {
             let clean = text.trim().trim_start_matches('\\');
-            let leaf = clean
+            let no_gen = clean.split('<').next().unwrap_or(clean).trim();
+            let leaf = no_gen
                 .rsplit(['.', ':', '>', '\\'])
                 .next()
-                .unwrap_or(clean)
+                .unwrap_or(no_gen)
                 .to_string();
             (clean.to_string(), leaf, None)
         }
@@ -3574,61 +4463,178 @@ fn is_safe_containment_base(base: &str, require_trailing_sep: bool) -> bool {
     !require_trailing_sep || b.ends_with('/') || b.ends_with('\\')
 }
 
+/// Reconstructs a [`TemplateVal`] from a printf / brace format string and returns
+/// `(template, used_non_numeric_vars)`. Numeric format specifiers (`%d`, `%ld`, `%zu`, `%f`,
+/// `{:d}`, etc.) coerce values to digits and do NOT create injection holes or taint edges.
 fn build_printf_template(
     fmt: &str,
     arg_vars: &[u16],
     const_strs: &HashMap<u16, String>,
-) -> TemplateVal {
+) -> (TemplateVal, Vec<u16>) {
     let mut out = TemplateVal::from_literal(String::new());
+    let mut used_vars = Vec::new();
     let mut arg_idx = 0usize;
     let bytes = fmt.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'%' => {
-                    out.text.push('%');
-                    i += 2;
-                    continue;
+            if bytes[i + 1] == b'%' {
+                out.text.push('%');
+                i += 2;
+                continue;
+            }
+            // Parse optional printf flags, width, precision, and length modifiers (`%[-+#0 ]*[0-9*]*(\.[0-9*]*)?[hljztL]*[conv]`)
+            let mut j = i + 1;
+            while j < bytes.len() && matches!(bytes[j], b'-' | b'+' | b' ' | b'#' | b'0') {
+                j += 1;
+            }
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'*') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'.' {
+                j += 1;
+                while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'*') {
+                    j += 1;
                 }
-                b's' | b'v' | b'q' | b'r' => {
-                    if let Some(&av) = arg_vars.get(arg_idx) {
-                        if let Some(cs) = const_strs.get(&av) {
-                            out.text.push_str(cs);
-                        } else {
-                            out = out.concat(&TemplateVal::from_var(av));
+            }
+            while j < bytes.len() && matches!(bytes[j], b'h' | b'l' | b'j' | b'z' | b't' | b'L') {
+                j += 1;
+            }
+            if j < bytes.len() {
+                match bytes[j] {
+                    b's' | b'S' | b'v' | b'q' | b'r' | b'c' => {
+                        if let Some(&av) = arg_vars.get(arg_idx) {
+                            if let Some(cs) = const_strs.get(&av) {
+                                out.text.push_str(cs);
+                            } else {
+                                out = out.concat(&TemplateVal::from_var(av));
+                                used_vars.push(av);
+                            }
+                            arg_idx += 1;
                         }
-                        arg_idx += 1;
+                        i = j + 1;
+                        continue;
                     }
-                    i += 2;
-                    continue;
+                    b'd' | b'i' | b'u' | b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'x' | b'X'
+                    | b'o' | b'p' => {
+                        out.text.push('0');
+                        arg_idx += 1;
+                        i = j + 1;
+                        continue;
+                    }
+                    _ => {}
                 }
-                b'd' | b'i' | b'u' | b'f' | b'x' | b'X' => {
-                    out.text.push('0');
-                    arg_idx += 1;
-                    i += 2;
-                    continue;
-                }
-                _ => {}
             }
         }
-        if bytes[i] == b'{' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
-            if let Some(&av) = arg_vars.get(arg_idx) {
-                if let Some(cs) = const_strs.get(&av) {
-                    out.text.push_str(cs);
-                } else {
-                    out = out.concat(&TemplateVal::from_var(av));
-                }
-                arg_idx += 1;
+        if bytes[i] == b'{' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'{' {
+                out.text.push('{');
+                i += 2;
+                continue;
             }
-            i += 2;
-            continue;
+            if let Some(rel_close) = fmt[i + 1..].find('}') {
+                let inner = &fmt[i + 1..i + 1 + rel_close];
+                let (key_part, spec_part) = inner.split_once(':').unwrap_or((inner, ""));
+                let is_numeric_spec = spec_part.as_bytes().last().is_some_and(|&b| {
+                    matches!(b, b'd' | b'i' | b'u' | b'f' | b'x' | b'X' | b'o' | b'b')
+                });
+                let target_idx = if key_part.is_empty() {
+                    let cur = arg_idx;
+                    arg_idx += 1;
+                    Some(cur)
+                } else {
+                    key_part.parse::<usize>().ok()
+                };
+                if is_numeric_spec {
+                    out.text.push('0');
+                } else if let Some(idx) = target_idx
+                    && let Some(&av) = arg_vars.get(idx)
+                {
+                    if let Some(cs) = const_strs.get(&av) {
+                        out.text.push_str(cs);
+                    } else {
+                        out = out.concat(&TemplateVal::from_var(av));
+                        used_vars.push(av);
+                    }
+                }
+                i += rel_close + 2;
+                continue;
+            }
         }
         let ch = fmt[i..].chars().next().unwrap_or(' ');
         out.text.push(ch);
         i += ch.len_utf8();
     }
-    out
+    (out, used_vars)
+}
+
+fn strip_hole_sentinels(template: &str) -> String {
+    let mut s = template.to_string();
+    for h in 0..MAX_HOLES {
+        let needle = format!("__MAPLE_H{h}__");
+        if s.contains(&needle) {
+            s = s.replace(&needle, " ");
+        }
+    }
+    s
+}
+
+fn is_rust_numeric_parse(full_low: &str, leaf_low: &str) -> bool {
+    let check = if leaf_low.contains("::<") {
+        leaf_low
+    } else {
+        full_low
+    };
+    let Some(start) = check.find("::<") else {
+        return false;
+    };
+    let rest = &check[start + 3..];
+    let ty = rest.split('>').next().unwrap_or("").trim();
+    matches!(
+        ty,
+        "i8" | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "f32"
+            | "f64"
+            | "bool"
+    )
+}
+
+fn php_xml_args_safe_nonet(flag_args: &[HirArg]) -> bool {
+    let mut has_nonet = false;
+    let mut has_noent = false;
+    for a in flag_args {
+        scan_xml_flag_expr(&a.value, &mut has_nonet, &mut has_noent);
+    }
+    has_nonet && !has_noent
+}
+
+fn scan_xml_flag_expr(expr: &HirExpr, has_nonet: &mut bool, has_noent: &mut bool) {
+    match expr {
+        HirExpr::Ident { name, .. } => {
+            if name.eq_ignore_ascii_case("LIBXML_NONET") {
+                *has_nonet = true;
+            } else if name.eq_ignore_ascii_case("LIBXML_NOENT")
+                || name.eq_ignore_ascii_case("LIBXML_DTDLOAD")
+            {
+                *has_noent = true;
+            }
+        }
+        HirExpr::Binary { left, right, .. } => {
+            scan_xml_flag_expr(left, has_nonet, has_noent);
+            scan_xml_flag_expr(right, has_nonet, has_noent);
+        }
+        _ => {}
+    }
 }
 
 fn is_php_allowed_classes_false(expr: &HirExpr) -> bool {

@@ -434,13 +434,25 @@ pub const ENTRYPOINT_DECORATORS: &str = "route get post put delete patch head op
     httpget httppost httpput httpdelete httppatch api_view endpoint webservlet webfilter \
     path controller restcontroller apicontroller handler websocket graphql query_field mutation_field";
 
-pub const REQUEST_PARAM_TYPES: &str = "httpservletrequest servletrequest httprequest httpcontext \
-    http.request *http.request serverrequest webrequest incomingmessage request \
-    iformcollection iformfile multipartfile routingcontext applicationcall";
+pub const REQUEST_PARAM_TYPES: &str = "httpservletrequest servletrequest httprequest httprequestbase \
+    httpcontext http.request *http.request serverrequest webrequest incomingmessage request \
+    iformcollection iformfile multipartfile routingcontext applicationcall routingcall \
+    gin.context echo.context fiber.ctx";
 
 pub const ENTRYPOINT_PARAM_HINTS: &str = "requestparam pathvariable requestbody requestheader \
     cookievalue queryparam pathparam headerparam formparam matrixparam beanparam \
     fromquery frombody fromroute fromheader fromform query path body header cookie form";
+
+const RUST_REQUEST_EXTRACTORS: &str = "query path form json httprequest";
+
+const INFRA_PARAM_NAMES: &str = "self this cls res resp response w out writer ctx context \
+    logger log conn db tx pool client bus store repo service helper config cfg opts options _";
+
+const INFRA_PARAM_TYPES: &str = "connection sqlconnection idbconnection dbconnection datasource \
+    entitymanager jdbctemplate statement preparedstatement callablestatement \
+    httpresponse httpservletresponse servletresponse responsewriter writer printwriter \
+    outputstream logger ilogger context httpcontext cancellationtoken bus client httpclient \
+    sql.db sql.tx db tx pool";
 
 const STRICT_SCALAR_TYPES: &str = "int integer int8 int16 int32 int64 uint uint8 uint16 uint32 \
     uint64 uintptr i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 float float32 \
@@ -514,10 +526,10 @@ pub fn is_entrypoint_fn(
     }
     params
         .iter()
-        .any(|(_, ty, anns)| is_request_param(ty.as_deref(), anns))
+        .any(|(_, ty, anns)| is_request_param(lang, ty.as_deref(), anns))
 }
 
-pub fn is_request_param(ty: Option<&str>, annotations: &[String]) -> bool {
+pub fn is_request_param(lang: &str, ty: Option<&str>, annotations: &[String]) -> bool {
     if annotations
         .iter()
         .any(|a| token_list_contains(ENTRYPOINT_PARAM_HINTS, &normalize_annotation_leaf(a)))
@@ -526,6 +538,7 @@ pub fn is_request_param(ty: Option<&str>, annotations: &[String]) -> bool {
     }
     if let Some(t) = ty {
         let low = t.trim().to_ascii_lowercase();
+        let has_generics = low.contains('<');
         let leaf = low
             .split('<')
             .next()
@@ -536,6 +549,36 @@ pub fn is_request_param(ty: Option<&str>, annotations: &[String]) -> bool {
         let tail = leaf.rsplit(['.', ':', '/']).next().unwrap_or(leaf);
         if token_list_contains(REQUEST_PARAM_TYPES, leaf)
             || token_list_contains(REQUEST_PARAM_TYPES, tail)
+        {
+            return true;
+        }
+        if lang == "rust" && has_generics && token_list_contains(RUST_REQUEST_EXTRACTORS, tail) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if a parameter is an infrastructure/context/connection/response handle
+/// rather than attacker-controlled data (used when seeding standalone uncalled entrypoints).
+pub fn is_infra_param(param_name: &str, param_ty: Option<&str>) -> bool {
+    let nlow = param_name.trim().to_ascii_lowercase();
+    if token_list_contains(INFRA_PARAM_NAMES, &nlow) {
+        return true;
+    }
+    if let Some(t) = param_ty {
+        let low = t.trim().to_ascii_lowercase();
+        let leaf = low
+            .split('<')
+            .next()
+            .unwrap_or(&low)
+            .trim_start_matches('*')
+            .trim_start_matches('&')
+            .trim_start_matches("mut ")
+            .trim();
+        let tail = leaf.rsplit(['.', ':', '/']).next().unwrap_or(leaf);
+        if token_list_contains(INFRA_PARAM_TYPES, leaf)
+            || token_list_contains(INFRA_PARAM_TYPES, tail)
         {
             return true;
         }
@@ -585,17 +628,21 @@ pub const SOURCE_EXPRS: &[SourceRule] = &[
         names: "req.query req.params req.url req.originalurl req.path request.args request.form \
             request.values request.query_params request.path_params request.query request.params \
             request.get request.post request.query_parameters request.request_parameters \
-            request.querystring r.form r.postform r.url.rawquery r.url.path ctx.query ctx.params params",
+            request.querystring request.query_string request.rawurl request.path request.url \
+            httpcontext.request r.form r.postform r.url.rawquery r.url.path ctx.query ctx.params \
+            call.request.queryparameters call.parameters params",
         taint_mask: BIT_HTTP_PARAM | ALL_INJECTION_HAZ,
     },
     SourceRule {
         langs: "",
-        names: "req.body request.body request.json request.data request.files r.body ctx.request.body",
+        names: "req.body request.body request.json request.data request.files r.body \
+            ctx.request.body",
         taint_mask: BIT_HTTP_BODY | ALL_INJECTION_HAZ,
     },
     SourceRule {
         langs: "",
-        names: "req.headers request.headers request.meta request.env r.header ctx.headers",
+        names: "req.headers request.headers request.meta request.env request.environ \
+            r.header ctx.headers",
         taint_mask: BIT_HTTP_HEADER | ALL_INJECTION_HAZ,
     },
     SourceRule {
@@ -628,19 +675,22 @@ pub const SOURCE_EXPRS: &[SourceRule] = &[
 pub const SOURCE_CALLS: &[SourceRule] = &[
     SourceRule {
         langs: "",
-        names: "getparameter getparametervalues getparametermap getquerystring getpathinfo \
-            getrequesturi getrequesturl formvalue postformvalue url.query queryparam pathparam \
-            get_json get_data query param",
+        names: "getparameter getparametervalues getparametermap getparameternames \
+            getquerystring getpathinfo getrequesturi getrequesturl formvalue postformvalue \
+            url.query queryparam pathparam postform get_json get_data query param \
+            request.args.get request.form.get request.values.get request.json.get \
+            url.searchparams.get searchparams.get filter_input call.receive call.receivetext",
         taint_mask: BIT_HTTP_PARAM | ALL_INJECTION_HAZ,
     },
     SourceRule {
         langs: "",
-        names: "getheader getheaders header.get",
+        names: "getheader getheaders getheadernames header.get req.get req.header \
+            request.headers.get",
         taint_mask: BIT_HTTP_HEADER | ALL_INJECTION_HAZ,
     },
     SourceRule {
         langs: "",
-        names: "getcookies getcookie cookie",
+        names: "getcookies getcookie cookie request.cookies.get",
         taint_mask: BIT_HTTP_COOKIE | ALL_INJECTION_HAZ,
     },
     SourceRule {
@@ -651,13 +701,21 @@ pub const SOURCE_CALLS: &[SourceRule] = &[
     SourceRule {
         langs: "",
         names: "getenv os.getenv os.environ.get std::env::var env::var env::var_os env::args \
-            system.getenv environment.getenvironmentvariable",
+            std::env::args system.getenv environment.getenvironmentvariable",
         taint_mask: BIT_ENV_VAR | ALL_INJECTION_HAZ,
     },
     SourceRule {
         langs: "",
-        names: "input raw_input readline read_line scanf fscanf gets fgets getline fread",
+        names: "input raw_input readline read_line sys.stdin.read sys.stdin.readline \
+            console.readline streamreader.readline bufferedreader.readline \
+            scanner.next scanner.nextline scanf fscanf gets fgets getline fread \
+            stream_get_contents",
         taint_mask: BIT_FILE_INPUT | ALL_INJECTION_HAZ,
+    },
+    SourceRule {
+        langs: "bash",
+        names: "read",
+        taint_mask: BIT_CLI_ARG | ALL_INJECTION_HAZ,
     },
     SourceRule {
         langs: "",
@@ -691,7 +749,17 @@ pub fn lookup_source_call(lang: &str, full_callee: &str, method_leaf: &str) -> O
         let is_http = full_low.contains("url.")
             || full_low.contains("req.")
             || full_low.contains("request.")
-            || full_low.contains("ctx.");
+            || full_low.contains("ctx.")
+            || full_low == "c.query";
+        if !is_http {
+            return None;
+        }
+    }
+    if leaf_low == "param" {
+        let is_http = full_low.contains("req.")
+            || full_low.contains("request.")
+            || full_low.contains("ctx.")
+            || full_low == "c.param";
         if !is_http {
             return None;
         }
@@ -726,6 +794,8 @@ pub struct SinkRule {
     pub primary_arg: Option<usize>,
     pub array_execve_safe: bool,
     pub param_sql_arg: Option<usize>,
+    /// When `true`, also check `recv_var` (for 0-arg object-payload sinks like `url.openConnection()`).
+    pub check_recv: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -750,6 +820,7 @@ const fn sink_rule(
         primary_arg,
         array_execve_safe: false,
         param_sql_arg: None,
+        check_recv: false,
     }
 }
 
@@ -760,9 +831,11 @@ pub const SINK_RULES: &[SinkRule] = &[
         ..sink_rule(
             "",
             "executequery executeupdate executebatch preparestatement preparecall \
-             createnativequery createquery rawquery executesql fromsqlraw executesqlraw \
-             find_by_sql exec_query select_all select_values executemany executescript \
-             queryrow querycontext queryrowcontext execcontext",
+             createnativequery createquery createsqlquery rawquery executesql fromsqlraw \
+             executesqlraw find_by_sql exec_query select_all select_values executemany \
+             executescript queryrow querycontext queryrowcontext execcontext \
+             queryforobject queryforlist queryformap queryforrowset batchupdate \
+             executereader executenonquery executescalar",
             "",
             "",
             1,
@@ -771,6 +844,17 @@ pub const SINK_RULES: &[SinkRule] = &[
             Some(0),
         )
     },
+    // C# ADO.NET `new SqlCommand(sql, conn)` — arg 1 is `conn`, NOT bind params!
+    sink_rule(
+        "csharp",
+        "sqlcommand oledbcommand odbccommand mysqlcommand npgsqlcommand sqlitecommand",
+        "",
+        "",
+        1,
+        HAZ_SQLI,
+        Some("sql"),
+        Some(0),
+    ),
     // Procedural SQL functions where arg 0 is `$conn` and arg 1 is `$sql`
     sink_rule(
         "",
@@ -788,8 +872,23 @@ pub const SINK_RULES: &[SinkRule] = &[
         ..sink_rule(
             "",
             "execute query exec",
+            "pdo::query pdo::exec",
+            "db conn cursor cur stmt statement connection database datasource jdbctemplate \
+             entitymanager sql pool client session pdo mysqli sqlite tx repo knex sequelize \
+             prisma orm",
+            1,
+            HAZ_SQLI,
+            Some("sql"),
+            Some(0),
+        )
+    },
+    SinkRule {
+        param_sql_arg: Some(1),
+        ..sink_rule(
+            "java kotlin",
+            "update",
             "",
-            "db conn cursor cur stmt sql pool client session pdo mysqli sqlite tx repo knex sequelize prisma orm",
+            "jdbctemplate",
             1,
             HAZ_SQLI,
             Some("sql"),
@@ -799,7 +898,7 @@ pub const SINK_RULES: &[SinkRule] = &[
     // 2. OS Command Injection (CWE-78)
     sink_rule(
         "",
-        "shell_exec passthru proc_open pcntl_exec popen getoutput getstatusoutput execsync",
+        "shell_exec passthru pcntl_exec popen getoutput getstatusoutput execsync",
         "os.system os.popen child_process.exec child_process.execsync kernel.system",
         "",
         2,
@@ -821,13 +920,26 @@ pub const SINK_RULES: &[SinkRule] = &[
         array_execve_safe: true,
         ..sink_rule(
             "",
-            "execfile execfilesync spawn spawnsync",
+            "execfile execfilesync spawn spawnsync processbuilder processstartinfo proc_open",
             "subprocess.run subprocess.popen subprocess.call subprocess.check_call \
              subprocess.check_output child_process.execfile child_process.spawn \
              child_process.spawnsync runtime.getruntime.exec runtime.exec processbuilder \
-             process.start exec.command exec.commandcontext command::new open3.capture2 \
-             open3.capture3 open3.popen3",
+             process.start processstartinfo exec.command exec.commandcontext command::new \
+             open3.capture2 open3.capture3 open3.popen3",
             "",
+            2,
+            HAZ_CMDI,
+            Some("bash"),
+            Some(0),
+        )
+    },
+    SinkRule {
+        array_execve_safe: true,
+        ..sink_rule(
+            "java kotlin",
+            "command",
+            "",
+            "processbuilder pb",
             2,
             HAZ_CMDI,
             Some("bash"),
@@ -847,9 +959,13 @@ pub const SINK_RULES: &[SinkRule] = &[
     // 3. Cross-Site Scripting (CWE-79)
     sink_rule(
         "",
-        "writeln insertadjacenthtml htmlresponse make_response mark_safe html_safe",
+        "writeln insertadjacenthtml htmlresponse make_response mark_safe html_safe \
+         respondtext respondhtml",
         "document.write document.writeln res.send res.write res.end response.write \
-         response.writeasync out.println out.print out.write w.write fmt.fprintf io.writestring",
+         response.writeasync out.println out.print out.write w.write fmt.fprintf io.writestring \
+         getwriter.write getwriter.println getwriter.print getwriter.format getwriter.printf \
+         getwriter.append getoutputstream.println getoutputstream.print getoutputstream.write \
+         call.respondtext call.respondhtml",
         "",
         3,
         HAZ_XSS,
@@ -867,14 +983,15 @@ pub const SINK_RULES: &[SinkRule] = &[
         None,
     ),
     sink_rule(
-        "java csharp",
-        "print println write",
+        "java csharp kotlin",
+        "print println write format printf append",
         "",
-        "writer out resp response",
+        "printwriter getwriter servletoutputstream getoutputstream responsewriter \
+         httpresponse httpservletresponse response resp out",
         3,
         HAZ_XSS,
         Some("html"),
-        Some(0),
+        None,
     ),
     // 4. Path Traversal (CWE-22)
     sink_rule(
@@ -882,23 +999,42 @@ pub const SINK_RULES: &[SinkRule] = &[
         "send_file send_from_directory sendfile readfile readfilesync writefile writefilesync \
          createreadstream createwritestream file_get_contents file_put_contents fopen unlink \
          unlinksync file_exists move_uploaded_file readalltext readallbytes readalllines \
-         writealltext writeallbytes readstring newinputstream newbufferedreader fileinputstream \
-         fileoutputstream filereader filewriter randomaccessfile servefile read_to_string \
-         remove_file send_data",
-        "os.open os.readfile os.writefile os.create os.remove os.stat os.path.exists \
-         ioutil.readfile fs.stat fs.statsync fs.access fs.existssync res.download std::fs::read \
-         std::fs::read_to_string std::fs::write std::fs::file::open std::fs::remove_file \
-         file.open file.openread file.read file.delete file.exists files.write files.delete \
-         shutil.copy shutil.move io.read",
+         writealltext writeallbytes readstring newinputstream newoutputstream newbufferedreader \
+         newbufferedwriter fileinputstream fileoutputstream filereader filewriter \
+         randomaccessfile servefile read_to_string remove_file send_data streamreader \
+         streamwriter filestream fileinfo",
+        "os.open os.openfile os.readfile os.writefile os.create os.remove os.removeall os.stat \
+         os.path.exists ioutil.readfile fs.stat fs.statsync fs.access fs.existssync res.download \
+         std::fs::read std::fs::read_to_string std::fs::write std::fs::file::open \
+         std::fs::file::create std::fs::remove_file fs::read fs::read_to_string fs::write \
+         file::open file::create file.open file.openread file.openwrite file.create file.read \
+         file.delete file.exists files.readallbytes files.readalllines files.readstring \
+         files.write files.writestring files.newinputstream files.newoutputstream \
+         files.newbufferedreader files.newbufferedwriter files.delete files.deleteifexists \
+         files.copy files.move files.exists directory.getfiles shutil.copy shutil.move io.read",
         "",
         4,
         HAZ_PATH,
         None,
         Some(0),
     ),
+    SinkRule {
+        check_recv: true,
+        ..sink_rule(
+            "java kotlin python",
+            "readtext readbytes writetext writebytes read_text read_bytes write_text write_bytes \
+             createnewfile",
+            "",
+            "file path",
+            4,
+            HAZ_PATH,
+            None,
+            None,
+        )
+    },
     sink_rule(
         "python c cpp php php_only",
-        "open include include_once require require_once",
+        "open include include_once require require_once readfile",
         "",
         "",
         4,
@@ -907,14 +1043,28 @@ pub const SINK_RULES: &[SinkRule] = &[
         Some(0),
     ),
     // 5. Server-Side Request Forgery (CWE-918)
+    SinkRule {
+        check_recv: true,
+        ..sink_rule(
+            "",
+            "openconnection openstream",
+            "",
+            "",
+            5,
+            HAZ_SSRF,
+            None,
+            Some(0),
+        )
+    },
     sink_rule(
         "",
-        "urlopen fetch getasync sendasync getstringasync downloadstring openconnection \
-         openstream getforobject getforentity curl_init datatask",
+        "urlopen fetch getasync sendasync postasync getstringasync getstreamasync \
+         downloadstring downloaddata getforobject getforentity curl_init curl_exec datatask",
         "requests.get requests.post requests.put requests.delete requests.patch requests.head \
          requests.request urllib.request.urlopen httpx.get httpx.post axios.get axios.post \
-         axios.request http.get https.get http.post http.head http.request https.request \
-         http.newrequest http.newrequestwithcontext httprequest.newbuilder net::http.get \
+         axios.put axios.delete axios.request http.get https.get http.post http.head \
+         http.request https.request http.newrequest http.newrequestwithcontext \
+         httprequest.newbuilder httpwebrequest.create webrequest.create net::http.get \
          net::http.get_response reqwest::get net.dial",
         "",
         5,
@@ -940,7 +1090,9 @@ pub const SINK_RULES: &[SinkRule] = &[
         "",
         "simplexml_load_string simplexml_load_file loadxml parsexml parsestring",
         "lxml.etree.parse lxml.etree.fromstring xml.etree.elementtree.parse \
-         minidom.parsestring pulldom.parsestring nokogiri::xml rexml::document.new",
+         xml.etree.elementtree.fromstring xml.sax.parse xml.sax.parsestring \
+         minidom.parsestring pulldom.parsestring nokogiri::xml rexml::document.new \
+         xmlreader.create xmldocument.load xmldocument.loadxml",
         "",
         7,
         HAZ_XXE,
@@ -950,7 +1102,7 @@ pub const SINK_RULES: &[SinkRule] = &[
     // 8. LDAP Injection (CWE-90)
     sink_rule(
         "",
-        "ldap_search ldap_list ldap_read search_s search_ext search_ext_s",
+        "ldap_search ldap_list ldap_read search_s search_ext search_ext_s directorysearcher",
         "dircontext.search ldapconnection.search",
         "",
         8,
@@ -962,7 +1114,7 @@ pub const SINK_RULES: &[SinkRule] = &[
         "",
         "search",
         "",
-        "ldap dircontext directory",
+        "ldap dircontext directory ctx context",
         8,
         HAZ_LDAPI,
         None,
@@ -972,8 +1124,19 @@ pub const SINK_RULES: &[SinkRule] = &[
     sink_rule(
         "",
         "selectnodes selectsinglenode evalxpath xpath",
-        "xpath.evaluate xpath.compile domxpath.query domxpath.evaluate",
+        "xpath.evaluate xpath.compile domxpath.query domxpath.evaluate \
+         xpathnavigator.select xpathnavigator.evaluate",
         "",
+        9,
+        HAZ_XPATHI,
+        None,
+        Some(0),
+    ),
+    sink_rule(
+        "java csharp kotlin",
+        "compile evaluate select",
+        "",
+        "xpath navigator",
         9,
         HAZ_XPATHI,
         None,
@@ -983,8 +1146,8 @@ pub const SINK_RULES: &[SinkRule] = &[
     sink_rule(
         "",
         "eval runincontext runinnewcontext runinthiscontext create_function instance_eval \
-         class_eval module_eval parseexpression dlopen",
-        "scriptengine.eval vm.runincontext vm.runinnewcontext",
+         class_eval module_eval parseexpression compileassemblyfromsource dlopen",
+        "scriptengine.eval vm.runincontext vm.runinnewcontext csharpcodeprovider",
         "",
         10,
         HAZ_CODEI,
@@ -1004,8 +1167,9 @@ pub const SINK_RULES: &[SinkRule] = &[
     // 11. Open Redirect (CWE-601)
     sink_rule(
         "",
-        "sendredirect redirect_to",
-        "res.redirect response.redirect http.redirect location.assign location.replace",
+        "sendredirect redirect_to respondredirect",
+        "res.redirect response.redirect http.redirect location.assign location.replace \
+         call.respondredirect",
         "",
         11,
         HAZ_REDIRECT,
@@ -1025,8 +1189,9 @@ pub const SINK_RULES: &[SinkRule] = &[
     // 12. HTTP Header / CRLF Injection (CWE-113)
     sink_rule(
         "",
-        "setheader addheader",
-        "res.set res.header res.setheader res.append w.header.set w.header.add response.headers.add",
+        "setheader addheader addintheader setdateheader appendheader",
+        "res.set res.header res.setheader res.append w.header.set w.header.add \
+         response.headers.add response.appendheader response.addheader",
         "",
         12,
         HAZ_HEADER,
@@ -1071,15 +1236,140 @@ pub const SINK_RULES: &[SinkRule] = &[
     // 15. Trust Boundary Violation (CWE-501)
     sink_rule(
         "",
-        "setattribute",
+        "setattribute putvalue",
         "session.set session.put",
-        "session httpsession servletcontext",
+        "session httpsession servletcontext getsession",
         15,
         HAZ_TRUSTBOUND,
         None,
         Some(1),
     ),
 ];
+
+// -----------------------------------------------------------------------------
+// Property & Index Assignment Sinks (Declarative Data Tables)
+// -----------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub struct FieldSinkRule {
+    pub langs: &'static str,
+    pub fields: &'static str,
+    pub base_hints: &'static str,
+    pub rule_id: u32,
+    pub hazard_mask: u64,
+    pub secondary_lang: Option<&'static str>,
+}
+
+pub const FIELD_SINK_RULES: &[FieldSinkRule] = &[
+    FieldSinkRule {
+        langs: "",
+        fields: "innerhtml outerhtml dangerouslysetinnerhtml",
+        base_hints: "",
+        rule_id: 3,
+        hazard_mask: HAZ_XSS,
+        secondary_lang: Some("html"),
+    },
+    FieldSinkRule {
+        langs: "csharp",
+        fields: "commandtext",
+        base_hints: "",
+        rule_id: 1,
+        hazard_mask: HAZ_SQLI,
+        secondary_lang: Some("sql"),
+    },
+    FieldSinkRule {
+        langs: "csharp",
+        fields: "filter",
+        base_hints: "searcher ldap directory",
+        rule_id: 8,
+        hazard_mask: HAZ_LDAPI,
+        secondary_lang: None,
+    },
+    FieldSinkRule {
+        langs: "csharp",
+        fields: "filename",
+        base_hints: "startinfo psi process",
+        rule_id: 2,
+        hazard_mask: HAZ_CMDI,
+        secondary_lang: Some("bash"),
+    },
+    FieldSinkRule {
+        langs: "javascript typescript",
+        fields: "href",
+        base_hints: "location",
+        rule_id: 11,
+        hazard_mask: HAZ_REDIRECT,
+        secondary_lang: None,
+    },
+];
+
+pub fn lookup_field_sink(
+    lang: &str,
+    field: &str,
+    base_expr_lower: Option<&str>,
+    base_type_lower: Option<&str>,
+) -> Option<&'static FieldSinkRule> {
+    let flow = field.to_ascii_lowercase();
+    for rule in FIELD_SINK_RULES {
+        if !lang_matches(rule.langs, lang) || !token_list_contains(rule.fields, &flow) {
+            continue;
+        }
+        if !rule.base_hints.is_empty() {
+            let ok = rule.base_hints.split_ascii_whitespace().any(|h| {
+                base_expr_lower.is_some_and(|b| b.contains(h))
+                    || base_type_lower.is_some_and(|t| t.contains(h))
+            });
+            if !ok {
+                continue;
+            }
+        }
+        return Some(rule);
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct IndexSinkRule {
+    pub langs: &'static str,
+    pub base_hints: &'static str,
+    pub rule_id: u32,
+    pub hazard_mask: u64,
+}
+
+pub const INDEX_SINK_RULES: &[IndexSinkRule] = &[
+    IndexSinkRule {
+        langs: "csharp",
+        base_hints: "response.headers headers",
+        rule_id: 12,
+        hazard_mask: HAZ_HEADER,
+    },
+    IndexSinkRule {
+        langs: "python csharp php php_only javascript typescript",
+        base_hints: "session $_session httpsession",
+        rule_id: 15,
+        hazard_mask: HAZ_TRUSTBOUND,
+    },
+];
+
+pub fn lookup_index_sink(
+    lang: &str,
+    base_expr_lower: Option<&str>,
+    base_type_lower: Option<&str>,
+) -> Option<&'static IndexSinkRule> {
+    for rule in INDEX_SINK_RULES {
+        if !lang_matches(rule.langs, lang) {
+            continue;
+        }
+        let ok = rule.base_hints.split_ascii_whitespace().any(|h| {
+            base_expr_lower.is_some_and(|b| b == h || b.ends_with(&format!(".{h}")))
+                || base_type_lower.is_some_and(|t| t.contains(h))
+        });
+        if ok {
+            return Some(rule);
+        }
+    }
+    None
+}
 
 pub fn lookup_sink(
     lang: &str,
@@ -1101,8 +1391,8 @@ pub fn lookup_sink(
         }
         if !rule.recv_hints.is_empty() && !callee_hit {
             let recv_ok = rule.recv_hints.split_ascii_whitespace().any(|h| {
-                recv_expr_lower.is_some_and(|r| r.contains(h))
-                    || recv_type_lower.is_some_and(|t| t.contains(h))
+                recv_expr_lower.is_some_and(|r| recv_hint_matches(r, h))
+                    || recv_type_lower.is_some_and(|t| recv_hint_matches(t, h))
             });
             if !recv_ok {
                 continue;
@@ -1216,7 +1506,8 @@ pub const SANITIZER_RULES: &[SanitizerRule] = &[
     },
     SanitizerRule {
         langs: "",
-        methods: "b64encode base64_encode encodebase64 btoa encode64 strict_encode64 urlsafe_encode64",
+        methods: "b64encode base64_encode encodebase64 encodeforbase64 btoa encode64 \
+            strict_encode64 urlsafe_encode64",
         callees: "",
         clear_mask: BASE64_CLEAR_MASK,
         charset_effect: CharsetEffect::Fixed(MapleCharSet128::base64_alphabet()),
@@ -1638,6 +1929,88 @@ pub fn is_tls_disable_kv(key: &str, bool_val: Option<bool>, int_val: Option<i64>
 }
 
 // -----------------------------------------------------------------------------
+// Reversible Decoders & Pure External Call Tables (Theorems 1, 2, 5)
+// -----------------------------------------------------------------------------
+
+const DECODER_METHODS: &str = "unquote unquote_plus urldecode rawurldecode decodeuricomponent \
+    decodeuri html_entity_decode htmlspecialchars_decode b64decode base64_decode atob hex2bin \
+    queryunescape pathunescape frombase64string decode_www_form_component";
+
+const DECODER_CALLEES: &str = "urllib.parse.unquote urllib.parse.unquote_plus urldecoder.decode \
+    html.unescape base64.b64decode base64.decode base64.getdecoder.decode \
+    convert.frombase64string url.queryunescape url.pathunescape uri.decode_www_form_component \
+    cgi.unescapehtml";
+
+pub fn is_reversible_decoder(full_callee: &str, method_leaf: &str) -> bool {
+    let full_low = full_callee.to_ascii_lowercase();
+    let leaf_low = method_leaf.to_ascii_lowercase();
+    token_list_contains(DECODER_METHODS, &leaf_low)
+        || callee_suffix_matches(DECODER_CALLEES, &full_low)
+}
+
+const PURE_PREDICATE_OR_NUMERIC_METHODS: &str = "is_empty isempty startswith starts_with \
+    endswith ends_with contains includes equals equalsignorecase matches test is_match \
+    is_some is_none is_ok is_err has haskey containskey containsvalue isset empty \
+    is_null isnull is_numeric isnumeric isdigit isalpha isalnum isdecimal iswhitespace \
+    isblank isdefined exists is_file isfile is_dir isdir isdirectory canread canwrite \
+    instanceof isinstance issubclass callable hasattr defined respond_to \
+    len length size count indexof lastindexof index_of find rfind strpos stripos strrpos \
+    cmp compare compareto compare_to strcmp strncmp strcasecmp hashcode hash_code hash \
+    ord charcodeat codepointat byte_length bytesize capacity cap";
+
+pub fn is_pure_predicate_or_numeric(leaf_low: &str) -> bool {
+    leaf_low.ends_with('?') || token_list_contains(PURE_PREDICATE_OR_NUMERIC_METHODS, leaf_low)
+}
+
+const STRING_VIEW_PASSTHROUGH_METHODS: &str = "trim strip lstrip rstrip trimstart trimend \
+    trim_start trim_end lower upper tolowercase touppercase to_lowercase to_uppercase \
+    as_str as_ptr as_bytes c_str to_string tostring to_owned clone into string getvalue \
+    unwrap expect unwrap_or unwrap_or_default unwrap_or_else ok as_ref deref borrow str";
+
+pub fn is_string_view_passthrough(leaf_low: &str) -> bool {
+    token_list_contains(STRING_VIEW_PASSTHROUGH_METHODS, leaf_low)
+}
+
+const PREPARED_PARAM_SETTER_METHODS: &str = "setstring setint setlong setdouble setfloat \
+    setboolean setobject setbytes setdate settimestamp setbigdecimal setshort setbyte setnull \
+    bindparam bindvalue bind_param bind_value bind addwithvalue addparameter";
+
+pub fn is_prepared_param_setter(leaf_low: &str) -> bool {
+    token_list_contains(PREPARED_PARAM_SETTER_METHODS, leaf_low)
+}
+
+const NON_EXEC_ZERO_CATALOG_METHODS: &str = "trim strip lstrip rstrip lower upper \
+    tolowercase touppercase to_lowercase to_uppercase as_str as_ptr as_bytes c_str \
+    to_string tostring to_owned clone into string getvalue append push push_str write_str \
+    writestring format sprintf snprintf vsprintf vsnprintf println print eprintln eprint \
+    printf fprintf log debug info warn warning error trace fatal write_to_buffer \
+    escape unescape encode decode split join replace replaceall sub gsub substr substring \
+    slice len length size count contains includes startswith starts_with endswith ends_with \
+    indexof find match matches test equals compare hash puts p writeline";
+
+const NON_EXEC_ZERO_CATALOG_CALLEES: &str = "console.log console.info console.warn console.error \
+    console.debug fmt.println fmt.printf fmt.print system.out.println system.out.print \
+    console.writeline console.write log.println log.printf log.print";
+
+pub fn is_non_exec_for_zero_catalog(full_low: &str, leaf_low: &str) -> bool {
+    token_list_contains(NON_EXEC_ZERO_CATALOG_METHODS, leaf_low)
+        || callee_suffix_matches(NON_EXEC_ZERO_CATALOG_CALLEES, full_low)
+        || is_pure_predicate_or_numeric(leaf_low)
+}
+
+const SHELL_BINARIES: &str = "sh bash zsh dash ash ksh csh tcsh fish cmd cmd.exe \
+    powershell pwsh python python3 perl ruby node php";
+
+pub fn is_shell_binary(bin: &str) -> bool {
+    let leaf = bin
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(bin)
+        .to_ascii_lowercase();
+    token_list_contains(SHELL_BINARIES, &leaf)
+}
+
+// -----------------------------------------------------------------------------
 // Zero-Alloc Whitespace-Delimited Table Matchers
 // -----------------------------------------------------------------------------
 
@@ -1652,16 +2025,34 @@ fn lang_matches(langs: &str, lang: &str) -> bool {
 }
 
 #[inline]
+fn recv_hint_matches(text_lower: &str, hint: &str) -> bool {
+    text_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|seg| seg == hint || (hint.len() >= 4 && seg.ends_with(hint)))
+}
+
+#[inline]
 fn callee_suffix_matches(callees: &str, full_low: &str) -> bool {
     if callees.is_empty() {
         return false;
     }
+    let norm_full = if full_low.contains("::") {
+        std::borrow::Cow::Owned(full_low.replace("::", "."))
+    } else {
+        std::borrow::Cow::Borrowed(full_low)
+    };
+    let f = norm_full.as_ref();
     callees.split_ascii_whitespace().any(|c| {
-        full_low == c
-            || (full_low.ends_with(c)
-                && full_low
-                    .as_bytes()
-                    .get(full_low.len().saturating_sub(c.len() + 1))
+        let norm_c = if c.contains("::") {
+            std::borrow::Cow::Owned(c.replace("::", "."))
+        } else {
+            std::borrow::Cow::Borrowed(c)
+        };
+        let cn = norm_c.as_ref();
+        f == cn
+            || (f.ends_with(cn)
+                && f.as_bytes()
+                    .get(f.len().saturating_sub(cn.len() + 1))
                     .is_some_and(|&b| b == b'.' || b == b':'))
     })
 }

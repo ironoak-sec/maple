@@ -10,7 +10,8 @@ pub mod linker;
 
 pub use catalog::{RuleInfo, SAST_RULES, all_sast_rules, rule_by_id};
 pub use compiler::{
-    DirectFinding, LoweredFile, LoweredFunction, PendingCallSite, SinkMeta, lower_hir_file,
+    DirectFinding, LoweredFile, LoweredFunction, PendingCallSite, SinkMeta, ZeroCatalogSink,
+    lower_hir_file,
 };
 pub use linker::{LinkedWorkspace, link_workspace};
 
