@@ -4,10 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Direct Ironoak CST to Maple Micro-IR lowerer and zero-build polyglot cross-file call-graph linker"
+description = "HIR to Maple Micro-IR compiler, declarative security catalog, regex charset compiler, and closed-world call-graph linker"
 
 [dependencies]
 ironoak.workspace = true
 maple-abi.workspace = true
-maple-runtime.workspace = true
+maple-hir.workspace = true
 maple-verify.workspace = true
