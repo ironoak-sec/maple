@@ -9,11 +9,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use ironoak_hir::HirImport;
 use maple_abi::{
     MAPLE_ARG_NONE, MAPLE_MAX_PARAMS, MapleInst, MapleSummaryEdge, OP_CALL_SUMMARY,
     OP_CHARSET_INTERSECT, OP_CONST_BINOP, OP_COPY, OP_LOAD_KEY, OP_MERGE, OP_RETURN, OP_SANITIZE,
 };
-use maple_hir::HirImport;
 
 use crate::compiler::{LoweredFile, LoweredFunction, PendingCallSite};
 

@@ -14,7 +14,7 @@ pub use compiler::{
 };
 pub use linker::{LinkedWorkspace, link_workspace};
 
-/// Parses/lowers an Ironoak CST [`ironoak::Tree`] through `maple-hir` and compiles
+/// Parses/lowers an Ironoak CST [`ironoak::Tree`] through `ironoak-hir` and compiles
 /// the unified HIR into a [`LoweredFile`] of Maple Micro-IR CFGs.
 pub fn lower_file(
     file_id: u32,
@@ -23,7 +23,7 @@ pub fn lower_file(
     tree: &ironoak::Tree<'_>,
     source: &str,
 ) -> LoweredFile {
-    let hir = maple_hir::lower_to_hir(language, tree, source);
+    let hir = ironoak_hir::lower_to_hir(language, tree, source);
     lower_hir_file(file_id, path, &hir)
 }
 
@@ -469,16 +469,16 @@ class XmlSvc {
         }));
 
         // C memory safety via HIR (UAF, Double-Free, Invalid-Free-Offset, Stack-Buf OOB, Div-by-Zero)
-        let sp = maple_hir::Span::new(0, 1);
-        let id = |s: &str| maple_hir::HirExpr::Ident {
+        let sp = ironoak_hir::Span::new(0, 1);
+        let id = |s: &str| ironoak_hir::HirExpr::Ident {
             name: s.into(),
             span: sp,
         };
-        let call = |name: &str, args: Vec<maple_hir::HirExpr>| maple_hir::HirExpr::Call {
+        let call = |name: &str, args: Vec<ironoak_hir::HirExpr>| ironoak_hir::HirExpr::Call {
             callee: Box::new(id(name)),
             args: args
                 .into_iter()
-                .map(|value| maple_hir::HirArg {
+                .map(|value| ironoak_hir::HirArg {
                     name: None,
                     value,
                     is_spread: false,
@@ -488,19 +488,19 @@ class XmlSvc {
             optional: false,
             span: sp,
         };
-        let mut hir_c = maple_hir::HirFile::new("c");
-        hir_c.functions.push(maple_hir::HirFn {
+        let mut hir_c = ironoak_hir::HirFile::new("c");
+        hir_c.functions.push(ironoak_hir::HirFn {
             name: "mem_bugs".into(),
             class_name: None,
             params: vec![
-                maple_hir::HirParam {
+                ironoak_hir::HirParam {
                     name: "idx".into(),
                     ty: Some("int".into()),
                     annotations: vec![],
                     default: None,
                     span: sp,
                 },
-                maple_hir::HirParam {
+                ironoak_hir::HirParam {
                     name: "div".into(),
                     ty: Some("int".into()),
                     annotations: vec![],
@@ -515,32 +515,32 @@ class XmlSvc {
             is_async: false,
             is_test: false,
             body: vec![
-                maple_hir::HirStmt::VarDecl {
-                    target: maple_hir::HirTarget::Ident("buf".into()),
+                ironoak_hir::HirStmt::VarDecl {
+                    target: ironoak_hir::HirTarget::Ident("buf".into()),
                     ty: Some("char[16]".into()),
                     init: None,
                     is_const: false,
                     span: sp,
                 },
-                maple_hir::HirStmt::Assign {
-                    target: maple_hir::HirTarget::Index {
+                ironoak_hir::HirStmt::Assign {
+                    target: ironoak_hir::HirTarget::Index {
                         base: Box::new(id("buf")),
                         index: Box::new(id("idx")),
                     },
-                    op: maple_hir::AssignOp::Assign,
-                    value: maple_hir::HirExpr::Lit {
-                        value: maple_hir::HirLiteral::Int(65),
+                    op: ironoak_hir::AssignOp::Assign,
+                    value: ironoak_hir::HirExpr::Lit {
+                        value: ironoak_hir::HirLiteral::Int(65),
                         span: sp,
                     },
                     span: sp,
                 },
-                maple_hir::HirStmt::VarDecl {
-                    target: maple_hir::HirTarget::Ident("q".into()),
+                ironoak_hir::HirStmt::VarDecl {
+                    target: ironoak_hir::HirTarget::Ident("q".into()),
                     ty: Some("int".into()),
-                    init: Some(maple_hir::HirExpr::Binary {
-                        op: maple_hir::BinOp::Div,
-                        left: Box::new(maple_hir::HirExpr::Lit {
-                            value: maple_hir::HirLiteral::Int(100),
+                    init: Some(ironoak_hir::HirExpr::Binary {
+                        op: ironoak_hir::BinOp::Div,
+                        left: Box::new(ironoak_hir::HirExpr::Lit {
+                            value: ironoak_hir::HirLiteral::Int(100),
                             span: sp,
                         }),
                         right: Box::new(id("div")),
@@ -549,65 +549,65 @@ class XmlSvc {
                     is_const: false,
                     span: sp,
                 },
-                maple_hir::HirStmt::VarDecl {
-                    target: maple_hir::HirTarget::Ident("p".into()),
+                ironoak_hir::HirStmt::VarDecl {
+                    target: ironoak_hir::HirTarget::Ident("p".into()),
                     ty: Some("char*".into()),
                     init: Some(call(
                         "malloc",
-                        vec![maple_hir::HirExpr::Lit {
-                            value: maple_hir::HirLiteral::Int(32),
+                        vec![ironoak_hir::HirExpr::Lit {
+                            value: ironoak_hir::HirLiteral::Int(32),
                             span: sp,
                         }],
                     )),
                     is_const: false,
                     span: sp,
                 },
-                maple_hir::HirStmt::Expr {
+                ironoak_hir::HirStmt::Expr {
                     expr: call("free", vec![id("p")]),
                     span: sp,
                 },
-                maple_hir::HirStmt::Expr {
+                ironoak_hir::HirStmt::Expr {
                     expr: call("free", vec![id("p")]),
                     span: sp,
                 },
-                maple_hir::HirStmt::VarDecl {
-                    target: maple_hir::HirTarget::Ident("x".into()),
+                ironoak_hir::HirStmt::VarDecl {
+                    target: ironoak_hir::HirTarget::Ident("x".into()),
                     ty: Some("char".into()),
-                    init: Some(maple_hir::HirExpr::Deref {
+                    init: Some(ironoak_hir::HirExpr::Deref {
                         expr: Box::new(id("p")),
                         span: sp,
                     }),
                     is_const: false,
                     span: sp,
                 },
-                maple_hir::HirStmt::VarDecl {
-                    target: maple_hir::HirTarget::Ident("r".into()),
+                ironoak_hir::HirStmt::VarDecl {
+                    target: ironoak_hir::HirTarget::Ident("r".into()),
                     ty: Some("char*".into()),
                     init: Some(call(
                         "malloc",
-                        vec![maple_hir::HirExpr::Lit {
-                            value: maple_hir::HirLiteral::Int(32),
+                        vec![ironoak_hir::HirExpr::Lit {
+                            value: ironoak_hir::HirLiteral::Int(32),
                             span: sp,
                         }],
                     )),
                     is_const: false,
                     span: sp,
                 },
-                maple_hir::HirStmt::Assign {
-                    target: maple_hir::HirTarget::Ident("r".into()),
-                    op: maple_hir::AssignOp::Assign,
-                    value: maple_hir::HirExpr::Binary {
-                        op: maple_hir::BinOp::Add,
+                ironoak_hir::HirStmt::Assign {
+                    target: ironoak_hir::HirTarget::Ident("r".into()),
+                    op: ironoak_hir::AssignOp::Assign,
+                    value: ironoak_hir::HirExpr::Binary {
+                        op: ironoak_hir::BinOp::Add,
                         left: Box::new(id("r")),
-                        right: Box::new(maple_hir::HirExpr::Lit {
-                            value: maple_hir::HirLiteral::Int(4),
+                        right: Box::new(ironoak_hir::HirExpr::Lit {
+                            value: ironoak_hir::HirLiteral::Int(4),
                             span: sp,
                         }),
                         span: sp,
                     },
                     span: sp,
                 },
-                maple_hir::HirStmt::Expr {
+                ironoak_hir::HirStmt::Expr {
                     expr: call("free", vec![id("r")]),
                     span: sp,
                 },

@@ -1,6 +1,6 @@
 //! Language-agnostic HIR -> Maple Micro-IR compiler.
 //!
-//! Operates strictly on [`maple_hir::HirFile`] / [`maple_hir::HirStmt`] / [`maple_hir::HirExpr`]
+//! Operates strictly on [`ironoak_hir::HirFile`] / [`ironoak_hir::HirStmt`] / [`ironoak_hir::HirExpr`]
 //! with ZERO raw CST dependencies and ZERO third-party library `if`-trees.
 //! All external API contracts are dispatched declaratively via [`crate::catalog`], all
 //! regex/charset algebra via [`crate::charset`], and all template XSS proofs via
@@ -9,6 +9,10 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
+use ironoak_hir::{
+    AssignOp, BinOp, HirArg, HirClass, HirExpr, HirFile, HirFn, HirImport, HirLiteral, HirParam,
+    HirStmt, HirTarget, HirTemplatePart, Span, UnaryOp,
+};
 use maple_abi::{
     ALL_INJECTION_HAZ, BIN_ADD, BIN_AND, BIN_DIV, BIN_EQ, BIN_GE, BIN_GT, BIN_LE, BIN_LT, BIN_MOD,
     BIN_MUL, BIN_NE, BIN_OR, BIN_SUB, BIN_XOR, BIT_CLI_ARG, BIT_HTTP_BODY, BIT_HTTP_PARAM,
@@ -20,10 +24,6 @@ use maple_abi::{
     OP_STORE_FIELD_SUMMARY, OP_STORE_KEY, OP_TYPESTATE, TS_ALLOCATED, TS_DESER_SAFE, TS_FIXED_BUF,
     TS_FREED, TS_MAYBE_NULL, TS_OP_CHECK, TS_OP_CLEAR, TS_OP_SET, TS_PTR_OFFSET, TS_URL_VALIDATED,
     TS_XML_UNSAFE, fnv1a_56, pack_const_int, pack_const_str, param_tag_bit,
-};
-use maple_hir::{
-    AssignOp, BinOp, HirArg, HirClass, HirExpr, HirFile, HirFn, HirImport, HirLiteral, HirParam,
-    HirStmt, HirTarget, HirTemplatePart, Span, UnaryOp,
 };
 use maple_verify::{SinkVerdict, verify_template_xss};
 
@@ -1243,7 +1243,7 @@ impl<'a> FnCompiler<'a> {
     fn lower_switch(
         &mut self,
         scrutinee: &HirExpr,
-        arms: &[maple_hir::HirSwitchArm],
+        arms: &[ironoak_hir::HirSwitchArm],
         default: &[HirStmt],
         span: Span,
     ) {
@@ -1374,7 +1374,7 @@ impl<'a> FnCompiler<'a> {
     fn lower_try(
         &mut self,
         body: &[HirStmt],
-        catches: &[maple_hir::HirCatch],
+        catches: &[ironoak_hir::HirCatch],
         finally: &[HirStmt],
         span: Span,
     ) {

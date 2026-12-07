@@ -4,7 +4,7 @@
 //! 1. Recursive file discovery + parallel file reading on 8 MiB worker threads.
 //! 2. Parallel Ironoak CST parsing (`Parser::with_limits`, per-worker reuse),
 //!    assembly SIMD line indexing (`maple_runtime::index_lines`), assembly SIMD
-//!    prefiltering (`maple_runtime::scan_bytes`), `maple-hir` + `maple-lower`
+//!    prefiltering (`maple_runtime::scan_bytes`), `ironoak-hir` + `maple-lower`
 //!    Micro-IR compilation, unified IaC/CDK evaluation (`maple_verify::analyze_iac_file`),
 //!    polyglot static checks (`maple_verify::analyze_polyglot_static_file`), and
 //!    optional `.ioq` rule evaluation (`ironoak-ir`).
