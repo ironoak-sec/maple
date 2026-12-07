@@ -2,6 +2,7 @@
 members = [
     "crates/maple-abi",
     "crates/maple-runtime",
+    "crates/maple-hir",
     "crates/maple-lower",
     "crates/maple-verify",
     "crates/maple",
@@ -19,6 +20,7 @@ ironoak = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "7fd55d31a
 ironoak-ir = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "7fd55d31ad2ed0a82fdc8489130afc6ec5052315" }
 maple-abi = { version = "0.2.0", path = "crates/maple-abi" }
 maple-runtime = { version = "0.2.0", path = "crates/maple-runtime" }
+maple-hir = { version = "0.2.0", path = "crates/maple-hir" }
 maple-lower = { version = "0.2.0", path = "crates/maple-lower" }
 maple-verify = { version = "0.2.0", path = "crates/maple-verify" }
 
