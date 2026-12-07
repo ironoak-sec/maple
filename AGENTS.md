@@ -109,14 +109,14 @@ Maple MUST NEVER degenerate into a whack-a-mole pattern matcher. **The following
     - Raw-literal syntax is strictly language-specific: `"""..."""` is raw in Kotlin/C# ONLY, NEVER in Python/Java/Swift (which require `r"""..."""` or `#"""..."""#`).
     - Relational path confinement (`canonical(join(B, U)).startsWith(B + sep)`) proves `cand ⊆ B`, NOT that `B` itself is untainted: when `B` is a typed directory parameter (`File`/`Path`/`URL`), transfer `B`'s taint onto `cand` (`cand := sanitize(cand, HAZ_PATH) ⊔ B`) so inter-procedural callers passing attacker-controlled `File(rawDir)` STILL fire Path Traversal!
 13. **Strict Layer Separation (`maple-hir` vs. `maple-lower` vs. `maple-verify`):**
-    - **`crates/maple-hir` MUST contain ZERO security logic** (no taint, sinks, sanitizers, rules, or library names). Each frontend in `crates/maple-hir/src/frontends/` ONLY lowers one language's Ironoak CST into the universal 18-type `HirFile` (including exact string/regex unescaping).
+    - **`crates/maple-hir` MUST contain ZERO security logic** (no taint, sinks, sanitizers, rules, or library names). Its single universal CST→HIR engine (`roles.rs` + `universal.rs`, plus `flat.rs` strictly for Ironoak's 3 balanced-token-tree grammars: Kotlin, Swift, Ruby) ONLY lowers Ironoak CSTs into the universal 18-type `HirFile` (including exact string/regex unescaping).
     - **`crates/maple-lower/src/compiler.rs` MUST contain ZERO raw CST (`NodeRef`) code and ZERO third-party library `if`-trees.** It compiles `maple_hir::HirFile` into `MapleInst` Micro-IR using language-agnostic semantics ONLY.
     - All external API boundary contracts (`Source`, `Sink`, `Sanitizer`, `Typestate`, `Template`, `Direct`) MUST live as compact **declarative static data tables** in `crates/maple-lower/src/catalog.rs` — NEVER as imperative `if`-ladders.
 14. **ZERO Ad-Hoc HTML/XML/SQL/Shell Template Byte-Scanners in `maple-lower`:**
     - Never hand-roll byte/substring scanners in `maple-lower` to check `<script>`, `<style>`, `href=`, `on*=`, or HTML/SQL/Bash breakout contexts for ERB, Jinja, Blade, XSLT, or any other template engine.
     - ALL template XSS/injection proofs MUST flow through the single unified Ironoak-backed verifier in `crates/maple-verify/src/secondary.rs` (`verify_template_xss`, `verify_html_sink`, `prove_differential_ast`).
 15. **No Monolith Creep:**
-    - Keep every frontend in `crates/maple-hir/src/frontends/` small and single-language (~300–900 lines), keep `crates/maple-lower/src/compiler.rs` strictly HIR-based and language-agnostic, and keep `crates/maple/src/engine.rs` lean (~1,500–2,500 lines). Never bolt per-library `if` branches onto the compiler.
+    - Keep `crates/maple-hir/src/{roles.rs,universal.rs}` purely structural and cross-language (never add per-language copy-pasted CST walkers), keep `crates/maple-lower/src/compiler.rs` strictly HIR-based and language-agnostic, and keep `crates/maple/src/engine.rs` lean (~1,500–2,500 lines). Never bolt per-library `if` branches onto the compiler.
 
 ---
 

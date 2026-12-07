@@ -295,8 +295,12 @@ async def process(items: list, limit: int = 10) -> str:
         case _:
             return msg
 
+@pytest.mark.unit
 def test_process():
     assert True
+
+def test_connection():
+    return True
 "#;
     let hir = parse_and_lower("python", src);
     assert_eq!(hir.language, "python");
@@ -352,6 +356,17 @@ def test_process():
         hir.functions
             .iter()
             .any(|f| f.name == "test_process" && f.is_test)
+    );
+    assert!(
+        hir.functions
+            .iter()
+            .any(|f| f.name == "test_connection" && !f.is_test),
+        "unannotated test_* function must not be marked is_test"
+    );
+    assert!(
+        collect_raw_leaks_in_file(&hir).is_empty(),
+        "python comprehensive leaked Raw: {:?}",
+        collect_raw_leaks_in_file(&hir)
     );
 }
 
@@ -464,6 +479,11 @@ export class Service extends BaseService {
                 HirExpr::Cast { .. }
             )));
         }
+        assert!(
+            collect_raw_leaks_in_file(&hir).is_empty(),
+            "{lang} comprehensive leaked Raw: {:?}",
+            collect_raw_leaks_in_file(&hir)
+        );
     }
 }
 
@@ -554,6 +574,16 @@ namespace Demo {
         e,
         HirExpr::Closure { .. }
     )));
+    assert!(
+        collect_raw_leaks_in_file(&jhir).is_empty(),
+        "java comprehensive leaked Raw: {:?}",
+        collect_raw_leaks_in_file(&jhir)
+    );
+    assert!(
+        collect_raw_leaks_in_file(&chir).is_empty(),
+        "csharp comprehensive leaked Raw: {:?}",
+        collect_raw_leaks_in_file(&chir)
+    );
 }
 
 #[test]
@@ -624,6 +654,16 @@ class Controller {
 
     let only = parse_and_lower("php_only", src.trim_start_matches("<?php"));
     assert_eq!(only.classes.len(), 1);
+    assert!(
+        collect_raw_leaks_in_file(&hir).is_empty(),
+        "php comprehensive leaked Raw: {:?}",
+        collect_raw_leaks_in_file(&hir)
+    );
+    assert!(
+        collect_raw_leaks_in_file(&only).is_empty(),
+        "php_only comprehensive leaked Raw: {:?}",
+        collect_raw_leaks_in_file(&only)
+    );
 }
 
 #[test]
@@ -661,7 +701,8 @@ func (s *Server) Run(addr string) error {
     }
 }
 
-func TestRun() {}
+func TestRun(t *testing.T) {}
+func TestHelper() {}
 "#;
     let hir = parse_and_lower("go", src);
     assert_eq!(hir.imports.len(), 2);
@@ -703,6 +744,17 @@ func TestRun() {}
         hir.functions
             .iter()
             .any(|f| f.name == "TestRun" && f.is_test)
+    );
+    assert!(
+        hir.functions
+            .iter()
+            .any(|f| f.name == "TestHelper" && !f.is_test),
+        "Go function without *testing.T must not be marked is_test"
+    );
+    assert!(
+        collect_raw_leaks_in_file(&hir).is_empty(),
+        "go comprehensive leaked Raw: {:?}",
+        collect_raw_leaks_in_file(&hir)
     );
 }
 
@@ -780,6 +832,11 @@ fn check_engine() {}
         hir.functions
             .iter()
             .any(|f| f.name == "check_engine" && f.is_test)
+    );
+    assert!(
+        collect_raw_leaks_in_file(&hir).is_empty(),
+        "rust comprehensive leaked Raw: {:?}",
+        collect_raw_leaks_in_file(&hir)
     );
 }
 
@@ -878,6 +935,16 @@ public:
         HirExpr::Call { is_new: true, .. }
     )));
     assert!(has_stmt(&comp.body, &|s| matches!(s, HirStmt::Try { .. })));
+    assert!(
+        collect_raw_leaks_in_file(&chir).is_empty(),
+        "c comprehensive leaked Raw: {:?}",
+        collect_raw_leaks_in_file(&chir)
+    );
+    assert!(
+        collect_raw_leaks_in_file(&cpphir).is_empty(),
+        "cpp comprehensive leaked Raw: {:?}",
+        collect_raw_leaks_in_file(&cpphir)
+    );
 }
 
 #[test]
@@ -927,6 +994,11 @@ run_job() {
         }
     )));
     assert!(has_stmt(&f.body, &|s| matches!(s, HirStmt::Switch { .. })));
+    assert!(
+        collect_raw_leaks_in_file(&hir).is_empty(),
+        "bash comprehensive leaked Raw: {:?}",
+        collect_raw_leaks_in_file(&hir)
+    );
 }
 
 #[test]
@@ -1208,4 +1280,417 @@ function run($conn) {
             "PHP free call `{expected}` must populate HirExpr::Call.callee as Ident (not Raw)"
         );
     }
+}
+
+fn collect_raw_leaks_in_file(hir: &HirFile) -> Vec<String> {
+    let mut leaks = Vec::new();
+    fn walk_expr(e: &HirExpr, out: &mut Vec<String>) {
+        match e {
+            HirExpr::Raw { text, .. } => out.push(text.clone()),
+            HirExpr::Field { base, .. }
+            | HirExpr::Unary { operand: base, .. }
+            | HirExpr::Cast { expr: base, .. }
+            | HirExpr::AddressOf { expr: base, .. }
+            | HirExpr::Deref { expr: base, .. } => walk_expr(base, out),
+            HirExpr::Index { base, index, .. } => {
+                walk_expr(base, out);
+                walk_expr(index, out);
+            }
+            HirExpr::Binary { left, right, .. } => {
+                walk_expr(left, out);
+                walk_expr(right, out);
+            }
+            HirExpr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                walk_expr(cond, out);
+                walk_expr(then_expr, out);
+                walk_expr(else_expr, out);
+            }
+            HirExpr::Call { callee, args, .. } => {
+                walk_expr(callee, out);
+                for a in args {
+                    walk_expr(&a.value, out);
+                }
+            }
+            HirExpr::Template { parts, .. } => {
+                for p in parts {
+                    if let HirTemplatePart::Expr(ex) = p {
+                        walk_expr(ex, out);
+                    }
+                }
+            }
+            HirExpr::List { elements, .. } => {
+                for el in elements {
+                    walk_expr(el, out);
+                }
+            }
+            HirExpr::Map { entries, .. } => {
+                for (k, v) in entries {
+                    if let Some(ke) = k {
+                        walk_expr(ke, out);
+                    }
+                    walk_expr(v, out);
+                }
+            }
+            HirExpr::Closure { body, .. } => walk_stmts(body, out),
+            HirExpr::AssignExpr { value, .. } => walk_expr(value, out),
+            HirExpr::Lit { .. } | HirExpr::Ident { .. } => {}
+        }
+    }
+    fn walk_stmts(stmts: &[HirStmt], out: &mut Vec<String>) {
+        for s in stmts {
+            match s {
+                HirStmt::VarDecl { init: Some(e), .. }
+                | HirStmt::Assign { value: e, .. }
+                | HirStmt::Expr { expr: e, .. }
+                | HirStmt::Return { value: Some(e), .. }
+                | HirStmt::Throw { value: Some(e), .. } => walk_expr(e, out),
+                HirStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    walk_expr(cond, out);
+                    walk_stmts(then_body, out);
+                    walk_stmts(else_body, out);
+                }
+                HirStmt::Switch {
+                    scrutinee,
+                    arms,
+                    default,
+                    ..
+                } => {
+                    walk_expr(scrutinee, out);
+                    for a in arms {
+                        for p in &a.patterns {
+                            walk_expr(p, out);
+                        }
+                        walk_stmts(&a.body, out);
+                    }
+                    walk_stmts(default, out);
+                }
+                HirStmt::Loop {
+                    init,
+                    cond,
+                    update,
+                    iter_expr,
+                    body,
+                    ..
+                } => {
+                    if let Some(i) = init {
+                        walk_stmts(std::slice::from_ref(i.as_ref()), out);
+                    }
+                    if let Some(c) = cond {
+                        walk_expr(c, out);
+                    }
+                    if let Some(u) = update {
+                        walk_stmts(std::slice::from_ref(u.as_ref()), out);
+                    }
+                    if let Some(it) = iter_expr {
+                        walk_expr(it, out);
+                    }
+                    walk_stmts(body, out);
+                }
+                HirStmt::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    walk_stmts(body, out);
+                    for c in catches {
+                        walk_stmts(&c.body, out);
+                    }
+                    walk_stmts(finally, out);
+                }
+                HirStmt::Block { stmts, .. } => walk_stmts(stmts, out),
+                HirStmt::LocalFn(f) => walk_stmts(&f.body, out),
+                _ => {}
+            }
+        }
+    }
+    walk_stmts(&hir.top_stmts, &mut leaks);
+    for f in &hir.functions {
+        walk_stmts(&f.body, &mut leaks);
+    }
+    for c in &hir.classes {
+        for fld in &c.fields {
+            if let Some(init) = &fld.init {
+                walk_expr(init, &mut leaks);
+            }
+        }
+        for m in &c.methods {
+            walk_stmts(&m.body, &mut leaks);
+        }
+    }
+    leaks
+}
+
+#[test]
+fn realistic_polyglot_zero_raw_leaks_all_15_modes() {
+    let cases: &[(&'static str, &str)] = &[
+        (
+            "python",
+            r#"
+def init(app):
+    @app.route("/run")
+    def handler(req):
+        q = req.args.get("q")
+        msg = f"val={q}"
+        if (n := len(msg)) > 0:
+            return msg
+        return ""
+"#,
+        ),
+        (
+            "go",
+            r#"
+package main
+import "net/http"
+func Serve(w http.ResponseWriter, r *http.Request) {
+    v, err := r.URL.Query().Get("q"), error(nil)
+    if err != nil {
+        return
+    }
+    w.Write([]byte(v))
+}
+"#,
+        ),
+        (
+            "java",
+            r#"
+public record Item(String key, int count) {}
+public class Endpoint {
+    public String handle(HttpServletRequest req) {
+        String x = req.getParameter("q");
+        StringBuilder sb = new StringBuilder(x);
+        if (x != null) {
+            return sb.toString();
+        }
+        return "";
+    }
+}
+"#,
+        ),
+        (
+            "csharp",
+            r#"
+namespace App {
+    public class Controller(string root) {
+        public string Handle(HttpRequest req) {
+            var q = req.Query["q"];
+            var msg = $"path={root}/{q}";
+            var f = (x) => x + "!";
+            return f(msg);
+        }
+    }
+}
+"#,
+        ),
+        (
+            "rust",
+            r#"
+use std::process::Command;
+pub fn exec_cmd(u: &str) -> String {
+    let out = Command::new("sh").arg("-c").arg(u).output();
+    let f = |x| x + 1;
+    let _ = f(1);
+    match out {
+        Ok(v) => v,
+        _ => String::new(),
+    }
+}
+"#,
+        ),
+        (
+            "php",
+            r#"<?php
+function run($conn) {
+    $x = $_GET['q'];
+    $msg = "hi $x";
+    echo $msg;
+    \system($x);
+}
+"#,
+        ),
+        (
+            "php_only",
+            r#"
+function run($conn) {
+    $x = $_GET['q'];
+    echo $x;
+}
+"#,
+        ),
+        (
+            "javascript",
+            r#"
+export function run(req) {
+    const { q } = req.query;
+    const url = `https://example.com/${q}`;
+    const cb = x => x.trim();
+    return cb(url);
+}
+"#,
+        ),
+        (
+            "typescript",
+            r#"
+export function run(req: Request): string {
+    const { q } = req.query;
+    const url = `https://example.com/${q}`;
+    const cb = (x: string) => x.trim();
+    return cb(url as string);
+}
+"#,
+        ),
+        (
+            "c",
+            r#"
+void work(char *p, const char *u, int idx) {
+    char buf[16];
+    free(p);
+    buf[idx] = 'a';
+    printf(u);
+}
+"#,
+        ),
+        (
+            "cpp",
+            r#"
+class Worker {
+public:
+    int run(int x) {
+        auto f = [&](int a) { return a + x; };
+        int *p = new int(x);
+        delete p;
+        return f(1);
+    }
+};
+"#,
+        ),
+        (
+            "bash",
+            r#"
+run() {
+    local x="$1"
+    eval "$x"
+}
+"#,
+        ),
+        (
+            "kotlin",
+            r#"
+class Svc {
+    fun run(q: String): String {
+        val msg = "hi ${q}"
+        return msg
+    }
+}
+"#,
+        ),
+        (
+            "swift",
+            r#"
+struct Svc {
+    func run(q: String) -> String {
+        let msg = "hi \(q)"
+        return msg
+    }
+}
+"#,
+        ),
+        (
+            "ruby",
+            r#"
+class Svc
+    def run(q)
+        msg = "hi #{q}"
+        return msg
+    end
+end
+"#,
+        ),
+    ];
+
+    for &(lang, src) in cases {
+        let hir = parse_and_lower(lang, src);
+        let leaks = collect_raw_leaks_in_file(&hir);
+        assert!(
+            leaks.is_empty(),
+            "language `{lang}` leaked HirExpr::Raw nodes: {leaks:?}"
+        );
+    }
+
+    // Verify nested decorated Python handler is lowered as LocalFn with decorator + body.
+    let py = parse_and_lower("python", cases[0].1);
+    let init_fn = py
+        .functions
+        .iter()
+        .find(|f| f.name == "init")
+        .expect("init");
+    assert!(
+        has_stmt(&init_fn.body, &|s| matches!(
+            s,
+            HirStmt::LocalFn(f)
+                if f.name == "handler"
+                    && f.annotations.iter().any(|a| a.contains("@app.route"))
+                    && has_expr(&f.body, &|e| matches!(e, HirExpr::Template { .. }))
+        )),
+        "nested decorated Python LocalFn must preserve decorator and body"
+    );
+
+    // Verify Java record fields and C# primary constructor fields are captured.
+    let jhir = parse_and_lower("java", cases[2].1);
+    let rec = jhir
+        .classes
+        .iter()
+        .find(|c| c.name == "Item")
+        .expect("Item record");
+    assert_eq!(rec.fields.len(), 2);
+
+    let chir = parse_and_lower("csharp", cases[3].1);
+    let ctrl = chir
+        .classes
+        .iter()
+        .find(|c| c.name == "Controller")
+        .expect("Controller");
+    assert_eq!(ctrl.fields.len(), 1);
+    assert_eq!(ctrl.fields[0].name, "root");
+
+    // Verify Go multi-LHS `v, err := r.URL.Query().Get("q"), ...` lowers cleanly with Call chain.
+    let ghir = parse_and_lower("go", cases[1].1);
+    let serve = ghir
+        .functions
+        .iter()
+        .find(|f| f.name == "Serve")
+        .expect("Serve");
+    assert!(has_expr(&serve.body, &|e| matches!(
+        e,
+        HirExpr::Call { callee, .. }
+            if matches!(callee.as_ref(), HirExpr::Field { field, .. } if field == "Get")
+    )));
+
+    // Verify Rust `Command::new("sh").arg("-c").arg(u).output()` chain lowers cleanly.
+    let rhir = parse_and_lower("rust", cases[4].1);
+    let exec_fn = rhir
+        .functions
+        .iter()
+        .find(|f| f.name == "exec_cmd")
+        .expect("exec_cmd");
+    assert!(has_expr(&exec_fn.body, &|e| matches!(
+        e,
+        HirExpr::Call { callee, .. }
+            if matches!(callee.as_ref(), HirExpr::Field { field, .. } if field == "new")
+    )));
+    assert!(has_expr(&exec_fn.body, &|e| matches!(
+        e,
+        HirExpr::Call { callee, .. }
+            if matches!(callee.as_ref(), HirExpr::Field { field, .. } if field == "output")
+    )));
 }

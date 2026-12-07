@@ -719,15 +719,28 @@ class CryptoBad {
         "maple/weak-cipher"
     ));
 
-    // Test functions MUST be skipped in SAST emission
+    // Test functions (annotated via @pytest.mark.*) MUST be skipped in SAST emission,
+    // while unannotated functions merely named `test_*` MUST still be scanned (Law 5).
     let py_test = r#"
+@pytest.mark.unit
 def test_crypto():
     h = hashlib.md5(b"data")
 "#;
     let rep_test = scan_one("test_crypto.py", "python", py_test);
     assert!(
         !has_rule(&rep_test, "maple/weak-hash"),
-        "test_ functions must not emit findings"
+        "@pytest.mark.* test functions must not emit findings"
+    );
+    let py_non_test = r#"
+def test_connection():
+    h = hashlib.md5(b"data")
+"#;
+    assert!(
+        has_rule(
+            &scan_one("conn.py", "python", py_non_test),
+            "maple/weak-hash"
+        ),
+        "unannotated function named test_* must still be scanned"
     );
 }
 

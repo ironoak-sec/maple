@@ -2,16 +2,16 @@
 
 use ironoak::{NodeRef, Tree};
 
-use super::{
-    Ctx, MAX_DEPTH, bin_e, call_e, class_new, expr_stmt, expr_to_target, field_new, find_first,
-    flatten_kinds, fld_e, fn_new, id_e, idx_e, is_ident_text, is_test_annotation, lit_e, loop_new,
-    param_new, parse_assign_op, parse_bin_op, parse_unary_op, pos_arg, raw_e, un_e,
-};
 use crate::ir::{
     HirArg, HirClass, HirExpr, HirFile, HirFn, HirImport, HirLiteral, HirParam, HirStmt,
     HirSwitchArm, HirTarget, HirTemplatePart, Span, UnaryOp,
 };
 use crate::unescape::{parse_regex_literal, unescape_string};
+use crate::universal::{
+    Ctx, MAX_DEPTH, bin_e, call_e, class_new, expr_stmt, expr_to_target, field_new, find_first,
+    flatten_kinds, fld_e, fn_new, id_e, idx_e, is_ident_text, is_test_annotation, lit_e, loop_new,
+    param_new, parse_assign_op, parse_bin_op, parse_unary_op, pos_arg, raw_e, un_e,
+};
 
 const FLAT_SPINE: &[&str] = &[
     "source_file",
@@ -226,7 +226,7 @@ fn lower_rb_method(cx: Ctx<'_>, n: NodeRef<'_, '_>, cls: Option<&str>, d: usize)
         .into();
     let mut f = fn_new(name, cls, cx.span(n));
     f.is_constructor = f.is_method && f.name == "initialize";
-    f.is_test = f.name.starts_with("test_");
+    f.is_test = false;
     if let Some(pn) = find_first(n, |c| c.kind() == "method_parameters") {
         for item in flatten_kinds(pn, FLAT_SPINE)
             .into_iter()
@@ -339,7 +339,7 @@ fn lower_flat_fn(
     let mut f = fn_new(name, cls, cx.span(items[start]));
     f.annotations = anns;
     f.is_constructor = is_ctor;
-    f.is_test = f.annotations.iter().any(|a| is_test_annotation(a)) || f.name.starts_with("test");
+    f.is_test = f.annotations.iter().any(|a| is_test_annotation(a));
     while j < items.len() && items[j].kind() != "block" {
         let t = cx.trim(items[j]);
         if items[j].kind() == "parenthesized" && f.params.is_empty() {
