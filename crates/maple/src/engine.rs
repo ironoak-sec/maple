@@ -381,6 +381,7 @@ fn run_pipeline(
 
     let mut lowered_files: Vec<LoweredFile> = Vec::new();
     let mut file_direct_findings: Vec<(usize, DirectFinding)> = Vec::new();
+    let mut certified_safe_lines: HashSet<(String, &'static str, u32)> = HashSet::new();
     let mut ir_files: Vec<FileIr> = Vec::new();
     let mut findings: Vec<Finding> = Vec::new();
 
@@ -409,6 +410,12 @@ fn run_pipeline(
             for df in lf.direct_findings.drain(..) {
                 file_direct_findings.push((fidx, df));
             }
+            for (rid, (s0, _)) in lf.certified_safe.drain(..) {
+                if let Some(rule) = rule_by_id(rid) {
+                    let (line, _) = byte_to_line_col(&frec.line_offsets, s0);
+                    certified_safe_lines.insert((frec.path.clone(), rule.id, line));
+                }
+            }
             lowered_files.push(lf);
         }
         if let Some(ir) = work.ir_file {
@@ -432,7 +439,19 @@ fn run_pipeline(
             run_three_pass_solver(&linked, &files, config.max_workers);
         stats.secondary_suppressed += sec_suppressed;
         stats.secondary_verified += sec_verified;
-        findings.extend(sast_findings);
+        for f in sast_findings {
+            if !certified_safe_lines.is_empty()
+                && certified_safe_lines.contains(&(
+                    f.location.path.clone(),
+                    f.rule_id.as_str(),
+                    f.location.start_line,
+                ))
+            {
+                stats.secondary_suppressed += 1;
+                continue;
+            }
+            findings.push(f);
+        }
     }
 
     // -------------------------------------------------------------------------

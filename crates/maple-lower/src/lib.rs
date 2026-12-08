@@ -41,6 +41,29 @@ pub fn lower_file(
             message: cf.message,
         });
     }
+    // Execute Maple-MVM (Polyglot Concolic HIR Micro-Execution VM + Differential Noninterference Oracle)
+    let vm_outcome = if let Some(ref hmap) = host_ctx {
+        let lookup = |byte_pos: u32| -> Option<maple_vm::HostSinkWrapper> {
+            let ctx = hmap.context_at(byte_pos)?;
+            let wrapped = ctx.wrap_template("\x00");
+            let (prefix, suffix) = wrapped.split_once('\x00')?;
+            Some(maple_vm::HostSinkWrapper {
+                prefix: prefix.to_string(),
+                suffix: suffix.to_string(),
+            })
+        };
+        maple_vm::analyze_hir_file_with_host(&hir, source, Some(&lookup))
+    } else {
+        maple_vm::analyze_hir_file_with_host(&hir, source, None)
+    };
+    for vf in vm_outcome.findings {
+        lowered.direct_findings.push(DirectFinding {
+            rule_id: vf.rule_id,
+            span: vf.span,
+            message: vf.message,
+        });
+    }
+    lowered.certified_safe = vm_outcome.certified_safe;
     lowered
 }
 

@@ -1,0 +1,12 @@
+[package]
+name = "maple-vm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Polyglot Concolic HIR Micro-Execution VM and Differential Noninterference Oracle"
+
+[dependencies]
+ironoak.workspace = true
+ironoak-hir.workspace = true
+maple-abi.workspace = true

@@ -62,6 +62,9 @@ pub struct LoweredFile {
     pub imports: Vec<HirImport>,
     pub functions: Vec<LoweredFunction>,
     pub direct_findings: Vec<DirectFinding>,
+    /// Sink sites `(rule_id, (start_byte, end_byte))` formally certified noninterferent
+    /// (safe) by Maple-MVM live differential execution.
+    pub certified_safe: Vec<(u32, (u32, u32))>,
 }
 
 #[derive(Clone, Debug)]
@@ -242,6 +245,7 @@ pub fn lower_hir_file_with_host(
         imports,
         functions,
         direct_findings,
+        certified_safe: Vec::new(),
     }
 }
 

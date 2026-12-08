@@ -2254,3 +2254,98 @@ class LoopSafe {
         "upper-bounded external loop (`count <= 20`) must be proven safe"
     );
 }
+
+#[test]
+fn maple_mvm_concolic_micro_execution_and_differential_noninterference() {
+    // 1. Correlated symbolic branch UAF (`if (flag)` / `if (flag)` = TP; `if (flag)` / `if (!flag)` = 0 FP)
+    let c_uaf_corr = r#"
+void corr_uaf(int flag) {
+    int *data = NULL;
+    if (flag) {
+        data = (int *)malloc(10 * sizeof(int));
+        free(data);
+    }
+    if (flag) {
+        *data = 7;
+    }
+}
+"#;
+    assert!(
+        has_rule(
+            &scan_one("corr_uaf.c", "c", c_uaf_corr),
+            "maple/use-after-free"
+        ),
+        "Maple-MVM must prove correlated-branch UAF"
+    );
+
+    let c_uaf_safe = r#"
+void corr_safe(int flag) {
+    int *data = (int *)malloc(10 * sizeof(int));
+    if (flag) {
+        free(data);
+    }
+    if (!flag) {
+        *data = 7;
+    }
+}
+"#;
+    assert!(
+        !has_rule(
+            &scan_one("corr_safe.c", "c", c_uaf_safe),
+            "maple/use-after-free"
+        ),
+        "Maple-MVM must prove opposite-polarity `!flag` branch safe"
+    );
+
+    // 2. C `#define` alias + immutable static + loop induction boundary jump OOB read
+    let c_loop_oob = r#"
+#define BUF_SMALL 50
+static int staticFive = 5;
+void loop_overread(void) {
+    char *data = NULL;
+    if (staticFive == 5) {
+        data = (char *)malloc(BUF_SMALL);
+        memset(data, 'A', 49);
+    }
+    char dest[100];
+    memset(dest, 'C', 99);
+    int n = strlen(dest);
+    for (int i = 0; i < n; i++) {
+        dest[i] = data[i];
+    }
+    free(data);
+}
+"#;
+    assert!(
+        has_rule(&scan_one("loop_oob.c", "c", c_loop_oob), "maple/oob-read"),
+        "Maple-MVM must prove loop-induction OOB read across #define + staticFive"
+    );
+
+    // 3. W3C XPath 1.0 differential noninterference: `addslashes()` STILL vulnerable, digits regex SAFE
+    let php_xpath_vuln = r#"<?php
+$t = $_GET['u'];
+$t = addslashes($t);
+$q = sprintf("//User[@name='%s']", $t);
+$xpath->query($q);
+?>"#;
+    assert!(
+        has_rule(
+            &scan_one("xpath_bad.php", "php", php_xpath_vuln),
+            "maple/xpathi"
+        ),
+        "Maple-MVM must prove addslashes() bypass in W3C XPath 1.0"
+    );
+
+    // 4. PHP numeric coercion (`$t += 0`) certified zero-influence safe in HTML `<script>`
+    let php_num_safe = r#"<!DOCTYPE html><html><head><script>
+<?php
+$t = $_GET['id'];
+$t += 0;
+echo "var x = \"" . $t . "\";";
+?>
+</script></head></html>"#;
+    assert!(
+        !has_rule(&scan_one("num_safe.php", "php", php_num_safe), "maple/xss"),
+        "Maple-MVM must prove PHP numeric coercion `$t += 0` safe in <script>"
+    );
+}

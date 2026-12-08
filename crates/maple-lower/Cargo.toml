@@ -12,3 +12,4 @@ ironoak-hir.workspace = true
 maple-abi.workspace = true
 maple-runtime.workspace = true
 maple-verify.workspace = true
+maple-vm.workspace = true
