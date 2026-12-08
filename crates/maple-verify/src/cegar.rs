@@ -468,6 +468,12 @@ struct PtrVal {
     status: PtrStatus,
     cap: Option<IntInterval>,
     cap_var: Option<String>,
+    /// Element width in bytes (`1` for char/byte/malloc bytes, `4` for int/wchar_t, `8` for int64/ptr).
+    elem_bytes: i128,
+    /// Known initialized string/element length inside this buffer (for `strcpy`/`strcat`/`memset` bounds).
+    content_len: Option<IntInterval>,
+    /// Symbolic pointer offset from the start of the allocation (`buf - 8` -> `[-8, -8]`).
+    ptr_offset: IntInterval,
     alloc_span: (u32, u32),
     freed_span: (u32, u32),
 }
@@ -479,6 +485,9 @@ impl Default for PtrVal {
             status: PtrStatus::Unknown,
             cap: None,
             cap_var: None,
+            elem_bytes: 1,
+            content_len: None,
+            ptr_offset: IntInterval::exact(0, Some(NumType::I64)),
             alloc_span: (0, 0),
             freed_span: (0, 0),
         }
@@ -518,11 +527,19 @@ impl PtrVal {
         } else {
             None
         };
+        let content_len = match (self.content_len, other.content_len) {
+            (Some(a), Some(b)) => Some(a.join(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
         Self {
             origin,
             status,
             cap,
             cap_var,
+            elem_bytes: self.elem_bytes.max(other.elem_bytes),
+            content_len,
+            ptr_offset: self.ptr_offset.join(other.ptr_offset),
             alloc_span: if self.alloc_span != (0, 0) {
                 self.alloc_span
             } else {
@@ -1218,8 +1235,14 @@ impl<'a, 'b> CegarRunner<'a, 'b> {
                     vs.ptr.origin = AllocOrigin::Stack;
                     vs.ptr.status = PtrStatus::Live;
                     vs.ptr.cap = Some(IntInterval::exact(cap, Some(NumType::U64)));
+                    vs.ptr.elem_bytes = ty
+                        .as_deref()
+                        .map_or(1, |t| infer_elem_bytes(t, self.ctx.lang));
                     vs.is_array_or_buf = true;
                 } else if is_arr_decl {
+                    vs.ptr.elem_bytes = ty
+                        .as_deref()
+                        .map_or(1, |t| infer_elem_bytes(t, self.ctx.lang));
                     vs.is_array_or_buf = true;
                 }
 
@@ -1367,20 +1390,41 @@ impl<'a, 'b> CegarRunner<'a, 'b> {
                 iter_var,
                 iter_expr,
                 body,
-                ..
+                is_do_while,
+                span,
             } => {
+                // Exact C/C++/Java/C# `do { body } while (cond);` semantics:
+                // body ALWAYS executes at least once before evaluating `cond`!
+                if *is_do_while {
+                    let mut body_st = state.clone();
+                    self.break_stack.push(Vec::new());
+                    self.exec_block(body, &mut body_st);
+                    let breaks = self.break_stack.pop().unwrap_or_default();
+                    let mut exit_st = body_st;
+                    if let Some(c) = cond {
+                        let cval = self.eval_bool(c, &mut exit_st);
+                        if cval != Some(false) {
+                            self.refine_cond(c, false, &mut exit_st);
+                        }
+                    }
+                    for b in breaks {
+                        exit_st = exit_st.join(&b);
+                    }
+                    *state = exit_st;
+                    return;
+                }
+
                 if let Some(init_st) = init {
                     self.exec_stmt(init_st, state);
                 }
                 if let (Some(ivar), Some(iexpr)) = (iter_var, iter_expr) {
                     let _ = self.eval_expr(iexpr, state);
-                    self.bind_target(
-                        ivar,
-                        VarState::default(),
-                        AssignOp::Assign,
-                        st.span(),
-                        state,
-                    );
+                    self.bind_target(ivar, VarState::default(), AssignOp::Assign, *span, state);
+                }
+
+                // Primitive E: Unbounded Loop Resource-Consumption Witness Prover (CWE-400 / CWE-606)
+                if let Some(c) = cond {
+                    self.check_unbounded_loop_bound(c, update.as_deref(), state, *span);
                 }
 
                 // Exact loop induction refinement for `for (i = start; i < bound; i++)`
@@ -1636,10 +1680,11 @@ impl<'a, 'b> CegarRunner<'a, 'b> {
                         vs.ptr.status = PtrStatus::Null;
                     }
                     HirLiteral::Str(s) => {
+                        let slen = IntInterval::exact(s.len() as i128 + 1, Some(NumType::U64));
                         vs.ptr.origin = AllocOrigin::Stack;
                         vs.ptr.status = PtrStatus::Live;
-                        vs.ptr.cap =
-                            Some(IntInterval::exact(s.len() as i128 + 1, Some(NumType::U64)));
+                        vs.ptr.cap = Some(slen);
+                        vs.ptr.content_len = Some(slen);
                         vs.is_string = true;
                     }
                     HirLiteral::Regex { .. } => {}
@@ -1799,6 +1844,15 @@ impl<'a, 'b> CegarRunner<'a, 'b> {
                     BinOp::Add => {
                         if lv.is_string || rv.is_string {
                             out.is_string = true;
+                        } else if matches!(self.ctx.lang, "c" | "cpp")
+                            && (lv.is_array_or_buf
+                                || lv.ptr.origin != AllocOrigin::Unknown
+                                || lv.ptr.cap.is_some())
+                        {
+                            // Primitive D: Symbolic pointer arithmetic (`ptr + k`)
+                            out.ptr = lv.ptr;
+                            out.ptr.ptr_offset = out.ptr.ptr_offset.add(rv.num);
+                            out.is_array_or_buf = lv.is_array_or_buf;
                         } else {
                             out.num = lv.num.add(rv.num);
                             out.num.ty = res_ty;
@@ -1813,16 +1867,28 @@ impl<'a, 'b> CegarRunner<'a, 'b> {
                         }
                     }
                     BinOp::Sub => {
-                        out.num = lv.num.sub(rv.num);
-                        out.num.ty = res_ty;
-                        self.check_int_overflow_underflow(
-                            BinOp::Sub,
-                            lv.num,
-                            rv.num,
-                            out.num,
-                            res_ty,
-                            *span,
-                        );
+                        if matches!(self.ctx.lang, "c" | "cpp")
+                            && (lv.is_array_or_buf
+                                || lv.ptr.origin != AllocOrigin::Unknown
+                                || lv.ptr.cap.is_some())
+                            && !(rv.is_array_or_buf || rv.ptr.origin != AllocOrigin::Unknown)
+                        {
+                            // Primitive D: Symbolic pointer subtraction (`ptr - k` -> negative offset!)
+                            out.ptr = lv.ptr;
+                            out.ptr.ptr_offset = out.ptr.ptr_offset.sub(rv.num);
+                            out.is_array_or_buf = lv.is_array_or_buf;
+                        } else {
+                            out.num = lv.num.sub(rv.num);
+                            out.num.ty = res_ty;
+                            self.check_int_overflow_underflow(
+                                BinOp::Sub,
+                                lv.num,
+                                rv.num,
+                                out.num,
+                                res_ty,
+                                *span,
+                            );
+                        }
                     }
                     BinOp::Mul => {
                         // Exact squaring `x * x` produces non-negative tighter bounds
@@ -2223,20 +2289,51 @@ impl<'a, 'b> CegarRunner<'a, 'b> {
                 }
                 return VarState::default();
             }
-            // 8. Bounded buffer copy/fill (`memcpy`, `memmove`, `memset`, `strncpy`, `wcsncpy`)
-            "memcpy" | "memmove" | "memset" | "strncpy" | "wcsncpy" => {
+            // 8. Symbolic Buffer-Region Copy/Fill (`memcpy`, `memmove`, `memset`, `strncpy`, `wcsncpy`, `strcpy`, `wcscpy`, `strcat`, `wcscat`)
+            "memcpy" | "memmove" | "memset" | "strncpy" | "wcsncpy" | "wmemcpy" | "wmemmove" => {
                 if args.len() >= 3 {
                     let dst_vs = &arg_vals[0];
                     let len_vs = &arg_vals[2];
+                    // Underwrite check (`dst` offset < 0, CWE-124)
+                    if dst_vs.ptr.ptr_offset.hi < 0 {
+                        self.emit(
+                            26,
+                            span,
+                            format!(
+                                "{method_name} writes at negative buffer offset {}",
+                                dst_vs.ptr.ptr_offset.hi
+                            ),
+                            "Buffer underwrite: destination pointer precedes start of buffer.",
+                        );
+                    }
+                    // Under-read check (`src` offset < 0, CWE-127)
+                    if method_name != "memset" && arg_vals[1].ptr.ptr_offset.hi < 0 {
+                        self.emit(
+                            27,
+                            span,
+                            format!(
+                                "{method_name} reads at negative buffer offset {}",
+                                arg_vals[1].ptr.ptr_offset.hi
+                            ),
+                            "Buffer under-read: source pointer precedes start of buffer.",
+                        );
+                    }
                     if let Some(cap) = dst_vs.ptr.cap {
                         let len_name = expr_ident_name(&args[2].value);
                         let guarded = match (&len_name, &dst_vs.ptr.cap_var) {
                             (Some(ln), Some(cv)) => state.proves_diff_le(ln, cv, 0),
                             _ => false,
                         };
+                        let is_byte_len =
+                            matches!(method_name.as_str(), "memcpy" | "memmove" | "memset");
+                        let eff_cap = if is_byte_len {
+                            cap.lo.saturating_mul(dst_vs.ptr.elem_bytes.max(1))
+                        } else {
+                            cap.lo
+                        };
                         if !guarded
-                            && cap.lo > 0
-                            && len_vs.num.hi > cap.lo
+                            && eff_cap > 0
+                            && len_vs.num.hi > eff_cap
                             && (len_vs.num.risky || len_vs.num.as_const().is_some())
                         {
                             self.emit(
@@ -2244,12 +2341,77 @@ impl<'a, 'b> CegarRunner<'a, 'b> {
                                 span,
                                 format!(
                                     "{method_name} length {} exceeds destination capacity {}",
-                                    len_vs.num.hi.min(cap.lo + 1),
-                                    cap.lo
+                                    len_vs.num.hi.min(eff_cap + 1),
+                                    eff_cap
                                 ),
                                 "Buffer overflow: copy/fill length exceeds destination buffer capacity.",
                             );
                         }
+                    }
+                    // Track initialized string length from `memset(buf, 'A', n)` (non-zero fill)
+                    if method_name == "memset"
+                        && arg_vals[1].num.as_const() != Some(0)
+                        && let Some(n) = len_vs.num.as_const()
+                        && n >= 1
+                        && let Some(dname) = expr_ident_name(&args[0].value)
+                        && let Some(entry) = state.vars.get_mut(&dname)
+                    {
+                        entry.ptr.content_len = Some(IntInterval::exact(n + 1, Some(NumType::U64)));
+                    }
+                }
+                return VarState::default();
+            }
+            "strcpy" | "wcscpy" | "strcat" | "wcscat" => {
+                if args.len() >= 2 {
+                    let dst_vs = &arg_vals[0];
+                    let src_vs = &arg_vals[1];
+                    if dst_vs.ptr.ptr_offset.hi < 0 {
+                        self.emit(
+                            26,
+                            span,
+                            format!(
+                                "{method_name} writes at negative buffer offset {}",
+                                dst_vs.ptr.ptr_offset.hi
+                            ),
+                            "Buffer underwrite: destination pointer precedes start of buffer.",
+                        );
+                    }
+                    if src_vs.ptr.ptr_offset.hi < 0 {
+                        self.emit(
+                            27,
+                            span,
+                            format!(
+                                "{method_name} reads at negative buffer offset {}",
+                                src_vs.ptr.ptr_offset.hi
+                            ),
+                            "Buffer under-read: source pointer precedes start of buffer.",
+                        );
+                    }
+                    if let (Some(dst_cap), Some(src_len)) = (dst_vs.ptr.cap, src_vs.ptr.content_len)
+                    {
+                        let needed = if matches!(method_name.as_str(), "strcat" | "wcscat") {
+                            let cur_dst = dst_vs.ptr.content_len.map_or(1, |iv| iv.lo.max(1));
+                            cur_dst.saturating_add(src_len.lo.saturating_sub(1))
+                        } else {
+                            src_len.lo
+                        };
+                        if dst_cap.lo > 0 && needed > dst_cap.lo {
+                            self.emit(
+                                26,
+                                span,
+                                format!(
+                                    "{method_name} writes {needed} elements into destination buffer of capacity {}",
+                                    dst_cap.lo
+                                ),
+                                "Buffer overflow: unbounded string copy/concat exceeds destination capacity.",
+                            );
+                        }
+                    }
+                    if let (Some(dname), Some(src_len)) =
+                        (expr_ident_name(&args[0].value), src_vs.ptr.content_len)
+                        && let Some(entry) = state.vars.get_mut(&dname)
+                    {
+                        entry.ptr.content_len = Some(src_len);
                     }
                 }
                 return VarState::default();
@@ -2721,8 +2883,20 @@ impl<'a, 'b> CegarRunner<'a, 'b> {
         let ivs = self.eval_expr(index, state);
         let rule_id = if is_write { 26 } else { 27 };
 
-        // Check null / freed array deref first
+        // Check null / freed / negative-offset array deref first
         self.check_ptr_val(&bvs.ptr, span);
+        if bvs.ptr.ptr_offset.hi < 0 {
+            self.emit(
+                rule_id,
+                span,
+                format!(
+                    "pointer offset = {} < 0 (access before start of buffer)",
+                    bvs.ptr.ptr_offset.hi
+                ),
+                "Buffer underflow: array access through pointer preceding buffer start.",
+            );
+            return;
+        }
 
         let Some(cap) = bvs.ptr.cap else {
             return;
@@ -2811,28 +2985,44 @@ impl<'a, 'b> CegarRunner<'a, 'b> {
                     "Double free: heap pointer deallocated more than once.",
                 );
             }
-            _ => {
-                match (vs.ptr.origin, dealloc) {
-                    (AllocOrigin::Stack, _) => {
-                        self.emit(
+            _ => match (vs.ptr.origin, dealloc) {
+                (AllocOrigin::Stack, _) => {
+                    self.emit(
                         30,
                         span,
                         format!("stack/static buffer passed to `{dealloc}`"),
                         "Free of memory not on the heap: stack/static allocation passed to deallocator.",
                     );
-                    }
-                    (AllocOrigin::HeapNew | AllocOrigin::HeapNewArray, "free")
-                    | (AllocOrigin::HeapMalloc, "delete" | "delete[]" | "delete_array") => {
-                        self.emit(
+                }
+                (AllocOrigin::HeapNew | AllocOrigin::HeapNewArray, "free")
+                | (AllocOrigin::HeapMalloc, "delete" | "delete[]" | "delete_array") => {
+                    self.emit(
                         30,
                         span,
-                        format!("origin {:?} released with mismatched `{dealloc}`", vs.ptr.origin),
+                        format!(
+                            "origin {:?} released with mismatched `{dealloc}`",
+                            vs.ptr.origin
+                        ),
                         "Mismatched memory management routine between allocator and deallocator.",
                     );
-                    }
-                    _ => {}
                 }
-            }
+                (AllocOrigin::HeapMalloc, "free")
+                    if vs.ptr.ptr_offset.lo > 0 || vs.ptr.ptr_offset.hi < 0 =>
+                {
+                    let off = if vs.ptr.ptr_offset.lo > 0 {
+                        vs.ptr.ptr_offset.lo
+                    } else {
+                        vs.ptr.ptr_offset.hi
+                    };
+                    self.emit(
+                        30,
+                        span,
+                        format!("free() called on pointer offset {off} != 0 from allocation base"),
+                        "Free of pointer not at start of buffer.",
+                    );
+                }
+                _ => {}
+            },
         }
         if let Some(name) = expr_ident_name(arg) {
             let entry = state.vars.entry(name).or_default();
@@ -2840,11 +3030,107 @@ impl<'a, 'b> CegarRunner<'a, 'b> {
             entry.ptr.freed_span = (span.start, span.end);
         }
     }
+
+    /// Primitive E: Unbounded Loop Iteration Resource-Consumption Witness Prover (CWE-400 / CWE-606).
+    /// Proves when an external untrusted integer directly bounds a loop (`for (i = 0; i < count; i++)`
+    /// or `while (count > 0)`) without an upper-bound check (`<= MAX_SAFE_LOOP_BOUND`).
+    fn check_unbounded_loop_bound(
+        &mut self,
+        cond: &HirExpr,
+        update: Option<&HirStmt>,
+        state: &mut PathState,
+        span: Span,
+    ) {
+        const MAX_SAFE_LOOP_BOUND: i128 = 10_000;
+        let HirExpr::Binary {
+            op, left, right, ..
+        } = cond
+        else {
+            return;
+        };
+        let upd_var = update.and_then(|u| match u {
+            HirStmt::Assign {
+                target: HirTarget::Ident(n),
+                ..
+            } => Some(n.as_str()),
+            HirStmt::Expr {
+                expr:
+                    HirExpr::AssignExpr {
+                        target: HirTarget::Ident(n),
+                        ..
+                    },
+                ..
+            } => Some(n.as_str()),
+            _ => None,
+        });
+        let bound_expr = match op {
+            BinOp::Lt | BinOp::Le => {
+                // `i < count` or `i <= count`
+                let l_is_counter = expr_ident_name(left)
+                    .as_deref()
+                    .is_some_and(|n| upd_var.is_none_or(|u| u == n));
+                if l_is_counter {
+                    Some(right.as_ref())
+                } else {
+                    None
+                }
+            }
+            BinOp::Gt | BinOp::Ge => {
+                // `count > i` or `count > 0`
+                let r_is_counter = expr_ident_name(right)
+                    .as_deref()
+                    .is_some_and(|n| upd_var.is_some_and(|u| u == n));
+                let r_is_zero = self.eval_expr(right, state).num.as_const() == Some(0);
+                if r_is_counter || r_is_zero {
+                    Some(left.as_ref())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let Some(bexpr) = bound_expr else {
+            return;
+        };
+        let bv = self.eval_expr(bexpr, state).num;
+        if bv.external && bv.hi > MAX_SAFE_LOOP_BOUND {
+            self.emit(
+                39,
+                span,
+                format!(
+                    "loop upper bound = {} > {MAX_SAFE_LOOP_BOUND} from unbounded external input",
+                    bv.hi
+                ),
+                "Uncontrolled resource consumption: loop iteration bound controlled by unbounded external input.",
+            );
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
 // Small Pure Helpers
 // -----------------------------------------------------------------------------
+
+fn infer_elem_bytes(ty_str: &str, lang: &str) -> i128 {
+    let base = ty_str.split('[').next().unwrap_or(ty_str).trim();
+    if base.contains('*') {
+        return 8;
+    }
+    match base {
+        "char" | "signed char" | "unsigned char" | "int8_t" | "uint8_t" | "byte" | "sbyte"
+        | "bool" => 1,
+        "short" | "unsigned short" | "int16_t" | "uint16_t" | "ushort" => 2,
+        "wchar_t" | "int" | "unsigned int" | "unsigned" | "int32_t" | "uint32_t" | "float" => 4,
+        "long" | "unsigned long" | "long long" | "unsigned long long" | "int64_t" | "uint64_t"
+        | "size_t" | "ssize_t" | "double" | "intptr_t" | "uintptr_t" => 8,
+        _ => NumType::parse(base, lang).map_or(1, |nt| match nt {
+            NumType::I8 | NumType::U8 => 1,
+            NumType::I16 | NumType::U16 => 2,
+            NumType::I32 | NumType::U32 | NumType::F32 => 4,
+            NumType::I64 | NumType::U64 | NumType::F64 => 8,
+        }),
+    }
+}
 
 fn negate_cmp(op: BinOp) -> BinOp {
     match op {

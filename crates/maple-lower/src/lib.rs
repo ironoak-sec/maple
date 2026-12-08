@@ -6,6 +6,7 @@
 pub mod catalog;
 pub mod charset;
 pub mod compiler;
+pub mod host_context;
 pub mod linker;
 pub mod mnet;
 mod mnet_weights;
@@ -13,7 +14,7 @@ mod mnet_weights;
 pub use catalog::{RuleInfo, SAST_RULES, all_sast_rules, rule_by_id};
 pub use compiler::{
     DirectFinding, LoweredFile, LoweredFunction, PendingCallSite, SinkMeta, ZeroCatalogSink,
-    lower_hir_file,
+    lower_hir_file, lower_hir_file_with_host,
 };
 pub use linker::{LinkedWorkspace, link_workspace};
 
@@ -27,7 +28,12 @@ pub fn lower_file(
     source: &str,
 ) -> LoweredFile {
     let hir = ironoak_hir::lower_to_hir(language, tree, source);
-    let mut lowered = lower_hir_file(file_id, path, &hir);
+    let host_ctx = if language == "php" {
+        host_context::HtmlHostContextMap::parse_php(source)
+    } else {
+        None
+    };
+    let mut lowered = lower_hir_file_with_host(file_id, path, &hir, host_ctx.as_ref());
     for cf in maple_verify::prove_hir_cegar(&hir) {
         lowered.direct_findings.push(DirectFinding {
             rule_id: cf.rule_id,
@@ -74,7 +80,7 @@ mod tests {
     #[test]
     fn test_all_38_sast_rules_integrity() {
         let rules = all_sast_rules();
-        assert_eq!(rules.len(), 38);
+        assert_eq!(rules.len(), 39);
         let mut ids = HashSet::new();
         for (i, r) in rules.iter().enumerate() {
             let expected_id = (i + 1) as u32;
@@ -83,8 +89,8 @@ mod tests {
             assert_eq!(rule_by_id(expected_id), Some(r));
         }
         assert_eq!(rule_by_id(1).unwrap().id, "maple/sqli");
-        assert_eq!(rule_by_id(38).unwrap().id, "maple/uninitialized-var");
-        assert_eq!(rule_by_id(39), None);
+        assert_eq!(rule_by_id(39).unwrap().id, "maple/resource-exhaustion");
+        assert_eq!(rule_by_id(40), None);
     }
 
     #[test]

@@ -2126,3 +2126,131 @@ export function handler(fiberCtx: any, userRepo: any, userMap: any, metrics: any
         rep_benign.findings
     );
 }
+
+#[test]
+fn primitives_c_d_e_polyglot_host_context_c_memory_regions_and_loop_bounds() {
+    // Primitive C: Identical PHP code inside <body> vs <script> host HTML5 context!
+    let php_body_safe = r#"<!DOCTYPE html>
+<html><body>
+<?php
+$tainted = $_GET['q'];
+$tainted = htmlentities($tainted, ENT_QUOTES);
+echo $tainted;
+?>
+</body></html>"#;
+    assert!(
+        !has_rule(&scan_one("body.php", "php", php_body_safe), "maple/xss"),
+        "htmlentities(ENT_QUOTES) inside HTML <body> text context must be proven safe"
+    );
+
+    let php_script_vuln = r#"<!DOCTYPE html>
+<html><head><script>
+<?php
+$tainted = $_GET['q'];
+$tainted = htmlentities($tainted, ENT_QUOTES);
+echo $tainted;
+?>
+</script></head></html>"#;
+    assert!(
+        has_rule(&scan_one("script.php", "php", php_script_vuln), "maple/xss"),
+        "identical htmlentities(ENT_QUOTES) inside HTML <script> host context MUST prove JS XSS bypass"
+    );
+
+    // Primitive D: C `#ifdef` + `do { ... } while (0)` + pointer-base projection + symbolic buffer region
+    let c_ifdef_oob = r#"
+#include <stdlib.h>
+void check_sock(const char *s) {
+    int data = -1;
+    do {
+#ifdef _WIN32
+        if (init_net() != 0) { break; }
+        int w = 1;
+#endif
+        data = atoi(s);
+    } while (0);
+    int buf[10] = { 0 };
+    if (data >= 0) {
+        buf[data] = 1;
+    }
+}
+"#;
+    assert!(
+        has_rule(
+            &scan_one("ifdef_oob.c", "c", c_ifdef_oob),
+            "maple/buffer-overflow"
+        ),
+        "C #ifdef inside do-while(0) must preserve post-#endif assignment and prove OOB witness"
+    );
+
+    let c_strcpy_oob = r#"
+#include <string.h>
+void copy_bad(void) {
+    char dst[10];
+    char src[100];
+    memset(src, 'A', 99);
+    strcpy(dst, src);
+}
+"#;
+    assert!(
+        has_rule(
+            &scan_one("strcpy_oob.c", "c", c_strcpy_oob),
+            "maple/buffer-overflow"
+        ),
+        "symbolic buffer region length (100 > 10) must prove strcpy overflow"
+    );
+
+    let c_underwrite = r#"
+#include <string.h>
+void under_bad(void) {
+    char buf[100];
+    char *p = buf - 8;
+    p[0] = 'x';
+}
+"#;
+    assert!(
+        has_rule(
+            &scan_one("under.c", "c", c_underwrite),
+            "maple/buffer-overflow"
+        ),
+        "negative pointer offset (buf - 8) write must prove buffer underwrite"
+    );
+
+    // Primitive E: Unbounded vs bounded external loop iteration count (CWE-400)
+    let java_loop_bad = r#"
+class LoopBad {
+    void run(String s) {
+        int count = Integer.parseInt(s);
+        for (int i = 0; i < count; i++) {
+            System.out.println(i);
+        }
+    }
+}
+"#;
+    assert!(
+        has_rule(
+            &scan_one("LoopBad.java", "java", java_loop_bad),
+            "maple/resource-exhaustion"
+        ),
+        "unbounded external loop count must prove CWE-400 resource exhaustion"
+    );
+
+    let java_loop_safe = r#"
+class LoopSafe {
+    void run(String s) {
+        int count = Integer.parseInt(s);
+        if (count > 0 && count <= 20) {
+            for (int i = 0; i < count; i++) {
+                System.out.println(i);
+            }
+        }
+    }
+}
+"#;
+    assert!(
+        !has_rule(
+            &scan_one("LoopSafe.java", "java", java_loop_safe),
+            "maple/resource-exhaustion"
+        ),
+        "upper-bounded external loop (`count <= 20`) must be proven safe"
+    );
+}

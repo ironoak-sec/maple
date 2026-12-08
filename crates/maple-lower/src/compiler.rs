@@ -15,16 +15,16 @@ use ironoak_hir::{
 };
 use maple_abi::{
     ALL_INJECTION_HAZ, BIN_ADD, BIN_AND, BIN_DIV, BIN_EQ, BIN_GE, BIN_GT, BIN_LE, BIN_LT, BIN_MOD,
-    BIN_MUL, BIN_NE, BIN_OR, BIN_SUB, BIN_XOR, BIT_CLI_ARG, BIT_HTTP_BODY, BIT_HTTP_PARAM,
-    CONST_TOP_VAL, HAZ_CMDI, HAZ_MEM_OOB, HAZ_PATH, HAZ_REDIRECT, HAZ_SSRF, HAZ_XSS,
-    INT_CHECK_IN_BOUNDS, INT_CHECK_NONZERO, INT_CHECK_SIZE_LE, MAPLE_MAX_PARAMS, MAPLE_NO_BLOCK,
-    MERGE_STR_CONCAT, MapleBlock, MapleCharSet128, MapleInst, OP_ARG, OP_BRANCH_CONST,
-    OP_CALL_SUMMARY, OP_CHARSET_GUARD, OP_CHARSET_INTERSECT, OP_CONST_BINOP, OP_COPY,
-    OP_GUARD_SANITIZE, OP_INT_CHECK, OP_KILL, OP_LOAD_KEY, OP_MERGE, OP_RETURN, OP_SANITIZE,
-    OP_SINK, OP_SOURCE, OP_STORE_FIELD_SUMMARY, OP_STORE_KEY, OP_TYPESTATE, TS_ALLOCATED,
-    TS_DESER_SAFE, TS_FIXED_BUF, TS_FREED, TS_MAYBE_NULL, TS_OP_CHECK, TS_OP_CLEAR, TS_OP_SET,
-    TS_PTR_OFFSET, TS_URL_VALIDATED, TS_XML_UNSAFE, fnv1a_56, pack_const_int, pack_const_str,
-    param_tag_bit,
+    BIN_MUL, BIN_NE, BIN_OR, BIN_SUB, BIN_XOR, BIT_CLI_ARG, BIT_FILE_INPUT, BIT_HTTP_BODY,
+    BIT_HTTP_PARAM, CONST_TOP_VAL, HAZ_CMDI, HAZ_MEM_OOB, HAZ_PATH, HAZ_REDIRECT, HAZ_SSRF,
+    HAZ_XSS, INT_CHECK_IN_BOUNDS, INT_CHECK_NONZERO, INT_CHECK_SIZE_LE, MAPLE_MAX_PARAMS,
+    MAPLE_NO_BLOCK, MERGE_STR_CONCAT, MapleBlock, MapleCharSet128, MapleInst, OP_ARG,
+    OP_BRANCH_CONST, OP_CALL_SUMMARY, OP_CHARSET_GUARD, OP_CHARSET_INTERSECT, OP_CONST_BINOP,
+    OP_COPY, OP_GUARD_SANITIZE, OP_INT_CHECK, OP_KILL, OP_LOAD_KEY, OP_MERGE, OP_RETURN,
+    OP_SANITIZE, OP_SINK, OP_SOURCE, OP_STORE_FIELD_SUMMARY, OP_STORE_KEY, OP_TYPESTATE,
+    TS_ALLOCATED, TS_DESER_SAFE, TS_FIXED_BUF, TS_FREED, TS_MAYBE_NULL, TS_OP_CHECK, TS_OP_CLEAR,
+    TS_OP_SET, TS_PTR_OFFSET, TS_URL_VALIDATED, TS_XML_UNSAFE, fnv1a_56, pack_const_int,
+    pack_const_str, param_tag_bit,
 };
 use maple_verify::{SinkVerdict, verify_template_xss};
 
@@ -41,6 +41,7 @@ use crate::charset::{
     charset_for_removed_substring, compile_anchored_regex_charset_for_lang,
     hazards_cleared_by_charset, regex_newline_is_trailing_only_for_lang,
 };
+use crate::host_context::HtmlHostContextMap;
 use crate::mnet::{CallContextFeatures, MnetProposal, propose_contract, scan_arg_shapes};
 
 const MAX_FUNC_VARS: u16 = 4096;
@@ -139,6 +140,17 @@ pub struct DirectFinding {
 
 /// Compiles a unified [`HirFile`] into a [`LoweredFile`] of Micro-IR CFGs.
 pub fn lower_hir_file(file_id: u32, path: &str, hir: &HirFile) -> LoweredFile {
+    lower_hir_file_with_host(file_id, path, hir, None)
+}
+
+/// Compiles a unified [`HirFile`] into a [`LoweredFile`] with optional host-document
+/// HTML5 context lifting (Primitive C).
+pub fn lower_hir_file_with_host(
+    file_id: u32,
+    path: &str,
+    hir: &HirFile,
+    host_ctx: Option<&HtmlHostContextMap>,
+) -> LoweredFile {
     let module_consts = collect_unique_module_consts(&hir.consts);
     let registered_handlers = collect_route_handlers(hir);
     let mut imports = hir.imports.clone();
@@ -166,6 +178,7 @@ pub fn lower_hir_file(file_id: u32, path: &str, hir: &HirFile) -> LoweredFile {
             &[],
             &registered_handlers,
             &module_consts,
+            host_ctx,
             &mut functions,
             &mut imports,
         );
@@ -178,6 +191,7 @@ pub fn lower_hir_file(file_id: u32, path: &str, hir: &HirFile) -> LoweredFile {
             cls,
             &registered_handlers,
             &module_consts,
+            host_ctx,
             &mut functions,
             &mut imports,
         );
@@ -212,6 +226,7 @@ pub fn lower_hir_file(file_id: u32, path: &str, hir: &HirFile) -> LoweredFile {
             &[],
             is_script_entry,
             &module_consts,
+            host_ctx,
         );
         compiler.compile_body(&module_fn.body);
         let (main_fn, nested, syn_imps) = compiler.finish();
@@ -338,6 +353,7 @@ fn compile_class_into(
     cls: &HirClass,
     registered_handlers: &HashSet<String>,
     module_consts: &HashMap<String, HirLiteral>,
+    host_ctx: Option<&HtmlHostContextMap>,
     out: &mut Vec<LoweredFunction>,
     imports: &mut Vec<HirImport>,
 ) {
@@ -365,6 +381,7 @@ fn compile_class_into(
             &cls.fields,
             registered_handlers,
             module_consts,
+            host_ctx,
             out,
             imports,
         );
@@ -380,6 +397,7 @@ fn compile_fn_into(
     class_fields: &[HirField],
     registered_handlers: &HashSet<String>,
     module_consts: &HashMap<String, HirLiteral>,
+    host_ctx: Option<&HtmlHostContextMap>,
     out: &mut Vec<LoweredFunction>,
     imports: &mut Vec<HirImport>,
 ) {
@@ -405,6 +423,7 @@ fn compile_fn_into(
         class_fields,
         is_entry,
         module_consts,
+        host_ctx,
     );
     compiler.compile_body(&func.body);
     let (lowered, nested, syn_imps) = compiler.finish();
@@ -731,6 +750,7 @@ struct FnCompiler<'a> {
     nested_fns: Vec<LoweredFunction>,
     closure_counter: u32,
     module_consts: &'a HashMap<String, HirLiteral>,
+    host_ctx: Option<&'a HtmlHostContextMap>,
 }
 
 impl<'a> FnCompiler<'a> {
@@ -744,6 +764,7 @@ impl<'a> FnCompiler<'a> {
         class_fields: &[HirField],
         is_entrypoint: bool,
         module_consts: &'a HashMap<String, HirLiteral>,
+        host_ctx: Option<&'a HtmlHostContextMap>,
     ) -> Self {
         let mut field_types = HashMap::new();
         for fld in class_fields {
@@ -795,6 +816,7 @@ impl<'a> FnCompiler<'a> {
             nested_fns: Vec::new(),
             closure_counter: 0,
             module_consts,
+            host_ctx,
         };
         compiler.init_params(&func.params, func.span);
         compiler
@@ -1212,6 +1234,7 @@ impl<'a> FnCompiler<'a> {
                     &[],
                     false,
                     self.module_consts,
+                    self.host_ctx,
                 );
                 sub.compile_body(&local_fn.body);
                 let (lfn, nested, syn_imps) = sub.finish();
@@ -2538,6 +2561,7 @@ impl<'a> FnCompiler<'a> {
             &[],
             false,
             self.module_consts,
+            self.host_ctx,
         );
         sub.compile_body(&closure_fn.body);
         let (lfn, nested, syn_imps) = sub.finish();
@@ -2969,7 +2993,7 @@ impl<'a> FnCompiler<'a> {
 
         // 5. C/C++ format string & memory-copy bounds checks (MUST run before format lowering!)
         if matches!(self.language, "c" | "cpp") {
-            self.check_c_memory_and_format_calls(&leaf_low, &arg_vars, &const_arg_strs, sp);
+            self.check_c_memory_and_format_calls(&leaf_low, args, &arg_vars, &const_arg_strs, sp);
         }
 
         // 6. String formatting & path joining (Theorem 1A)
@@ -3036,6 +3060,35 @@ impl<'a> FnCompiler<'a> {
                     }
                 }
                 return self.alloc_clean(CONST_TOP_VAL, sp);
+            }
+        }
+
+        // 10a. PHP `filter_var($x, FILTER_SANITIZE_* / FILTER_VALIDATE_*)` exact ext/filter charsets
+        if matches!(self.language, "php" | "php_only")
+            && leaf_low == "filter_var"
+            && args.len() >= 2
+            && let Some(&payload_v) = arg_vars.first()
+            && let Some(flag_name) = expr_dotted_path(&args[1].value)
+        {
+            let flag_up = flag_name.to_ascii_uppercase();
+            if let Some((cs, clear_mask, mark_html_esc)) = php_filter_var_spec(&flag_up) {
+                let dst = self.alloc_var();
+                self.emit_copy(dst, payload_v, sp);
+                let pre_origin = self
+                    .state
+                    .var_pre_strip_var
+                    .get(&payload_v)
+                    .copied()
+                    .unwrap_or(payload_v);
+                self.state.var_pre_strip_var.insert(dst, pre_origin);
+                if clear_mask != 0 {
+                    self.emit_san(dst, dst, clear_mask, sp);
+                }
+                self.emit_cs_inter(dst, dst, cs, sp);
+                if mark_html_esc {
+                    self.state.var_html_escaped.insert(dst);
+                }
+                return dst;
             }
         }
 
@@ -3128,10 +3181,48 @@ impl<'a> FnCompiler<'a> {
             let dst = self.alloc_var();
             self.has_explicit_source = true;
             self.emit_source(dst, src_mask, sp);
-            if matches!(leaf_low.as_str(), "gets" | "fgets")
-                && let Some(&buf_v) = arg_vars.first()
+            // Primitive D: C/C++ Pointer-Base Projection for out-parameter I/O sources
+            // (`recv(sock, (char *)(data + dataLen), ...)`, `fgets(data + off, ...)`, `fread`, `read`, `scanf`/`fscanf`)
+            if matches!(leaf_low.as_str(), "gets" | "fgets" | "fgetws" | "fread")
+                && let Some(arg0) = args.first()
             {
-                self.emit_source(buf_v, src_mask, sp);
+                let target_v = self
+                    .resolve_base_ptr_var(&arg0.value)
+                    .or_else(|| arg_vars.first().copied());
+                if let Some(buf_v) = target_v {
+                    self.emit_source(buf_v, src_mask, sp);
+                    let root = self.state.resolve_alias(buf_v);
+                    if root != buf_v {
+                        self.emit_source(root, src_mask, sp);
+                    }
+                }
+            } else if matches!(self.language, "c" | "cpp")
+                && matches!(leaf_low.as_str(), "recv" | "recvfrom" | "read")
+                && let Some(arg1) = args.get(1)
+            {
+                let target_v = self
+                    .resolve_base_ptr_var(&arg1.value)
+                    .or_else(|| arg_vars.get(1).copied());
+                if let Some(buf_v) = target_v {
+                    self.emit_source(buf_v, src_mask, sp);
+                    let root = self.state.resolve_alias(buf_v);
+                    if root != buf_v {
+                        self.emit_source(root, src_mask, sp);
+                    }
+                }
+            } else if matches!(self.language, "c" | "cpp")
+                && matches!(leaf_low.as_str(), "scanf" | "fscanf" | "sscanf")
+            {
+                let start = if leaf_low == "scanf" { 1 } else { 2 };
+                for a in args.iter().skip(start) {
+                    if let Some(ov) = self.resolve_base_ptr_var(&a.value) {
+                        self.emit_source(ov, src_mask, sp);
+                        let root = self.state.resolve_alias(ov);
+                        if root != ov {
+                            self.emit_source(root, src_mask, sp);
+                        }
+                    }
+                }
             } else if self.language == "bash" && leaf_low == "read" {
                 for (i, a) in args.iter().enumerate() {
                     if let HirExpr::Ident { name, .. } = &a.value
@@ -3160,6 +3251,16 @@ impl<'a> FnCompiler<'a> {
             let shell_ret = self.lower_sink_call(
                 sink_rule, &full_low, &leaf_low, recv_var, args, &arg_vars, sp,
             );
+            // In PHP, `shell_exec` (including backtick `` `cmd` ``), `exec`, and `passthru`
+            // both execute a shell command (sink checked above) AND return external stdout!
+            if matches!(self.language, "php" | "php_only")
+                && matches!(leaf_low.as_str(), "shell_exec" | "exec" | "system")
+            {
+                let dst = self.alloc_var();
+                self.has_explicit_source = true;
+                self.emit_source(dst, BIT_FILE_INPUT | ALL_INJECTION_HAZ, sp);
+                return dst;
+            }
             (true, shell_ret)
         } else {
             (false, false)
@@ -3747,10 +3848,29 @@ impl<'a> FnCompiler<'a> {
     ) -> (u32, u32) {
         let (blk_id, local_idx) =
             self.emit_op(OP_SINK, 0, rule_id as u16, payload_var, 0, hazard_mask, sp);
-        let (template, holes) = match self.state.var_templates.get(&payload_var).cloned() {
+        let (mut template, mut holes) = match self.state.var_templates.get(&payload_var).cloned() {
             Some(t) => (Some(t.text), t.holes),
             None => (None, Vec::new()),
         };
+        // Primitive C: Host-Embedded Polyglot Document-Context Lifting!
+        // Lift PHP-in-HTML sinks (`echo`/`print`) into their exact enclosing WHATWG HTML5 slot
+        // (`<script>`, `<style>`, `<a href="...">`, `<div class=...>`, `<div>...</div>`, etc.)
+        // so `maple-verify`'s Differential HTML/JS AST Prover formally proves or refutes XSS in context!
+        if rule_id == 3
+            && secondary_lang == Some("html")
+            && let Some(hctx) = self.host_ctx.and_then(|m| m.context_at(sp.0))
+        {
+            match template {
+                Some(ref tpl) if !holes.is_empty() => {
+                    template = Some(hctx.wrap_template(tpl));
+                }
+                None => {
+                    template = Some(hctx.wrap_template("__MAPLE_H0__"));
+                    holes = vec![(0, payload_var)];
+                }
+                _ => {}
+            }
+        }
         self.pending_sinks.push((
             blk_id,
             local_idx,
@@ -4219,14 +4339,16 @@ impl<'a> FnCompiler<'a> {
     fn check_c_memory_and_format_calls(
         &mut self,
         leaf_low: &str,
+        args: &[HirArg],
         arg_vars: &[u16],
         const_arg_strs: &[Option<String>],
         sp: (u32, u32),
     ) {
         let fmt_idx = match leaf_low {
-            "printf" | "vprintf" => Some(0),
-            "fprintf" | "vfprintf" | "sprintf" | "vsprintf" | "syslog" => Some(1),
-            "snprintf" | "vsnprintf" => Some(2),
+            "printf" | "vprintf" | "wprintf" | "vwprintf" => Some(0),
+            "fprintf" | "vfprintf" | "fwprintf" | "vfwprintf" | "sprintf" | "vsprintf"
+            | "swprintf" | "vswprintf" | "syslog" => Some(1),
+            "snprintf" | "vsnprintf" | "snwprintf" | "vsnwprintf" => Some(2),
             _ => None,
         };
         if let Some(idx) = fmt_idx
@@ -4234,6 +4356,41 @@ impl<'a> FnCompiler<'a> {
             && const_arg_strs.get(idx).and_then(|s| s.as_ref()).is_none()
         {
             self.emit_sink_with_meta(25, ALL_INJECTION_HAZ, None, fv, sp);
+        }
+        // Primitive D: ISO C/POSIX in-place buffer copy/concat taint propagation via base pointer projection
+        if matches!(
+            leaf_low,
+            "strcpy"
+                | "strncpy"
+                | "strcat"
+                | "strncat"
+                | "wcscpy"
+                | "wcsncpy"
+                | "wcscat"
+                | "wcsncat"
+                | "memcpy"
+                | "memmove"
+                | "wmemcpy"
+                | "wmemmove"
+        ) && args.len() >= 2
+            && let Some(&sv) = arg_vars.get(1)
+        {
+            let dst_v = self
+                .resolve_base_ptr_var(&args[0].value)
+                .or_else(|| arg_vars.first().copied());
+            if let Some(dv) = dst_v {
+                let is_concat = matches!(leaf_low, "strcat" | "strncat" | "wcscat" | "wcsncat");
+                let merge_aux = if is_concat { MERGE_STR_CONCAT } else { 0 };
+                if is_concat {
+                    self.emit_merge(merge_aux, dv, dv, sv, sp);
+                } else {
+                    self.emit_copy(dv, sv, sp);
+                }
+                let root = self.state.resolve_alias(dv);
+                if root != dv {
+                    self.emit_merge(merge_aux, root, root, sv, sp);
+                }
+            }
         }
         let (dst_idx, len_idx) = match leaf_low {
             "memcpy" | "memmove" | "strncpy" | "strncat" => (Some(0), Some(2)),
@@ -4869,6 +5026,16 @@ impl<'a> FnCompiler<'a> {
             {
                 return self.regex_guard_action(target_v, &pat, true, true);
             }
+            // PHP `preg_match($re, $str) == 1` / `=== 1` proves `$str` matches `$re`!
+            if leaf.eq_ignore_ascii_case("preg_match")
+                && args.len() >= 2
+                && args.len() < 5
+                && self.const_int_of_expr(right) == Some(1)
+                && let Some(pat) = self.resolve_regex_pattern(&args[0].value)
+                && let Some(target_v) = self.resolve_expr_var(&args[1].value)
+            {
+                return self.regex_guard_action(target_v, &pat, true, true);
+            }
             if (leaf.eq_ignore_ascii_case("commonpath")
                 || full.to_ascii_lowercase().ends_with("commonpath"))
                 && let Some(base_lit) = self.const_str_of_expr(right)
@@ -5066,6 +5233,22 @@ impl<'a> FnCompiler<'a> {
                     ];
                 }
             }
+        }
+
+        // 4b. PHP `filter_var($x, FILTER_VALIDATE_*)` predicate guard
+        if matches!(self.language, "php" | "php_only")
+            && leaf_low == "filter_var"
+            && args.len() >= 2
+            && let Some(target_v) = self.resolve_expr_var(&args[0].value)
+            && let Some(flag_name) = expr_dotted_path(&args[1].value)
+            && let Some((cs, clear_mask, _)) = php_filter_var_spec(&flag_name.to_ascii_uppercase())
+        {
+            return vec![GuardAction::Charset {
+                var: target_v,
+                charset: cs,
+                clear_hazards: clear_mask,
+                trailing_only_nl: false,
+            }];
         }
 
         // 4. Built-in character-class predicates
@@ -5331,6 +5514,23 @@ impl<'a> FnCompiler<'a> {
         match expr {
             HirExpr::Ident { name, .. } => self.var_table.get(name).copied(),
             HirExpr::AddressOf { expr: inner, .. } => self.resolve_expr_var(inner),
+            _ => None,
+        }
+    }
+
+    /// Primitive D: Base-pointer projection unwrapping `(T*)(p + off)` / `&buf[i]` -> base var ID.
+    fn resolve_base_ptr_var(&self, expr: &HirExpr) -> Option<u16> {
+        match expr {
+            HirExpr::Ident { name, .. } => self.var_table.get(name).copied(),
+            HirExpr::Cast { expr: inner, .. } | HirExpr::AddressOf { expr: inner, .. } => {
+                self.resolve_base_ptr_var(inner)
+            }
+            HirExpr::Index { base, .. } => self.resolve_base_ptr_var(base),
+            HirExpr::Binary {
+                op: BinOp::Add | BinOp::Sub,
+                left,
+                ..
+            } => self.resolve_base_ptr_var(left),
             _ => None,
         }
     }
@@ -6096,5 +6296,52 @@ fn split_callee_recv_method(full: &str) -> (&str, &str) {
         (r, m)
     } else {
         ("", full)
+    }
+}
+
+/// Exact PHP `ext/filter/sanitizing_filters.c` & `logical_filters.c` character sets.
+/// Returns `(surviving_charset, clear_hazards, mark_html_escaped)`.
+fn php_filter_var_spec(flag_up: &str) -> Option<(MapleCharSet128, u64, bool)> {
+    match flag_up {
+        "FILTER_SANITIZE_NUMBER_INT" | "FILTER_VALIDATE_INT" | "FILTER_VALIDATE_BOOLEAN" => Some((
+            MapleCharSet128::digits().with_byte(b'+').with_byte(b'-'),
+            ALL_INJECTION_HAZ,
+            false,
+        )),
+        "FILTER_SANITIZE_NUMBER_FLOAT" | "FILTER_VALIDATE_FLOAT" => Some((
+            MapleCharSet128::digits()
+                .with_byte(b'+')
+                .with_byte(b'-')
+                .with_byte(b'.')
+                .with_byte(b'e')
+                .with_byte(b'E'),
+            ALL_INJECTION_HAZ,
+            false,
+        )),
+        "FILTER_SANITIZE_SPECIAL_CHARS" | "FILTER_SANITIZE_FULL_SPECIAL_CHARS" => {
+            Some((MapleCharSet128::after_html_escape(), HAZ_XSS, true))
+        }
+        // PHP `ext/filter/sanitizing_filters.c`: `php_filter_email` allows
+        // `[a-zA-Z0-9!#$%&'*+-=?^_`{|}~@.[]]` (strips `< > " ; ( )` so body HTML is safe,
+        // while preserving `'`, `` ` ``, `{`, `}` which still allow JS/SQL/LDAP/XPath breakout!).
+        "FILTER_SANITIZE_EMAIL" | "FILTER_VALIDATE_EMAIL" => {
+            let cs = MapleCharSet128::alnum()
+                .union(MapleCharSet128::from_bytes(b"!#$%&'*+-=?^_`{|}~@.[]"));
+            Some((cs, HAZ_XSS, false))
+        }
+        "FILTER_SANITIZE_URL" => {
+            // PHP `php_filter_url` allows RFC-3986 + `$-_.+!*'(),{}|\\^~[]`<>#%";/?:@&=`.
+            // Note: `< > ' "` survive, so it does NOT clear HTML/SQL/JS/URL hazards!
+            let cs = MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(
+                b"$-_.+!*'(),{}|\\^~[]`<>#%\";/?:@&=",
+            ));
+            Some((cs, 0, false))
+        }
+        "FILTER_VALIDATE_IP" => Some((
+            MapleCharSet128::alnum().with_byte(b'.').with_byte(b':'),
+            ALL_INJECTION_HAZ,
+            false,
+        )),
+        _ => None,
     }
 }

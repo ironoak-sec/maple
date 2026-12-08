@@ -417,6 +417,16 @@ pub const SAST_RULES: &[RuleInfo] = &[
         secondary_lang: None,
         description: "A local variable is read before being definitively initialized on all control-flow paths.",
     },
+    RuleInfo {
+        rule_id: 39,
+        id: "maple/resource-exhaustion",
+        name: "Uncontrolled Resource Consumption",
+        cwe: "CWE-400",
+        severity: "medium",
+        hazard_mask: 0,
+        secondary_lang: None,
+        description: "Untrusted external input controls loop iteration count or resource consumption without an upper-bound check.",
+    },
 ];
 
 /// Returns all built-in Maple SAST rules.
@@ -704,7 +714,7 @@ pub const SOURCE_CALLS: &[SourceRule] = &[
     },
     SourceRule {
         langs: "",
-        names: "getenv os.getenv os.environ.get std::env::var env::var env::var_os env::args \
+        names: "getenv wgetenv _wgetenv os.getenv os.environ.get std::env::var env::var env::var_os env::args \
             std::env::args system.getenv environment.getenvironmentvariable",
         taint_mask: BIT_ENV_VAR | ALL_INJECTION_HAZ,
     },
@@ -712,12 +722,12 @@ pub const SOURCE_CALLS: &[SourceRule] = &[
         langs: "",
         names: "input raw_input readline read_line sys.stdin.read sys.stdin.readline \
             console.readline streamreader.readline bufferedreader.readline \
-            scanner.next scanner.nextline scanf fscanf gets fgets getline fread \
+            scanner.next scanner.nextline scanf fscanf gets fgets fgetws getline fread \
             stream_get_contents",
         taint_mask: BIT_FILE_INPUT | ALL_INJECTION_HAZ,
     },
     SourceRule {
-        langs: "bash",
+        langs: "bash c cpp",
         names: "read",
         taint_mask: BIT_CLI_ARG | ALL_INJECTION_HAZ,
     },
@@ -912,7 +922,7 @@ pub const SINK_RULES: &[SinkRule] = &[
     ),
     sink_rule(
         "c cpp php php_only ruby",
-        "system exec",
+        "system wsystem _wsystem popen _popen wpopen _wpopen exec",
         "",
         "",
         2,
@@ -920,6 +930,19 @@ pub const SINK_RULES: &[SinkRule] = &[
         Some("bash"),
         Some(0),
     ),
+    SinkRule {
+        array_execve_safe: true,
+        ..sink_rule(
+            "c cpp",
+            "execl execlp execle execv execvp execve _execl _execlp _execv _execvp",
+            "",
+            "",
+            2,
+            HAZ_CMDI,
+            Some("bash"),
+            Some(0),
+        )
+    },
     SinkRule {
         array_execve_safe: true,
         ..sink_rule(
@@ -1014,7 +1037,8 @@ pub const SINK_RULES: &[SinkRule] = &[
     sink_rule(
         "",
         "send_file send_from_directory sendfile readfile readfilesync writefile writefilesync \
-         createreadstream createwritestream file_get_contents file_put_contents fopen unlink \
+         createreadstream createwritestream file_get_contents file_put_contents fopen wfopen \
+         _wfopen freopen ifstream ofstream fstream unlink \
          unlinksync file_exists move_uploaded_file readalltext readallbytes readalllines \
          writealltext writeallbytes readstring newinputstream newoutputstream newbufferedreader \
          newbufferedwriter fileinputstream fileoutputstream filereader filewriter \
