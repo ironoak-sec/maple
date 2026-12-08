@@ -5,9 +5,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cegar;
 pub mod iac;
 pub mod polyglot_static;
 pub mod secondary;
+
+pub use cegar::{CegarFinding, prove_hir_cegar};
 
 pub use iac::{
     IacFinding, IacRuleMeta, MutationCall, PropVal, ResourceGraph, ResourceNode, Severity,

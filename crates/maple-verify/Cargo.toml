@@ -8,4 +8,5 @@ description = "Secondary Ironoak assembly sink parser (SQL/Bash/HTML) and unifie
 
 [dependencies]
 ironoak.workspace = true
+ironoak-hir.workspace = true
 maple-abi.workspace = true

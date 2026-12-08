@@ -41,6 +41,7 @@ use crate::charset::{
     charset_for_removed_substring, compile_anchored_regex_charset_for_lang,
     hazards_cleared_by_charset, regex_newline_is_trailing_only_for_lang,
 };
+use crate::mnet::{CallContextFeatures, MnetProposal, propose_contract, scan_arg_shapes};
 
 const MAX_FUNC_VARS: u16 = 4096;
 const MAX_HOLES: usize = 8;
@@ -487,6 +488,8 @@ struct FlowState {
     ts_must_safe: HashMap<u16, u64>,
     /// Dual-lattice typestate: MAY-unsafe bits (OR-joined across branches).
     ts_may_unsafe: HashMap<u16, u64>,
+    /// Union-merged heap allocation origins (`var -> alloc temp var IDs`) for sound escape/free tracking across branches.
+    alloc_origins: HashMap<u16, Vec<u16>>,
     /// Lifted closure bindings: local var -> (closure qualified name, captured outer vars).
     closure_bindings: HashMap<u16, (String, Vec<u16>)>,
 }
@@ -533,6 +536,7 @@ impl FlowState {
         copy_entry(&mut self.buf_cap_vars, src, dst);
         copy_entry(&mut self.ts_must_safe, src, dst);
         copy_entry(&mut self.ts_may_unsafe, src, dst);
+        copy_entry(&mut self.alloc_origins, src, dst);
         copy_entry(&mut self.closure_bindings, src, dst);
         if self.var_html_escaped.contains(&src) {
             self.var_html_escaped.insert(dst);
@@ -587,6 +591,15 @@ fn merge_snapshots(a: &FlowState, b: &FlowState) -> FlowState {
     for (&k, &mb) in &b.ts_may_unsafe {
         *ts_may_unsafe.entry(k).or_insert(0) |= mb;
     }
+    let mut alloc_origins = a.alloc_origins.clone();
+    for (&k, vb) in &b.alloc_origins {
+        let entry = alloc_origins.entry(k).or_default();
+        for &orig in vb {
+            if !entry.contains(&orig) {
+                entry.push(orig);
+            }
+        }
+    }
     let mut var_stripped_chars = HashMap::new();
     for (&k, &cs_a) in &a.var_stripped_chars {
         if let Some(&cs_b) = b.var_stripped_chars.get(&k) {
@@ -624,6 +637,7 @@ fn merge_snapshots(a: &FlowState, b: &FlowState) -> FlowState {
         buf_cap_vars: intersect_map(&a.buf_cap_vars, &b.buf_cap_vars),
         ts_must_safe,
         ts_may_unsafe,
+        alloc_origins,
         closure_bindings: intersect_map(&a.closure_bindings, &b.closure_bindings),
     }
 }
@@ -851,6 +865,16 @@ impl<'a> FnCompiler<'a> {
 
     fn emit_ts(&mut self, aux: u8, dst: u16, src1: u16, mask: u64, sp: (u32, u32)) {
         self.emit_op(OP_TYPESTATE, aux, dst, src1, 0, mask, sp);
+    }
+
+    fn mark_escaped(&mut self, v: u16) {
+        self.escaped_allocs.insert(v);
+        self.escaped_allocs.insert(self.state.resolve_alias(v));
+        if let Some(origs) = self.state.alloc_origins.get(&v) {
+            for &o in origs {
+                self.escaped_allocs.insert(o);
+            }
+        }
     }
 
     fn alloc_var(&mut self) -> u16 {
@@ -1149,8 +1173,7 @@ impl<'a> FnCompiler<'a> {
                 let sp = (span.start, span.end);
                 if let Some(e) = value {
                     let v = self.lower_expr(e);
-                    self.escaped_allocs.insert(v);
-                    self.escaped_allocs.insert(self.state.resolve_alias(v));
+                    self.mark_escaped(v);
                     self.emit_op(OP_RETURN, 0, 0, v, 0, 0, sp);
                 }
                 self.blocks[self.cur_block as usize].terminated = true;
@@ -1408,8 +1431,7 @@ impl<'a> FnCompiler<'a> {
         {
             *self.state.ts_may_unsafe.entry(base_v).or_insert(0) |= TS_SHELL_CMD;
         }
-        self.escaped_allocs.insert(val_v);
-        self.escaped_allocs.insert(self.state.resolve_alias(val_v));
+        self.mark_escaped(val_v);
         self.emit_op(
             OP_STORE_KEY,
             1,
@@ -1434,7 +1456,7 @@ impl<'a> FnCompiler<'a> {
         sp: (u32, u32),
     ) {
         self.state.const_allowlists.remove(&base_v);
-        self.escaped_allocs.insert(val_v);
+        self.mark_escaped(val_v);
         let base_expr_low = expr_dotted_path(base_expr).map(|s| s.to_ascii_lowercase());
         let base_type_low = self
             .state
@@ -2842,6 +2864,21 @@ impl<'a> FnCompiler<'a> {
             });
         }
 
+        // 3b. POSIX C `<regex.h>` `regcomp(&re, pattern, flags)`
+        if leaf_low == "regcomp"
+            && args.len() >= 2
+            && let Some(re_v) = self.resolve_expr_var(&args[0].value)
+            && let Some(&pat_v) = arg_vars.get(1)
+            && let Some(pat) = self.state.const_strs.get(&pat_v).cloned()
+        {
+            let has_newline_flag = args.get(2).is_some_and(|a| {
+                expr_dotted_path(&a.value).is_some_and(|p| p.contains("REG_NEWLINE"))
+            });
+            if !has_newline_flag {
+                self.state.const_regexes.insert(re_v, pat);
+            }
+        }
+
         // 3. Compiled regex tracking
         if matches!(
             full_low.as_str(),
@@ -2851,6 +2888,8 @@ impl<'a> FnCompiler<'a> {
                 | "regexp.mustcompile"
                 | "regexp.compile"
                 | "regexp"
+                | "std::regex"
+                | "regex"
         ) && let Some(&a0) = arg_vars.first()
             && let Some(p) = self
                 .state
@@ -3227,7 +3266,17 @@ impl<'a> FnCompiler<'a> {
         {
             let mut cb_args = vec![rv];
             cb_args.extend(captured);
-            return self.emit_user_call(&closure_qname, None, None, &cb_args, false, false, sp);
+            return self.emit_user_call(
+                &closure_qname,
+                None,
+                None,
+                &cb_args,
+                false,
+                false,
+                false,
+                false,
+                sp,
+            );
         }
 
         // 15. User-defined / inter-procedural call site (or direct local closure call)
@@ -3238,7 +3287,17 @@ impl<'a> FnCompiler<'a> {
         {
             let mut all_args = arg_vars;
             all_args.extend(captured);
-            return self.emit_user_call(&closure_qname, None, None, &all_args, false, false, sp);
+            return self.emit_user_call(
+                &closure_qname,
+                None,
+                None,
+                &all_args,
+                false,
+                false,
+                false,
+                false,
+                sp,
+            );
         }
 
         let allow_speculative = !matched_sink
@@ -3252,6 +3311,8 @@ impl<'a> FnCompiler<'a> {
             &arg_vars,
             allow_speculative,
             allow_zero_cat,
+            !matched_sink && allow_speculative,
+            is_new,
             sp,
         );
         if is_shell_builder_ret {
@@ -3291,6 +3352,8 @@ impl<'a> FnCompiler<'a> {
         arg_vars: &[u16],
         allow_speculative: bool,
         allow_zero_catalog: bool,
+        allow_mnet: bool,
+        is_new: bool,
         sp: (u32, u32),
     ) -> u16 {
         for (i, &av) in arg_vars.iter().take(MAPLE_MAX_PARAMS).enumerate() {
@@ -3312,20 +3375,21 @@ impl<'a> FnCompiler<'a> {
             PendingCallSite {
                 inst_idx: 0,
                 callee_name: callee_name.to_string(),
-                receiver_type,
+                receiver_type: receiver_type.clone(),
                 arg_vars: arg_vars.to_vec(),
                 dst_var: dst,
                 span: sp,
             },
         ));
 
+        let mut spec_insts: Vec<(u32, u32)> = Vec::new();
+
         // Theorem 1D: Speculative external-call value propagation (neutralized to OP_NOP by
         // `linker.rs` whenever `OP_CALL_SUMMARY` resolves to an internal workspace function!).
         if allow_speculative {
-            let mut spec_merges = Vec::new();
             if let Some(rv) = recv_var {
                 let m = self.emit_op(OP_MERGE, 0, dst, dst, rv, 0, sp);
-                spec_merges.push(m);
+                spec_insts.push(m);
             }
             for &av in arg_vars {
                 let is_const = self.state.const_strs.contains_key(&av)
@@ -3333,13 +3397,106 @@ impl<'a> FnCompiler<'a> {
                     || self.state.const_bools.contains_key(&av);
                 if !is_const {
                     let m = self.emit_op(OP_MERGE, 0, dst, dst, av, 0, sp);
-                    spec_merges.push(m);
+                    spec_insts.push(m);
                 }
             }
-            if !spec_merges.is_empty() {
-                self.pending_speculative_merges
-                    .push((blk_id, local_idx, spec_merges));
+        }
+
+        // Primitive B (Maple-MNET): L1-cache INT8 NEON/SSE2 neural contract proposer for
+        // unresolved external framework/library APIs. Every emitted IR op is registered in
+        // `spec_insts` (neutralized to OP_NOP if resolved internally by `linker.rs`) and
+        // strictly gated by Maple's deterministic assembly solver + `maple-verify` provers!
+        if allow_mnet && !self.is_test {
+            let (recv_name, method_name) = split_callee_recv_method(callee_name);
+            let eff_recv = receiver_type.as_deref().unwrap_or(recv_name);
+
+            let mut mnet_ctx = CallContextFeatures {
+                language: self.language,
+                receiver: eff_recv,
+                method: method_name,
+                arg_count: arg_vars.len(),
+                in_entrypoint: self.is_entrypoint,
+                is_new,
+                ret_is_used: true,
+                ..Default::default()
+            };
+
+            for &av in arg_vars {
+                let is_const_str = self.state.const_strs.contains_key(&av);
+                let is_const = is_const_str
+                    || self.state.const_ints.contains_key(&av)
+                    || self.state.const_bools.contains_key(&av);
+                if is_const_str {
+                    mnet_ctx.has_const_str_arg = true;
+                    if let Some(s) = self.state.const_strs.get(&av) {
+                        scan_arg_shapes(s, &mut mnet_ctx);
+                    }
+                } else if !is_const {
+                    mnet_ctx.has_nonconst_arg = true;
+                }
+                if let Some(tpl) = self.state.var_templates.get(&av)
+                    && !tpl.holes.is_empty()
+                {
+                    mnet_ctx.has_template_arg = true;
+                    scan_arg_shapes(&tpl.text, &mut mnet_ctx);
+                }
             }
+
+            if let Some(proposal) = propose_contract(&mnet_ctx) {
+                match proposal {
+                    MnetProposal::Source { source_bits } => {
+                        let s_op = self.emit_op(OP_SOURCE, 0, dst, 0, 0, source_bits, sp);
+                        spec_insts.push(s_op);
+                    }
+                    MnetProposal::Sink {
+                        rule_id,
+                        hazard_mask,
+                        embedded_lang,
+                    } => {
+                        let blocked_by_ts = (rule_id == 7
+                            && recv_var.is_some_and(|rv| self.is_xml_hardened(rv)))
+                            || (rule_id == 6
+                                && recv_var.is_some_and(|rv| {
+                                    (self.state.ts_must_safe.get(&rv).copied().unwrap_or(0)
+                                        & TS_DESER_SAFE)
+                                        != 0
+                                }));
+                        if !blocked_by_ts {
+                            // For SQLi, parameterized queries (`exec(const_sql, bind_params...)`) are safe:
+                            // only inspect arg 0 (the query string).
+                            let candidate_args: &[u16] = if rule_id == 1 && !arg_vars.is_empty() {
+                                &arg_vars[..1]
+                            } else {
+                                arg_vars
+                            };
+                            for &av in candidate_args {
+                                let is_const = self.state.const_strs.contains_key(&av)
+                                    || self.state.const_ints.contains_key(&av)
+                                    || self.state.const_bools.contains_key(&av);
+                                if !is_const {
+                                    let s_op = self.emit_sink_with_meta(
+                                        rule_id,
+                                        hazard_mask,
+                                        embedded_lang,
+                                        av,
+                                        sp,
+                                    );
+                                    spec_insts.push(s_op);
+                                }
+                            }
+                        }
+                    }
+                    MnetProposal::Sanitizer { clear_mask } => {
+                        let san_op = self.emit_op(OP_SANITIZE, 0, dst, dst, 0, clear_mask, sp);
+                        spec_insts.push(san_op);
+                    }
+                }
+            }
+        }
+
+        if !spec_insts.is_empty() {
+            self.pending_speculative_merges
+                .push((blk_id, local_idx, spec_insts));
         }
 
         // Theorem 2: Zero-catalog embedded-sink candidate recording (removed by `linker.rs`
@@ -3587,7 +3744,7 @@ impl<'a> FnCompiler<'a> {
         secondary_lang: Option<&'static str>,
         payload_var: u16,
         sp: (u32, u32),
-    ) {
+    ) -> (u32, u32) {
         let (blk_id, local_idx) =
             self.emit_op(OP_SINK, 0, rule_id as u16, payload_var, 0, hazard_mask, sp);
         let (template, holes) = match self.state.var_templates.get(&payload_var).cloned() {
@@ -3614,6 +3771,7 @@ impl<'a> FnCompiler<'a> {
         {
             self.emit_op(OP_SINK, 0, rule_id as u16, base_v, 0, hazard_mask, sp);
         }
+        (blk_id, local_idx)
     }
 
     fn apply_typestate_rule(
@@ -3646,6 +3804,7 @@ impl<'a> FnCompiler<'a> {
                 if (bits & TS_ALLOCATED) != 0 {
                     self.emit_ts(TS_OP_CLEAR, dst, 0, TS_FREED | TS_PTR_OFFSET, sp);
                     self.alloc_vars.push((dst, sp));
+                    self.state.alloc_origins.insert(dst, vec![dst]);
                     if let Some(&sz_v) = arg_vars.first() {
                         self.state.buf_cap_vars.insert(dst, sz_v);
                     }
@@ -3699,7 +3858,15 @@ impl<'a> FnCompiler<'a> {
                         TS_PTR_OFFSET,
                         sp,
                     );
-                    for v in [ptr_v, root] {
+                    let mut free_vars = vec![ptr_v, root];
+                    if let Some(origs) = self.state.alloc_origins.get(&ptr_v) {
+                        for &o in origs {
+                            if !free_vars.contains(&o) {
+                                free_vars.push(o);
+                            }
+                        }
+                    }
+                    for v in free_vars {
                         self.emit_ts(TS_OP_SET, v, 0, TS_FREED, sp);
                         self.emit_ts(TS_OP_CLEAR, v, 0, TS_ALLOCATED, sp);
                         let e = self.state.ts_may_unsafe.entry(v).or_insert(0);
@@ -4693,6 +4860,15 @@ impl<'a> FnCompiler<'a> {
         }
         if let HirExpr::Call { callee, args, .. } = left {
             let (full, leaf, _) = decompose_callee(callee);
+            // POSIX C `<regex.h>`: `regexec(&re, str, ...) == 0` proves `str` matches `re`!
+            if leaf.eq_ignore_ascii_case("regexec")
+                && args.len() >= 2
+                && self.const_int_of_expr(right) == Some(0)
+                && let Some(pat) = self.resolve_regex_pattern(&args[0].value)
+                && let Some(target_v) = self.resolve_expr_var(&args[1].value)
+            {
+                return self.regex_guard_action(target_v, &pat, true, true);
+            }
             if (leaf.eq_ignore_ascii_case("commonpath")
                 || full.to_ascii_lowercase().ends_with("commonpath"))
                 && let Some(base_lit) = self.const_str_of_expr(right)
@@ -4755,6 +4931,15 @@ impl<'a> FnCompiler<'a> {
         let leaf_low = leaf.to_ascii_lowercase();
 
         // 1. Regex validation predicates
+        if leaf_low == "regex_match"
+            && args.len() >= 2
+            && let (Some(target_v), Some(pat)) = (
+                self.resolve_expr_var(&args[0].value),
+                self.resolve_regex_pattern(&args[1].value),
+            )
+        {
+            return self.regex_guard_action(target_v, &pat, false, false);
+        }
         if matches!(
             full_low.as_str(),
             "re.fullmatch" | "re.match" | "re.search" | "pattern.matches" | "regexp.matchstring"
@@ -5899,5 +6084,17 @@ fn collect_free_idents_expr(expr: &HirExpr, bound: &HashSet<&str>, out: &mut Vec
         }
         HirExpr::AssignExpr { value, .. } => collect_free_idents_expr(value, bound, out),
         _ => {}
+    }
+}
+
+fn split_callee_recv_method(full: &str) -> (&str, &str) {
+    if let Some((r, m)) = full.rsplit_once('.') {
+        (r, m)
+    } else if let Some((r, m)) = full.rsplit_once("::") {
+        (r, m)
+    } else if let Some((r, m)) = full.rsplit_once("->") {
+        (r, m)
+    } else {
+        ("", full)
     }
 }

@@ -651,7 +651,7 @@ int main(int argc, char **argv) {
 int main(int argc, char **argv) {
     char buf[16];
     int idx = atoi(argv[1]);
-    if (idx < 16) {
+    if (idx >= 0 && idx < 16) {
         buf[idx] = 'b';
     }
     return 0;
@@ -1992,5 +1992,137 @@ class Helper {
             .any(|f| f.rule_id == "maple/sqli" && f.location.path.ends_with("FileB.java")),
         "same-file vulnerable Helper.transform MUST still fire SQLi: {:?}",
         rep_sib.findings
+    );
+}
+
+#[test]
+fn maple_cegar_witness_prover_and_mnet_prover_gated_contracts() {
+    // 1. Maple-CEGAR: integer overflow witness vs guarded safe path (Java)
+    let java_ovf_bad = r#"
+class OvfBad {
+    void run(String s) {
+        int data = Integer.parseInt(s);
+        int res = data + 1;
+        System.out.println(res);
+    }
+}
+"#;
+    let rep_ovf_bad = scan_one("OvfBad.java", "java", java_ovf_bad);
+    assert!(
+        rep_ovf_bad
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "maple/int-overflow" && f.message.contains("Maple-CEGAR witness")),
+        "unguarded Integer.parseInt(s) + 1 must produce CEGAR witness: {:?}",
+        rep_ovf_bad.findings
+    );
+
+    let java_ovf_safe = r#"
+class OvfSafe {
+    void run(String s) {
+        int data = Integer.parseInt(s);
+        if (data < Integer.MAX_VALUE) {
+            int res = data + 1;
+            System.out.println(res);
+        }
+    }
+}
+"#;
+    assert!(
+        !has_rule(
+            &scan_one("OvfSafe.java", "java", java_ovf_safe),
+            "maple/int-overflow"
+        ),
+        "guarded `data < Integer.MAX_VALUE` must suppress CEGAR overflow"
+    );
+
+    // 2. Maple-CEGAR: C `while(1) { ... break; }` CFG join + stack buffer bounds
+    let c_loop_bad = r#"
+void loop_bad(void) {
+    int data = -1;
+    while (1) {
+        data = 10;
+        break;
+    }
+    int buf[10] = { 0 };
+    if (data >= 0) {
+        buf[data] = 1;
+    }
+}
+"#;
+    assert!(
+        has_rule(
+            &scan_one("loop_bad.c", "c", c_loop_bad),
+            "maple/buffer-overflow"
+        ),
+        "while(1) break assigning data=10 into buf[10] must prove OOB write"
+    );
+
+    let c_loop_safe = r#"
+void loop_safe(void) {
+    int data = -1;
+    while (1) {
+        data = 7;
+        break;
+    }
+    int buf[10] = { 0 };
+    if (data >= 0 && data < 10) {
+        buf[data] = 1;
+    }
+}
+"#;
+    assert!(
+        !has_rule(
+            &scan_one("loop_safe.c", "c", c_loop_safe),
+            "maple/buffer-overflow"
+        ),
+        "while(1) break assigning data=7 with bounds check must be clean"
+    );
+
+    // 3. Maple-MNET: unseen framework API contract proposed by L1-cache INT8 assembly kernel,
+    //    strictly gated by Maple's deterministic CFG + Differential AST prover!
+    let ts_unseen_vuln = r#"
+export function handler(fiberCtx: any, prismaClient: any) {
+    const id = fiberCtx.QueryParam("id");
+    return prismaClient.executeRawUnsafe("SELECT * FROM users WHERE id = '" + id + "'");
+}
+"#;
+    assert!(
+        has_rule(
+            &scan_one("unseen_vuln.ts", "typescript", ts_unseen_vuln),
+            "maple/sqli"
+        ),
+        "Maple-MNET must catch unseen framework SQLi end-to-end"
+    );
+
+    // Parameterized call to the SAME unseen API must be rejected by the prover gate!
+    let ts_unseen_param_safe = r#"
+export function handler(fiberCtx: any, prismaClient: any) {
+    const id = fiberCtx.QueryParam("id");
+    return prismaClient.executeRawUnsafe("SELECT * FROM users WHERE id = ?", id);
+}
+"#;
+    assert!(
+        !has_rule(
+            &scan_one("unseen_param_safe.ts", "typescript", ts_unseen_param_safe),
+            "maple/sqli"
+        ),
+        "parameterized unseen framework SQL call must NOT fire"
+    );
+
+    // Benign unseen framework calls (`userRepo.findById`, `userMap.get`, `metrics.increment`) must stay clean!
+    let ts_benign = r#"
+export function handler(fiberCtx: any, userRepo: any, userMap: any, metrics: any) {
+    const id = fiberCtx.QueryParam("id");
+    metrics.increment(id);
+    const cached = userMap.get(id);
+    return cached || userRepo.findById(id);
+}
+"#;
+    let rep_benign = scan_one("unseen_benign.ts", "typescript", ts_benign);
+    assert!(
+        rep_benign.findings.is_empty(),
+        "benign unseen calls must produce zero findings: {:?}",
+        rep_benign.findings
     );
 }

@@ -7,6 +7,8 @@ pub mod catalog;
 pub mod charset;
 pub mod compiler;
 pub mod linker;
+pub mod mnet;
+mod mnet_weights;
 
 pub use catalog::{RuleInfo, SAST_RULES, all_sast_rules, rule_by_id};
 pub use compiler::{
@@ -25,7 +27,15 @@ pub fn lower_file(
     source: &str,
 ) -> LoweredFile {
     let hir = ironoak_hir::lower_to_hir(language, tree, source);
-    lower_hir_file(file_id, path, &hir)
+    let mut lowered = lower_hir_file(file_id, path, &hir);
+    for cf in maple_verify::prove_hir_cegar(&hir) {
+        lowered.direct_findings.push(DirectFinding {
+            rule_id: cf.rule_id,
+            span: cf.span,
+            message: cf.message,
+        });
+    }
+    lowered
 }
 
 #[cfg(test)]

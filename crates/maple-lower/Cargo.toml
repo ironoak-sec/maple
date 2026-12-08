@@ -10,4 +10,5 @@ description = "HIR to Maple Micro-IR compiler, declarative security catalog, reg
 ironoak.workspace = true
 ironoak-hir.workspace = true
 maple-abi.workspace = true
+maple-runtime.workspace = true
 maple-verify.workspace = true
