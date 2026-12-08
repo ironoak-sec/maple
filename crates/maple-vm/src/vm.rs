@@ -339,7 +339,7 @@ fn eval_const_expr(expr: &HirExpr, lang: &str) -> Option<CVal> {
         } => {
             let v = eval_const_expr(operand, lang)?;
             match v.concrete {
-                Concrete::Int { val, ty } => Some(CVal::int_val(-val, ty)),
+                Concrete::Int { val, ty } => Some(CVal::int_val(val.saturating_neg(), ty)),
                 Concrete::Float { val, ty } => Some(CVal::float_val(-val, ty)),
                 _ => None,
             }
@@ -504,7 +504,13 @@ impl<'a> Vm<'a> {
 
     fn fresh_sym_str(&mut self, label: &str) -> CVal {
         let sym_id = self.alloc_sym_id();
-        CVal::sym_str(sym_id, label, self.plan.string_probe.clone())
+        let val = self
+            .plan
+            .str_overrides
+            .get(&sym_id.0)
+            .cloned()
+            .unwrap_or_else(|| self.plan.string_probe.clone());
+        CVal::sym_str(sym_id, label, val)
     }
 
     fn alloc_region(
@@ -1156,6 +1162,39 @@ impl<'a> Vm<'a> {
                 });
                 return res;
             }
+            if matches!(op, BinOp::Eq | BinOp::Ne) {
+                // Record string-equality branch flip targets (e.g. `if ($mode === 'debug')`)
+                // so concolic execution can synthesize multi-input witnesses (`sym1 = 'debug'`, `sym2 = attack`).
+                if let (
+                    Provenance::Symbolic { sym_id, .. },
+                    Concrete::Str(lstr),
+                    Concrete::Str(rstr),
+                ) = (&lv.prov, &lv.concrete, &rv.concrete)
+                    && !rv.is_symbolic()
+                    && !rstr.is_empty()
+                    && rstr.len() <= 64
+                    && lstr != rstr
+                {
+                    self.observed_branches.push(ObservedBranch::StringEq {
+                        sym_id: sym_id.0,
+                        target: rstr.clone(),
+                    });
+                } else if let (
+                    Concrete::Str(lstr),
+                    Provenance::Symbolic { sym_id, .. },
+                    Concrete::Str(rstr),
+                ) = (&lv.concrete, &rv.prov, &rv.concrete)
+                    && !lv.is_symbolic()
+                    && !lstr.is_empty()
+                    && lstr.len() <= 64
+                    && lstr != rstr
+                {
+                    self.observed_branches.push(ObservedBranch::StringEq {
+                        sym_id: sym_id.0,
+                        target: lstr.clone(),
+                    });
+                }
+            }
             if let Some(b) = eval_binary_bool(*op, &lv, &rv) {
                 return b;
             }
@@ -1249,16 +1288,34 @@ impl<'a> Vm<'a> {
                         Concrete::Int { .. } | Concrete::Float { .. } | Concrete::Bool(_)
                     )
                     && let Some(cur) = self.get_var(name)
-                    && let Concrete::Ptr { region, offset } = cur.concrete
                 {
-                    self.check_region_access(region, offset, true, span);
-                    if let Some(reg) = self.regions.get_mut(region.0 as usize) {
-                        reg.init = InitState::Initialized;
-                        if (0..64).contains(&offset) {
-                            reg.elems.insert(offset, rhs);
+                    match cur.concrete {
+                        Concrete::Ptr { region, offset } => {
+                            self.check_region_access(region, offset, true, span);
+                            if let Some(reg) = self.regions.get_mut(region.0 as usize) {
+                                reg.init = InitState::Initialized;
+                                if (0..64).contains(&offset) {
+                                    reg.elems.insert(offset, rhs);
+                                }
+                            }
+                            return;
                         }
+                        Concrete::VarRef {
+                            frame_depth,
+                            name: target_var,
+                        } => {
+                            let coerced = if let Some(nt) = self.get_var_type(&target_var) {
+                                self.coerce_and_check_narrowing(rhs, nt, span)
+                            } else {
+                                rhs
+                            };
+                            if let Some(f) = self.frames.get_mut(frame_depth) {
+                                f.insert(target_var, coerced);
+                            }
+                            return;
+                        }
+                        _ => {}
                     }
-                    return;
                 }
                 let final_val = if op == AssignOp::Assign {
                     if let Some(nt) = self.get_var_type(name) {
@@ -1609,6 +1666,15 @@ impl<'a> Vm<'a> {
                     }
                     return v;
                 }
+                let low = resolved.to_ascii_lowercase();
+                if self.index.top_fns.contains_key(&low) {
+                    return CVal {
+                        concrete: Concrete::FnRef(low),
+                        prov: Provenance::Concrete,
+                        sym_bounds: None,
+                        tainted: false,
+                    };
+                }
                 CVal::unknown()
             }
 
@@ -1676,6 +1742,9 @@ impl<'a> Vm<'a> {
                         if matches!(field.as_str(), "length" | "Length" | "len") {
                             return CVal::int_val(s.len() as i128, NumType::I32);
                         }
+                        if bv.tainted {
+                            return self.fresh_sym_str(field);
+                        }
                         CVal::unknown()
                     }
                     _ => {
@@ -1707,7 +1776,7 @@ impl<'a> Vm<'a> {
                 match op {
                     UnaryOp::Neg => match v.concrete {
                         Concrete::Int { val, ty } => {
-                            let neg = -val;
+                            let neg = val.saturating_neg();
                             self.check_int_range(neg, ty, v.is_symbolic(), "unary negation", *span);
                             let mut out = CVal::int_val(neg, ty);
                             out.prov = v.prov;
@@ -1885,6 +1954,15 @@ impl<'a> Vm<'a> {
 
             HirExpr::AddressOf { expr, .. } => {
                 if let HirExpr::Ident { name, .. } = expr.as_ref() {
+                    let low = name.to_ascii_lowercase();
+                    if self.get_var(name).is_none() && self.index.top_fns.contains_key(&low) {
+                        return CVal {
+                            concrete: Concrete::FnRef(low),
+                            prov: Provenance::Concrete,
+                            sym_bounds: None,
+                            tainted: false,
+                        };
+                    }
                     let depth = self.frames.len().saturating_sub(1);
                     return CVal {
                         concrete: Concrete::VarRef {
@@ -2608,7 +2686,15 @@ impl<'a> Vm<'a> {
             }
         }
 
-        // 10. Closed-world intra-file function / method execution (REAL VM CALL!)
+        // 10. Closed-world intra-file function / method / function-pointer execution (REAL VM CALL!)
+        // Check indirect function pointer call (`fp(p)` / `(*fp)(p)`) first!
+        if recv_expr.is_none()
+            && let Some(fn_val) = self.get_var(&resolved_method)
+            && let Concrete::FnRef(target_fn) = fn_val.concrete
+            && let Some(callee_fn) = self.index.top_fns.get(&target_fn).copied()
+        {
+            return self.exec_fn(callee_fn, arg_vals, None);
+        }
         // Check class method via receiver object's concrete class first!
         if let Some(Concrete::Obj(oid)) = recv_val.as_ref().map(|v| &v.concrete)
             && let Some(cname) = self
@@ -2646,6 +2732,74 @@ impl<'a> Vm<'a> {
             .copied()
         {
             return self.exec_fn(callee_fn, arg_vals, None);
+        }
+
+        // 10b. Higher-order callback / route-registration closure execution!
+        // When an external framework call (e.g. `app.get('/path', (req, res) => { ... })`,
+        // `router.post(...)`, `http.HandleFunc(...)`, `items.forEach(x => ...)`) passes inline
+        // `HirExpr::Closure` arguments, execute each closure body in a fresh frame with
+        // symbolic request/callback parameters so sinks inside closures are proven directly!
+        let is_route_reg = matches!(
+            mlow.as_str(),
+            "get" | "post" | "put" | "delete" | "patch" | "use" | "all" | "handle" | "handlefunc"
+        );
+        for arg in args {
+            if let HirExpr::Closure { params, body, .. } = &arg.value
+                && !body.is_empty()
+                && self.call_depth < MAX_CALL_DEPTH
+                && self.tick()
+            {
+                self.call_depth += 1;
+                let mut frame = HashMap::new();
+                let mut types = HashMap::new();
+                for (pidx, p) in params.iter().enumerate() {
+                    if let Some(nt) =
+                        p.ty.as_deref()
+                            .and_then(|s| NumType::parse(s, self.index.lang))
+                    {
+                        types.insert(p.name.clone(), nt);
+                    }
+                    let plow = p.name.to_ascii_lowercase();
+                    let is_req_param = is_route_reg
+                        && (pidx == 0
+                            || matches!(
+                                plow.as_str(),
+                                "req" | "request" | "ctx" | "c" | "event" | "r"
+                            ));
+                    let pval = if is_req_param {
+                        if let Some(oid) = self.alloc_obj(None) {
+                            if let Some(obj) = self.objects.get_mut(oid.0 as usize) {
+                                obj.tainted_any = true;
+                            }
+                            let mut cv = CVal::obj(oid);
+                            cv.tainted = true;
+                            cv
+                        } else {
+                            self.fresh_sym_str(&p.name)
+                        }
+                    } else if is_route_reg
+                        && matches!(plow.as_str(), "res" | "response" | "w" | "next" | "reply")
+                    {
+                        CVal::unknown()
+                    } else if let Some(def) = &p.default {
+                        self.eval_expr(def)
+                    } else {
+                        CVal::unknown()
+                    };
+                    frame.insert(p.name.clone(), pval);
+                }
+                self.frames.push(frame);
+                self.var_types.push(types);
+                self.this_stack.push(None);
+                let prev_assigned = std::mem::take(&mut self.assigned_in_current_fn);
+                collect_assigned_and_macro_args(body, &mut self.assigned_in_current_fn);
+                let _ = self.exec_stmts(body);
+                self.assigned_in_current_fn = prev_assigned;
+                self.frames.pop();
+                self.var_types.pop();
+                self.this_stack.pop();
+                self.call_depth -= 1;
+            }
         }
 
         // 11. Any unknown external call passing a freed pointer (`printStructLine(data)` / `printLine(data)`)
@@ -3318,14 +3472,62 @@ impl<'a> Vm<'a> {
                 Some(wrap(base, a0.tainted))
             }
             "equals" => {
-                let r = recv?.to_display_string()?;
-                let a0 = args.first()?.to_display_string()?;
-                Some(CVal::bool_val(r == a0))
+                let rv = recv?;
+                let av = args.first()?;
+                let r = rv.to_display_string()?;
+                let a0 = av.to_display_string()?;
+                let ok = r == a0;
+                if !ok {
+                    if let Provenance::Symbolic { sym_id, .. } = &rv.prov
+                        && !av.is_symbolic()
+                        && !a0.is_empty()
+                        && a0.len() <= 64
+                    {
+                        self.observed_branches.push(ObservedBranch::StringEq {
+                            sym_id: sym_id.0,
+                            target: a0,
+                        });
+                    } else if let Provenance::Symbolic { sym_id, .. } = &av.prov
+                        && !rv.is_symbolic()
+                        && !r.is_empty()
+                        && r.len() <= 64
+                    {
+                        self.observed_branches.push(ObservedBranch::StringEq {
+                            sym_id: sym_id.0,
+                            target: r,
+                        });
+                    }
+                }
+                Some(CVal::bool_val(ok))
             }
             "equalsignorecase" => {
-                let r = recv?.to_display_string()?;
-                let a0 = args.first()?.to_display_string()?;
-                Some(CVal::bool_val(r.eq_ignore_ascii_case(&a0)))
+                let rv = recv?;
+                let av = args.first()?;
+                let r = rv.to_display_string()?;
+                let a0 = av.to_display_string()?;
+                let ok = r.eq_ignore_ascii_case(&a0);
+                if !ok {
+                    if let Provenance::Symbolic { sym_id, .. } = &rv.prov
+                        && !av.is_symbolic()
+                        && !a0.is_empty()
+                        && a0.len() <= 64
+                    {
+                        self.observed_branches.push(ObservedBranch::StringEq {
+                            sym_id: sym_id.0,
+                            target: a0,
+                        });
+                    } else if let Provenance::Symbolic { sym_id, .. } = &av.prov
+                        && !rv.is_symbolic()
+                        && !r.is_empty()
+                        && r.len() <= 64
+                    {
+                        self.observed_branches.push(ObservedBranch::StringEq {
+                            sym_id: sym_id.0,
+                            target: r,
+                        });
+                    }
+                }
+                Some(CVal::bool_val(ok))
             }
             "contains" | "includes" => {
                 if let Some(Concrete::Obj(oid)) = recv.map(|v| &v.concrete) {
@@ -3506,9 +3708,9 @@ impl<'a> Vm<'a> {
                     let write_elems = if is_wide {
                         n
                     } else {
-                        (n + reg.elem_bytes - 1) / reg.elem_bytes
+                        n.saturating_add(reg.elem_bytes - 1) / reg.elem_bytes
                     };
-                    if reg.cap >= 0 && offset + write_elems > reg.cap {
+                    if reg.cap >= 0 && offset.saturating_add(write_elems) > reg.cap {
                         self.record_fault(
                                 26,
                                 span,
@@ -3551,9 +3753,9 @@ impl<'a> Vm<'a> {
                     let elems = if is_wide {
                         n
                     } else {
-                        (n + reg.elem_bytes - 1) / reg.elem_bytes
+                        n.saturating_add(reg.elem_bytes - 1) / reg.elem_bytes
                     };
-                    if reg.cap >= 0 && (offset < 0 || offset + elems > reg.cap) {
+                    if reg.cap >= 0 && (offset < 0 || offset.saturating_add(elems) > reg.cap) {
                         self.record_fault(
                                 26,
                                 span,
@@ -3574,9 +3776,9 @@ impl<'a> Vm<'a> {
                     let elems = if is_wide {
                         n
                     } else {
-                        (n + reg.elem_bytes - 1) / reg.elem_bytes
+                        n.saturating_add(reg.elem_bytes - 1) / reg.elem_bytes
                     };
-                    if reg.cap >= 0 && (offset < 0 || offset + elems > reg.cap) {
+                    if reg.cap >= 0 && (offset < 0 || offset.saturating_add(elems) > reg.cap) {
                         self.record_fault(
                                 27,
                                 span,
@@ -3605,8 +3807,8 @@ impl<'a> Vm<'a> {
                     (dst.concrete.clone(), src_len)
                     && let Some(reg) = self.regions.get(region.0 as usize).cloned()
                 {
-                    let needed = slen + 1;
-                    if reg.cap >= 0 && (offset < 0 || offset + needed > reg.cap) {
+                    let needed = slen.saturating_add(1);
+                    if reg.cap >= 0 && (offset < 0 || offset.saturating_add(needed) > reg.cap) {
                         self.record_fault(
                                 26,
                                 span,
@@ -3630,7 +3832,7 @@ impl<'a> Vm<'a> {
                 if let Concrete::Ptr { region, offset } = dst.concrete
                     && let Some(reg) = self.regions.get(region.0 as usize).cloned()
                 {
-                    if reg.cap >= 0 && (offset < 0 || offset + n > reg.cap) {
+                    if reg.cap >= 0 && (offset < 0 || offset.saturating_add(n) > reg.cap) {
                         self.record_fault(
                                 26,
                                 span,
@@ -3653,7 +3855,7 @@ impl<'a> Vm<'a> {
                 if let Concrete::Ptr { region, offset } = dst.concrete
                     && let Some(reg) = self.regions.get(region.0 as usize).cloned()
                 {
-                    if reg.cap >= 0 && (offset < 0 || offset + n > reg.cap) {
+                    if reg.cap >= 0 && (offset < 0 || offset.saturating_add(n) > reg.cap) {
                         self.record_fault(
                                 26,
                                 span,
@@ -3901,7 +4103,9 @@ fn analyze_unit<'a>(
                 .filter(|e| {
                     matches!(
                         e,
-                        ObservedBranch::RegexGuard { .. } | ObservedBranch::ValidatorGuard { .. }
+                        ObservedBranch::RegexGuard { .. }
+                            | ObservedBranch::ValidatorGuard { .. }
+                            | ObservedBranch::StringEq { .. }
                     )
                 })
                 .collect();
@@ -3932,6 +4136,13 @@ fn analyze_unit<'a>(
     let mut probe_queue: Vec<WorldPlan> = Vec::new();
     let mut seen_probes: HashSet<String> = HashSet::new();
 
+    let benign_str_overrides: Vec<(u32, String)> = validator_events_from_benign
+        .iter()
+        .filter_map(|e| match e {
+            ObservedBranch::StringEq { sym_id, target } => Some((*sym_id, target.clone())),
+            _ => None,
+        })
+        .collect();
     for grammar in grammars_needed {
         for &(label, probe) in grammar.adversarial_probes() {
             for polarity in [true, false] {
@@ -3939,24 +4150,35 @@ fn analyze_unit<'a>(
                 if seen_probes.insert(sig) {
                     probe_queue.push(WorldPlan::attack_probe(label, probe, polarity));
                 }
+                if !benign_str_overrides.is_empty() {
+                    let mut seeded = WorldPlan::attack_probe(label, probe, polarity);
+                    for (sid, tgt) in &benign_str_overrides {
+                        seeded.str_overrides.insert(*sid, tgt.clone());
+                    }
+                    let sig2 = format!("{label}:{polarity}:{probe}:streq");
+                    if seen_probes.insert(sig2) {
+                        probe_queue.push(seeded);
+                    }
+                }
             }
         }
     }
     if !validator_events_from_benign.is_empty() {
-        for polarity in [true, false] {
-            let base = WorldPlan::attack_probe("validator-seed", "", polarity);
-            enqueue_flipped_worlds(
-                &base,
-                &validator_events_from_benign,
-                &mut seen_probes,
-                &mut probe_queue,
-                20,
-            );
+        let non_streq: Vec<ObservedBranch> = validator_events_from_benign
+            .iter()
+            .filter(|e| !matches!(e, ObservedBranch::StringEq { .. }))
+            .cloned()
+            .collect();
+        if !non_streq.is_empty() {
+            for polarity in [true, false] {
+                let base = WorldPlan::attack_probe("validator-seed", "", polarity);
+                enqueue_flipped_worlds(&base, &non_streq, &mut seen_probes, &mut probe_queue, 28);
+            }
         }
     }
 
     let mut pidx = 0usize;
-    while pidx < probe_queue.len() && pidx < 20 {
+    while pidx < probe_queue.len() && pidx < 28 {
         let plan = probe_queue[pidx].clone();
         pidx += 1;
         let vm = run_single_world(index, host_lookup, &unit, plan.clone());
@@ -3991,19 +4213,21 @@ fn analyze_unit<'a>(
                 }
             }
         }
-        // Enqueue regex/validator-adapted probes if a guard rejected the default probe!
+        // Enqueue regex/validator/string-eq-adapted probes if a guard rejected the default probe!
         let adapt_events: Vec<ObservedBranch> = vm
             .observed_branches
             .into_iter()
             .filter(|e| {
                 matches!(
                     e,
-                    ObservedBranch::RegexGuard { .. } | ObservedBranch::ValidatorGuard { .. }
+                    ObservedBranch::RegexGuard { .. }
+                        | ObservedBranch::ValidatorGuard { .. }
+                        | ObservedBranch::StringEq { .. }
                 )
             })
             .collect();
         if !adapt_events.is_empty() {
-            enqueue_flipped_worlds(&plan, &adapt_events, &mut seen_probes, &mut probe_queue, 20);
+            enqueue_flipped_worlds(&plan, &adapt_events, &mut seen_probes, &mut probe_queue, 28);
         }
     }
 
@@ -4036,6 +4260,7 @@ fn analyze_unit<'a>(
 fn extract_callee_info(callee: &HirExpr) -> (String, String, Option<&HirExpr>) {
     match callee {
         HirExpr::Ident { name, .. } => (name.clone(), name.clone(), None),
+        HirExpr::Deref { expr, .. } => extract_callee_info(expr),
         HirExpr::Field { base, field, .. } => {
             let b = canonical_expr_key(base);
             let full = if b.is_empty() {

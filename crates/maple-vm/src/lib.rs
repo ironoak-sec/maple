@@ -368,4 +368,154 @@ if (filter_var($t, FILTER_VALIDATE_EMAIL)) {
         let oapi_good = "swagger: '2.0'\nschemes:\n  - https\nsecurity:\n  - apiKey: []\npaths:\n  /users:\n    get:\n      responses: {}\n";
         assert!(evaluate_declarative_world("yaml", oapi_good).is_empty());
     }
+
+    #[test]
+    fn test_red_team_p0_crash_immunity() {
+        // 1. Deeply nested regex (12,000 parens) must NOT stack-overflow (`MAX_REGEX_DEPTH` cap).
+        let deep = format!("/{}a{}/", "(".repeat(12_000), ")".repeat(12_000));
+        assert!(solver::CompiledRegex::compile(&deep, false).is_none());
+
+        // 2. Regex replace_all on multi-byte UTF-8 emoji must NOT panic on non-char-boundary.
+        let rx = solver::CompiledRegex::compile("/^a/", false).expect("compile /^a/");
+        assert_eq!(rx.replace_all("🔥hello", "b"), "🔥hello");
+        let rx_dot = solver::CompiledRegex::compile("/./", false).expect("compile /./");
+        let rep = rx_dot.replace_all("🔥", "x");
+        assert!(!rep.is_empty());
+
+        // 3. End-to-end PHP preg_replace with UTF-8 emoji & huge regex must never panic.
+        let php_utf8 = "<?php\n$x = preg_replace('/^a/', 'b', '🔥');\necho $x;\n?>";
+        let _ = run_vm("php", php_utf8);
+    }
+
+    #[test]
+    fn test_red_team_p1_benign_zero_fp_and_p2_payload_iac_bypasses() {
+        // P1: Benign full HTML document with `<script src=...>` must emit ZERO findings.
+        let benign_html = "<!DOCTYPE html><html><head><script src=\"/static/app.js\"></script></head><body><h1>Hello</h1></body></html>";
+        assert!(
+            analyze_raw_html_payload(benign_html).is_none(),
+            "benign full HTML doc must not fire XSS FP"
+        );
+
+        // P2: Leading-zero numeric HTML entity (`&#00000000106;` == 'j') MUST be caught!
+        let zero_pad_xss = "<a href=\"&#00000000106;avascript:alert(1)\">click</a>";
+        assert!(
+            analyze_raw_html_payload(zero_pad_xss).is_some(),
+            "leading-zero padded HTML entity javascript: URI must be caught"
+        );
+
+        // P1: Benign single-line SQL DML query must emit ZERO findings.
+        let benign_sql = "SELECT id, name FROM users WHERE active = 1 AND role = 'admin';";
+        assert!(
+            analyze_raw_sql_payload(benign_sql).is_none(),
+            "benign static single-line SELECT must not fire SQLi FP"
+        );
+        // True literal tautology inside DML query MUST still be caught!
+        assert!(
+            analyze_raw_sql_payload("SELECT * FROM users WHERE id = 1 OR 1=1").is_some(),
+            "literal tautology OR 1=1 inside SELECT must still be caught"
+        );
+
+        // P1: CloudFormation JSON with extra whitespace around `:` (`"StorageEncrypted":   true`) -> 0 FP!
+        let cfn_good = r#"{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Resources": {
+    "DB": {
+      "Type": "AWS::RDS::DBInstance",
+      "Properties": {
+        "StorageEncrypted":   true
+      }
+    }
+  }
+}"#;
+        let cfn_findings = evaluate_declarative_world("json", cfn_good);
+        assert!(
+            cfn_findings.is_empty(),
+            "whitespace-formatted CloudFormation StorageEncrypted: true must emit 0 FPs, got: {cfn_findings:?}"
+        );
+
+        // P2: OpenAPI `security: []` MUST still trigger MAPLE-IAC-012!
+        let oapi_empty_sec =
+            "openapi: '3.0.0'\nsecurity: []\npaths:\n  /admin:\n    get:\n      responses: {}\n";
+        let oapi_f = evaluate_declarative_world("yaml", oapi_empty_sec);
+        assert!(
+            oapi_f.iter().any(|f| f.rule_id == "MAPLE-IAC-012"),
+            "OpenAPI `security: []` must trigger MAPLE-IAC-012, got: {oapi_f:?}"
+        );
+
+        // P2: Terraform `terraform fmt` aligned `storage_encrypted   =   false` MUST trigger MAPLE-IAC-003!
+        let tf_aligned = r#"
+resource "aws_db_instance" "bad" {
+  identifier          = "prod"
+  storage_encrypted   =   false
+}
+"#;
+        let tf_f = evaluate_declarative_world("hcl", tf_aligned);
+        assert!(
+            tf_f.iter().any(|f| f.rule_id == "MAPLE-IAC-003"),
+            "aligned Terraform `storage_encrypted   =   false` must trigger MAPLE-IAC-003, got: {tf_f:?}"
+        );
+    }
+
+    #[test]
+    fn test_red_team_p2_vm_semantic_bypasses() {
+        // 1. String-equality branch flipping (`$mode === 'secret_debug_mode'`) + 2-input witness!
+        let php_branch = r#"<?php
+$mode = $_GET['mode'];
+$id = $_GET['id'];
+if ($mode === 'secret_debug_mode') {
+    $xpath->query("//u[@id='" . $id . "']");
+}
+?>"#;
+        let f_branch = run_vm("php", php_branch);
+        assert!(
+            f_branch.iter().any(|f| f.rule_id == 9),
+            "string-equality branch flip must synthesize multi-input XPath witness, got: {f_branch:?}"
+        );
+
+        // 2. C pointer-to-local deref write (`*p = 0; 100 / x`) -> CWE-369 div-by-zero!
+        let c_varref = r#"
+void test_div() {
+    int x = 1;
+    int *p = &x;
+    *p = 0;
+    int y = 100 / x;
+}
+"#;
+        let f_varref = run_vm("c", c_varref);
+        assert!(
+            f_varref.iter().any(|f| f.rule_id == 28),
+            "C `*p = 0; 100 / x` must prove divide-by-zero via VarRef write, got: {f_varref:?}"
+        );
+
+        // 3. C indirect function pointer call (`fn_t fp = do_free; fp(p); *p = 1;`) -> CWE-416 UAF!
+        let c_fnptr = r#"
+#include <stdlib.h>
+void do_free(int *q) {
+    free(q);
+}
+void test_fnptr() {
+    int *p = (int *)malloc(sizeof(int));
+    fn_t fp = do_free;
+    fp(p);
+    *p = 1;
+}
+"#;
+        let f_fnptr = run_vm("c", c_fnptr);
+        assert!(
+            f_fnptr.iter().any(|f| f.rule_id == 23),
+            "C indirect function pointer free + deref must prove UAF, got: {f_fnptr:?}"
+        );
+
+        // 4. JS Express route closure (`app.get('/q', (req, res) => { db.query("... " + req.query.id); })`) -> SQLi!
+        let js_closure = r#"
+app.get('/q', (req, res) => {
+    db.query("SELECT * FROM users WHERE id = " + req.query.id);
+});
+"#;
+        let f_js = run_vm("javascript", js_closure);
+        assert!(
+            f_js.iter().any(|f| f.rule_id == 1),
+            "JS Express route closure must execute and prove SQLi, got: {f_js:?}"
+        );
+    }
 }

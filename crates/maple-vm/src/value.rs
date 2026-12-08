@@ -295,6 +295,8 @@ pub enum Concrete {
         frame_depth: usize,
         name: String,
     },
+    /// Function pointer / first-class function reference (e.g. `void (*fp)(int*) = do_free;`).
+    FnRef(String),
     /// Unknown/opaque runtime value.
     Unknown,
 }

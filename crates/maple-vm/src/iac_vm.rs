@@ -82,6 +82,175 @@ fn iter_code_lines(source: &str) -> Vec<(usize, &str, &str)> {
     out
 }
 
+/// Parses a YAML (`key: val`), JSON (`"key" : val,`), or HCL (`key = val`) attribute line
+/// into a normalized `(lowercase_unquoted_key, trimmed_raw_value)` pair.
+/// Handles arbitrary whitespace around `:` / `=`, leading YAML `- ` list prefixes, and
+/// strips trailing commas and unquoted inline `#` / `//` comments.
+fn parse_kv(trimmed: &str) -> Option<(String, String)> {
+    let s = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim();
+    if s.is_empty()
+        || s.starts_with('{')
+        || s.starts_with('}')
+        || s.starts_with('[')
+        || s.starts_with(']')
+    {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut sep_idx: Option<usize> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else {
+            if b == b'"' || b == b'\'' {
+                in_quote = Some(b);
+            } else if b == b':' || b == b'=' {
+                // Skip `==` comparison expressions
+                if b == b'=' && i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    return None;
+                }
+                sep_idx = Some(i);
+                break;
+            }
+        }
+        i += 1;
+    }
+    let sep = sep_idx?;
+    let key_raw = s[..sep].trim();
+    if key_raw.is_empty() {
+        return None;
+    }
+    let key = key_raw
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim()
+        .to_ascii_lowercase();
+    if key.is_empty() || key.contains(char::is_whitespace) {
+        return None;
+    }
+    let val_raw = strip_unquoted_inline_comment(s[sep + 1..].trim())
+        .trim()
+        .trim_end_matches(',')
+        .trim();
+    Some((key, val_raw.to_string()))
+}
+
+fn strip_unquoted_inline_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+        } else if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return &s[..i];
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            // Avoid stripping `http://` or `https://`
+            if i == 0 || bytes[i - 1] != b':' {
+                return &s[..i];
+            }
+        }
+        i += 1;
+    }
+    s
+}
+
+#[inline]
+fn unquote_low(val: &str) -> String {
+    val.trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn block_kv_bool(lines: &[&str], key_low: &str) -> Option<bool> {
+    let mut found = None;
+    for &line in lines {
+        if let Some((k, v)) = parse_kv(line)
+            && k == key_low
+        {
+            match unquote_low(&v).as_str() {
+                "true" | "yes" => found = Some(true),
+                "false" | "no" => found = Some(false),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn block_kv_str_eq(lines: &[&str], key_low: &str, expected_low: &str) -> bool {
+    lines.iter().any(|&line| {
+        parse_kv(line).is_some_and(|(k, v)| k == key_low && unquote_low(&v) == expected_low)
+    })
+}
+
+fn block_has_kv_key(lines: &[&str], key_low: &str) -> bool {
+    lines
+        .iter()
+        .any(|&line| parse_kv(line).is_some_and(|(k, _)| k == key_low))
+}
+
+/// Returns true iff an OpenAPI document contains at least one NON-EMPTY `security`,
+/// `securityDefinitions`, or `securitySchemes` declaration (explicitly rejecting `security: []`
+/// or `"security": {}` which disables authentication per OpenAPI 2.0/3.0!).
+fn openapi_has_nonempty_security(lines: &[(usize, &str, &str)]) -> bool {
+    for (idx, &(_, raw, trimmed)) in lines.iter().enumerate() {
+        let Some((key, val)) = parse_kv(trimmed) else {
+            continue;
+        };
+        if !matches!(
+            key.as_str(),
+            "security" | "securitydefinitions" | "securityschemes"
+        ) {
+            continue;
+        }
+        let compact: String = val.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if compact == "[]" || compact == "{}" || compact.eq_ignore_ascii_case("null") {
+            continue;
+        }
+        if compact == "[" || compact == "{" {
+            // Multi-line JSON array/object: nonempty iff the next line is not the closing delimiter
+            if let Some(&(_, _, next_trim)) = lines.get(idx + 1) {
+                let nt = next_trim.trim_end_matches(',').trim();
+                if nt != "]" && nt != "}" {
+                    return true;
+                }
+            }
+            continue;
+        }
+        if !compact.is_empty() {
+            return true;
+        }
+        // Multi-line YAML block: nonempty iff the next code line is more indented (or a `-` item)
+        let indent = raw.len() - raw.trim_start().len();
+        if let Some(&(_, next_raw, next_trim)) = lines.get(idx + 1) {
+            let next_indent = next_raw.len() - next_raw.trim_start().len();
+            if next_indent > indent || (next_indent == indent && next_trim.starts_with('-')) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn is_openapi_doc(low: &str) -> bool {
     (low.contains("openapi:")
         || low.contains("\"openapi\"")
@@ -121,7 +290,6 @@ fn is_ansible_doc(low: &str) -> bool {
 
 fn eval_openapi_world(source: &str, out: &mut Vec<IacVmFinding>) {
     let lines = iter_code_lines(source);
-    let low_all = source.to_ascii_lowercase();
 
     // Invariant 1 (MAPLE-IAC-006 / CWE-319): Cleartext `http` in OpenAPI 2.0 `schemes` or 3.0 `servers[].url`
     let mut in_schemes = false;
@@ -184,25 +352,22 @@ fn eval_openapi_world(source: &str, out: &mut Vec<IacVmFinding>) {
         }
     }
 
-    // Invariant 2 (MAPLE-IAC-012 / CWE-287): OpenAPI defines `paths` with ZERO security definitions/requirements
-    let has_paths = low_all.contains("paths:") || low_all.contains("\"paths\"");
-    let has_security = low_all.contains("security:")
-        || low_all.contains("\"security\"")
-        || low_all.contains("securitydefinitions:")
-        || low_all.contains("\"securitydefinitions\"")
-        || low_all.contains("securityschemes:")
-        || low_all.contains("\"securityschemes\"");
+    // Invariant 2 (MAPLE-IAC-012 / CWE-287): OpenAPI defines `paths` with ZERO non-empty
+    // security definitions/requirements (explicitly catching `security: []` / `"security": []`!)
+    let has_paths = lines
+        .iter()
+        .any(|(_, _, t)| parse_kv(t).is_some_and(|(k, _)| k == "paths"));
+    let has_security = openapi_has_nonempty_security(&lines);
     if has_paths
         && !has_security
-        && let Some(&(off, raw, _)) = lines.iter().find(|(_, _, t)| {
-            let tl = t.to_ascii_lowercase();
-            tl.starts_with("paths:") || tl.starts_with("\"paths\"")
-        })
+        && let Some(&(off, raw, _)) = lines
+            .iter()
+            .find(|(_, _, t)| parse_kv(t).is_some_and(|(k, _)| k == "paths"))
     {
         out.push(IacVmFinding {
                 rule_id: "MAPLE-IAC-012",
                 span: line_span(source, off, raw.len()),
-                message: "OpenAPI specification exposes paths without any authentication/security requirement".to_string(),
+                message: "OpenAPI specification exposes paths without any non-empty authentication/security requirement".to_string(),
             });
     }
 }
@@ -320,9 +485,7 @@ fn eval_cloudformation_world(source: &str, out: &mut Vec<IacVmFinding>) {
         match res_type.as_str() {
             // Unencrypted RDS / Aurora storage (CWE-311 / MAPLE-IAC-003)
             "AWS::RDS::DBInstance" | "AWS::RDS::DBCluster" => {
-                let enc_true = body_low.contains("storageencrypted: true")
-                    || body_low.contains("\"storageencrypted\": true");
-                if !enc_true {
+                if block_kv_bool(&body, "storageencrypted") != Some(true) {
                     out.push(IacVmFinding {
                         rule_id: "MAPLE-IAC-003",
                         span: line_span(source, type_off, type_raw.len()),
@@ -331,9 +494,7 @@ fn eval_cloudformation_world(source: &str, out: &mut Vec<IacVmFinding>) {
                         ),
                     });
                 }
-                if body_low.contains("publiclyaccessible: true")
-                    || body_low.contains("\"publiclyaccessible\": true")
-                {
+                if block_kv_bool(&body, "publiclyaccessible") == Some(true) {
                     out.push(IacVmFinding {
                         rule_id: "MAPLE-IAC-004",
                         span: line_span(source, type_off, type_raw.len()),
@@ -345,9 +506,7 @@ fn eval_cloudformation_world(source: &str, out: &mut Vec<IacVmFinding>) {
             }
             // Unencrypted EBS / EFS / SQS / SNS / DynamoDB / S3
             "AWS::EC2::Volume" | "AWS::EFS::FileSystem" => {
-                let enc_true = body_low.contains("encrypted: true")
-                    || body_low.contains("\"encrypted\": true");
-                if !enc_true {
+                if block_kv_bool(&body, "encrypted") != Some(true) {
                     out.push(IacVmFinding {
                         rule_id: "MAPLE-IAC-003",
                         span: line_span(source, type_off, type_raw.len()),
@@ -358,7 +517,7 @@ fn eval_cloudformation_world(source: &str, out: &mut Vec<IacVmFinding>) {
                 }
             }
             "AWS::SQS::Queue" | "AWS::SNS::Topic" => {
-                if !body_low.contains("kmsmasterkeyid") {
+                if !block_has_kv_key(&body, "kmsmasterkeyid") {
                     out.push(IacVmFinding {
                         rule_id: "MAPLE-IAC-003",
                         span: line_span(source, type_off, type_raw.len()),
@@ -369,7 +528,7 @@ fn eval_cloudformation_world(source: &str, out: &mut Vec<IacVmFinding>) {
                 }
             }
             "AWS::S3::Bucket" => {
-                if !body_low.contains("bucketencryption") {
+                if !block_has_kv_key(&body, "bucketencryption") {
                     out.push(IacVmFinding {
                         rule_id: "MAPLE-IAC-003",
                         span: line_span(source, type_off, type_raw.len()),
@@ -380,13 +539,10 @@ fn eval_cloudformation_world(source: &str, out: &mut Vec<IacVmFinding>) {
             }
             // Cleartext HTTP Load Balancer Listener without HTTPS redirect
             "AWS::ElasticLoadBalancingV2::Listener" => {
-                let is_http = (body_low.contains("protocol: http")
-                    || body_low.contains("protocol: \"http\"")
-                    || body_low.contains("\"protocol\": \"http\""))
-                    && !body_low.contains("protocol: https")
-                    && !body_low.contains("\"protocol\": \"https\"");
+                let is_http = block_kv_str_eq(&body, "protocol", "http")
+                    && !block_kv_str_eq(&body, "protocol", "https");
                 let redirects_https =
-                    body_low.contains("redirectconfig") && body_low.contains("https");
+                    block_has_kv_key(&body, "redirectconfig") && body_low.contains("https");
                 if is_http && !redirects_https {
                     out.push(IacVmFinding {
                         rule_id: "MAPLE-IAC-006",
@@ -396,10 +552,7 @@ fn eval_cloudformation_world(source: &str, out: &mut Vec<IacVmFinding>) {
                 }
             }
             // ECS TaskDefinition host networkMode
-            "AWS::ECS::TaskDefinition"
-                if (body_low.contains("networkmode: host")
-                    || body_low.contains("\"networkmode\": \"host\"")) =>
-            {
+            "AWS::ECS::TaskDefinition" if block_kv_str_eq(&body, "networkmode", "host") => {
                 out.push(IacVmFinding {
                     rule_id: "MAPLE-IAC-002",
                     span: line_span(source, type_off, type_raw.len()),
@@ -413,14 +566,11 @@ fn eval_cloudformation_world(source: &str, out: &mut Vec<IacVmFinding>) {
 }
 
 fn extract_cfn_type(trimmed: &str) -> Option<String> {
-    let rest = trimmed
-        .strip_prefix("Type:")
-        .or_else(|| trimmed.strip_prefix("\"Type\":"))
-        .or_else(|| trimmed.strip_prefix("\"Type\" :"))?;
-    let val = rest
-        .trim()
-        .trim_end_matches(',')
-        .trim_matches(|c| c == '"' || c == '\'');
+    let (key, val_raw) = parse_kv(trimmed)?;
+    if key != "type" {
+        return None;
+    }
+    let val = val_raw.trim().trim_matches(|c| c == '"' || c == '\'');
     if val.starts_with("AWS::") {
         Some(val.to_string())
     } else {
@@ -435,21 +585,19 @@ fn extract_cfn_type(trimmed: &str) -> Option<String> {
 fn eval_ansible_world(source: &str, out: &mut Vec<IacVmFinding>) {
     let lines = iter_code_lines(source);
     for &(off, raw, trimmed) in &lines {
-        let tlow = trimmed.to_ascii_lowercase();
-        if (tlow.starts_with("protocol:")
-            && (tlow.ends_with("http") || tlow.ends_with("'http'") || tlow.ends_with("\"http\"")))
-            && !tlow.contains("https")
-        {
+        let Some((key, val)) = parse_kv(trimmed) else {
+            continue;
+        };
+        let vlow = unquote_low(&val);
+        if key == "protocol" && vlow == "http" {
             out.push(IacVmFinding {
                 rule_id: "MAPLE-IAC-006",
                 span: line_span(source, off, raw.len()),
                 message: "Ansible task configures cleartext `HTTP` listener protocol".to_string(),
             });
         }
-        if tlow == "storage_encrypted: false"
-            || tlow == "storage_encrypted: no"
-            || tlow == "encrypted: false"
-            || tlow == "encrypted: no"
+        if matches!(key.as_str(), "storage_encrypted" | "encrypted")
+            && matches!(vlow.as_str(), "false" | "no")
         {
             out.push(IacVmFinding {
                 rule_id: "MAPLE-IAC-003",
@@ -491,13 +639,9 @@ fn eval_hcl_world(source: &str, out: &mut Vec<IacVmFinding>) {
     }
 
     for (off, raw, rtype, body_lines) in blocks {
-        let body_low = body_lines.join("\n").to_ascii_lowercase();
         match rtype.as_str() {
             "aws_db_instance" | "aws_rds_cluster" => {
-                if !body_low.contains("storage_encrypted")
-                    || body_low.contains("storage_encrypted = false")
-                    || body_low.contains("storage_encrypted=false")
-                {
+                if block_kv_bool(&body_lines, "storage_encrypted") != Some(true) {
                     out.push(IacVmFinding {
                         rule_id: "MAPLE-IAC-003",
                         span: line_span(source, off, raw.len()),
@@ -508,7 +652,7 @@ fn eval_hcl_world(source: &str, out: &mut Vec<IacVmFinding>) {
                 }
             }
             "aws_sqs_queue" | "aws_sns_topic" => {
-                if !body_low.contains("kms_master_key_id") {
+                if !block_has_kv_key(&body_lines, "kms_master_key_id") {
                     out.push(IacVmFinding {
                         rule_id: "MAPLE-IAC-003",
                         span: line_span(source, off, raw.len()),
@@ -519,9 +663,9 @@ fn eval_hcl_world(source: &str, out: &mut Vec<IacVmFinding>) {
                 }
             }
             "aws_lb_listener" | "aws_alb_listener" => {
-                let is_http = body_low.contains("\"http\"") && !body_low.contains("\"https\"");
-                let redirects = body_low.contains("type = \"redirect\"")
-                    || body_low.contains("type=\"redirect\"");
+                let is_http = block_kv_str_eq(&body_lines, "protocol", "http")
+                    && !block_kv_str_eq(&body_lines, "protocol", "https");
+                let redirects = block_kv_str_eq(&body_lines, "type", "redirect");
                 if is_http && !redirects {
                     out.push(IacVmFinding {
                         rule_id: "MAPLE-IAC-006",

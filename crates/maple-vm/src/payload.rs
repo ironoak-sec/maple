@@ -50,14 +50,18 @@ pub fn analyze_raw_sql_payload(source: &str) -> Option<VmFinding> {
     // Libinjection 3-Context Theorem: evaluate the payload in bare context AND inside
     // single-quoted (`'a<payload>'`) and double-quoted (`"a<payload>"`) SQL string contexts
     // so payloads like `' OR '1'='1` (even quote count) are lexed with their breakout quotes!
-    let mut reason = detect_sql_injection_fingerprint(&lex_sql_payload(trimmed));
-    if reason.is_none() && trimmed.contains('\'') {
-        let wrapped = format!("'a{trimmed}'");
-        reason = detect_sql_injection_fingerprint(&lex_sql_payload(&wrapped));
-    }
-    if reason.is_none() && trimmed.contains('"') {
-        let wrapped = format!("\"a{trimmed}\"");
-        reason = detect_sql_injection_fingerprint(&lex_sql_payload(&wrapped));
+    let bare_toks = lex_sql_payload(trimmed);
+    let is_complete_dml = is_complete_dml_statement(trimmed, &bare_toks);
+    let mut reason = detect_sql_injection_fingerprint(&bare_toks, is_complete_dml);
+    if !is_complete_dml {
+        if reason.is_none() && trimmed.contains('\'') {
+            let wrapped = format!("'a{trimmed}'");
+            reason = detect_sql_injection_fingerprint(&lex_sql_payload(&wrapped), false);
+        }
+        if reason.is_none() && trimmed.contains('"') {
+            let wrapped = format!("\"a{trimmed}\"");
+            reason = detect_sql_injection_fingerprint(&lex_sql_payload(&wrapped), false);
+        }
     }
     let reason = reason?;
     let end = source.len() as u32;
@@ -270,7 +274,27 @@ fn lex_sql_payload(s: &str) -> Vec<SqlFoldTok> {
     out
 }
 
-fn detect_sql_injection_fingerprint(toks: &[SqlFoldTok]) -> Option<&'static str> {
+/// Returns true when the input is a syntactically balanced standalone DML statement
+/// (`SELECT ... FROM ...`, `INSERT INTO ...`, `UPDATE ... SET ...`, `DELETE FROM ...`)
+/// rather than a bare SQL injection fragment. On complete DML statements, normal column
+/// predicates (`WHERE active = 1 AND role = 'admin'`) are legitimate SQL, while literal
+/// tautologies (`OR 1=1`, `OR 'a'='a'`), `UNION SELECT`, stacked queries, exploitation
+/// functions, and quote/comment breakouts are still flagged.
+fn is_complete_dml_statement(trimmed: &str, toks: &[SqlFoldTok]) -> bool {
+    if toks.contains(&SqlFoldTok::UntermStr) {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    (upper.starts_with("SELECT ") && upper.contains(" FROM "))
+        || upper.starts_with("INSERT INTO ")
+        || (upper.starts_with("UPDATE ") && upper.contains(" SET "))
+        || upper.starts_with("DELETE FROM ")
+}
+
+fn detect_sql_injection_fingerprint(
+    toks: &[SqlFoldTok],
+    is_complete_dml: bool,
+) -> Option<&'static str> {
     let n = toks.len();
     let has_unterm = toks.contains(&SqlFoldTok::UntermStr);
     let has_comment = toks.contains(&SqlFoldTok::Comment) || toks.contains(&SqlFoldTok::InlineCmt);
@@ -308,16 +332,50 @@ fn detect_sql_injection_fingerprint(toks: &[SqlFoldTok]) -> Option<&'static str>
     for i in 0..n {
         if toks[i] == SqlFoldTok::LogicOp {
             let rest = &toks[i + 1..];
-            // Check for `OR <val> <CmpOp> <val>` within next 5 tokens
-            let has_cmp = rest.iter().take(5).any(|t| *t == SqlFoldTok::CmpOp);
-            let has_val = rest.iter().take(3).any(|t| {
-                matches!(
-                    t,
-                    SqlFoldTok::Num | SqlFoldTok::Str | SqlFoldTok::UntermStr | SqlFoldTok::Ident
-                )
-            });
-            if has_cmp && has_val {
-                return Some("SQL boolean logic tautology/comparison predicate");
+            if is_complete_dml {
+                // On a complete balanced DML statement (`SELECT ... FROM ... WHERE a = 1 AND b = 'x'`),
+                // normal `AND/OR col = val` is legitimate SQL; only flag literal-to-literal tautologies
+                // (`OR 1=1`, `OR 'a'='a'`, `OR (1)=(1)`).
+                let mut k = 0;
+                while k < rest.len() && rest[k] == SqlFoldTok::LParen {
+                    k += 1;
+                }
+                let lhs_lit = rest
+                    .get(k)
+                    .is_some_and(|t| matches!(t, SqlFoldTok::Num | SqlFoldTok::Str));
+                if lhs_lit {
+                    let mut m = k + 1;
+                    while m < rest.len() && rest[m] == SqlFoldTok::RParen {
+                        m += 1;
+                    }
+                    if rest.get(m) == Some(&SqlFoldTok::CmpOp) {
+                        let mut r = m + 1;
+                        while r < rest.len() && rest[r] == SqlFoldTok::LParen {
+                            r += 1;
+                        }
+                        if rest
+                            .get(r)
+                            .is_some_and(|t| matches!(t, SqlFoldTok::Num | SqlFoldTok::Str))
+                        {
+                            return Some("SQL boolean literal tautology predicate");
+                        }
+                    }
+                }
+            } else {
+                // Check for `OR <val> <CmpOp> <val>` within next 5 tokens on raw fragments
+                let has_cmp = rest.iter().take(5).any(|t| *t == SqlFoldTok::CmpOp);
+                let has_val = rest.iter().take(3).any(|t| {
+                    matches!(
+                        t,
+                        SqlFoldTok::Num
+                            | SqlFoldTok::Str
+                            | SqlFoldTok::UntermStr
+                            | SqlFoldTok::Ident
+                    )
+                });
+                if has_cmp && has_val {
+                    return Some("SQL boolean logic tautology/comparison predicate");
+                }
             }
             // `OR 1--` / `OR '1` / `OR (1)--`
             if (has_comment || has_unterm)
@@ -450,10 +508,11 @@ fn scan_html5_active_content(s: &str) -> Option<String> {
             }
             let tag = s[start..i].to_ascii_lowercase();
 
-            // Direct executable / script-capable elements
-            if tag == "script" {
-                return Some("executable `<script>` element".to_string());
-            }
+            // Direct executable / script-capable elements.
+            // Note: `<script>` is checked after attribute parsing so benign static external
+            // script includes (`<script src="/static/app.js"></script>` with empty inline body
+            // and safe non-executable URI) are distinguished from inline `<script>...</script>`
+            // XSS vectors!
             if matches!(tag.as_str(), "object" | "embed" | "applet" | "base") {
                 return Some(format!("active plugin/base element `<{tag}>`"));
             }
@@ -473,6 +532,7 @@ fn scan_html5_active_content(s: &str) -> Option<String> {
             let mut is_meta_refresh = false;
             let mut meta_content = String::new();
             let mut is_link_import = false;
+            let mut has_safe_script_src = false;
             while i < b.len() {
                 while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') {
                     i += 1;
@@ -559,6 +619,17 @@ fn scan_html5_active_content(s: &str) -> Option<String> {
                         "executable URI scheme in `{attr}` attribute on `<{tag}>`"
                     ));
                 }
+                if tag == "script"
+                    && attr == "src"
+                    && !decoded.trim().is_empty()
+                    && !has_executable_uri_scheme(&decoded)
+                {
+                    // Static same-origin relative path or explicit HTTPS asset URL
+                    let d = decoded.trim().to_ascii_lowercase();
+                    if d.starts_with('/') && !d.starts_with("//") {
+                        has_safe_script_src = true;
+                    }
+                }
                 // 4. Dangerous CSS constructs inside `style="..."`
                 if attr == "style" && has_dangerous_css(&decoded) {
                     return Some(format!(
@@ -580,6 +651,19 @@ fn scan_html5_active_content(s: &str) -> Option<String> {
 
             if is_meta_refresh && has_executable_uri_scheme_anywhere(&meta_content) {
                 return Some("`<meta http-equiv=refresh>` with executable URI".to_string());
+            }
+            if tag == "script" {
+                let body_start = i;
+                let rest_low = s[body_start..].to_ascii_lowercase();
+                let body_end = rest_low
+                    .find("</script")
+                    .map(|off| body_start + off)
+                    .unwrap_or(b.len());
+                let body_empty = s[body_start..body_end].trim().is_empty();
+                if !(has_safe_script_src && body_empty) {
+                    return Some("executable `<script>` element".to_string());
+                }
+                i = body_end;
             }
             if is_link_import {
                 return Some("`<link rel=import>` active HTML import".to_string());
@@ -648,19 +732,27 @@ fn decode_html_entities(s: &str) -> String {
                 let is_hex = matches!(b[i + 2], b'x' | b'X');
                 let start = if is_hex { i + 3 } else { i + 2 };
                 let mut j = start;
+                // Per WHATWG HTML5 §13.2.5.72, arbitrary leading zeros are valid in numeric
+                // character references (`&#00000000106;` == `j`). Skip leading zeros before
+                // bounding significant digits so zero-padded entities cannot evade decoding!
+                while j < b.len() && b[j] == b'0' {
+                    j += 1;
+                }
+                let sig_start = j;
                 while j < b.len()
                     && (if is_hex {
                         b[j].is_ascii_hexdigit()
                     } else {
                         b[j].is_ascii_digit()
                     })
-                    && j - start < 8
+                    && j - sig_start < 8
                 {
                     j += 1;
                 }
                 if j > start {
                     let radix = if is_hex { 16 } else { 10 };
-                    if let Ok(code) = u32::from_str_radix(&s[start..j], radix)
+                    let digits = if j > sig_start { &s[sig_start..j] } else { "0" };
+                    if let Ok(code) = u32::from_str_radix(digits, radix)
                         && let Some(ch) = char::from_u32(code)
                     {
                         out.push(ch);

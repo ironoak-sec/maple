@@ -19,6 +19,8 @@ use crate::value::NumType;
 
 /// Maximum concrete steps allowed in the zero-dep regex matcher to prevent ReDoS inside the VM.
 const MAX_REGEX_STEPS: usize = 4_096;
+/// Maximum parenthesis nesting depth in regex parsing to prevent stack-overflow DoS.
+const MAX_REGEX_DEPTH: usize = 32;
 
 /// Strategy for seeding symbolic numeric inputs in a concolic world.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -88,6 +90,9 @@ pub struct WorldPlan {
     pub numeric: NumericStrategy,
     /// Explicit per-input concrete integer overrides synthesized by branch flipping.
     pub int_overrides: HashMap<u32, i128>,
+    /// Explicit per-input concrete string overrides synthesized by string-equality branch flipping
+    /// (allows multi-input witnesses like `mode = "admin"` while `id = "' OR 1=1--"`!).
+    pub str_overrides: HashMap<u32, String>,
     /// Consistent truth assignment for unknown symbolic branch predicates (keyed by canonical expr).
     pub branch_truths: HashMap<String, bool>,
     /// Default truth value for unseen unknown branch predicates in this world.
@@ -106,6 +111,7 @@ impl WorldPlan {
         Self {
             numeric: NumericStrategy::Benign,
             int_overrides: HashMap::new(),
+            str_overrides: HashMap::new(),
             branch_truths: HashMap::new(),
             default_unknown_branch: true,
             string_probe: "mapleok".to_string(),
@@ -118,6 +124,7 @@ impl WorldPlan {
         Self {
             numeric,
             int_overrides: HashMap::new(),
+            str_overrides: HashMap::new(),
             branch_truths: HashMap::new(),
             default_unknown_branch,
             string_probe: numeric.seed_int(NumType::I32).to_string(),
@@ -134,6 +141,7 @@ impl WorldPlan {
         Self {
             numeric: NumericStrategy::Benign,
             int_overrides: HashMap::new(),
+            str_overrides: HashMap::new(),
             branch_truths: HashMap::new(),
             default_unknown_branch,
             string_probe: probe.into(),
@@ -169,6 +177,9 @@ pub enum ObservedBranch {
         benign_probe: String,
         attack_probe: String,
     },
+    /// A string-equality guard (`sym_str == "admin"` or `sym_str.equals("delete")`) evaluated
+    /// `false`; overrides ONLY `sym_id` to `target` while preserving adversarial probes on other inputs!
+    StringEq { sym_id: u32, target: String },
 }
 
 /// Synthesizes a benign concrete probe string satisfying `accepted_ascii`
@@ -306,6 +317,20 @@ pub fn enqueue_flipped_worlds(
                     }
                 }
             }
+            ObservedBranch::StringEq { sym_id, target } => {
+                if base.str_overrides.get(sym_id).map(String::as_str) != Some(target.as_str()) {
+                    let sig = format!(
+                        "se:{}:{}:{sym_id}={target}",
+                        base.is_benign_run, base.probe_label
+                    );
+                    if seen.insert(sig) {
+                        let mut next = base.clone();
+                        next.str_overrides.insert(*sym_id, target.clone());
+                        next.probe_label = format!("sym{sym_id}='{target}'");
+                        queue.push(next);
+                    }
+                }
+            }
         }
     }
 }
@@ -347,7 +372,7 @@ impl CompiledRegex {
         let dot_all = flags.contains('s');
         let bytes = pat.as_bytes();
         let mut pos = 0usize;
-        let root = parse_alt(bytes, &mut pos, case_insensitive, dot_all)?;
+        let root = parse_alt(bytes, &mut pos, case_insensitive, dot_all, 0)?;
         let anchored_full = force_full_match || is_fully_anchored(&root);
         let mut accepted_ascii = [false; 128];
         if anchored_full {
@@ -401,20 +426,25 @@ impl CompiledRegex {
             // Pick longest match at `pos`
             if let Some(&end) = ends.iter().max()
                 && end > pos
+                && input.is_char_boundary(end)
             {
                 out.push_str(replacement);
                 pos = end;
                 continue;
             }
             if pos < bytes.len() {
-                let ch = input[pos..].chars().next().unwrap_or('\0');
-                out.push(ch);
-                pos += ch.len_utf8();
+                if input.is_char_boundary(pos) {
+                    let ch = input[pos..].chars().next().unwrap_or('\0');
+                    out.push(ch);
+                    pos += ch.len_utf8();
+                } else {
+                    pos += 1;
+                }
             } else {
                 break;
             }
         }
-        if pos < bytes.len() {
+        if pos < bytes.len() && input.is_char_boundary(pos) {
             out.push_str(&input[pos..]);
         }
         out
@@ -479,12 +509,21 @@ fn collect_accepted(node: &RxNode, out: &mut [bool; 128]) {
     }
 }
 
-fn parse_alt(bytes: &[u8], pos: &mut usize, ci: bool, dot_all: bool) -> Option<RxNode> {
+fn parse_alt(
+    bytes: &[u8],
+    pos: &mut usize,
+    ci: bool,
+    dot_all: bool,
+    depth: usize,
+) -> Option<RxNode> {
+    if depth >= MAX_REGEX_DEPTH {
+        return None;
+    }
     let mut branches = Vec::new();
-    branches.push(parse_seq(bytes, pos, ci, dot_all)?);
+    branches.push(parse_seq(bytes, pos, ci, dot_all, depth + 1)?);
     while *pos < bytes.len() && bytes[*pos] == b'|' {
         *pos += 1;
-        branches.push(parse_seq(bytes, pos, ci, dot_all)?);
+        branches.push(parse_seq(bytes, pos, ci, dot_all, depth + 1)?);
     }
     if branches.len() == 1 {
         Some(branches.pop().unwrap())
@@ -493,10 +532,19 @@ fn parse_alt(bytes: &[u8], pos: &mut usize, ci: bool, dot_all: bool) -> Option<R
     }
 }
 
-fn parse_seq(bytes: &[u8], pos: &mut usize, ci: bool, dot_all: bool) -> Option<RxNode> {
+fn parse_seq(
+    bytes: &[u8],
+    pos: &mut usize,
+    ci: bool,
+    dot_all: bool,
+    depth: usize,
+) -> Option<RxNode> {
+    if depth >= MAX_REGEX_DEPTH {
+        return None;
+    }
     let mut items = Vec::new();
     while *pos < bytes.len() && bytes[*pos] != b'|' && bytes[*pos] != b')' {
-        let mut atom = parse_atom(bytes, pos, ci, dot_all)?;
+        let mut atom = parse_atom(bytes, pos, ci, dot_all, depth + 1)?;
         // Parse optional quantifier
         if *pos < bytes.len() {
             match bytes[*pos] {
@@ -600,8 +648,14 @@ fn parse_brace_quant(bytes: &[u8], start: usize) -> Option<(usize, Option<usize>
     }
 }
 
-fn parse_atom(bytes: &[u8], pos: &mut usize, ci: bool, dot_all: bool) -> Option<RxNode> {
-    if *pos >= bytes.len() {
+fn parse_atom(
+    bytes: &[u8],
+    pos: &mut usize,
+    ci: bool,
+    dot_all: bool,
+    depth: usize,
+) -> Option<RxNode> {
+    if depth >= MAX_REGEX_DEPTH || *pos >= bytes.len() {
         return None;
     }
     match bytes[*pos] {
@@ -633,7 +687,7 @@ fn parse_atom(bytes: &[u8], pos: &mut usize, ci: bool, dot_all: bool) -> Option<
                     *pos += 1;
                 }
             }
-            let inner = parse_alt(bytes, pos, ci, dot_all)?;
+            let inner = parse_alt(bytes, pos, ci, dot_all, depth + 1)?;
             if *pos < bytes.len() && bytes[*pos] == b')' {
                 *pos += 1;
             }
@@ -814,9 +868,13 @@ fn match_node(
                 if b < 128 && mask[b as usize] {
                     push_unique(out_ends, pos + 1);
                 } else if b >= 128 {
-                    // Non-ASCII UTF-8 bytes treated conservatively as matching broad classes
-                    if mask[b'a' as usize] {
-                        push_unique(out_ends, pos + 1);
+                    // Advance by the FULL UTF-8 scalar width so `pos` ALWAYS stays on a valid char boundary!
+                    // Only match non-ASCII bytes on broad character classes (`.`, `\w`, negated `[^...]`),
+                    // NEVER on narrow single-letter literals like `/^a/`.
+                    if mask[b'a' as usize] && mask[b'z' as usize] && mask[b'0' as usize] {
+                        let width = utf8_lead_len(b);
+                        let next_pos = (pos + width).min(input.len());
+                        push_unique(out_ends, next_pos);
                     }
                 }
             }
@@ -882,5 +940,22 @@ fn match_node(
 fn push_unique(v: &mut Vec<usize>, pos: usize) {
     if !v.contains(&pos) && v.len() < 64 {
         v.push(pos);
+    }
+}
+
+/// Returns the UTF-8 byte length for a leading byte `b` (per RFC 3629),
+/// guaranteeing regex matching never splits a multi-byte scalar value.
+#[inline]
+const fn utf8_lead_len(b: u8) -> usize {
+    if b < 0x80 {
+        1
+    } else if b & 0xE0 == 0xC0 {
+        2
+    } else if b & 0xF0 == 0xE0 {
+        3
+    } else if b & 0xF8 == 0xF0 {
+        4
+    } else {
+        1
     }
 }
