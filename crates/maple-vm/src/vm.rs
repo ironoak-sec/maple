@@ -17,10 +17,10 @@ use crate::solver::{
     CompiledRegex, NumericStrategy, ObservedBranch, WorldPlan, enqueue_flipped_worlds,
 };
 use crate::stdlib::{
-    FilterVarResult, exec_addslashes, exec_escapeshellcmd, exec_html_escape, exec_ldap_escape,
-    exec_php_filter_var, exec_regex_replace, exec_shell_quote, exec_sprintf, exec_strip_tags,
-    exec_urlencode, is_external_source_call, is_source_ident_or_base, lookup_sink_spec,
-    numeric_parse_target,
+    FilterVarResult, exec_addslashes, exec_base64_decode, exec_base64_encode, exec_escapeshellcmd,
+    exec_html_escape, exec_ldap_escape, exec_php_filter_var, exec_regex_replace, exec_shell_quote,
+    exec_sprintf, exec_strip_tags, exec_urldecode, exec_urlencode, is_external_source_call,
+    is_source_ident_or_base, lookup_sink_spec, numeric_parse_target,
 };
 use crate::value::{
     AllocKind, CVal, Concrete, InitState, NumType, ObjId, Provenance, Region, RegionId, SymId,
@@ -789,12 +789,10 @@ impl<'a> Vm<'a> {
                     // by default; C++ class types invoke their default constructor!
                     CVal::uninit()
                 } else {
-                    // Managed languages and C++ class objects are default-initialized
-                    if matches!(self.index.lang, "c" | "cpp") {
-                        CVal::unknown()
-                    } else {
-                        CVal::null()
-                    }
+                    // Non-C/C++ declarations without an explicit `= null` initializer (e.g.
+                    // Go value structs `var req Payload;`, Java/C# locals checked by javac/csc)
+                    // start `Unknown` so Go zero-value structs never fire false NULL derefs!
+                    CVal::unknown()
                 };
 
                 if let (HirTarget::Ident(name), Some(nt)) = (target, parsed_ty) {
@@ -863,7 +861,13 @@ impl<'a> Vm<'a> {
                 default,
                 ..
             } => {
-                let scr = self.eval_expr(scrutinee);
+                // Handle single-element wrapped scrutinee (e.g. C# `switch (6)` lowered via arguments)
+                let scr = match scrutinee {
+                    HirExpr::List { elements, .. } if elements.len() == 1 => {
+                        self.eval_expr(&elements[0])
+                    }
+                    other => self.eval_expr(other),
+                };
                 let mut matched = false;
                 let mut falling = false;
                 for arm in arms {
@@ -1035,9 +1039,17 @@ impl<'a> Vm<'a> {
             }
             if (!is_do_while || iter > 0)
                 && let Some(c) = cond
-                && !self.eval_branch_condition(c)
             {
-                break;
+                let enter = if iter == 0 && self.eval_expr(c).is_unknown() {
+                    true
+                } else if iter > 0 && induction_info.is_none() && self.eval_expr(c).is_unknown() {
+                    false
+                } else {
+                    self.eval_branch_condition(c)
+                };
+                if !enter {
+                    break;
+                }
             }
 
             match self.exec_stmts(body) {
@@ -1101,6 +1113,11 @@ impl<'a> Vm<'a> {
     }
 
     /// Evaluates an `if` / loop branch condition and records symbolic flip candidates.
+    /// Evaluates an `if` / loop branch condition and records symbolic flip candidates.
+    ///
+    /// Normalizes complementary binary predicates (`!=` vs `==`, `>=` vs `<`, `>` vs `<=`)
+    /// so an unknown predicate can never evaluate to both `x == 5` and `x != 5` being true
+    /// within the same concolic world.
     fn eval_branch_condition(&mut self, cond: &HirExpr) -> bool {
         // Handle negated unknown predicate `!flag` consistently with `flag`!
         if let HirExpr::Unary {
@@ -1113,8 +1130,12 @@ impl<'a> Vm<'a> {
         }
 
         // Check if this is a comparison on a symbolic numeric input (record flip candidate)
+        // or an unknown comparison needing logical complement normalization.
         if let HirExpr::Binary {
-            op, left, right, ..
+            op,
+            left,
+            right,
+            span,
         } = cond
             && matches!(
                 op,
@@ -1135,9 +1156,34 @@ impl<'a> Vm<'a> {
                 });
                 return res;
             }
-            if let (Some(b), _) = (eval_binary_bool(*op, &lv, &rv), ()) {
+            if let Some(b) = eval_binary_bool(*op, &lv, &rv) {
                 return b;
             }
+            let (norm_op, invert) = match op {
+                BinOp::Ne => (BinOp::Eq, true),
+                BinOp::Ge => (BinOp::Lt, true),
+                BinOp::Gt => (BinOp::Le, true),
+                other => (*other, false),
+            };
+            let norm_expr = HirExpr::Binary {
+                op: norm_op,
+                left: left.clone(),
+                right: right.clone(),
+                span: *span,
+            };
+            let key = canonical_expr_key(&norm_expr);
+            let base_truth = if let Some(&cached) = self.branch_cache.get(&key) {
+                cached
+            } else {
+                let chosen = self.plan.default_unknown_branch;
+                self.branch_cache.insert(key.clone(), chosen);
+                self.observed_branches.push(ObservedBranch::UnknownPred {
+                    expr_key: key,
+                    taken: chosen,
+                });
+                chosen
+            };
+            return if invert { !base_truth } else { base_truth };
         }
 
         let val = self.eval_expr(cond);
@@ -1244,6 +1290,28 @@ impl<'a> Vm<'a> {
                 self.assign_var(name, final_val);
             }
             HirTarget::Field { base, field } => {
+                // In C/C++, writing to a struct-array element field (`data[i].intOne = i`)
+                // is a WRITE to `data[i]` (initializing the region & checking OOB write),
+                // NEVER an uninitialized read of `data[i]`!
+                if let HirExpr::Index {
+                    base: arr_expr,
+                    index: idx_expr,
+                    ..
+                } = base.as_ref()
+                {
+                    let arr_v = self.eval_expr(arr_expr);
+                    let idx_v = self.eval_expr(idx_expr);
+                    if let (Concrete::Ptr { region, offset }, Some((i, _))) =
+                        (arr_v.concrete, idx_v.as_int())
+                    {
+                        let eff = offset.saturating_add(i);
+                        self.check_region_access(region, eff, true, span);
+                        if let Some(reg) = self.regions.get_mut(region.0 as usize) {
+                            reg.init = InitState::Initialized;
+                        }
+                        return;
+                    }
+                }
                 // In C/C++, writing to a field of a local struct/union (`service.sin_family = ...`,
                 // `myUnion.unionFirst = data`) initializes the struct/union rather than reading an
                 // uninitialized scalar!
@@ -2171,8 +2239,8 @@ impl<'a> Vm<'a> {
             Concrete::Int { val, ty } => {
                 let (lo, hi) = target.bounds();
                 if !target.is_float()
+                    && target.byte_width() < ty.byte_width()
                     && (val < lo || val > hi)
-                    && (v.is_symbolic() || ty.byte_width() > target.byte_width())
                 {
                     self.record_fault(
                             31,
@@ -2477,6 +2545,14 @@ impl<'a> Vm<'a> {
                         _ => {}
                     }
                 }
+                // Per POSIX `recv(2)` / `read(2)` / `fread(3)`, the returned byte count is
+                // bounded by `len_arg` (`return <= count`), preventing OOB FPs on `buf[n] = '\0'`.
+                if matches!(mlow.as_str(), "recv" | "recvfrom" | "read") {
+                    if let Some((n, _)) = arg_vals.get(2).and_then(CVal::as_int) {
+                        return CVal::int_val((n - 1).max(0), NumType::I64);
+                    }
+                    return CVal::unknown();
+                }
             }
             return self.fresh_sym_str(&resolved_full);
         }
@@ -2733,6 +2809,38 @@ impl<'a> Vm<'a> {
                     .unwrap_or(-1);
                 (AllocKind::Alloca, cap, eb, InitState::Uninitialized)
             }
+            "realloc" => {
+                // ISO C `realloc(ptr, new_bytes)`: allocates `AllocKind::Malloc` with `args[1]`
+                // size (and frees old non-null region if present).
+                if let Some(Concrete::Ptr { region, .. }) = arg_vals.first().map(|v| &v.concrete)
+                    && let Some(old_reg) = self.regions.get_mut(region.0 as usize)
+                {
+                    old_reg.alive = false;
+                }
+                let bytes_arg = arg_vals.get(1).and_then(CVal::as_int).map(|(v, _)| v);
+                if let Some(sz) = bytes_arg
+                    && arg_vals.get(1).is_some_and(CVal::is_symbolic)
+                    && sz > MAX_UNBOUNDED_ALLOC
+                {
+                    self.record_fault(
+                        26,
+                        span,
+                        format!(
+                            "unbounded `realloc({sz})` (world `{}`)",
+                            self.plan.probe_label
+                        ),
+                        format!("Uncontrolled heap allocation `realloc({sz})` proven by Maple-MVM"),
+                    );
+                }
+                let eb = args
+                    .get(1)
+                    .and_then(|a| extract_sizeof_factor(&a.value, self.index.lang))
+                    .unwrap_or(1);
+                let cap = bytes_arg
+                    .map(|b| if eb > 1 { b / eb } else { b })
+                    .unwrap_or(-1);
+                (AllocKind::Malloc, cap, eb, InitState::Uninitialized)
+            }
             _ => {
                 // `new T[N]` or `new T`
                 let is_arr = full.contains('[') || !arg_vals.is_empty();
@@ -2914,9 +3022,9 @@ impl<'a> Vm<'a> {
         let rx = CompiledRegex::compile(pat_str, require_full)?;
         let matched = rx.is_match(subj_str, require_full);
 
-        // If an adversarial string probe was REJECTED by this regex guard, enqueue a
-        // regex-adapted probe containing every dangerous metacharacter the regex *does* permit!
-        if !matched && subj_val.tainted && !self.plan.is_benign_run {
+        // If a string probe (benign OR adversarial) was REJECTED by this regex guard, enqueue a
+        // regex-adapted probe satisfying the regex so execution explores the guarded body!
+        if !matched && subj_val.tainted {
             self.observed_branches.push(ObservedBranch::RegexGuard {
                 pattern: pat_str.to_string(),
                 anchored: rx.anchored_full,
@@ -3026,17 +3134,63 @@ impl<'a> Vm<'a> {
                     .get(1)
                     .map(|a| canonical_expr_key(&a.value))
                     .unwrap_or_default();
+                let upper_f = filter_name.trim().to_ascii_uppercase();
                 match exec_php_filter_var(&s, &filter_name)? {
                     FilterVarResult::StringOut(out) => Some(wrap(out, a0.tainted)),
                     FilterVarResult::BoolOut(ok) => {
-                        // In PHP, `filter_var($x, FILTER_VALIDATE_*)` returns `$x` (truthy) on success, `false` on failure!
                         if ok {
                             Some(wrap(s, a0.tainted))
                         } else {
+                            // Concolic Validator-Guided Probe Synthesis: enqueue probes that
+                            // satisfy this validator so execution enters the guarded body!
+                            if a0.tainted {
+                                if upper_f == "FILTER_VALIDATE_EMAIL" {
+                                    self.observed_branches.push(ObservedBranch::ValidatorGuard {
+                                        label: "email".to_string(),
+                                        benign_probe: "a@b.com".to_string(),
+                                        attack_probe: "a'or'1'='1@b.com".to_string(),
+                                    });
+                                } else if upper_f == "FILTER_VALIDATE_URL" {
+                                    self.observed_branches.push(ObservedBranch::ValidatorGuard {
+                                        label: "url".to_string(),
+                                        benign_probe: "https://safe.example/ok".to_string(),
+                                        attack_probe: "https://evil.example/'\"<svg>;id"
+                                            .to_string(),
+                                    });
+                                }
+                            }
                             Some(CVal::bool_val(false))
                         }
                     }
                 }
+            }
+            "urldecode" | "decodeuricomponent" => {
+                let a0 = args.first()?;
+                Some(wrap(
+                    exec_urldecode(&a0.to_display_string()?, true),
+                    a0.tainted,
+                ))
+            }
+            "rawurldecode" => {
+                let a0 = args.first()?;
+                Some(wrap(
+                    exec_urldecode(&a0.to_display_string()?, false),
+                    a0.tainted,
+                ))
+            }
+            "base64_encode" | "btoa" | "encodetostring" => {
+                let a0 = args.first()?;
+                Some(wrap(
+                    exec_base64_encode(a0.to_display_string()?.as_bytes()),
+                    a0.tainted,
+                ))
+            }
+            "base64_decode" | "atob" | "frombase64string" => {
+                let a0 = args.first()?;
+                Some(wrap(
+                    exec_base64_decode(&a0.to_display_string()?),
+                    a0.tainted,
+                ))
             }
             "sprintf" | "format" => {
                 let fmt_arg = args.first()?;
@@ -3223,14 +3377,32 @@ impl<'a> Vm<'a> {
                 Some(CVal::obj(oid))
             }
             "startswith" => {
-                let r = recv?.to_display_string()?;
+                let rv = recv?;
+                let r = rv.to_display_string()?;
                 let a0 = args.first()?.to_display_string()?;
-                Some(CVal::bool_val(r.starts_with(&a0)))
+                let ok = r.starts_with(&a0);
+                if !ok && rv.tainted && !a0.is_empty() && a0.len() <= 64 {
+                    self.observed_branches.push(ObservedBranch::ValidatorGuard {
+                        label: format!("startsWith({a0})"),
+                        benign_probe: format!("{a0}mapleok"),
+                        attack_probe: format!("{a0}a'\"<svg>;id/../../evil"),
+                    });
+                }
+                Some(CVal::bool_val(ok))
             }
             "endswith" => {
-                let r = recv?.to_display_string()?;
+                let rv = recv?;
+                let r = rv.to_display_string()?;
                 let a0 = args.first()?.to_display_string()?;
-                Some(CVal::bool_val(r.ends_with(&a0)))
+                let ok = r.ends_with(&a0);
+                if !ok && rv.tainted && !a0.is_empty() && a0.len() <= 64 {
+                    self.observed_branches.push(ObservedBranch::ValidatorGuard {
+                        label: format!("endsWith({a0})"),
+                        benign_probe: format!("mapleok{a0}"),
+                        attack_probe: format!("a'\"<svg>;id/../../{a0}"),
+                    });
+                }
+                Some(CVal::bool_val(ok))
             }
             "charat" => {
                 let r = recv?;
@@ -3686,8 +3858,11 @@ fn analyze_unit<'a>(
     // -------------------------------------------------------------------------
     // Always run the fast benign baseline (`"mapleok"`) on both branch polarities if
     // Phase 1 saw a sink OR if the unit is in an injection-heavy language with string/regex guards.
+    // Also adapt the benign probe when a regex or structural validator (`FILTER_VALIDATE_EMAIL`/`URL`)
+    // rejects `"mapleok"` so validated paths enter Phase 2 Differential Noninterference!
     let mut benign_map: HashMap<(u32, u32, SinkGrammar), (String, bool)> = HashMap::new();
     let mut grammars_needed: HashSet<SinkGrammar> = HashSet::new();
+    let mut validator_events_from_benign: Vec<ObservedBranch> = Vec::new();
     let mut any_budget_hit = false;
     if saw_any_tainted_sink
         || matches!(
@@ -3695,10 +3870,20 @@ fn analyze_unit<'a>(
             "php" | "php_only" | "python" | "javascript" | "typescript" | "java" | "csharp"
         )
     {
+        let mut benign_queue = Vec::with_capacity(4);
+        let mut seen_benign = HashSet::new();
         for polarity in [true, false] {
             let mut plan = WorldPlan::benign();
             plan.default_unknown_branch = polarity;
-            let vm = run_single_world(index, host_lookup, &unit, plan);
+            seen_benign.insert(format!("b:{polarity}:{}", plan.string_probe));
+            benign_queue.push(plan);
+        }
+        let mut bidx = 0usize;
+        while bidx < benign_queue.len() && bidx < 6 {
+            let plan = benign_queue[bidx].clone();
+            bidx += 1;
+            let polarity = plan.default_unknown_branch;
+            let vm = run_single_world(index, host_lookup, &unit, plan.clone());
             if vm.steps >= MAX_STEPS_PER_RUN {
                 any_budget_hit = true;
             }
@@ -3709,6 +3894,26 @@ fn analyze_unit<'a>(
                         .or_insert((obs.concrete_out, polarity));
                     grammars_needed.insert(obs.grammar);
                 }
+            }
+            let adapt_events: Vec<ObservedBranch> = vm
+                .observed_branches
+                .into_iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        ObservedBranch::RegexGuard { .. } | ObservedBranch::ValidatorGuard { .. }
+                    )
+                })
+                .collect();
+            if !adapt_events.is_empty() {
+                validator_events_from_benign.extend(adapt_events.iter().cloned());
+                enqueue_flipped_worlds(
+                    &plan,
+                    &adapt_events,
+                    &mut seen_benign,
+                    &mut benign_queue,
+                    6,
+                );
             }
         }
     }
@@ -3737,9 +3942,21 @@ fn analyze_unit<'a>(
             }
         }
     }
+    if !validator_events_from_benign.is_empty() {
+        for polarity in [true, false] {
+            let base = WorldPlan::attack_probe("validator-seed", "", polarity);
+            enqueue_flipped_worlds(
+                &base,
+                &validator_events_from_benign,
+                &mut seen_probes,
+                &mut probe_queue,
+                20,
+            );
+        }
+    }
 
     let mut pidx = 0usize;
-    while pidx < probe_queue.len() && pidx < 16 {
+    while pidx < probe_queue.len() && pidx < 20 {
         let plan = probe_queue[pidx].clone();
         pidx += 1;
         let vm = run_single_world(index, host_lookup, &unit, plan.clone());
@@ -3774,14 +3991,19 @@ fn analyze_unit<'a>(
                 }
             }
         }
-        // Enqueue regex-adapted probes if a regex guard rejected the default probe!
-        let regex_events: Vec<ObservedBranch> = vm
+        // Enqueue regex/validator-adapted probes if a guard rejected the default probe!
+        let adapt_events: Vec<ObservedBranch> = vm
             .observed_branches
             .into_iter()
-            .filter(|e| matches!(e, ObservedBranch::RegexGuard { .. }))
+            .filter(|e| {
+                matches!(
+                    e,
+                    ObservedBranch::RegexGuard { .. } | ObservedBranch::ValidatorGuard { .. }
+                )
+            })
             .collect();
-        if !regex_events.is_empty() {
-            enqueue_flipped_worlds(&plan, &regex_events, &mut seen_probes, &mut probe_queue, 16);
+        if !adapt_events.is_empty() {
+            enqueue_flipped_worlds(&plan, &adapt_events, &mut seen_probes, &mut probe_queue, 20);
         }
     }
 

@@ -6,13 +6,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod iac_vm;
 pub mod oracle;
+pub mod payload;
 pub mod solver;
 pub mod stdlib;
 pub mod value;
 pub mod vm;
 
+pub use iac_vm::{IacVmFinding, evaluate_declarative_world};
 pub use oracle::{NoninterferenceWitness, SinkGrammar, check_noninterference};
+pub use payload::{analyze_raw_html_payload, analyze_raw_sql_payload};
 pub use vm::{
     HostContextLookup, HostSinkWrapper, VmFinding, VmOutcome, analyze_hir_file_with_host,
     execute_hir_file, execute_hir_file_with_host,
@@ -255,5 +259,113 @@ ldap_search($ds, "o=org", $q);
             f_vuln.iter().any(|f| f.rule_id == 8),
             "expected live interprocedural OOP LDAP injection witness, got: {f_vuln:?}"
         );
+    }
+
+    #[test]
+    fn test_v2_logical_complement_realloc_struct_array_and_go_zero_struct() {
+        // 1. Complementary predicates `globalFive != 5` vs `globalFive == 5` must NEVER contradict!
+        let c_comp_safe = r#"
+extern int globalFive;
+void good(void) {
+    unsigned int data = 0;
+    if (globalFive != 5) {
+        data = 0;
+    } else {
+        data = 2;
+    }
+    if (globalFive == 5) {
+        data = data - 1;
+    }
+}
+"#;
+        let f1 = run_vm("c", c_comp_safe);
+        assert!(
+            !f1.iter().any(|f| f.rule_id == 31),
+            "complementary `!=` and `==` branches must not contradict, got: {f1:?}"
+        );
+
+        // 2. ISO C `realloc(NULL, 100 * sizeof(int))` + write + `free` must have 0 FPs!
+        let c_realloc_safe = r#"
+void good_realloc(void) {
+    int *data = (int *)realloc(NULL, 100 * sizeof(int));
+    if (data != NULL) {
+        data[0] = 5;
+        int x = data[0];
+        free(data);
+    }
+}
+"#;
+        let f2 = run_vm("c", c_realloc_safe);
+        assert!(
+            f2.is_empty(),
+            "valid realloc+write+free must be clean, got: {f2:?}"
+        );
+
+        // 3. Struct-array element field write (`data[i].intOne = i`) must NOT trigger uninit FP!
+        let c_struct_arr = r#"
+void init_arr(void) {
+    twoIntsStruct data[10];
+    for (int i = 0; i < 10; i++) {
+        data[i].intOne = i;
+    }
+}
+"#;
+        let f3 = run_vm("c", c_struct_arr);
+        assert!(
+            !f3.iter().any(|f| f.rule_id == 38),
+            "struct-array element write must not fire uninit FP, got: {f3:?}"
+        );
+
+        // 4. Go zero-value struct `var req Payload; req.Name` must NOT fire NULL deref!
+        let go_zero = r#"
+package main
+func handle() {
+    var req MyPayload
+    _ = req.Name
+}
+"#;
+        let f4 = run_vm("go", go_zero);
+        assert!(
+            !f4.iter().any(|f| f.rule_id == 22),
+            "Go zero-value struct must not fire NULL deref, got: {f4:?}"
+        );
+    }
+
+    #[test]
+    fn test_v2_validator_guided_email_probe_and_payload_and_iac_oracles() {
+        // Validator-guided email probe: RFC 5322 email allows `'` in local-part -> breaks XPath `'...'`!
+        let php_email = r#"<?php
+$t = $_GET['email'];
+if (filter_var($t, FILTER_VALIDATE_EMAIL)) {
+    $q = sprintf("//User[@email='%s']", $t);
+    $xpath->query($q);
+}
+?>"#;
+        let f_email = run_vm("php", php_email);
+        assert!(
+            f_email.iter().any(|f| f.rule_id == 9),
+            "validator-guided concolic email probe must break XPath, got: {f_email:?}"
+        );
+
+        // Raw SQL active-payload folding oracle
+        assert!(analyze_raw_sql_payload("' OR '1'='1").is_some());
+        assert!(analyze_raw_sql_payload("1 UNION SELECT user,password FROM users--").is_some());
+        assert!(analyze_raw_sql_payload("O'Brien").is_none());
+        assert!(analyze_raw_sql_payload("SELECT id, name FROM users WHERE id = $1;").is_none());
+
+        // Raw WHATWG HTML5/SVG/MathML active-content oracle
+        assert!(analyze_raw_html_payload("<svg/onload=alert(1)>").is_some());
+        assert!(analyze_raw_html_payload("<a href=\"&#106;avascript:alert(1)\">x</a>").is_some());
+        assert!(analyze_raw_html_payload("<!-- <script>alert(1)</script> -->").is_none());
+        assert!(analyze_raw_html_payload("<p>Hello <b>world</b></p>").is_none());
+
+        // Evaluative IaC World-State VM
+        let oapi_bad = "swagger: '2.0'\nschemes:\n  - http\npaths:\n  /users:\n    get:\n      responses: {}\n";
+        let iac_f = evaluate_declarative_world("yaml", oapi_bad);
+        assert!(iac_f.iter().any(|f| f.rule_id == "MAPLE-IAC-006"));
+        assert!(iac_f.iter().any(|f| f.rule_id == "MAPLE-IAC-012"));
+
+        let oapi_good = "swagger: '2.0'\nschemes:\n  - https\nsecurity:\n  - apiKey: []\npaths:\n  /users:\n    get:\n      responses: {}\n";
+        assert!(evaluate_declarative_world("yaml", oapi_good).is_empty());
     }
 }

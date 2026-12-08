@@ -338,19 +338,71 @@ fn run_pipeline(
                 None
             };
 
-            let iac_findings = if run_any_iac
+            let mut iac_findings = if run_any_iac
                 && should_run_iac(lang_name, prefilter_mask, run_cdk, run_docker, run_iac)
             {
                 analyze_iac_file(lang_name, &tree, src)
             } else {
                 Vec::new()
             };
+            if run_iac && matches!(lang_name, "yaml" | "json" | "hcl") {
+                for wf in maple_vm::evaluate_declarative_world(lang_name, src) {
+                    if let Some(meta) = all_iac_rules().iter().find(|r| r.id == wf.rule_id) {
+                        let (line, _) = byte_to_line_col(&line_offsets, wf.span.0);
+                        iac_findings.push(IacFinding {
+                            rule_id: meta.id,
+                            cwe: meta.cwe,
+                            severity: meta.severity,
+                            message: wf.message,
+                            resource_kind: lang_name.to_string(),
+                            resource_name: String::new(),
+                            provider: "declarative-vm".to_string(),
+                            byte_span: (wf.span.0 as usize, wf.span.1 as usize),
+                            line: line as usize,
+                        });
+                    }
+                }
+            }
 
-            let static_findings = if run_sast && is_polyglot_static_language(lang_name) {
+            let mut static_findings = if run_sast && is_polyglot_static_language(lang_name) {
                 analyze_polyglot_static_file(lang_name, &tree)
             } else {
                 Vec::new()
             };
+            if run_sast
+                && lang_name == "sql"
+                && let Some(vf) = maple_vm::analyze_raw_sql_payload(src)
+            {
+                let (line, _) = byte_to_line_col(&line_offsets, vf.span.0);
+                static_findings.push(IacFinding {
+                    rule_id: "maple/sqli",
+                    cwe: "CWE-89",
+                    severity: maple_verify::Severity::Critical,
+                    message: vf.message,
+                    resource_kind: "sql".to_string(),
+                    resource_name: String::new(),
+                    provider: "maple-vm".to_string(),
+                    byte_span: (vf.span.0 as usize, vf.span.1 as usize),
+                    line: line as usize,
+                });
+            }
+            if run_sast
+                && lang_name == "html"
+                && let Some(vf) = maple_vm::analyze_raw_html_payload(src)
+            {
+                let (line, _) = byte_to_line_col(&line_offsets, vf.span.0);
+                static_findings.push(IacFinding {
+                    rule_id: "maple/xss",
+                    cwe: "CWE-79",
+                    severity: maple_verify::Severity::High,
+                    message: vf.message,
+                    resource_kind: "html".to_string(),
+                    resource_name: String::new(),
+                    provider: "maple-vm".to_string(),
+                    byte_span: (vf.span.0 as usize, vf.span.1 as usize),
+                    line: line as usize,
+                });
+            }
 
             let ir_file = if run_ioq {
                 Some(lower_tree(FileId(idx as u32), path, lang_name, &tree))

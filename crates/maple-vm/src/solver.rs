@@ -161,6 +161,46 @@ pub enum ObservedBranch {
         anchored: bool,
         accepted_ascii: [bool; 128],
     },
+    /// A structural string validator (`FILTER_VALIDATE_EMAIL`, `FILTER_VALIDATE_URL`,
+    /// `startsWith`, `endsWith`, `contains`) rejected the current probe; carries
+    /// synthesized validator-satisfying benign & adversarial probes.
+    ValidatorGuard {
+        label: String,
+        benign_probe: String,
+        attack_probe: String,
+    },
+}
+
+/// Synthesizes a benign concrete probe string satisfying `accepted_ascii`
+/// (e.g., `"12345"` when a regex only accepts digits, `"mapleok"` when letters are allowed).
+pub fn synthesize_benign_for_charset(accepted: &[bool; 128]) -> String {
+    let letters = "mapleok";
+    if letters.bytes().all(|b| accepted[b as usize]) {
+        return letters.to_string();
+    }
+    if (b'0'..=b'9').all(|b| accepted[b as usize]) {
+        return "12345".to_string();
+    }
+    let mut out = String::new();
+    for b in b'a'..=b'z' {
+        if accepted[b as usize] {
+            out.push(b as char);
+            if out.len() >= 4 {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        for b in b'0'..=b'9' {
+            if accepted[b as usize] {
+                out.push(b as char);
+                if out.len() >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+    if out.is_empty() { "a".to_string() } else { out }
 }
 
 /// Synthesizes a compact adversarial probe string that satisfies `accepted_ascii`
@@ -231,13 +271,37 @@ pub fn enqueue_flipped_worlds(
                 accepted_ascii,
                 ..
             } => {
-                let probe = synthesize_probe_for_charset(accepted_ascii);
+                let probe = if base.is_benign_run {
+                    synthesize_benign_for_charset(accepted_ascii)
+                } else {
+                    synthesize_probe_for_charset(accepted_ascii)
+                };
                 if probe != base.string_probe {
-                    let sig = format!("r:{pattern}:{probe}");
+                    let sig = format!("r:{}:{pattern}:{probe}", base.is_benign_run);
                     if seen.insert(sig) {
                         let mut next = base.clone();
                         next.string_probe = probe;
                         next.probe_label = format!("regex-adapted({pattern})");
+                        queue.push(next);
+                    }
+                }
+            }
+            ObservedBranch::ValidatorGuard {
+                label,
+                benign_probe,
+                attack_probe,
+            } => {
+                let probe = if base.is_benign_run {
+                    benign_probe.clone()
+                } else {
+                    attack_probe.clone()
+                };
+                if probe != base.string_probe {
+                    let sig = format!("v:{}:{label}:{probe}", base.is_benign_run);
+                    if seen.insert(sig) {
+                        let mut next = base.clone();
+                        next.string_probe = probe;
+                        next.probe_label = format!("validator({label})");
                         queue.push(next);
                     }
                 }

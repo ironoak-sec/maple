@@ -370,7 +370,13 @@ pub fn lookup_sink_spec(
     // 7. HTTP Header sinks
     if matches!(
         mlow.as_str(),
-        "header" | "addheader" | "setheader" | "appendheader" | "addcookie" | "setcookie"
+        "header"
+            | "addheader"
+            | "setheader"
+            | "appendheader"
+            | "addcookie"
+            | "setcookie"
+            | "httpcookie"
     ) {
         let arg_index = if matches!(mlow.as_str(), "addheader" | "setheader" | "appendheader")
             && arg_count >= 2
@@ -517,6 +523,91 @@ pub fn exec_urlencode(s: &str, space_as_plus: bool) -> String {
         }
     }
     out
+}
+
+/// Executes `urldecode` / `rawurldecode` / `decodeURIComponent` / `URLDecoder.decode` faithfully.
+pub fn exec_urldecode(s: &str, plus_as_space: bool) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'+' && plus_as_space {
+            out.push(b' ');
+            i += 1;
+        } else if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+            out.push(b[i]);
+            i += 1;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Zero-dependency RFC 4648 Base64 encoder.
+pub fn exec_base64_encode(input: &[u8]) -> String {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TBL[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TBL[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TBL[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TBL[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Zero-dependency RFC 4648 Base64 decoder.
+pub fn exec_base64_decode(input: &str) -> String {
+    let mut buf = Vec::with_capacity(input.len());
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => continue,
+        };
+        acc = (acc << 6) | (v as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            buf.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 /// Executes `escapeshellarg` / `shlex.quote` faithfully (POSIX single-quote wrapping).
