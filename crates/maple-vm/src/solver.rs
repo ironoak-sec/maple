@@ -93,6 +93,10 @@ pub struct WorldPlan {
     /// Explicit per-input concrete string overrides synthesized by string-equality branch flipping
     /// (allows multi-input witnesses like `mode = "admin"` while `id = "' OR 1=1--"`!).
     pub str_overrides: HashMap<u32, String>,
+    /// Named integer overrides synthesized by WP/SMT witness generation (keyed by param/source label).
+    pub int_name_overrides: HashMap<String, i128>,
+    /// Named string overrides synthesized by WP/SMT witness generation (keyed by param/source label).
+    pub str_name_overrides: HashMap<String, String>,
     /// Consistent truth assignment for unknown symbolic branch predicates (keyed by canonical expr).
     pub branch_truths: HashMap<String, bool>,
     /// Default truth value for unseen unknown branch predicates in this world.
@@ -112,6 +116,8 @@ impl WorldPlan {
             numeric: NumericStrategy::Benign,
             int_overrides: HashMap::new(),
             str_overrides: HashMap::new(),
+            int_name_overrides: HashMap::new(),
+            str_name_overrides: HashMap::new(),
             branch_truths: HashMap::new(),
             default_unknown_branch: true,
             string_probe: "mapleok".to_string(),
@@ -125,6 +131,8 @@ impl WorldPlan {
             numeric,
             int_overrides: HashMap::new(),
             str_overrides: HashMap::new(),
+            int_name_overrides: HashMap::new(),
+            str_name_overrides: HashMap::new(),
             branch_truths: HashMap::new(),
             default_unknown_branch,
             string_probe: numeric.seed_int(NumType::I32).to_string(),
@@ -142,6 +150,8 @@ impl WorldPlan {
             numeric: NumericStrategy::Benign,
             int_overrides: HashMap::new(),
             str_overrides: HashMap::new(),
+            int_name_overrides: HashMap::new(),
+            str_name_overrides: HashMap::new(),
             branch_truths: HashMap::new(),
             default_unknown_branch,
             string_probe: probe.into(),

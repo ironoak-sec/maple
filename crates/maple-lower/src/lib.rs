@@ -34,14 +34,9 @@ pub fn lower_file(
         None
     };
     let mut lowered = lower_hir_file_with_host(file_id, path, &hir, host_ctx.as_ref());
-    for cf in maple_verify::prove_hir_cegar(&hir) {
-        lowered.direct_findings.push(DirectFinding {
-            rule_id: cf.rule_id,
-            span: cf.span,
-            message: cf.message,
-        });
-    }
-    // Execute Maple-MVM (Polyglot Concolic HIR Micro-Execution VM + Differential Noninterference Oracle)
+    let cegar_findings = maple_verify::prove_hir_cegar(&hir);
+    // Execute Maple-MVM (Polyglot Concolic HIR Micro-Execution VM + Differential Noninterference Oracle
+    // + Backward-Demand WP/SMT Bidirectional Verifier)
     let vm_outcome = if let Some(ref hmap) = host_ctx {
         let lookup = |byte_pos: u32| -> Option<maple_vm::HostSinkWrapper> {
             let ctx = hmap.context_at(byte_pos)?;
@@ -56,6 +51,21 @@ pub fn lower_file(
     } else {
         maple_vm::analyze_hir_file_with_host(&hir, source, None)
     };
+    // Suppress CEGAR findings at mathematically UNSAT-refuted sites while NEVER suppressing
+    // concrete Maple-MVM witnesses.
+    for cf in cegar_findings {
+        let refuted = vm_outcome.certified_safe.iter().any(|&(rid, (s0, s1))| {
+            rid == cf.rule_id
+                && ((s0, s1) == cf.span || s0 == cf.span.0 || (s0 < cf.span.1 && cf.span.0 < s1))
+        });
+        if !refuted {
+            lowered.direct_findings.push(DirectFinding {
+                rule_id: cf.rule_id,
+                span: cf.span,
+                message: cf.message,
+            });
+        }
+    }
     for vf in vm_outcome.findings {
         lowered.direct_findings.push(DirectFinding {
             rule_id: vf.rule_id,

@@ -2349,3 +2349,82 @@ echo "var x = \"" . $t . "\";";
         "Maple-MVM must prove PHP numeric coercion `$t += 0` safe in <script>"
     );
 }
+
+#[test]
+fn phase_a_wp_bidirectional_smt_witness_and_unsat_refutation() {
+    // 1. Multi-branch coupled LIA must-fault witness end-to-end
+    let c_lia = r#"
+void f(int a, int b) {
+    if (a > 10 && a < 20) {
+        if (b == a + 5) {
+            if (a + b == 31) {
+                int y = 100 / (b - 18);
+            }
+        }
+    }
+}
+"#;
+    assert!(
+        has_rule(&scan_one("lia.c", "c", c_lia), "maple/div-by-zero"),
+        "WP+MVM must prove coupled LIA div-by-zero end-to-end"
+    );
+
+    // 2. Multi-branch string+length guarded SQLi witness end-to-end
+    let py_route = r#"
+@app.route("/search")
+def route(role, token, q):
+    if role == "admin" and len(token) >= 8 and token.startswith("tok_"):
+        cursor.execute("SELECT * FROM u WHERE n='" + q + "'")
+"#;
+    assert!(
+        has_rule(&scan_one("route.py", "python", py_route), "maple/sqli"),
+        "WP+MVM must prove multi-branch string+length guarded SQLi end-to-end"
+    );
+
+    // 3. Correlated-branch PHP SQLi UNSAT-refuted end-to-end (suppresses 3-pass SAST!)
+    let php_safe = r#"<?php
+if ($mode == "A") {
+    $val = "safe";
+} else {
+    $val = $_GET['x'];
+}
+if ($mode == "A") {
+    mysqli_query($c, "SELECT * FROM u WHERE id=" . $val);
+}
+?>"#;
+    assert!(
+        !has_rule(&scan_one("corr_safe.php", "php", php_safe), "maple/sqli"),
+        "WP UNSAT refutation must suppress correlated-branch safe PHP SQLi end-to-end"
+    );
+
+    // 4. Feasible tainted correlated branch MUST still fire SQLi end-to-end!
+    let php_vuln = r#"<?php
+if ($mode == "A") {
+    $val = $_GET['x'];
+} else {
+    $val = "safe";
+}
+if ($mode == "A") {
+    mysqli_query($c, "SELECT * FROM u WHERE id=" . $val);
+}
+?>"#;
+    assert!(
+        has_rule(&scan_one("corr_vuln.php", "php", php_vuln), "maple/sqli"),
+        "feasible tainted correlated branch must fire SQLi end-to-end"
+    );
+
+    // 5. Dead-branch UNSAT div-by-zero suppressed end-to-end (suppresses CEGAR + SAST!)
+    let c_dead = r#"
+void dead(int x) {
+    if (x > 10) {
+        if (x < 5) {
+            int z = 100 / 0;
+        }
+    }
+}
+"#;
+    assert!(
+        !has_rule(&scan_one("dead.c", "c", c_dead), "maple/div-by-zero"),
+        "WP UNSAT refutation must suppress dead-branch div-by-zero end-to-end"
+    );
+}

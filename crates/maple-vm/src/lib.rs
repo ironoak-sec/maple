@@ -9,10 +9,12 @@
 pub mod iac_vm;
 pub mod oracle;
 pub mod payload;
+pub mod smt;
 pub mod solver;
 pub mod stdlib;
 pub mod value;
 pub mod vm;
+pub mod wp;
 
 pub use iac_vm::{IacVmFinding, evaluate_declarative_world};
 pub use oracle::{NoninterferenceWitness, SinkGrammar, check_noninterference};
@@ -516,6 +518,213 @@ app.get('/q', (req, res) => {
         assert!(
             f_js.iter().any(|f| f.rule_id == 1),
             "JS Express route closure must execute and prove SQLi, got: {f_js:?}"
+        );
+    }
+
+    fn run_vm_outcome(lang_name: &'static str, src: &str) -> VmOutcome {
+        let lang = Language::by_name(lang_name).expect("supported ironoak language");
+        let mut parser = Parser::new(lang);
+        let tree = parser.parse(src).expect("parse ok");
+        let hir = lower_to_hir(lang_name, &tree, src);
+        analyze_hir_file_with_host(&hir, src, None)
+    }
+
+    #[test]
+    fn test_phase_a_wp_coupled_lia_witness_and_unguarded_helper_zero_fp() {
+        // 1. Multi-branch coupled LIA must-fault witness: WP solves a=13, b=18 -> MVM proves rule 28!
+        let c_must = r#"
+void f(int a, int b) {
+    if (a > 10 && a < 20) {
+        if (b == a + 5) {
+            if (a + b == 31) {
+                int y = 100 / (b - 18);
+            }
+        }
+    }
+}
+"#;
+        let f_must = run_vm("c", c_must);
+        assert!(
+            f_must.iter().any(|f| f.rule_id == 28),
+            "expected WP+MVM to prove coupled LIA div-by-zero (rule 28), got: {f_must:?}"
+        );
+
+        // 2. Zero-FP unguarded helper: MUST emit 0 findings!
+        let c_helper = "int helper(int x) { return 100 / x; }";
+        let f_helper = run_vm("c", c_helper);
+        assert!(
+            f_helper.is_empty(),
+            "unguarded helper `100 / x` must emit 0 findings, got: {f_helper:?}"
+        );
+    }
+
+    #[test]
+    fn test_phase_a_wp_multibranch_string_length_guarded_sqli_witness() {
+        // 3. Multi-branch string+length guarded SQLi witness: WP solves role="admin", token="tok_aaaa"
+        // while leaving `q` free for Forward MVM Differential Noninterference!
+        let py_route = r#"
+@app.route("/search")
+def route(role, token, q):
+    if role == "admin" and len(token) >= 8 and token.startswith("tok_"):
+        cursor.execute("SELECT * FROM u WHERE n='" + q + "'")
+"#;
+        let f_py = run_vm("python", py_route);
+        assert!(
+            f_py.iter().any(|f| f.rule_id == 1),
+            "expected WP+MVM to prove multi-branch string+length guarded SQLi (rule 1), got: {f_py:?}"
+        );
+    }
+
+    #[test]
+    fn test_phase_a_wp_unsat_refutations_and_soundness_negatives() {
+        // 4a. Correlated-branch PHP SQLi safe -> refuted_safe contains rule 1 AND 0 findings!
+        let php_safe = r#"<?php
+if ($mode == "A") {
+    $val = "safe";
+} else {
+    $val = $_GET['x'];
+}
+if ($mode == "A") {
+    mysqli_query($c, "SELECT * FROM u WHERE id=" . $val);
+}
+?>"#;
+        let o_php_safe = run_vm_outcome("php", php_safe);
+        assert!(
+            o_php_safe.certified_safe.iter().any(|(rid, _)| *rid == 1),
+            "expected correlated-branch safe PHP SQLi in certified_safe, got: {:?}",
+            o_php_safe.certified_safe
+        );
+        assert!(
+            o_php_safe.findings.is_empty(),
+            "correlated-branch safe PHP SQLi must emit 0 findings, got: {:?}",
+            o_php_safe.findings
+        );
+
+        // 4b. Java constant-folded ternary safe -> refuted_safe contains rule 1 AND 0 findings!
+        let java_safe = r#"
+class Bench {
+    void f(String param) {
+        int num = 86;
+        String bar = (7 * 42) - num > 200 ? "safe" : param;
+        stmt.execute(bar);
+    }
+}
+"#;
+        let o_java_safe = run_vm_outcome("java", java_safe);
+        assert!(
+            o_java_safe.certified_safe.iter().any(|(rid, _)| *rid == 1),
+            "expected Java ternary safe SQLi in certified_safe, got: {:?}",
+            o_java_safe.certified_safe
+        );
+        assert!(
+            o_java_safe.findings.is_empty(),
+            "Java ternary safe SQLi must emit 0 findings, got: {:?}",
+            o_java_safe.findings
+        );
+
+        // 4c. Dead branch UNSAT -> 0 findings & certified_safe contains rule 28!
+        let c_dead = r#"
+void dead(int x) {
+    if (x > 10) {
+        if (x < 5) {
+            int z = 100 / 0;
+        }
+    }
+}
+"#;
+        let o_dead = run_vm_outcome("c", c_dead);
+        assert!(
+            o_dead.certified_safe.iter().any(|(rid, _)| *rid == 28),
+            "dead branch div0 must be in certified_safe, got: {:?}",
+            o_dead.certified_safe
+        );
+        assert!(
+            o_dead.findings.is_empty(),
+            "dead branch div0 must emit 0 findings, got: {:?}",
+            o_dead.findings
+        );
+
+        // 4d. Guarded bounds UNSAT -> 0 findings & certified_safe contains 26 & 27!
+        let c_bounds = r#"
+void bounds(int n) {
+    if (n >= 0 && n < 10) {
+        int buf[10];
+        buf[n] = 1;
+    }
+}
+"#;
+        let o_bounds = run_vm_outcome("c", c_bounds);
+        assert!(
+            o_bounds.certified_safe.iter().any(|(rid, _)| *rid == 26)
+                && o_bounds.certified_safe.iter().any(|(rid, _)| *rid == 27),
+            "guarded bounds must be in certified_safe, got: {:?}",
+            o_bounds.certified_safe
+        );
+        assert!(
+            o_bounds.findings.is_empty(),
+            "guarded bounds must emit 0 findings, got: {:?}",
+            o_bounds.findings
+        );
+
+        // 4e. Guarded NULL deref UNSAT -> 0 findings & certified_safe contains 22!
+        let c_null = r#"
+void ptr_ok(int *p) {
+    if (p != NULL) {
+        *p = 1;
+    }
+}
+"#;
+        let o_null = run_vm_outcome("c", c_null);
+        assert!(
+            o_null.certified_safe.iter().any(|(rid, _)| *rid == 22),
+            "guarded null deref must be in certified_safe, got: {:?}",
+            o_null.certified_safe
+        );
+        assert!(
+            o_null.findings.is_empty(),
+            "guarded null deref must emit 0 findings, got: {:?}",
+            o_null.findings
+        );
+
+        // 5a. Soundness negative: feasible tainted correlated branch MUST NOT refute and MUST emit rule 1!
+        let php_vuln = r#"<?php
+if ($mode == "A") {
+    $val = $_GET['x'];
+} else {
+    $val = "safe";
+}
+if ($mode == "A") {
+    mysqli_query($c, "SELECT * FROM u WHERE id=" . $val);
+}
+?>"#;
+        let o_php_vuln = run_vm_outcome("php", php_vuln);
+        assert!(
+            !o_php_vuln.certified_safe.iter().any(|(rid, _)| *rid == 1),
+            "feasible tainted correlated branch must NOT be certified_safe"
+        );
+        assert!(
+            o_php_vuln.findings.iter().any(|f| f.rule_id == 1),
+            "feasible tainted correlated branch must prove SQLi (rule 1), got: {:?}",
+            o_php_vuln.findings
+        );
+
+        // 5b. Soundness negative: loop mutating `$val` MUST NOT falsely refute and MUST prove rule 1!
+        let php_loop = r#"<?php
+$val = "safe";
+for ($i = 0; $i < 10; $i++) {
+    $val = $_GET['x'];
+}
+mysqli_query($c, "SELECT * FROM u WHERE id=" . $val);
+?>"#;
+        let o_php_loop = run_vm_outcome("php", php_loop);
+        assert!(
+            !o_php_loop.certified_safe.iter().any(|(rid, _)| *rid == 1),
+            "loop-mutated `$val` must NOT be falsely certified_safe"
+        );
+        assert!(
+            o_php_loop.findings.iter().any(|f| f.rule_id == 1),
+            "loop-mutated `$val` must prove SQLi (rule 1), got: {:?}",
+            o_php_loop.findings
         );
     }
 }

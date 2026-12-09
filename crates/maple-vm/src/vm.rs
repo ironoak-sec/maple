@@ -73,10 +73,10 @@ enum Flow {
 }
 
 /// Pre-indexed file-level symbols, C/C++ `#define` aliases, and immutable globals.
-struct FileIndex<'a> {
-    lang: &'static str,
+pub(crate) struct FileIndex<'a> {
+    pub(crate) lang: &'static str,
     defines: HashMap<String, String>,
-    immutable_globals: HashMap<String, CVal>,
+    pub(crate) immutable_globals: HashMap<String, CVal>,
     global_types: HashMap<String, NumType>,
     /// `fn_name_lower -> &HirFn` for top-level functions
     top_fns: HashMap<String, &'a HirFn>,
@@ -89,7 +89,7 @@ struct FileIndex<'a> {
 }
 
 impl<'a> FileIndex<'a> {
-    fn build(hir: &'a HirFile, source: &str) -> Self {
+    pub(crate) fn build(hir: &'a HirFile, source: &str) -> Self {
         let defines = if matches!(hir.language, "c" | "cpp") {
             extract_c_defines(source)
         } else {
@@ -201,7 +201,7 @@ impl<'a> FileIndex<'a> {
     }
 
     /// Expands a C/C++ object-like `#define` alias chain (up to 4 hops).
-    fn resolve_define<'b>(&'b self, ident: &'b str) -> &'b str {
+    pub(crate) fn resolve_define<'b>(&'b self, ident: &'b str) -> &'b str {
         let mut cur = ident;
         for _ in 0..4 {
             if let Some(next) = self.defines.get(cur) {
@@ -301,7 +301,7 @@ fn collect_assigned_names(stmts: &[HirStmt], out: &mut HashSet<String>) {
     }
 }
 
-fn collect_target_names(target: &HirTarget, out: &mut HashSet<String>) {
+pub(crate) fn collect_target_names(target: &HirTarget, out: &mut HashSet<String>) {
     match target {
         HirTarget::Ident(n) => {
             out.insert(n.clone());
@@ -492,6 +492,7 @@ impl<'a> Vm<'a> {
             .int_overrides
             .get(&sym_id.0)
             .copied()
+            .or_else(|| self.plan.int_name_overrides.get(label).copied())
             .unwrap_or_else(|| self.plan.numeric.seed_int(ty));
         CVal::sym_int(sym_id, label, val, ty)
     }
@@ -509,6 +510,7 @@ impl<'a> Vm<'a> {
             .str_overrides
             .get(&sym_id.0)
             .cloned()
+            .or_else(|| self.plan.str_name_overrides.get(label).cloned())
             .unwrap_or_else(|| self.plan.string_probe.clone());
         CVal::sym_str(sym_id, label, val)
     }
@@ -1554,6 +1556,16 @@ impl<'a> Vm<'a> {
                     cv.tainted = base.tainted;
                     return cv;
                 }
+                // Keyed lookup into a symbolic source container (e.g. Python `request.args["id"]`)
+                if base.tainted
+                    && let Some(k) = index.as_str()
+                {
+                    let label = match &base.prov {
+                        Provenance::Symbolic { label, .. } => format!("{label}[{k}]"),
+                        _ => format!("source[{k}]"),
+                    };
+                    return self.fresh_sym_str(&label);
+                }
                 CVal::unknown()
             }
             _ => {
@@ -1666,6 +1678,13 @@ impl<'a> Vm<'a> {
                     }
                     return v;
                 }
+                if let Some(&iv) = self.plan.int_name_overrides.get(resolved) {
+                    let ty = self.get_var_type(resolved).unwrap_or(NumType::I32);
+                    return CVal::int_val(iv, ty);
+                }
+                if let Some(sv) = self.plan.str_name_overrides.get(resolved).cloned() {
+                    return CVal::str_val(sv);
+                }
                 let low = resolved.to_ascii_lowercase();
                 if self.index.top_fns.contains_key(&low) {
                     return CVal {
@@ -1743,7 +1762,11 @@ impl<'a> Vm<'a> {
                             return CVal::int_val(s.len() as i128, NumType::I32);
                         }
                         if bv.tainted {
-                            return self.fresh_sym_str(field);
+                            let label = match &bv.prov {
+                                Provenance::Symbolic { label, .. } => format!("{label}.{field}"),
+                                _ => field.clone(),
+                            };
+                            return self.fresh_sym_str(&label);
                         }
                         CVal::unknown()
                     }
@@ -1764,7 +1787,16 @@ impl<'a> Vm<'a> {
                 if let HirExpr::Ident { name, .. } = base.as_ref()
                     && is_source_ident_or_base(self.index.lang, name)
                 {
-                    return self.fresh_sym_str(name);
+                    let label = if let HirExpr::Lit {
+                        value: HirLiteral::Str(k),
+                        ..
+                    } = index.as_ref()
+                    {
+                        format!("{name}[{k}]")
+                    } else {
+                        name.clone()
+                    };
+                    return self.fresh_sym_str(&label);
                 }
                 let bv = self.eval_expr(base);
                 let iv = self.eval_expr(index);
@@ -2632,7 +2664,17 @@ impl<'a> Vm<'a> {
                     return CVal::unknown();
                 }
             }
-            return self.fresh_sym_str(&resolved_full);
+            let label = if let Some(a0) = args.first()
+                && let HirExpr::Lit {
+                    value: HirLiteral::Str(k),
+                    ..
+                } = &a0.value
+            {
+                format!("{resolved_full}({k})")
+            } else {
+                resolved_full
+            };
+            return self.fresh_sym_str(&label);
         }
 
         // 9. Container mutators (`list.add(x)`, `list.push(x)`, `map.put(k, v)`)
@@ -3644,6 +3686,26 @@ impl<'a> Vm<'a> {
                     Concrete::Null | Concrete::Bool(false)
                 )))
             }
+            "len" | "length" | "mb_strlen" => {
+                let target = recv.or_else(|| args.first())?;
+                match &target.concrete {
+                    Concrete::Str(s) => Some(CVal::int_val(s.len() as i128, NumType::I32)),
+                    Concrete::Obj(oid) => self.objects.get(oid.0 as usize).map(|o| {
+                        let n = if !o.list_elems.is_empty() {
+                            o.list_elems.len()
+                        } else {
+                            o.map_entries.len()
+                        };
+                        CVal::int_val(n as i128, NumType::I32)
+                    }),
+                    Concrete::Ptr { region, .. } => self
+                        .regions
+                        .get(region.0 as usize)
+                        .filter(|r| r.cap >= 0)
+                        .map(|r| CVal::int_val(r.cap, NumType::I32)),
+                    _ => None,
+                }
+            }
             "strcmp" => {
                 let a0 = args.first()?.to_display_string()?;
                 let a1 = args.get(1)?.to_display_string()?;
@@ -3973,9 +4035,21 @@ pub fn analyze_hir_file_with_host(
     }
 }
 
-enum RunUnit<'a> {
+pub(crate) enum RunUnit<'a> {
     TopStmts(&'a [HirStmt]),
     Func(&'a HirFn),
+}
+
+pub(crate) fn is_route_handler(func: &HirFn) -> bool {
+    func.annotations.iter().any(|a| {
+        let al = a.to_ascii_lowercase();
+        al.contains("mapping")
+            || al.contains("route")
+            || al.contains("httpget")
+            || al.contains("httppost")
+            || al.contains("get")
+            || al.contains("post")
+    })
 }
 
 fn run_single_world<'a>(
@@ -3990,19 +4064,23 @@ fn run_single_world<'a>(
             let _ = vm.exec_stmts(stmts);
         }
         RunUnit::Func(func) => {
-            // Seed route-handler / entrypoint parameters with symbolic strings when annotated as HTTP handlers
-            let is_route_handler = func.annotations.iter().any(|a| {
-                let al = a.to_ascii_lowercase();
-                al.contains("mapping")
-                    || al.contains("route")
-                    || al.contains("httpget")
-                    || al.contains("httppost")
-                    || al.contains("get")
-                    || al.contains("post")
-            });
+            // Seed route-handler / entrypoint parameters and WP/SMT witness overrides
+            let route = is_route_handler(func);
             let mut seed_args = Vec::with_capacity(func.params.len());
             for p in &func.params {
-                if is_route_handler {
+                if let Some(&iv) = vm.plan.int_name_overrides.get(&p.name) {
+                    let nt =
+                        p.ty.as_deref()
+                            .and_then(|s| NumType::parse(s, index.lang))
+                            .unwrap_or(NumType::I32);
+                    if route {
+                        seed_args.push(vm.fresh_sym_int(nt, &p.name));
+                    } else {
+                        seed_args.push(CVal::int_val(iv, nt));
+                    }
+                } else if vm.plan.str_name_overrides.contains_key(&p.name) {
+                    seed_args.push(vm.fresh_sym_str(&p.name));
+                } else if route {
                     if let Some(nt) = p.ty.as_deref().and_then(|s| NumType::parse(s, index.lang)) {
                         seed_args.push(vm.fresh_sym_int(nt, &p.name));
                     } else {
@@ -4027,6 +4105,16 @@ fn analyze_unit<'a>(
     let mut certified_safe = Vec::new();
 
     // -------------------------------------------------------------------------
+    // Phase A: Backward-Demand WP Slicing & Bidirectional SMT Verification
+    // -------------------------------------------------------------------------
+    let wp_out = crate::wp::analyze_unit_wp(index, &unit);
+    let wp_refuted_set: HashSet<(u32, u32, u32)> = wp_out
+        .refuted_safe
+        .iter()
+        .map(|&(rid, (s0, s1))| (rid, s0, s1))
+        .collect();
+
+    // -------------------------------------------------------------------------
     // Phase 1: Directed Concolic Exploration for Numeric, Memory & Control-Flow Faults
     // -------------------------------------------------------------------------
     let mut queue = vec![
@@ -4045,7 +4133,16 @@ fn analyze_unit<'a>(
         if !vm.sink_obs.is_empty() {
             saw_any_tainted_sink = true;
         }
-        out.extend(vm.faults);
+        let had_unknown_branch = vm
+            .observed_branches
+            .iter()
+            .any(|b| matches!(b, ObservedBranch::UnknownPred { .. }));
+        for f in vm.faults {
+            if had_unknown_branch && wp_refuted_set.contains(&(f.rule_id, f.span.0, f.span.1)) {
+                continue;
+            }
+            out.push(f);
+        }
         enqueue_flipped_worlds(
             &plan,
             &vm.observed_branches,
@@ -4053,6 +4150,17 @@ fn analyze_unit<'a>(
             &mut queue,
             MAX_WORLDS_PER_FN,
         );
+    }
+
+    // Replay SAT witnesses synthesized by WP/SMT through Forward Maple-MVM!
+    for wp_plan in &wp_out.replay_plans {
+        let mut fault_plan = wp_plan.clone();
+        fault_plan.is_benign_run = false;
+        let vm = run_single_world(index, host_lookup, &unit, fault_plan);
+        if !vm.sink_obs.is_empty() {
+            saw_any_tainted_sink = true;
+        }
+        out.extend(vm.faults);
     }
 
     // -------------------------------------------------------------------------
@@ -4065,8 +4173,10 @@ fn analyze_unit<'a>(
     let mut benign_map: HashMap<(u32, u32, SinkGrammar), (String, bool)> = HashMap::new();
     let mut grammars_needed: HashSet<SinkGrammar> = HashSet::new();
     let mut validator_events_from_benign: Vec<ObservedBranch> = Vec::new();
+    let mut wp_sink_plans: Vec<(WorldPlan, HashSet<SinkGrammar>)> = Vec::new();
     let mut any_budget_hit = false;
     if saw_any_tainted_sink
+        || !wp_out.replay_plans.is_empty()
         || matches!(
             index.lang,
             "php" | "php_only" | "python" | "javascript" | "typescript" | "java" | "csharp"
@@ -4120,9 +4230,44 @@ fn analyze_unit<'a>(
                 );
             }
         }
+
+        // Benign replay for each WP-synthesized multi-branch plan!
+        for wp_plan in &wp_out.replay_plans {
+            let mut benign_wp = wp_plan.clone();
+            benign_wp.is_benign_run = true;
+            benign_wp.string_probe = "mapleok".to_string();
+            benign_wp.probe_label = format!("{}-benign", wp_plan.probe_label);
+            let polarity = benign_wp.default_unknown_branch;
+            let vm = run_single_world(index, host_lookup, &unit, benign_wp);
+            if vm.steps >= MAX_STEPS_PER_RUN {
+                any_budget_hit = true;
+            }
+            let mut plan_grammars = HashSet::new();
+            for obs in vm.sink_obs {
+                if obs.tainted {
+                    benign_map
+                        .entry((obs.span.0, obs.span.1, obs.grammar))
+                        .or_insert((obs.concrete_out, polarity));
+                    grammars_needed.insert(obs.grammar);
+                    plan_grammars.insert(obs.grammar);
+                }
+            }
+            if !plan_grammars.is_empty() {
+                wp_sink_plans.push((wp_plan.clone(), plan_grammars));
+            }
+        }
     }
 
     if benign_map.is_empty() {
+        let found_keys: HashSet<(u32, u32, u32)> = out
+            .iter()
+            .map(|f| (f.rule_id, f.span.0, f.span.1))
+            .collect();
+        for (rid, sp) in wp_out.refuted_safe {
+            if !found_keys.contains(&(rid, sp.0, sp.1)) {
+                certified_safe.push((rid, sp));
+            }
+        }
         return VmOutcome {
             findings: out,
             certified_safe,
@@ -4135,6 +4280,22 @@ fn analyze_unit<'a>(
     let mut attack_differed: HashSet<(u32, u32, SinkGrammar)> = HashSet::new();
     let mut probe_queue: Vec<WorldPlan> = Vec::new();
     let mut seen_probes: HashSet<String> = HashSet::new();
+
+    // Enqueue WP-seeded paired attack probes first so multi-branch SMT witnesses are never starved!
+    for (wp_idx, (wp_plan, p_grammars)) in wp_sink_plans.iter().enumerate() {
+        for &grammar in p_grammars {
+            for &(label, probe) in grammar.adversarial_probes() {
+                let sig = format!("wp:{wp_idx}:{label}:{probe}");
+                if seen_probes.insert(sig) {
+                    let mut atk = wp_plan.clone();
+                    atk.is_benign_run = false;
+                    atk.string_probe = probe.to_string();
+                    atk.probe_label = format!("wp-{label}");
+                    probe_queue.push(atk);
+                }
+            }
+        }
+    }
 
     let benign_str_overrides: Vec<(u32, String)> = validator_events_from_benign
         .iter()
@@ -4172,13 +4333,13 @@ fn analyze_unit<'a>(
         if !non_streq.is_empty() {
             for polarity in [true, false] {
                 let base = WorldPlan::attack_probe("validator-seed", "", polarity);
-                enqueue_flipped_worlds(&base, &non_streq, &mut seen_probes, &mut probe_queue, 28);
+                enqueue_flipped_worlds(&base, &non_streq, &mut seen_probes, &mut probe_queue, 36);
             }
         }
     }
 
     let mut pidx = 0usize;
-    while pidx < probe_queue.len() && pidx < 28 {
+    while pidx < probe_queue.len() && pidx < 36 {
         let plan = probe_queue[pidx].clone();
         pidx += 1;
         let vm = run_single_world(index, host_lookup, &unit, plan.clone());
@@ -4227,7 +4388,7 @@ fn analyze_unit<'a>(
             })
             .collect();
         if !adapt_events.is_empty() {
-            enqueue_flipped_worlds(&plan, &adapt_events, &mut seen_probes, &mut probe_queue, 28);
+            enqueue_flipped_worlds(&plan, &adapt_events, &mut seen_probes, &mut probe_queue, 36);
         }
     }
 
@@ -4247,6 +4408,17 @@ fn analyze_unit<'a>(
         }
     }
 
+    // Merge formally UNSAT-refuted sites from WP/SMT (concrete MVM witnesses ALWAYS take precedence!).
+    let found_keys: HashSet<(u32, u32, u32)> = out
+        .iter()
+        .map(|f| (f.rule_id, f.span.0, f.span.1))
+        .collect();
+    for (rid, sp) in wp_out.refuted_safe {
+        if !found_keys.contains(&(rid, sp.0, sp.1)) {
+            certified_safe.push((rid, sp));
+        }
+    }
+
     VmOutcome {
         findings: out,
         certified_safe,
@@ -4257,7 +4429,7 @@ fn analyze_unit<'a>(
 // Helper Functions
 // =============================================================================
 
-fn extract_callee_info(callee: &HirExpr) -> (String, String, Option<&HirExpr>) {
+pub(crate) fn extract_callee_info(callee: &HirExpr) -> (String, String, Option<&HirExpr>) {
     match callee {
         HirExpr::Ident { name, .. } => (name.clone(), name.clone(), None),
         HirExpr::Deref { expr, .. } => extract_callee_info(expr),
@@ -4274,7 +4446,7 @@ fn extract_callee_info(callee: &HirExpr) -> (String, String, Option<&HirExpr>) {
     }
 }
 
-fn canonical_expr_key(expr: &HirExpr) -> String {
+pub(crate) fn canonical_expr_key(expr: &HirExpr) -> String {
     match expr {
         HirExpr::Ident { name, .. } => name.clone(),
         HirExpr::Field { base, field, .. } => {
@@ -4304,7 +4476,7 @@ fn canonical_expr_key(expr: &HirExpr) -> String {
     }
 }
 
-fn eval_well_known_static_field(base: &str, field: &str) -> Option<CVal> {
+pub(crate) fn eval_well_known_static_field(base: &str, field: &str) -> Option<CVal> {
     let blow = base.to_ascii_lowercase();
     match (blow.as_str(), field) {
         ("integer" | "int" | "int32", "MAX_VALUE" | "MaxValue") => {
@@ -4343,7 +4515,7 @@ fn eval_well_known_static_field(base: &str, field: &str) -> Option<CVal> {
     }
 }
 
-fn is_source_field(base: &str, field: &str) -> bool {
+pub(crate) fn is_source_field(base: &str, field: &str) -> bool {
     let blow = base.to_ascii_lowercase();
     let flow = field.to_ascii_lowercase();
     if matches!(
@@ -4358,7 +4530,7 @@ fn is_source_field(base: &str, field: &str) -> bool {
     false
 }
 
-fn parse_stack_array_decl(ty: &str, index: &FileIndex<'_>) -> Option<i128> {
+pub(crate) fn parse_stack_array_decl(ty: &str, index: &FileIndex<'_>) -> Option<i128> {
     let open = ty.find('[')?;
     let close = ty[open + 1..].find(']')? + open + 1;
     let inner = ty[open + 1..close].trim();
@@ -4390,7 +4562,7 @@ fn elem_bytes_from_type(ty: &str, lang: &str) -> i128 {
 /// Returns the exact byte size of known primitive C/C++/Java/C# scalar types for `sizeof(T)`.
 /// Returns `None` for unknown user-defined structs/typedefs so `sizeof(Struct) - k` never
 /// produces a spurious underflow.
-fn exact_primitive_sizeof(ty: &str, lang: &str) -> Option<i128> {
+pub(crate) fn exact_primitive_sizeof(ty: &str, lang: &str) -> Option<i128> {
     let low = ty.trim().to_ascii_lowercase();
     if low.contains('*') {
         return Some(8);
@@ -4431,7 +4603,7 @@ fn exact_primitive_sizeof(ty: &str, lang: &str) -> Option<i128> {
 /// Collects all identifiers assigned anywhere in `stmts` (including inside `AssignExpr`,
 /// `for` comma-initializers, `&var` address-of out-params, and ALL-CAPS C macro calls like
 /// `QTAILQ_FOREACH(rom, ...)` or kernel lock macros like `spin_lock_irqsave(&lock, flags)`).
-fn collect_assigned_and_macro_args(stmts: &[HirStmt], out: &mut HashSet<String>) {
+pub(crate) fn collect_assigned_and_macro_args(stmts: &[HirStmt], out: &mut HashSet<String>) {
     collect_assigned_names(stmts, out);
     for stmt in stmts {
         collect_expr_mutations_in_stmt(stmt, out);
@@ -4590,7 +4762,7 @@ fn collect_expr_mutations(expr: &HirExpr, out: &mut HashSet<String>) {
 
 /// Extracts the element byte size if an allocation expression has the form `N * sizeof(T)`
 /// or `sizeof(T) * N`.
-fn extract_sizeof_factor(expr: &HirExpr, lang: &str) -> Option<i128> {
+pub(crate) fn extract_sizeof_factor(expr: &HirExpr, lang: &str) -> Option<i128> {
     if let HirExpr::Call { callee, args, .. } = expr {
         let (_, m, _) = extract_callee_info(callee);
         if m.eq_ignore_ascii_case("sizeof") {
