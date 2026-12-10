@@ -476,16 +476,55 @@ fn run_pipeline(
     }
 
     // -------------------------------------------------------------------------
-    // Phase 2: Closed-World Linking & 3-Pass Assembly Inter-Procedural Solver
+    // Phase 2: Whole-Repo Bi-Abductive IPC + Closed-World Linking & 3-Pass Solver
     // -------------------------------------------------------------------------
     if run_sast {
         for (fidx, df) in file_direct_findings {
             findings.push(direct_to_finding(&df, &files[fidx]));
         }
 
+        // Collect compact Maple-MVM file summaries BEFORE `link_workspace` consumes `lowered_files`.
+        let mut vm_summaries: Vec<maple_vm::VmFileSummary> =
+            Vec::with_capacity(lowered_files.len());
+        for lf in &mut lowered_files {
+            if let Some(summary) = lf.vm_summary.take() {
+                vm_summaries.push(summary);
+            }
+        }
+
+        let mut ipc_edges = 0usize;
+        if vm_summaries.len() >= 2 {
+            let ipc_out = maple_vm::analyze_workspace_ipc(&vm_summaries);
+            ipc_edges = ipc_out.resolved_edges;
+            let mut ipc_finding_keys: HashSet<(String, &'static str, u32)> = HashSet::new();
+            for ipcf in &ipc_out.findings {
+                if let Some(finding) = ipc_to_finding(ipcf, &files) {
+                    if let Some(rule) = rule_by_id(ipcf.rule_id) {
+                        ipc_finding_keys.insert((
+                            finding.location.path.clone(),
+                            rule.id,
+                            finding.location.start_line,
+                        ));
+                    }
+                    findings.push(finding);
+                }
+            }
+            for (fid, rid, (s0, _)) in ipc_out.certified_safe {
+                if let Some(frec) = files.get(fid as usize)
+                    && let Some(rule) = rule_by_id(rid)
+                {
+                    let (line, _) = byte_to_line_col(&frec.line_offsets, s0);
+                    let key = (frec.path.clone(), rule.id, line);
+                    if !ipc_finding_keys.contains(&key) {
+                        certified_safe_lines.insert(key);
+                    }
+                }
+            }
+        }
+
         let linked = link_workspace(lowered_files);
         stats.functions_analyzed = linked.functions.len();
-        stats.cross_file_edges = linked.edges.len();
+        stats.cross_file_edges = linked.edges.len() + ipc_edges;
 
         let (sast_findings, sec_suppressed, sec_verified) =
             run_three_pass_solver(&linked, &files, config.max_workers);
@@ -563,6 +602,7 @@ fn run_pipeline(
             .then(a.location.start_line.cmp(&b.location.start_line))
             .then(a.location.start_col.cmp(&b.location.start_col))
             .then(a.rule_id.cmp(&b.rule_id))
+            .then(b.trace.len().cmp(&a.trace.len()))
             .then(a.message.cmp(&b.message))
     });
     findings.dedup_by(|a, b| {
@@ -1412,6 +1452,50 @@ fn direct_to_finding(df: &DirectFinding, frec: &FileRecord) -> Finding {
         snippet,
         trace: Vec::new(),
     }
+}
+
+fn ipc_to_finding(ipcf: &maple_vm::IpcFinding, files: &[FileRecord]) -> Option<Finding> {
+    let frec = files.get(ipcf.file_id as usize)?;
+    let meta = rule_by_id(ipcf.rule_id);
+    let rule_id = meta.map_or_else(
+        || format!("maple/rule-{}", ipcf.rule_id),
+        |m| m.id.to_string(),
+    );
+    let rule_name = meta
+        .map_or("Cross-File Security Violation", |m| m.name)
+        .to_string();
+    let cwe = meta.map_or("", |m| m.cwe).to_string();
+    let severity = meta.map_or(Severity::High, |m| Severity::from_sast_str(m.severity));
+    let loc = resolve_span(&frec.path, &frec.line_offsets, ipcf.span.0, ipcf.span.1);
+    let snippet = extract_snippet(&frec.src, &frec.line_offsets, loc.start_line);
+
+    let mut trace = Vec::with_capacity(ipcf.trace.len());
+    for (step_fid, (s0, s1), desc) in &ipcf.trace {
+        if let Some(sfrec) = files.get(*step_fid as usize) {
+            let sloc = resolve_span(&sfrec.path, &sfrec.line_offsets, *s0, *s1);
+            let ssnip = extract_snippet(&sfrec.src, &sfrec.line_offsets, sloc.start_line);
+            trace.push(TaintStepRecord {
+                location: sloc,
+                message: desc.clone(),
+                snippet: (!ssnip.is_empty()).then_some(ssnip),
+            });
+        }
+    }
+
+    Some(Finding {
+        rule_id,
+        rule_name,
+        cwe,
+        severity,
+        confidence: Confidence::High,
+        pack: RulePack::Sast,
+        language: frec.lang,
+        location: loc,
+        message: ipcf.message.clone(),
+        remediation: sast_remediation(ipcf.rule_id).to_string(),
+        snippet,
+        trace,
+    })
 }
 
 fn convert_iac_finding(iac: &IacFinding, pack: RulePack, frec: &FileRecord) -> Finding {

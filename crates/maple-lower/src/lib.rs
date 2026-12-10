@@ -36,8 +36,8 @@ pub fn lower_file(
     let mut lowered = lower_hir_file_with_host(file_id, path, &hir, host_ctx.as_ref());
     let cegar_findings = maple_verify::prove_hir_cegar(&hir);
     // Execute Maple-MVM (Polyglot Concolic HIR Micro-Execution VM + Differential Noninterference Oracle
-    // + Backward-Demand WP/SMT Bidirectional Verifier)
-    let vm_outcome = if let Some(ref hmap) = host_ctx {
+    // + Backward-Demand WP/SMT Bidirectional Verifier) and extract compact bi-abductive IPC summary.
+    let (vm_outcome, vm_summary) = if let Some(ref hmap) = host_ctx {
         let lookup = |byte_pos: u32| -> Option<maple_vm::HostSinkWrapper> {
             let ctx = hmap.context_at(byte_pos)?;
             let wrapped = ctx.wrap_template("\x00");
@@ -47,9 +47,13 @@ pub fn lower_file(
                 suffix: suffix.to_string(),
             })
         };
-        maple_vm::analyze_hir_file_with_host(&hir, source, Some(&lookup))
+        let outcome = maple_vm::analyze_hir_file_with_host(&hir, source, Some(&lookup));
+        let summary = maple_vm::extract_file_summary(file_id, path, &hir, source, Some(&lookup));
+        (outcome, summary)
     } else {
-        maple_vm::analyze_hir_file_with_host(&hir, source, None)
+        let outcome = maple_vm::analyze_hir_file_with_host(&hir, source, None);
+        let summary = maple_vm::extract_file_summary(file_id, path, &hir, source, None);
+        (outcome, summary)
     };
     // Suppress CEGAR findings at mathematically UNSAT-refuted sites while NEVER suppressing
     // concrete Maple-MVM witnesses.
@@ -74,6 +78,7 @@ pub fn lower_file(
         });
     }
     lowered.certified_safe = vm_outcome.certified_safe;
+    lowered.vm_summary = Some(vm_summary);
     lowered
 }
 

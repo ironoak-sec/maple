@@ -7,18 +7,26 @@
 #![forbid(unsafe_code)]
 
 pub mod iac_vm;
+pub mod ipc;
 pub mod oracle;
 pub mod payload;
 pub mod smt;
 pub mod solver;
 pub mod stdlib;
+pub mod summary;
 pub mod value;
 pub mod vm;
 pub mod wp;
 
 pub use iac_vm::{IacVmFinding, evaluate_declarative_world};
+pub use ipc::{IpcFinding, IpcOutcome, analyze_workspace_ipc};
 pub use oracle::{NoninterferenceWitness, SinkGrammar, check_noninterference};
 pub use payload::{analyze_raw_html_payload, analyze_raw_sql_payload};
+pub use summary::{
+    CallArgVal, OutParamEffect, ParamEffect, ParamSinkSummary, ParamStrTransfer, RetEffect,
+    VmCallSite, VmFileSummary, VmFuncSummary, VmImport, extract_file_summary,
+};
+pub use value::AllocKind;
 pub use vm::{
     HostContextLookup, HostSinkWrapper, VmFinding, VmOutcome, analyze_hir_file_with_host,
     execute_hir_file, execute_hir_file_with_host,

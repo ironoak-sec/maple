@@ -65,6 +65,8 @@ pub struct LoweredFile {
     /// Sink sites `(rule_id, (start_byte, end_byte))` formally certified noninterferent
     /// (safe) by Maple-MVM live differential execution.
     pub certified_safe: Vec<(u32, (u32, u32))>,
+    /// Compact bi-abductive file summary extracted by Maple-MVM for whole-repo IPC.
+    pub vm_summary: Option<maple_vm::VmFileSummary>,
 }
 
 #[derive(Clone, Debug)]
@@ -246,6 +248,7 @@ pub fn lower_hir_file_with_host(
         functions,
         direct_findings,
         certified_safe: Vec::new(),
+        vm_summary: None,
     }
 }
 

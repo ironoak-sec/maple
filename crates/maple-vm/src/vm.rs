@@ -212,6 +212,13 @@ impl<'a> FileIndex<'a> {
         }
         cur
     }
+
+    /// Returns true if a top-level function or class method with `method_lower` is defined in this file.
+    pub(crate) fn has_local_callable(&self, method_lower: &str) -> bool {
+        self.top_fns.contains_key(method_lower)
+            || self.unique_methods.contains_key(method_lower)
+            || self.class_methods.keys().any(|(_, m)| m == method_lower)
+    }
 }
 
 /// Extracts simple object-like C/C++ `#define NAME VALUE` definitions from source text.
@@ -387,6 +394,7 @@ struct Vm<'a> {
     objects: Vec<VmObj>,
     next_sym_id: u32,
     steps: usize,
+    step_limit: usize,
     call_depth: usize,
     expr_depth: usize,
     /// Consistent truth assignments observed for unknown branch predicates in this world.
@@ -463,6 +471,7 @@ impl<'a> Vm<'a> {
             objects: Vec::new(),
             next_sym_id: 1,
             steps: 0,
+            step_limit: MAX_STEPS_PER_RUN,
             call_depth: 0,
             expr_depth: 0,
             branch_cache,
@@ -476,7 +485,7 @@ impl<'a> Vm<'a> {
     #[inline]
     fn tick(&mut self) -> bool {
         self.steps += 1;
-        self.steps <= MAX_STEPS_PER_RUN
+        self.steps <= self.step_limit
     }
 
     fn alloc_sym_id(&mut self) -> SymId {
@@ -655,8 +664,17 @@ impl<'a> Vm<'a> {
 
     /// Runs a function body in a fresh frame (handling `this` binding for class methods).
     fn exec_fn(&mut self, func: &HirFn, args: Vec<CVal>, this_obj: Option<ObjId>) -> CVal {
+        self.exec_fn_with_throw(func, args, this_obj).0
+    }
+
+    fn exec_fn_with_throw(
+        &mut self,
+        func: &HirFn,
+        args: Vec<CVal>,
+        this_obj: Option<ObjId>,
+    ) -> (CVal, bool) {
         if self.call_depth >= MAX_CALL_DEPTH || !self.tick() {
-            return CVal::unknown();
+            return (CVal::unknown(), false);
         }
         self.call_depth += 1;
         let mut frame = HashMap::new();
@@ -692,9 +710,10 @@ impl<'a> Vm<'a> {
         let prev_assigned = std::mem::take(&mut self.assigned_in_current_fn);
         collect_assigned_and_macro_args(&func.body, &mut self.assigned_in_current_fn);
 
-        let ret = match self.exec_stmts(&func.body) {
-            Flow::Return(v) => v,
-            _ => CVal::unknown(),
+        let (ret, threw) = match self.exec_stmts(&func.body) {
+            Flow::Return(v) => (v, false),
+            Flow::Throw => (CVal::unknown(), true),
+            _ => (CVal::unknown(), false),
         };
 
         self.assigned_in_current_fn = prev_assigned;
@@ -702,7 +721,7 @@ impl<'a> Vm<'a> {
         self.var_types.pop();
         self.this_stack.pop();
         self.call_depth -= 1;
-        ret
+        (ret, threw)
     }
 
     fn exec_stmts(&mut self, stmts: &[HirStmt]) -> Flow {
@@ -4547,8 +4566,47 @@ pub(crate) fn parse_stack_array_decl(ty: &str, index: &FileIndex<'_>) -> Option<
     None
 }
 
+/// Lightweight concrete probe result for Phase B bi-abductive summary extraction.
+pub(crate) struct SummaryProbeResult {
+    pub(crate) ret: CVal,
+    pub(crate) threw: bool,
+    pub(crate) had_unknown_branch: bool,
+    pub(crate) sink_obs: Vec<(SinkGrammar, String, (u32, u32))>,
+}
+
+/// Runs ONE strictly step-bounded concrete MVM world on `func` with caller-supplied parameter values.
+pub(crate) fn run_summary_probe_world<'a>(
+    index: &'a FileIndex<'a>,
+    host_lookup: Option<HostContextLookup<'a>>,
+    func: &'a HirFn,
+    param_args: Vec<CVal>,
+    default_unknown_branch: bool,
+    step_limit: usize,
+) -> SummaryProbeResult {
+    let mut plan = WorldPlan::benign();
+    plan.default_unknown_branch = default_unknown_branch;
+    let mut vm = Vm::new(index, host_lookup, plan);
+    vm.step_limit = step_limit;
+    let (ret, threw) = vm.exec_fn_with_throw(func, param_args, None);
+    let had_unknown_branch = vm
+        .observed_branches
+        .iter()
+        .any(|b| matches!(b, ObservedBranch::UnknownPred { .. }));
+    let sink_obs = vm
+        .sink_obs
+        .into_iter()
+        .map(|o| (o.grammar, o.concrete_out, o.span))
+        .collect();
+    SummaryProbeResult {
+        ret,
+        threw,
+        had_unknown_branch,
+        sink_obs,
+    }
+}
+
 /// Element byte size of the pointed-to/array element type (strips `*` and `[...]`).
-fn elem_bytes_from_type(ty: &str, lang: &str) -> i128 {
+pub(crate) fn elem_bytes_from_type(ty: &str, lang: &str) -> i128 {
     let base = ty
         .split('[')
         .next()

@@ -2428,3 +2428,232 @@ void dead(int x) {
         "WP UNSAT refutation must suppress dead-branch div-by-zero end-to-end"
     );
 }
+
+#[test]
+fn phase_b_whole_repo_ipc_memory_safety_and_custom_sanitizer_noninterference() {
+    // 1. Cross-file C Use-After-Free across 3 files with full cross-file proof trace!
+    let r_uaf = scan_many(
+        &[
+            (
+                "alloc.c",
+                "c",
+                "#include <stdlib.h>\nint *alloc_buf(int n) { return (int *)malloc(n * sizeof(int)); }\n",
+            ),
+            (
+                "free_util.c",
+                "c",
+                "#include <stdlib.h>\nvoid release_buf(int *p) { free(p); }\n",
+            ),
+            (
+                "main.c",
+                "c",
+                "void entry() {\n    int *p = alloc_buf(10);\n    release_buf(p);\n    *p = 1;\n}\n",
+            ),
+        ],
+        ScanConfig::default(),
+    );
+    let uaf = r_uaf
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "maple/use-after-free")
+        .unwrap_or_else(|| {
+            panic!(
+                "expected cross-file maple/use-after-free, got: {:?}",
+                r_uaf.findings
+            )
+        });
+    assert!(
+        uaf.trace.iter().any(|t| t.location.path == "alloc.c")
+            && uaf.trace.iter().any(|t| t.location.path == "free_util.c")
+            && uaf.trace.iter().any(|t| t.location.path == "main.c"),
+        "expected 3-file UAF trace across alloc.c, free_util.c, main.c, got: {:?}",
+        uaf.trace
+    );
+
+    // 2. Cross-file C Double-Free across 2 files
+    let r_df = scan_many(
+        &[
+            (
+                "free_util.c",
+                "c",
+                "#include <stdlib.h>\nvoid release_buf(int *p) { free(p); }\n",
+            ),
+            (
+                "main.c",
+                "c",
+                "#include <stdlib.h>\nvoid entry() {\n    int *p = (int *)malloc(10 * sizeof(int));\n    release_buf(p);\n    free(p);\n}\n",
+            ),
+        ],
+        ScanConfig::default(),
+    );
+    assert!(
+        has_rule(&r_df, "maple/double-free"),
+        "expected cross-file maple/double-free, got: {:?}",
+        r_df.findings
+    );
+
+    // 3. Cross-file C NULL Dereference (TP) vs NULL-guarded (0 FP!)
+    let r_null_bad = scan_many(
+        &[
+            ("prov.c", "c", "int *get_null() { return NULL; }\n"),
+            ("use.c", "c", "void f() { int *p = get_null(); *p = 1; }\n"),
+        ],
+        ScanConfig::default(),
+    );
+    assert!(
+        has_rule(&r_null_bad, "maple/null-deref"),
+        "expected cross-file maple/null-deref, got: {:?}",
+        r_null_bad.findings
+    );
+    let r_null_good = scan_many(
+        &[
+            ("prov.c", "c", "int *get_null() { return NULL; }\n"),
+            (
+                "use.c",
+                "c",
+                "void f() { int *p = get_null(); if (p != NULL) { *p = 1; } }\n",
+            ),
+        ],
+        ScanConfig::default(),
+    );
+    assert!(
+        !has_rule(&r_null_good, "maple/null-deref"),
+        "NULL-guarded cross-file deref must emit 0 FPs, got: {:?}",
+        r_null_good.findings
+    );
+
+    // 4. Cross-file C Divide-by-Zero (TP) vs zero-guarded (0 FP!)
+    let r_div_bad = scan_many(
+        &[
+            ("math.c", "c", "int div_it(int d) { return 100 / d; }\n"),
+            ("main.c", "c", "void f() { div_it(0); }\n"),
+        ],
+        ScanConfig::default(),
+    );
+    assert!(
+        has_rule(&r_div_bad, "maple/div-by-zero"),
+        "expected cross-file maple/div-by-zero, got: {:?}",
+        r_div_bad.findings
+    );
+    let r_div_good = scan_many(
+        &[
+            (
+                "math.c",
+                "c",
+                "int div_safe(int d) { if (d == 0) return 0; return 100 / d; }\n",
+            ),
+            ("main.c", "c", "void f() { div_safe(0); }\n"),
+        ],
+        ScanConfig::default(),
+    );
+    assert!(
+        !has_rule(&r_div_good, "maple/div-by-zero"),
+        "guarded cross-file div_safe(0) must emit 0 FPs, got: {:?}",
+        r_div_good.findings
+    );
+
+    // 5. Cross-file C Buffer Overflow (TP) vs in-bounds (0 FP!)
+    let r_bof = scan_many(
+        &[
+            ("buf.c", "c", "void write_at_20(int *b) { b[20] = 1; }\n"),
+            (
+                "main.c",
+                "c",
+                "#include <stdlib.h>\nvoid f() {\n    int *p = (int *)malloc(10 * sizeof(int));\n    write_at_20(p);\n    free(p);\n}\n",
+            ),
+        ],
+        ScanConfig::default(),
+    );
+    assert!(
+        has_rule(&r_bof, "maple/buffer-overflow"),
+        "expected cross-file maple/buffer-overflow, got: {:?}",
+        r_bof.findings
+    );
+
+    // 6a. Cross-file 3-hop SAFE handwritten custom sanitizer (PHP) -> 0 FPs!
+    let r_php_safe = scan_many(
+        &[
+            (
+                "clean.php",
+                "php",
+                "<?php\nfunction clean_digits($s) {\n    return preg_replace('/[^0-9]/', '', $s);\n}\n?>",
+            ),
+            (
+                "db.php",
+                "php",
+                "<?php\nfunction run_query($conn, $id) {\n    return mysqli_query($conn, \"SELECT * FROM users WHERE id = '\" . $id . \"'\");\n}\n?>",
+            ),
+            (
+                "index.php",
+                "php",
+                "<?php\nrequire_once 'clean.php';\nrequire_once 'db.php';\n$id = clean_digits($_GET['id']);\nrun_query($conn, $id);\n?>",
+            ),
+        ],
+        ScanConfig::default(),
+    );
+    assert!(
+        !has_rule(&r_php_safe, "maple/sqli"),
+        "safe cross-file custom digits sanitizer must emit 0 SQLi FPs, got: {:?}",
+        r_php_safe.findings
+    );
+
+    // 6b. Cross-file 3-hop BROKEN handwritten sanitizer (`addslashes` -> XPath 1.0) -> proves maple/xpathi!
+    let r_php_bad = scan_many(
+        &[
+            (
+                "bad_clean.php",
+                "php",
+                "<?php\nfunction bad_clean($s) {\n    return addslashes($s);\n}\n?>",
+            ),
+            (
+                "xpath.php",
+                "php",
+                "<?php\nfunction run_xpath($xpath, $id) {\n    return $xpath->query(\"//u[@id='\" . $id . \"']\");\n}\n?>",
+            ),
+            (
+                "index.php",
+                "php",
+                "<?php\nrequire_once 'bad_clean.php';\nrequire_once 'xpath.php';\n$id = bad_clean($_GET['id']);\nrun_xpath($xpath, $id);\n?>",
+            ),
+        ],
+        ScanConfig::default(),
+    );
+    let xpath_f = r_php_bad
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "maple/xpathi")
+        .unwrap_or_else(|| {
+            panic!(
+                "broken cross-file addslashes -> XPath must prove maple/xpathi, got: {:?}",
+                r_php_bad.findings
+            )
+        });
+    assert!(
+        xpath_f.trace.len() >= 3,
+        "expected multi-file XPath proof trace, got: {:?}",
+        xpath_f.trace
+    );
+
+    // 7. Cross-file Isolation Anti-Contamination: unrelated dirs both defining `helper()` MUST NOT cross-link!
+    let r_iso = scan_many(
+        &[
+            (
+                "dir_a/util.c",
+                "c",
+                "#include <stdlib.h>\nvoid helper(int *p) { free(p); }\n",
+            ),
+            ("dir_b/util.c", "c", "void helper(int *p) { int x = 1; }\n"),
+            (
+                "dir_c/main.c",
+                "c",
+                "#include <stdlib.h>\nvoid caller() {\n    int *p = (int *)malloc(16);\n    helper(p);\n    *p = 42;\n    free(p);\n}\n",
+            ),
+        ],
+        ScanConfig::default(),
+    );
+    assert!(
+        !has_rule(&r_iso, "maple/use-after-free") && !has_rule(&r_iso, "maple/double-free"),
+        "ambiguous helper() across unrelated directories must NOT cross-link or emit FPs, got: {:?}",
+        r_iso.findings
+    );
+}
