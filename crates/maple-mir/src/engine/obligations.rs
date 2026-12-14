@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use ironoak_hir::BinOp;
-use maple_vm::smt::SmtAtom;
+use maple_vm::smt::{CmpOp, SmtAtom};
 
 use crate::ir::{Callee, LocalId, MirFn, MirInstKind, MirModule, MirTerm, Operand, Place, Rvalue};
 use crate::state::{MirVal, PredOrigin, RegionId};
@@ -203,13 +203,11 @@ pub(super) fn classify_fallible_c_call(
         "fopen" | "fdopen" | "freopen" | "tmpfile" | "fgets" | "fgetws" => {
             Some((NullPtr, true, None))
         }
-        "fputs" | "fputws" | "puts" | "putchar" | "putc" | "fputc" => {
-            Some((NegInt(true), true, None))
-        }
+        "fputs" | "fputws" | "puts" | "putchar" | "putc" | "fputc" | "scanf" | "fscanf"
+        | "sscanf" | "wscanf" | "fwscanf" | "swscanf" => Some((NegInt(true), true, None)),
         "fprintf" | "fwprintf" => Some((NegInt(true), true, Some(0))),
-        "snprintf" | "vsnprintf" | "swprintf" | "snwprintf" | "scanf" | "fscanf" | "sscanf"
-        | "wscanf" | "fwscanf" | "swscanf" | "recv" | "recvfrom" | "send" | "sendto" | "read"
-        | "write" | "ftell" => Some((NegInt(false), true, None)),
+        "snprintf" | "vsnprintf" | "swprintf" | "snwprintf" | "recv" | "recvfrom" | "send"
+        | "sendto" | "read" | "write" | "ftell" => Some((NegInt(false), true, None)),
         "rename" | "remove" | "fseek" | "fgetpos" | "fsetpos" => {
             Some((ZeroOkNonZeroErr, true, None))
         }
@@ -283,8 +281,62 @@ pub(super) fn is_null_checked(st: &ExecState, place: Option<&Place>, val: &MirVa
             }
         }
     }
-    st.mir.active_guards.iter().any(|g| matches!(g, PredOrigin::NullCheck { place: gp, is_not_null: true } if place == Some(gp) || matches!(gp, Place::Local(x) if ids.contains(x))))
-        || st.mir.path_atoms.iter().any(|a| matches!(a, SmtAtom::IsNull { var, is_null: false } if ids.iter().any(|x| var.0 == format!("local_{}", x.0))))
+    let matches_place =
+        |gp: &Place| place == Some(gp) || matches!(gp, Place::Local(x) if ids.contains(x));
+    let matches_var = |name: &str| {
+        name.strip_prefix("local_")
+            .and_then(|s| s.parse::<u32>().ok())
+            .is_some_and(|n| ids.contains(&LocalId(n)))
+    };
+    if val
+        .pred_origin
+        .as_ref()
+        .into_iter()
+        .chain(
+            ids.iter()
+                .filter_map(|id| st.mir.locals.get(id.index())?.pred_origin.as_ref()),
+        )
+        .any(|p| {
+            matches!(p, PredOrigin::StrContains { negated: false, .. })
+                && st.mir.active_guards.contains(p)
+        })
+    {
+        return true;
+    }
+    st.mir.active_guards.iter().any(|g| match g {
+        PredOrigin::NullCheck {
+            place: gp,
+            is_not_null: true,
+        } => matches_place(gp),
+        PredOrigin::Cmp {
+            op: BinOp::Ne | BinOp::Gt,
+            lhs: Some(gp),
+            rhs_const: Some(0),
+            ..
+        } => matches_place(gp),
+        PredOrigin::Cmp {
+            op: BinOp::Ne | BinOp::Lt,
+            lhs: None,
+            rhs_const: Some(0),
+            rhs_place: Some(gp),
+            ..
+        } => matches_place(gp),
+        _ => false,
+    }) || st.mir.path_atoms.iter().any(|a| match a {
+        SmtAtom::IsNull {
+            var,
+            is_null: false,
+        } => matches_var(&var.0),
+        SmtAtom::BoolPred { key, val: true } => matches_var(key),
+        SmtAtom::LinearCmp { lhs, op, rhs: 0 } if lhs.constant == 0 && lhs.terms.len() == 1 => {
+            lhs.terms.iter().next().is_some_and(|(var, &coeff)| {
+                matches_var(&var.0)
+                    && ((coeff == 1 && matches!(op, CmpOp::Ne | CmpOp::Gt))
+                        || (coeff == -1 && matches!(op, CmpOp::Ne | CmpOp::Lt)))
+            })
+        }
+        _ => false,
+    })
 }
 
 fn snprintf_fits(leaf: &str, vals: &[MirVal], mir: &crate::state::MirState) -> bool {
@@ -404,6 +456,12 @@ mod tests {
         };
         assert!(ok("fgets", BinOp::Lt, false, Some(0)) && !ok("fgets", BinOp::Eq, true, None));
         assert!(ok("fputs", BinOp::Eq, true, None) && ok("fputs", BinOp::Eq, false, Some(0)));
+        assert!(
+            ok("fscanf", BinOp::Eq, false, Some(0)) && !ok("fscanf", BinOp::Eq, false, Some(-1))
+        );
+        assert!(
+            !ok("fscanf", BinOp::Lt, false, Some(0)) && !ok("fscanf", BinOp::Ne, false, Some(1))
+        );
         assert!(!ok("fputs", BinOp::Lt, false, Some(0)) && ok("rename", BinOp::Gt, false, Some(0)));
         assert!(!ok("rename", BinOp::Ne, false, Some(0)) && ok("fread", BinOp::Lt, false, Some(0)));
         assert!(

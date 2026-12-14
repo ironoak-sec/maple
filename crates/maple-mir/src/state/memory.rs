@@ -474,13 +474,19 @@ impl MemoryRegion {
 
     /// Sound lattice join of two snapshots of the same memory region.
     pub fn join(&self, other: &Self) -> Self {
+        let distinct_allocs = self.alloc_kind != other.alloc_kind
+            || (self.alloc_span != other.alloc_span
+                && self.alloc_span != (0, 0)
+                && other.alloc_span != (0, 0));
         let cap_elems = match (&self.cap_elems, &other.cap_elems) {
             (Some(a), Some(b)) => Some(join_capacity_interval(a, b)),
+            (Some(_), None) | (None, Some(_)) if distinct_allocs => None,
             (Some(a), None) | (None, Some(a)) => Some(a.clone()),
             (None, None) => None,
         };
         let cap_bytes = match (&self.cap_bytes, &other.cap_bytes) {
             (Some(a), Some(b)) => Some(join_capacity_interval(a, b)),
+            (Some(_), None) | (None, Some(_)) if distinct_allocs => None,
             (Some(a), None) | (None, Some(a)) => Some(a.clone()),
             (None, None) => None,
         };
@@ -534,6 +540,30 @@ impl MemoryRegion {
             class_name: self.class_name.clone().or_else(|| other.class_name.clone()),
             alloc_span: self.alloc_span,
             free_span: self.free_span.or(other.free_span),
+        }
+    }
+
+    /// Remaps all nested [`PtrVal`] region references inside this region using `map`.
+    pub fn remap_ptrs(&mut self, map: &[RegionId]) {
+        if let Some(u) = self.union_slot.as_deref_mut()
+            && let Some(p) = &mut u.ptr
+        {
+            p.remap(map);
+        }
+        for v in self.fields.values_mut() {
+            if let Some(p) = &mut v.ptr {
+                p.remap(map);
+            }
+        }
+        for v in self.elems.values_mut() {
+            if let Some(p) = &mut v.ptr {
+                p.remap(map);
+            }
+        }
+        if let Some(a) = self.any_elem.as_deref_mut()
+            && let Some(p) = &mut a.ptr
+        {
+            p.remap(map);
         }
     }
 }
@@ -596,6 +626,20 @@ impl PtrVal {
     #[inline]
     pub fn all_regions(&self) -> impl Iterator<Item = RegionId> + '_ {
         std::iter::once(self.region).chain(self.alt_regions.iter().copied())
+    }
+
+    /// Remaps primary and alternate [`RegionId`]s through `map` while preserving canonical order.
+    pub fn remap(&mut self, map: &[RegionId]) {
+        let mut all: Vec<RegionId> = self
+            .all_regions()
+            .map(|r| map.get(r.index()).copied().unwrap_or(r))
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        if let Some((&first, rest)) = all.split_first() {
+            self.region = first;
+            self.alt_regions = rest.iter().copied().take(MAX_ALT_REGIONS).collect();
+        }
     }
 
     /// Pointer addition `p + delta`.

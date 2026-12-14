@@ -78,11 +78,14 @@ impl ExecState {
 
     /// Sound lattice join of two execution states at a CFG merge point.
     pub(super) fn join(&self, other: &Self) -> Self {
-        let mir = self.mir.join(&other.mir);
+        let (mir, other_map) = self.mir.join_with_remap(&other.mir);
+        let map_r = |rid: RegionId| other_map.get(rid.index()).copied().unwrap_or(rid);
 
         let mut addr_aliases = self.addr_aliases.clone();
         for (&rid, place) in &other.addr_aliases {
-            addr_aliases.entry(rid).or_insert_with(|| place.clone());
+            addr_aliases
+                .entry(map_r(rid))
+                .or_insert_with(|| place.clone());
         }
 
         // Only copy aliases valid on BOTH incoming paths survive a merge.
@@ -124,21 +127,23 @@ impl ExecState {
 
         let mut region_raw_class = self.region_raw_class.clone();
         for (&rid, cls) in &other.region_raw_class {
-            region_raw_class.entry(rid).or_insert_with(|| cls.clone());
+            region_raw_class
+                .entry(map_r(rid))
+                .or_insert_with(|| cls.clone());
         }
 
         let mut region_free_origin = self.region_free_origin.clone();
         for (&rid, &orig) in &other.region_free_origin {
-            region_free_origin.entry(rid).or_insert(orig);
+            region_free_origin.entry(map_r(rid)).or_insert(orig);
         }
 
         let mut region_alloc_origin = self.region_alloc_origin.clone();
         for (&rid, &orig) in &other.region_alloc_origin {
-            region_alloc_origin.entry(rid).or_insert(orig);
+            region_alloc_origin.entry(map_r(rid)).or_insert(orig);
         }
 
         let mut escaped_regions = self.escaped_regions.clone();
-        escaped_regions.extend(other.escaped_regions.iter().copied());
+        escaped_regions.extend(other.escaped_regions.iter().map(|&r| map_r(r)));
 
         let mut loop_iters = self.loop_iters.clone();
         for (&bb, &cnt) in &other.loop_iters {

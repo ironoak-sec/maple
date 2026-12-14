@@ -25,13 +25,15 @@ pub const ENTRYPOINT_DECORATORS: &str = "route get post put delete patch head op
     path controller restcontroller apicontroller handler websocket graphql query_field mutation_field";
 
 pub const REQUEST_PARAM_TYPES: &str = "httpservletrequest servletrequest httprequest httprequestbase \
+    wsgirequest httplib::request httplib::request& \
     httpcontext http.request *http.request serverrequest webrequest incomingmessage request \
     iformcollection iformfile multipartfile routingcontext applicationcall routingcall \
     gin.context echo.context fiber.ctx";
 
 pub const RESPONSE_PARAM_TYPES: &str = "httpservletresponse servletresponse httpresponse \
-    httpresponsebase response http.responsewriter responsewriter printwriter \
-    servletoutputstream serverresponse webresponse httpserverresponse outgoingmessage";
+    httpresponsebase httplib::response httplib::response& response http.responsewriter \
+    responsewriter printwriter servletoutputstream serverresponse webresponse \
+    httpserverresponse outgoingmessage";
 
 pub const ENTRYPOINT_PARAM_HINTS: &str = "requestparam pathvariable requestbody requestheader \
     cookievalue queryparam pathparam headerparam formparam matrixparam beanparam \
@@ -44,7 +46,8 @@ const INFRA_PARAM_NAMES: &str = "self this cls res resp response w out writer ct
 
 const INFRA_PARAM_TYPES: &str = "connection sqlconnection idbconnection dbconnection datasource \
     entitymanager jdbctemplate statement preparedstatement callablestatement \
-    httpresponse httpservletresponse servletresponse responsewriter writer printwriter \
+    httpresponse httpservletresponse servletresponse httplib::response httplib::response& \
+    responsewriter writer printwriter \
     outputstream logger ilogger context httpcontext cancellationtoken bus client httpclient \
     sql.db sql.tx db tx pool";
 
@@ -91,6 +94,21 @@ fn normalize_annotation_leaf(ann: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn normalize_param_type(ty: &str) -> (String, bool) {
+    let low = ty.trim().to_ascii_lowercase();
+    let has_generics = low.contains('<');
+    let head = low.split('<').next().unwrap_or(&low).trim();
+    let clean = head
+        .trim_start_matches("const ")
+        .trim_start_matches("mut ")
+        .trim_start_matches('*')
+        .trim_start_matches('&')
+        .trim_start_matches("mut ")
+        .trim_end_matches(|c: char| c.is_ascii_whitespace() || matches!(c, '&' | '*' | '?'))
+        .trim();
+    (clean.to_string(), has_generics)
+}
+
 pub fn is_entrypoint_fn(
     lang: &str,
     name: &str,
@@ -118,6 +136,14 @@ pub fn is_entrypoint_fn(
     {
         return true;
     }
+    if lang == "python"
+        && params.iter().any(|(pname, ty, anns)| {
+            matches!(pname.as_str(), "request" | "req")
+                && (ty.is_none() || is_request_param(lang, ty.as_deref(), anns))
+        })
+    {
+        return true;
+    }
     params
         .iter()
         .any(|(_, ty, anns)| is_request_param(lang, ty.as_deref(), anns))
@@ -131,17 +157,9 @@ pub fn is_request_param(lang: &str, ty: Option<&str>, annotations: &[String]) ->
         return true;
     }
     if let Some(t) = ty {
-        let low = t.trim().to_ascii_lowercase();
-        let has_generics = low.contains('<');
-        let leaf = low
-            .split('<')
-            .next()
-            .unwrap_or(&low)
-            .trim_start_matches('*')
-            .trim_start_matches('&')
-            .trim();
-        let tail = leaf.rsplit(['.', ':', '/']).next().unwrap_or(leaf);
-        if token_list_contains(REQUEST_PARAM_TYPES, leaf)
+        let (leaf, has_generics) = normalize_param_type(t);
+        let tail = leaf.rsplit(['.', ':', '/']).next().unwrap_or(&leaf);
+        if token_list_contains(REQUEST_PARAM_TYPES, &leaf)
             || token_list_contains(REQUEST_PARAM_TYPES, tail)
         {
             return true;
@@ -179,17 +197,9 @@ pub fn is_request_channel_param(
 /// `ResponseWriter`, `HttpResponseBase`, `PrintWriter`, `ServletOutputStream`, etc.).
 pub fn is_response_param(lang: &str, param_name: &str, ty: Option<&str>) -> bool {
     if let Some(t) = ty {
-        let low = t.trim().to_ascii_lowercase();
-        let leaf = low
-            .split('<')
-            .next()
-            .unwrap_or(&low)
-            .trim_start_matches('*')
-            .trim_start_matches('&')
-            .trim_start_matches("mut ")
-            .trim();
-        let tail = leaf.rsplit(['.', ':', '/']).next().unwrap_or(leaf);
-        return token_list_contains(RESPONSE_PARAM_TYPES, leaf)
+        let (leaf, _) = normalize_param_type(t);
+        let tail = leaf.rsplit(['.', ':', '/']).next().unwrap_or(&leaf);
+        return token_list_contains(RESPONSE_PARAM_TYPES, &leaf)
             || token_list_contains(RESPONSE_PARAM_TYPES, tail);
     }
     if matches!(
@@ -218,17 +228,9 @@ pub fn is_infra_param(param_name: &str, param_ty: Option<&str>) -> bool {
         return true;
     }
     if let Some(t) = param_ty {
-        let low = t.trim().to_ascii_lowercase();
-        let leaf = low
-            .split('<')
-            .next()
-            .unwrap_or(&low)
-            .trim_start_matches('*')
-            .trim_start_matches('&')
-            .trim_start_matches("mut ")
-            .trim();
-        let tail = leaf.rsplit(['.', ':', '/']).next().unwrap_or(leaf);
-        if token_list_contains(INFRA_PARAM_TYPES, leaf)
+        let (leaf, _) = normalize_param_type(t);
+        let tail = leaf.rsplit(['.', ':', '/']).next().unwrap_or(&leaf);
+        if token_list_contains(INFRA_PARAM_TYPES, &leaf)
             || token_list_contains(INFRA_PARAM_TYPES, tail)
         {
             return true;
@@ -491,7 +493,7 @@ pub fn lookup_os_exec_sink(
         {
             return Some(os_sink(3, HAZ_XSS, None, false, false));
         }
-        if token_list_contains("sendredirect redirect", &leaf) {
+        if token_list_contains("sendredirect redirect set_redirect", &leaf) {
             return Some(os_sink(11, HAZ_REDIRECT, Some(0), false, false));
         }
         if (matches!(lang, "php" | "php_only") && leaf == "header")
@@ -541,7 +543,7 @@ pub fn is_pure_predicate_or_numeric(leaf_low: &str) -> bool {
 const STRING_VIEW_PASSTHROUGH_METHODS: &str = "trim strip lstrip rstrip trimstart trimend \
     trim_start trim_end lower upper tolowercase touppercase to_lowercase to_uppercase \
     as_str as_ptr as_bytes c_str to_string tostring to_owned clone into string getvalue \
-    unwrap expect unwrap_or unwrap_or_default unwrap_or_else ok as_ref deref borrow str";
+    unwrap expect unwrap_or unwrap_or_default unwrap_or_else ok as_ref deref borrow str []byte";
 
 pub fn is_string_view_passthrough(leaf_low: &str) -> bool {
     token_list_contains(STRING_VIEW_PASSTHROUGH_METHODS, leaf_low)
@@ -722,5 +724,73 @@ mod tests {
             assert_eq!(s.hazard_mask, HAZ_CODEI);
             assert_eq!(s.primary_arg, Some(0));
         }
+    }
+
+    #[test]
+    fn python_wsgi_cpp_httplib_and_fs_open_include_boundaries() {
+        assert!(is_entrypoint_fn(
+            "python",
+            "index",
+            &[],
+            &[("request".into(), None, vec![])]
+        ));
+        assert!(is_entrypoint_fn(
+            "python",
+            "detail",
+            &[],
+            &[("req".into(), Some("WSGIRequest".into()), vec![])]
+        ));
+        assert!(!is_entrypoint_fn(
+            "python",
+            "helper",
+            &[],
+            &[("request".into(), Some("int".into()), vec![])]
+        ));
+        assert!(is_request_channel_param("python", "request", None, &[]));
+        assert!(is_request_channel_param(
+            "python",
+            "req",
+            Some("HttpRequest"),
+            &[]
+        ));
+        assert!(is_request_channel_param(
+            "python",
+            "r",
+            Some("WSGIRequest"),
+            &[]
+        ));
+
+        assert!(is_entrypoint_fn(
+            "cpp",
+            "handle",
+            &[],
+            &[
+                ("req".into(), Some("const httplib::Request&".into()), vec![]),
+                ("res".into(), Some("httplib::Response&".into()), vec![]),
+            ]
+        ));
+        assert!(is_request_channel_param(
+            "cpp",
+            "req",
+            Some("const httplib::Request&"),
+            &[]
+        ));
+        assert!(is_request_channel_param(
+            "cpp",
+            "req",
+            Some("const httplib::Request"),
+            &[]
+        ));
+        assert!(is_response_param("cpp", "out", Some("httplib::Response&")));
+        assert!(is_infra_param("out", Some("httplib::Response&")));
+        assert!(!is_request_param("cpp", Some("const std::string&"), &[]));
+
+        let py_open = lookup_os_exec_sink("python", "codecs.open", "open", false).unwrap();
+        assert_eq!(py_open.rule_id, 4);
+        assert_eq!(py_open.hazard_mask, HAZ_PATH);
+        let php_inc = lookup_os_exec_sink("php", "include", "include", false).unwrap();
+        assert_eq!(php_inc.rule_id, 4);
+        let php_req = lookup_os_exec_sink("php", "require_once", "require_once", false).unwrap();
+        assert_eq!(php_req.rule_id, 4);
     }
 }

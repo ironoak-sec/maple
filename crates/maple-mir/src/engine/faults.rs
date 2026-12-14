@@ -1033,8 +1033,8 @@ fn eval_const_int_cmp(op: BinOp, lhs: i128, rhs: i128) -> bool {
 mod iso_c_semantics_tests {
     use super::super::obligations::RULE_WRONG_RETURN_CHECK;
     use super::super::{
-        RULE_BUFFER_OVERFLOW, RULE_INT_OVERFLOW, RULE_OOB_READ, analyze_workspace_mir,
-        lower_file_to_mir,
+        RULE_BUFFER_OVERFLOW, RULE_INT_OVERFLOW, RULE_NULL_DEREF, RULE_OOB_READ,
+        analyze_workspace_mir, lower_file_to_mir,
     };
 
     fn rules(lang: &'static str, src: &str) -> Vec<u32> {
@@ -1106,5 +1106,34 @@ void f(void) {
         assert!(rules("c", bad_wide_bytes).contains(&RULE_BUFFER_OVERFLOW));
         assert!(!rules("c", safe_wide).contains(&RULE_BUFFER_OVERFLOW));
         assert!(rules("c", bad_narrow_wcslen).contains(&RULE_OOB_READ));
+    }
+
+    #[test]
+    fn bare_pointer_truthiness_and_scanf_eof_sentinel() {
+        let safe_strchr =
+            r#"void f(char *buf) { char *r = strchr(buf, '\n'); if (r) { *r = '\0'; } }"#;
+        let safe_strchr_dyn =
+            r#"void f(char *buf, int ch) { char *r = strchr(buf, ch); if (r) { *r = '\0'; } }"#;
+        let bad_strchr = r#"void f(char *buf) { char *r = strchr(buf, '\n'); *r = '\0'; }"#;
+        let bad_calloc = r#"void f(void) { char *p = (char *)calloc(10, 1); strcpy(p, "hi"); }"#;
+        let safe_calloc = r#"void f(void) { char *p = (char *)calloc(10, 1); if (p) { strcpy(p, "hi"); free(p); } }"#;
+        assert!(!rules("c", safe_strchr).contains(&RULE_NULL_DEREF));
+        assert!(!rules("c", safe_strchr_dyn).contains(&RULE_NULL_DEREF));
+        assert!(rules("c", bad_strchr).contains(&RULE_NULL_DEREF));
+        assert!(rules("c", bad_calloc).contains(&RULE_NULL_DEREF));
+        assert!(!rules("c", safe_calloc).contains(&RULE_NULL_DEREF));
+
+        let bad_fscanf =
+            r#"void f(void) { char d[100]; if (fscanf(stdin, "%99s", d) == 0) { return; } }"#;
+        let safe_fscanf_eof =
+            r#"void f(void) { char d[100]; if (fscanf(stdin, "%99s", d) == EOF) { return; } }"#;
+        let safe_fscanf_lt0 =
+            r#"void f(void) { char d[100]; if (fscanf(stdin, "%99s", d) < 0) { return; } }"#;
+        let safe_fscanf_ne1 =
+            r#"void f(void) { char d[100]; if (fscanf(stdin, "%99s", d) != 1) { return; } }"#;
+        assert!(rules("c", bad_fscanf).contains(&RULE_WRONG_RETURN_CHECK));
+        assert!(!rules("c", safe_fscanf_eof).contains(&RULE_WRONG_RETURN_CHECK));
+        assert!(!rules("c", safe_fscanf_lt0).contains(&RULE_WRONG_RETURN_CHECK));
+        assert!(!rules("c", safe_fscanf_ne1).contains(&RULE_WRONG_RETURN_CHECK));
     }
 }

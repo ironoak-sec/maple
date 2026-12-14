@@ -68,15 +68,9 @@ impl<'a> FnAnalyzer<'a> {
 
         // 1. C/C++ heap/stack allocators (`malloc`, `calloc`, `realloc`, `alloca`, `strdup`, `strndup`, `wcsdup`).
         if matches!(lang, "c" | "cpp")
-            && matches!(
-                leaf.as_str(),
-                "malloc"
-                    | "calloc"
-                    | "realloc"
-                    | "alloca"
-                    | "_alloca"
-                    | "__builtin_alloca"
-                    | "_malloca"
+            && has_tok(
+                "malloc calloc realloc alloca _alloca __builtin_alloca _malloca",
+                &leaf,
             )
         {
             if leaf == "realloc"
@@ -354,28 +348,43 @@ impl<'a> FnAnalyzer<'a> {
             let is_wide_len = leaf == "wcslen";
             let is_narrow_len = matches!(leaf.as_str(), "strlen" | "strnlen");
             let mut narrow_on_wide = false;
+            let mut wide_on_narrow_buf = false;
             if let Some(arg0) = arg_vals.first() {
                 self.check_ptr_underflow(arg0, &leaf, false, span, state);
                 let orig_eb = self.orig_pointee_width(args.first(), state);
-                let reg_eb = arg0
+                let arg_ts = arg0.typestate | self.orig_local_typestate(args.first(), state);
+                let reg_info = arg0
                     .ptr
                     .as_ref()
                     .and_then(|p| state.mir.regions.get(p.region.index()))
-                    .map(|r| r.elem_bytes);
+                    .map(|r| (r.elem_bytes, r.alloc_kind));
                 if matches!(lang, "c" | "cpp") {
-                    if is_narrow_len && (orig_eb == Some(4) || reg_eb.is_some_and(|e| e >= 2)) {
-                        narrow_on_wide = true;
-                    } else if is_wide_len && orig_eb == Some(1) && state.mir.is_fault_feasible(&[])
+                    if is_narrow_len
+                        && ((arg_ts & TS_CHAR_WIDE) != 0
+                            || orig_eb == Some(4)
+                            || reg_info.is_some_and(|(e, _)| e >= 2))
                     {
-                        self.emit_mem_fault(
-                            MemFault::OobRead {
-                                span,
-                                desc: "`wcslen` reads wide elements from narrow `char` buffer"
-                                    .to_string(),
-                            },
-                            span,
-                            state,
-                        );
+                        narrow_on_wide = true;
+                    } else if is_wide_len && (arg_ts & TS_CHAR_WIDE) == 0 {
+                        let known_narrow = orig_eb == Some(1)
+                            || reg_info.is_some_and(|(e, k)| e == 1 && k == AllocKind::Stack)
+                            || (arg_ts & TS_CHAR_NARROW) != 0;
+                        let narrow_lit = arg0.ptr.is_none() && arg0.str_dom.exact_lit.is_some();
+                        if known_narrow || narrow_lit {
+                            wide_on_narrow_buf = known_narrow;
+                            if state.mir.is_fault_feasible(&[]) {
+                                self.emit_mem_fault(
+                                    MemFault::OobRead {
+                                        span,
+                                        desc:
+                                            "`wcslen` reads wide elements from narrow `char` buffer"
+                                                .to_string(),
+                                    },
+                                    span,
+                                    state,
+                                );
+                            }
+                        }
                     }
                     if is_wide_len || is_narrow_len {
                         let bit = if is_wide_len {
@@ -404,9 +413,17 @@ impl<'a> FnAnalyzer<'a> {
             let sym_name = dest
                 .map(|d| format!("local_{}", d.0))
                 .unwrap_or_else(|| format!("__len_{}", span.0));
-            let (len_iv, cap_opt) = if narrow_on_wide {
+            let (len_iv, cap_opt) = if narrow_on_wide || wide_on_narrow_buf {
+                let hi = if narrow_on_wide {
+                    1
+                } else {
+                    arg_vals
+                        .first()
+                        .and_then(|a| a.str_dom.exact_lit.as_ref())
+                        .map_or(1, |s| (s.len() / 4) as i128)
+                };
                 (
-                    NumInterval::range(0, 1, u64_type(), false).with_sym(sym_name.clone()),
+                    NumInterval::range(0, hi, u64_type(), false).with_sym(sym_name.clone()),
                     None,
                 )
             } else if let Some(arg0) = arg_vals.first() {
@@ -653,17 +670,9 @@ impl<'a> FnAnalyzer<'a> {
 
         // 5. `gets` (always unbounded BOF) and `fgets`/`fgetws`/`scanf`/`fscanf`/`sscanf`/`wscanf`/`fwscanf`/`swscanf`.
         if matches!(lang, "c" | "cpp")
-            && matches!(
-                leaf.as_str(),
-                "gets"
-                    | "fgets"
-                    | "fgetws"
-                    | "scanf"
-                    | "fscanf"
-                    | "sscanf"
-                    | "wscanf"
-                    | "fwscanf"
-                    | "swscanf"
+            && has_tok(
+                "gets fgets fgetws scanf fscanf sscanf wscanf fwscanf swscanf",
+                &leaf,
             )
         {
             if leaf == "gets" && state.mir.is_fault_feasible(&[]) {
@@ -777,26 +786,9 @@ impl<'a> FnAnalyzer<'a> {
         //    `strcpy`, `strncpy`, `strcat`, `strncat`, `wcscpy`, `wcsncpy`, `wcscat`, `wcsncat`,
         //    `sprintf`, `snprintf`, `swprintf`, `snwprintf`, `memset`, `wmemset`).
         if matches!(lang, "c" | "cpp")
-            && matches!(
-                leaf.as_str(),
-                "memcpy"
-                    | "memmove"
-                    | "wmemcpy"
-                    | "wmemmove"
-                    | "strcpy"
-                    | "strncpy"
-                    | "strcat"
-                    | "strncat"
-                    | "wcscpy"
-                    | "wcsncpy"
-                    | "wcscat"
-                    | "wcsncat"
-                    | "sprintf"
-                    | "snprintf"
-                    | "swprintf"
-                    | "snwprintf"
-                    | "memset"
-                    | "wmemset"
+            && has_tok(
+                "memcpy memmove wmemcpy wmemmove strcpy strncpy strcat strncat wcscpy wcsncpy wcscat wcsncat sprintf snprintf swprintf snwprintf memset wmemset",
+                &leaf,
             )
         {
             self.exec_c_buffer_op(&leaf, dest, args, arg_vals, state, span);
@@ -1051,12 +1043,21 @@ impl<'a> FnAnalyzer<'a> {
         let is_concat = matches!(leaf, "strcat" | "strncat" | "wcscat" | "wcsncat");
 
         // Wide/narrow string character-width consistency check (ISO C99 char vs wchar_t).
+        let mut emitted_bof = false;
         if is_wide_op || is_narrow_str {
             let src_ts = src_v.typestate | self.orig_local_typestate(args.get(1), state);
-            let src_eb = self.orig_pointee_width(args.get(1), state);
+            let src_eb = self.orig_pointee_width(args.get(1), state).or_else(|| {
+                src_v
+                    .ptr
+                    .as_ref()
+                    .and_then(|p| state.mir.regions.get(p.region.index()))
+                    .filter(|r| r.alloc_kind == AllocKind::Stack)
+                    .map(|r| r.elem_bytes)
+            });
             let mismatch = (is_wide_op && (src_ts & TS_CHAR_NARROW != 0 || src_eb == Some(1)))
                 || (is_narrow_str && (src_ts & TS_CHAR_WIDE != 0 || src_eb == Some(4)));
             if mismatch && state.mir.is_fault_feasible(&[]) {
+                emitted_bof = true;
                 self.emit_mem_fault(
                     MemFault::BufferOverflow {
                         span,
@@ -1130,7 +1131,10 @@ impl<'a> FnAnalyzer<'a> {
                             && cnt_v.num.is_known
                             && cnt_v.num.hi.saturating_mul(4) > cap_b.hi
                     });
-                if (over_elem || over_wide_bytes) && state.mir.is_fault_feasible(&[]) {
+                if !emitted_bof
+                    && (over_elem || over_wide_bytes)
+                    && state.mir.is_fault_feasible(&[])
+                {
                     self.emit_mem_fault(
                         MemFault::BufferOverflow {
                             span,
@@ -1194,7 +1198,7 @@ impl<'a> FnAnalyzer<'a> {
                                 > cap_b.hi
                         })
                 });
-                if (over_elem || over_bytes) && state.mir.is_fault_feasible(&[]) {
+                if !emitted_bof && (over_elem || over_bytes) && state.mir.is_fault_feasible(&[]) {
                     self.emit_mem_fault(
                         MemFault::BufferOverflow {
                             span,
@@ -1431,41 +1435,34 @@ fn is_unpopulated_clean(dom: &StrDomain) -> bool {
         && dom.pieces.is_empty()
 }
 
+#[inline]
+fn has_tok(list: &str, tok: &str) -> bool {
+    list.split(' ').any(|t| t == tok)
+}
+
 /// Parses the target numeric [`MirType`] from a C `scanf`/`fscanf`/`sscanf` format string.
 fn parse_scanf_numeric_type(fmt: &str) -> Option<MirType> {
+    let has = |s: &str| s.split(' ').any(|p| fmt.contains(p));
     let int_ty = |bits, signed| Some(MirType::Int { bits, signed });
-    if fmt.contains("%lf") || fmt.contains("%lg") || fmt.contains("%le") {
+    if has("%lf %lg %le") {
         Some(MirType::Float { bits: 64 })
-    } else if fmt.contains("%f") || fmt.contains("%g") || fmt.contains("%e") {
+    } else if has("%f %g %e") {
         Some(MirType::Float { bits: 32 })
-    } else if fmt.contains("%hhd")
-        || fmt.contains("%hhi")
-        || fmt.contains("%hc")
-        || fmt.contains("%c")
-    {
+    } else if has("%hhd %hhi %hc %c") {
         int_ty(8, true)
     } else if fmt.contains("%hhu") {
         int_ty(8, false)
-    } else if fmt.contains("%hd") || fmt.contains("%hi") {
+    } else if has("%hd %hi") {
         int_ty(16, true)
     } else if fmt.contains("%hu") {
         int_ty(16, false)
-    } else if fmt.contains("%lld")
-        || fmt.contains("%lli")
-        || fmt.contains("%ld")
-        || fmt.contains("%li")
-    {
+    } else if has("%lld %lli %ld %li") {
         int_ty(64, true)
-    } else if fmt.contains("%llu") || fmt.contains("%lu") || fmt.contains("%zu") {
+    } else if has("%llu %lu %zu") {
         int_ty(64, false)
     } else if fmt.contains("%u") {
         int_ty(32, false)
-    } else if fmt.contains("%d")
-        || fmt.contains("%i")
-        || fmt.contains("%x")
-        || fmt.contains("%X")
-        || fmt.contains("%lc")
-    {
+    } else if has("%d %i %x %X %lc") {
         int_ty(32, true)
     } else {
         None

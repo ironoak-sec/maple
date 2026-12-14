@@ -396,11 +396,19 @@ fn diff_sql(benign: &str, attack: &str) -> Option<String> {
 // 2. WHATWG HTML5 + Embedded JS + Embedded W3C CSS3 Structural Oracle
 // =============================================================================
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum HtmlAttrKind {
+    Normal,
+    EventHandler,
+    Style,
+    Url,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum HtmlEvent {
     OpenTag(String),
     CloseTag(String),
-    AttrName(String),
+    Attr(HtmlAttrKind),
     UrlDangerousScheme,
     ScriptStructure(Vec<JsTok>),
     StyleStructure(Vec<CssTok>),
@@ -472,24 +480,14 @@ fn tokenize_js(s: &str) -> Vec<JsTok> {
                 }
                 i = (i + 2).min(b.len());
             }
-            b'(' => {
-                out.push(JsTok::LParen);
-                i += 1;
-            }
-            b')' => {
-                out.push(JsTok::RParen);
-                i += 1;
-            }
-            b'{' => {
-                out.push(JsTok::LBrace);
-                i += 1;
-            }
-            b'}' => {
-                out.push(JsTok::RBrace);
-                i += 1;
-            }
-            b';' => {
-                out.push(JsTok::Semi);
+            b'(' | b')' | b'{' | b'}' | b';' => {
+                out.push(match b[i] {
+                    b'(' => JsTok::LParen,
+                    b')' => JsTok::RParen,
+                    b'{' => JsTok::LBrace,
+                    b'}' => JsTok::RBrace,
+                    _ => JsTok::Semi,
+                });
                 i += 1;
             }
             c if c.is_ascii_digit() => {
@@ -543,28 +541,15 @@ fn tokenize_css(s: &str) -> Vec<CssTok> {
                 }
                 out.push(CssTok::Str);
             }
-            b':' => {
-                out.push(CssTok::Colon);
-                i += 1;
-            }
-            b';' => {
-                out.push(CssTok::Semi);
-                i += 1;
-            }
-            b'{' => {
-                out.push(CssTok::LBrace);
-                i += 1;
-            }
-            b'}' => {
-                out.push(CssTok::RBrace);
-                i += 1;
-            }
-            b'(' => {
-                out.push(CssTok::LParen);
-                i += 1;
-            }
-            b')' => {
-                out.push(CssTok::RParen);
+            b':' | b';' | b'{' | b'}' | b'(' | b')' => {
+                out.push(match b[i] {
+                    b':' => CssTok::Colon,
+                    b';' => CssTok::Semi,
+                    b'{' => CssTok::LBrace,
+                    b'}' => CssTok::RBrace,
+                    b'(' => CssTok::LParen,
+                    _ => CssTok::RParen,
+                });
                 i += 1;
             }
             c if c.is_ascii_alphabetic() || c == b'_' || c == b'-' || c == b'#' => {
@@ -697,7 +682,21 @@ fn parse_html_events(s: &str) -> Vec<HtmlEvent> {
                     continue;
                 }
                 let attr_name = s[astart..i].to_ascii_lowercase();
-                events.push(HtmlEvent::AttrName(attr_name.clone()));
+                let is_event = attr_name.starts_with("on") && attr_name.len() > 2;
+                let is_url = matches!(
+                    attr_name.as_str(),
+                    "href" | "src" | "action" | "formaction" | "xlink:href" | "data"
+                );
+                let attr_kind = if is_event {
+                    HtmlAttrKind::EventHandler
+                } else if attr_name == "style" {
+                    HtmlAttrKind::Style
+                } else if is_url {
+                    HtmlAttrKind::Url
+                } else {
+                    HtmlAttrKind::Normal
+                };
+                events.push(HtmlEvent::Attr(attr_kind));
 
                 while i < b.len() && b[i].is_ascii_whitespace() {
                     i += 1;
@@ -729,15 +728,11 @@ fn parse_html_events(s: &str) -> Vec<HtmlEvent> {
                 }
 
                 // Semantic sub-grammar inspection on attribute values
-                if attr_name.starts_with("on") && attr_name.len() > 2 {
+                if is_event {
                     events.push(HtmlEvent::EventHandlerStructure(tokenize_js(&attr_val)));
                 } else if attr_name == "style" {
                     events.push(HtmlEvent::StyleStructure(tokenize_css(&attr_val)));
-                } else if matches!(
-                    attr_name.as_str(),
-                    "href" | "src" | "action" | "formaction" | "xlink:href" | "data"
-                ) && is_dangerous_url_scheme(&attr_val)
-                {
+                } else if is_url && is_dangerous_url_scheme(&attr_val) {
                     events.push(HtmlEvent::UrlDangerousScheme);
                 }
             }
@@ -900,74 +895,38 @@ enum LdapTok {
 }
 
 fn tokenize_ldap(s: &str) -> Vec<LdapTok> {
-    let b = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    let mut in_val = false;
+    let (b, mut out, mut i, mut in_val) = (s.as_bytes(), Vec::new(), 0, false);
     while i < b.len() {
-        match b[i] {
-            b'(' => {
-                in_val = false;
-                out.push(LdapTok::LParen);
-                i += 1;
-            }
-            b')' => {
-                in_val = false;
-                out.push(LdapTok::RParen);
-                i += 1;
-            }
-            b'&' if !in_val => {
-                out.push(LdapTok::And);
-                i += 1;
-            }
-            b'|' if !in_val => {
-                out.push(LdapTok::Or);
-                i += 1;
-            }
-            b'!' if !in_val => {
-                out.push(LdapTok::Not);
-                i += 1;
-            }
-            b'=' => {
-                in_val = false;
-                out.push(LdapTok::Eq);
-                i += 1;
-            }
-            b'*' => {
-                in_val = false;
-                out.push(LdapTok::Star);
-                i += 1;
-            }
-            b',' => {
-                in_val = false;
-                out.push(LdapTok::Comma);
-                i += 1;
-            }
-            // RFC 4515 hex escape `\XX` or RFC 4514 escaped metacharacter stays inside Value!
-            b'\\' => {
-                if !in_val {
-                    out.push(LdapTok::Value);
-                    in_val = true;
-                }
-                if i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() {
-                    i += 3;
-                } else {
-                    i = (i + 2).min(b.len());
-                }
-            }
-            0 => {
-                // Unescaped NUL byte terminates/splits LDAP filter
-                in_val = false;
-                out.push(LdapTok::RParen);
-                i += 1;
-            }
-            _ => {
-                if !in_val {
-                    out.push(LdapTok::Value);
-                    in_val = true;
-                }
-                i += 1;
-            }
+        let ch = b[i];
+        let delim = match ch {
+            b'(' => Some(LdapTok::LParen),
+            b')' | 0 => Some(LdapTok::RParen),
+            b'&' if !in_val => Some(LdapTok::And),
+            b'|' if !in_val => Some(LdapTok::Or),
+            b'!' if !in_val => Some(LdapTok::Not),
+            b'=' => Some(LdapTok::Eq),
+            b'*' => Some(LdapTok::Star),
+            b',' => Some(LdapTok::Comma),
+            _ => None,
+        };
+        if let Some(tok) = delim {
+            in_val = false;
+            out.push(tok);
+            i += 1;
+            continue;
+        }
+        if !in_val {
+            out.push(LdapTok::Value);
+            in_val = true;
+        }
+        if ch == b'\\' {
+            i = if i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() {
+                i + 3
+            } else {
+                (i + 2).min(b.len())
+            };
+        } else {
+            i += 1;
         }
     }
     out
@@ -1486,5 +1445,41 @@ mod tests {
             " && echo done"
         ));
         assert!(verify_bash_command_template("sh -c ", ""));
+    }
+
+    fn probes_diverge(
+        g: SinkGrammar,
+        pfx: &str,
+        sfx: &str,
+        cs: maple_abi::MapleCharSet128,
+    ) -> bool {
+        let benign = format!("{pfx}mapleval1{sfx}");
+        g.adversarial_probes().iter().any(|&(_, raw)| {
+            let f: String = raw
+                .bytes()
+                .filter(|&b| cs.contains_byte(b))
+                .map(char::from)
+                .collect();
+            !f.is_empty() && check_noninterference(g, &benign, &format!("{pfx}{f}{sfx}")).is_some()
+        })
+    }
+
+    #[test]
+    fn html_attr_kind_and_rfc4515_ldap_precision() {
+        use maple_abi::MapleCharSet128 as Cs;
+        let (esc, email) = (
+            Cs::after_html_escape(),
+            Cs::alnum().union(Cs::from_bytes(b"!#$%&'*+-=?^_`{|}~@.[]")),
+        );
+        let ld = |p, s, cs| probes_diverge(SinkGrammar::Ldap, p, s, cs);
+        let ht = |p, s, cs| probes_diverge(SinkGrammar::Html, p, s, cs);
+        // RFC 4515 has no single-quote escaping: `(`, `)`, `*` still inject even in `name='...'`.
+        assert!(ld("(&(cn='", "'))", esc) && ld("name='", "'", esc) && ld("name='", "'", email));
+        assert!(!ld("(&(cn=", "))", Cs::alnum()));
+        assert!(check_noninterference(SinkGrammar::Ldap, "name='a'", "name='a\0b'").is_some());
+        let ev = "<div onmouseover=\"x=\"";
+        assert!(!ht(ev, "\"\\>", email) && ht(ev, "\"\\>", Cs::ALL) && ht(ev, "\"\\>", esc));
+        assert!(ht("<div onmouseover=\"x='", "'\">", email));
+        assert!(ht("<input value=\"", "\">", Cs::alnum().with_byte(b'"')));
     }
 }

@@ -25,14 +25,12 @@ pub(super) fn php_filter_var_charset(flag: &str, no_q: bool) -> Option<FvSpec> {
     let html = Cs::after_html_escape();
     let ctrl = Cs::from_range(0, 32).with_byte(127);
     let sq = Cs::ALL.difference(Cs::from_bytes(if no_q { b"<>" } else { b"<>\"'" }));
+    let sql = Cs::after_sql_escape();
     let re_em = Some(r"\A[a-zA-Z0-9!#$%&'*+/=?^_`{|}~@.-]+\z");
+    let (ri, rf) = (re(r"\A[+-]?[0-9]+\z"), re(r"\A[+-]?[0-9.eE,]+\z"));
     Some(match suf {
-        "SANITIZE_NUMBER_INT" | "VALIDATE_INT" => {
-            (u(d, b"+-"), true, false, re(r"\A[+-]?[0-9]+\z"))
-        }
-        "SANITIZE_NUMBER_FLOAT" | "VALIDATE_FLOAT" => {
-            (u(d, b"+-.eE,"), true, false, re(r"\A[+-]?[0-9.eE,]+\z"))
-        }
+        "SANITIZE_NUMBER_INT" | "VALIDATE_INT" => (u(d, b"+-"), true, false, ri),
+        "SANITIZE_NUMBER_FLOAT" | "VALIDATE_FLOAT" => (u(d, b"+-.eE,"), true, false, rf),
         "VALIDATE_BOOLEAN" | "VALIDATE_BOOL" => (a, true, false, Some(r"\A[a-zA-Z0-9]+\z")),
         "VALIDATE_IP" => (u(h, b".:"), false, false, Some(r"\A[0-9a-fA-F.:]+\z")),
         "VALIDATE_MAC" => (u(h, b":-."), false, false, Some(r"\A[0-9a-fA-F:.-]+\z")),
@@ -43,9 +41,7 @@ pub(super) fn php_filter_var_charset(flag: &str, no_q: bool) -> Option<FvSpec> {
         "SANITIZE_SPECIAL_CHARS" => (html.difference(Cs::from_range(0, 31)), false, false, None),
         "SANITIZE_ENCODED" => (Cs::urlencoded_alphabet(), false, false, None),
         "SANITIZE_URL" | "VALIDATE_URL" => (Cs::ALL.difference(ctrl), false, false, None),
-        "SANITIZE_ADD_SLASHES" | "SANITIZE_MAGIC_QUOTES" => {
-            (Cs::after_sql_escape(), false, true, None)
-        }
+        "SANITIZE_ADD_SLASHES" | "SANITIZE_MAGIC_QUOTES" => (sql, false, true, None),
         "SANITIZE_STRING" | "SANITIZE_STRIPPED" => (sq, false, false, None),
         _ => return None,
     })
@@ -91,11 +87,9 @@ impl<'a> FnAnalyzer<'a> {
         // 1. PHP `array_keys` / `array_values` (deterministic sorted key-value parity).
         if php && matches!(leaf, "array_keys" | "array_values") {
             let keys = leaf == "array_keys";
-            let src = av
-                .first()
-                .and_then(|v| v.ptr.as_ref())
-                .and_then(|p| state.mir.regions.get(p.region.index()).cloned());
-            let Some(src) = src else { return false };
+            let Some(src) = av.first().and_then(|v| reg_of(v, state)).cloned() else {
+                return false;
+            };
             let mut items = Vec::new();
             if !src.fields.is_empty() {
                 let mut ks: Vec<_> = src.fields.keys().filter(|k| !k.starts_with("__")).collect();
@@ -149,20 +143,21 @@ impl<'a> FnAnalyzer<'a> {
                     }
                 }
             }
-            self.put_str(call, dom, av[2].num.external, None, state);
+            self.put_str(call, (dom, None), av[2].num.external, state);
             return true;
         }
 
         // 3. PHP `filter_var($val, $flag)` RFC character-class transformer.
         if php && leaf == "filter_var" && !av.is_empty() {
             let mut dom = state.mir.resolve_str_domain(&av[0]);
-            let a1 = call.args.get(1).and_then(|o| self.operand_expr_path(o));
-            let flag = a1.or_else(|| state.mir.resolve_str_domain(av.get(1)?).exact_lit);
-            let a2 = call.args.get(2).and_then(|o| self.operand_expr_path(o));
-            let no_q = a2.is_some_and(|p| p.to_ascii_uppercase().contains("NO_ENCODE_QUOTES"));
+            let arg_p = |i: usize| call.args.get(i).and_then(|o| self.operand_expr_path(o));
+            let flag = arg_p(1).or_else(|| state.mir.resolve_str_domain(av.get(1)?).exact_lit);
+            let no_q =
+                arg_p(2).is_some_and(|p| p.to_ascii_uppercase().contains("NO_ENCODE_QUOTES"));
             let mut pred = None;
-            if let Some(f) = flag.as_deref()
-                && let Some((cs, all, bsq, pat)) = php_filter_var_charset(f, no_q)
+            if let Some((cs, all, bsq, pat)) = flag
+                .as_deref()
+                .and_then(|f| php_filter_var_charset(f, no_q))
             {
                 dom.intersect_charset(cs);
                 dom.backslash_escaped_quotes |= bsq;
@@ -170,31 +165,70 @@ impl<'a> FnAnalyzer<'a> {
                     clear_hazards(&mut dom, ALL_INJECTION_HAZ);
                 }
                 if let (Some(pat), Some(Operand::Copy(p))) = (pat, call.args.first()) {
-                    let pattern = pat.into();
                     pred = Some(PredOrigin::RegexMatch {
                         place: p.clone(),
-                        pattern,
+                        pattern: pat.into(),
                         negated: false,
                     });
                 }
             }
-            self.put_str(call, dom, av[0].num.external, pred, state);
+            self.put_str(call, (dom, pred), av[0].num.external, state);
             return true;
         }
 
-        // 4. Universal string-to-array split (`split`, `Split`, `explode`, `preg_split`, `strings.Split`).
+        // 4. Universal string-join (`sep.join`, `arr.join`, `String.join`, `strings.Join`, `implode`).
+        let is_gs = full.starts_with("strings.") || full.contains(".strings.");
+        let is_path = full.contains("path") || full.contains("file.") || lang == "rust";
+        if matches!(leaf, "join" | "implode") && !is_path {
+            let rv;
+            let (sep_opt, def, items): (Option<&MirVal>, &str, &[MirVal]) = match lang {
+                _ if php && !av.is_empty() => match av.len() {
+                    1 => (None, "", &av[..1]),
+                    _ if av[0].ptr.is_some() && av[1].ptr.is_none() => (Some(&av[1]), "", &av[..1]),
+                    _ => (Some(&av[0]), "", &av[1..2]),
+                },
+                _ if leaf == "join" && is_gs && av.len() >= 2 => (Some(&av[1]), "", &av[..1]),
+                "java" | "kotlin" | "csharp" if leaf == "join" && av.len() >= 2 => {
+                    (Some(&av[0]), "", &av[1..])
+                }
+                "python" | "javascript" | "typescript" | "ruby"
+                    if leaf == "join"
+                        && let Callee::Method { receiver, .. } = call.callee =>
+                {
+                    rv = self.eval_operand(receiver, state, call.span).0;
+                    match lang {
+                        "python" if av.len() == 1 => (Some(&rv), "", &av[..1]),
+                        "python" => return false,
+                        "ruby" => (av.first(), "", std::slice::from_ref(&rv)),
+                        _ => (av.first(), ",", std::slice::from_ref(&rv)),
+                    }
+                }
+                _ => return false,
+            };
+            let sep = sep_opt
+                .map(|s| state.mir.resolve_str_domain(s))
+                .unwrap_or_else(|| StrDomain::constant(def));
+            let dom = eval_join_domain(items, &sep, state);
+            let ext =
+                items.iter().any(|v| v.num.external) || sep_opt.is_some_and(|s| s.num.external);
+            self.put_str(call, (dom, None), ext, state);
+            return true;
+        }
+
+        // 5. Universal string-to-array split (`split`, `Split`, `explode`, `preg_split`, `strings.Split`).
         let rv_owned;
         let is_re = full.starts_with("re.") || full.contains(".re.");
-        let is_gs = full.starts_with("strings.") || full.contains(".strings.");
         let (subj, dv, rx, lim) = match leaf {
             "explode" | "preg_split" if php && av.len() >= 2 => {
                 (&av[1], Some(&av[0]), leaf == "preg_split", av.len() >= 3)
             }
             "split" if is_re && av.len() >= 2 => (&av[1], Some(&av[0]), true, av.len() >= 3),
-            "split" | "splitn" | "splitafter" | "fields" if is_gs && !av.is_empty() => {
-                let d = (leaf == "split").then(|| av.get(1)).flatten();
-                (&av[0], d, false, leaf != "split")
-            }
+            "split" | "splitn" | "splitafter" | "fields" if is_gs && !av.is_empty() => (
+                &av[0],
+                (leaf == "split").then(|| av.get(1)).flatten(),
+                false,
+                leaf != "split",
+            ),
             "split" | "rsplit" | "splitlines" | "split_whitespace" | "lines" => {
                 let Callee::Method { receiver, .. } = call.callee else {
                     return false;
@@ -211,10 +245,9 @@ impl<'a> FnAnalyzer<'a> {
         let mut dom = state.mir.resolve_str_domain(subj);
         (dom.exact_lit, dom.allowlist) = (None, None);
         if matches!(leaf, "splitlines" | "lines" | "split_whitespace" | "fields") {
-            let ws: &[&str] = if matches!(leaf, "split_whitespace" | "fields") {
-                &["\n", "\r", " ", "\t"]
-            } else {
-                &["\n", "\r"]
+            let ws: &[&str] = match leaf {
+                "split_whitespace" | "fields" => &["\n", "\r", " ", "\t"],
+                _ => &["\n", "\r"],
             };
             ws.iter().for_each(|&w| dom.exclude_substring(w.into()));
         }
@@ -229,8 +262,7 @@ impl<'a> FnAnalyzer<'a> {
             }
         }
         let mut elem = MirVal::unknown(MirType::Str);
-        elem.num.external = subj.num.external || dom.source_bits != 0;
-        elem.str_dom = dom;
+        (elem.num.external, elem.str_dom) = (subj.num.external || dom.source_bits != 0, dom);
         self.write_arr(call, Vec::new(), Some(elem), state);
         true
     }
@@ -238,25 +270,24 @@ impl<'a> FnAnalyzer<'a> {
     fn put_str(
         &self,
         c: &CallCtx<'_>,
-        d: StrDomain,
+        dp: (StrDomain, Option<PredOrigin>),
         ex: bool,
-        p: Option<PredOrigin>,
         s: &mut ExecState,
     ) {
-        if let Some(id) = c.dest {
-            let mut out = MirVal::unknown(MirType::Str);
-            out.num.external = ex || d.source_bits != 0;
-            (out.str_dom, out.pred_origin) = (d, p);
-            let _ = s
-                .mir
-                .write_place(&Place::Local(id), out, c.span, self.module);
-        }
+        let Some(id) = c.dest else { return };
+        let mut out = MirVal::unknown(MirType::Str);
+        out.num.external = ex || dp.0.source_bits != 0;
+        (out.str_dom, out.pred_origin) = dp;
+        let _ = s
+            .mir
+            .write_place(&Place::Local(id), out, c.span, self.module);
     }
 
     fn write_arr(&self, c: &CallCtx<'_>, v: Vec<MirVal>, any: Option<MirVal>, s: &mut ExecState) {
         let cap = (!v.is_empty()).then(|| NumInterval::exact(v.len() as i128, u64_type()));
-        let Some(id) = c.dest else { return };
-        let m = &mut s.mir;
+        let (Some(id), m) = (c.dest, &mut s.mir) else {
+            return;
+        };
         let Some(rid) = m.alloc_region(AllocKind::Object, 1, cap, None, None, c.span) else {
             return;
         };
@@ -264,12 +295,72 @@ impl<'a> FnAnalyzer<'a> {
         for (i, it) in v.into_iter().enumerate() {
             reg.write_elem(&NumInterval::exact(i as i128, i64_type()), it);
         }
-        reg.any_elem = any.map(Box::new);
-        (reg.life, reg.init) = (RegionLife::Alive, InitState::Init);
+        (reg.any_elem, reg.life, reg.init) =
+            (any.map(Box::new), RegionLife::Alive, InitState::Init);
         let mut out = MirVal::from_ptr(PtrVal::new(rid), MirType::Aggregate);
         (out.may_be_null, out.definitely_null) = (false, false);
         let _ = m.write_place(&Place::Local(id), out, c.span, self.module);
     }
+}
+
+fn reg_of<'s>(v: &MirVal, s: &'s ExecState) -> Option<&'s crate::state::MemoryRegion> {
+    s.mir.regions.get(v.ptr.as_ref()?.region.index())
+}
+
+fn eval_join_domain(items: &[MirVal], sep: &StrDomain, s: &ExecState) -> StrDomain {
+    let rsd = |v: &MirVal| s.mir.resolve_str_domain(v);
+    let mut seq = (items.len() > 1).then(|| items.iter().map(rsd).collect::<Vec<_>>());
+    let mut dom = rsd(&items[0]);
+    if seq.is_none()
+        && let Some(r) =
+            reg_of(&items[0], s).filter(|r| !r.elems.is_empty() || r.any_elem.is_some())
+    {
+        let mut ks: Vec<i64> = r.elems.keys().copied().collect();
+        ks.sort_unstable();
+        if r.any_elem.is_none() {
+            seq = Some(ks.iter().map(|k| rsd(&r.elems[k])).collect());
+        } else {
+            let mut acc = r.any_elem.as_deref().map(rsd);
+            for d in ks.into_iter().map(|k| rsd(&r.elems[&k])) {
+                acc = Some(acc.map_or(d.clone(), |p| p.join(&d)));
+            }
+            dom = acc.unwrap_or_else(StrDomain::unknown_clean);
+        }
+    }
+    if let Some(elems) = seq {
+        let mut out = Vec::with_capacity(elems.len() * 2);
+        for (i, d) in elems.into_iter().enumerate() {
+            if i > 0 && sep.exact_lit.as_deref() != Some("") {
+                out.push(sep.clone());
+            }
+            out.push(d);
+        }
+        return StrDomain::concat(&out);
+    }
+    (dom.exact_lit, dom.allowlist) = (None, None);
+    if sep.source_bits != 0 {
+        dom = dom.join(sep);
+    }
+    let cs = match sep.exact_lit.as_deref() {
+        Some(t) => Cs::from_bytes(t.as_bytes()),
+        None => sep.charset,
+    };
+    if !cs.is_empty() {
+        dom.charset = dom.charset.union(cs);
+        let ok = |e: &String| !e.bytes().any(|b| cs.contains_byte(b));
+        dom.excluded_substrings.retain(ok);
+        for p in &mut dom.pieces {
+            if let StrPiece::Hole {
+                charset: c,
+                excluded_substrings: ex,
+                ..
+            } = p
+            {
+                (*c, ()) = (c.union(cs), ex.retain(ok));
+            }
+        }
+    }
+    dom
 }
 
 fn clear_hazards(dom: &mut StrDomain, mask: u64) {
@@ -285,7 +376,7 @@ fn extract_const_strings(val: &MirVal, state: &ExecState) -> Option<Vec<String>>
     if let Some(lit) = state.mir.resolve_str_domain(val).exact_lit {
         return Some(vec![lit]);
     }
-    let reg = state.mir.regions.get(val.ptr.as_ref()?.region.index())?;
+    let reg = reg_of(val, state)?;
     let mut keys: Vec<i64> = reg.elems.keys().copied().collect();
     keys.sort_unstable();
     let mut out = Vec::with_capacity(keys.len());
@@ -312,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn transducers_filter_var_split_cap_and_random() {
+    fn transducers_filter_var_split_join_cap_and_random() {
         let ks: Vec<String> = ["\\", "*", "(", ")", "\0"].map(String::from).into();
         let vs: Vec<String> = ["\\5c", "\\2a", "\\28", "\\29", "\\00"]
             .map(String::from)
@@ -322,8 +413,9 @@ mod tests {
         assert!(!compute_transducer_effect(&ks[..3], &vs[..3], false).1);
         let (em, all, _, _) = php_filter_var_charset("FILTER_SANITIZE_EMAIL", false).unwrap();
         assert!(!all && !em.contains_byte(b'<') && em.contains_byte(b'\''));
-        let (_, iall, _, _) = php_filter_var_charset("FILTER_VALIDATE_INT", false).unwrap();
-        assert!(iall && php_filter_var_charset("FILTER_UNSAFE_RAW", false).is_none());
+        let (_, vi, _, _) = php_filter_var_charset("FILTER_VALIDATE_INT", false).unwrap();
+        assert!(vi && php_filter_var_charset("FILTER_UNSAFE_RAW", false).is_none());
+        let has = |l, s, r| scan(l, s).contains(&r);
         let j = "class A{void f(HttpServletRequest req,HttpServletResponse res)throws Exception{String d=req.getParameter(\"n\");String[] ns=d.split(\"-\");for(int i=0;i<ns.length;i++){res.getWriter().println(ns[i]);}}}";
         let jf = scan("java", j);
         assert!(jf.contains(&RULE_XSS) && !jf.contains(&RULE_OOB_READ));
@@ -331,13 +423,22 @@ mod tests {
         let p1 = "<?php $t=$_GET['e'];$s=filter_var($t,FILTER_SANITIZE_EMAIL);if(filter_var($s,FILTER_VALIDATE_EMAIL)){$t=$s;}else{$t='';}system(\"mail '$t'\");?>";
         let p2 = "<?php $t=$_GET['e'];$s=filter_var($t,FILTER_SANITIZE_EMAIL);if(filter_var($s,FILTER_VALIDATE_EMAIL)){$t=$s;}else{$t='';}echo $t;?>";
         let p3 = "<?php $t=$_GET['u'];$m=array('\\\\'=>'\\5c','*'=>'\\2a','('=>'\\28',')'=>'\\29',\"\\x00\"=>'\\00');$s=str_replace(array_keys($m),array_values($m),$t);ldap_search($ds,'dc=x','(uid='.$s.')');?>";
-        assert!(scan("php", p1).contains(&RULE_CMDI) && !scan("php", p2).contains(&RULE_XSS));
-        assert!(!scan("php", p3).contains(&8));
+        assert!(has("php", p1, RULE_CMDI) && !has("php", p2, RULE_XSS) && !has("php", p3, 8));
         let c1 = "class C{void F(){int n=int.Parse(Console.ReadLine());var a=new ArrayList(n);}}";
         let c2 = "class C{void F(){int n=int.Parse(Console.ReadLine());if(n>=0&&n<=100){var a=new ArrayList(n);}}}";
         let c3 = "class R{void F(){byte d=(byte)(new Random().Next(byte.MinValue,byte.MaxValue));byte r=(byte)(d*2);}}";
-        assert!(scan("csharp", c1).contains(&RULE_UNCONTROLLED_ALLOC));
-        assert!(!scan("csharp", c2).contains(&RULE_UNCONTROLLED_ALLOC));
-        assert!(scan("csharp", c3).contains(&RULE_INT_OVERFLOW));
+        assert!(has("csharp", c1, RULE_UNCONTROLLED_ALLOC));
+        assert!(
+            !has("csharp", c2, RULE_UNCONTROLLED_ALLOC) && has("csharp", c3, RULE_INT_OVERFLOW)
+        );
+        let py = "import os\ndef f(request):\n    s=' '.join(str(request.args['x']).split())\n    os.system(s)\n";
+        let js = "function f(req,res){const s=req.query.q.split('-').join(',');res.send(s);}";
+        let jv = "class A{void f(HttpServletRequest req,HttpServletResponse res)throws Exception{String[] a=req.getParameter(\"x\").split(\"-\");res.getWriter().println(String.join(\",\",a));}}";
+        let cs = "class A{void F(HttpRequest req,HttpResponse res){string[] a=req.QueryString[\"x\"].Split(',');res.Write(string.Join(\",\",a));}}";
+        let go = "package p\nimport (\"net/http\";\"strings\")\nfunc H(w http.ResponseWriter,r *http.Request){s:=strings.Join(strings.Split(r.URL.Query().Get(\"x\"),\"-\"),\",\");w.Write([]byte(s))}";
+        let ph = "<?php $s=implode(',',explode('-',$_GET['x']));echo $s;?>";
+        assert!(has("python", py, RULE_CMDI) && has("javascript", js, RULE_XSS));
+        assert!(has("java", jv, RULE_XSS) && has("csharp", cs, RULE_XSS));
+        assert!(has("go", go, RULE_XSS) && has("php", ph, RULE_XSS));
     }
 }

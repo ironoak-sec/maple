@@ -955,13 +955,90 @@ impl MirState {
 
     /// Sound CFG merge-point join of two execution states.
     pub fn join(&self, other: &Self) -> Self {
+        self.join_with_remap(other).0
+    }
+
+    /// Sound CFG merge-point join aligned by allocation site `(alloc_span, alloc_kind)`.
+    ///
+    /// Prevents unrelated allocations from divergent branches that received the same sequential
+    /// `RegionId` index from colliding and corrupting each other's `AllocKind` or capacity.
+    /// Returns the joined state together with the remapping vector for `other`'s `RegionId`s.
+    pub fn join_with_remap(&self, other: &Self) -> (Self, Vec<RegionId>) {
+        let mut regions = self.regions.clone();
+        let mut other_map: Vec<RegionId> = Vec::with_capacity(other.regions.len());
+        let mut is_fresh: Vec<bool> = Vec::with_capacity(other.regions.len());
+        for (j, b) in other.regions.iter().enumerate() {
+            let matched = if b.alloc_span != (0, 0) {
+                regions
+                    .iter()
+                    .position(|a| a.alloc_span == b.alloc_span && a.alloc_kind == b.alloc_kind)
+            } else {
+                regions
+                    .get(j)
+                    .is_some_and(|a| a.alloc_span == (0, 0) && a.alloc_kind == b.alloc_kind)
+                    .then_some(j)
+            };
+            if let Some(i) = matched {
+                other_map.push(RegionId(i as u32));
+                is_fresh.push(false);
+            } else if regions.len() < MAX_REGIONS {
+                let nid = RegionId(regions.len() as u32);
+                let mut cloned = b.clone();
+                cloned.id = nid;
+                regions.push(cloned);
+                other_map.push(nid);
+                is_fresh.push(true);
+            } else {
+                let clamped = j.min(regions.len().saturating_sub(1));
+                other_map.push(RegionId(clamped as u32));
+                is_fresh.push(false);
+            }
+        }
+        let identity = other_map.iter().enumerate().all(|(j, r)| r.index() == j);
+
+        for (j, b) in other.regions.iter().enumerate() {
+            let dst = other_map[j].index();
+            if dst >= regions.len() {
+                continue;
+            }
+            if is_fresh[j] {
+                if !identity {
+                    regions[dst].remap_ptrs(&other_map);
+                }
+            } else if identity {
+                regions[dst] = regions[dst].join(b);
+            } else {
+                let mut b_remapped = b.clone();
+                b_remapped.id = RegionId(dst as u32);
+                b_remapped.remap_ptrs(&other_map);
+                regions[dst] = regions[dst].join(&b_remapped);
+            }
+        }
+
+        let remap_val = |v: &MirVal| -> MirVal {
+            let mut out = v.clone();
+            if !identity && let Some(p) = &mut out.ptr {
+                p.remap(&other_map);
+            }
+            out
+        };
+
         let num_locals = self.locals.len().max(other.locals.len());
         let mut locals = Vec::with_capacity(num_locals);
         for i in 0..num_locals {
             match (self.locals.get(i), other.locals.get(i)) {
-                (Some(a), Some(b)) => locals.push(a.join(b)),
+                (Some(a), Some(b)) => {
+                    if identity {
+                        locals.push(a.join(b));
+                    } else {
+                        locals.push(a.join(&remap_val(b)));
+                    }
+                }
                 (Some(a), None) => locals.push(a.join(&MirVal::uninit(a.ty.clone()))),
-                (None, Some(b)) => locals.push(MirVal::uninit(b.ty.clone()).join(b)),
+                (None, Some(b)) => {
+                    let rb = remap_val(b);
+                    locals.push(MirVal::uninit(rb.ty.clone()).join(&rb));
+                }
                 (None, None) => locals.push(MirVal::uninit(MirType::Unknown)),
             }
         }
@@ -969,25 +1046,19 @@ impl MirState {
         let mut globals = HashMap::with_capacity(self.globals.len().max(other.globals.len()));
         for (k, v) in &self.globals {
             if let Some(ov) = other.globals.get(k) {
-                globals.insert(k.clone(), v.join(ov));
+                if identity {
+                    globals.insert(k.clone(), v.join(ov));
+                } else {
+                    globals.insert(k.clone(), v.join(&remap_val(ov)));
+                }
             } else {
                 globals.insert(k.clone(), v.join(&MirVal::uninit(v.ty.clone())));
             }
         }
         for (k, ov) in &other.globals {
             if !self.globals.contains_key(k) {
-                globals.insert(k.clone(), MirVal::uninit(ov.ty.clone()).join(ov));
-            }
-        }
-
-        let num_regions = self.regions.len().max(other.regions.len());
-        let mut regions = Vec::with_capacity(num_regions);
-        for i in 0..num_regions {
-            match (self.regions.get(i), other.regions.get(i)) {
-                (Some(a), Some(b)) => regions.push(a.join(b)),
-                (Some(a), None) => regions.push(a.clone()),
-                (None, Some(b)) => regions.push(b.clone()),
-                (None, None) => {}
+                let rov = remap_val(ov);
+                globals.insert(k.clone(), MirVal::uninit(rov.ty.clone()).join(&rov));
             }
         }
 
@@ -1005,13 +1076,16 @@ impl MirState {
             .cloned()
             .collect();
 
-        Self {
-            locals,
-            globals,
-            regions,
-            path_atoms,
-            active_guards,
-        }
+        (
+            Self {
+                locals,
+                globals,
+                regions,
+                path_atoms,
+                active_guards,
+            },
+            other_map,
+        )
     }
 }
 

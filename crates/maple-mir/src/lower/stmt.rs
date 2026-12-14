@@ -13,6 +13,10 @@ use crate::ir::{
     AllocKind, BlockId, Callee, LocalId, MirInstKind, MirTerm, MirType, Operand, Place, Rvalue,
 };
 
+use super::expr::extract_c_wide_string_literal;
+use super::lang_ops::{
+    java_trailing_array_brackets, parse_cpp_range_for_header, recover_c_for_cond_update,
+};
 use super::preproc::{
     count_leading_derefs, detect_stack_array, is_ident_continue, is_simple_ident, is_union_type,
 };
@@ -28,6 +32,22 @@ pub(super) struct LocalDecl {
     pub(super) is_union: bool,
     pub(super) stack_array_len: Option<u32>,
     pub(super) span: (u32, u32),
+}
+
+impl LocalDecl {
+    pub(super) fn simple(name: String, ty: MirType, span: (u32, u32)) -> Self {
+        Self {
+            name,
+            ty,
+            type_name: None,
+            is_param: false,
+            is_ref_param: false,
+            is_const: false,
+            is_union: false,
+            stack_array_len: None,
+            span,
+        }
+    }
 }
 
 struct LoopParts<'s> {
@@ -54,12 +74,18 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     // -------------------------------------------------------------------------
 
     pub(super) fn lower_stmts(&mut self, stmts: &[HirStmt]) {
-        for stmt in stmts {
-            if self.terminated {
-                break;
+        let mut i = 0;
+        while i < stmts.len() && !self.terminated {
+            self.emit_pending_c_fn_ptr_decls_before(stmts[i].span());
+            if self.mctx.lang == "cpp" {
+                let consumed = self.try_lower_cpp_split_ptr_decl(&stmts[i..]);
+                if consumed > 0 {
+                    i += consumed;
+                    continue;
+                }
             }
-            self.emit_pending_c_fn_ptr_decls_before(stmt.span());
-            self.lower_stmt(stmt);
+            self.lower_stmt(&stmts[i]);
+            i += 1;
         }
     }
 
@@ -108,8 +134,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 cond,
                 then_body,
                 else_body,
-                ..
-            } => self.lower_if(cond, then_body, else_body),
+                span,
+            } => self.lower_if(cond, then_body, else_body, *span),
 
             HirStmt::Switch {
                 scrutinee,
@@ -188,7 +214,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
     }
 
-    fn lower_var_decl(
+    pub(super) fn lower_var_decl(
         &mut self,
         target: &HirTarget,
         raw_ty: Option<&str>,
@@ -198,6 +224,19 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     ) {
         let sp = span_tuple(span);
         let decl_slice = slice_span(self.mctx.source, span);
+        if self.mctx.lang == "cpp"
+            && init.is_none()
+            && let HirTarget::Ident(raw_name) = target
+        {
+            if raw_ty.is_none() && self.try_lower_cpp_typedef_vardecl(raw_name, span) {
+                return;
+            }
+            if let Some(ty_s) = raw_ty
+                && self.try_lower_cpp_mvp_call(ty_s, raw_name, span)
+            {
+                return;
+            }
+        }
 
         // In `<module>`, top-level VarDecls were already registered as MirGlobals;
         // emit their runtime initialization store into `Place::Global`.
@@ -221,7 +260,19 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         match target {
             HirTarget::Ident(raw_name) => {
                 let name = clean_var_name(raw_name);
-                let ty_str = raw_ty.unwrap_or("");
+                let java_arr_ty: String;
+                let ty_str = match raw_ty {
+                    Some(t) if self.mctx.lang == "java" && !t.is_empty() && !t.contains('[') => {
+                        if let Some(br) = java_trailing_array_brackets(decl_slice, &name) {
+                            java_arr_ty = format!("{}{br}", t.trim());
+                            java_arr_ty.as_str()
+                        } else {
+                            t
+                        }
+                    }
+                    Some(t) => t,
+                    None => "",
+                };
                 let is_ref = is_ref_local(self.mctx.lang, ty_str, decl_slice);
                 let is_fn_ptr = ty_str.contains("(*") || decl_slice.contains("(*");
                 let is_union = is_union_type(&self.mctx.unions, ty_str);
@@ -459,21 +510,28 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
             HirExpr::Lit {
                 value: HirLiteral::Str(s),
-                ..
+                span,
             } => {
+                let val = if matches!(self.mctx.lang, "c" | "cpp")
+                    && extract_c_wide_string_literal(slice_span(self.mctx.source, *span)).is_some()
+                {
+                    self.lower_expr(init_expr)
+                } else {
+                    Operand::ConstStr(s.clone())
+                };
                 self.emit(
                     MirInstKind::Store {
                         place: Place::Deref(Box::new(Place::Local(arr_id))),
-                        value: Operand::ConstStr(s.clone()),
+                        value: val,
                     },
                     sp,
                 );
             }
             other => {
                 let val = self.lower_expr(other);
-                // Expanded `#define BASEPATH "/tmp/"` or any string-literal initializer syncs
+                // Expanded `#define BASEPATH "/tmp/"` or wide/string-literal initializer syncs
                 // directly onto the stack region via `Deref(Local(arr_id))`.
-                if matches!(val, Operand::ConstStr(_)) {
+                if matches!(val, Operand::ConstStr(_)) || self.operand_type(&val) == MirType::Str {
                     self.emit(
                         MirInstKind::Store {
                             place: Place::Deref(Box::new(Place::Local(arr_id))),
@@ -517,17 +575,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     .as_ref()
                     .map(|v| self.operand_type(v))
                     .unwrap_or(MirType::Unknown);
-                let id = self.alloc_local(LocalDecl {
-                    name: name.clone(),
-                    ty,
-                    type_name: None,
-                    is_param: false,
-                    is_ref_param: false,
-                    is_const,
-                    is_union: false,
-                    stack_array_len: None,
-                    span: sp,
-                });
+                let mut decl = LocalDecl::simple(name.clone(), ty, sp);
+                decl.is_const = is_const;
+                let id = self.alloc_local(decl);
                 if let Some(v) = val {
                     self.emit(
                         MirInstKind::Assign {
@@ -665,32 +715,54 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         final_val
     }
 
-    fn lower_if(&mut self, cond: &HirExpr, then_body: &[HirStmt], else_body: &[HirStmt]) {
-        if else_body.is_empty() {
-            let then_bb = self.new_block();
-            let join_bb = self.new_block();
-            self.lower_cond_branch(cond, then_bb, join_bb);
-
-            self.switch_to(then_bb);
-            self.push_scope();
-            self.lower_stmts(then_body);
-            self.pop_scope();
-            if !self.terminated {
-                self.terminate(MirTerm::Goto(join_bb));
-            }
-
-            self.switch_to(join_bb);
+    fn lower_if(
+        &mut self,
+        cond: &HirExpr,
+        then_body: &[HirStmt],
+        else_body: &[HirStmt],
+        span: Span,
+    ) {
+        if self.mctx.lang == "cpp" && self.try_lower_cpp_if_with_init_stmt(span) {
             return;
         }
-
+        let pre_cond = if self.mctx.lang == "cpp" {
+            self.push_scope();
+            let op = self.try_lower_cpp_if_init_cond(cond);
+            if op.is_none() {
+                self.pop_scope();
+            }
+            op
+        } else {
+            None
+        };
+        let pushed_if_scope = pre_cond.is_some();
         let then_bb = self.new_block();
         let else_bb = self.new_block();
-        self.lower_cond_branch(cond, then_bb, else_bb);
+        if let Some(op) = pre_cond {
+            self.terminate(MirTerm::Branch {
+                cond: op,
+                then_bb,
+                else_bb,
+                span: span_tuple(cond.span()),
+            });
+        } else {
+            self.lower_cond_branch(cond, then_bb, else_bb);
+        }
 
         self.switch_to(then_bb);
         self.push_scope();
         self.lower_stmts(then_body);
         self.pop_scope();
+        if else_body.is_empty() {
+            if !self.terminated {
+                self.terminate(MirTerm::Goto(else_bb));
+            }
+            if pushed_if_scope {
+                self.pop_scope();
+            }
+            self.switch_to(else_bb);
+            return;
+        }
         let then_end = (!self.terminated).then_some(self.cur_bb);
 
         self.switch_to(else_bb);
@@ -698,6 +770,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.lower_stmts(else_body);
         self.pop_scope();
         let else_end = (!self.terminated).then_some(self.cur_bb);
+        if pushed_if_scope {
+            self.pop_scope();
+        }
 
         if then_end.is_some() || else_end.is_some() {
             let join_bb = self.new_block();
@@ -751,6 +826,23 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             ) =>
             {
                 self.lower_cond_branch(operand, else_bb, then_bb);
+            }
+            HirExpr::AssignExpr {
+                target: HirTarget::Ident(name),
+                op: AssignOp::Assign,
+                ..
+            } => {
+                let fallback = self.lower_expr(cond);
+                let cond_op = self
+                    .lookup_local(name)
+                    .map(|id| Operand::Copy(self.local_place(id)))
+                    .unwrap_or(fallback);
+                self.terminate(MirTerm::Branch {
+                    cond: cond_op,
+                    then_bb,
+                    else_bb,
+                    span: span_tuple(cond.span()),
+                });
             }
             _ => {
                 let cond_op = self.lower_expr(cond);
@@ -809,15 +901,30 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             return;
         }
 
-        if let Some(init_stmt) = init {
+        let cpp_range = if self.mctx.lang == "cpp"
+            && iter_var.is_none()
+            && iter_expr.is_none()
+            && cond.is_none()
+        {
+            parse_cpp_range_for_header(self.mctx.source, span)
+        } else {
+            None
+        };
+        if cpp_range.is_none()
+            && let Some(init_stmt) = init
+        {
             self.lower_stmt(init_stmt);
         }
 
         // Evaluate `iter_expr` into a `Place` (storing non-place operands into a temp `_iter`
         // local) so the loop body can bind `iter_var` from `Place::Index { base, index: 0 }`.
-        let mut synthetic_go_vars: Option<Vec<String>> = None;
+        let mut synthetic_range_vars: Option<Vec<String>> = None;
         let iter_place = if let Some(e) = iter_expr {
             let op = self.lower_expr(e);
+            Some(self.materialize_iter_place(op, sp))
+        } else if let Some((var_name, range_expr)) = cpp_range {
+            synthetic_range_vars = Some(vec![var_name]);
+            let op = self.lower_expr(&range_expr);
             Some(self.materialize_iter_place(op, sp))
         } else if self.mctx.lang == "go"
             && iter_var.is_none()
@@ -825,12 +932,21 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             && let Some((vars, coll_expr)) =
                 parse_go_range_header(slice_span(self.mctx.source, span))
         {
-            synthetic_go_vars = Some(vars);
+            synthetic_range_vars = Some(vars);
             let coll_op = self.lower_go_range_coll(&coll_expr, sp);
             Some(self.materialize_iter_place(coll_op, sp))
         } else {
             None
         };
+
+        let rec_c_for =
+            if matches!(self.mctx.lang, "c" | "cpp") && iter_place.is_none() && update.is_none() {
+                recover_c_for_cond_update(self.mctx.source, span)
+            } else {
+                None
+            };
+        let eff_cond = rec_c_for.as_ref().map_or(cond, |(c, _)| c.as_ref());
+        let eff_update = rec_c_for.as_ref().map_or(update, |(_, u)| u.as_ref());
 
         let header_bb = self.new_block();
         let body_bb = self.new_block();
@@ -840,7 +956,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         self.terminate(MirTerm::Goto(header_bb));
         self.switch_to(header_bb);
 
-        if let Some(c) = cond {
+        if let Some(c) = eff_cond {
             self.lower_cond_branch(c, body_bb, exit_bb);
         } else if let Some(ref coll_place) = iter_place {
             let has_next = self.alloc_temp(MirType::Bool, sp);
@@ -874,27 +990,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         });
 
         self.switch_to(body_bb);
-        if let Some(iv) = iter_var {
-            let elem_val = if let Some(ref coll_place) = iter_place {
-                Operand::Copy(Place::Index {
-                    base: Box::new(coll_place.clone()),
-                    index: Box::new(Operand::ConstInt(
-                        0,
-                        MirType::Int {
-                            bits: 64,
-                            signed: false,
-                        },
-                    )),
-                })
-            } else {
-                Operand::ConstNull
-            };
-            self.bind_destructure_target(iv, Some(elem_val), false, sp);
-        } else if let Some(vars) = synthetic_go_vars
-            && let Some(ref coll_place) = iter_place
-        {
-            let elem_val = Operand::Copy(Place::Index {
-                base: Box::new(coll_place.clone()),
+        let iter_elem = |coll: &Place| {
+            Operand::Copy(Place::Index {
+                base: Box::new(coll.clone()),
                 index: Box::new(Operand::ConstInt(
                     0,
                     MirType::Int {
@@ -902,13 +1000,22 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                         signed: false,
                     },
                 )),
-            });
-            for var_name in vars {
-                if var_name == "_" {
-                    continue;
-                }
-                let target = HirTarget::Ident(var_name);
-                self.bind_destructure_target(&target, Some(elem_val.clone()), false, sp);
+            })
+        };
+        if let Some(iv) = iter_var {
+            let elem_val = iter_place.as_ref().map_or(Operand::ConstNull, iter_elem);
+            self.bind_destructure_target(iv, Some(elem_val), false, sp);
+        } else if let Some(vars) = synthetic_range_vars
+            && let Some(ref coll_place) = iter_place
+        {
+            let elem_val = iter_elem(coll_place);
+            for var_name in vars.into_iter().filter(|v| v != "_") {
+                self.bind_destructure_target(
+                    &HirTarget::Ident(var_name),
+                    Some(elem_val.clone()),
+                    false,
+                    sp,
+                );
             }
         }
         self.lower_stmts(body);
@@ -917,7 +1024,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
 
         self.switch_to(latch_bb);
-        if let Some(upd) = update {
+        if let Some(upd) = eff_update {
             self.lower_stmt(upd);
         }
         if !self.terminated {
@@ -991,17 +1098,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     .as_deref()
                     .map(|t| parse_mir_type(self.mctx.lang, t))
                     .unwrap_or(MirType::Aggregate);
-                let id = self.alloc_local(LocalDecl {
-                    name: var.clone(),
-                    ty: c_ty,
-                    type_name: catch.ty.clone(),
-                    is_param: false,
-                    is_ref_param: false,
-                    is_const: false,
-                    is_union: false,
-                    stack_array_len: None,
-                    span: span_tuple(catch.span),
-                });
+                let mut decl = LocalDecl::simple(var.clone(), c_ty, span_tuple(catch.span));
+                decl.type_name = catch.ty.clone();
+                let id = self.alloc_local(decl);
                 self.bind_name(var, id);
             }
             // If another catch clause follows, branch between matching this handler and falling to the next.
@@ -1045,17 +1144,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             .lower_function_with_qname(hf, None, lifted_qname.clone());
 
         let sp = span_tuple(hf.span);
-        let local_id = self.alloc_local(LocalDecl {
-            name: hf.name.clone(),
-            ty: MirType::Ptr { elem_bits: None },
-            type_name: None,
-            is_param: false,
-            is_ref_param: false,
-            is_const: true,
-            is_union: false,
-            stack_array_len: None,
-            span: sp,
-        });
+        let mut decl = LocalDecl::simple(hf.name.clone(), MirType::Ptr { elem_bits: None }, sp);
+        decl.is_const = true;
+        let local_id = self.alloc_local(decl);
         self.callable_locals.insert(local_id);
         self.emit(
             MirInstKind::Assign {
@@ -1077,17 +1168,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 let idx = self.temp_counter;
                 self.temp_counter += 1;
                 let ty = self.operand_type(&other);
-                let iter_tmp = self.alloc_local(LocalDecl {
-                    name: format!("_iter{idx}"),
-                    ty,
-                    type_name: None,
-                    is_param: false,
-                    is_ref_param: false,
-                    is_const: false,
-                    is_union: false,
-                    stack_array_len: None,
-                    span: sp,
-                });
+                let iter_tmp = self.alloc_local(LocalDecl::simple(format!("_iter{idx}"), ty, sp));
                 self.emit(
                     MirInstKind::Assign {
                         dest: iter_tmp,
@@ -1169,32 +1250,25 @@ fn assign_op_to_binop(op: AssignOp) -> Option<BinOp> {
     }
 }
 
-/// Recovers Go `for k, v := range xs { ... }` / `for _, v := range xs { ... }`
-/// loop header bindings when `ironoak_hir` leaves `iter_var`/`iter_expr` empty.
 fn parse_go_range_header(loop_slice: &str) -> Option<(Vec<String>, String)> {
     let after_for = loop_slice.trim_start().strip_prefix("for")?;
     if after_for
         .as_bytes()
         .first()
-        .copied()
-        .is_some_and(is_ident_continue)
+        .is_some_and(|&b| is_ident_continue(b))
     {
         return None;
     }
     let header = after_for.split('{').next()?.trim();
-    let (lhs, rhs) = if let Some((l, r)) = header.split_once(":=") {
-        (l.trim(), r.trim())
-    } else if let Some((l, r)) = header.split_once('=') {
-        (l.trim(), r.trim())
-    } else {
-        ("", header)
-    };
+    let (lhs, rhs) = header
+        .split_once(":=")
+        .or_else(|| header.split_once('='))
+        .map_or(("", header), |(l, r)| (l.trim(), r.trim()));
     let after_range = rhs.strip_prefix("range")?;
     if after_range
         .as_bytes()
         .first()
-        .copied()
-        .is_some_and(is_ident_continue)
+        .is_some_and(|&b| is_ident_continue(b))
     {
         return None;
     }
@@ -1202,7 +1276,7 @@ fn parse_go_range_header(loop_slice: &str) -> Option<(Vec<String>, String)> {
     if coll.is_empty() {
         return None;
     }
-    let vars: Vec<String> = lhs
+    let vars = lhs
         .split(',')
         .map(str::trim)
         .filter(|v| !v.is_empty())
@@ -1211,38 +1285,26 @@ fn parse_go_range_header(loop_slice: &str) -> Option<(Vec<String>, String)> {
     Some((vars, coll.to_string()))
 }
 
-/// Checks whether a C/C++ declaration LHS (`int *data;`, `wchar_t * const p = ...;`) has a
-/// pointer `*` immediately preceding `var_name`.
 fn is_c_ptr_declarator(decl_slice: &str, var_name: &str) -> bool {
     let lhs = decl_slice.split('=').next().unwrap_or(decl_slice);
     let Some(pos) = lhs.find(var_name) else {
         return false;
     };
     let mut prefix = lhs[..pos].trim_end();
-    loop {
-        let mut stripped = false;
-        for qual in [
-            "const",
-            "volatile",
-            "restrict",
-            "__restrict",
-            "__restrict__",
-        ] {
-            if let Some(rest) = prefix.strip_suffix(qual)
-                && !rest
-                    .as_bytes()
-                    .last()
-                    .copied()
-                    .is_some_and(is_ident_continue)
-            {
-                prefix = rest.trim_end();
-                stripped = true;
-                break;
-            }
-        }
-        if !stripped {
-            break;
-        }
+    while let Some(rest) = [
+        "const",
+        "volatile",
+        "restrict",
+        "__restrict",
+        "__restrict__",
+    ]
+    .iter()
+    .find_map(|q| {
+        prefix
+            .strip_suffix(q)
+            .filter(|r| !r.as_bytes().last().is_some_and(|&b| is_ident_continue(b)))
+    }) {
+        prefix = rest.trim_end();
     }
     prefix.ends_with('*')
 }
@@ -1250,11 +1312,9 @@ fn is_c_ptr_declarator(decl_slice: &str, var_name: &str) -> bool {
 pub(super) fn collect_stmt_idents(stmts: &[HirStmt], out: &mut Vec<String>) {
     for s in stmts {
         match s {
-            HirStmt::VarDecl { init, .. } => {
-                if let Some(e) = init {
-                    collect_expr_idents(e, out);
-                }
-            }
+            HirStmt::VarDecl { init: e, .. }
+            | HirStmt::Return { value: e, .. }
+            | HirStmt::Throw { value: e, .. } => e.iter().for_each(|x| collect_expr_idents(x, out)),
             HirStmt::Assign { target, value, .. } => {
                 collect_target_idents(target, out);
                 collect_expr_idents(value, out);
@@ -1278,9 +1338,7 @@ pub(super) fn collect_stmt_idents(stmts: &[HirStmt], out: &mut Vec<String>) {
             } => {
                 collect_expr_idents(scrutinee, out);
                 for a in arms {
-                    for p in &a.patterns {
-                        collect_expr_idents(p, out);
-                    }
+                    a.patterns.iter().for_each(|p| collect_expr_idents(p, out));
                     collect_stmt_idents(&a.body, out);
                 }
                 collect_stmt_idents(default, out);
@@ -1293,18 +1351,13 @@ pub(super) fn collect_stmt_idents(stmts: &[HirStmt], out: &mut Vec<String>) {
                 body,
                 ..
             } => {
-                if let Some(i) = init {
-                    collect_stmt_idents(std::slice::from_ref(i), out);
-                }
-                if let Some(c) = cond {
-                    collect_expr_idents(c, out);
-                }
-                if let Some(u) = update {
-                    collect_stmt_idents(std::slice::from_ref(u), out);
-                }
-                if let Some(ie) = iter_expr {
-                    collect_expr_idents(ie, out);
-                }
+                init.iter()
+                    .for_each(|i| collect_stmt_idents(std::slice::from_ref(i), out));
+                cond.iter().for_each(|c| collect_expr_idents(c, out));
+                update
+                    .iter()
+                    .for_each(|u| collect_stmt_idents(std::slice::from_ref(u), out));
+                iter_expr.iter().for_each(|ie| collect_expr_idents(ie, out));
                 collect_stmt_idents(body, out);
             }
             HirStmt::Try {
@@ -1314,15 +1367,10 @@ pub(super) fn collect_stmt_idents(stmts: &[HirStmt], out: &mut Vec<String>) {
                 ..
             } => {
                 collect_stmt_idents(body, out);
-                for c in catches {
-                    collect_stmt_idents(&c.body, out);
-                }
+                catches
+                    .iter()
+                    .for_each(|c| collect_stmt_idents(&c.body, out));
                 collect_stmt_idents(finally, out);
-            }
-            HirStmt::Return { value, .. } | HirStmt::Throw { value, .. } => {
-                if let Some(v) = value {
-                    collect_expr_idents(v, out);
-                }
             }
             HirStmt::Block { stmts, .. } => collect_stmt_idents(stmts, out),
             HirStmt::LocalFn(hf) => collect_stmt_idents(&hf.body, out),
@@ -1339,11 +1387,7 @@ fn collect_target_idents(target: &HirTarget, out: &mut Vec<String>) {
             collect_expr_idents(base, out);
             collect_expr_idents(index, out);
         }
-        HirTarget::Destructure(items) => {
-            for item in items {
-                collect_target_idents(item, out);
-            }
-        }
+        HirTarget::Destructure(items) => items.iter().for_each(|i| collect_target_idents(i, out)),
         HirTarget::Wildcard => {}
     }
 }
@@ -1351,18 +1395,19 @@ fn collect_target_idents(target: &HirTarget, out: &mut Vec<String>) {
 fn collect_expr_idents(expr: &HirExpr, out: &mut Vec<String>) {
     match expr {
         HirExpr::Ident { name, .. } => out.push(name.clone()),
-        HirExpr::Field { base, .. } => collect_expr_idents(base, out),
-        HirExpr::Index { base, index, .. } => {
-            collect_expr_idents(base, out);
-            collect_expr_idents(index, out);
+        HirExpr::Field { base: e, .. }
+        | HirExpr::Unary { operand: e, .. }
+        | HirExpr::Cast { expr: e, .. }
+        | HirExpr::AddressOf { expr: e, .. }
+        | HirExpr::Deref { expr: e, .. } => collect_expr_idents(e, out),
+        HirExpr::Index {
+            base: a, index: b, ..
         }
-        HirExpr::Unary { operand, .. }
-        | HirExpr::Cast { expr: operand, .. }
-        | HirExpr::AddressOf { expr: operand, .. }
-        | HirExpr::Deref { expr: operand, .. } => collect_expr_idents(operand, out),
-        HirExpr::Binary { left, right, .. } => {
-            collect_expr_idents(left, out);
-            collect_expr_idents(right, out);
+        | HirExpr::Binary {
+            left: a, right: b, ..
+        } => {
+            collect_expr_idents(a, out);
+            collect_expr_idents(b, out);
         }
         HirExpr::Ternary {
             cond,
@@ -1376,9 +1421,7 @@ fn collect_expr_idents(expr: &HirExpr, out: &mut Vec<String>) {
         }
         HirExpr::Call { callee, args, .. } => {
             collect_expr_idents(callee, out);
-            for a in args {
-                collect_expr_idents(&a.value, out);
-            }
+            args.iter().for_each(|a| collect_expr_idents(&a.value, out));
         }
         HirExpr::Template { parts, .. } => {
             for p in parts {
@@ -1387,16 +1430,10 @@ fn collect_expr_idents(expr: &HirExpr, out: &mut Vec<String>) {
                 }
             }
         }
-        HirExpr::List { elements, .. } => {
-            for e in elements {
-                collect_expr_idents(e, out);
-            }
-        }
+        HirExpr::List { elements, .. } => elements.iter().for_each(|e| collect_expr_idents(e, out)),
         HirExpr::Map { entries, .. } => {
             for (k, v) in entries {
-                if let Some(ke) = k {
-                    collect_expr_idents(ke, out);
-                }
+                k.iter().for_each(|ke| collect_expr_idents(ke, out));
                 collect_expr_idents(v, out);
             }
         }

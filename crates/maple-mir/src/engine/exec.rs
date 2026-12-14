@@ -15,7 +15,7 @@ use crate::state::{
 pub(super) use super::exec_state::{CallInst, ExecState, FreeOrigin};
 use super::helpers::{
     combine_ptr_idx, i64_type, lookup_numeric_limit_const, lookup_source_expr_flex,
-    parse_wide_or_raw_c_string, tainted_val_from_mask, u64_type, unwrap_value_place,
+    parse_wide_or_raw_c_string_tagged, tainted_val_from_mask, u64_type, unwrap_value_place,
 };
 use super::{
     BinOpSpec, FnAnalyzer, IndexAccessCtx, MAX_LOOP_UNROLL, MAX_LOOP_WIDEN, MAX_STATES_PER_BLOCK,
@@ -141,6 +141,7 @@ impl<'a> FnAnalyzer<'a> {
                             self.emit_mem_fault(f, *span, &state);
                         }
                         state.mark_escaped(&ret_val);
+                        self.check_route_return_output(&ret_val, *span, &state);
                     }
                     self.check_memory_leaks(&state, *span);
                 }
@@ -1225,8 +1226,12 @@ impl<'a> FnAnalyzer<'a> {
             Rvalue::RawExpr(text) => {
                 if let Some(mask) = lookup_source_expr_flex(self.module.language, text) {
                     tainted_val_from_mask(mask, Some(text.clone()), Some(span))
-                } else if let Some(lit) = parse_wide_or_raw_c_string(text) {
-                    MirVal::from_string(lit)
+                } else if let Some((lit, is_wide)) = parse_wide_or_raw_c_string_tagged(text) {
+                    let mut v = MirVal::from_string(lit);
+                    if is_wide {
+                        v.typestate |= crate::state::val::TS_CHAR_WIDE;
+                    }
+                    v
                 } else {
                     MirVal::unknown(MirType::Unknown)
                 }

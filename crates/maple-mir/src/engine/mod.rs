@@ -404,6 +404,7 @@ impl<'a> FnAnalyzer<'a> {
                 mir.globals.insert(g.name.clone(), v);
             }
         }
+        channels::seed_module_request_globals(self.module, self.func, &mut mir);
 
         // 2. Determine whether `self.func` is an external/HTTP entrypoint or closed-world uncalled root.
         let self_key = SymFnKey {
@@ -421,7 +422,13 @@ impl<'a> FnAnalyzer<'a> {
                 )
             })
             .collect();
+        let is_internal_linkage = self
+            .func
+            .annotations
+            .iter()
+            .any(|a| a == "@internal_linkage");
         let is_uncalled_root = !self.summaries.called_fns.contains(&self_key)
+            && !is_internal_linkage
             && !self.func.is_constructor
             && self.func.name != "<module>"
             && !self.func.name.starts_with("<closure#");

@@ -17,12 +17,14 @@ use crate::ir::{
 
 use super::lang_ops::recover_closure_params;
 use super::preproc::{
-    extract_sizeof_arg, is_ident_continue, is_ident_start, is_simple_ident, parse_c_literal_operand,
+    extract_sizeof_arg, is_ident_continue, is_ident_start, is_simple_ident,
+    parse_c_literal_operand, strip_outer_parens,
 };
 use super::stmt::{LocalDecl, collect_stmt_idents};
 use super::{
-    FnBuilder, arithmetic_binop_type, is_route_registration_call, lower_literal, parse_mir_type,
-    slice_span, span_tuple, unwrap_ruby_kw_arg, unwrap_ruby_scope_call, value_union_type,
+    FnBuilder, MAX_DEFINE_DEPTH, arithmetic_binop_type, is_route_registration_call, lower_literal,
+    parse_mir_type, slice_span, span_tuple, unwrap_ruby_kw_arg, unwrap_ruby_scope_call,
+    value_union_type,
 };
 
 impl<'m, 'a> FnBuilder<'m, 'a> {
@@ -33,6 +35,13 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     pub(super) fn lower_expr(&mut self, expr: &HirExpr) -> Operand {
         match expr {
             HirExpr::Lit { value, span } => {
+                if matches!(self.mctx.lang, "c" | "cpp")
+                    && matches!(value, HirLiteral::Str(_))
+                    && let Some(raw_wide) =
+                        extract_c_wide_string_literal(slice_span(self.mctx.source, *span))
+                {
+                    return self.emit_wide_string_raw(raw_wide, span_tuple(*span));
+                }
                 if self.mctx.lang == "bash"
                     && let HirLiteral::Str(s) = value
                     && let Some(op) = self.try_expand_bash_interp(s, span_tuple(*span))
@@ -467,6 +476,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             return Operand::Copy(place);
         }
         // C/C++ `#define` macros expand before global lookup (preprocessor substitution).
+        if matches!(self.mctx.lang, "c" | "cpp")
+            && let Some(raw_wide) = self.resolve_define_wide_string(name, 0)
+        {
+            return self.emit_wide_string_raw(raw_wide, sp);
+        }
         if self.mctx.defines.contains_key(name)
             && let Some(op) = self.lower_define_value(name, sp, 0)
         {
@@ -844,6 +858,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         if let Some(arg) = extract_sizeof_arg(trimmed) {
             return self.lower_sizeof_text(arg, sp);
+        }
+        if matches!(self.mctx.lang, "c" | "cpp")
+            && let Some(raw_wide) = extract_c_wide_string_literal(trimmed)
+        {
+            return self.emit_wide_string_raw(raw_wide, sp);
         }
         if let Some(op) = parse_c_literal_operand(trimmed) {
             return op;
@@ -1334,6 +1353,32 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
     }
 
+    fn emit_wide_string_raw(&mut self, raw_wide: String, sp: (u32, u32)) -> Operand {
+        let tmp = self.alloc_temp(MirType::Str, sp);
+        self.emit(
+            MirInstKind::Assign {
+                dest: tmp,
+                rvalue: Rvalue::RawExpr(raw_wide),
+            },
+            sp,
+        );
+        Operand::Copy(Place::Local(tmp))
+    }
+
+    fn resolve_define_wide_string(&self, name: &str, depth: usize) -> Option<String> {
+        if depth >= MAX_DEFINE_DEPTH {
+            return None;
+        }
+        let raw = self.mctx.defines.get(name)?;
+        let val = strip_outer_parens(raw.trim());
+        if let Some(wide) = extract_c_wide_string_literal(val) {
+            return Some(wide);
+        }
+        is_simple_ident(val)
+            .then(|| self.resolve_define_wide_string(val, depth + 1))
+            .flatten()
+    }
+
     pub(super) fn collect_captured_locals(
         &self,
         params: &[HirParam],
@@ -1357,6 +1402,16 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
         captures
     }
+}
+
+pub(super) fn extract_c_wide_string_literal(raw: &str) -> Option<String> {
+    let t = strip_outer_parens(raw.trim());
+    (t.len() >= 3
+        && t.ends_with('"')
+        && ["L\"", "u\"", "U\"", "LR\"", "uR\"", "UR\""]
+            .iter()
+            .any(|p| t.starts_with(p)))
+    .then(|| t.to_string())
 }
 
 fn extract_callee_name(callee: &HirExpr) -> String {

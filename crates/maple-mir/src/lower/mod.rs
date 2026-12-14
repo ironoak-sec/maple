@@ -20,9 +20,10 @@ mod tests_shapes;
 
 use std::collections::{HashMap, HashSet};
 
+use ironoak::NodeRef;
 use ironoak_hir::{
     HirArg, HirClass, HirExpr, HirFile, HirFn, HirLiteral, HirParam, HirStmt, HirTarget, Span,
-    UnaryOp,
+    UnaryOp, lower_to_hir,
 };
 
 use crate::ir::{
@@ -73,8 +74,20 @@ pub fn lower_hir_to_mir(file_id: u32, path: &str, hir: &HirFile, source: &str) -
     };
 
     // 1. Pre-register known function names so direct calls aren't mistaken for indirect globals.
+    let (rec_cpp_fns, rec_cpp_globals) = if lang == "cpp" {
+        recover_cpp_file_items(source, &hir.functions)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let mut rec_cpp_fn_map: HashMap<usize, HirFn> = HashMap::with_capacity(rec_cpp_fns.len());
+    for (idx, hf) in rec_cpp_fns {
+        ctx.known_fn_names.insert(hf.name.clone());
+        rec_cpp_fn_map.insert(idx, hf);
+    }
     for f in &hir.functions {
-        ctx.known_fn_names.insert(f.name.clone());
+        if !f.name.is_empty() {
+            ctx.known_fn_names.insert(f.name.clone());
+        }
     }
     for cls in &hir.classes {
         if lang == "cpp" && is_cpp_namespace(source, cls) {
@@ -100,6 +113,18 @@ pub fn lower_hir_to_mir(file_id: u32, path: &str, hir: &HirFile, source: &str) -
         );
     }
 
+    for g in rec_cpp_globals {
+        let init_const = g.init.as_ref().and_then(|e| ctx.try_eval_const_expr(e));
+        ctx.register_global(
+            g.name,
+            g.ty.as_deref(),
+            init_const,
+            g.is_const,
+            g.is_static,
+            span_tuple(g.span),
+        );
+    }
+
     // Collect top-level statements, hoisting any C++ `namespace { ... }` free functions/globals
     // that arrived wrapped inside a top-level `HirStmt::Block`.
     let mut hoisted_ns_fns: Vec<(HirFn, Option<String>)> = Vec::new();
@@ -119,9 +144,20 @@ pub fn lower_hir_to_mir(file_id: u32, path: &str, hir: &HirFile, source: &str) -
         } = stmt
         {
             let slice = slice_span(source, *span);
+            let names = collect_target_names(target);
+            if matches!(lang, "c" | "cpp")
+                && init.is_none()
+                && !names.is_empty()
+                && names.iter().all(|n| is_c_fn_prototype(slice, n))
+            {
+                for name in names {
+                    ctx.known_fn_names.insert(name);
+                }
+                continue;
+            }
             let is_static = has_word(slice, "static");
             let init_const = init.as_ref().and_then(|e| ctx.try_eval_const_expr(e));
-            for name in collect_target_names(target) {
+            for name in names {
                 ctx.register_global(
                     name,
                     ty.as_deref(),
@@ -136,20 +172,17 @@ pub fn lower_hir_to_mir(file_id: u32, path: &str, hir: &HirFile, source: &str) -
     }
 
     // 3. Collect class metadata, fields (including single-file inheritance), and constructors.
-    //    C++ `namespace Foo { ... }` blocks are NOT classes: register their variables as globals.
     for cls in &hir.classes {
         if lang == "cpp" && is_cpp_namespace(source, cls) {
             for f in &cls.fields {
+                let s = slice_span(source, f.span);
                 let init_const = f.init.as_ref().and_then(|e| ctx.try_eval_const_expr(e));
-                let f_slice = slice_span(source, f.span);
-                let is_static = has_word(f_slice, "static");
-                let is_const = has_word(f_slice, "const") || has_word(f_slice, "constexpr");
                 ctx.register_global(
                     f.name.clone(),
                     f.ty.as_deref(),
                     init_const,
-                    is_const,
-                    is_static,
+                    has_word(s, "const") || has_word(s, "constexpr"),
+                    has_word(s, "static"),
                     span_tuple(f.span),
                 );
             }
@@ -159,67 +192,64 @@ pub fn lower_hir_to_mir(file_id: u32, path: &str, hir: &HirFile, source: &str) -
     }
     ctx.propagate_inherited_fields();
 
-    // 4. Lower all class methods, constructors, and C++ namespace free functions
-    //    (skipping bodyless abstract/interface prototypes).
+    // 4. Lower class methods, constructors, and C++ namespace free functions.
     for cls in &hir.classes {
         let is_ns = lang == "cpp" && is_cpp_namespace(source, cls);
         let is_rb_ctrl = lang == "ruby"
-            && ctx
-                .classes
-                .iter()
-                .find(|c| c.name == cls.name && c.span == span_tuple(cls.span))
-                .is_some_and(|c| is_ruby_controller_bases(&c.bases));
+            && ctx.classes.iter().any(|c| {
+                c.name == cls.name
+                    && c.span == span_tuple(cls.span)
+                    && is_ruby_controller_bases(&c.bases)
+            });
         for method in &cls.methods {
             if method.body.is_empty() && !slice_span(source, method.span).contains('{') {
                 continue;
             }
             if is_ns {
-                let qname = if cls.name.is_empty() {
+                let qn = if cls.name.is_empty() {
                     method.name.clone()
                 } else {
                     format!("{}::{}", cls.name, method.name)
                 };
-                ctx.lower_free_function_with_qname(method, qname);
+                ctx.lower_free_function_with_qname(method, qn);
             } else if is_rb_ctrl
                 && !method.is_constructor
                 && method.name != "initialize"
                 && is_ruby_method_public(source, cls.span, method.span)
             {
-                let mut annotated = method.clone();
-                if !annotated.annotations.iter().any(|a| a == "@controller") {
-                    annotated.annotations.push("@controller".into());
+                let mut ann = method.clone();
+                if !ann.annotations.iter().any(|a| a == "@controller") {
+                    ann.annotations.push("@controller".into());
                 }
-                ctx.lower_function(&annotated, Some(&cls.name));
+                ctx.lower_function(&ann, Some(&cls.name));
             } else {
                 ctx.lower_function(method, Some(&cls.name));
             }
         }
     }
 
-    // 4b. Lower any C++ namespace functions hoisted from top-level `HirStmt::Block`s.
+    // 4b. Lower C++ namespace functions hoisted from top-level `HirStmt::Block`s.
     for (func, ns_name) in &hoisted_ns_fns {
         if func.body.is_empty() && !slice_span(source, func.span).contains('{') {
             continue;
         }
-        let qname = match ns_name {
+        let qn = match ns_name.as_deref() {
             Some(ns) if !ns.is_empty() => format!("{ns}::{}", func.name),
             _ => func.name.clone(),
         };
-        ctx.lower_free_function_with_qname(func, qname);
+        ctx.lower_free_function_with_qname(func, qn);
     }
 
-    // 5. Lower all top-level functions (skipping bodyless C/C++/Rust `extern` prototypes).
-    for func in &hir.functions {
-        if func.body.is_empty() && !slice_span(source, func.span).contains('{') {
-            continue;
+    // 5. Lower top-level functions (skipping bodyless extern prototypes).
+    for (idx, orig_func) in hir.functions.iter().enumerate() {
+        let func = rec_cpp_fn_map.get(&idx).unwrap_or(orig_func);
+        if !func.body.is_empty() || slice_span(source, func.span).contains('{') {
+            ctx.lower_function(func, None);
         }
-        ctx.lower_function(func, None);
     }
 
-    // 6. Emit `<module>` entry function if there are executable top-level statements
-    //    or top-level declarations with non-constant initializers.
+    // 6. Emit `<module>` entry function when executable top-level statements exist.
     if should_emit_module_fn(lang, &effective_top_stmts, &ctx) {
-        let end = source.len() as u32;
         let mod_fn = HirFn {
             name: "<module>".into(),
             class_name: None,
@@ -231,12 +261,11 @@ pub fn lower_hir_to_mir(file_id: u32, path: &str, hir: &HirFile, source: &str) -
             is_async: false,
             is_test: false,
             body: effective_top_stmts,
-            span: Span::new(0, end),
+            span: Span::new(0, source.len() as u32),
         };
         ctx.lower_function(&mod_fn, None);
     }
 
-    // Promote named functions passed to HTTP route/server registration calls to entrypoints.
     if !ctx.route_handler_fns.is_empty() {
         for f in &mut ctx.functions {
             if (ctx.route_handler_fns.contains(&f.name)
@@ -261,56 +290,33 @@ pub fn lower_hir_to_mir(file_id: u32, path: &str, hir: &HirFile, source: &str) -
     }
 }
 
-/// Checks whether a C++ `HirClass` actually originated from a `namespace Foo { ... }` block.
 fn is_cpp_namespace(source: &str, cls: &HirClass) -> bool {
     let slice = slice_span(source, cls.span).trim_start();
     let s = slice
         .strip_prefix("inline")
         .filter(|r| r.starts_with(char::is_whitespace))
-        .map(str::trim_start)
-        .unwrap_or(slice);
-    s.starts_with("namespace")
-        && !s
-            .as_bytes()
-            .get("namespace".len())
-            .copied()
-            .is_some_and(is_ident_continue)
+        .map_or(slice, str::trim_start);
+    lang_ops::starts_with_kw(s, "namespace")
 }
 
-/// Extracts the enclosing C++ namespace name (if any) immediately preceding a top-level `{ ... }`
-/// block in `source`.
 fn extract_preceding_namespace_name(source: &str, block_start: u32) -> Option<String> {
-    let end = (block_start as usize).min(source.len());
-    if !source.is_char_boundary(end) {
-        return None;
-    }
-    let prefix = source[..end].trim_end();
-    // Walk backward over a single optional identifier / qualified name before `{`.
-    let ns_pos = prefix.rfind("namespace")?;
-    let after_kw = &prefix[ns_pos + "namespace".len()..];
+    let prefix = source
+        .get(..(block_start as usize).min(source.len()))?
+        .trim_end();
+    let after_kw = &prefix[prefix.rfind("namespace")? + "namespace".len()..];
     if after_kw
         .as_bytes()
         .first()
-        .copied()
-        .is_some_and(is_ident_continue)
+        .is_some_and(|&b| is_ident_continue(b))
+        || after_kw.contains([';', '}'])
     {
         return None;
     }
-    // Ensure there are no statement terminators (`;` or `}`) between `namespace` and `{`.
-    if after_kw.contains(';') || after_kw.contains('}') {
-        return None;
-    }
     let name = after_kw.trim();
-    if name.is_empty() {
-        Some(String::new())
-    } else if name.bytes().all(|b| is_ident_continue(b) || b == b':') {
-        Some(name.to_string())
-    } else {
-        None
-    }
+    (name.is_empty() || name.bytes().all(|b| is_ident_continue(b) || b == b':'))
+        .then(|| name.to_string())
 }
 
-/// Hoists free functions and globals from a C++ `HirStmt::Block` that belongs to a `namespace`.
 fn collect_cpp_namespace_block_items(
     source: &str,
     stmt: &HirStmt,
@@ -320,18 +326,15 @@ fn collect_cpp_namespace_block_items(
     let HirStmt::Block { stmts, span } = stmt else {
         return false;
     };
-    let has_local_fn = stmts.iter().any(|s| matches!(s, HirStmt::LocalFn(_)));
     let ns_name = extract_preceding_namespace_name(source, span.start);
-    if ns_name.is_none() && !has_local_fn {
+    if ns_name.is_none() && !stmts.iter().any(|s| matches!(s, HirStmt::LocalFn(_))) {
         return false;
     }
     for s in stmts {
         match s {
             HirStmt::LocalFn(hf) => {
                 ctx.known_fn_names.insert(hf.name.clone());
-                if let Some(ref ns) = ns_name
-                    && !ns.is_empty()
-                {
+                if let Some(ns) = ns_name.as_deref().filter(|n| !n.is_empty()) {
                     ctx.known_fn_names.insert(format!("{ns}::{}", hf.name));
                 }
                 out_fns.push((hf.clone(), ns_name.clone()));
@@ -343,8 +346,7 @@ fn collect_cpp_namespace_block_items(
                 is_const,
                 span: vspan,
             } => {
-                let slice = slice_span(source, *vspan);
-                let is_static = has_word(slice, "static");
+                let is_static = has_word(slice_span(source, *vspan), "static");
                 let init_const = init.as_ref().and_then(|e| ctx.try_eval_const_expr(e));
                 for name in collect_target_names(target) {
                     ctx.register_global(
@@ -367,21 +369,15 @@ fn collect_cpp_namespace_block_items(
 }
 
 fn should_emit_module_fn(lang: &str, top_stmts: &[HirStmt], ctx: &ModuleCtx<'_>) -> bool {
-    if top_stmts.is_empty() {
-        return false;
-    }
-    let is_script_lang = matches!(
-        lang,
-        "php" | "php_only" | "python" | "javascript" | "typescript" | "ruby" | "bash"
-    );
-    if is_script_lang {
-        return true;
-    }
-    top_stmts.iter().any(|s| match s {
-        HirStmt::VarDecl { init: Some(e), .. } => ctx.try_eval_const_expr(e).is_none(),
-        HirStmt::VarDecl { init: None, .. } => false,
-        _ => true,
-    })
+    !top_stmts.is_empty()
+        && (matches!(
+            lang,
+            "php" | "php_only" | "python" | "javascript" | "typescript" | "ruby" | "bash"
+        ) || top_stmts.iter().any(|s| match s {
+            HirStmt::VarDecl { init: Some(e), .. } => ctx.try_eval_const_expr(e).is_none(),
+            HirStmt::VarDecl { init: None, .. } => false,
+            _ => true,
+        }))
 }
 
 struct ModuleCtx<'a> {
@@ -449,8 +445,7 @@ impl<'a> ModuleCtx<'a> {
         for f in &cls.fields {
             let ty =
                 f.ty.as_deref()
-                    .map(|t| parse_mir_type(self.lang, t))
-                    .unwrap_or(MirType::Unknown);
+                    .map_or(MirType::Unknown, |t| parse_mir_type(self.lang, t));
             let init = f.init.as_ref().and_then(|e| self.try_eval_const_expr(e));
             field_names.insert(f.name.clone());
             if ty != MirType::Unknown {
@@ -458,17 +453,18 @@ impl<'a> ModuleCtx<'a> {
             }
             fields.push((f.name.clone(), ty, init));
         }
-
         let mut ctor_name = None;
-        let mut methods = Vec::with_capacity(cls.methods.len());
-        for m in &cls.methods {
-            let qname = format!("{}::{}", cls.name, m.name);
-            if ctor_name.is_none() && is_ctor_method(cls, m) {
-                ctor_name = Some(qname.clone());
-            }
-            methods.push(qname);
-        }
-
+        let methods: Vec<String> = cls
+            .methods
+            .iter()
+            .map(|m| {
+                let qn = format!("{}::{}", cls.name, m.name);
+                if ctor_name.is_none() && is_ctor_method(cls, m) {
+                    ctor_name = Some(qn.clone());
+                }
+                qn
+            })
+            .collect();
         if let Some(ref ctor) = ctor_name {
             self.class_ctors.insert(cls.name.clone(), ctor.clone());
         }
@@ -476,16 +472,13 @@ impl<'a> ModuleCtx<'a> {
         self.class_field_types.insert(cls.name.clone(), field_types);
         let mut bases = cls.bases.clone();
         if self.lang == "ruby"
-            && let Some(full_base) = extract_ruby_superclass(self.source, cls.span)
+            && let Some(full) = extract_ruby_superclass(self.source, cls.span)
+            && !bases.iter().any(|b| b == &full)
         {
-            if bases.is_empty() {
-                bases.push(full_base);
-            } else if !bases.iter().any(|b| b == &full_base) {
-                if bases.len() == 1 && full_base.starts_with(&bases[0]) {
-                    bases[0] = full_base;
-                } else {
-                    bases.push(full_base);
-                }
+            if bases.len() == 1 && full.starts_with(&bases[0]) {
+                bases[0] = full;
+            } else {
+                bases.push(full);
             }
         }
         self.classes.push(MirClass {
@@ -507,26 +500,23 @@ impl<'a> ModuleCtx<'a> {
         for _ in 0..4 {
             let mut changed = false;
             for (name, bases) in &base_map {
-                let mut inherited = Vec::new();
-                let mut inherited_types = Vec::new();
+                let (mut inherited, mut inherited_tys) = (Vec::new(), Vec::new());
                 for b in bases {
-                    let simple_base = b.rsplit(&[':', '.'][..]).next().unwrap_or(b);
-                    if let Some(bf) = self.class_fields.get(simple_base) {
+                    let sb = b.rsplit(&[':', '.'][..]).next().unwrap_or(b);
+                    if let Some(bf) = self.class_fields.get(sb) {
                         inherited.extend(bf.iter().cloned());
                     }
-                    if let Some(bt) = self.class_field_types.get(simple_base) {
-                        inherited_types.extend(bt.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    if let Some(bt) = self.class_field_types.get(sb) {
+                        inherited_tys.extend(bt.iter().map(|(k, v)| (k.clone(), v.clone())));
                     }
                 }
                 if let Some(entry) = self.class_fields.get_mut(name) {
                     for f in inherited {
-                        if entry.insert(f) {
-                            changed = true;
-                        }
+                        changed |= entry.insert(f);
                     }
                 }
                 if let Some(ty_entry) = self.class_field_types.get_mut(name) {
-                    for (k, v) in inherited_types {
+                    for (k, v) in inherited_tys {
                         ty_entry.entry(k).or_insert(v);
                     }
                 }
@@ -563,49 +553,42 @@ impl<'a> ModuleCtx<'a> {
         if depth >= MAX_DEFINE_DEPTH {
             return None;
         }
-        let raw = self.defines.get(name)?;
-        let val = strip_outer_parens(raw.trim());
-        if let Some(op) = parse_c_literal_operand(val) {
-            return Some(op);
-        }
-        if is_simple_ident(val) {
-            return self.eval_define_const_only(val, depth + 1);
-        }
-        eval_const_int_expr(val, &self.defines, depth + 1).map(|v| {
-            Operand::ConstInt(
-                v,
-                MirType::Int {
-                    bits: 64,
-                    signed: true,
-                },
-            )
-        })
+        let val = strip_outer_parens(self.defines.get(name)?.trim());
+        parse_c_literal_operand(val)
+            .or_else(|| {
+                is_simple_ident(val)
+                    .then(|| self.eval_define_const_only(val, depth + 1))
+                    .flatten()
+            })
+            .or_else(|| {
+                eval_const_int_expr(val, &self.defines, depth + 1).map(|v| {
+                    Operand::ConstInt(
+                        v,
+                        MirType::Int {
+                            bits: 64,
+                            signed: true,
+                        },
+                    )
+                })
+            })
     }
 
     fn lower_function(&mut self, hf: &HirFn, enclosing_class: Option<&str>) -> FnId {
-        let class_name = enclosing_class
+        let cls = enclosing_class
             .map(str::to_string)
             .or_else(|| hf.class_name.clone());
-        let qualified_name = match &class_name {
-            Some(cls) => format!("{cls}::{}", hf.name),
-            None => hf.name.clone(),
-        };
-        self.lower_function_inner(hf, class_name, qualified_name, false)
+        let qn = cls
+            .as_deref()
+            .map_or_else(|| hf.name.clone(), |c| format!("{c}::{}", hf.name));
+        self.lower_function_inner(hf, cls, qn, false)
     }
 
-    fn lower_function_with_qname(
-        &mut self,
-        hf: &HirFn,
-        class_name: Option<String>,
-        qualified_name: String,
-    ) -> FnId {
-        self.lower_function_inner(hf, class_name, qualified_name, false)
+    fn lower_function_with_qname(&mut self, hf: &HirFn, cls: Option<String>, qn: String) -> FnId {
+        self.lower_function_inner(hf, cls, qn, false)
     }
 
-    /// Lowers a free function inside a C++ `namespace Foo { ... }`:
-    /// `is_method = false`, `is_constructor = false`, and NO implicit `this` at `LocalId(0)`.
-    fn lower_free_function_with_qname(&mut self, hf: &HirFn, qualified_name: String) -> FnId {
-        self.lower_function_inner(hf, None, qualified_name, true)
+    fn lower_free_function_with_qname(&mut self, hf: &HirFn, qn: String) -> FnId {
+        self.lower_function_inner(hf, None, qn, true)
     }
 
     fn lower_function_inner(
@@ -616,7 +599,6 @@ impl<'a> ModuleCtx<'a> {
         force_free_fn: bool,
     ) -> FnId {
         let fn_id = FnId(self.functions.len() as u32);
-        // Reserve slot so nested LocalFns / Closures get deterministic subsequent FnIds.
         let is_ctor = !force_free_fn
             && (hf.is_constructor
                 || class_name.as_deref().is_some_and(|c| {
@@ -627,11 +609,17 @@ impl<'a> ModuleCtx<'a> {
         let return_ty = hf
             .return_ty
             .as_deref()
-            .map(|t| parse_mir_type(self.lang, t))
-            .unwrap_or(MirType::Unknown);
-
-        let is_test = has_test_annotation(&hf.annotations);
-
+            .map_or(MirType::Unknown, |t| parse_mir_type(self.lang, t));
+        let mut annotations = hf.annotations.clone();
+        if !is_method && matches!(self.lang, "c" | "cpp") {
+            let sig_head = slice_span(self.source, hf.span)
+                .split('(')
+                .next()
+                .unwrap_or("");
+            if has_word(sig_head, "static") {
+                annotations.push("@internal_linkage".to_string());
+            }
+        }
         self.functions.push(MirFn {
             id: fn_id,
             file_id: self.file_id,
@@ -639,17 +627,16 @@ impl<'a> ModuleCtx<'a> {
             class_name: class_name.clone(),
             qualified_name: qualified_name.clone(),
             params: Vec::new(),
-            return_ty: return_ty.clone(),
-            annotations: hf.annotations.clone(),
+            return_ty,
+            annotations,
             is_method,
             is_constructor: is_ctor,
             is_async: hf.is_async,
-            is_test,
+            is_test: has_test_annotation(&hf.annotations),
             locals: Vec::new(),
             blocks: Vec::new(),
             span: span_tuple(hf.span),
         });
-
         let mut fb = FnBuilder::new(
             self,
             qualified_name,
@@ -671,11 +658,8 @@ impl<'a> ModuleCtx<'a> {
         fb.lower_stmts(&hf.body);
         fb.flush_outer_c_fn_ptr_decls();
         let (params, locals, blocks) = fb.finish();
-
         let slot = &mut self.functions[fn_id.index()];
-        slot.params = params;
-        slot.locals = locals;
-        slot.blocks = blocks;
+        (slot.params, slot.locals, slot.blocks) = (params, locals, blocks);
         fn_id
     }
 }
@@ -758,21 +742,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 .first()
                 .is_some_and(|p| matches!(p.name.trim_start_matches('$'), "self" | "this" | "cls"));
             if !explicit_self {
-                let this_id = self.alloc_local(LocalDecl {
-                    name: "this".into(),
-                    ty: MirType::Aggregate,
-                    type_name: self.class_name.clone(),
-                    is_param: true,
-                    is_ref_param: false,
-                    is_const: true,
-                    is_union: false,
-                    stack_array_len: None,
-                    span: self.fn_span,
-                });
+                let mut decl = LocalDecl::simple("this".into(), MirType::Aggregate, self.fn_span);
+                (decl.type_name, decl.is_param, decl.is_const) =
+                    (self.class_name.clone(), true, true);
+                let this_id = self.alloc_local(decl);
                 self.params.push(this_id);
-                self.bind_name("this", this_id);
-                self.bind_name("self", this_id);
-                self.bind_name("$this", this_id);
+                for alias in ["this", "self", "$this"] {
+                    self.bind_name(alias, this_id);
+                }
                 self.this_local = Some(this_id);
             }
         }
@@ -797,17 +774,27 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
             let p_slice = slice_span(self.mctx.source, p.span);
             let clean_name = clean_param_name(&p.name);
-            let raw_ty = p.ty.as_deref().unwrap_or("");
+            let raw_ty_owned: String;
+            let raw_ty = match p.ty.as_deref() {
+                Some(t) if self.mctx.lang == "java" && !t.contains('[') => {
+                    match lang_ops::java_trailing_array_brackets(p_slice, &clean_name) {
+                        Some(br) => {
+                            raw_ty_owned = format!("{}{br}", t.trim());
+                            raw_ty_owned.as_str()
+                        }
+                        None => t,
+                    }
+                }
+                Some(t) => t,
+                None => "",
+            };
             let is_ref = is_ref_param(self.mctx.lang, raw_ty, &p.name, p_slice);
             let is_fn_ptr =
                 raw_ty.contains("(*") || p.name.contains("(*") || p_slice.contains("(*");
             let mut ty = parse_mir_type(self.mctx.lang, raw_ty);
-            // C/C++ pointer declarator (`const char *user_key`, `int *p`) where `*` lives on
-            // the declarator rather than the type specifier: preserve `MirType::Ptr`!
             if matches!(self.mctx.lang, "c" | "cpp")
                 && !is_fn_ptr
-                && !raw_ty.contains('*')
-                && !raw_ty.contains('[')
+                && !raw_ty.contains(['*', '['])
                 && (p.name.contains('*') || p_slice.contains('*'))
             {
                 let elem_bits = ty
@@ -815,32 +802,29 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     .filter(|&b| b > 0)
                     .and_then(|b| u8::try_from(b * 8).ok());
                 ty = MirType::Ptr { elem_bits };
-            }
-            if ty == MirType::Unknown && is_fn_ptr {
+            } else if ty == MirType::Unknown && is_fn_ptr {
                 ty = MirType::Ptr { elem_bits: None };
             }
             let is_union = is_union_type(&self.mctx.unions, raw_ty);
-
-            let type_name = if matches!(self.mctx.lang, "c" | "cpp")
+            let trimmed = raw_ty.trim();
+            let type_name = if trimmed.is_empty() {
+                None
+            } else if matches!(self.mctx.lang, "c" | "cpp")
                 && matches!(ty, MirType::Ptr { .. })
-                && !raw_ty.trim().is_empty()
-                && !raw_ty.contains('*')
+                && !trimmed.contains('*')
             {
-                Some(format!("{} *", raw_ty.trim()))
+                Some(format!("{trimmed} *"))
             } else {
-                (!raw_ty.trim().is_empty()).then(|| raw_ty.trim().to_string())
+                Some(trimmed.to_string())
             };
-            let id = self.alloc_local(LocalDecl {
-                name: clean_name.clone(),
-                ty,
-                type_name,
-                is_param: true,
-                is_ref_param: is_ref,
-                is_const: false,
-                is_union,
-                stack_array_len: None,
-                span: span_tuple(p.span),
-            });
+            let mut decl = LocalDecl::simple(clean_name.clone(), ty, span_tuple(p.span));
+            (
+                decl.type_name,
+                decl.is_param,
+                decl.is_ref_param,
+                decl.is_union,
+            ) = (type_name, true, is_ref, is_union);
+            let id = self.alloc_local(decl);
             if !raw_ty.is_empty() {
                 self.local_raw_tys.insert(id, raw_ty.to_string());
             }
@@ -855,9 +839,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 && matches!(clean_name.as_str(), "self" | "this" | "cls")
             {
                 self.this_local = Some(id);
-                self.bind_name("this", id);
-                self.bind_name("self", id);
-                self.bind_name("$this", id);
+                for alias in ["this", "self", "$this"] {
+                    self.bind_name(alias, id);
+                }
             }
         }
     }
@@ -872,35 +856,27 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             ("response", "Response"),
         ] {
             if referenced.iter().any(|r| r == name) && self.lookup_local(name).is_none() {
-                let id = self.alloc_local(LocalDecl {
-                    name: name.to_string(),
-                    ty: MirType::Aggregate,
-                    type_name: Some(ty_name.to_string()),
-                    is_param: true,
-                    is_ref_param: false,
-                    is_const: true,
-                    is_union: false,
-                    stack_array_len: None,
-                    span: self.fn_span,
-                });
+                let mut decl = LocalDecl::simple(name.into(), MirType::Aggregate, self.fn_span);
+                (decl.type_name, decl.is_param, decl.is_const) = (Some(ty_name.into()), true, true);
+                let id = self.alloc_local(decl);
                 self.bind_name(name, id);
             }
         }
     }
 
-    fn alloc_local(&mut self, spec: LocalDecl) -> LocalId {
+    fn alloc_local(&mut self, s: LocalDecl) -> LocalId {
         let id = LocalId(self.locals.len() as u32);
         self.locals.push(MirLocal {
             id,
-            name: spec.name,
-            ty: spec.ty,
-            type_name: spec.type_name,
-            is_param: spec.is_param,
-            is_ref_param: spec.is_ref_param,
-            is_const: spec.is_const,
-            is_union: spec.is_union,
-            stack_array_len: spec.stack_array_len,
-            span: spec.span,
+            name: s.name,
+            ty: s.ty,
+            type_name: s.type_name,
+            is_param: s.is_param,
+            is_ref_param: s.is_ref_param,
+            is_const: s.is_const,
+            is_union: s.is_union,
+            stack_array_len: s.stack_array_len,
+            span: s.span,
         });
         id
     }
@@ -908,44 +884,25 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     fn alloc_temp(&mut self, ty: MirType, span: (u32, u32)) -> LocalId {
         let idx = self.temp_counter;
         self.temp_counter += 1;
-        self.alloc_local(LocalDecl {
-            name: format!("_t{idx}"),
-            ty,
-            type_name: None,
-            is_param: false,
-            is_ref_param: false,
-            is_const: false,
-            is_union: false,
-            stack_array_len: None,
-            span,
-        })
+        self.alloc_local(LocalDecl::simple(format!("_t{idx}"), ty, span))
     }
 
     fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
     }
-
     fn pop_scope(&mut self) {
         if self.scopes.len() > 1 {
             self.scopes.pop();
         }
     }
-
     fn bind_name(&mut self, name: &str, id: LocalId) {
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.to_string(), id);
+        if let Some(s) = self.scopes.last_mut() {
+            s.insert(name.into(), id);
         }
     }
-
     fn lookup_local(&self, name: &str) -> Option<LocalId> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(&id) = scope.get(name) {
-                return Some(id);
-            }
-        }
-        None
+        self.scopes.iter().rev().find_map(|s| s.get(name).copied())
     }
-
     fn new_block(&mut self) -> BlockId {
         let id = BlockId(self.blocks.len() as u32);
         self.blocks.push(BasicBlock {
@@ -955,12 +912,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         });
         id
     }
-
     fn switch_to(&mut self, bb: BlockId) {
-        self.cur_bb = bb;
-        self.terminated = false;
+        (self.cur_bb, self.terminated) = (bb, false);
     }
-
     fn emit(&mut self, kind: MirInstKind, span: (u32, u32)) {
         if !self.terminated {
             self.blocks[self.cur_bb.index()]
@@ -968,18 +922,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 .push(MirInst { kind, span });
         }
     }
-
     fn terminate(&mut self, term: MirTerm) {
         if !self.terminated {
-            self.blocks[self.cur_bb.index()].term = term;
-            self.terminated = true;
+            (self.blocks[self.cur_bb.index()].term, self.terminated) = (term, true);
         }
     }
-
     fn finish(mut self) -> (Vec<LocalId>, Vec<MirLocal>, Vec<BasicBlock>) {
         if !self.terminated {
-            let end = self.fn_span.1;
-            self.terminate(MirTerm::Return(None, (end, end)));
+            self.terminate(MirTerm::Return(None, (self.fn_span.1, self.fn_span.1)));
         }
         (self.params, self.locals, self.blocks)
     }
@@ -989,92 +939,68 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
 // Shared Pure Syntactic Utility Helpers
 // =============================================================================
 
-/// Language-aware wrapper over [`MirType::from_type_str`] preserving exact signedness
-/// and bit-width for language primitives (notably Java/Kotlin signed 8-bit `byte`/`Byte`
-/// vs C# unsigned 8-bit `byte`, and Java `Character`).
 fn parse_mir_type(lang: &str, raw_ty: &str) -> MirType {
     let trimmed = raw_ty.trim();
     if trimmed.is_empty() {
         return MirType::Unknown;
     }
-    let trimmed = if lang == "csharp" {
-        trimmed.strip_prefix("System.").unwrap_or(trimmed)
-    } else if lang == "java" {
-        trimmed.strip_prefix("java.lang.").unwrap_or(trimmed)
-    } else {
-        trimmed
+    let trimmed = match lang {
+        "csharp" => trimmed.strip_prefix("System.").unwrap_or(trimmed),
+        "java" => trimmed.strip_prefix("java.lang.").unwrap_or(trimmed),
+        _ => trimmed,
     };
-    if lang == "csharp" && !trimmed.contains('[') && !trimmed.contains('*') {
-        let stripped = trimmed.trim_end_matches('?').trim();
-        let base = stripped
+    const QUALS: &[&str] = &[
+        "public",
+        "private",
+        "protected",
+        "static",
+        "readonly",
+        "const",
+        "ref",
+        "out",
+        "in",
+        "final",
+        "volatile",
+        "transient",
+        "val",
+        "var",
+    ];
+    if !trimmed.contains(['[', '*']) {
+        let base = trimmed
+            .trim_end_matches('?')
             .split_whitespace()
-            .rfind(|tok| {
-                !matches!(
-                    *tok,
-                    "public"
-                        | "private"
-                        | "protected"
-                        | "static"
-                        | "readonly"
-                        | "const"
-                        | "ref"
-                        | "out"
-                        | "in"
-                )
-            })
+            .rfind(|t| !QUALS.contains(t))
             .unwrap_or("");
-        if base == "Char" {
+        if (lang == "csharp" && base == "Char") || (lang == "java" && base == "Character") {
             return MirType::Int {
                 bits: 16,
                 signed: false,
             };
         }
-    }
-    if matches!(lang, "java" | "kotlin") && !trimmed.contains('[') && !trimmed.contains('*') {
-        let stripped = trimmed.trim_end_matches('?').trim();
-        let base = stripped
-            .split_whitespace()
-            .rfind(|tok| {
-                !matches!(
-                    *tok,
-                    "final"
-                        | "public"
-                        | "private"
-                        | "protected"
-                        | "static"
-                        | "volatile"
-                        | "transient"
-                        | "const"
-                        | "val"
-                        | "var"
-                )
-            })
-            .unwrap_or("");
-        if matches!(base, "byte" | "Byte") {
+        if matches!(lang, "java" | "kotlin") && matches!(base, "byte" | "Byte") {
             return MirType::Int {
                 bits: 8,
                 signed: true,
-            };
-        }
-        if lang == "java" && base == "Character" {
-            return MirType::Int {
-                bits: 16,
-                signed: false,
             };
         }
     }
     MirType::from_type_str(lang, trimmed)
 }
 
-/// Returns `true` strictly when explicit test-framework annotations/decorators are present
-/// (`@pytest.mark.*`, `@Test`, `#[test]`, `[Fact]`, `[Theory]`, `[TestMethod]`).
-/// Unannotated functions merely named `test_*` are NEVER skipped.
 fn has_test_annotation(annotations: &[String]) -> bool {
+    const LEAVES: &[&str] = &[
+        "test",
+        "fact",
+        "theory",
+        "testmethod",
+        "parameterizedtest",
+        "repeatedtest",
+        "unittest",
+    ];
     annotations.iter().any(|ann| {
         let low = ann
             .trim()
-            .trim_start_matches('@')
-            .trim_start_matches("#[")
+            .trim_start_matches(['@', '[', '#'])
             .trim_start_matches('[')
             .trim_end_matches(']')
             .split('(')
@@ -1082,20 +1008,7 @@ fn has_test_annotation(annotations: &[String]) -> bool {
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        if low.contains("pytest") {
-            return true;
-        }
-        let leaf = low.rsplit(['.', ':', ' ']).next().unwrap_or("");
-        matches!(
-            leaf,
-            "test"
-                | "fact"
-                | "theory"
-                | "testmethod"
-                | "parameterizedtest"
-                | "repeatedtest"
-                | "unittest"
-        )
+        low.contains("pytest") || LEAVES.contains(&low.rsplit(['.', ':', ' ']).next().unwrap_or(""))
     })
 }
 
@@ -1105,13 +1018,9 @@ fn span_tuple(s: Span) -> (u32, u32) {
 }
 
 fn slice_span(source: &str, span: Span) -> &str {
-    let start = span.start as usize;
-    let end = (span.end as usize).min(source.len());
-    if start <= end && source.is_char_boundary(start) && source.is_char_boundary(end) {
-        &source[start..end]
-    } else {
-        ""
-    }
+    source
+        .get(span.start as usize..(span.end as usize).min(source.len()))
+        .unwrap_or("")
 }
 
 fn lower_literal(lit: &HirLiteral) -> Operand {
@@ -1144,17 +1053,15 @@ fn collect_target_names(target: &HirTarget) -> Vec<String> {
     let mut out = Vec::new();
     match target {
         HirTarget::Ident(name) => out.push(clean_var_name(name)),
-        HirTarget::Destructure(items) => {
-            for item in items {
-                out.extend(collect_target_names(item));
-            }
-        }
+        HirTarget::Destructure(items) => items
+            .iter()
+            .for_each(|i| out.extend(collect_target_names(i))),
         HirTarget::Field { .. } | HirTarget::Index { .. } | HirTarget::Wildcard => {}
     }
     out
 }
 
-fn clean_param_name(raw: &str) -> String {
+fn clean_decl_name(raw: &str, strip_dollar: bool) -> String {
     let s = raw.trim();
     if let Some(lp) = s.find("(*") {
         let rest = s[lp + 2..].trim_start();
@@ -1163,32 +1070,28 @@ fn clean_param_name(raw: &str) -> String {
             return rest[..nlen].to_string();
         }
     }
-    s.trim_start_matches(&['&', '*', '$'][..])
-        .trim()
-        .to_string()
+    let trim = if strip_dollar {
+        &['&', '*', '$'][..]
+    } else {
+        &['&', '*'][..]
+    };
+    s.trim_start_matches(trim).trim().to_string()
+}
+
+fn clean_param_name(raw: &str) -> String {
+    clean_decl_name(raw, true)
 }
 
 fn clean_var_name(raw: &str) -> String {
-    let s = raw.trim();
-    if let Some(lp) = s.find("(*") {
-        let rest = s[lp + 2..].trim_start();
-        let nlen = rest.bytes().take_while(|&b| is_ident_continue(b)).count();
-        if nlen > 0 {
-            return rest[..nlen].to_string();
-        }
-    }
-    s.trim_start_matches(&['&', '*'][..]).trim().to_string()
+    clean_decl_name(raw, false)
 }
 
 fn is_ref_param(lang: &str, raw_ty: &str, raw_name: &str, slice: &str) -> bool {
     match lang {
         "cpp" => contains_single_amp(raw_ty) || contains_single_amp(slice),
-        "csharp" => {
-            has_word(raw_ty, "ref")
-                || has_word(raw_ty, "out")
-                || has_word(slice, "ref")
-                || has_word(slice, "out")
-        }
+        "csharp" => ["ref", "out"]
+            .iter()
+            .any(|w| has_word(raw_ty, w) || has_word(slice, w)),
         "php" | "php_only" => {
             raw_name.trim_start().starts_with('&')
                 || contains_single_amp(raw_ty)
@@ -1199,20 +1102,14 @@ fn is_ref_param(lang: &str, raw_ty: &str, raw_name: &str, slice: &str) -> bool {
 }
 
 fn is_ref_local(lang: &str, raw_ty: &str, decl_slice: &str) -> bool {
-    if lang != "cpp" {
-        return false;
-    }
-    if contains_single_amp(raw_ty) {
-        return true;
-    }
-    // Check only the declaration LHS before `=` so `int x = a & b;` is never misclassified.
-    let lhs = decl_slice.split('=').next().unwrap_or(decl_slice);
-    contains_single_amp(lhs)
+    lang == "cpp"
+        && (contains_single_amp(raw_ty)
+            || contains_single_amp(decl_slice.split('=').next().unwrap_or(decl_slice)))
 }
 
 fn has_word(s: &str, word: &str) -> bool {
     s.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .any(|tok| tok == word)
+        .any(|t| t == word)
 }
 
 fn extract_ruby_superclass(source: &str, cls_span: Span) -> Option<String> {
@@ -1237,37 +1134,33 @@ fn is_ruby_controller_bases(bases: &[String]) -> bool {
 }
 
 fn is_ruby_method_public(source: &str, cls_span: Span, method_span: Span) -> bool {
-    let start = cls_span.start as usize;
-    let mstart = (method_span.start as usize).min(source.len());
-    if start >= mstart || !source.is_char_boundary(start) || !source.is_char_boundary(mstart) {
+    let (start, mstart) = (
+        cls_span.start as usize,
+        (method_span.start as usize).min(source.len()),
+    );
+    let Some(prefix) = (start < mstart)
+        .then(|| source.get(start..mstart))
+        .flatten()
+    else {
         return true;
-    }
-    let line_prefix = source[start..mstart]
-        .rsplit('\n')
-        .next()
-        .unwrap_or("")
-        .trim();
-    if matches!(line_prefix, "private" | "protected") {
+    };
+    if matches!(
+        prefix.rsplit('\n').next().unwrap_or("").trim(),
+        "private" | "protected"
+    ) {
         return false;
     }
-    let (mut depth, mut is_public, mut first) = (0i32, true, true);
-    for raw_line in source[start..mstart].lines() {
+    let (mut depth, mut is_public) = (0i32, true);
+    for raw_line in prefix.lines().skip(1) {
         let line = raw_line.split('#').next().unwrap_or("").trim();
-        if first {
-            first = false;
-            continue;
-        }
-        if line.is_empty() {
-            continue;
-        }
         let kw = line
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
             .next()
             .unwrap_or("");
-        if depth == 0 {
+        if depth == 0 && line == kw {
             match kw {
-                "private" | "protected" if line == kw => is_public = false,
-                "public" if line == kw => is_public = true,
+                "private" | "protected" => is_public = false,
+                "public" => is_public = true,
                 _ => {}
             }
         }
@@ -1292,31 +1185,206 @@ fn is_ruby_method_public(source: &str, cls_span: Span, method_span: Span) -> boo
     is_public
 }
 
-/// Detects HTTP route / server handler registration calls (`*.get("/...", fn)`, `*.post(...)`,
-/// `*.put(...)`, `*.delete(...)`, `*.patch(...)`, `*.use(...)`, `*.all(...)`,
-/// `createServer(fn)`, `http.HandleFunc("/...", fn)`).
-fn is_route_registration_call(lang: &str, source: &str, callee: &HirExpr, args: &[HirArg]) -> bool {
-    if args.is_empty() {
-        return false;
+struct RecoveredCppGlobal {
+    name: String,
+    ty: Option<String>,
+    init: Option<HirExpr>,
+    is_const: bool,
+    is_static: bool,
+    span: Span,
+}
+
+fn recover_cpp_file_items(
+    source: &str,
+    hir_fns: &[HirFn],
+) -> (Vec<(usize, HirFn)>, Vec<RecoveredCppGlobal>) {
+    let mut rec_fns = Vec::new();
+    for (idx, hf) in hir_fns.iter().enumerate() {
+        if !hf.name.is_empty() || !hf.body.is_empty() {
+            continue;
+        }
+        let Some((off, stripped)) = strip_cpp_leading_specifiers(slice_span(source, hf.span))
+        else {
+            continue;
+        };
+        let (os, oe) = (
+            hf.span.start as usize + off,
+            (hf.span.end as usize).min(source.len()),
+        );
+        if let Some(mut rec) = switch::with_cached_parser("cpp", |p| {
+            lower_to_hir("cpp", &p.parse(stripped).ok()?, stripped)
+                .functions
+                .into_iter()
+                .find(|f| !f.name.is_empty())
+        })
+        .flatten()
+        {
+            lang_ops::SpanRebase(0, os, oe).func(&mut rec);
+            rec_fns.push((idx, rec));
+        }
     }
+    let mut rec_globals = Vec::new();
+    if source.contains("static") || source.contains("const") || source.contains("namespace") {
+        let ranges = switch::with_cached_parser("cpp", |p| {
+            let mut out = Vec::new();
+            collect_cpp_qualified_decl_ranges(p.parse(source).ok()?.root(), &mut out);
+            Some(out)
+        })
+        .flatten()
+        .unwrap_or_default();
+        for (os, oe, is, ie, is_static, qual_const) in ranges {
+            let Some(inner) = source.get(is..ie).filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            let lhs = source
+                .get(os..oe)
+                .unwrap_or("")
+                .split('=')
+                .next()
+                .unwrap_or("");
+            let is_const = qual_const || has_word(lhs, "const") || has_word(lhs, "constexpr");
+            let stmts = switch::with_cached_parser("cpp", |p| {
+                Some(lower_to_hir("cpp", &p.parse(inner).ok()?, inner).top_stmts)
+            })
+            .flatten()
+            .unwrap_or_default();
+            for st in stmts {
+                let HirStmt::VarDecl {
+                    target,
+                    ty,
+                    mut init,
+                    ..
+                } = st
+                else {
+                    continue;
+                };
+                init.iter_mut()
+                    .for_each(|e| lang_ops::SpanRebase(0, is, ie).expr(e));
+                for name in collect_target_names(&target) {
+                    if init.is_none() && is_c_fn_prototype(inner.trim(), &name) {
+                        continue;
+                    }
+                    rec_globals.push(RecoveredCppGlobal {
+                        name,
+                        ty: ty.clone(),
+                        init: init.clone(),
+                        is_const,
+                        is_static,
+                        span: Span::new(os as u32, oe as u32),
+                    });
+                }
+            }
+        }
+    }
+    (rec_fns, rec_globals)
+}
+
+fn collect_cpp_qualified_decl_ranges(
+    node: NodeRef<'_, '_>,
+    out: &mut Vec<(usize, usize, usize, usize, bool, bool)>,
+) {
+    match node.kind() {
+        "translation_unit"
+        | "declaration_list"
+        | "declaration_or_definition"
+        | "namespace_definition" => {
+            node.children()
+                .for_each(|ch| collect_cpp_qualified_decl_ranges(ch, out));
+        }
+        "declaration" => {
+            let outer = node.byte_range();
+            let (mut cur, mut is_static, mut is_const, mut unwrapped) = (node, false, false, false);
+            loop {
+                let (mut inner_decl, mut saw_qual) = (None, false);
+                for ch in cur.children() {
+                    match ch.kind() {
+                        "keyword_static" => (is_static, saw_qual) = (true, true),
+                        "keyword_const" | "keyword_constexpr" => {
+                            (is_const, saw_qual) = (true, true)
+                        }
+                        "keyword_inline"
+                        | "keyword_extern"
+                        | "keyword_mutable"
+                        | "keyword_thread_local"
+                        | "keyword_volatile" => saw_qual = true,
+                        "declaration" => inner_decl = Some(ch),
+                        _ => {}
+                    }
+                }
+                if saw_qual && let Some(next) = inner_decl {
+                    (unwrapped, cur) = (true, next);
+                } else {
+                    break;
+                }
+            }
+            if unwrapped {
+                let r = cur.byte_range();
+                out.push((outer.start, outer.end, r.start, r.end, is_static, is_const));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn strip_cpp_leading_specifiers(slice: &str) -> Option<(usize, &str)> {
+    const SPECS: &[&str] = &[
+        "static",
+        "inline",
+        "constexpr",
+        "consteval",
+        "constinit",
+        "virtual",
+        "friend",
+        "explicit",
+    ];
+    let (mut off, mut any) = (0usize, false);
+    loop {
+        off += slice[off..].len() - slice[off..].trim_start().len();
+        let rest = &slice[off..];
+        if lang_ops::starts_with_kw(rest, "extern") {
+            let a = rest["extern".len()..].trim_start();
+            off = a
+                .strip_prefix("\"C\"")
+                .or_else(|| a.strip_prefix("\"C++\""))
+                .map_or(off + "extern".len(), |r| slice.len() - r.len());
+            any = true;
+        } else if let Some(kw) = SPECS.iter().find(|k| lang_ops::starts_with_kw(rest, k)) {
+            (off, any) = (off + kw.len(), true);
+        } else {
+            break;
+        }
+    }
+    any.then(|| (off, &slice[off..]))
+}
+
+fn is_c_fn_prototype(decl_slice: &str, name: &str) -> bool {
+    !name.is_empty()
+        && !decl_slice.contains('=')
+        && !decl_slice.contains("(*")
+        && lang_ops::find_whole_word(decl_slice, name).is_some_and(|pos| {
+            let after = decl_slice[pos + name.len()..].trim_start();
+            after.starts_with('(') && lang_ops::find_matching_delim(after, 0, b'(', b')').is_some()
+        })
+}
+
+fn is_route_registration_call(lang: &str, source: &str, callee: &HirExpr, args: &[HirArg]) -> bool {
     let leaf = match callee {
         HirExpr::Field { field, .. } => field.as_str(),
         HirExpr::Ident { name, .. } => name.as_str(),
         _ => return false,
     };
+    if args.is_empty() {
+        return false;
+    }
     let low = leaf.to_ascii_lowercase();
     if matches!(low.as_str(), "createserver" | "handlefunc") {
         return true;
     }
     let has_path = args.first().is_some_and(|a| {
-        matches!(
-            &a.value,
-            HirExpr::Lit { value: HirLiteral::Str(s), .. } if s.starts_with('/') || s == "*"
-        )
+        matches!(&a.value, HirExpr::Lit { value: HirLiteral::Str(s), .. } if s.starts_with('/') || s == "*")
     });
     let has_multi_cb = args.iter().any(|a| {
-        matches!(&a.value, HirExpr::Closure { params, span, .. }
-            if lang_ops::recover_closure_params(lang, source, *span, params).len() >= 2)
+        matches!(&a.value, HirExpr::Closure { params, span, .. } if lang_ops::recover_closure_params(lang, source, *span, params).len() >= 2)
     });
     if matches!(
         low.as_str(),
@@ -1355,16 +1423,16 @@ fn arithmetic_binop_type(lv: &Operand, lt: MirType, rv: &Operand, rt: MirType) -
 
 fn unwrap_ruby_scope_call<'e>(callee: &'e HirExpr, args: &'e [HirArg]) -> Option<&'e HirExpr> {
     if matches!(callee, HirExpr::Ident { .. })
-        && args.len() == 1
+        && let [a0] = args
         && let HirExpr::Call {
             callee: ic,
             args: ia,
             ..
-        } = &args[0].value
+        } = &a0.value
         && matches!(ic.as_ref(), HirExpr::Ident { name, .. } if name == "::")
-        && ia.len() == 1
+        && let [ia0] = ia.as_slice()
     {
-        return Some(&ia[0].value);
+        return Some(&ia0.value);
     }
     None
 }
@@ -1377,16 +1445,16 @@ fn unwrap_ruby_kw_arg(arg: &HirArg) -> Option<(&str, &HirExpr)> {
             ..
         } = &arg.value
         && let HirExpr::Ident { name: kw, .. } = kc.as_ref()
-        && ka.len() == 1
+        && let [ka0] = ka.as_slice()
         && let HirExpr::Call {
             callee: cc,
             args: va,
             ..
-        } = &ka[0].value
+        } = &ka0.value
         && matches!(cc.as_ref(), HirExpr::Ident { name, .. } if name == ":")
-        && va.len() == 1
+        && let [va0] = va.as_slice()
     {
-        return Some((kw.as_str(), &va[0].value));
+        return Some((kw.as_str(), &va0.value));
     }
     None
 }

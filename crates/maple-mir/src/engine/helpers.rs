@@ -8,7 +8,7 @@ use maple_lower::charset::hazards_cleared_by_charset;
 use maple_lower::host_context::HtmlHostContext;
 use maple_vm::oracle::{NoninterferenceWitness, SinkGrammar, check_noninterference};
 
-use crate::ir::{AllocKind, MirType, Operand, Place};
+use crate::ir::{AllocKind, LocalId, MirFn, MirInstKind, MirType, Operand, Place, Rvalue};
 use crate::state::{DeallocKind, MemFault, MirState, MirVal, NumInterval, StrDomain, StrPiece};
 use crate::summary::SinkTemplate;
 
@@ -120,53 +120,39 @@ pub(super) fn extract_template_holes(
     tpl: &str,
     syntax: catalog::TemplateSyntax,
 ) -> Vec<(usize, usize, String, bool)> {
+    let first_ident = |inner: &str| {
+        inner
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .find(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string()
+    };
     let mut holes = Vec::new();
     match syntax {
         catalog::TemplateSyntax::BraceDouble => {
             let bytes = tpl.as_bytes();
             let mut i = 0usize;
             while i + 3 < bytes.len() {
-                if bytes[i..].starts_with(b"{{{")
-                    && let Some(rel) = tpl[i + 3..].find("}}}")
+                if let Some((open, close, force_raw)) = [
+                    (b"{{{".as_slice(), "}}}", true),
+                    (b"{!!".as_slice(), "!!}", true),
+                    (b"{{".as_slice(), "}}", false),
+                ]
+                .into_iter()
+                .find(|(o, _, _)| bytes[i..].starts_with(o))
+                    && let Some(rel) = tpl[i + open.len()..].find(close)
                 {
-                    let inner = tpl[i + 3..i + 3 + rel].trim();
-                    let var = inner
-                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
-                    holes.push((i, i + 3 + rel + 3, var, true));
-                    i = i + 3 + rel + 3;
-                    continue;
-                }
-                if bytes[i..].starts_with(b"{!!")
-                    && let Some(rel) = tpl[i + 3..].find("!!}")
-                {
-                    let inner = tpl[i + 3..i + 3 + rel].trim();
-                    let var = inner
-                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
-                    holes.push((i, i + 3 + rel + 3, var, true));
-                    i = i + 3 + rel + 3;
-                    continue;
-                }
-                if bytes[i..].starts_with(b"{{")
-                    && let Some(rel) = tpl[i + 2..].find("}}")
-                {
-                    let inner = tpl[i + 2..i + 2 + rel].trim();
-                    let var = inner
-                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
-                    let raw = inner.split('|').skip(1).any(|flt| {
-                        let f = flt.trim().to_ascii_lowercase();
-                        matches!(f.as_str(), "safe" | "raw" | "unescape")
-                    });
-                    holes.push((i, i + 2 + rel + 2, var, raw));
-                    i = i + 2 + rel + 2;
+                    let inner = tpl[i + open.len()..i + open.len() + rel].trim();
+                    let raw = force_raw
+                        || inner.split('|').skip(1).any(|flt| {
+                            matches!(
+                                flt.trim().to_ascii_lowercase().as_str(),
+                                "safe" | "raw" | "unescape"
+                            )
+                        });
+                    let end = i + open.len() + rel + close.len();
+                    holes.push((i, end, first_ident(inner), raw));
+                    i = end;
                     continue;
                 }
                 i += 1;
@@ -189,12 +175,7 @@ pub(super) fn extract_template_holes(
                             && !low.starts_with("h(")
                             && !low.contains("html_escape")
                             && !low.contains("escape_html"));
-                    let var = inner
-                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                        .find(|s| !s.is_empty())
-                        .unwrap_or("")
-                        .to_string();
-                    holes.push((i, i + 3 + rel + 2, var, raw));
+                    holes.push((i, i + 3 + rel + 2, first_ident(inner), raw));
                     i = i + 3 + rel + 2;
                     continue;
                 }
@@ -258,29 +239,21 @@ pub(super) fn base64_encode_bytes(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(TABLE[((n >> 18) & 63) as usize] as char);
         out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
         } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 63) as usize] as char);
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
         } else {
-            out.push('=');
-        }
+            '='
+        });
     }
     out
 }
@@ -463,20 +436,7 @@ pub(super) fn format_str_domain(fmt: &StrDomain, args: &[MirVal], mir: &MirState
                 if !lit_buf.is_empty() {
                     parts.push(StrDomain::constant(std::mem::take(&mut lit_buf)));
                 }
-                if matches!(
-                    spec,
-                    b'd' | b'i'
-                        | b'u'
-                        | b'o'
-                        | b'x'
-                        | b'X'
-                        | b'f'
-                        | b'F'
-                        | b'e'
-                        | b'E'
-                        | b'g'
-                        | b'G'
-                ) {
+                if b"diuoxXfFeEgG".contains(&spec) {
                     parts.push(StrDomain::numeric_clean());
                 } else if let Some(av) = args.get(arg_idx) {
                     parts.push(mir.resolve_str_domain(av));
@@ -527,67 +487,46 @@ pub(super) fn format_str_domain(fmt: &StrDomain, args: &[MirVal], mir: &MirState
 }
 
 pub(super) fn is_stdout_stderr_receiver(recv_lower: Option<&str>) -> bool {
-    let Some(r) = recv_lower else {
+    let Some(clean) = recv_lower.map(str::trim) else {
         return false;
     };
-    let clean = r.trim();
-    matches!(
-        clean,
-        "system.out"
-            | "system.err"
-            | "console"
-            | "stdout"
-            | "stderr"
-            | "std::cout"
-            | "std::cerr"
-            | "cout"
-            | "cerr"
-            | "process.stdout"
-            | "process.stderr"
-            | "sys.stdout"
-            | "sys.stderr"
-    ) || clean.ends_with(".system.out")
+    const STDOUT_RECVS: &str = "system.out system.err console stdout stderr std::cout std::cerr cout cerr process.stdout process.stderr sys.stdout sys.stderr";
+    STDOUT_RECVS.split(' ').any(|r| r == clean)
+        || clean.ends_with(".system.out")
         || clean.ends_with(".system.err")
+}
+
+#[inline]
+const fn int_ty(bits: u8, signed: bool) -> MirType {
+    MirType::Int { bits, signed }
+}
+
+#[inline]
+const fn flt_ty(bits: u8) -> MirType {
+    MirType::Float { bits }
+}
+
+/// Maps a lowercase primitive numeric type identifier (`byte`, `int32`, `double`, etc.)
+/// to its exact [`MirType`] in `lang`.
+pub(super) fn primitive_numeric_type(lang: &str, name: &str) -> Option<MirType> {
+    match name {
+        "sbyte" => Some(int_ty(8, true)),
+        "byte" => Some(int_ty(8, lang != "csharp")),
+        "short" | "int16" => Some(int_ty(16, true)),
+        "ushort" | "uint16" => Some(int_ty(16, false)),
+        "int" | "int32" => Some(int_ty(32, true)),
+        "uint" | "uint32" => Some(int_ty(32, false)),
+        "long" | "int64" => Some(int_ty(64, true)),
+        "ulong" | "uint64" => Some(int_ty(64, false)),
+        "float" | "single" => Some(flt_ty(32)),
+        "double" | "decimal" => Some(flt_ty(64)),
+        _ => None,
+    }
 }
 
 /// Resolves standard language numeric boundary constants (`Byte.MAX_VALUE`, `Integer.MAX_VALUE`,
 /// `sbyte.MaxValue`, `double.MaxValue`, `CHAR_MAX`, `INT_MAX`, `i32::MAX`, etc.).
 pub(super) fn lookup_numeric_limit_const(path: &str) -> Option<MirVal> {
-    let i8_t = MirType::Int {
-        bits: 8,
-        signed: true,
-    };
-    let u8_t = MirType::Int {
-        bits: 8,
-        signed: false,
-    };
-    let i16_t = MirType::Int {
-        bits: 16,
-        signed: true,
-    };
-    let u16_t = MirType::Int {
-        bits: 16,
-        signed: false,
-    };
-    let i32_t = MirType::Int {
-        bits: 32,
-        signed: true,
-    };
-    let u32_t = MirType::Int {
-        bits: 32,
-        signed: false,
-    };
-    let i64_t = MirType::Int {
-        bits: 64,
-        signed: true,
-    };
-    let u64_t = MirType::Int {
-        bits: 64,
-        signed: false,
-    };
-    let f32_t = MirType::Float { bits: 32 };
-    let f64_t = MirType::Float { bits: 64 };
-
     let norm_owned = path.replace("::", ".");
     let norm = norm_owned
         .strip_prefix("java.lang.")
@@ -595,53 +534,59 @@ pub(super) fn lookup_numeric_limit_const(path: &str) -> Option<MirVal> {
         .unwrap_or(norm_owned.as_str());
     match norm {
         "Byte.MAX_VALUE" | "sbyte.MaxValue" | "SByte.MaxValue" | "SCHAR_MAX" | "CHAR_MAX"
-        | "i8.MAX" => Some(MirVal::from_int(i128::from(i8::MAX), i8_t)),
+        | "i8.MAX" => Some(MirVal::from_int(i128::from(i8::MAX), int_ty(8, true))),
         "Byte.MIN_VALUE" | "sbyte.MinValue" | "SByte.MinValue" | "SCHAR_MIN" | "CHAR_MIN"
-        | "i8.MIN" => Some(MirVal::from_int(i128::from(i8::MIN), i8_t)),
+        | "i8.MIN" => Some(MirVal::from_int(i128::from(i8::MIN), int_ty(8, true))),
         "byte.MaxValue" | "Byte.MaxValue" | "UCHAR_MAX" | "u8.MAX" => {
-            Some(MirVal::from_int(i128::from(u8::MAX), u8_t))
+            Some(MirVal::from_int(i128::from(u8::MAX), int_ty(8, false)))
         }
-        "byte.MinValue" | "Byte.MinValue" | "u8.MIN" => Some(MirVal::from_int(0, u8_t)),
+        "byte.MinValue" | "Byte.MinValue" | "u8.MIN" => Some(MirVal::from_int(0, int_ty(8, false))),
         "Short.MAX_VALUE" | "short.MaxValue" | "Int16.MaxValue" | "SHRT_MAX" | "i16.MAX" => {
-            Some(MirVal::from_int(i128::from(i16::MAX), i16_t))
+            Some(MirVal::from_int(i128::from(i16::MAX), int_ty(16, true)))
         }
         "Short.MIN_VALUE" | "short.MinValue" | "Int16.MinValue" | "SHRT_MIN" | "i16.MIN" => {
-            Some(MirVal::from_int(i128::from(i16::MIN), i16_t))
+            Some(MirVal::from_int(i128::from(i16::MIN), int_ty(16, true)))
         }
         "ushort.MaxValue" | "UInt16.MaxValue" | "USHRT_MAX" | "u16.MAX" => {
-            Some(MirVal::from_int(i128::from(u16::MAX), u16_t))
+            Some(MirVal::from_int(i128::from(u16::MAX), int_ty(16, false)))
         }
-        "ushort.MinValue" | "UInt16.MinValue" | "u16.MIN" => Some(MirVal::from_int(0, u16_t)),
+        "ushort.MinValue" | "UInt16.MinValue" | "u16.MIN" => {
+            Some(MirVal::from_int(0, int_ty(16, false)))
+        }
         "Integer.MAX_VALUE" | "int.MaxValue" | "Int32.MaxValue" | "INT_MAX" | "i32.MAX" => {
-            Some(MirVal::from_int(i128::from(i32::MAX), i32_t))
+            Some(MirVal::from_int(i128::from(i32::MAX), int_ty(32, true)))
         }
         "Integer.MIN_VALUE" | "int.MinValue" | "Int32.MinValue" | "INT_MIN" | "i32.MIN" => {
-            Some(MirVal::from_int(i128::from(i32::MIN), i32_t))
+            Some(MirVal::from_int(i128::from(i32::MIN), int_ty(32, true)))
         }
         "uint.MaxValue" | "UInt32.MaxValue" | "UINT_MAX" | "u32.MAX" => {
-            Some(MirVal::from_int(i128::from(u32::MAX), u32_t))
+            Some(MirVal::from_int(i128::from(u32::MAX), int_ty(32, false)))
         }
-        "uint.MinValue" | "UInt32.MinValue" | "u32.MIN" => Some(MirVal::from_int(0, u32_t)),
+        "uint.MinValue" | "UInt32.MinValue" | "u32.MIN" => {
+            Some(MirVal::from_int(0, int_ty(32, false)))
+        }
         "Long.MAX_VALUE" | "long.MaxValue" | "Int64.MaxValue" | "LONG_MAX" | "LLONG_MAX"
-        | "i64.MAX" => Some(MirVal::from_int(i128::from(i64::MAX), i64_t)),
+        | "i64.MAX" => Some(MirVal::from_int(i128::from(i64::MAX), int_ty(64, true))),
         "Long.MIN_VALUE" | "long.MinValue" | "Int64.MinValue" | "LONG_MIN" | "LLONG_MIN"
-        | "i64.MIN" => Some(MirVal::from_int(i128::from(i64::MIN), i64_t)),
+        | "i64.MIN" => Some(MirVal::from_int(i128::from(i64::MIN), int_ty(64, true))),
         "ulong.MaxValue" | "UInt64.MaxValue" | "ULONG_MAX" | "ULLONG_MAX" | "SIZE_MAX"
-        | "u64.MAX" => Some(MirVal::from_int(i128::from(u64::MAX), u64_t)),
-        "ulong.MinValue" | "UInt64.MinValue" | "u64.MIN" => Some(MirVal::from_int(0, u64_t)),
-        "Float.MAX_VALUE" | "float.MaxValue" | "Single.MaxValue" | "FLT_MAX" | "f32.MAX" => {
-            Some(MirVal::from_float(f64::from(f32::MAX), f32_t))
+        | "u64.MAX" => Some(MirVal::from_int(i128::from(u64::MAX), int_ty(64, false))),
+        "ulong.MinValue" | "UInt64.MinValue" | "u64.MIN" => {
+            Some(MirVal::from_int(0, int_ty(64, false)))
         }
-        "Float.MIN_VALUE" => Some(MirVal::from_float(f64::from(f32::MIN_POSITIVE), f32_t)),
+        "Float.MAX_VALUE" | "float.MaxValue" | "Single.MaxValue" | "FLT_MAX" | "f32.MAX" => {
+            Some(MirVal::from_float(f64::from(f32::MAX), flt_ty(32)))
+        }
+        "Float.MIN_VALUE" => Some(MirVal::from_float(f64::from(f32::MIN_POSITIVE), flt_ty(32))),
         "float.MinValue" | "Single.MinValue" | "f32.MIN" => {
-            Some(MirVal::from_float(f64::from(f32::MIN), f32_t))
+            Some(MirVal::from_float(f64::from(f32::MIN), flt_ty(32)))
         }
         "Double.MAX_VALUE" | "double.MaxValue" | "Double.MaxValue" | "DBL_MAX" | "f64.MAX" => {
-            Some(MirVal::from_float(f64::MAX, f64_t))
+            Some(MirVal::from_float(f64::MAX, flt_ty(64)))
         }
-        "Double.MIN_VALUE" => Some(MirVal::from_float(f64::MIN_POSITIVE, f64_t)),
+        "Double.MIN_VALUE" => Some(MirVal::from_float(f64::MIN_POSITIVE, flt_ty(64))),
         "double.MinValue" | "Double.MinValue" | "f64.MIN" => {
-            Some(MirVal::from_float(f64::MIN, f64_t))
+            Some(MirVal::from_float(f64::MIN, flt_ty(64)))
         }
         _ => None,
     }
@@ -675,93 +620,46 @@ pub(super) fn resolve_numeric_parser_type(
     full: &str,
     is_random_recv: bool,
 ) -> Option<(MirType, bool)> {
-    let i8_t = MirType::Int {
-        bits: 8,
-        signed: true,
-    };
-    let u8_t = MirType::Int {
-        bits: 8,
-        signed: false,
-    };
-    let i16_t = MirType::Int {
-        bits: 16,
-        signed: true,
-    };
-    let u16_t = MirType::Int {
-        bits: 16,
-        signed: false,
-    };
-    let i32_t = MirType::Int {
-        bits: 32,
-        signed: true,
-    };
-    let u32_t = MirType::Int {
-        bits: 32,
-        signed: false,
-    };
-    let i64_t = MirType::Int {
-        bits: 64,
-        signed: true,
-    };
-    let u64_t = MirType::Int {
-        bits: 64,
-        signed: false,
-    };
-    let f32_t = MirType::Float { bits: 32 };
-    let f64_t = MirType::Float { bits: 64 };
-
     match leaf {
         // Java `Byte.parseByte`, `Short.parseShort`, `Integer.parseInt`, `Long.parseLong`, `Float.parseFloat`, `Double.parseDouble`
-        "parsebyte" => Some((i8_t, false)),
-        "parseshort" => Some((i16_t, false)),
-        "parseint" => Some((i32_t, false)),
-        "parselong" => Some((i64_t, false)),
-        "parsefloat" => Some((f32_t, false)),
-        "parsedouble" => Some((f64_t, false)),
+        "parsebyte" => Some((int_ty(8, true), false)),
+        "parseshort" => Some((int_ty(16, true), false)),
+        "parseint" => Some((int_ty(32, true), false)),
+        "parselong" => Some((int_ty(64, true), false)),
+        "parsefloat" => Some((flt_ty(32), false)),
+        "parsedouble" => Some((flt_ty(64), false)),
         // C# `Convert.To*`
-        "tosbyte" => Some((i8_t, false)),
-        "tobyte" => Some((u8_t, false)),
-        "toint16" => Some((i16_t, false)),
-        "touint16" => Some((u16_t, false)),
-        "toint32" => Some((i32_t, false)),
-        "touint32" => Some((u32_t, false)),
-        "toint64" => Some((i64_t, false)),
-        "touint64" => Some((u64_t, false)),
-        "tosingle" => Some((f32_t, false)),
-        "todouble" => Some((f64_t, false)),
+        "tosbyte" => Some((int_ty(8, true), false)),
+        "tobyte" => Some((int_ty(8, false), false)),
+        "toint16" => Some((int_ty(16, true), false)),
+        "touint16" => Some((int_ty(16, false), false)),
+        "toint32" => Some((int_ty(32, true), false)),
+        "touint32" => Some((int_ty(32, false), false)),
+        "toint64" => Some((int_ty(64, true), false)),
+        "touint64" => Some((int_ty(64, false), false)),
+        "tosingle" => Some((flt_ty(32), false)),
+        "todouble" => Some((flt_ty(64), false)),
         // Java `Scanner.nextByte/nextShort/nextInt/nextLong/nextFloat/nextDouble` (NEVER on `Random`!)
-        "nextbyte" if !is_random_recv => Some((i8_t, true)),
-        "nextshort" if !is_random_recv => Some((i16_t, true)),
-        "nextint" if !is_random_recv => Some((i32_t, true)),
-        "nextlong" if !is_random_recv => Some((i64_t, true)),
-        "nextfloat" if !is_random_recv => Some((f32_t, true)),
-        "nextdouble" if !is_random_recv => Some((f64_t, true)),
+        "nextbyte" if !is_random_recv => Some((int_ty(8, true), true)),
+        "nextshort" if !is_random_recv => Some((int_ty(16, true), true)),
+        "nextint" if !is_random_recv => Some((int_ty(32, true), true)),
+        "nextlong" if !is_random_recv => Some((int_ty(64, true), true)),
+        "nextfloat" if !is_random_recv => Some((flt_ty(32), true)),
+        "nextdouble" if !is_random_recv => Some((flt_ty(64), true)),
         // C/C++ stdlib parsers
-        "atoi" => Some((i32_t, false)),
-        "atol" | "atoll" | "strtol" | "strtoll" => Some((i64_t, false)),
-        "strtoul" | "strtoull" => Some((u64_t, false)),
-        "strtof" => Some((f32_t, false)),
-        "atof" | "strtod" => Some((f64_t, false)),
+        "atoi" => Some((int_ty(32, true), false)),
+        "atol" | "atoll" | "strtol" | "strtoll" => Some((int_ty(64, true), false)),
+        "strtoul" | "strtoull" => Some((int_ty(64, false), false)),
+        "strtof" => Some((flt_ty(32), false)),
+        "atof" | "strtod" => Some((flt_ty(64), false)),
         // PHP / Python numeric casts
-        "intval" | "int" => Some((i32_t, false)),
-        "floatval" | "float" => Some((f64_t, false)),
+        "intval" | "int" => Some((int_ty(32, true), false)),
+        "floatval" | "float" => Some((flt_ty(64), false)),
         // C# `T.Parse(...)`
         "parse" => {
             let prefix = full.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
             let base = prefix.rsplit('.').next().unwrap_or(prefix);
-            match base {
-                "sbyte" => Some((i8_t, false)),
-                "byte" => Some((if lang == "csharp" { u8_t } else { i8_t }, false)),
-                "short" | "int16" => Some((i16_t, false)),
-                "ushort" | "uint16" => Some((u16_t, false)),
-                "int" | "int32" => Some((i32_t, false)),
-                "uint" | "uint32" => Some((u32_t, false)),
-                "long" | "int64" => Some((i64_t, false)),
-                "ulong" | "uint64" => Some((u64_t, false)),
-                "float" | "single" => Some((f32_t, false)),
-                "double" | "decimal" => Some((f64_t, false)),
-                _ => None,
-            }
+            primitive_numeric_type(lang, base).map(|t| (t, false))
         }
         _ => None,
     }
@@ -792,15 +690,83 @@ pub(super) fn tainted_val_from_mask(
     v
 }
 
-pub(super) fn parse_wide_or_raw_c_string(text: &str) -> Option<String> {
+/// Parses C/C++ wide or raw string literals, returning `(content, is_wide)`.
+/// `is_wide == true` for `L"..."`, `u"..."`, `U"..."`, `LR"(...)"`, `uR"(...)"`, `UR"(...)"`.
+pub(super) fn parse_wide_or_raw_c_string_tagged(text: &str) -> Option<(String, bool)> {
     let t = text.trim();
-    let stripped = t
+    let raw_split = t
+        .strip_prefix("LR\"")
+        .map(|s| (s, true))
+        .or_else(|| t.strip_prefix("uR\"").map(|s| (s, true)))
+        .or_else(|| t.strip_prefix("UR\"").map(|s| (s, true)))
+        .or_else(|| t.strip_prefix("u8R\"").map(|s| (s, false)))
+        .or_else(|| t.strip_prefix("R\"").map(|s| (s, false)));
+    if let Some((rest, is_wide)) = raw_split
+        && let Some(open_paren) = rest.find('(')
+    {
+        let delim = &rest[..open_paren];
+        let close = format!("){delim}\"");
+        if let Some(body) = rest[open_paren + 1..].strip_suffix(&close) {
+            return Some((body.to_string(), is_wide));
+        }
+    }
+    let (stripped, is_wide) = t
         .strip_prefix("L\"")
-        .or_else(|| t.strip_prefix("u\""))
-        .or_else(|| t.strip_prefix("U\""))
-        .or_else(|| t.strip_prefix("u8\""))?;
+        .map(|s| (s, true))
+        .or_else(|| t.strip_prefix("u\"").map(|s| (s, true)))
+        .or_else(|| t.strip_prefix("U\"").map(|s| (s, true)))
+        .or_else(|| t.strip_prefix("u8\"").map(|s| (s, false)))?;
     let body = stripped.strip_suffix('"')?;
-    Some(body.to_string())
+    Some((body.to_string(), is_wide))
+}
+
+/// Returns `true` for OS file/network input stream constructors whose instances yield external bytes.
+pub(super) fn is_os_input_stream_ctor(cls_low: &str) -> bool {
+    const CTORS: &str = "fileinputstream filereader bufferedreader inputstreamreader streamreader datainputstream objectinputstream scanner";
+    CTORS.split(' ').any(|c| c == cls_low)
+}
+
+/// Returns `true` for IPC / database query execution methods that return an external record stream.
+pub(super) fn is_ipc_db_result_method(leaf: &str) -> bool {
+    const METHODS: &str =
+        "executereader executequery executescalar fetchall fetchone fetchmany queryrow";
+    METHODS.split(' ').any(|m| m == leaf)
+}
+
+/// Detects an immediate integer cast `(T)temp` on a compiler temporary (`_t*`) with `bits <= max_bits`
+/// (e.g., `(char)RAND32()` sampling an 8-bit random value without false narrowing truncation).
+pub(super) fn immediate_int_cast_target(
+    func: &MirFn,
+    temp_id: LocalId,
+    max_bits: u8,
+) -> Option<MirType> {
+    if !func
+        .locals
+        .get(temp_id.index())
+        .is_some_and(|l| l.name.starts_with("_t"))
+    {
+        return None;
+    }
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let MirInstKind::Assign {
+                rvalue:
+                    Rvalue::Cast {
+                        operand: Operand::Copy(Place::Local(src)),
+                        dst_ty,
+                        ..
+                    },
+                ..
+            } = &inst.kind
+                && *src == temp_id
+                && let MirType::Int { bits, .. } = dst_ty
+                && *bits <= max_bits
+            {
+                return Some(dst_ty.clone());
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn combine_ptr_idx(offset: &NumInterval, idx: &NumInterval) -> NumInterval {
@@ -885,5 +851,82 @@ pub(super) const fn i64_type() -> MirType {
     MirType::Int {
         bits: 64,
         signed: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_wide_or_raw_c_string_tagged;
+    use crate::engine::{
+        RULE_BUFFER_OVERFLOW, RULE_INT_OVERFLOW, RULE_OOB_READ, RULE_RESOURCE_EXHAUSTION,
+        analyze_workspace_mir, lower_file_to_mir,
+    };
+
+    fn rules(lang: &'static str, src: &str) -> Vec<u32> {
+        let mut p = ironoak::Parser::new(ironoak::Language::by_name(lang).expect("lang"));
+        let tree = p.parse(src).expect("parse");
+        let m = lower_file_to_mir(0, lang, "sample", &tree, src);
+        analyze_workspace_mir(&[m], &[None], 1)
+            .findings
+            .into_iter()
+            .map(|f| f.rule_id)
+            .collect()
+    }
+
+    #[test]
+    fn os_file_stream_properties_and_ipc_db_result_propagation() {
+        let java_props_bad = r#"class C { void f() throws Exception { Properties p = new Properties(); FileInputStream fis = new FileInputStream("../common/config.properties"); p.load(fis); String s = p.getProperty("data"); int n = Integer.parseInt(s.trim()); for (int i = 0; i < n; i++) {} } }"#;
+        let java_props_safe = r#"class C { void f() throws Exception { Properties p = new Properties(); FileInputStream fis = new FileInputStream("../common/config.properties"); p.load(fis); String s = p.getProperty("data"); int n = Integer.parseInt(s.trim()); if (n > 0 && n <= 50) { for (int i = 0; i < n; i++) {} } } }"#;
+        let java_fis_path = r#"class C { void doGet(HttpServletRequest req) throws Exception { FileInputStream fis = new FileInputStream("/var/data/" + req.getParameter("f")); } }"#;
+        assert!(rules("java", java_props_bad).contains(&RULE_RESOURCE_EXHAUSTION));
+        assert!(!rules("java", java_props_safe).contains(&RULE_RESOURCE_EXHAUSTION));
+        assert!(rules("java", java_fis_path).contains(&4));
+
+        let cs_db_loop = r#"class C { void F(SqlCommand cmd) { using (SqlDataReader dr = cmd.ExecuteReader()) { string s = dr.GetString(1); int c = int.Parse(s.Trim()); for (int i = 0; i < c; i++) {} } } }"#;
+        let cs_db_dbl = r#"class C { byte F(SqlCommand cmd) { using (SqlDataReader dr = cmd.ExecuteReader()) { double d = dr.GetDouble(1); return (byte)d; } } }"#;
+        let java_rs_sqli = r#"class C { void doGet(HttpServletRequest req, Statement st) throws Exception { ResultSet rs = st.executeQuery("SELECT * FROM u WHERE id='" + req.getParameter("id") + "'"); } }"#;
+        let java_rs_dbl_bad = r#"class C { byte f(Statement st) throws Exception { ResultSet rs = st.executeQuery("SELECT x FROM t"); double d = rs.getDouble(1); return (byte)d; } }"#;
+        let java_rs_dbl_safe = r#"class C { byte f(Statement st) throws Exception { ResultSet rs = st.executeQuery("SELECT x FROM t"); double d = rs.getDouble(1); if (d >= Byte.MIN_VALUE && d <= Byte.MAX_VALUE) { return (byte)d; } return 0; } }"#;
+        assert!(rules("csharp", cs_db_loop).contains(&RULE_RESOURCE_EXHAUSTION));
+        assert!(rules("csharp", cs_db_dbl).contains(&RULE_INT_OVERFLOW));
+        assert!(rules("java", java_rs_sqli).contains(&1));
+        assert!(rules("java", java_rs_dbl_bad).contains(&RULE_INT_OVERFLOW));
+        assert!(!rules("java", java_rs_dbl_safe).contains(&RULE_INT_OVERFLOW));
+    }
+
+    #[test]
+    fn c_rand32_rand64_and_wide_string_provenance() {
+        let r32_bad = "void f(void) { char data = (char)RAND32(); char r = data + 1; (void)r; }";
+        let r32_safe = "void f(void) { char data = (char)RAND32(); if (data < CHAR_MAX) { char r = data + 1; (void)r; } }";
+        let r64_bad =
+            "void f(void) { int64_t data = (int64_t)RAND64(); int64_t r = data + 1; (void)r; }";
+        let r64_safe = "void f(void) { int64_t data = (int64_t)RAND64(); if (data < LLONG_MAX) { int64_t r = data + 1; (void)r; } }";
+        assert!(rules("c", r32_bad).contains(&RULE_INT_OVERFLOW));
+        assert!(rules("c", r32_safe).is_empty());
+        assert!(rules("c", r64_bad).contains(&RULE_INT_OVERFLOW));
+        assert!(rules("c", r64_safe).is_empty());
+
+        for (lit, exp, wide) in [
+            (r#"L"ABC""#, "ABC", true),
+            (r#"u"AB""#, "AB", true),
+            (r#"U"AB""#, "AB", true),
+            (r#"LR"(WIDE)""#, "WIDE", true),
+            (r#"uR"d(W)d""#, "W", true),
+            (r#"UR"(W)""#, "W", true),
+            (r#"u8"NAR""#, "NAR", false),
+            (r#"R"(RAW)""#, "RAW", false),
+        ] {
+            assert_eq!(
+                parse_wide_or_raw_c_string_tagged(lit),
+                Some((exp.into(), wide))
+            );
+        }
+
+        let cwe135_bad = "#define WIDE_STRING L\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\nvoid f(void) { void *data = (void *)WIDE_STRING; size_t n = strlen((char *)data); void *dest = (void *)ALLOCA((n + 1) * sizeof(wchar_t)); (void)wcscpy(dest, data); }";
+        let cwe135_narrow_wcslen = "void f(void) { void *data = (void *)\"AAAAAAAAAAAAAAAA\"; size_t n = wcslen((wchar_t *)data); (void)n; }";
+        let cwe135_safe_narrow = "void f(void) { void *data = (void *)\"AAAAAAAAAAAAAAAA\"; size_t n = strlen((char *)data); void *dest = (void *)ALLOCA((n + 1) * sizeof(char)); (void)strcpy((char *)dest, (char *)data); }";
+        assert!(rules("c", cwe135_bad).contains(&RULE_BUFFER_OVERFLOW));
+        assert!(rules("c", cwe135_narrow_wcslen).contains(&RULE_OOB_READ));
+        assert!(rules("c", cwe135_safe_narrow).is_empty());
     }
 }
