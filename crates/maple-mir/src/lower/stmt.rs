@@ -5,7 +5,9 @@
 //! `Switch`/`Match` dispatch with C fallthrough, `while`/`do-while`/`for`/`for-each` loops,
 //! `try`/`catch`/`finally`, `break`/`continue`, `return`, `throw`, and lifted local functions.
 
-use ironoak_hir::{AssignOp, BinOp, HirExpr, HirFn, HirLiteral, HirStmt, HirTarget, Span, UnaryOp};
+use ironoak_hir::{
+    AssignOp, BinOp, HirExpr, HirFn, HirLiteral, HirStmt, HirTarget, HirTemplatePart, Span, UnaryOp,
+};
 
 use crate::ir::{
     AllocKind, BlockId, Callee, LocalId, MirInstKind, MirTerm, MirType, Operand, Place, Rvalue,
@@ -227,6 +229,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     None
                 };
 
+                let mut is_c_ptr_decl = false;
                 let (mir_ty, stack_len) = if let Some(ref spec) = stack_array {
                     let elem_ty = parse_mir_type(self.mctx.lang, &spec.elem_ty_str);
                     let elem_bits = elem_ty
@@ -236,6 +239,19 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     (MirType::Ptr { elem_bits }, spec.const_len)
                 } else {
                     let mut t = parse_mir_type(self.mctx.lang, ty_str);
+                    if matches!(self.mctx.lang, "c" | "cpp")
+                        && !is_fn_ptr
+                        && !ty_str.contains('*')
+                        && !ty_str.contains('[')
+                        && (raw_name.contains('*') || is_c_ptr_declarator(decl_slice, &name))
+                    {
+                        let elem_bits = t
+                            .byte_width()
+                            .filter(|&b| b > 0)
+                            .and_then(|b| u8::try_from(b * 8).ok());
+                        t = MirType::Ptr { elem_bits };
+                        is_c_ptr_decl = true;
+                    }
                     if t == MirType::Unknown
                         && let Some(ie) = init
                     {
@@ -244,7 +260,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     (t, None)
                 };
 
-                let type_name = (!ty_str.trim().is_empty()).then(|| ty_str.trim().to_string());
+                let type_name = if is_c_ptr_decl && !ty_str.trim().is_empty() {
+                    Some(format!("{} *", ty_str.trim()))
+                } else {
+                    (!ty_str.trim().is_empty()).then(|| ty_str.trim().to_string())
+                };
                 let local_id = self.alloc_local(LocalDecl {
                     name: name.clone(),
                     ty: mir_ty.clone(),
@@ -256,7 +276,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     stack_array_len: stack_len,
                     span: sp,
                 });
-                if !ty_str.is_empty() {
+                if is_c_ptr_decl && !ty_str.trim().is_empty() {
+                    self.local_raw_tys
+                        .insert(local_id, format!("{} *", ty_str.trim()));
+                } else if !ty_str.is_empty() {
                     self.local_raw_tys.insert(local_id, ty_str.to_string());
                 } else if let Some(ref spec) = stack_array {
                     self.local_raw_tys
@@ -1174,4 +1197,202 @@ fn parse_go_range_header(loop_slice: &str) -> Option<(Vec<String>, String)> {
         .map(str::to_string)
         .collect();
     Some((vars, coll.to_string()))
+}
+
+/// Checks whether a C/C++ declaration LHS (`int *data;`, `wchar_t * const p = ...;`) has a
+/// pointer `*` immediately preceding `var_name`.
+fn is_c_ptr_declarator(decl_slice: &str, var_name: &str) -> bool {
+    let lhs = decl_slice.split('=').next().unwrap_or(decl_slice);
+    let Some(pos) = lhs.find(var_name) else {
+        return false;
+    };
+    let mut prefix = lhs[..pos].trim_end();
+    loop {
+        let mut stripped = false;
+        for qual in [
+            "const",
+            "volatile",
+            "restrict",
+            "__restrict",
+            "__restrict__",
+        ] {
+            if let Some(rest) = prefix.strip_suffix(qual)
+                && !rest
+                    .as_bytes()
+                    .last()
+                    .copied()
+                    .is_some_and(is_ident_continue)
+            {
+                prefix = rest.trim_end();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    prefix.ends_with('*')
+}
+
+pub(super) fn collect_stmt_idents(stmts: &[HirStmt], out: &mut Vec<String>) {
+    for s in stmts {
+        match s {
+            HirStmt::VarDecl { init, .. } => {
+                if let Some(e) = init {
+                    collect_expr_idents(e, out);
+                }
+            }
+            HirStmt::Assign { target, value, .. } => {
+                collect_target_idents(target, out);
+                collect_expr_idents(value, out);
+            }
+            HirStmt::Expr { expr, .. } => collect_expr_idents(expr, out),
+            HirStmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_expr_idents(cond, out);
+                collect_stmt_idents(then_body, out);
+                collect_stmt_idents(else_body, out);
+            }
+            HirStmt::Switch {
+                scrutinee,
+                arms,
+                default,
+                ..
+            } => {
+                collect_expr_idents(scrutinee, out);
+                for a in arms {
+                    for p in &a.patterns {
+                        collect_expr_idents(p, out);
+                    }
+                    collect_stmt_idents(&a.body, out);
+                }
+                collect_stmt_idents(default, out);
+            }
+            HirStmt::Loop {
+                init,
+                cond,
+                update,
+                iter_expr,
+                body,
+                ..
+            } => {
+                if let Some(i) = init {
+                    collect_stmt_idents(std::slice::from_ref(i), out);
+                }
+                if let Some(c) = cond {
+                    collect_expr_idents(c, out);
+                }
+                if let Some(u) = update {
+                    collect_stmt_idents(std::slice::from_ref(u), out);
+                }
+                if let Some(ie) = iter_expr {
+                    collect_expr_idents(ie, out);
+                }
+                collect_stmt_idents(body, out);
+            }
+            HirStmt::Try {
+                body,
+                catches,
+                finally,
+                ..
+            } => {
+                collect_stmt_idents(body, out);
+                for c in catches {
+                    collect_stmt_idents(&c.body, out);
+                }
+                collect_stmt_idents(finally, out);
+            }
+            HirStmt::Return { value, .. } | HirStmt::Throw { value, .. } => {
+                if let Some(v) = value {
+                    collect_expr_idents(v, out);
+                }
+            }
+            HirStmt::Block { stmts, .. } => collect_stmt_idents(stmts, out),
+            HirStmt::LocalFn(hf) => collect_stmt_idents(&hf.body, out),
+            HirStmt::Break { .. } | HirStmt::Continue { .. } => {}
+        }
+    }
+}
+
+fn collect_target_idents(target: &HirTarget, out: &mut Vec<String>) {
+    match target {
+        HirTarget::Ident(n) => out.push(n.clone()),
+        HirTarget::Field { base, .. } => collect_expr_idents(base, out),
+        HirTarget::Index { base, index } => {
+            collect_expr_idents(base, out);
+            collect_expr_idents(index, out);
+        }
+        HirTarget::Destructure(items) => {
+            for item in items {
+                collect_target_idents(item, out);
+            }
+        }
+        HirTarget::Wildcard => {}
+    }
+}
+
+fn collect_expr_idents(expr: &HirExpr, out: &mut Vec<String>) {
+    match expr {
+        HirExpr::Ident { name, .. } => out.push(name.clone()),
+        HirExpr::Field { base, .. } => collect_expr_idents(base, out),
+        HirExpr::Index { base, index, .. } => {
+            collect_expr_idents(base, out);
+            collect_expr_idents(index, out);
+        }
+        HirExpr::Unary { operand, .. }
+        | HirExpr::Cast { expr: operand, .. }
+        | HirExpr::AddressOf { expr: operand, .. }
+        | HirExpr::Deref { expr: operand, .. } => collect_expr_idents(operand, out),
+        HirExpr::Binary { left, right, .. } => {
+            collect_expr_idents(left, out);
+            collect_expr_idents(right, out);
+        }
+        HirExpr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_expr_idents(cond, out);
+            collect_expr_idents(then_expr, out);
+            collect_expr_idents(else_expr, out);
+        }
+        HirExpr::Call { callee, args, .. } => {
+            collect_expr_idents(callee, out);
+            for a in args {
+                collect_expr_idents(&a.value, out);
+            }
+        }
+        HirExpr::Template { parts, .. } => {
+            for p in parts {
+                if let HirTemplatePart::Expr(e) = p {
+                    collect_expr_idents(e, out);
+                }
+            }
+        }
+        HirExpr::List { elements, .. } => {
+            for e in elements {
+                collect_expr_idents(e, out);
+            }
+        }
+        HirExpr::Map { entries, .. } => {
+            for (k, v) in entries {
+                if let Some(ke) = k {
+                    collect_expr_idents(ke, out);
+                }
+                collect_expr_idents(v, out);
+            }
+        }
+        HirExpr::Closure { body, .. } => collect_stmt_idents(body, out),
+        HirExpr::AssignExpr { target, value, .. } => {
+            collect_target_idents(target, out);
+            collect_expr_idents(value, out);
+        }
+        HirExpr::Lit { .. } | HirExpr::Raw { .. } => {}
+    }
 }

@@ -73,6 +73,41 @@ pub enum DeallocKind {
     DeleteArray,
 }
 
+impl DeallocKind {
+    /// Returns `true` iff `self` is the exact ISO C/C++ matching deallocator for `alloc_kind`.
+    ///
+    /// Rejects non-heap regions (`Stack`, `Static`, `Param`, `Object`) and cross-family
+    /// mismatches (`free(new)`, `free(new[])`, `delete malloc`, `delete new[]`,
+    /// `delete[] malloc`, `delete[] new`).
+    #[inline]
+    pub const fn matches_alloc(self, alloc_kind: AllocKind) -> bool {
+        matches!(
+            (alloc_kind, self),
+            (AllocKind::Malloc, Self::Free)
+                | (AllocKind::NewScalar, Self::DeleteScalar)
+                | (AllocKind::NewArray, Self::DeleteArray)
+        )
+    }
+
+    /// Variant of [`Self::matches_alloc`] for C++ runtime deallocation where `new ClassName()`
+    /// is represented as [`AllocKind::Object`] and may be released only by scalar `delete`.
+    #[inline]
+    pub const fn matches_alloc_cpp(self, alloc_kind: AllocKind) -> bool {
+        self.matches_alloc(alloc_kind)
+            || matches!((alloc_kind, self), (AllocKind::Object, Self::DeleteScalar))
+    }
+
+    /// Canonical deallocator operator/function name for diagnostics.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::DeleteScalar => "delete",
+            Self::DeleteArray => "delete[]",
+        }
+    }
+}
+
 /// Abstract memory object backing stack arrays, heap buffers, structs, objects, and unions.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MemoryRegion {
@@ -128,16 +163,14 @@ impl MemoryRegion {
         }
     }
 
-    /// Returns the effective element capacity from `cap_elems` or `cap_bytes / elem_bytes`.
+    /// Returns the effective element capacity from `cap_elems` and/or `cap_bytes / elem_bytes`,
+    /// guaranteeing the returned element count never exceeds what physically fits in `cap_bytes`.
     pub fn effective_cap_elems(&self) -> Option<NumInterval> {
-        if let Some(cap) = &self.cap_elems {
-            let mut out = cap.clone();
-            if out.sym.is_none() {
-                out.sym = Some(format!("__cap__r{}", self.id.0));
-            }
-            return Some(out);
-        }
-        if let Some(bytes) = &self.cap_bytes
+        let size_ty = MirType::Int {
+            bits: 64,
+            signed: false,
+        };
+        let from_bytes = if let Some(bytes) = &self.cap_bytes
             && bytes.is_known
             && self.elem_bytes > 0
         {
@@ -145,16 +178,173 @@ impl MemoryRegion {
             let mut out = NumInterval::range(
                 bytes.lo / eb,
                 bytes.hi / eb,
+                size_ty.clone(),
+                bytes.external,
+            );
+            out.sym = Some(format!("__cap__r{}", self.id.0));
+            Some(out)
+        } else {
+            None
+        };
+
+        if let Some(cap) = &self.cap_elems {
+            let mut out = cap.clone();
+            if let Some(fb) = &from_bytes
+                && out.is_known
+                && self.elem_bytes > 1
+            {
+                // Byte capacity is an upper bound on how many `elem_bytes`-wide elements fit.
+                out.lo = out.lo.min(fb.lo);
+                out.hi = out.hi.min(fb.hi);
+                if out.lo > out.hi {
+                    out.lo = out.hi;
+                }
+            }
+            if out.sym.is_none() {
+                out.sym = Some(format!("__cap__r{}", self.id.0));
+            }
+            return Some(out);
+        }
+        from_bytes
+    }
+
+    /// Returns the effective byte capacity from `cap_bytes`, or `cap_elems * elem_bytes`.
+    pub fn effective_cap_bytes(&self) -> Option<NumInterval> {
+        if let Some(bytes) = &self.cap_bytes {
+            return Some(bytes.clone());
+        }
+        if let Some(elems) = &self.cap_elems
+            && elems.is_known
+            && self.elem_bytes > 0
+        {
+            let eb = i128::from(self.elem_bytes);
+            return Some(NumInterval::range(
+                elems.lo.saturating_mul(eb),
+                elems.hi.saturating_mul(eb),
                 MirType::Int {
                     bits: 64,
                     signed: false,
                 },
-                bytes.external,
-            );
-            out.sym = Some(format!("__cap__r{}", self.id.0));
-            return Some(out);
+                elems.external,
+            ));
         }
         None
+    }
+
+    /// Rescales a raw byte allocation (`elem_bytes == 1`) to typed element width `new_elem_bytes`
+    /// (e.g. `(int *)malloc(10)` -> `elem_bytes = 4`, `cap_elems = 2`, `cap_bytes = 10`).
+    pub fn rescale_elem_bytes(&mut self, new_elem_bytes: u32) {
+        if self.elem_bytes != 1 || new_elem_bytes <= 1 {
+            return;
+        }
+        self.elem_bytes = new_elem_bytes;
+        if let Some(ref cb) = self.cap_bytes
+            && cb.is_known
+        {
+            let eb = i128::from(new_elem_bytes);
+            let mut elems = NumInterval::range(
+                cb.lo / eb,
+                cb.hi / eb,
+                MirType::Int {
+                    bits: 64,
+                    signed: false,
+                },
+                cb.external,
+            );
+            elems.sym = Some(format!("__cap__r{}", self.id.0));
+            self.cap_elems = Some(elems);
+        }
+    }
+
+    /// Scales an element offset interval by `self.elem_bytes` into a signed byte offset interval.
+    pub fn byte_offset_of(&self, elem_offset: &NumInterval) -> NumInterval {
+        let eb = i128::from(self.elem_bytes.max(1));
+        let off_ty = MirType::Int {
+            bits: 64,
+            signed: true,
+        };
+        if !elem_offset.is_known {
+            return NumInterval::top(off_ty, elem_offset.external);
+        }
+        NumInterval::range(
+            elem_offset.lo.saturating_mul(eb),
+            elem_offset.hi.saturating_mul(eb),
+            off_ty,
+            elem_offset.external,
+        )
+    }
+
+    /// Returns the remaining byte capacity starting from `ptr` (`cap_bytes - ptr_byte_offset`),
+    /// clamped to `0` when `ptr` is already past the end of the region.
+    pub fn remaining_cap_bytes(&self, ptr: &PtrVal) -> Option<NumInterval> {
+        let cap_b = self.effective_cap_bytes()?;
+        if !cap_b.is_known {
+            return Some(cap_b);
+        }
+        if ptr.offset_elems.exact_val() == Some(0) {
+            return Some(cap_b);
+        }
+        if !ptr.offset_elems.is_known || ptr.offset_elems.lo < 0 {
+            return Some(cap_b);
+        }
+        let off_b = self.byte_offset_of(&ptr.offset_elems);
+        let lo = cap_b.lo.saturating_sub(off_b.hi).max(0);
+        let hi = cap_b.hi.saturating_sub(off_b.lo).max(0);
+        Some(NumInterval::range(
+            lo.min(hi),
+            hi,
+            MirType::Int {
+                bits: 64,
+                signed: false,
+            },
+            cap_b.external || off_b.external,
+        ))
+    }
+
+    /// Returns the remaining element capacity starting from `ptr` (`cap_elems - ptr_elem_offset`),
+    /// clamped to `0` when `ptr` is already past the end of the region.
+    pub fn remaining_cap_elems(&self, ptr: &PtrVal) -> Option<NumInterval> {
+        let cap_e = self.effective_cap_elems()?;
+        if !cap_e.is_known {
+            return Some(cap_e);
+        }
+        if ptr.offset_elems.exact_val() == Some(0) {
+            return Some(cap_e);
+        }
+        if !ptr.offset_elems.is_known || ptr.offset_elems.lo < 0 {
+            return Some(cap_e);
+        }
+        let lo = cap_e.lo.saturating_sub(ptr.offset_elems.hi).max(0);
+        let hi = cap_e.hi.saturating_sub(ptr.offset_elems.lo).max(0);
+        Some(NumInterval::range(
+            lo.min(hi),
+            hi,
+            MirType::Int {
+                bits: 64,
+                signed: false,
+            },
+            cap_e.external || ptr.offset_elems.external,
+        ))
+    }
+
+    /// Returns `true` iff accessing an element at `elem_idx` definitely or potentially violates
+    /// physical byte bounds (`elem_idx < 0` or `(elem_idx + 1) * elem_bytes > cap_bytes`).
+    pub fn elem_access_exceeds_bytes(&self, elem_idx: &NumInterval) -> bool {
+        if elem_idx.is_known && elem_idx.lo < 0 {
+            return true;
+        }
+        let Some(cap_b) = self.effective_cap_bytes() else {
+            return false;
+        };
+        if !cap_b.is_known {
+            return false;
+        }
+        if !elem_idx.is_known {
+            return elem_idx.external;
+        }
+        let eb = i128::from(self.elem_bytes.max(1));
+        let end_byte = elem_idx.hi.saturating_add(1).saturating_mul(eb);
+        end_byte > cap_b.hi
     }
 
     /// Returns the ISO C99 `strlen`/`wcslen` interval for this buffer:
@@ -227,7 +417,24 @@ impl MemoryRegion {
 
     /// Writes an array/buffer element at concrete or symbolic index `idx`.
     pub fn write_elem(&mut self, idx: &NumInterval, val: MirVal) {
-        if val.str_dom.is_tainted()
+        // ISO C99 NUL-termination initialization idiom: `buf[0] = '\0'` or `wbuf[0] = L'\0'`
+        // initializes an empty C string of exact length 0 (`""`) on the region.
+        let is_nul_at_zero = idx.exact_val() == Some(0)
+            && val.num.exact_val() == Some(0)
+            && val.ptr.is_none()
+            && val.ty.is_numeric()
+            && self.elem_bytes <= 4;
+        if is_nul_at_zero {
+            self.str_len = Some(NumInterval::exact(
+                0,
+                MirType::Int {
+                    bits: 64,
+                    signed: false,
+                },
+            ));
+            self.str_dom = StrDomain::constant("");
+            self.init = InitState::Init;
+        } else if val.str_dom.is_tainted()
             || (!val.ty.is_numeric()
                 && (val.str_dom.exact_lit.is_some() || val.str_dom.allowlist.is_some()))
         {
@@ -387,5 +594,137 @@ impl PtrVal {
             region: self.region,
             offset_elems,
         }
+    }
+
+    /// Returns `true` iff the pointer offset interval has a known negative lower bound (`offset < 0`).
+    #[inline]
+    pub const fn may_be_negative(&self) -> bool {
+        self.offset_elems.is_known && self.offset_elems.lo < 0
+    }
+
+    /// Returns `true` iff the pointer offset is proven strictly negative (`offset_hi < 0`).
+    #[inline]
+    pub const fn is_definitely_negative(&self) -> bool {
+        self.offset_elems.is_known && self.offset_elems.hi < 0
+    }
+
+    /// Returns `true` iff the pointer is known to be displaced away from its base offset `0`.
+    #[inline]
+    pub fn is_nonzero_offset(&self) -> bool {
+        self.offset_elems.exact_val().is_some_and(|off| off != 0)
+            || (self.offset_elems.is_known
+                && (self.offset_elems.lo > 0 || self.offset_elems.hi < 0))
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    fn u64_ty() -> MirType {
+        MirType::Int {
+            bits: 64,
+            signed: false,
+        }
+    }
+
+    fn i32_ty() -> MirType {
+        MirType::Int {
+            bits: 32,
+            signed: true,
+        }
+    }
+
+    #[test]
+    fn wchar_byte_vs_elem_capacity_and_offset_remaining() {
+        // `wchar_t buf[100]` -> elem_bytes = 4, cap_elems = 100, cap_bytes = 400
+        let reg = MemoryRegion::new(
+            RegionId(0),
+            AllocKind::Stack,
+            4,
+            Some(NumInterval::exact(100, u64_ty())),
+            None,
+            (0, 10),
+        );
+        assert_eq!(reg.effective_cap_elems().unwrap().exact_val(), Some(100));
+        assert_eq!(reg.effective_cap_bytes().unwrap().exact_val(), Some(400));
+
+        // Displaced pointer `buf + 10` leaves 90 wchar_t elements = 360 bytes.
+        let p = PtrVal::new(RegionId(0)).add_offset(&NumInterval::exact(10, i32_ty()));
+        assert_eq!(reg.remaining_cap_elems(&p).unwrap().exact_val(), Some(90));
+        assert_eq!(reg.remaining_cap_bytes(&p).unwrap().exact_val(), Some(360));
+        assert!(!p.may_be_negative());
+    }
+
+    #[test]
+    fn raw_byte_alloc_rescaled_to_int_catches_element_size_mismatch() {
+        // `(int *)alloca(10)` -> 10 raw bytes rescaled to elem_bytes = 4 => only 2 ints fit!
+        let mut reg = MemoryRegion::new(
+            RegionId(1),
+            AllocKind::Stack,
+            1,
+            Some(NumInterval::exact(10, u64_ty())),
+            Some(NumInterval::exact(10, u64_ty())),
+            (0, 10),
+        );
+        reg.rescale_elem_bytes(4);
+        assert_eq!(reg.elem_bytes, 4);
+        assert_eq!(reg.effective_cap_bytes().unwrap().exact_val(), Some(10));
+        assert_eq!(reg.effective_cap_elems().unwrap().exact_val(), Some(2));
+        assert!(!reg.elem_access_exceeds_bytes(&NumInterval::exact(0, i32_ty())));
+        assert!(!reg.elem_access_exceeds_bytes(&NumInterval::exact(1, i32_ty())));
+        assert!(reg.elem_access_exceeds_bytes(&NumInterval::exact(2, i32_ty())));
+        assert!(reg.elem_access_exceeds_bytes(&NumInterval::exact(9, i32_ty())));
+    }
+
+    #[test]
+    fn negative_pointer_offset_and_nul_zero_init() {
+        let mut reg = MemoryRegion::new(
+            RegionId(2),
+            AllocKind::Stack,
+            1,
+            Some(NumInterval::exact(100, u64_ty())),
+            Some(NumInterval::exact(100, u64_ty())),
+            (0, 10),
+        );
+        let under = PtrVal::new(RegionId(2)).sub_offset(&NumInterval::exact(8, i32_ty()));
+        assert!(under.may_be_negative());
+        assert!(under.is_definitely_negative());
+        assert!(under.is_nonzero_offset());
+        assert!(reg.elem_access_exceeds_bytes(&under.offset_elems));
+
+        // `data[0] = '\0'` initializes empty NUL-terminated string cleanly.
+        let char_ty = MirType::Int {
+            bits: 8,
+            signed: true,
+        };
+        reg.write_elem(
+            &NumInterval::exact(0, i32_ty()),
+            MirVal::from_int(0, char_ty),
+        );
+        assert_eq!(reg.init, InitState::Init);
+        assert_eq!(reg.str_len.as_ref().and_then(|iv| iv.exact_val()), Some(0));
+        assert_eq!(reg.str_dom.exact_lit.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn dealloc_kind_matches_alloc_exact_matrix() {
+        assert!(DeallocKind::Free.matches_alloc(AllocKind::Malloc));
+        assert!(!DeallocKind::Free.matches_alloc(AllocKind::NewScalar));
+        assert!(!DeallocKind::Free.matches_alloc(AllocKind::NewArray));
+        assert!(!DeallocKind::Free.matches_alloc(AllocKind::Stack));
+        assert!(!DeallocKind::Free.matches_alloc(AllocKind::Static));
+
+        assert!(DeallocKind::DeleteScalar.matches_alloc(AllocKind::NewScalar));
+        assert!(DeallocKind::DeleteScalar.matches_alloc_cpp(AllocKind::Object));
+        assert!(!DeallocKind::DeleteScalar.matches_alloc(AllocKind::Malloc));
+        assert!(!DeallocKind::DeleteScalar.matches_alloc(AllocKind::NewArray));
+        assert!(!DeallocKind::DeleteScalar.matches_alloc(AllocKind::Stack));
+
+        assert!(DeallocKind::DeleteArray.matches_alloc(AllocKind::NewArray));
+        assert!(!DeallocKind::DeleteArray.matches_alloc(AllocKind::Malloc));
+        assert!(!DeallocKind::DeleteArray.matches_alloc(AllocKind::NewScalar));
+        assert!(!DeallocKind::DeleteArray.matches_alloc(AllocKind::Object));
+        assert!(!DeallocKind::DeleteArray.matches_alloc(AllocKind::Stack));
     }
 }

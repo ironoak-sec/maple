@@ -15,7 +15,10 @@
 //! 10. **Printf Format String** (ISO C / POSIX / Java / .NET conversion specifier invariance)
 //! 11. **Dynamic Code Evaluation** (executable token divergence)
 
+use std::cell::RefCell;
 use std::fmt;
+
+use ironoak::{Language, NodeRef, Parser};
 
 /// Formal downstream interpreter grammar governing a sink boundary.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -96,6 +99,8 @@ impl SinkGrammar {
                 ("ldap-dn", "a,cn=admin"),
             ],
             Self::Shell => &[
+                ("cmdi-semi", "a;id #"),
+                ("cmdi-subshell", "$(id)"),
                 ("cmdi-meta", "a;id|cat$(id)`id`"),
                 ("cmdi-squote", "a';id;'"),
                 ("cmdi-dquote", "a\";id;\""),
@@ -982,8 +987,99 @@ fn diff_ldap(benign: &str, attack: &str) -> Option<String> {
 }
 
 // =============================================================================
-// 5. POSIX Shell Structural Tokenizer
+// 5. POSIX / Bash Structural AST Oracle (Ironoak `Language::bash()`)
 // =============================================================================
+
+thread_local! {
+    static BASH_ORACLE_PARSER: RefCell<Parser<'static>> =
+        RefCell::new(Parser::new(Language::bash()));
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum BashAstTag {
+    List,
+    AndOr,
+    Pipeline,
+    SimpleCommand,
+    Word,
+    SingleQuoted,
+    DoubleQuoted,
+    CommandSubst,
+    ProcessSubst,
+    Subshell,
+    BraceGroup,
+    Redirect,
+    ParamExpand,
+    ArithExpand,
+    ArithCmd,
+    Compound,
+    Error,
+}
+
+fn collect_bash_ast_skeleton(node: NodeRef<'_, '_>, out: &mut Vec<BashAstTag>) {
+    let tag = match node.kind() {
+        "list" => Some(BashAstTag::List),
+        "and_or" => Some(BashAstTag::AndOr),
+        "pipeline" => Some(BashAstTag::Pipeline),
+        "simple_command" => Some(BashAstTag::SimpleCommand),
+        "word" => Some(BashAstTag::Word),
+        "single_quoted_string" => Some(BashAstTag::SingleQuoted),
+        "double_quoted_string" => Some(BashAstTag::DoubleQuoted),
+        "command_substitution" | "heredoc_command_substitution" => Some(BashAstTag::CommandSubst),
+        "process_substitution" => Some(BashAstTag::ProcessSubst),
+        "subshell" => Some(BashAstTag::Subshell),
+        "brace_group" => Some(BashAstTag::BraceGroup),
+        "redirect" => Some(BashAstTag::Redirect),
+        "parameter_expansion" => Some(BashAstTag::ParamExpand),
+        "arithmetic_expansion" => Some(BashAstTag::ArithExpand),
+        "arithmetic_command" => Some(BashAstTag::ArithCmd),
+        "if_statement"
+        | "while_statement"
+        | "until_statement"
+        | "for_statement"
+        | "case_statement"
+        | "function_definition" => Some(BashAstTag::Compound),
+        "ERROR" => Some(BashAstTag::Error),
+        _ => None,
+    };
+    if let Some(t) = tag {
+        out.push(t);
+    }
+    for child in node.children() {
+        collect_bash_ast_skeleton(child, out);
+    }
+}
+
+fn parse_bash_skeleton(src: &str) -> Option<(bool, Vec<BashAstTag>)> {
+    BASH_ORACLE_PARSER.with(|cell| {
+        let mut parser = cell.borrow_mut();
+        let tree = parser.parse(src).ok()?;
+        let root = tree.root();
+        let mut tags = Vec::new();
+        collect_bash_ast_skeleton(root, &mut tags);
+        Some((root.has_error(), tags))
+    })
+}
+
+/// Verifies with Ironoak's real `Language::bash()` parser that `(prefix, suffix)`
+/// forms a valid Bash command AST AND exhibits structural command breakout under
+/// adversarial probes (`;id #`, `$(id)`, or quote breakout).
+pub fn verify_bash_command_template(prefix: &str, suffix: &str) -> bool {
+    let benign = format!("{prefix}mapleval1{suffix}");
+    let Some((b_err, b_tags)) = parse_bash_skeleton(&benign) else {
+        return false;
+    };
+    if b_err || !b_tags.contains(&BashAstTag::SimpleCommand) {
+        return false;
+    }
+    for probe in ["a;id #", "$(id)", "a';id;'", "a\";id;\""] {
+        let attack = format!("{prefix}{probe}{suffix}");
+        if diff_shell(&benign, &attack).is_some() {
+            return true;
+        }
+    }
+    false
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum ShellTok {
@@ -1098,6 +1194,19 @@ fn tokenize_shell(s: &str) -> Vec<ShellTok> {
 }
 
 fn diff_shell(benign: &str, attack: &str) -> Option<String> {
+    if let (Some((b_err, b_tags)), Some((a_err, a_tags))) =
+        (parse_bash_skeleton(benign), parse_bash_skeleton(attack))
+        && (!b_err || !a_err)
+    {
+        if b_tags != a_tags || (!b_err && a_err) {
+            return Some(format!(
+                "Bash AST command structure mutated ({} nodes -> {} nodes)",
+                b_tags.len(),
+                a_tags.len()
+            ));
+        }
+        return None;
+    }
     let tb = tokenize_shell(benign);
     let ta = tokenize_shell(attack);
     if tb != ta {
@@ -1317,5 +1426,65 @@ mod tests {
             check_noninterference(SinkGrammar::Html, benign, safe_color).is_none(),
             "Hex color token inside inline style must remain noninterfering"
         );
+    }
+
+    #[test]
+    fn bash_ast_differential_oracle_detects_breakout_and_proves_quoted_safe() {
+        // Unquoted command injection (`;id #` and `$(id)`)
+        assert!(
+            check_noninterference(
+                SinkGrammar::Shell,
+                "rm -rf /var/cache/mapleval1 && echo done",
+                "rm -rf /var/cache/a;id # && echo done"
+            )
+            .is_some(),
+            "Bash AST must detect `;id #` command separator breakout"
+        );
+        assert!(
+            check_noninterference(
+                SinkGrammar::Shell,
+                "tar -czf mapleval1 /tmp/out",
+                "tar -czf $(id) /tmp/out"
+            )
+            .is_some(),
+            "Bash AST must detect `$(id)` command substitution breakout"
+        );
+        // Double-quoted `$(id)` still breaks out in POSIX Bash!
+        assert!(
+            check_noninterference(SinkGrammar::Shell, "echo \"mapleval1\"", "echo \"$(id)\"")
+                .is_some(),
+            "Bash AST must detect `$(id)` inside double quotes"
+        );
+        // Single-quoted input with `'` blocked remains completely noninterfering!
+        assert!(
+            check_noninterference(SinkGrammar::Shell, "echo 'mapleval1'", "echo 'a;id #'")
+                .is_none(),
+            "Single-quoted semicolon must not mutate Bash AST"
+        );
+        assert!(
+            check_noninterference(SinkGrammar::Shell, "echo 'mapleval1'", "echo '$(id)'").is_none(),
+            "Single-quoted command substitution must not mutate Bash AST"
+        );
+        // Single-quoted breakout when `'` is NOT blocked!
+        assert!(
+            check_noninterference(SinkGrammar::Shell, "echo 'mapleval1'", "echo 'a';id;''")
+                .is_some(),
+            "Single-quote breakout must mutate Bash AST"
+        );
+        // Alphanumeric value stays noninterfering in unquoted position!
+        assert!(
+            check_noninterference(
+                SinkGrammar::Shell,
+                "ls /var/cache/mapleval1",
+                "ls /var/cache/aid"
+            )
+            .is_none(),
+            "Alphanumeric argument must not mutate Bash AST"
+        );
+        assert!(verify_bash_command_template(
+            "rm -rf /var/cache/",
+            " && echo done"
+        ));
+        assert!(verify_bash_command_template("sh -c ", ""));
     }
 }

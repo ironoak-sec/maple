@@ -10,11 +10,15 @@ mod builtins_mem;
 mod builtins_pred;
 mod builtins_val;
 mod calls;
+mod channels;
 mod exec;
 mod exec_ops;
+mod exec_state;
 mod faults;
 mod helpers;
 mod inline;
+mod obligations;
+mod partition;
 mod sinks;
 
 #[cfg(test)]
@@ -513,6 +517,14 @@ impl<'a> FnAnalyzer<'a> {
                 v.num.sym = Some(format!("local_{}", local.id.0));
                 v
             };
+
+            channels::seed_param_channel(
+                self.module.language,
+                &local.name,
+                ty_hint.as_deref(),
+                &[],
+                &mut pval,
+            );
 
             if local.is_ref_param {
                 let elem_bytes = local.ty.byte_width().unwrap_or(8).max(1);

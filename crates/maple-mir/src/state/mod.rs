@@ -40,7 +40,7 @@ pub use string::{
     MAX_ALLOWLIST_ENTRIES, MAX_EXCLUDED_SUBSTRINGS, MAX_STR_PIECES, StrDomain, StrPiece,
     is_location_header_prefix, strip_location_header_prefix, strip_regex_delimiters,
 };
-pub use val::MirVal;
+pub use val::{ChannelKind, MirVal};
 
 /// Sound memory-safety fault detected during place read, write, or deallocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -316,6 +316,7 @@ impl MirState {
             regex_pat: None,
             pred_origin: None,
             zero_means_true: false,
+            channel: ChannelKind::None,
         })
     }
 
@@ -397,13 +398,7 @@ impl MirState {
             });
         }
 
-        let valid_pair = matches!(
-            (reg.alloc_kind, dealloc_kind),
-            (AllocKind::Malloc, DeallocKind::Free)
-                | (AllocKind::NewScalar, DeallocKind::DeleteScalar)
-                | (AllocKind::NewArray, DeallocKind::DeleteArray)
-        );
-        if !valid_pair {
+        if !dealloc_kind.matches_alloc(reg.alloc_kind) {
             return Some(MemFault::InvalidFree {
                 span,
                 kind: reg.alloc_kind,
@@ -454,8 +449,50 @@ impl MirState {
             RegionLife::Alive => {}
         }
 
+        if idx.is_known && idx.lo < 0 {
+            return Some(if is_write {
+                MemFault::BufferOverflow {
+                    span,
+                    desc: format!(
+                        "negative index [{}, {}] on region #{}",
+                        idx.lo, idx.hi, reg.id.0
+                    ),
+                }
+            } else {
+                MemFault::OobRead {
+                    span,
+                    desc: format!(
+                        "negative index [{}, {}] on region #{}",
+                        idx.lo, idx.hi, reg.id.0
+                    ),
+                }
+            });
+        }
+
         let cap = reg.effective_cap_elems()?;
-        if !cap.is_known || cap.hi <= 0 {
+        if !cap.is_known {
+            return None;
+        }
+        if cap.hi <= 0 {
+            if reg.cap_bytes.is_some() && reg.elem_access_exceeds_bytes(idx) {
+                return Some(if is_write {
+                    MemFault::BufferOverflow {
+                        span,
+                        desc: format!(
+                            "element access [{}, {}] exceeds byte capacity of region #{}",
+                            idx.lo, idx.hi, reg.id.0
+                        ),
+                    }
+                } else {
+                    MemFault::OobRead {
+                        span,
+                        desc: format!(
+                            "element read [{}, {}] exceeds byte capacity of region #{}",
+                            idx.lo, idx.hi, reg.id.0
+                        ),
+                    }
+                });
+            }
             return None;
         }
 

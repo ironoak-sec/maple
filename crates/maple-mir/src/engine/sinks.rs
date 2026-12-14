@@ -4,9 +4,10 @@
 use std::collections::HashMap;
 
 use maple_abi::{
-    ALL_INJECTION_HAZ, HAZ_HEADER, HAZ_PATH, HAZ_REDIRECT, HAZ_TRUSTBOUND, HAZ_XSS,
+    ALL_INJECTION_HAZ, BIT_FILE_INPUT, HAZ_HEADER, HAZ_PATH, HAZ_REDIRECT, HAZ_TRUSTBOUND, HAZ_XSS,
     MapleCharSet128, TS_COOKIE_NO_SECURE, TS_DESER_SAFE, TS_DESER_UNSAFE, TS_XML_UNSAFE,
 };
+use maple_lower::boundary;
 use maple_lower::catalog::{self, OsExecSink, TS_XML_HARDENED, TypestateAction, rule_by_id};
 use maple_lower::charset::{
     EncoderKind, charset_for_php_html_escape, hazards_cleared_by_charset, lookup_stdlib_encoder,
@@ -111,6 +112,14 @@ impl<'a> FnAnalyzer<'a> {
         state: &ExecState,
         span: (u32, u32),
     ) {
+        let mk = |rule_id, hazard_mask, grammar, recv_expr_lower| SinkCheckSpec {
+            rule_id,
+            hazard_mask,
+            grammar,
+            recv_expr_lower,
+            span,
+            custom_trace: None,
+        };
         match place {
             Place::Field { base, field } => {
                 if self.is_internal_store_base(base, state) {
@@ -128,14 +137,12 @@ impl<'a> FnAnalyzer<'a> {
                 ) {
                     self.verify_and_emit_injection_sink(
                         val,
-                        SinkCheckSpec {
-                            rule_id: RULE_XSS,
-                            hazard_mask: HAZ_XSS,
-                            grammar: Some(SinkGrammar::Html),
-                            recv_expr_lower: base_path.as_deref(),
-                            span,
-                            custom_trace: None,
-                        },
+                        mk(
+                            RULE_XSS,
+                            HAZ_XSS,
+                            Some(SinkGrammar::Html),
+                            base_path.as_deref(),
+                        ),
                         state,
                     );
                 } else if matches!(self.module.language, "javascript" | "typescript")
@@ -144,14 +151,12 @@ impl<'a> FnAnalyzer<'a> {
                 {
                     self.verify_and_emit_injection_sink(
                         val,
-                        SinkCheckSpec {
-                            rule_id: RULE_REDIRECT,
-                            hazard_mask: HAZ_REDIRECT,
-                            grammar: Some(SinkGrammar::UrlRedirect),
-                            recv_expr_lower: base_path.as_deref(),
-                            span,
-                            custom_trace: None,
-                        },
+                        mk(
+                            RULE_REDIRECT,
+                            HAZ_REDIRECT,
+                            Some(SinkGrammar::UrlRedirect),
+                            base_path.as_deref(),
+                        ),
                         state,
                     );
                 }
@@ -165,14 +170,7 @@ impl<'a> FnAnalyzer<'a> {
                 if base_path.as_deref().is_some_and(is_session_boundary_name)
                     || base_ty.as_deref().is_some_and(is_session_boundary_name)
                 {
-                    let spec = SinkCheckSpec {
-                        rule_id: 15,
-                        hazard_mask: HAZ_TRUSTBOUND,
-                        grammar: None,
-                        recv_expr_lower: base_path.as_deref(),
-                        span,
-                        custom_trace: None,
-                    };
+                    let spec = mk(15, HAZ_TRUSTBOUND, None, base_path.as_deref());
                     if state.mir.resolve_str_domain(val).source_bits != 0 {
                         self.verify_and_emit_injection_sink(val, spec, state);
                     } else {
@@ -191,14 +189,12 @@ impl<'a> FnAnalyzer<'a> {
                 {
                     self.verify_and_emit_injection_sink(
                         val,
-                        SinkCheckSpec {
-                            rule_id: RULE_HEADER,
-                            hazard_mask: HAZ_HEADER,
-                            grammar: Some(SinkGrammar::HttpHeader),
-                            recv_expr_lower: base_path.as_deref(),
-                            span,
-                            custom_trace: None,
-                        },
+                        mk(
+                            RULE_HEADER,
+                            HAZ_HEADER,
+                            Some(SinkGrammar::HttpHeader),
+                            base_path.as_deref(),
+                        ),
                         state,
                     );
                     return;
@@ -213,13 +209,21 @@ impl<'a> FnAnalyzer<'a> {
 
     pub(super) fn exec_http_header_call(
         &mut self,
-        _args: &[Operand],
+        args: &[Operand],
         arg_vals: &[MirVal],
         state: &ExecState,
         span: (u32, u32),
     ) {
+        let mk = |rule_id, hazard_mask, grammar| SinkCheckSpec {
+            rule_id,
+            hazard_mask,
+            grammar: Some(grammar),
+            recv_expr_lower: None,
+            span,
+            custom_trace: None,
+        };
         if arg_vals.len() >= 2 {
-            // Two-arg form: `setHeader("Location", url)`
+            // Two-arg form: `setHeader("Location", url)` or `setHeader(header::LOCATION, url)`
             let header_name = state
                 .mir
                 .resolve_str_domain(&arg_vals[0])
@@ -228,60 +232,46 @@ impl<'a> FnAnalyzer<'a> {
             let header_val = &arg_vals[1];
             self.verify_and_emit_injection_sink(
                 header_val,
-                SinkCheckSpec {
-                    rule_id: RULE_HEADER,
-                    hazard_mask: HAZ_HEADER,
-                    grammar: Some(SinkGrammar::HttpHeader),
-                    recv_expr_lower: None,
-                    span,
-                    custom_trace: None,
-                },
+                mk(RULE_HEADER, HAZ_HEADER, SinkGrammar::HttpHeader),
                 state,
             );
-            let norm_header = header_name.trim().trim_matches(['\'', '"']).trim();
-            if norm_header.eq_ignore_ascii_case("location")
+            let norm = header_name.trim().trim_matches(['\'', '"']).trim();
+            let path_is_loc = args
+                .first()
+                .and_then(|op| self.operand_expr_path(op))
+                .is_some_and(|p| {
+                    let tail = p
+                        .rsplit(['.', ':', '/'])
+                        .next()
+                        .unwrap_or(&p)
+                        .to_ascii_lowercase();
+                    tail == "location" || tail.ends_with("_location")
+                });
+            if norm.eq_ignore_ascii_case("location")
                 || crate::state::is_location_header_prefix(&header_name)
+                || path_is_loc
             {
                 self.verify_and_emit_injection_sink(
                     header_val,
-                    SinkCheckSpec {
-                        rule_id: RULE_REDIRECT,
-                        hazard_mask: HAZ_REDIRECT,
-                        grammar: Some(SinkGrammar::UrlRedirect),
-                        recv_expr_lower: None,
-                        span,
-                        custom_trace: None,
-                    },
+                    mk(RULE_REDIRECT, HAZ_REDIRECT, SinkGrammar::UrlRedirect),
                     state,
                 );
             }
         } else if let Some(arg0) = arg_vals.first() {
-            // Single-arg form: PHP `header("Location: " . $url)`
+            // Single-arg form: PHP `header("Location: " . $url)` or `header("'Location: " . $url . "'")`
             self.verify_and_emit_injection_sink(
                 arg0,
-                SinkCheckSpec {
-                    rule_id: RULE_HEADER,
-                    hazard_mask: HAZ_HEADER,
-                    grammar: Some(SinkGrammar::HttpHeader),
-                    recv_expr_lower: None,
-                    span,
-                    custom_trace: None,
-                },
+                mk(RULE_HEADER, HAZ_HEADER, SinkGrammar::HttpHeader),
                 state,
             );
             let mut resolved_arg0 = arg0.clone();
             resolved_arg0.str_dom = state.mir.resolve_str_domain(arg0);
-            if let Some(url_val) = extract_location_header_value(&resolved_arg0) {
+            let loc_val = extract_location_header_value(&resolved_arg0)
+                .or_else(|| extract_quoted_location_value(&resolved_arg0));
+            if let Some(url_val) = loc_val {
                 self.verify_and_emit_injection_sink(
                     &url_val,
-                    SinkCheckSpec {
-                        rule_id: RULE_REDIRECT,
-                        hazard_mask: HAZ_REDIRECT,
-                        grammar: Some(SinkGrammar::UrlRedirect),
-                        recv_expr_lower: None,
-                        span,
-                        custom_trace: None,
-                    },
+                    mk(RULE_REDIRECT, HAZ_REDIRECT, SinkGrammar::UrlRedirect),
                     state,
                 );
             }
@@ -543,6 +533,23 @@ impl<'a> FnAnalyzer<'a> {
         if let Some(sink) = os_sink_opt {
             matched_os_sink = true;
             self.check_os_exec_sink(sink, info, call, state);
+            // OS Process-Output Semantics: return-channel dual of process execution
+            // (`shell_exec`, `popen`, `_popen`, `wpopen`, `execSync`, `check_output`)
+            // executes a child OS process AND returns its stdout as an external source!
+            if sink.returns_process_stdout
+                && let Some(d) = dest
+            {
+                let mut out = tainted_val_from_mask(
+                    BIT_FILE_INPUT | ALL_INJECTION_HAZ,
+                    Some(info.full_callee.clone()),
+                    Some(span),
+                );
+                out.num.sym = Some(format!("local_{}", d.0));
+                let _ = state
+                    .mir
+                    .write_place(&Place::Local(d), out, span, self.module);
+                return;
+            }
         }
 
         // 5a. HTTP server-side session trust-boundary mutators (`session.setAttribute`, `session.put`, `session.set`).
@@ -562,26 +569,18 @@ impl<'a> FnAnalyzer<'a> {
                 || full_low.contains("getsession."))
         {
             matched_os_sink = true;
-            for v in arg_vals {
-                if state.mir.resolve_str_domain(v).source_bits != 0 {
-                    let before = self.findings.len();
-                    self.verify_and_emit_injection_sink(
-                        v,
-                        SinkCheckSpec {
-                            rule_id: 15,
-                            hazard_mask: HAZ_TRUSTBOUND,
-                            grammar: None,
-                            recv_expr_lower: info.recv_expr_lower.as_deref(),
-                            span,
-                            custom_trace: None,
-                        },
-                        state,
-                    );
-                    if self.findings.len() > before {
-                        break;
-                    }
-                }
-            }
+            self.verify_first_tainted_in(
+                arg_vals,
+                SinkCheckSpec {
+                    rule_id: 15,
+                    hazard_mask: HAZ_TRUSTBOUND,
+                    grammar: None,
+                    recv_expr_lower: info.recv_expr_lower.as_deref(),
+                    span,
+                    custom_trace: None,
+                },
+                state,
+            );
         }
 
         // 5b. Pure Grammar-Driven Boundary Inference across ANY unresolved external call:
@@ -633,17 +632,11 @@ impl<'a> FnAnalyzer<'a> {
             leaf_low.as_str(),
             "nextelement"
                 | "next"
-                | "getvalue"
                 | "getheader"
                 | "getparameter"
                 | "readline"
-                | "trim"
-                | "strip"
-                | "tostring"
                 | "substring"
                 | "slice"
-                | "tolowercase"
-                | "touppercase"
                 | "decode"
                 | "get"
                 | "elementat"
@@ -967,15 +960,12 @@ impl<'a> FnAnalyzer<'a> {
                     if !local.is_param {
                         return false;
                     }
-                    if catalog::is_request_param(
+                    return boundary::is_request_channel_param(
                         self.module.language,
+                        &local.name,
                         local.type_name.as_deref(),
                         &[],
-                    ) {
-                        return true;
-                    }
-                    let nlow = local.name.trim_start_matches('$').to_ascii_lowercase();
-                    return matches!(nlow.as_str(), "req" | "request");
+                    );
                 }
                 Place::Global(_) => return false,
             }
@@ -1162,6 +1152,35 @@ impl<'a> FnAnalyzer<'a> {
         }
     }
 
+    fn verify_first_tainted_in(
+        &mut self,
+        vals: &[MirVal],
+        spec: SinkCheckSpec<'_>,
+        state: &ExecState,
+    ) -> bool {
+        for v in vals {
+            if state.mir.resolve_str_domain(v).source_bits != 0 {
+                let before = self.findings.len();
+                self.verify_and_emit_injection_sink(
+                    v,
+                    SinkCheckSpec {
+                        rule_id: spec.rule_id,
+                        hazard_mask: spec.hazard_mask,
+                        grammar: spec.grammar,
+                        recv_expr_lower: spec.recv_expr_lower,
+                        span: spec.span,
+                        custom_trace: None,
+                    },
+                    state,
+                );
+                if self.findings.len() > before {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(super) fn check_os_exec_sink(
         &mut self,
         sink: OsExecSink,
@@ -1176,6 +1195,10 @@ impl<'a> FnAnalyzer<'a> {
             span,
             ..
         } = *call;
+        if sink.rule_id == RULE_HEADER {
+            self.exec_http_header_call(call.args, arg_vals, state, span);
+            return;
+        }
         let grammar = rule_id_to_sink_grammar(sink.rule_id);
         let mk_spec = || SinkCheckSpec {
             rule_id: sink.rule_id,
@@ -1207,31 +1230,15 @@ impl<'a> FnAnalyzer<'a> {
                 .and_then(|v| state.mir.resolve_str_domain(v).exact_lit)
                 .is_some_and(|bin| !catalog::is_shell_binary(&bin));
             if bin_is_const_non_shell && !shell_true_kwarg {
-                // Still check secondary envp array argument (`Runtime.exec(cmdArray, envp)`).
                 if let Some(envp) = arg_vals.get(1) {
                     let mut envp_leaves = Vec::new();
                     collect_region_leaf_vals(envp, &state.mir.regions, 0, &mut envp_leaves);
-                    for ev in &envp_leaves {
-                        if state.mir.resolve_str_domain(ev).source_bits != 0 {
-                            let before = self.findings.len();
-                            self.verify_and_emit_injection_sink(ev, mk_spec(), state);
-                            if self.findings.len() > before {
-                                break;
-                            }
-                        }
-                    }
+                    self.verify_first_tainted_in(&envp_leaves, mk_spec(), state);
                 }
                 return;
             }
-            // Shell binary (`sh -c ...`) or tainted binary or `shell=True`: verify tainted array elements!
-            for ev in &arg0_leaves {
-                if state.mir.resolve_str_domain(ev).source_bits != 0 {
-                    let before = self.findings.len();
-                    self.verify_and_emit_injection_sink(ev, mk_spec(), state);
-                    if self.findings.len() > before {
-                        return;
-                    }
-                }
+            if self.verify_first_tainted_in(&arg0_leaves, mk_spec(), state) {
+                return;
             }
         }
 
@@ -1243,30 +1250,21 @@ impl<'a> FnAnalyzer<'a> {
                 .and_then(|v| state.mir.resolve_str_domain(v).exact_lit)
             && !shell_true_kwarg
         {
-            if catalog::is_shell_binary(&bin) {
-                for av in &arg_vals[1..] {
-                    if state.mir.resolve_str_domain(av).source_bits != 0 {
-                        let before = self.findings.len();
-                        self.verify_and_emit_injection_sink(av, mk_spec(), state);
-                        if self.findings.len() > before {
-                            return;
-                        }
-                    } else if av.ptr.is_some() {
-                        let mut leaves = Vec::new();
-                        collect_region_leaf_vals(av, &state.mir.regions, 0, &mut leaves);
-                        for lv in &leaves {
-                            if state.mir.resolve_str_domain(lv).source_bits != 0 {
-                                let before = self.findings.len();
-                                self.verify_and_emit_injection_sink(lv, mk_spec(), state);
-                                if self.findings.len() > before {
-                                    return;
-                                }
-                            }
-                        }
+            if !catalog::is_shell_binary(&bin) {
+                return;
+            }
+            for av in &arg_vals[1..] {
+                if state.mir.resolve_str_domain(av).source_bits != 0 {
+                    if self.verify_first_tainted_in(std::slice::from_ref(av), mk_spec(), state) {
+                        return;
+                    }
+                } else if av.ptr.is_some() {
+                    let mut leaves = Vec::new();
+                    collect_region_leaf_vals(av, &state.mir.regions, 0, &mut leaves);
+                    if self.verify_first_tainted_in(&leaves, mk_spec(), state) {
+                        return;
                     }
                 }
-            } else {
-                return;
             }
         }
 
@@ -1292,16 +1290,7 @@ impl<'a> FnAnalyzer<'a> {
                 self.verify_and_emit_injection_sink(v, mk_spec(), state);
             }
         } else {
-            // Check ALL tainted arguments (e.g. `response.getWriter().format(Locale.US, param, obj)`).
-            for v in arg_vals {
-                if state.mir.resolve_str_domain(v).source_bits != 0 {
-                    let before = self.findings.len();
-                    self.verify_and_emit_injection_sink(v, mk_spec(), state);
-                    if self.findings.len() > before {
-                        break;
-                    }
-                }
-            }
+            self.verify_first_tainted_in(arg_vals, mk_spec(), state);
         }
     }
 
@@ -1399,27 +1388,13 @@ impl<'a> FnAnalyzer<'a> {
             }
             let hole_excl = effective_hole_exclusions(&resolved_dom);
 
-            if has_concrete_context || html_host.is_some() {
-                if let Some(witness) =
-                    run_differential_oracle(g, &prefix, &suffix, hole_cs, &hole_excl)
-                {
-                    self.verified_count += 1;
-                    let trace = custom_trace
-                        .unwrap_or_else(|| self.build_direct_sink_trace(&trace_val, span, rule_id));
-                    let msg = rule_by_id(rule_id)
-                        .map(|r| r.description.to_string())
-                        .unwrap_or_else(|| "Injection vulnerability detected.".to_string());
-                    self.emit_finding(rule_id, span, msg, witness.to_string(), true, trace);
-                    return;
-                }
-                // Differential noninterference PROVED SAFE for exact concrete template!
-                self.refuted_count += 1;
-                return;
-            }
-
-            // Pure opaque symbolic hole (no surrounding prefix/suffix): test directly with probes
-            // so `echo $x`, `system($x)`, `fopen($x)` still get formal witnesses when vulnerable!
-            if let Some(witness) = run_differential_oracle(g, "", "", hole_cs, &hole_excl) {
+            let has_ctx = has_concrete_context || html_host.is_some();
+            let (p_ref, s_ref) = if has_ctx {
+                (prefix.as_str(), suffix.as_str())
+            } else {
+                ("", "")
+            };
+            if let Some(witness) = run_differential_oracle(g, p_ref, s_ref, hole_cs, &hole_excl) {
                 self.verified_count += 1;
                 let trace = custom_trace
                     .unwrap_or_else(|| self.build_direct_sink_trace(&trace_val, span, rule_id));
@@ -1429,7 +1404,7 @@ impl<'a> FnAnalyzer<'a> {
                 self.emit_finding(rule_id, span, msg, witness.to_string(), true, trace);
                 return;
             }
-            if (resolved_dom.hazards & hazard_mask) == 0 {
+            if has_ctx || (resolved_dom.hazards & hazard_mask) == 0 {
                 self.refuted_count += 1;
                 return;
             }
@@ -1456,4 +1431,29 @@ impl<'a> FnAnalyzer<'a> {
             trace,
         );
     }
+}
+
+/// Fallback RFC-9110 `Location:` value extractor handling arbitrary combinations of leading
+/// whitespace, single/double quotes, and optional whitespace before `:` (e.g. `"'Location : " . $u`).
+fn extract_quoted_location_value(arg0: &MirVal) -> Option<MirVal> {
+    let Some(StrPiece::Lit(first_lit)) = arg0.str_dom.pieces.first() else {
+        return None;
+    };
+    let trimmed = first_lit.trim_start_matches([' ', '\t', '\r', '\n', '\'', '"']);
+    if !trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"location"))
+    {
+        return None;
+    }
+    let after_colon = trimmed[8..].trim_start().strip_prefix(':')?.trim_start();
+    let mut pieces = Vec::with_capacity(arg0.str_dom.pieces.len());
+    if !after_colon.is_empty() {
+        pieces.push(StrPiece::Lit(after_colon.to_string()));
+    }
+    pieces.extend(arg0.str_dom.pieces[1..].iter().cloned());
+    let mut out = arg0.clone();
+    out.str_dom.pieces = pieces;
+    Some(out)
 }

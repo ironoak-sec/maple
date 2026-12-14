@@ -5,7 +5,7 @@ use ironoak_hir::BinOp;
 use maple_lower::catalog::rule_by_id;
 use maple_vm::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
 
-use crate::ir::{AllocKind, MirType, Operand};
+use crate::ir::{AllocKind, MirInstKind, MirType, Operand, Place};
 use crate::state::{MemFault, MirVal, NumInterval, NumericFault, PredOrigin, RegionId, RegionLife};
 use crate::summary::{MirFnSummary, NumericFaultTemplate, SinkTemplate};
 
@@ -115,7 +115,10 @@ impl<'a> FnAnalyzer<'a> {
                 AllocKind::Malloc | AllocKind::NewScalar | AllocKind::NewArray
             )
         });
-        if !has_heap_alloc || !state.mir.is_fault_feasible(&[]) {
+        if !has_heap_alloc
+            || !state.mir.is_fault_feasible(&[])
+            || self.is_infeasible_by_cross_module_const(state)
+        {
             return;
         }
         // Only fire when there is at least one un-freed, non-escaping, non-faulted heap allocation
@@ -167,8 +170,110 @@ impl<'a> FnAnalyzer<'a> {
         }
     }
 
+    /// Returns `true` iff an active branch guard in `state` contradicts a cross-module
+    /// `const` global initializer defined elsewhere in `self.modules`.
+    pub(super) fn is_infeasible_by_cross_module_const(&self, state: &ExecState) -> bool {
+        for guard in &state.mir.active_guards {
+            if let PredOrigin::Cmp {
+                op,
+                lhs: Some(Place::Global(gid)),
+                rhs_const: Some(rhs_c),
+                ..
+            } = guard
+                && let Some(g) = self.module.globals.get(gid.index())
+                && let Some(actual) = self.lookup_cross_module_const_int(&g.name)
+                && !eval_const_int_cmp(*op, actual, *rhs_c)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn lookup_cross_module_const_int(&self, global_name: &str) -> Option<i128> {
+        for m in self.modules {
+            for g in &m.globals {
+                if g.name == global_name && g.is_const {
+                    match &g.init_const {
+                        Some(Operand::ConstInt(v, _)) => return Some(*v),
+                        Some(Operand::ConstBool(b)) => return Some(i128::from(*b)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns `true` when `var_name` IS explicitly initialized on another branch of `self.func`,
+    /// and the current uninitialized path is gated solely by an unresolved external/header global
+    /// constant (whose compile/link-time value is absent from the analyzed translation units).
+    fn is_extern_const_guarded_partial_init(&self, var_name: &str, state: &ExecState) -> bool {
+        let Some(target_local) = self
+            .func
+            .locals
+            .iter()
+            .find(|l| l.name == var_name)
+            .map(|l| l.id)
+        else {
+            return false;
+        };
+        let has_unresolved_global_guard = state.mir.active_guards.iter().any(|guard| {
+            let PredOrigin::Cmp {
+                lhs: Some(Place::Global(gid)),
+                ..
+            } = guard
+            else {
+                return false;
+            };
+            let Some(g) = self.module.globals.get(gid.index()) else {
+                return false;
+            };
+            let has_any_init = self
+                .modules
+                .iter()
+                .flat_map(|m| m.globals.iter())
+                .any(|mg| mg.name == g.name && mg.init_const.is_some());
+            if has_any_init {
+                return false;
+            }
+            let written_in_fn = self.func.blocks.iter().any(|bb| {
+                bb.insts.iter().any(|inst| {
+                    matches!(
+                        &inst.kind,
+                        MirInstKind::Store {
+                            place: Place::Global(wgid),
+                            ..
+                        } if wgid == gid
+                    )
+                })
+            });
+            !written_in_fn
+        });
+        if !has_unresolved_global_guard {
+            return false;
+        }
+        self.func.blocks.iter().any(|bb| {
+            bb.insts.iter().any(|inst| match &inst.kind {
+                MirInstKind::Assign { dest, .. } => *dest == target_local,
+                MirInstKind::Call { dest: Some(d), .. } => *d == target_local,
+                MirInstKind::Store {
+                    place: Place::Local(d),
+                    ..
+                } => *d == target_local,
+                _ => false,
+            })
+        })
+    }
+
     pub(super) fn emit_mem_fault(&mut self, fault: MemFault, span: (u32, u32), state: &ExecState) {
-        if !state.mir.is_fault_feasible(&[]) {
+        if !state.mir.is_fault_feasible(&[]) || self.is_infeasible_by_cross_module_const(state) {
+            self.refuted_count += 1;
+            return;
+        }
+        if let MemFault::UninitializedRead { ref var_name, .. } = fault
+            && self.is_extern_const_guarded_partial_init(var_name, state)
+        {
             self.refuted_count += 1;
             return;
         }
@@ -278,22 +383,31 @@ impl<'a> FnAnalyzer<'a> {
                 )
             }
             MemFault::InvalidFree { kind, .. } => {
-                let rule = if matches!(
-                    kind,
-                    AllocKind::Malloc | AllocKind::NewScalar | AllocKind::NewArray
-                ) {
-                    RULE_INVALID_FREE_OFFSET
-                } else {
-                    RULE_UAF
+                let (msg, witness, label) = match kind {
+                    AllocKind::Stack | AllocKind::Static | AllocKind::Param => (
+                        format!("Invalid deallocation of non-heap ({kind:?}) memory."),
+                        format!("free of non-heap memory ({kind:?})"),
+                        "deallocation of non-heap memory".to_string(),
+                    ),
+                    AllocKind::Malloc
+                    | AllocKind::NewScalar
+                    | AllocKind::NewArray
+                    | AllocKind::Object => (
+                        format!(
+                            "Mismatched deallocator or displaced pointer free for {kind:?} allocation."
+                        ),
+                        format!("mismatched or displaced deallocation ({kind:?})"),
+                        "mismatched/displaced deallocation".to_string(),
+                    ),
                 };
                 (
-                    rule,
-                    format!("Invalid deallocation of {kind:?} memory or displaced pointer."),
-                    format!("invalid deallocation ({kind:?})"),
+                    RULE_INVALID_FREE_OFFSET,
+                    msg,
+                    witness,
                     vec![MirTraceStep {
                         file_id: self.module.file_id,
                         span: eff_span,
-                        label: "invalid deallocation".to_string(),
+                        label,
                     }],
                 )
             }
@@ -356,7 +470,7 @@ impl<'a> FnAnalyzer<'a> {
         callee_span: (u32, u32),
         state: &ExecState,
     ) {
-        if !state.mir.is_fault_feasible(&[]) {
+        if !state.mir.is_fault_feasible(&[]) || self.is_infeasible_by_cross_module_const(state) {
             self.refuted_count += 1;
             return;
         }
@@ -414,7 +528,7 @@ impl<'a> FnAnalyzer<'a> {
         if !is_external_or_definite {
             return;
         }
-        if !state.mir.is_fault_feasible(&[]) {
+        if !state.mir.is_fault_feasible(&[]) || self.is_infeasible_by_cross_module_const(state) {
             self.refuted_count += 1;
             return;
         }
@@ -900,5 +1014,17 @@ impl<'a> FnAnalyzer<'a> {
                 },
             ],
         );
+    }
+}
+
+fn eval_const_int_cmp(op: BinOp, lhs: i128, rhs: i128) -> bool {
+    match op {
+        BinOp::Eq => lhs == rhs,
+        BinOp::Ne => lhs != rhs,
+        BinOp::Lt => lhs < rhs,
+        BinOp::Le => lhs <= rhs,
+        BinOp::Gt => lhs > rhs,
+        BinOp::Ge => lhs >= rhs,
+        _ => true,
     }
 }

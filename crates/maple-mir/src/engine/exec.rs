@@ -1,19 +1,18 @@
-//! Path-sensitive execution state (`ExecState`), bounded CFG worklist,
-//! branch refinement, and place/instruction execution.
+//! Bounded CFG worklist, branch refinement, and place/instruction execution.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use maple_lower::catalog;
 use maple_vm::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
 
 use crate::ir::{
-    AllocKind, BlockId, Callee, LocalId, MirInst, MirInstKind, MirModule, MirTerm, MirType,
-    Operand, Place, Rvalue,
+    AllocKind, BlockId, LocalId, MirInst, MirInstKind, MirTerm, MirType, Operand, Place, Rvalue,
 };
 use crate::state::{
-    InitState, MemFault, MirState, MirVal, NumInterval, PtrVal, RegionId, RegionLife, StrDomain,
+    InitState, MemFault, MirVal, NumInterval, PtrVal, RegionId, RegionLife, StrDomain,
 };
 
+pub(super) use super::exec_state::{CallInst, ExecState, FreeOrigin};
 use super::helpers::{
     combine_ptr_idx, i64_type, lookup_numeric_limit_const, lookup_source_expr_flex,
     parse_wide_or_raw_c_string, tainted_val_from_mask, u64_type, unwrap_value_place,
@@ -49,282 +48,31 @@ impl AliasTrail {
     }
 }
 
-/// Cross-file deallocation provenance recording both the callee `free` location and the caller callsite.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) struct FreeOrigin {
-    pub(super) file_id: u32,
-    pub(super) callee_span: (u32, u32),
-    pub(super) call_span: (u32, u32),
-}
-
-pub(super) struct CallInst<'a> {
-    pub(super) dest: Option<LocalId>,
-    pub(super) callee: &'a Callee,
-    pub(super) args: &'a [Operand],
-    pub(super) arg_names: &'a [Option<String>],
-    pub(super) is_new: bool,
-    pub(super) span: (u32, u32),
-}
-
-/// Complete path-sensitive execution state combining [`MirState`] with exact
-/// address-of aliasing, copy-alias refinement links, relational linear expressions,
-/// negation links, and cross-file provenance metadata.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct ExecState {
-    pub(super) mir: MirState,
-    /// Maps pointer-cell `RegionId` created by `AddrOf(place)` to the exact target `Place`.
-    pub(super) addr_aliases: HashMap<RegionId, Place>,
-    /// Tracks value-copy links `Local(dst) == src_place` for propagating branch refinements.
-    pub(super) copy_aliases: HashMap<LocalId, Place>,
-    /// Exact affine linear expressions `sum(c_i * x_i) + k` for locals (used by SMT bounds checks).
-    pub(super) linear_exprs: HashMap<LocalId, LinearExpr>,
-    /// Tracks `dest = !inner` so branch refinement inverts bare boolean/untyped guards cleanly.
-    pub(super) negated_operands: HashMap<LocalId, Operand>,
-    /// Tracks `dest = abs(place)` (unwrapping casts/copies) for `PredOrigin::AbsCmp` refinement.
-    pub(super) abs_of: HashMap<LocalId, Place>,
-    /// Tracks `dest = (T)place` so `abs((long)data)` unwraps back to `Place::Local(data)`.
-    pub(super) cast_sources: HashMap<LocalId, Place>,
-    /// Qualified class names recorded at `Rvalue::Alloc` (e.g. `"java.util.Random"`).
-    pub(super) region_raw_class: HashMap<RegionId, String>,
-    /// Cross-file deallocation provenance for freed heap regions.
-    pub(super) region_free_origin: HashMap<RegionId, FreeOrigin>,
-    /// Cross-file allocation provenance `(callee_file_id, callee_alloc_span)`.
-    pub(super) region_alloc_origin: HashMap<RegionId, (u32, (u32, u32))>,
-    /// Tracks regions created inside the current function that have escaped via return/global/field/out-param.
-    pub(super) escaped_regions: HashSet<RegionId>,
-    /// Tracks exact per-loop-header back-edge unroll counts before Cousot-Cousot widening kicks in.
-    pub(super) loop_iters: HashMap<BlockId, u8>,
-}
-
-impl ExecState {
-    pub(super) fn from_mir(mir: MirState) -> Self {
-        Self {
-            mir,
-            addr_aliases: HashMap::new(),
-            copy_aliases: HashMap::new(),
-            linear_exprs: HashMap::new(),
-            negated_operands: HashMap::new(),
-            abs_of: HashMap::new(),
-            cast_sources: HashMap::new(),
-            region_raw_class: HashMap::new(),
-            region_free_origin: HashMap::new(),
-            region_alloc_origin: HashMap::new(),
-            escaped_regions: HashSet::new(),
-            loop_iters: HashMap::new(),
-        }
-    }
-
-    /// Sound lattice join of two execution states at a CFG merge point.
-    pub(super) fn join(&self, other: &Self) -> Self {
-        let mir = self.mir.join(&other.mir);
-
-        let mut addr_aliases = self.addr_aliases.clone();
-        for (&rid, place) in &other.addr_aliases {
-            addr_aliases.entry(rid).or_insert_with(|| place.clone());
-        }
-
-        // Only copy aliases valid on BOTH incoming paths survive a merge.
-        let copy_aliases = self
-            .copy_aliases
-            .iter()
-            .filter(|(k, v)| other.copy_aliases.get(*k) == Some(*v))
-            .map(|(&k, v)| (k, v.clone()))
-            .collect();
-
-        // Only identical linear expressions survive a merge.
-        let linear_exprs = self
-            .linear_exprs
-            .iter()
-            .filter(|(k, v)| other.linear_exprs.get(*k) == Some(*v))
-            .map(|(&k, v)| (k, v.clone()))
-            .collect();
-
-        let negated_operands = self
-            .negated_operands
-            .iter()
-            .filter(|(k, v)| other.negated_operands.get(*k) == Some(*v))
-            .map(|(&k, v)| (k, v.clone()))
-            .collect();
-
-        let abs_of = self
-            .abs_of
-            .iter()
-            .filter(|(k, v)| other.abs_of.get(*k) == Some(*v))
-            .map(|(&k, v)| (k, v.clone()))
-            .collect();
-
-        let cast_sources = self
-            .cast_sources
-            .iter()
-            .filter(|(k, v)| other.cast_sources.get(*k) == Some(*v))
-            .map(|(&k, v)| (k, v.clone()))
-            .collect();
-
-        let mut region_raw_class = self.region_raw_class.clone();
-        for (&rid, cls) in &other.region_raw_class {
-            region_raw_class.entry(rid).or_insert_with(|| cls.clone());
-        }
-
-        let mut region_free_origin = self.region_free_origin.clone();
-        for (&rid, &orig) in &other.region_free_origin {
-            region_free_origin.entry(rid).or_insert(orig);
-        }
-
-        let mut region_alloc_origin = self.region_alloc_origin.clone();
-        for (&rid, &orig) in &other.region_alloc_origin {
-            region_alloc_origin.entry(rid).or_insert(orig);
-        }
-
-        let mut escaped_regions = self.escaped_regions.clone();
-        escaped_regions.extend(other.escaped_regions.iter().copied());
-
-        let mut loop_iters = self.loop_iters.clone();
-        for (&bb, &cnt) in &other.loop_iters {
-            loop_iters
-                .entry(bb)
-                .and_modify(|e| *e = (*e).max(cnt))
-                .or_insert(cnt);
-        }
-
-        Self {
-            mir,
-            addr_aliases,
-            copy_aliases,
-            linear_exprs,
-            negated_operands,
-            abs_of,
-            cast_sources,
-            region_raw_class,
-            region_free_origin,
-            region_alloc_origin,
-            escaped_regions,
-            loop_iters,
-        }
-    }
-
-    /// Cousot-Cousot widening applied on loop back-edges so induction variables converge
-    /// in 2 iterations and are immediately tightened by the loop header condition.
-    pub(super) fn widen_with(&self, incoming: &Self) -> Self {
-        let mut joined = self.join(incoming);
-        for (i, val) in joined.mir.locals.iter_mut().enumerate() {
-            let (Some(old), Some(new_v)) = (self.mir.locals.get(i), incoming.mir.locals.get(i))
-            else {
-                continue;
-            };
-            if old.num.is_known && new_v.num.is_known {
-                let (ty_min, ty_max) = val
-                    .ty
-                    .int_bounds()
-                    .unwrap_or((i64::MIN as i128, i64::MAX as i128));
-                if new_v.num.hi > old.num.hi {
-                    val.num.hi = ty_max;
-                }
-                if new_v.num.lo < old.num.lo {
-                    val.num.lo = ty_min;
-                }
-            }
-        }
-        joined
-    }
-
-    /// Clears stale copy-alias, linear-expr, abs, cast-source, and indirect `addr_aliases`
-    /// entries whenever `target` is overwritten.
-    pub(super) fn invalidate_on_write(&mut self, target: &Place) {
-        if let Place::Local(id) = target {
-            self.copy_aliases.remove(id);
-            self.linear_exprs.remove(id);
-            self.negated_operands.remove(id);
-            self.abs_of.remove(id);
-            self.cast_sources.remove(id);
-            self.copy_aliases
-                .retain(|_, src| src.root_local() != Some(*id));
-            self.abs_of.retain(|_, src| src.root_local() != Some(*id));
-            self.cast_sources
-                .retain(|_, src| src.root_local() != Some(*id));
-            self.addr_aliases
-                .retain(|_, aliased| !aliased.addr_depends_on_local(*id));
-        } else if let Place::Global(gid) = target {
-            self.copy_aliases
-                .retain(|_, src| src.root_global() != Some(*gid));
-            self.abs_of.retain(|_, src| src.root_global() != Some(*gid));
-            self.cast_sources
-                .retain(|_, src| src.root_global() != Some(*gid));
-            self.addr_aliases
-                .retain(|_, aliased| !aliased.addr_depends_on_global(*gid));
-        }
-    }
-
-    /// Purges stale SMT `path_atoms` and `active_guards` referencing `id` once `id` is
-    /// overwritten (required for soundness in non-SSA loops with exact unrolling).
-    pub(super) fn purge_local_constraints(&mut self, id: LocalId) {
-        let var_name = format!("local_{}", id.0);
-        let len_var = format!("__len__local_{}", id.0);
-        self.mir
-            .path_atoms
-            .retain(|a| !atom_mentions_var(a, &var_name, &len_var));
-        self.mir
-            .active_guards
-            .retain(|g| !pred_mentions_local(g, id));
-    }
-
-    /// Marks any region referenced by `val` as escaped from the current function.
-    pub(super) fn mark_escaped(&mut self, val: &MirVal) {
-        if let Some(ptr) = &val.ptr {
-            self.escaped_regions.insert(ptr.region);
-        }
-    }
-
-    /// Computes a linear expression for `op` if available.
-    pub(super) fn operand_linear_expr(
-        &self,
-        op: &Operand,
-        module: &MirModule,
-    ) -> Option<LinearExpr> {
-        match op {
-            Operand::ConstInt(v, _) => Some(LinearExpr::from_const(*v)),
-            Operand::ConstBool(b) => Some(LinearExpr::from_const(i128::from(*b))),
-            Operand::Copy(Place::Local(id)) => {
-                if let Some(expr) = self.linear_exprs.get(id) {
-                    return Some(expr.clone());
-                }
-                let val = self.mir.locals.get(id.index())?;
-                if let Some(c) = val.num.exact_val() {
-                    return Some(LinearExpr::from_const(c));
-                }
-                let sym = val
-                    .num
-                    .sym
-                    .clone()
-                    .unwrap_or_else(|| format!("local_{}", id.0));
-                Some(LinearExpr::from_var(SmtVar(sym)))
-            }
-            Operand::Copy(Place::Global(gid)) => {
-                let gname = module
-                    .globals
-                    .get(gid.index())
-                    .map(|g| g.name.as_str())
-                    .unwrap_or("global");
-                if let Some(val) = self.mir.globals.get(gname)
-                    && let Some(c) = val.num.exact_val()
-                {
-                    return Some(LinearExpr::from_const(c));
-                }
-                Some(LinearExpr::from_var(SmtVar(format!("global_{gname}"))))
-            }
-            _ => None,
-        }
-    }
-}
-
 impl<'a> FnAnalyzer<'a> {
-    /// Runs the bounded path-sensitive worklist over `self.func`'s explicit CFG.
+    /// Runs the bounded path-sensitive worklist over `self.func`'s explicit CFG,
+    /// applying Rival & Mauborgne trace partitioning when unmodified predicates guard `>= 2` branches.
     pub(super) fn run(&mut self) {
+        let plans = super::partition::detect_correlated_partitions(self.func);
+        if plans.is_empty() {
+            let entry = self.build_entry_state();
+            self.run_worklist_from(entry);
+        } else {
+            for specs in &plans {
+                let mut entry = self.build_entry_state();
+                if super::partition::apply_partition_assumptions(&mut entry.mir, specs, self.module)
+                {
+                    self.run_worklist_from(entry);
+                }
+            }
+        }
+    }
+
+    fn run_worklist_from(&mut self, entry: ExecState) {
         let num_blocks = self.func.blocks.len();
         let mut seen_states: Vec<Vec<ExecState>> = vec![Vec::new(); num_blocks];
         let mut loop_visits: Vec<usize> = vec![0; num_blocks];
         let mut worklist: VecDeque<(BlockId, ExecState)> = VecDeque::new();
 
-        let entry = self.build_entry_state();
         seen_states[0].push(entry.clone());
         worklist.push_back((BlockId(0), entry));
 
@@ -338,6 +86,9 @@ impl<'a> FnAnalyzer<'a> {
             let bb = &self.func.blocks[bb_id.index()];
             for inst in &bb.insts {
                 self.exec_inst(inst, &mut state);
+            }
+            if !state.mir.is_fault_feasible(&[]) {
+                continue;
             }
 
             match &bb.term {
@@ -631,6 +382,18 @@ impl<'a> FnAnalyzer<'a> {
                 if fault.is_some() {
                     return (MirVal::unknown(ptr_val.ty.pointee_type()), fault);
                 }
+                if let Some(f) = state.obligations.check_deref(
+                    Some(inner.as_ref()),
+                    &ptr_val,
+                    state,
+                    span,
+                    "dereferenced without NULL check",
+                ) {
+                    return (
+                        MirVal::unknown(ptr_val.ty.pointee_type()),
+                        Some(MemFault::NullDeref { span, desc: f.3 }),
+                    );
+                }
                 if ptr_val.definitely_null || ptr_val.may_be_null {
                     return (
                         MirVal::unknown(ptr_val.ty.pointee_type()),
@@ -694,17 +457,30 @@ impl<'a> FnAnalyzer<'a> {
                         }
                         return (MirVal::unknown(MirType::Unknown), None);
                     }
-                    let bounds_fault = self.check_index_access(
-                        IndexAccessCtx {
-                            reg,
-                            ptr,
-                            index_op: index,
-                            idx_val: &idx_val,
-                            is_write: false,
-                            span,
-                        },
-                        state,
-                    );
+                    let bounds_fault = self
+                        .check_index_access(
+                            IndexAccessCtx {
+                                reg,
+                                ptr,
+                                index_op: index,
+                                idx_val: &idx_val,
+                                is_write: false,
+                                span,
+                            },
+                            state,
+                        )
+                        .or_else(|| {
+                            state
+                                .obligations
+                                .check_deref(
+                                    Some(base.as_ref()),
+                                    &base_val,
+                                    state,
+                                    span,
+                                    "indexed without NULL check",
+                                )
+                                .map(|f| MemFault::NullDeref { span, desc: f.3 })
+                        });
                     let eff_idx = combine_ptr_idx(&ptr.offset_elems, &idx_val.num);
                     let elem = reg.read_elem(&eff_idx).unwrap_or_else(|| {
                         if base_val.str_dom.source_bits != 0 {
@@ -715,7 +491,12 @@ impl<'a> FnAnalyzer<'a> {
                     });
                     return (elem, bounds_fault);
                 }
-                // Propagate taint through indexing on an opaque tainted container (`$_GET['id']`, `argv[1]`).
+                // Propagate monotonic InputHttp channel & taint through indexing (`$_GET['id']`, `cookies[:k]`).
+                if let Some(ch_val) =
+                    super::channels::propagate_input_channel_access(&base_val, span)
+                {
+                    return (ch_val, None);
+                }
                 if base_val.str_dom.source_bits != 0 {
                     return (base_val, None);
                 }
@@ -725,6 +506,18 @@ impl<'a> FnAnalyzer<'a> {
                 let (base_val, base_fault) = self.read_place_exec_inner(base, state, span, trail);
                 if base_fault.is_some() {
                     return (MirVal::unknown(MirType::Unknown), base_fault);
+                }
+                if let Some(f) = state.obligations.check_deref(
+                    Some(base.as_ref()),
+                    &base_val,
+                    state,
+                    span,
+                    "indexed without NULL check",
+                ) {
+                    return (
+                        MirVal::unknown(base_val.ty.pointee_type()),
+                        Some(MemFault::NullDeref { span, desc: f.3 }),
+                    );
                 }
                 if base_val.definitely_null || base_val.may_be_null {
                     return (
@@ -768,6 +561,11 @@ impl<'a> FnAnalyzer<'a> {
                     {
                         return (len_val, None);
                     }
+                }
+                if let Some(ch_val) =
+                    super::channels::propagate_input_channel_access(&base_val, span)
+                {
+                    return (ch_val, None);
                 }
                 if base_val.str_dom.source_bits != 0 {
                     return (base_val, None);
@@ -854,12 +652,53 @@ impl<'a> FnAnalyzer<'a> {
             RegionLife::Alive => {}
         }
 
-        let cap = reg.effective_cap_elems()?;
-        if !cap.is_known || cap.hi <= 0 {
-            return None;
+        let eff_idx = combine_ptr_idx(&ptr.offset_elems, &idx_val.num);
+        if eff_idx.is_known && eff_idx.lo < 0 {
+            return Some(if is_write {
+                MemFault::BufferOverflow {
+                    span,
+                    desc: format!(
+                        "negative index [{}, {}] on region #{}",
+                        eff_idx.lo, eff_idx.hi, reg.id.0
+                    ),
+                }
+            } else {
+                MemFault::OobRead {
+                    span,
+                    desc: format!(
+                        "negative index [{}, {}] on region #{}",
+                        eff_idx.lo, eff_idx.hi, reg.id.0
+                    ),
+                }
+            });
         }
 
-        let eff_idx = combine_ptr_idx(&ptr.offset_elems, &idx_val.num);
+        let cap = reg.effective_cap_elems()?;
+        if !cap.is_known {
+            return None;
+        }
+        if cap.hi <= 0 {
+            if reg.cap_bytes.is_some() && reg.elem_access_exceeds_bytes(&eff_idx) {
+                return Some(if is_write {
+                    MemFault::BufferOverflow {
+                        span,
+                        desc: format!(
+                            "element access [{}, {}] exceeds byte capacity of region #{}",
+                            eff_idx.lo, eff_idx.hi, reg.id.0
+                        ),
+                    }
+                } else {
+                    MemFault::OobRead {
+                        span,
+                        desc: format!(
+                            "element read [{}, {}] exceeds byte capacity of region #{}",
+                            eff_idx.lo, eff_idx.hi, reg.id.0
+                        ),
+                    }
+                });
+            }
+            return None;
+        }
         if eff_idx.is_known && eff_idx.lo >= 0 && eff_idx.hi < cap.lo {
             return None;
         }
@@ -968,6 +807,15 @@ impl<'a> FnAnalyzer<'a> {
                 if fault.is_some() {
                     return fault;
                 }
+                if let Some(f) = state.obligations.check_deref(
+                    Some(inner.as_ref()),
+                    &ptr_val,
+                    state,
+                    span,
+                    "dereferenced without NULL check",
+                ) {
+                    return Some(MemFault::NullDeref { span, desc: f.3 });
+                }
                 if ptr_val.definitely_null || ptr_val.may_be_null {
                     return Some(MemFault::NullDeref {
                         span,
@@ -1015,17 +863,30 @@ impl<'a> FnAnalyzer<'a> {
                         state.mir.regions[ptr.region.index()].write_field(key_str.clone(), val);
                         return None;
                     }
-                    let bounds_fault = self.check_index_access(
-                        IndexAccessCtx {
-                            reg: &state.mir.regions[ptr.region.index()],
-                            ptr,
-                            index_op: index,
-                            idx_val: &idx_val,
-                            is_write: true,
-                            span,
-                        },
-                        state,
-                    );
+                    let bounds_fault = self
+                        .check_index_access(
+                            IndexAccessCtx {
+                                reg: &state.mir.regions[ptr.region.index()],
+                                ptr,
+                                index_op: index,
+                                idx_val: &idx_val,
+                                is_write: true,
+                                span,
+                            },
+                            state,
+                        )
+                        .or_else(|| {
+                            state
+                                .obligations
+                                .check_deref(
+                                    Some(base.as_ref()),
+                                    &base_val,
+                                    state,
+                                    span,
+                                    "indexed without NULL check",
+                                )
+                                .map(|f| MemFault::NullDeref { span, desc: f.3 })
+                        });
                     let eff_idx = combine_ptr_idx(&ptr.offset_elems, &idx_val.num);
                     state.mir.regions[ptr.region.index()].write_elem(&eff_idx, val);
                     return bounds_fault;
@@ -1101,6 +962,7 @@ impl<'a> FnAnalyzer<'a> {
                         if let Some(cast_p) = state.cast_sources.get(src_id).cloned() {
                             state.cast_sources.insert(dest, cast_p);
                         }
+                        state.obligations.propagate_copy(dest, *src_id);
                     }
                     state.copy_aliases.insert(dest, src_place.clone());
                 } else if let Operand::ConstInt(c, _) = op {
@@ -1170,8 +1032,17 @@ impl<'a> FnAnalyzer<'a> {
                 {
                     state.linear_exprs.insert(dest, le);
                 }
-                if let Some(orig_place) = unwrap_value_place(operand, state) {
-                    state.cast_sources.insert(dest, orig_place);
+                if let Operand::Copy(Place::Local(src_id)) = operand {
+                    state.obligations.propagate_copy(dest, *src_id);
+                }
+                if let Operand::Copy(src_place) = operand {
+                    let keep_named = matches!(src_place, Place::Local(sid)
+                        if self.func.locals.get(sid.index()).is_some_and(|l| !l.name.starts_with("_t")));
+                    if keep_named {
+                        state.cast_sources.insert(dest, src_place.clone());
+                    } else if let Some(orig_place) = unwrap_value_place(operand, state) {
+                        state.cast_sources.insert(dest, orig_place);
+                    }
                 }
                 cast_val
             }
@@ -1289,15 +1160,20 @@ impl<'a> FnAnalyzer<'a> {
                         .mir
                         .alloc_region(AllocKind::Object, 1, None, None, None, span)
                 {
+                    let mut next_idx: i128 = 0;
                     for (k_opt, vv) in evaluated {
                         if let Some(k_val) = k_opt {
                             if let Some(ks) = k_val.str_dom.exact_lit {
                                 state.mir.regions[rid.index()].write_field(ks, vv);
                             } else {
+                                if let Some(c) = k_val.num.exact_val() {
+                                    next_idx = next_idx.max(c + 1);
+                                }
                                 state.mir.regions[rid.index()].write_elem(&k_val.num, vv);
                             }
                         } else {
-                            let idx = NumInterval::unknown();
+                            let idx = NumInterval::exact(next_idx, i64_type());
+                            next_idx += 1;
                             state.mir.regions[rid.index()].write_elem(&idx, vv);
                         }
                     }
@@ -1339,7 +1215,20 @@ impl<'a> FnAnalyzer<'a> {
             if val.str_dom.source_bits != 0 {
                 val.num.external = true;
             }
+            if matches!(loc.ty, MirType::Float { bits: 32 })
+                && let Some(ref f) = val.flt
+            {
+                let (nf, nfault) = f.cast_to_float(&val.ty, loc.ty.clone());
+                let is_ext = f.external || val.num.external || val.str_dom.source_bits != 0;
+                if let Some(fault) = nfault {
+                    self.emit_numeric_fault(fault, span, state, is_ext);
+                }
+                val.flt = Some(nf);
+            }
             val.ty = loc.ty.clone();
+            if val.ty.is_int() {
+                val.num = val.num.clamp_to_type(val.ty.clone());
+            }
             if val.str_dom.exact_lit.is_none() {
                 val.str_dom = StrDomain::numeric_clean();
             }
@@ -1377,57 +1266,5 @@ impl<'a> FnAnalyzer<'a> {
         let _ = state
             .mir
             .write_place(&Place::Local(dest), val, span, self.module);
-    }
-}
-
-fn atom_mentions_var(atom: &SmtAtom, var_name: &str, len_var: &str) -> bool {
-    let matches_v = |v: &SmtVar| v.0 == var_name || v.0 == len_var;
-    match atom {
-        SmtAtom::LinearCmp { lhs, .. } => lhs.terms.keys().any(matches_v),
-        SmtAtom::StrEq(v, _)
-        | SmtAtom::StrNe(v, _)
-        | SmtAtom::StrPrefix(v, _)
-        | SmtAtom::StrSuffix(v, _)
-        | SmtAtom::StrContains(v, _)
-        | SmtAtom::StrLenCmp { var: v, .. }
-        | SmtAtom::StrCharset { var: v, .. }
-        | SmtAtom::IsNull { var: v, .. } => matches_v(v),
-        SmtAtom::StrVarEq(a, b)
-        | SmtAtom::StrVarNe(a, b)
-        | SmtAtom::VarAlias { a, b }
-        | SmtAtom::VarNotAlias { a, b } => matches_v(a) || matches_v(b),
-        SmtAtom::BoolPred { key, .. } => key == var_name || key == len_var,
-    }
-}
-
-fn pred_mentions_local(pred: &crate::state::PredOrigin, id: LocalId) -> bool {
-    use crate::state::PredOrigin;
-    match pred {
-        PredOrigin::Cmp { lhs, rhs_place, .. } => {
-            lhs.as_ref().is_some_and(|p| p.root_local() == Some(id))
-                || rhs_place
-                    .as_ref()
-                    .is_some_and(|p| p.root_local() == Some(id))
-        }
-        PredOrigin::StrStartsWith {
-            place,
-            prefix_place,
-            ..
-        } => {
-            place.root_local() == Some(id)
-                || prefix_place
-                    .as_ref()
-                    .is_some_and(|p| p.root_local() == Some(id))
-        }
-        PredOrigin::NullCheck { place, .. }
-        | PredOrigin::StrEq { place, .. }
-        | PredOrigin::StrInAllowlist { place, .. }
-        | PredOrigin::StrContains { place, .. }
-        | PredOrigin::RegexMatch { place, .. }
-        | PredOrigin::AbsCmp { place, .. } => place.root_local() == Some(id),
-        PredOrigin::And(a, b) | PredOrigin::Or(a, b) => {
-            pred_mentions_local(a, id) || pred_mentions_local(b, id)
-        }
-        PredOrigin::Not(inner) => pred_mentions_local(inner, id),
     }
 }

@@ -8,6 +8,7 @@
 
 mod c_decl;
 mod expr;
+mod lang_ops;
 mod preproc;
 mod stmt;
 mod switch;
@@ -20,7 +21,8 @@ mod tests_shapes;
 use std::collections::{HashMap, HashSet};
 
 use ironoak_hir::{
-    HirClass, HirExpr, HirFile, HirFn, HirLiteral, HirParam, HirStmt, HirTarget, Span, UnaryOp,
+    HirArg, HirClass, HirExpr, HirFile, HirFn, HirLiteral, HirParam, HirStmt, HirTarget, Span,
+    UnaryOp,
 };
 
 use crate::ir::{
@@ -65,6 +67,7 @@ pub fn lower_hir_to_mir(file_id: u32, path: &str, hir: &HirFile, source: &str) -
         class_field_types: HashMap::new(),
         class_ctors: HashMap::new(),
         known_fn_names: HashSet::new(),
+        route_handler_fns: HashSet::new(),
         functions: Vec::new(),
         closure_counter: 0,
     };
@@ -160,6 +163,12 @@ pub fn lower_hir_to_mir(file_id: u32, path: &str, hir: &HirFile, source: &str) -
     //    (skipping bodyless abstract/interface prototypes).
     for cls in &hir.classes {
         let is_ns = lang == "cpp" && is_cpp_namespace(source, cls);
+        let is_rb_ctrl = lang == "ruby"
+            && ctx
+                .classes
+                .iter()
+                .find(|c| c.name == cls.name && c.span == span_tuple(cls.span))
+                .is_some_and(|c| is_ruby_controller_bases(&c.bases));
         for method in &cls.methods {
             if method.body.is_empty() && !slice_span(source, method.span).contains('{') {
                 continue;
@@ -171,6 +180,16 @@ pub fn lower_hir_to_mir(file_id: u32, path: &str, hir: &HirFile, source: &str) -
                     format!("{}::{}", cls.name, method.name)
                 };
                 ctx.lower_free_function_with_qname(method, qname);
+            } else if is_rb_ctrl
+                && !method.is_constructor
+                && method.name != "initialize"
+                && is_ruby_method_public(source, cls.span, method.span)
+            {
+                let mut annotated = method.clone();
+                if !annotated.annotations.iter().any(|a| a == "@controller") {
+                    annotated.annotations.push("@controller".into());
+                }
+                ctx.lower_function(&annotated, Some(&cls.name));
             } else {
                 ctx.lower_function(method, Some(&cls.name));
             }
@@ -215,6 +234,18 @@ pub fn lower_hir_to_mir(file_id: u32, path: &str, hir: &HirFile, source: &str) -
             span: Span::new(0, end),
         };
         ctx.lower_function(&mod_fn, None);
+    }
+
+    // Promote named functions passed to HTTP route/server registration calls to entrypoints.
+    if !ctx.route_handler_fns.is_empty() {
+        for f in &mut ctx.functions {
+            if (ctx.route_handler_fns.contains(&f.name)
+                || ctx.route_handler_fns.contains(&f.qualified_name))
+                && !f.annotations.iter().any(|a| a == "@route")
+            {
+                f.annotations.push("@route".into());
+            }
+        }
     }
 
     MirModule {
@@ -367,6 +398,7 @@ struct ModuleCtx<'a> {
     class_field_types: HashMap<String, HashMap<String, MirType>>,
     class_ctors: HashMap<String, String>,
     known_fn_names: HashSet<String>,
+    route_handler_fns: HashSet<String>,
     functions: Vec<MirFn>,
     closure_counter: u32,
 }
@@ -442,9 +474,23 @@ impl<'a> ModuleCtx<'a> {
         }
         self.class_fields.insert(cls.name.clone(), field_names);
         self.class_field_types.insert(cls.name.clone(), field_types);
+        let mut bases = cls.bases.clone();
+        if self.lang == "ruby"
+            && let Some(full_base) = extract_ruby_superclass(self.source, cls.span)
+        {
+            if bases.is_empty() {
+                bases.push(full_base);
+            } else if !bases.iter().any(|b| b == &full_base) {
+                if bases.len() == 1 && full_base.starts_with(&bases[0]) {
+                    bases[0] = full_base;
+                } else {
+                    bases.push(full_base);
+                }
+            }
+        }
         self.classes.push(MirClass {
             name: cls.name.clone(),
-            bases: cls.bases.clone(),
+            bases,
             fields,
             ctor_name,
             methods,
@@ -614,6 +660,14 @@ impl<'a> ModuleCtx<'a> {
             span_tuple(hf.span),
         );
         fb.bind_params(&hf.params);
+        if fb.mctx.lang == "ruby"
+            && hf
+                .annotations
+                .iter()
+                .any(|a| a == "@controller" || a == "@route")
+        {
+            fb.bind_ruby_controller_implicits(&hf.body);
+        }
         fb.lower_stmts(&hf.body);
         fb.flush_outer_c_fn_ptr_decls();
         let (params, locals, blocks) = fb.finish();
@@ -794,6 +848,32 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
     }
 
+    fn bind_ruby_controller_implicits(&mut self, body: &[HirStmt]) {
+        let mut referenced = Vec::new();
+        stmt::collect_stmt_idents(body, &mut referenced);
+        for (name, ty_name) in [
+            ("params", "Request"),
+            ("cookies", "Request"),
+            ("request", "Request"),
+            ("response", "Response"),
+        ] {
+            if referenced.iter().any(|r| r == name) && self.lookup_local(name).is_none() {
+                let id = self.alloc_local(LocalDecl {
+                    name: name.to_string(),
+                    ty: MirType::Aggregate,
+                    type_name: Some(ty_name.to_string()),
+                    is_param: true,
+                    is_ref_param: false,
+                    is_const: true,
+                    is_union: false,
+                    stack_array_len: None,
+                    span: self.fn_span,
+                });
+                self.bind_name(name, id);
+            }
+        }
+    }
+
     fn alloc_local(&mut self, spec: LocalDecl) -> LocalId {
         let id = LocalId(self.locals.len() as u32);
         self.locals.push(MirLocal {
@@ -902,6 +982,39 @@ fn parse_mir_type(lang: &str, raw_ty: &str) -> MirType {
     let trimmed = raw_ty.trim();
     if trimmed.is_empty() {
         return MirType::Unknown;
+    }
+    let trimmed = if lang == "csharp" {
+        trimmed.strip_prefix("System.").unwrap_or(trimmed)
+    } else if lang == "java" {
+        trimmed.strip_prefix("java.lang.").unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    if lang == "csharp" && !trimmed.contains('[') && !trimmed.contains('*') {
+        let stripped = trimmed.trim_end_matches('?').trim();
+        let base = stripped
+            .split_whitespace()
+            .rfind(|tok| {
+                !matches!(
+                    *tok,
+                    "public"
+                        | "private"
+                        | "protected"
+                        | "static"
+                        | "readonly"
+                        | "const"
+                        | "ref"
+                        | "out"
+                        | "in"
+                )
+            })
+            .unwrap_or("");
+        if base == "Char" {
+            return MirType::Int {
+                bits: 16,
+                signed: false,
+            };
+        }
     }
     if matches!(lang, "java" | "kotlin") && !trimmed.contains('[') && !trimmed.contains('*') {
         let stripped = trimmed.trim_end_matches('?').trim();
@@ -1086,4 +1199,180 @@ fn is_ref_local(lang: &str, raw_ty: &str, decl_slice: &str) -> bool {
 fn has_word(s: &str, word: &str) -> bool {
     s.split(|c: char| !c.is_alphanumeric() && c != '_')
         .any(|tok| tok == word)
+}
+
+fn extract_ruby_superclass(source: &str, cls_span: Span) -> Option<String> {
+    let slice = slice_span(source, cls_span);
+    let header = slice.lines().next()?.split(';').next()?;
+    let (_, rhs) = header.split_once('<')?;
+    let base = rhs.split('#').next()?.trim();
+    if base.is_empty() {
+        return None;
+    }
+    base.bytes()
+        .all(|b| is_ident_continue(b) || b == b':')
+        .then(|| base.to_string())
+}
+
+fn is_ruby_controller_bases(bases: &[String]) -> bool {
+    bases.iter().any(|b| {
+        b.ends_with("Controller")
+            || b.starts_with("ActionController::")
+            || b.eq_ignore_ascii_case("actioncontroller")
+    })
+}
+
+fn is_ruby_method_public(source: &str, cls_span: Span, method_span: Span) -> bool {
+    let start = cls_span.start as usize;
+    let mstart = (method_span.start as usize).min(source.len());
+    if start >= mstart || !source.is_char_boundary(start) || !source.is_char_boundary(mstart) {
+        return true;
+    }
+    let line_prefix = source[start..mstart]
+        .rsplit('\n')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if matches!(line_prefix, "private" | "protected") {
+        return false;
+    }
+    let (mut depth, mut is_public, mut first) = (0i32, true, true);
+    for raw_line in source[start..mstart].lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if first {
+            first = false;
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let kw = line
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("");
+        if depth == 0 {
+            match kw {
+                "private" | "protected" if line == kw => is_public = false,
+                "public" if line == kw => is_public = true,
+                _ => {}
+            }
+        }
+        if matches!(
+            kw,
+            "def"
+                | "class"
+                | "module"
+                | "if"
+                | "unless"
+                | "case"
+                | "while"
+                | "until"
+                | "for"
+                | "begin"
+        ) {
+            depth += 1;
+        } else if kw == "end" {
+            depth = (depth - 1).max(0);
+        }
+    }
+    is_public
+}
+
+/// Detects HTTP route / server handler registration calls (`*.get("/...", fn)`, `*.post(...)`,
+/// `*.put(...)`, `*.delete(...)`, `*.patch(...)`, `*.use(...)`, `*.all(...)`,
+/// `createServer(fn)`, `http.HandleFunc("/...", fn)`).
+fn is_route_registration_call(lang: &str, source: &str, callee: &HirExpr, args: &[HirArg]) -> bool {
+    if args.is_empty() {
+        return false;
+    }
+    let leaf = match callee {
+        HirExpr::Field { field, .. } => field.as_str(),
+        HirExpr::Ident { name, .. } => name.as_str(),
+        _ => return false,
+    };
+    let low = leaf.to_ascii_lowercase();
+    if matches!(low.as_str(), "createserver" | "handlefunc") {
+        return true;
+    }
+    let has_path = args.first().is_some_and(|a| {
+        matches!(
+            &a.value,
+            HirExpr::Lit { value: HirLiteral::Str(s), .. } if s.starts_with('/') || s == "*"
+        )
+    });
+    let has_multi_cb = args.iter().any(|a| {
+        matches!(&a.value, HirExpr::Closure { params, span, .. }
+            if lang_ops::recover_closure_params(lang, source, *span, params).len() >= 2)
+    });
+    if matches!(
+        low.as_str(),
+        "get" | "post" | "put" | "delete" | "patch" | "head" | "options" | "all" | "route"
+    ) {
+        let has_cb = args
+            .iter()
+            .any(|a| matches!(a.value, HirExpr::Closure { .. } | HirExpr::Ident { .. }));
+        return (has_path && has_cb) || has_multi_cb;
+    }
+    low == "use" && (has_multi_cb || (has_path && args.len() >= 2))
+}
+
+fn value_union_type(left: MirType, right: MirType) -> MirType {
+    if left == MirType::Str || right == MirType::Str {
+        MirType::Str
+    } else if left != MirType::Unknown {
+        left
+    } else {
+        right
+    }
+}
+
+fn arithmetic_binop_type(lv: &Operand, lt: MirType, rv: &Operand, rt: MirType) -> MirType {
+    if (matches!(lv, Operand::ConstInt(..))
+        && !matches!(rv, Operand::ConstInt(..))
+        && rt.is_numeric())
+        || (matches!(lv, Operand::ConstFloat(..))
+            && !matches!(rv, Operand::ConstFloat(..))
+            && rt.is_float())
+    {
+        return rt;
+    }
+    if lt != MirType::Unknown { lt } else { rt }
+}
+
+fn unwrap_ruby_scope_call<'e>(callee: &'e HirExpr, args: &'e [HirArg]) -> Option<&'e HirExpr> {
+    if matches!(callee, HirExpr::Ident { .. })
+        && args.len() == 1
+        && let HirExpr::Call {
+            callee: ic,
+            args: ia,
+            ..
+        } = &args[0].value
+        && matches!(ic.as_ref(), HirExpr::Ident { name, .. } if name == "::")
+        && ia.len() == 1
+    {
+        return Some(&ia[0].value);
+    }
+    None
+}
+
+fn unwrap_ruby_kw_arg(arg: &HirArg) -> Option<(&str, &HirExpr)> {
+    if arg.name.is_none()
+        && let HirExpr::Call {
+            callee: kc,
+            args: ka,
+            ..
+        } = &arg.value
+        && let HirExpr::Ident { name: kw, .. } = kc.as_ref()
+        && ka.len() == 1
+        && let HirExpr::Call {
+            callee: cc,
+            args: va,
+            ..
+        } = &ka[0].value
+        && matches!(cc.as_ref(), HirExpr::Ident { name, .. } if name == ":")
+        && va.len() == 1
+    {
+        return Some((kw.as_str(), &va[0].value));
+    }
+    None
 }

@@ -29,6 +29,10 @@ pub const REQUEST_PARAM_TYPES: &str = "httpservletrequest servletrequest httpreq
     iformcollection iformfile multipartfile routingcontext applicationcall routingcall \
     gin.context echo.context fiber.ctx";
 
+pub const RESPONSE_PARAM_TYPES: &str = "httpservletresponse servletresponse httpresponse \
+    httpresponsebase response http.responsewriter responsewriter printwriter \
+    servletoutputstream serverresponse webresponse httpserverresponse outgoingmessage";
+
 pub const ENTRYPOINT_PARAM_HINTS: &str = "requestparam pathvariable requestbody requestheader \
     cookievalue queryparam pathparam headerparam formparam matrixparam beanparam \
     fromquery frombody fromroute fromheader fromform query path body header cookie form";
@@ -149,6 +153,63 @@ pub fn is_request_param(lang: &str, ty: Option<&str>, annotations: &[String]) ->
     false
 }
 
+/// Returns `true` when a function parameter is an inbound HTTP request channel
+/// (by HTTP request type/annotation, or by unambiguous untyped parameter name).
+pub fn is_request_channel_param(
+    lang: &str,
+    param_name: &str,
+    ty: Option<&str>,
+    annotations: &[String],
+) -> bool {
+    if is_request_param(lang, ty, annotations) {
+        return true;
+    }
+    if ty.is_none() {
+        let nlow = param_name.trim_start_matches('$').to_ascii_lowercase();
+        return matches!(
+            nlow.as_str(),
+            "req" | "request" | "httprequest" | "http_request"
+        );
+    }
+    false
+}
+
+/// Returns `true` when a function parameter is an outbound HTTP response channel
+/// (`HttpServletResponse`, `ServletResponse`, `HttpResponse`, `Response`, `http.ResponseWriter`,
+/// `ResponseWriter`, `HttpResponseBase`, `PrintWriter`, `ServletOutputStream`, etc.).
+pub fn is_response_param(lang: &str, param_name: &str, ty: Option<&str>) -> bool {
+    if let Some(t) = ty {
+        let low = t.trim().to_ascii_lowercase();
+        let leaf = low
+            .split('<')
+            .next()
+            .unwrap_or(&low)
+            .trim_start_matches('*')
+            .trim_start_matches('&')
+            .trim_start_matches("mut ")
+            .trim();
+        let tail = leaf.rsplit(['.', ':', '/']).next().unwrap_or(leaf);
+        return token_list_contains(RESPONSE_PARAM_TYPES, leaf)
+            || token_list_contains(RESPONSE_PARAM_TYPES, tail);
+    }
+    if matches!(
+        lang,
+        "javascript" | "typescript" | "python" | "ruby" | "php" | "php_only"
+    ) {
+        let nlow = param_name.trim_start_matches('$').to_ascii_lowercase();
+        return matches!(
+            nlow.as_str(),
+            "response"
+                | "resp"
+                | "httpresponse"
+                | "http_response"
+                | "servletresponse"
+                | "responsewriter"
+        );
+    }
+    false
+}
+
 /// Returns `true` if a parameter is an infrastructure/context/connection/response handle
 /// rather than attacker-controlled data (used when seeding standalone uncalled entrypoints).
 pub fn is_infra_param(param_name: &str, param_ty: Option<&str>) -> bool {
@@ -244,24 +305,10 @@ pub fn lookup_os_io_source(
     {
         return Some(BIT_FILE_INPUT | ALL_INJECTION_HAZ);
     }
-    if recv_is_request_param {
-        if token_list_contains(
-            "getparameter getparametervalues getparametermap getparameternames getquerystring \
-             getpathinfo getrequesturi getrequesturl formvalue postformvalue queryparam \
-             pathparam postform get query param",
-            &leaf,
-        ) {
-            return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
-        }
-        if token_list_contains("getheader getheaders getheadernames header", &leaf) {
-            return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
-        }
-        if token_list_contains("getcookies getcookie cookie", &leaf) {
-            return Some(BIT_HTTP_COOKIE | ALL_INJECTION_HAZ);
-        }
-        if token_list_contains("getinputstream getreader", &leaf) {
-            return Some(BIT_HTTP_BODY | ALL_INJECTION_HAZ);
-        }
+    // Input-channel fallback when receiver is a known HTTP request parameter:
+    // any non-predicate, non-session read on an inbound request channel yields tainted HTTP input.
+    if recv_is_request_param && !is_pure_predicate_or_numeric(&leaf) && leaf != "getsession" {
+        return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
     }
     None
 }
@@ -279,6 +326,9 @@ pub struct OsExecSink {
     pub primary_arg: Option<usize>,
     pub array_execve_safe: bool,
     pub check_recv: bool,
+    /// True when the OS process execution primitive also returns the child process's stdout
+    /// (return-channel dual of `lookup_os_exec_sink`).
+    pub returns_process_stdout: bool,
 }
 
 const fn os_sink(
@@ -294,7 +344,22 @@ const fn os_sink(
         primary_arg,
         array_execve_safe,
         check_recv,
+        returns_process_stdout: false,
     }
+}
+
+/// Returns `true` when an OS process-execution primitive returns the child process's stdout
+/// (`shell_exec`, `popen`, `_popen`, `wpopen`, `_wpopen`, `execSync`, `check_output`).
+pub fn returns_os_process_stdout(full_callee: &str, leaf: &str) -> bool {
+    let full = full_callee.to_ascii_lowercase();
+    let leaf = leaf.to_ascii_lowercase();
+    token_list_contains(
+        "shell_exec popen _popen wpopen _wpopen execsync check_output",
+        &leaf,
+    ) || callee_suffix_matches(
+        "os.popen child_process.execsync subprocess.check_output",
+        &full,
+    )
 }
 
 /// Matches ONLY irreducible OS/language process-boundary execution primitives
@@ -308,6 +373,7 @@ pub fn lookup_os_exec_sink(
 ) -> Option<OsExecSink> {
     let full = full_callee.to_ascii_lowercase();
     let leaf = leaf.to_ascii_lowercase();
+    let returns_stdout = returns_os_process_stdout(&full, &leaf);
 
     // 1. OS process execution (CWE-78)
     if token_list_contains(
@@ -318,21 +384,25 @@ pub fn lookup_os_exec_sink(
         &full,
     ) || (matches!(lang, "c" | "cpp" | "php" | "php_only" | "ruby") && leaf == "exec")
     {
-        return Some(os_sink(2, HAZ_CMDI, Some(0), false, false));
+        let mut s = os_sink(2, HAZ_CMDI, Some(0), false, false);
+        s.returns_process_stdout = returns_stdout;
+        return Some(s);
     }
     if lang == "bash" && token_list_contains("eval sh bash zsh dash", &leaf) {
         return Some(os_sink(2, HAZ_CMDI, None, false, false));
     }
     if token_list_contains(
         "execl execlp execle execv execvp execve _execl _execlp _execv _execvp \
-         proc_open spawn spawnsync createprocess shellexecute processbuilder",
+         proc_open spawn spawnsync createprocess shellexecute processbuilder check_output",
         &leaf,
     ) || callee_suffix_matches(
         "process.start command::new subprocess.run subprocess.popen subprocess.call \
          subprocess.check_call subprocess.check_output exec.command exec.commandcontext",
         &full,
     ) {
-        return Some(os_sink(2, HAZ_CMDI, Some(0), true, false));
+        let mut s = os_sink(2, HAZ_CMDI, Some(0), true, false);
+        s.returns_process_stdout = returns_stdout;
+        return Some(s);
     }
     if callee_suffix_matches("runtime.exec runtime.getruntime.exec", &full) {
         return Some(os_sink(2, HAZ_CMDI, None, true, false));
@@ -381,6 +451,9 @@ pub fn lookup_os_exec_sink(
     if leaf == "openconnection" {
         return Some(os_sink(5, HAZ_SSRF, Some(0), false, true));
     }
+    if lang == "bash" && token_list_contains("curl wget", &leaf) {
+        return Some(os_sink(5, HAZ_SSRF, None, false, false));
+    }
     if token_list_contains("urlopen fetch curl_exec", &leaf)
         || callee_suffix_matches(
             "http.get https.get requests.get requests.post requests.request net.dial",
@@ -390,16 +463,12 @@ pub fn lookup_os_exec_sink(
         return Some(os_sink(5, HAZ_SSRF, Some(0), false, false));
     }
 
-    // 6. HTTP output / header / redirect primitives (never when receiver is stdout/stderr)
+    // 6. Irreducible HTTP output / header / redirect primitives (never when receiver is stdout/stderr).
+    //    Typed response writers (`PrintWriter`, `ServletOutputStream`, `http.ResponseWriter`, etc.)
+    //    are handled generically via `ChannelKind::OutputHttp` channel algebra — zero method lists.
     if !recv_is_stdout {
         if (matches!(lang, "php" | "php_only") && token_list_contains("echo print", &leaf))
-            || callee_suffix_matches(
-                "res.send res.write response.write getwriter.print getwriter.println \
-                 getwriter.write getwriter.format getwriter.printf printwriter.print \
-                 printwriter.println printwriter.write printwriter.format printwriter.printf \
-                 servletoutputstream.print servletoutputstream.println servletoutputstream.write",
-                &full,
-            )
+            || callee_suffix_matches("res.send res.write response.write", &full)
         {
             return Some(os_sink(3, HAZ_XSS, None, false, false));
         }
@@ -475,6 +544,12 @@ const NON_EXEC_ZERO_CATALOG_CALLEES: &str = "console.log console.info console.wa
     console.writeline console.write log.println log.printf log.print re.search re.match \
     re.fullmatch re.compile re.sub re.findall pattern.compile regex.new";
 
+/// Returns `true` when a call is a pure non-exec helper (string formatting, logging,
+/// comparison, collection mutator) for Grammar-Driven Boundary Inference.
+///
+/// NOTE: Calls whose receiver carries `ChannelKind::OutputHttp` MUST be verified by
+/// Dual-Boundary Channel Algebra BEFORE this filter (so `writer.println(s)` on an HTTP
+/// response writer is verified while `System.out.println(s)` is cleanly ignored).
 pub fn is_non_exec_for_zero_catalog(full_low: &str, leaf_low: &str) -> bool {
     token_list_contains(NON_EXEC_ZERO_CATALOG_METHODS, leaf_low)
         || callee_suffix_matches(NON_EXEC_ZERO_CATALOG_CALLEES, full_low)
@@ -491,4 +566,90 @@ pub fn is_shell_binary(bin: &str) -> bool {
         .unwrap_or(bin)
         .to_ascii_lowercase();
     token_list_contains(SHELL_BINARIES, &leaf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_and_request_channel_param_classification() {
+        assert!(is_response_param(
+            "java",
+            "resp",
+            Some("HttpServletResponse")
+        ));
+        assert!(is_response_param(
+            "java",
+            "out",
+            Some("javax.servlet.ServletOutputStream")
+        ));
+        assert!(is_response_param("java", "pw", Some("PrintWriter")));
+        assert!(is_response_param("go", "w", Some("http.ResponseWriter")));
+        assert!(is_response_param("csharp", "r", Some("HttpResponseBase")));
+        assert!(is_response_param("javascript", "response", None));
+        assert!(!is_response_param("javascript", "res", None));
+        assert!(!is_response_param(
+            "java",
+            "req",
+            Some("HttpServletRequest")
+        ));
+
+        assert!(is_request_channel_param(
+            "java",
+            "r",
+            Some("HttpServletRequest"),
+            &[]
+        ));
+        assert!(is_request_channel_param(
+            "go",
+            "r",
+            Some("*http.Request"),
+            &[]
+        ));
+        assert!(is_request_channel_param("javascript", "req", None, &[]));
+        assert!(!is_request_channel_param(
+            "java",
+            "resp",
+            Some("HttpServletResponse"),
+            &[]
+        ));
+    }
+
+    #[test]
+    fn os_process_stdout_return_dual() {
+        assert!(returns_os_process_stdout("shell_exec", "shell_exec"));
+        assert!(returns_os_process_stdout(
+            "subprocess.check_output",
+            "check_output"
+        ));
+        assert!(returns_os_process_stdout(
+            "child_process.execSync",
+            "execSync"
+        ));
+        assert!(returns_os_process_stdout("_popen", "_popen"));
+        assert!(returns_os_process_stdout("wpopen", "wpopen"));
+        assert!(!returns_os_process_stdout("system", "system"));
+
+        let s = lookup_os_exec_sink("php", "shell_exec", "shell_exec", false).unwrap();
+        assert_eq!(s.rule_id, 2);
+        assert!(s.returns_process_stdout);
+
+        let s2 = lookup_os_exec_sink("python", "subprocess.check_output", "check_output", false)
+            .unwrap();
+        assert_eq!(s2.rule_id, 2);
+        assert!(s2.returns_process_stdout);
+        assert!(s2.array_execve_safe);
+    }
+
+    #[test]
+    fn request_channel_source_is_zero_method_list() {
+        assert!(
+            lookup_os_io_source("java", "req.getAnyCustomField", "getAnyCustomField", true)
+                .is_some()
+        );
+        assert!(lookup_os_io_source("java", "req.isEmpty", "isEmpty", true).is_none());
+        assert!(lookup_os_io_source("java", "req.getSession", "getSession", true).is_none());
+        assert!(lookup_os_io_source("java", "map.get", "get", false).is_none());
+    }
 }

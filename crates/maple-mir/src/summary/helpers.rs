@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use ironoak_hir::UnaryOp;
 use maple_abi::{ALL_INJECTION_HAZ, ALL_SOURCE_BITS, MapleCharSet128};
 use maple_lower::{catalog, charset};
+use maple_vm::oracle::{SinkGrammar, verify_bash_command_template};
 
 use crate::ir::{AllocKind, MirType, Operand, Place};
 
@@ -799,5 +800,602 @@ pub(super) fn cap_str(s: String) -> String {
         let mut out = String::with_capacity(MAX_TEMPLATE_AFFIX_LEN);
         append_capped(&mut out, &s);
         out
+    }
+}
+
+// =============================================================================
+// Multi-Grammar Embedded Template Classifier (Zero-Rule Boundary Inference)
+// =============================================================================
+
+const POSIX_SHELL_COMMANDS: &[&str] = &[
+    "rm",
+    "cp",
+    "mv",
+    "ls",
+    "cat",
+    "tar",
+    "gzip",
+    "gunzip",
+    "zip",
+    "unzip",
+    "curl",
+    "wget",
+    "chmod",
+    "chown",
+    "find",
+    "grep",
+    "egrep",
+    "fgrep",
+    "sed",
+    "awk",
+    "ping",
+    "dig",
+    "nslookup",
+    "whois",
+    "ssh",
+    "scp",
+    "rsync",
+    "git",
+    "docker",
+    "kubectl",
+    "ffmpeg",
+    "convert",
+    "mysqldump",
+    "pg_dump",
+    "psql",
+    "mysql",
+    "sqlite3",
+    "openssl",
+    "gpg",
+    "env",
+    "kill",
+    "pkill",
+    "systemctl",
+    "service",
+    "mkdir",
+    "rmdir",
+    "touch",
+    "head",
+    "tail",
+    "wc",
+    "sort",
+    "uniq",
+    "cut",
+    "tr",
+    "tee",
+    "xargs",
+    "echo",
+    "printf",
+    "ln",
+    "df",
+    "du",
+    "ps",
+    "id",
+    "uname",
+    "whoami",
+    "hostname",
+    "ifconfig",
+    "ip",
+    "netstat",
+    "ss",
+    "nc",
+    "ncat",
+    "socat",
+    "python",
+    "python3",
+    "perl",
+    "ruby",
+    "node",
+    "php",
+    "make",
+    "gcc",
+    "clang",
+];
+
+fn is_sql_template_grammar(template: &str) -> bool {
+    let up = template.to_ascii_uppercase();
+    let trimmed = up.trim_start();
+    (trimmed.starts_with("SELECT ") && trimmed.contains(" FROM "))
+        || trimmed.starts_with("INSERT INTO ")
+        || (trimmed.starts_with("UPDATE ") && trimmed.contains(" SET "))
+        || trimmed.starts_with("DELETE FROM ")
+        || (trimmed.starts_with("WITH ")
+            && trimmed.contains(" SELECT ")
+            && trimmed.contains(" FROM "))
+        || trimmed.starts_with("EXEC ")
+}
+
+fn has_xpath_predicate_body(s: &str) -> bool {
+    let Some(open) = s.find('[') else {
+        return false;
+    };
+    let rest = &s[open + 1..];
+    rest.contains('=')
+        || rest.contains('@')
+        || rest.contains('\'')
+        || rest.contains('"')
+        || rest.contains("contains(")
+        || rest.contains("text(")
+        || rest.contains("position(")
+        || rest.contains(" and ")
+        || rest.contains(" or ")
+        || rest.contains('<')
+        || rest.contains('>')
+}
+
+/// W3C XPath 1.0 path/predicate template classifier.
+/// Checked strictly BEFORE HTML5 tag detection so XPath queries (including predicates
+/// containing `<` comparisons or `contains()`/`text()=`) never misclassify as `maple/xss`.
+fn is_xpath_template_grammar(template: &str) -> bool {
+    let trimmed = template.trim_start();
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("http://") || low.starts_with("https://") {
+        return false;
+    }
+    // Descendant XPath: `//node[...`, `//*[...`, `//user/text()`, `//item[contains(...`
+    if let Some(after_slashes) = trimmed.strip_prefix("//") {
+        let starts_xml_name = after_slashes
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b.is_ascii_alphabetic() || b == b'_' || b == b'*');
+        if starts_xml_name
+            && (after_slashes.contains('[')
+                || after_slashes.contains("/text()")
+                || after_slashes.contains("text()=")
+                || after_slashes.contains("contains("))
+        {
+            return true;
+        }
+    }
+    // Absolute XPath: `/root/node[name='...']`, `/users/user[@id='...']`
+    if let Some(after_slash) = trimmed.strip_prefix('/') {
+        let starts_xml_name = after_slash
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b.is_ascii_alphabetic() || b == b'_' || b == b'*');
+        if starts_xml_name && has_xpath_predicate_body(after_slash) {
+            return true;
+        }
+    }
+    // Attribute predicates, `text()=`, XPath axes, or embedded `//node[...` inside functions (`count(//...)`).
+    if trimmed.contains("[@")
+        || trimmed.contains("/text()")
+        || trimmed.contains("text()=")
+        || trimmed.contains("text() =")
+        || (trimmed.contains('[') && trimmed.contains("contains("))
+        || trimmed.contains("ancestor::")
+        || trimmed.contains("descendant::")
+        || trimmed.contains("following-sibling::")
+        || trimmed.contains("preceding-sibling::")
+        || trimmed.contains("child::")
+        || trimmed.contains("attribute::")
+    {
+        return true;
+    }
+    if let Some(pos) = trimmed.find("//") {
+        let after = &trimmed[pos + 2..];
+        let starts_xml = after
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b.is_ascii_alphabetic() || b == b'_' || b == b'*');
+        if starts_xml && has_xpath_predicate_body(after) {
+            return true;
+        }
+    }
+    false
+}
+
+/// RFC-4515 LDAP filter & RFC-4514 DN template classifier.
+/// Checked AFTER SQL and XPath so `SELECT ... WHERE name='...'` always classifies as SQL.
+fn is_ldap_template_grammar(template: &str) -> bool {
+    let trimmed = template.trim();
+    let low = trimmed.to_ascii_lowercase();
+    if low.contains("://") || low.contains('<') || low.contains('>') || low.contains('?') {
+        return false;
+    }
+    // RFC-4515 compound boolean filters: `(&(`, `(|(`, `(!(`
+    if low.starts_with("(&(") || low.starts_with("(|(") || low.starts_with("(!(") {
+        return true;
+    }
+    // RFC-4515 parenthesized attribute filters: `(cn=...`, `(uid=...`, `(objectClass=...`
+    if low.starts_with('(')
+        && [
+            "(uid=",
+            "(cn=",
+            "(sn=",
+            "(mail=",
+            "(objectclass=",
+            "(samaccountname=",
+            "(memberof=",
+            "(member=",
+            "(ou=",
+            "(dc=",
+            "(userprincipalname=",
+            "(givenname=",
+            "(displayname=",
+            "(userpassword=",
+            "(name=",
+            "(distinguishedname=",
+            "(dn=",
+            "(description=",
+            "(department=",
+            "(title=",
+        ]
+        .iter()
+        .any(|pat| low.contains(pat))
+    {
+        return true;
+    }
+    // RFC-4514 Distinguished Name (DN): `cn=...,ou=...,dc=...`
+    if low.contains("dc=")
+        && (low.contains("ou=")
+            || low.contains("cn=")
+            || low.contains("uid=")
+            || low.contains("o="))
+    {
+        return true;
+    }
+    // Standalone LDAP attribute-assertion syntax (`cn='<HOLE>'`, `uid='<HOLE>'`, `name='<HOLE>'`)
+    // guarded against query strings (`&`), command lists (`;`), and SQL clauses.
+    if !low.contains('&')
+        && !low.contains(';')
+        && !low.contains(" where ")
+        && !low.contains(" from ")
+        && !low.contains(" select ")
+    {
+        let explicit_ldap_attr = [
+            "cn=",
+            "uid=",
+            "sn=",
+            "ou=",
+            "dc=",
+            "objectclass=",
+            "samaccountname=",
+            "distinguishedname=",
+            "memberof=",
+            "userprincipalname=",
+            "givenname=",
+            "displayname=",
+            "mail=",
+        ]
+        .iter()
+        .any(|p| low.starts_with(p));
+        if explicit_ldap_attr || low.starts_with("name='") || low.starts_with("name=\"") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_html_template_grammar(template: &str) -> bool {
+    let low = template.to_ascii_lowercase();
+    if low.contains("<!--") {
+        return true;
+    }
+    let bytes = low.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'<' {
+            let next = bytes[i + 1];
+            if (next.is_ascii_alphabetic() || (next == b'/' && bytes[i + 2].is_ascii_alphabetic()))
+                && low[i + 1..].contains('>')
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    for attr in ["href=", "src=", "style=", "action=", "formaction="] {
+        if low.contains(attr) {
+            return true;
+        }
+    }
+    for (idx, _) in low.match_indices("on") {
+        let preceded_ok = idx == 0 || matches!(bytes[idx - 1], b' ' | b'\t' | b'\n' | b'\r' | b'<');
+        if preceded_ok {
+            let rest = &bytes[idx + 2..];
+            let alpha_len = rest.iter().take_while(|b| b.is_ascii_alphabetic()).count();
+            if alpha_len >= 3 && rest.get(alpha_len) == Some(&b'=') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_cli_flag_token(s: &str) -> bool {
+    let b = s.as_bytes();
+    for i in 0..b.len().saturating_sub(2) {
+        if b[i].is_ascii_whitespace()
+            && b[i + 1] == b'-'
+            && (b[i + 2].is_ascii_alphabetic() || b[i + 2] == b'-')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_posix_shell_operator_or_path(s: &str) -> bool {
+    s.contains(" && ")
+        || s.contains(" || ")
+        || s.contains(" | ")
+        || s.contains("; ")
+        || s.contains(" > ")
+        || s.contains(" >> ")
+        || s.contains(" 2>&1")
+        || s.contains("$(")
+        || [
+            " /bin/", " /usr/", " /var/", " /tmp/", " /etc/", " /home/", " /opt/", " /srv/",
+            " /dev/", " ./",
+        ]
+        .iter()
+        .any(|p| s.contains(p))
+}
+
+/// Strict Bash/Shell compound-command grammar detector.
+/// Requires concrete shell binary/command structure + flags/operators/paths AND confirms
+/// both valid Bash CST structure and real AST noninterference violation via Ironoak's
+/// `Language::bash()` parser (`verify_bash_command_template`) so English prose never fires.
+fn is_shell_compound_template(prefix: &str, suffix: &str, full_template: &str) -> bool {
+    let trimmed = full_template.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+
+    // 1. Explicit POSIX system binary path (`/bin/...`, `/usr/bin/...`, `/sbin/...`) + args.
+    let explicit_bin = [
+        "/bin/",
+        "/usr/bin/",
+        "/sbin/",
+        "/usr/sbin/",
+        "/usr/local/bin/",
+    ]
+    .iter()
+    .any(|root| trimmed.starts_with(root))
+        && trimmed.contains(' ');
+
+    // 2. Explicit shell interpreter invocation (`sh -c `, `bash -c `, `cmd /c `, `powershell -c `).
+    let shell_interp = [
+        "sh -c ",
+        "bash -c ",
+        "zsh -c ",
+        "dash -c ",
+        "ksh -c ",
+        "cmd /c ",
+        "cmd.exe /c ",
+        "powershell -c ",
+        "powershell -command ",
+        "pwsh -c ",
+    ]
+    .iter()
+    .any(|p| low.starts_with(p));
+
+    // 3. Standard lowercase POSIX command verb + concrete CLI flag, shell operator, or POSIX path.
+    let first_word = trimmed.split_ascii_whitespace().next().unwrap_or("");
+    let cmd_with_syntax = trimmed.len() > first_word.len()
+        && POSIX_SHELL_COMMANDS.contains(&first_word)
+        && (has_cli_flag_token(trimmed) || has_posix_shell_operator_or_path(trimmed));
+
+    if !(explicit_bin || shell_interp || cmd_with_syntax) {
+        return false;
+    }
+
+    // Final proof gate: Ironoak's real `Language::bash()` parser MUST confirm valid command AST
+    // AND structural AST noninterference violation under adversarial shell probes!
+    verify_bash_command_template(prefix, suffix)
+}
+
+fn is_filepath_template_grammar(prefix: &str) -> bool {
+    let p = prefix.trim_start();
+    if p.starts_with("./") || p.starts_with("../") || p.starts_with(".\\") || p.starts_with("..\\")
+    {
+        return true;
+    }
+    let bytes = p.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return true;
+    }
+    let low = p.to_ascii_lowercase();
+    [
+        "/var/",
+        "/tmp/",
+        "/etc/",
+        "/home/",
+        "/opt/",
+        "/srv/",
+        "/usr/",
+        "/data/",
+        "/mnt/",
+        "/app/",
+        "/uploads/",
+        "/files/",
+        "/public/",
+        "/static/",
+    ]
+    .iter()
+    .any(|root| low.starts_with(root))
+}
+
+/// Enhanced zero-rule Multi-Grammar Embedded Template Inference:
+/// classifies `(prefix, suffix, full_template)` into `(rule_id, SinkGrammar)` in strict
+/// disambiguation order: SQL -> XPath -> LDAP -> HTML5 -> Location Redirect -> SSRF ->
+/// Ironoak-verified Bash/Shell -> FilePath.
+pub(crate) fn infer_embedded_grammar_enhanced(
+    prefix: &str,
+    suffix: &str,
+    full_template: &str,
+) -> Option<(u32, SinkGrammar)> {
+    if is_sql_template_grammar(full_template) {
+        return Some((1, SinkGrammar::Sql));
+    }
+    if is_xpath_template_grammar(full_template) {
+        return Some((9, SinkGrammar::XPath));
+    }
+    if is_ldap_template_grammar(full_template) {
+        return Some((8, SinkGrammar::Ldap));
+    }
+    if is_html_template_grammar(full_template) {
+        return Some((3, SinkGrammar::Html));
+    }
+    if crate::state::is_location_header_prefix(prefix) {
+        return Some((11, SinkGrammar::UrlRedirect));
+    }
+    let low_trim = full_template.trim_start().to_ascii_lowercase();
+    if low_trim.starts_with("http://") || low_trim.starts_with("https://") {
+        return Some((5, SinkGrammar::Ssrf));
+    }
+    if is_shell_compound_template(prefix, suffix, full_template) {
+        return Some((2, SinkGrammar::Shell));
+    }
+    if is_filepath_template_grammar(prefix) {
+        return Some((4, SinkGrammar::FilePath));
+    }
+    None
+}
+
+#[cfg(test)]
+mod grammar_tests {
+    use super::*;
+
+    #[test]
+    fn bash_compound_command_detection_and_prose_rejection() {
+        assert_eq!(
+            infer_embedded_grammar_enhanced(
+                "rm -rf /var/cache/",
+                " && echo done",
+                "rm -rf /var/cache/__HOLE__ && echo done",
+            ),
+            Some((2, SinkGrammar::Shell))
+        );
+        assert_eq!(
+            infer_embedded_grammar_enhanced("sh -c ", "", "sh -c __HOLE__"),
+            Some((2, SinkGrammar::Shell))
+        );
+        assert_eq!(
+            infer_embedded_grammar_enhanced("tar -czf ", " /tmp/out", "tar -czf __HOLE__ /tmp/out",),
+            Some((2, SinkGrammar::Shell))
+        );
+        assert_eq!(
+            infer_embedded_grammar_enhanced("/bin/ls -la ", "", "/bin/ls -la __HOLE__"),
+            Some((2, SinkGrammar::Shell))
+        );
+        // Ordinary English prose must NEVER trigger Shell!
+        assert_eq!(
+            infer_embedded_grammar_enhanced("Hello ", " | welcome", "Hello __HOLE__ | welcome"),
+            None
+        );
+        assert_eq!(
+            infer_embedded_grammar_enhanced(
+                "find your favorite ",
+                " today",
+                "find your favorite __HOLE__ today",
+            ),
+            None
+        );
+        // Pure filesystem paths still classify as FilePath, NOT Shell!
+        assert_eq!(
+            infer_embedded_grammar_enhanced("/var/uploads/", "", "/var/uploads/__HOLE__"),
+            Some((4, SinkGrammar::FilePath))
+        );
+    }
+
+    #[test]
+    fn xpath_disambiguated_before_html5() {
+        assert_eq!(
+            infer_embedded_grammar_enhanced(
+                "/root/node[name='",
+                "']",
+                "/root/node[name='__HOLE__']",
+            ),
+            Some((9, SinkGrammar::XPath))
+        );
+        assert_eq!(
+            infer_embedded_grammar_enhanced(
+                "/users/user[age<10 and name='",
+                "']",
+                "/users/user[age<10 and name='__HOLE__']",
+            ),
+            Some((9, SinkGrammar::XPath))
+        );
+        assert_eq!(
+            infer_embedded_grammar_enhanced(
+                "//item[contains(title, '",
+                "')]",
+                "//item[contains(title, '__HOLE__')]",
+            ),
+            Some((9, SinkGrammar::XPath))
+        );
+        assert_eq!(
+            infer_embedded_grammar_enhanced("//user[text()='", "']", "//user[text()='__HOLE__']",),
+            Some((9, SinkGrammar::XPath))
+        );
+        assert_eq!(
+            infer_embedded_grammar_enhanced(
+                "<div class='x'>",
+                "</div>",
+                "<div class='x'>__HOLE__</div>"
+            ),
+            Some((3, SinkGrammar::Html))
+        );
+    }
+
+    #[test]
+    fn ldap_rfc4515_and_attribute_assertion_without_sql_collision() {
+        assert_eq!(
+            infer_embedded_grammar_enhanced("(cn=", ")", "(cn=__HOLE__)"),
+            Some((8, SinkGrammar::Ldap))
+        );
+        assert_eq!(
+            infer_embedded_grammar_enhanced(
+                "(&(objectClass=user)(uid=",
+                "))",
+                "(&(objectClass=user)(uid=__HOLE__))"
+            ),
+            Some((8, SinkGrammar::Ldap))
+        );
+        assert_eq!(
+            infer_embedded_grammar_enhanced("name='", "'", "name='__HOLE__'"),
+            Some((8, SinkGrammar::Ldap))
+        );
+        assert_eq!(
+            infer_embedded_grammar_enhanced("cn='", "'", "cn='__HOLE__'"),
+            Some((8, SinkGrammar::Ldap))
+        );
+        assert_eq!(
+            infer_embedded_grammar_enhanced("uid='", "'", "uid='__HOLE__'"),
+            Some((8, SinkGrammar::Ldap))
+        );
+        // SQL WHERE name='...' MUST still classify as SQL first!
+        assert_eq!(
+            infer_embedded_grammar_enhanced(
+                "SELECT * FROM users WHERE name='",
+                "'",
+                "SELECT * FROM users WHERE name='__HOLE__'",
+            ),
+            Some((1, SinkGrammar::Sql))
+        );
+        // URL query string MUST classify as SSRF, NOT LDAP!
+        assert_eq!(
+            infer_embedded_grammar_enhanced(
+                "https://api.example.com/u?uid=",
+                "",
+                "https://api.example.com/u?uid=__HOLE__",
+            ),
+            Some((5, SinkGrammar::Ssrf))
+        );
+    }
+
+    #[test]
+    fn quoted_location_header_detected_as_redirect() {
+        assert_eq!(
+            infer_embedded_grammar_enhanced("'Location: ", "'", "'Location: __HOLE__'"),
+            Some((11, SinkGrammar::UrlRedirect))
+        );
     }
 }

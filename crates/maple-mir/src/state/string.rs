@@ -74,7 +74,7 @@ impl StrDomain {
 
     /// Returns `true` iff this domain is a freshly initialized, unpopulated clean state.
     #[inline]
-    pub(super) fn is_unpopulated_clean(&self) -> bool {
+    pub(crate) fn is_unpopulated_clean(&self) -> bool {
         !self.is_tainted()
             && self.exact_lit.is_none()
             && self.allowlist.is_none()

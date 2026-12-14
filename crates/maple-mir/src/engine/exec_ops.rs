@@ -8,13 +8,16 @@ use maple_vm::oracle::SinkGrammar;
 use maple_vm::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
 
 use crate::ir::{AllocKind, LocalId, MirType, Operand, Place};
+use crate::state::numeric::{PrimitiveBound, float_to_i128_sat, resolve_primitive_type_bound};
 use crate::state::{
-    FloatState, InitState, MirVal, NumInterval, NumericFault, PredOrigin, PtrVal, RegionLife,
-    StrDomain,
+    FloatState, InitState, MAX_ALLOWLIST_ENTRIES, MirVal, NumInterval, NumericFault, PredOrigin,
+    PtrVal, RegionLife, StrDomain,
 };
 
 use super::exec::ExecState;
-use super::helpers::{flip_cmp, format_str_domain, i64_type, simple_type_name, u64_type};
+use super::helpers::{
+    flip_cmp, format_str_domain, i64_type, resolve_numeric_parser_type, simple_type_name, u64_type,
+};
 use super::{
     BinOpSpec, FnAnalyzer, MAX_SAFE_ALLOC_BYTES, MirTraceStep, RULE_FORMAT_STRING,
     RULE_HARDCODED_SECRET, RULE_TLS_BYPASS, RULE_UNCONTROLLED_ALLOC, SinkCheckSpec,
@@ -257,10 +260,12 @@ impl<'a> FnAnalyzer<'a> {
         if let Some(f) = lfault {
             self.emit_mem_fault(f, span, state);
         }
+        let lv = self.resolve_operand_bound(left, lv);
         let (rv, rfault) = self.eval_operand(right, state, span);
         if let Some(f) = rfault {
             self.emit_mem_fault(f, span, state);
         }
+        let rv = self.resolve_operand_bound(right, rv);
 
         // C++ stream extraction `cin >> data` propagates taint into RHS place.
         if op == BinOp::Shr && lv.str_dom.source_bits != 0 {
@@ -288,6 +293,12 @@ impl<'a> FnAnalyzer<'a> {
                 | BinOp::RegexMatch
                 | BinOp::RegexNotMatch
         ) {
+            if let Some(f) = state
+                .obligations
+                .check_cmp(op, (left, &lv), (right, &rv), span)
+            {
+                self.emit_obligation_finding(f, state);
+            }
             return self.eval_comparison(op, left, &lv, right, &rv, state);
         }
 
@@ -404,24 +415,44 @@ impl<'a> FnAnalyzer<'a> {
 
         // Floating-point arithmetic.
         if ty.is_float() || lv.flt.is_some() || rv.flt.is_some() {
-            let lf = lv.flt.clone().unwrap_or_else(|| {
-                if lv.num.is_known {
-                    FloatState::range(lv.num.lo as f64, lv.num.hi as f64, lv.num.external)
-                } else {
-                    FloatState::top(lv.num.external || lv.str_dom.source_bits != 0)
-                }
-            });
-            let rf = rv.flt.clone().unwrap_or_else(|| {
-                if rv.num.is_known {
-                    FloatState::range(rv.num.lo as f64, rv.num.hi as f64, rv.num.external)
-                } else {
-                    FloatState::top(rv.num.external || rv.str_dom.source_bits != 0)
-                }
-            });
+            let lift_float = |v: &MirVal| -> FloatState {
+                v.flt.clone().unwrap_or_else(|| {
+                    let mut f = if v.num.is_known {
+                        FloatState::range(v.num.lo as f64, v.num.hi as f64, v.num.external)
+                    } else {
+                        FloatState::top(v.num.external || v.str_dom.source_bits != 0)
+                    };
+                    if v.num.non_zero {
+                        f.may_be_zero = false;
+                    }
+                    f
+                })
+            };
+            let lf = lift_float(&lv);
+            let rf = lift_float(&rv);
             let (fres, nfault) = FloatState::eval_binop(op, &lf, &rf);
             if let Some(nf) = nfault {
                 let div_zero_external = rf.external || rf.val == Some(0.0);
-                self.emit_numeric_fault(nf, span, state, div_zero_external);
+                let extra = if matches!(nf, NumericFault::DivByZero { .. }) && rv.flt.is_none() {
+                    rv.num
+                        .sym
+                        .as_ref()
+                        .map(|s| {
+                            vec![SmtAtom::LinearCmp {
+                                lhs: LinearExpr::from_var(SmtVar(s.clone())),
+                                op: CmpOp::Eq,
+                                rhs: 0,
+                            }]
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if div_zero_external && state.mir.is_fault_feasible(&extra) {
+                    self.emit_numeric_fault_unchecked(nf, span, state);
+                } else if div_zero_external {
+                    self.refuted_count += 1;
+                }
             }
             let out_ty = if ty.is_float() {
                 ty.clone()
@@ -429,6 +460,7 @@ impl<'a> FnAnalyzer<'a> {
                 MirType::Float { bits: 64 }
             };
             let mut out = MirVal::unknown(out_ty);
+            out.num.external = fres.external;
             out.flt = Some(fres);
             // Universal numeric type theorem: arithmetic produces numeric-clean strings.
             out.str_dom = StrDomain::numeric_clean();
@@ -436,7 +468,17 @@ impl<'a> FnAnalyzer<'a> {
         }
 
         // Integer arithmetic (`Add`, `Sub`, `Mul`, `Div`, `Mod`, bitwise, shifts).
-        let (res_num, nfault) = NumInterval::eval_binop(op, &lv.num, &rv.num, ty.clone());
+        let eff_ty = if ty.is_int() {
+            ty.clone()
+        } else if let Operand::Copy(Place::Local(id)) = left
+            && let Some(loc) = self.func.locals.get(id.index())
+            && loc.ty.is_int()
+        {
+            loc.ty.clone()
+        } else {
+            ty.clone()
+        };
+        let (res_num, nfault) = NumInterval::eval_binop(op, &lv.num, &rv.num, eff_ty);
         if let Some(nf) = nfault {
             let extra_atoms = match &nf {
                 NumericFault::DivByZero { .. } => rv
@@ -579,24 +621,22 @@ impl<'a> FnAnalyzer<'a> {
                     .and_then(|f| f.val)
                     .or_else(|| val.num.exact_val().map(|c| c as f64))
             };
-            if let Operand::Copy(Place::Local(lid)) = left
-                && let Some(abs_place) = state.abs_of.get(lid)
+            if let Some(abs_place) = lookup_abs_of(left, state)
                 && let Some(rhs_f) = extract_const_f64(rv)
             {
                 out.pred_origin = Some(PredOrigin::AbsCmp {
-                    place: abs_place.clone(),
+                    place: abs_place,
                     op,
                     rhs: rhs_f,
                 });
                 return out;
             }
-            if let Operand::Copy(Place::Local(rid)) = right
-                && let Some(abs_place) = state.abs_of.get(rid)
+            if let Some(abs_place) = lookup_abs_of(right, state)
                 && let Some(lhs_f) = extract_const_f64(lv)
                 && let Some(flipped) = flip_cmp(op)
             {
                 out.pred_origin = Some(PredOrigin::AbsCmp {
-                    place: abs_place.clone(),
+                    place: abs_place,
                     op: flipped,
                     rhs: lhs_f,
                 });
@@ -646,10 +686,12 @@ impl<'a> FnAnalyzer<'a> {
                 });
                 return out;
             }
-            if let (Operand::Copy(elem_place), Some(lits)) = (left, &rv.str_dom.allowlist) {
+            if let Operand::Copy(elem_place) = left
+                && let Some(lits) = extract_const_string_allowlist(rv, state)
+            {
                 out.pred_origin = Some(PredOrigin::StrInAllowlist {
                     place: elem_place.clone(),
-                    literals: lits.clone(),
+                    literals: lits,
                     negated,
                 });
                 return out;
@@ -713,29 +755,36 @@ impl<'a> FnAnalyzer<'a> {
             Operand::Copy(p) => Some(p.clone()),
             _ => None,
         };
-        let extract_cmp_const = |cmp_op: BinOp, val: &MirVal| -> Option<(BinOp, i128)> {
-            if let Some(c) = val.num.exact_val() {
-                return Some((cmp_op, c));
-            }
-            let fv = val.flt.as_ref().and_then(|f| f.val)?;
-            if !fv.is_finite() {
-                return None;
-            }
-            if fv.fract() == 0.0 && fv >= i64::MIN as f64 && fv <= i64::MAX as f64 {
-                return Some((cmp_op, fv as i128));
-            }
-            // Sound weakening for non-integer float thresholds (`x > 0.000001` => `x > 0`, `x < -0.000001` => `x < 0`).
-            if matches!(cmp_op, BinOp::Gt | BinOp::Ge) && fv > 0.0 && fv < 1.0 {
-                return Some((BinOp::Gt, 0));
-            }
-            if matches!(cmp_op, BinOp::Lt | BinOp::Le) && fv < 0.0 && fv > -1.0 {
-                return Some((BinOp::Lt, 0));
-            }
-            None
-        };
+        let extract_cmp_const =
+            |cmp_op: BinOp, val: &MirVal, other_is_float: bool| -> Option<(BinOp, i128)> {
+                if let Some(fv) = val.flt.as_ref().and_then(|f| f.val) {
+                    if !fv.is_finite() {
+                        return None;
+                    }
+                    if fv.fract() == 0.0 && fv >= i64::MIN as f64 && fv <= i64::MAX as f64 {
+                        return Some((cmp_op, fv as i128));
+                    }
+                    if other_is_float {
+                        if matches!(cmp_op, BinOp::Gt | BinOp::Ge) && fv > 0.0 && fv < 1.0 {
+                            return Some((BinOp::Gt, 0));
+                        }
+                        if matches!(cmp_op, BinOp::Lt | BinOp::Le) && fv < 0.0 && fv > -1.0 {
+                            return Some((BinOp::Lt, 0));
+                        }
+                        return None;
+                    }
+                    return match cmp_op {
+                        BinOp::Le | BinOp::Lt => Some((BinOp::Le, float_to_i128_sat(fv.floor()))),
+                        BinOp::Ge | BinOp::Gt => Some((BinOp::Ge, float_to_i128_sat(fv.ceil()))),
+                        _ => None,
+                    };
+                }
+                val.num.exact_val().map(|c| (cmp_op, c))
+            };
 
         if lhs_place.is_some() {
-            let (eff_op, rhs_const) = match extract_cmp_const(op, rv) {
+            let lhs_is_float = lv.ty.is_float() || lv.flt.is_some();
+            let (eff_op, rhs_const) = match extract_cmp_const(op, rv, lhs_is_float) {
                 Some((eo, c)) => (eo, Some(c)),
                 None => (op, None),
             };
@@ -749,7 +798,8 @@ impl<'a> FnAnalyzer<'a> {
         } else if rhs_place.is_some()
             && let Some(flipped) = flip_cmp(op)
         {
-            let (eff_op, rhs_const) = match extract_cmp_const(flipped, lv) {
+            let rhs_is_float = rv.ty.is_float() || rv.flt.is_some();
+            let (eff_op, rhs_const) = match extract_cmp_const(flipped, lv, rhs_is_float) {
                 Some((eo, c)) => (eo, Some(c)),
                 None => (flipped, None),
             };
@@ -886,6 +936,7 @@ impl<'a> FnAnalyzer<'a> {
         if let Some(f) = eval_fault {
             self.emit_mem_fault(f, span, state);
         }
+        let mut val = self.resolve_operand_bound(value, val);
 
         // Track copy aliases, linear expressions, abs links, and cast sources on local stores.
         let copy_src = match value {
@@ -955,6 +1006,40 @@ impl<'a> FnAnalyzer<'a> {
             }
         }
 
+        // Enforce declared fixed-width numeric types on local stores in statically-typed languages
+        // (prevents wide `i64` intervals leaking into `char`/`byte`/`short`, and catches implicit `f64 -> f32` truncation).
+        if !matches!(
+            self.module.language,
+            "python" | "typescript" | "javascript" | "php" | "php_only" | "ruby" | "bash"
+        ) && val.ptr.is_none()
+            && let Place::Local(dest) = place
+            && let Some(loc) = self.func.locals.get(dest.index())
+            && !loc.name.starts_with("_t")
+        {
+            if matches!(loc.ty, MirType::Float { bits: 32 })
+                && let Some(ref f) = val.flt
+                && matches!(val.ty, MirType::Float { bits: 64 })
+            {
+                let (narrow_f, nf) = f.cast_to_float(&val.ty, loc.ty.clone());
+                if let Some(fault) = nf {
+                    let ext_or_def =
+                        fault.is_definite() || f.external || val.str_dom.source_bits != 0;
+                    self.emit_numeric_fault(fault, span, state, ext_or_def);
+                }
+                val.flt = Some(narrow_f);
+                val.ty = loc.ty.clone();
+            } else if loc.ty.is_int() && val.flt.is_none() {
+                if val.str_dom.source_bits != 0 {
+                    val.num.external = true;
+                }
+                val.ty = loc.ty.clone();
+                val.num = val.num.clamp_to_type(loc.ty.clone());
+                if val.str_dom.exact_lit.is_none() {
+                    val.str_dom = StrDomain::numeric_clean();
+                }
+            }
+        }
+
         if let Some(fault) = self.write_place_exec(place, val, span, state) {
             self.emit_mem_fault(fault, span, state);
         }
@@ -978,5 +1063,321 @@ impl<'a> FnAnalyzer<'a> {
                 state.cast_sources.insert(*dest, cast_p);
             }
         }
+    }
+
+    fn resolve_operand_bound(&self, op: &Operand, val: MirVal) -> MirVal {
+        if !val.num.is_known
+            && val.flt.is_none()
+            && let Some(path) = self.operand_expr_path(op)
+            && let Some(bound) = resolve_primitive_type_bound(&path)
+        {
+            return primitive_bound_to_val(bound);
+        }
+        val
+    }
+}
+
+fn lookup_abs_of(op: &Operand, state: &ExecState) -> Option<Place> {
+    let Operand::Copy(Place::Local(mut id)) = *op else {
+        return None;
+    };
+    for _ in 0..8 {
+        if let Some(p) = state.abs_of.get(&id) {
+            return Some(p.clone());
+        }
+        if let Some(Place::Local(prev)) = state.cast_sources.get(&id) {
+            id = *prev;
+            continue;
+        }
+        if let Some(Place::Local(prev)) = state.copy_aliases.get(&id) {
+            id = *prev;
+            continue;
+        }
+        break;
+    }
+    None
+}
+
+pub(super) fn primitive_bound_to_val(bound: PrimitiveBound) -> MirVal {
+    match bound {
+        PrimitiveBound::Int { val, ty } => MirVal::from_int(val, ty),
+        PrimitiveBound::Float { val, ty } => MirVal::from_float(val, ty),
+    }
+}
+
+/// Extracts the finite set of compile-time constant string literals from a local array/set
+/// region (or pre-existing allowlist) iff EVERY element is a clean compile-time string literal.
+pub(super) fn extract_const_string_allowlist(
+    val: &MirVal,
+    state: &ExecState,
+) -> Option<Vec<String>> {
+    if let Some(ref lits) = val.str_dom.allowlist
+        && !lits.is_empty()
+    {
+        return Some(lits.clone());
+    }
+    let ptr = val.ptr.as_ref()?;
+    let reg = state.mir.regions.get(ptr.region.index())?;
+    if let Some(ref unk) = reg.any_elem {
+        if unk.str_dom.source_bits != 0 {
+            return None;
+        }
+        if unk.str_dom.exact_lit.is_none() && unk.str_dom.allowlist.is_none() {
+            return None;
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut keys: Vec<i64> = reg.elems.keys().copied().collect();
+    keys.sort_unstable();
+    for k in keys {
+        let ev = reg.elems.get(&k)?;
+        let lit = ev.str_dom.exact_lit.as_ref()?;
+        if ev.str_dom.source_bits != 0 {
+            return None;
+        }
+        if !out.contains(lit) && out.len() < MAX_ALLOWLIST_ENTRIES {
+            out.push(lit.clone());
+        }
+    }
+    let mut fkeys: Vec<&String> = reg.fields.keys().collect();
+    fkeys.sort_unstable();
+    for fk in fkeys {
+        if fk.starts_with("__") {
+            continue;
+        }
+        let fv = reg.fields.get(fk)?;
+        let lit = fv.str_dom.exact_lit.as_ref()?;
+        if fv.str_dom.source_bits != 0 {
+            return None;
+        }
+        if !out.contains(lit) && out.len() < MAX_ALLOWLIST_ENTRIES {
+            out.push(lit.clone());
+        }
+    }
+    if let Some(ref unk) = reg.any_elem
+        && let Some(ref lit) = unk.str_dom.exact_lit
+        && !out.contains(lit)
+        && out.len() < MAX_ALLOWLIST_ENTRIES
+    {
+        out.push(lit.clone());
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+pub(super) fn resolve_numeric_parser_ext(
+    lang: &str,
+    leaf: &str,
+    full: &str,
+    is_random_recv: bool,
+) -> Option<(MirType, bool)> {
+    if matches!(lang, "javascript" | "typescript") && matches!(leaf, "parsefloat" | "number") {
+        return Some((MirType::Float { bits: 64 }, false));
+    }
+    if let Some(hit) = resolve_numeric_parser_type(lang, leaf, full, is_random_recv) {
+        return Some(hit);
+    }
+    let mk_i = |bits: u8, signed: bool| Some((MirType::Int { bits, signed }, false));
+    let mk_f = |bits: u8| Some((MirType::Float { bits }, false));
+    match leaf {
+        "stoi" => mk_i(32, true),
+        "stol" | "stoll" | "strtoimax" => mk_i(64, true),
+        "stoul" | "stoull" | "strtoumax" | "parseuint" | "parseunsignedlong" => mk_i(64, false),
+        "parseunsignedint" => mk_i(32, false),
+        "stof" => mk_f(32),
+        "stod" | "stold" | "strtold" => mk_f(64),
+        "valueof" | "decode" if matches!(lang, "java" | "kotlin") => {
+            let base = full
+                .rsplit_once('.')
+                .map(|(p, _)| p.rsplit('.').next().unwrap_or(p))
+                .unwrap_or("");
+            match base {
+                "byte" => mk_i(8, true),
+                "short" => mk_i(16, true),
+                "integer" => mk_i(32, true),
+                "long" => mk_i(64, true),
+                "float" => mk_f(32),
+                "double" => mk_f(64),
+                _ => None,
+            }
+        }
+        "parse" if lang == "rust" => {
+            if full.contains("f32") {
+                mk_f(32)
+            } else if full.contains("f64") {
+                mk_f(64)
+            } else if full.contains("i8") {
+                mk_i(8, true)
+            } else if full.contains("u8") {
+                mk_i(8, false)
+            } else if full.contains("i16") {
+                mk_i(16, true)
+            } else if full.contains("u16") {
+                mk_i(16, false)
+            } else if full.contains("i32") {
+                mk_i(32, true)
+            } else if full.contains("u32") {
+                mk_i(32, false)
+            } else if full.contains("i64") || full.contains("isize") {
+                mk_i(64, true)
+            } else if full.contains("u64") || full.contains("usize") {
+                mk_i(64, false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn build_parsed_numeric_val(
+    target_ty: MirType,
+    is_external: bool,
+    inherently_external: bool,
+    first_arg: Option<&MirVal>,
+    state: &ExecState,
+    sym: Option<String>,
+) -> MirVal {
+    let mut ret = if target_ty.is_float() {
+        let exact_f = first_arg
+            .and_then(|a0| state.mir.resolve_str_domain(a0).exact_lit)
+            .and_then(|lit| lit.trim().parse::<f64>().ok());
+        if let Some(fv) = exact_f
+            && !inherently_external
+        {
+            MirVal::from_float(fv, target_ty)
+        } else {
+            let mut v = MirVal::unknown(target_ty);
+            v.flt = Some(FloatState::top(is_external));
+            v.num.external = is_external;
+            v.str_dom = StrDomain::numeric_clean();
+            v
+        }
+    } else {
+        let mut v = if is_external {
+            MirVal::tainted_int(target_ty.clone(), sym.clone())
+        } else {
+            let mut u = MirVal::unknown(target_ty.clone());
+            u.str_dom = StrDomain::numeric_clean();
+            u
+        };
+        if !inherently_external
+            && let Some(a0) = first_arg
+            && let Some(lit) = state.mir.resolve_str_domain(a0).exact_lit
+            && let Ok(parsed) = lit.trim().parse::<i128>()
+        {
+            v = MirVal::from_int(parsed, target_ty);
+        }
+        v
+    };
+    if ret.num.sym.is_none() {
+        ret.num.sym = sym;
+    }
+    ret
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        RULE_CMDI, RULE_DIV_BY_ZERO, RULE_INT_OVERFLOW, analyze_workspace_mir, lower_file_to_mir,
+    };
+
+    fn scan(lang: &'static str, src: &str) -> Vec<u32> {
+        let mut parser = ironoak::Parser::new(ironoak::Language::by_name(lang).expect("lang"));
+        let tree = parser.parse(src).expect("parse");
+        let module = lower_file_to_mir(0, lang, "sample", &tree, src);
+        analyze_workspace_mir(&[module], &[None], 1)
+            .findings
+            .into_iter()
+            .map(|f| f.rule_id)
+            .collect()
+    }
+
+    #[test]
+    fn abs_sqrt_type_bound_and_char_inc_dec_guards() {
+        let cs_sqrt = r#"
+class GuardedSquare {
+    public byte Square(byte data) {
+        if (Math.Abs((long)data) <= (long)Math.Sqrt(byte.MaxValue)) {
+            byte r = (byte)(data * data);
+            return r;
+        }
+        return 0;
+    }
+}
+"#;
+        assert!(!scan("csharp", cs_sqrt).contains(&RULE_INT_OVERFLOW));
+
+        let cs_float_abs = r#"
+class FloatDivGuard {
+    public double SafeDiv() {
+        string env = Environment.GetEnvironmentVariable("VAL");
+        float data = float.Parse(env);
+        if (Math.Abs(data) > 0.000001) {
+            return 100.0 / data;
+        }
+        return 0.0;
+    }
+}
+"#;
+        assert!(!scan("csharp", cs_float_abs).contains(&RULE_DIV_BY_ZERO));
+
+        let c_char_safe = r#"
+void safe_dec(char data) {
+    if (data > CHAR_MIN) { data--; }
+    if (data < CHAR_MAX) { data++; }
+}
+"#;
+        assert!(!scan("c", c_char_safe).contains(&RULE_INT_OVERFLOW));
+
+        let c_char_underflow = r#"
+void bad_dec() {
+    char data = CHAR_MIN;
+    data--;
+}
+"#;
+        assert!(scan("c", c_char_underflow).contains(&RULE_INT_OVERFLOW));
+    }
+
+    #[test]
+    fn f64_to_f32_truncation_rand_overflow_and_finite_set_narrowing() {
+        let c_f64_f32 = r#"
+float narrow_env() {
+    char *s = getenv("VAL");
+    double d = strtod(s, NULL);
+    float f = d;
+    return f;
+}
+"#;
+        assert!(scan("c", c_f64_f32).contains(&RULE_INT_OVERFLOW));
+
+        let c_rand_ovf = r#"
+int rand_add() {
+    int n = rand();
+    return n + 1;
+}
+"#;
+        assert!(scan("c", c_rand_ovf).contains(&RULE_INT_OVERFLOW));
+
+        let php_in_array = r#"<?php
+$cmd = $_GET['mode'];
+$allowed = array("status", "version");
+if (in_array($cmd, $allowed)) {
+    system("tool " . $cmd);
+}
+?>"#;
+        assert!(!scan("php", php_in_array).contains(&RULE_CMDI));
+
+        let js_includes = r#"
+const cp = require("child_process");
+function run(req) {
+    const mode = req.query.mode;
+    const allowed = ["status", "version"];
+    if (allowed.includes(mode)) {
+        cp.execSync("tool " + mode);
+    }
+}
+"#;
+        assert!(!scan("javascript", js_includes).contains(&RULE_CMDI));
     }
 }

@@ -10,6 +10,36 @@ use super::memory::{InitState, PtrVal};
 use super::numeric::{FloatState, NumInterval, NumericFault, join_mir_type};
 use super::string::StrDomain;
 
+/// Dual-boundary HTTP I/O channel provenance for zero-rule request/response algebra.
+///
+/// - [`ChannelKind::InputHttp`]: inbound HTTP request handle (or derived sub-handle such as
+///   `req.query`, `r.URL.Query()`, `req.cookies`). Field/index reads and non-predicate calls
+///   monotonically yield tainted input preserving `InputHttp`.
+/// - [`ChannelKind::OutputHttp`]: outbound HTTP response handle (or derived writer/stream such
+///   as `resp.getWriter()`, `resp.getOutputStream()`). Derived return handles inherit
+///   `OutputHttp`; tainted writes verify redirect/header/XSS sinks via differential oracles.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum ChannelKind {
+    #[default]
+    None,
+    InputHttp,
+    OutputHttp,
+}
+
+impl ChannelKind {
+    /// Sound lattice join: a concrete HTTP channel dominates `None`, while distinct
+    /// channels (`InputHttp` vs `OutputHttp`) stay distinct.
+    #[inline]
+    pub const fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::None, x) | (x, Self::None) => x,
+            (Self::InputHttp, Self::InputHttp) => Self::InputHttp,
+            (Self::OutputHttp, Self::OutputHttp) => Self::OutputHttp,
+            (Self::InputHttp, Self::OutputHttp) | (Self::OutputHttp, Self::InputHttp) => Self::None,
+        }
+    }
+}
+
 /// Unified abstract value stored in MIR locals, globals, fields, array elements, and union cells.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MirVal {
@@ -28,6 +58,8 @@ pub struct MirVal {
     pub pred_origin: Option<PredOrigin>,
     /// True when a zero return value represents predicate satisfaction (e.g. `strcmp`/`regexec`).
     pub zero_means_true: bool,
+    /// Dual-boundary HTTP channel provenance (`InputHttp` / `OutputHttp` / `None`).
+    pub channel: ChannelKind,
 }
 
 impl MirVal {
@@ -58,6 +90,7 @@ impl MirVal {
             regex_pat: None,
             pred_origin: None,
             zero_means_true: false,
+            channel: ChannelKind::None,
         }
     }
 
@@ -85,6 +118,7 @@ impl MirVal {
             regex_pat: None,
             pred_origin: None,
             zero_means_true: false,
+            channel: ChannelKind::None,
         }
     }
 
@@ -110,6 +144,7 @@ impl MirVal {
             regex_pat: None,
             pred_origin: None,
             zero_means_true: false,
+            channel: ChannelKind::None,
         }
     }
 
@@ -130,6 +165,7 @@ impl MirVal {
             regex_pat: None,
             pred_origin: None,
             zero_means_true: false,
+            channel: ChannelKind::None,
         }
     }
 
@@ -156,6 +192,7 @@ impl MirVal {
             regex_pat: None,
             pred_origin: None,
             zero_means_true: false,
+            channel: ChannelKind::None,
         }
     }
 
@@ -176,6 +213,7 @@ impl MirVal {
             regex_pat: None,
             pred_origin: None,
             zero_means_true: false,
+            channel: ChannelKind::None,
         }
     }
 
@@ -196,6 +234,7 @@ impl MirVal {
             regex_pat: None,
             pred_origin: None,
             zero_means_true: false,
+            channel: ChannelKind::None,
         }
     }
 
@@ -216,6 +255,7 @@ impl MirVal {
             regex_pat: Some(pattern.into()),
             pred_origin: None,
             zero_means_true: false,
+            channel: ChannelKind::None,
         }
     }
 
@@ -241,6 +281,7 @@ impl MirVal {
             regex_pat: None,
             pred_origin: None,
             zero_means_true: false,
+            channel: ChannelKind::None,
         }
     }
 
@@ -263,6 +304,7 @@ impl MirVal {
             regex_pat: None,
             pred_origin: None,
             zero_means_true: false,
+            channel: ChannelKind::None,
         }
     }
 
@@ -276,6 +318,12 @@ impl MirVal {
     /// (`true` for C-style `strcmp`/`regexec`, `false` for `preg_match`/booleans).
     pub fn with_zero_means_true(mut self, zero_means_true: bool) -> Self {
         self.zero_means_true = zero_means_true;
+        self
+    }
+
+    /// Attaches a dual-boundary HTTP [`ChannelKind`] to this value.
+    pub fn with_channel(mut self, channel: ChannelKind) -> Self {
+        self.channel = channel;
         self
     }
 
@@ -300,6 +348,7 @@ impl MirVal {
                     regex_pat: None,
                     pred_origin: None,
                     zero_means_true: false,
+                    channel: ChannelKind::None,
                 };
                 return (out, fault);
             }
@@ -321,6 +370,7 @@ impl MirVal {
                     regex_pat: None,
                     pred_origin: None,
                     zero_means_true: false,
+                    channel: ChannelKind::None,
                 };
                 return (out, fault);
             }
@@ -340,6 +390,7 @@ impl MirVal {
                 regex_pat: None,
                 pred_origin: None,
                 zero_means_true: false,
+                channel: ChannelKind::None,
             };
             return (out, fault);
         }
@@ -361,17 +412,24 @@ impl MirVal {
                 regex_pat: None,
                 pred_origin: self.pred_origin.clone(),
                 zero_means_true: self.zero_means_true,
+                channel: ChannelKind::None,
             };
             return (out, fault);
         }
 
         if dst_ty.is_float() {
-            let flt = if let Some(f) = &self.flt {
-                f.clone()
+            let (flt, fault) = if let Some(f) = &self.flt {
+                f.cast_to_float(&self.ty, dst_ty.clone())
             } else if self.num.is_known {
-                FloatState::range(self.num.lo as f64, self.num.hi as f64, self.num.external)
+                (
+                    FloatState::range(self.num.lo as f64, self.num.hi as f64, self.num.external),
+                    None,
+                )
             } else {
-                FloatState::top(self.num.external || self.str_dom.source_bits != 0)
+                (
+                    FloatState::top(self.num.external || self.str_dom.source_bits != 0),
+                    None,
+                )
             };
             let out = Self {
                 ty: dst_ty,
@@ -388,8 +446,9 @@ impl MirVal {
                 regex_pat: None,
                 pred_origin: None,
                 zero_means_true: false,
+                channel: ChannelKind::None,
             };
-            return (out, None);
+            return (out, fault);
         }
 
         let mut out = self.clone();
@@ -454,6 +513,58 @@ impl MirVal {
             regex_pat,
             pred_origin,
             zero_means_true: self.zero_means_true && other.zero_means_true,
+            channel: self.channel.join(other.channel),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_kind_lattice_join() {
+        assert_eq!(ChannelKind::None.join(ChannelKind::None), ChannelKind::None);
+        assert_eq!(
+            ChannelKind::None.join(ChannelKind::InputHttp),
+            ChannelKind::InputHttp
+        );
+        assert_eq!(
+            ChannelKind::InputHttp.join(ChannelKind::None),
+            ChannelKind::InputHttp
+        );
+        assert_eq!(
+            ChannelKind::None.join(ChannelKind::OutputHttp),
+            ChannelKind::OutputHttp
+        );
+        assert_eq!(
+            ChannelKind::OutputHttp.join(ChannelKind::None),
+            ChannelKind::OutputHttp
+        );
+        assert_eq!(
+            ChannelKind::InputHttp.join(ChannelKind::InputHttp),
+            ChannelKind::InputHttp
+        );
+        assert_eq!(
+            ChannelKind::OutputHttp.join(ChannelKind::OutputHttp),
+            ChannelKind::OutputHttp
+        );
+        assert_eq!(
+            ChannelKind::InputHttp.join(ChannelKind::OutputHttp),
+            ChannelKind::None
+        );
+        assert_eq!(
+            ChannelKind::OutputHttp.join(ChannelKind::InputHttp),
+            ChannelKind::None
+        );
+
+        let a = MirVal::unknown(MirType::Aggregate).with_channel(ChannelKind::OutputHttp);
+        let b = MirVal::unknown(MirType::Aggregate);
+        assert_eq!(a.join(&b).channel, ChannelKind::OutputHttp);
+        let (casted, _) = a.cast_to(MirType::Int {
+            bits: 32,
+            signed: true,
+        });
+        assert_eq!(casted.channel, ChannelKind::None);
     }
 }

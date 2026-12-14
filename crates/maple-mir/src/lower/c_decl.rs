@@ -479,3 +479,683 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         Operand::FnRef(name.to_string())
     }
 }
+
+#[cfg(test)]
+mod frontend_fidelity_tests {
+    use ironoak::{Language, Parser};
+    use ironoak_hir::lower_to_hir;
+
+    use crate::ir::{AllocKind, Callee, MirInstKind, MirModule, MirType, Operand, Place, Rvalue};
+    use crate::lower::lower_hir_to_mir;
+
+    fn lower(lang: &'static str, src: &str) -> MirModule {
+        let language = Language::by_name(lang).expect("valid language");
+        let mut parser = Parser::new(language);
+        let tree = parser.parse(src).expect("parse succeeds");
+        let hir = lower_to_hir(lang, &tree, src);
+        lower_hir_to_mir(0, "unit_test", &hir, src)
+    }
+
+    #[test]
+    fn ts_route_closure_recovers_typed_params_promotes_route_and_preserves_short_circuit_value() {
+        let src = r#"app.get("/greet", (req: Request, res: Response) => {
+    res.send("<h1>" + String(req.query.name || "") + "</h1>");
+});"#;
+        let m = lower("typescript", src);
+        let cb = m
+            .functions
+            .iter()
+            .find(|f| f.name.starts_with("<closure#"))
+            .expect("route closure lowered");
+        assert!(
+            cb.annotations.iter().any(|a| a == "@route"),
+            "route closure must carry @route annotation; got {:?}",
+            cb.annotations
+        );
+        assert_eq!(cb.params.len(), 2, "expected req and res params");
+        let p0 = &cb.locals[cb.params[0].index()];
+        let p1 = &cb.locals[cb.params[1].index()];
+        assert_eq!(p0.name, "req");
+        assert_eq!(p0.type_name.as_deref(), Some("Request"));
+        assert_eq!(p1.name, "res");
+        assert_eq!(p1.type_name.as_deref(), Some("Response"));
+
+        // Value-returning `||` temp must NOT be forced to MirType::Bool!
+        let or_dest = cb.blocks[0]
+            .insts
+            .iter()
+            .find_map(|i| match &i.kind {
+                MirInstKind::Assign {
+                    dest,
+                    rvalue: Rvalue::Use(Operand::Copy(Place::Field { field, .. })),
+                } if field == "name" => Some(*dest),
+                _ => None,
+            })
+            .expect("short-circuit LHS assignment");
+        assert_eq!(
+            cb.locals[or_dest.index()].ty,
+            MirType::Str,
+            "JS/TS `req.query.name || \"\"` must preserve Str value type"
+        );
+
+        let saw_string_call = cb.blocks.iter().any(|bb| {
+            bb.insts.iter().any(|i| {
+                matches!(
+                    &i.kind,
+                    MirInstKind::Call {
+                        dest: Some(d),
+                        callee: Callee::Direct(n),
+                        ..
+                    } if n == "String" && cb.locals[d.index()].ty == MirType::Str
+                )
+            })
+        });
+        assert!(saw_string_call, "String(x) should return MirType::Str");
+    }
+
+    #[test]
+    fn js_and_go_route_callbacks_and_named_handlers_promote_to_route_entrypoints() {
+        let js = r#"
+function handlePut(req, res) { res.send(req.body.v ?? ""); }
+app.get("/a", (req, res) => { res.send(req.query.x || ""); });
+app.post("/b", async (req, res) => { res.send(req.body.y ?? ""); });
+app.put("/c", handlePut);
+http.createServer((req, res) => { res.end(req.url); });
+"#;
+        let m = lower("javascript", js);
+        let put_fn = m
+            .functions
+            .iter()
+            .find(|f| f.name == "handlePut")
+            .expect("handlePut");
+        assert!(put_fn.annotations.iter().any(|a| a == "@route"));
+
+        let closures: Vec<_> = m
+            .functions
+            .iter()
+            .filter(|f| f.name.starts_with("<closure#"))
+            .collect();
+        assert_eq!(closures.len(), 3);
+        for c in closures {
+            assert!(
+                c.annotations.iter().any(|a| a == "@route"),
+                "closure {} missing @route",
+                c.qualified_name
+            );
+            assert_eq!(
+                c.params.len(),
+                2,
+                "closure {} lost params",
+                c.qualified_name
+            );
+        }
+
+        let go_src = r#"package main
+import "net/http"
+func main() {
+    http.HandleFunc("/hi", func(w http.ResponseWriter, r *http.Request) {
+        w.Write([]byte(r.URL.Query().Get("x")))
+    })
+}
+"#;
+        let gm = lower("go", go_src);
+        let go_cb = gm
+            .functions
+            .iter()
+            .find(|f| f.name.starts_with("<closure#"))
+            .expect("go closure");
+        assert!(go_cb.annotations.iter().any(|a| a == "@route"));
+        assert_eq!(go_cb.params.len(), 2);
+    }
+
+    #[test]
+    fn ruby_controller_entrypoints_percent_format_and_symbol_keys() {
+        let src = r#"
+class UsersController < ActionController::Base
+  def initialize
+    @ready = true
+  end
+
+  def show
+    q = "SELECT * FROM users WHERE name = '%s'" % params[:name]
+    ActiveRecord::Base.connection.execute(q)
+    render html: cookies[:note]
+  end
+
+  private
+
+  def internal_helper
+    "ok"
+  end
+end
+"#;
+        let m = lower("ruby", src);
+        let cls = m
+            .classes
+            .iter()
+            .find(|c| c.name == "UsersController")
+            .expect("UsersController class");
+        assert_eq!(cls.bases, vec!["ActionController::Base".to_string()]);
+
+        let show = m
+            .functions
+            .iter()
+            .find(|f| f.name == "show")
+            .expect("show method");
+        assert!(show.annotations.iter().any(|a| a == "@controller"));
+        assert!(show.locals.iter().any(|l| l.name == "params" && l.is_param));
+        assert!(
+            show.locals
+                .iter()
+                .any(|l| l.name == "cookies" && l.is_param)
+        );
+
+        let init = m
+            .functions
+            .iter()
+            .find(|f| f.name == "initialize")
+            .expect("initialize");
+        assert!(!init.annotations.iter().any(|a| a == "@controller"));
+
+        let helper = m
+            .functions
+            .iter()
+            .find(|f| f.name == "internal_helper")
+            .expect("internal_helper");
+        assert!(!helper.annotations.iter().any(|a| a == "@controller"));
+
+        let saw_format = show.blocks.iter().any(|bb| {
+            bb.insts.iter().any(|i| {
+                matches!(
+                    &i.kind,
+                    MirInstKind::Assign {
+                        rvalue: Rvalue::Format {
+                            fmt: Operand::ConstStr(s),
+                            args,
+                        },
+                        ..
+                    } if s.contains("%s") && args.len() == 1
+                )
+            })
+        });
+        assert!(saw_format, "Ruby `str % arg` must lower to Rvalue::Format");
+
+        let saw_render_kw = show.blocks.iter().any(|bb| {
+            bb.insts.iter().any(|i| {
+                matches!(
+                    &i.kind,
+                    MirInstKind::Call {
+                        callee: Callee::Direct(n),
+                        arg_names,
+                        ..
+                    } if n == "render" && arg_names.first().and_then(|o| o.as_deref()) == Some("html")
+                )
+            })
+        });
+        assert!(
+            saw_render_kw,
+            "Ruby `render html: cookies[:note]` must unwrap kw arg"
+        );
+    }
+
+    #[test]
+    fn bash_cgi_env_vars_and_parameter_expansions_preserve_dataflow() {
+        let src = r#"handle_req() {
+  user_input="$HTTP_HOST"
+  data="${user_input//$'\x00'/}"
+  lower="${user_input,,}"
+  upper="${user_input^^}"
+  len="${#user_input}"
+  lit='${user_input}'
+  curl -s --max-time 10 -- "$data"
+}"#;
+        let m = lower("bash", src);
+        let f = m
+            .functions
+            .iter()
+            .find(|f| f.name == "handle_req")
+            .expect("handle_req");
+
+        let saw_getenv = f.blocks.iter().any(|bb| {
+            bb.insts.iter().any(|i| {
+                matches!(
+                    &i.kind,
+                    MirInstKind::Call {
+                        callee: Callee::Direct(n),
+                        args,
+                        ..
+                    } if n == "getenv" && matches!(args.first(), Some(Operand::ConstStr(s)) if s == "HTTP_HOST")
+                )
+            })
+        });
+        assert!(
+            saw_getenv,
+            "Bash `$HTTP_HOST` must emit getenv(\"HTTP_HOST\")"
+        );
+
+        let user_id = f
+            .locals
+            .iter()
+            .find(|l| l.name == "user_input")
+            .expect("user_input local")
+            .id;
+        for target_name in ["data", "lower", "upper"] {
+            let tid = f
+                .locals
+                .iter()
+                .find(|l| l.name == target_name)
+                .expect("target local")
+                .id;
+            let reads_user = f.blocks.iter().any(|bb| {
+                bb.insts.iter().any(|i| {
+                    matches!(
+                        &i.kind,
+                        MirInstKind::Store {
+                            place: Place::Local(d),
+                            value: Operand::Copy(Place::Local(src_id)),
+                        } if *d == tid && *src_id == user_id
+                    )
+                })
+            });
+            assert!(
+                reads_user,
+                "Bash parameter expansion into `{target_name}` must copy `user_input`"
+            );
+        }
+
+        let lit_id = f.locals.iter().find(|l| l.name == "lit").unwrap().id;
+        let lit_is_const = f.blocks.iter().any(|bb| {
+            bb.insts.iter().any(|i| {
+                matches!(
+                    &i.kind,
+                    MirInstKind::Store {
+                        place: Place::Local(d),
+                        value: Operand::ConstStr(s),
+                    } if *d == lit_id && s == "${user_input}"
+                )
+            })
+        });
+        assert!(lit_is_const, "Single-quoted bash literal must NOT expand");
+    }
+
+    #[test]
+    fn exact_primitive_widths_and_sizeof_across_c_java_csharp() {
+        let c_src = r#"void widths() {
+    char c;
+    signed char sc;
+    unsigned char uc;
+    short s;
+    unsigned short us;
+    int i;
+    unsigned int ui;
+    long l;
+    long long ll;
+    float fl;
+    double db;
+    wchar_t w;
+    wchar_t dataBuffer[100];
+    int *data = (int *)ALLOCA(10);
+    int *p;
+    char r1 = c + 1;
+    char r2 = 1 + c;
+    float narrowed = (float)db;
+    int z_wchar = sizeof(wchar_t);
+    int z_int = sizeof(int);
+    int z_char = sizeof(char);
+    int z_short = sizeof(short);
+    int z_long = sizeof(long);
+    int z_double = sizeof(double);
+    int z_ptr = sizeof(int *);
+    int z_cptr = sizeof(const char *);
+}"#;
+        let cm = lower("c", c_src);
+        let cf = cm.functions.iter().find(|f| f.name == "widths").unwrap();
+        let ty_of = |name: &str| {
+            cf.locals
+                .iter()
+                .find(|l| l.name == name)
+                .unwrap_or_else(|| panic!("missing local {name}"))
+                .ty
+                .clone()
+        };
+        assert_eq!(
+            ty_of("c"),
+            MirType::Int {
+                bits: 8,
+                signed: true
+            }
+        );
+        assert_eq!(
+            ty_of("sc"),
+            MirType::Int {
+                bits: 8,
+                signed: true
+            }
+        );
+        assert_eq!(
+            ty_of("uc"),
+            MirType::Int {
+                bits: 8,
+                signed: false
+            }
+        );
+        assert_eq!(
+            ty_of("s"),
+            MirType::Int {
+                bits: 16,
+                signed: true
+            }
+        );
+        assert_eq!(
+            ty_of("us"),
+            MirType::Int {
+                bits: 16,
+                signed: false
+            }
+        );
+        assert_eq!(
+            ty_of("i"),
+            MirType::Int {
+                bits: 32,
+                signed: true
+            }
+        );
+        assert_eq!(
+            ty_of("ui"),
+            MirType::Int {
+                bits: 32,
+                signed: false
+            }
+        );
+        assert_eq!(
+            ty_of("l"),
+            MirType::Int {
+                bits: 64,
+                signed: true
+            }
+        );
+        assert_eq!(
+            ty_of("ll"),
+            MirType::Int {
+                bits: 64,
+                signed: true
+            }
+        );
+        assert_eq!(ty_of("fl"), MirType::Float { bits: 32 });
+        assert_eq!(ty_of("db"), MirType::Float { bits: 64 });
+        assert_eq!(
+            ty_of("w"),
+            MirType::Int {
+                bits: 32,
+                signed: true
+            }
+        );
+        assert_eq!(
+            ty_of("dataBuffer"),
+            MirType::Ptr {
+                elem_bits: Some(32)
+            }
+        );
+        assert_eq!(
+            ty_of("data"),
+            MirType::Ptr {
+                elem_bits: Some(32)
+            }
+        );
+        assert_eq!(
+            ty_of("p"),
+            MirType::Ptr {
+                elem_bits: Some(32)
+            }
+        );
+
+        // Stack alloc for wchar_t dataBuffer[100] has elem_bytes == 4.
+        let saw_wchar_alloc = cf.blocks[0].insts.iter().any(|i| {
+            matches!(
+                &i.kind,
+                MirInstKind::Assign {
+                    rvalue: Rvalue::Alloc {
+                        kind: AllocKind::Stack,
+                        elem_bytes: 4,
+                        ..
+                    },
+                    ..
+                }
+            )
+        });
+        assert!(saw_wchar_alloc, "wchar_t[100] must allocate elem_bytes=4");
+
+        // Both `c + 1` and `1 + c` preserve I8 on BinaryOp.
+        let i8_adds = cf.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| {
+                matches!(
+                    &i.kind,
+                    MirInstKind::Assign {
+                        rvalue: Rvalue::BinaryOp {
+                            ty: MirType::Int {
+                                bits: 8,
+                                signed: true
+                            },
+                            ..
+                        },
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(i8_adds, 2, "both `c + 1` and `1 + c` must preserve I8");
+
+        // All sizeof(T) instructions carry exact byte_width (4, 4, 1, 2, 8, 8, 8, 8).
+        let sizeof_widths: Vec<u32> = cf.blocks[0]
+            .insts
+            .iter()
+            .filter_map(|i| match &i.kind {
+                MirInstKind::Assign {
+                    rvalue: Rvalue::SizeOf(ty),
+                    ..
+                } => ty.byte_width(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sizeof_widths, vec![4, 4, 1, 2, 8, 8, 8, 8]);
+
+        // Java primitive widths
+        let java_src = r#"class P {
+    void m(byte b, short s, char c, int i, long l, float f, double d) {
+        java.lang.Byte jb = 1;
+        java.lang.Character jc = 'a';
+    }
+}"#;
+        let jm = lower("java", java_src);
+        let jf = jm.functions.iter().find(|f| f.name == "m").unwrap();
+        let jty = |n: &str| jf.locals.iter().find(|l| l.name == n).unwrap().ty.clone();
+        assert_eq!(
+            jty("b"),
+            MirType::Int {
+                bits: 8,
+                signed: true
+            }
+        );
+        assert_eq!(
+            jty("jb"),
+            MirType::Int {
+                bits: 8,
+                signed: true
+            }
+        );
+        assert_eq!(
+            jty("s"),
+            MirType::Int {
+                bits: 16,
+                signed: true
+            }
+        );
+        assert_eq!(
+            jty("c"),
+            MirType::Int {
+                bits: 16,
+                signed: false
+            }
+        );
+        assert_eq!(
+            jty("jc"),
+            MirType::Int {
+                bits: 16,
+                signed: false
+            }
+        );
+        assert_eq!(
+            jty("i"),
+            MirType::Int {
+                bits: 32,
+                signed: true
+            }
+        );
+        assert_eq!(
+            jty("l"),
+            MirType::Int {
+                bits: 64,
+                signed: true
+            }
+        );
+        assert_eq!(jty("f"), MirType::Float { bits: 32 });
+        assert_eq!(jty("d"), MirType::Float { bits: 64 });
+
+        // C# primitive widths
+        let cs_src = r#"class P {
+    void m(sbyte sb, byte b, short s, ushort us, int i, uint ui, long l, ulong ul, float f, double d) {
+        Int16 a1 = 1;
+        UInt16 a2 = 1;
+        Int32 a3 = 1;
+        UInt32 a4 = 1;
+        Int64 a5 = 1;
+        UInt64 a6 = 1;
+        Single a7 = 1.0f;
+        Double a8 = 1.0;
+        System.Int16 b1 = 1;
+        System.Char b2 = 'x';
+    }
+}"#;
+        let csm = lower("csharp", cs_src);
+        let csf = csm.functions.iter().find(|f| f.name == "m").unwrap();
+        let csty = |n: &str| csf.locals.iter().find(|l| l.name == n).unwrap().ty.clone();
+        assert_eq!(
+            csty("sb"),
+            MirType::Int {
+                bits: 8,
+                signed: true
+            }
+        );
+        assert_eq!(
+            csty("b"),
+            MirType::Int {
+                bits: 8,
+                signed: false
+            }
+        );
+        assert_eq!(
+            csty("s"),
+            MirType::Int {
+                bits: 16,
+                signed: true
+            }
+        );
+        assert_eq!(
+            csty("a1"),
+            MirType::Int {
+                bits: 16,
+                signed: true
+            }
+        );
+        assert_eq!(
+            csty("b1"),
+            MirType::Int {
+                bits: 16,
+                signed: true
+            }
+        );
+        assert_eq!(
+            csty("us"),
+            MirType::Int {
+                bits: 16,
+                signed: false
+            }
+        );
+        assert_eq!(
+            csty("a2"),
+            MirType::Int {
+                bits: 16,
+                signed: false
+            }
+        );
+        assert_eq!(
+            csty("b2"),
+            MirType::Int {
+                bits: 16,
+                signed: false
+            }
+        );
+        assert_eq!(
+            csty("i"),
+            MirType::Int {
+                bits: 32,
+                signed: true
+            }
+        );
+        assert_eq!(
+            csty("a3"),
+            MirType::Int {
+                bits: 32,
+                signed: true
+            }
+        );
+        assert_eq!(
+            csty("ui"),
+            MirType::Int {
+                bits: 32,
+                signed: false
+            }
+        );
+        assert_eq!(
+            csty("a4"),
+            MirType::Int {
+                bits: 32,
+                signed: false
+            }
+        );
+        assert_eq!(
+            csty("l"),
+            MirType::Int {
+                bits: 64,
+                signed: true
+            }
+        );
+        assert_eq!(
+            csty("a5"),
+            MirType::Int {
+                bits: 64,
+                signed: true
+            }
+        );
+        assert_eq!(
+            csty("ul"),
+            MirType::Int {
+                bits: 64,
+                signed: false
+            }
+        );
+        assert_eq!(
+            csty("a6"),
+            MirType::Int {
+                bits: 64,
+                signed: false
+            }
+        );
+        assert_eq!(csty("f"), MirType::Float { bits: 32 });
+        assert_eq!(csty("a7"), MirType::Float { bits: 32 });
+        assert_eq!(csty("d"), MirType::Float { bits: 64 });
+        assert_eq!(csty("a8"), MirType::Float { bits: 64 });
+    }
+}

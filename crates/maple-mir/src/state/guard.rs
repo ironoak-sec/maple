@@ -595,6 +595,11 @@ impl MirState {
                 if !rhs.is_finite() {
                     return Some(next);
                 }
+                if (*op == BinOp::Lt && *rhs <= 0.0)
+                    || (matches!(*op, BinOp::Le | BinOp::Eq) && *rhs < 0.0)
+                {
+                    return None;
+                }
 
                 let (mut val, _) = next.read_place_raw(place, module);
                 let sym = val
@@ -618,6 +623,7 @@ impl MirState {
                             return None;
                         }
                         flt.may_be_zero = false;
+                        val.num.non_zero = true;
                     } else {
                         if val.num.is_definitely_zero() {
                             return None;
@@ -799,6 +805,8 @@ impl MirState {
                         if !literals.contains(ex) {
                             return None;
                         }
+                        v.str_dom.source_bits = 0;
+                        v.str_dom.hazards = 0;
                     } else {
                         let mut filtered = literals.clone();
                         if let Some(existing) = &v.str_dom.allowlist {
@@ -820,6 +828,21 @@ impl MirState {
                             v.str_dom = StrDomain::constant(filtered[0].clone());
                         } else {
                             v.str_dom.intersect_charset(cs);
+                            // Finite-set domain theorem: membership in a finite set of compile-time
+                            // constant literals proves the value carries zero attacker-controlled bytes.
+                            v.str_dom.source_bits = 0;
+                            v.str_dom.hazards = 0;
+                            for piece in &mut v.str_dom.pieces {
+                                if let StrPiece::Hole {
+                                    source_bits,
+                                    hazards,
+                                    ..
+                                } = piece
+                                {
+                                    *source_bits = 0;
+                                    *hazards = 0;
+                                }
+                            }
                         }
                     }
                 } else {

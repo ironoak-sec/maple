@@ -240,13 +240,46 @@ impl<'a> FnAnalyzer<'a> {
             }
         }
 
+        // Step A2: Check CWE-690 non-null args on ISO C / POSIX stdlib calls & OutputHttp channel.
+        let ob_leaf = info.method_leaf.to_ascii_lowercase();
+        for f in state
+            .obligations
+            .check_null_args(self.module.language, &ob_leaf, &call_ctx, state)
+        {
+            self.emit_obligation_finding(f, state);
+        }
+        if self.try_exec_output_channel_call(&info, &call_ctx, state) {
+            return;
+        }
+
         // Step B: Standard Language / ISO C / POSIX / Runtime Builtins.
         if self.try_exec_runtime_builtin(&info, &call_ctx, state) {
+            if let Some(f) = state.obligations.observe_call(
+                &ob_leaf,
+                &call_ctx,
+                (self.func, self.module),
+                &state.mir,
+            ) {
+                self.emit_obligation_finding(f, state);
+            }
+            return;
+        }
+
+        // Step B2: Monotonic InputHttp channel propagation (`req.getParameter`, `r.URL.Query().Get`).
+        if self.try_exec_input_channel_call(&info, &call_ctx, state) {
             return;
         }
 
         // Step C: Declarative Boundary Contracts (Sources, Sanitizers, Typestate, Direct, Sinks).
         self.exec_external_boundary_call(&info, &call_ctx, state);
+        if let Some(f) = state.obligations.observe_call(
+            &ob_leaf,
+            &call_ctx,
+            (self.func, self.module),
+            &state.mir,
+        ) {
+            self.emit_obligation_finding(f, state);
+        }
     }
 
     pub(super) fn resolve_workspace_callee(

@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 
 use ironoak_hir::{
-    BinOp, HirArg, HirExpr, HirFn, HirLiteral, HirParam, HirStmt, HirTarget, HirTemplatePart,
+    BinOp, HirArg, HirExpr, HirFn, HirLiteral, HirParam, HirStmt, HirTarget, HirTemplatePart, Span,
     UnaryOp,
 };
 
@@ -15,11 +15,15 @@ use crate::ir::{
     AllocKind, Callee, LocalId, MirInstKind, MirTerm, MirType, Operand, Place, Rvalue,
 };
 
+use super::lang_ops::recover_closure_params;
 use super::preproc::{
     extract_sizeof_arg, is_ident_continue, is_ident_start, is_simple_ident, parse_c_literal_operand,
 };
-use super::stmt::LocalDecl;
-use super::{FnBuilder, lower_literal, parse_mir_type, span_tuple};
+use super::stmt::{LocalDecl, collect_stmt_idents};
+use super::{
+    FnBuilder, arithmetic_binop_type, is_route_registration_call, lower_literal, parse_mir_type,
+    slice_span, span_tuple, unwrap_ruby_kw_arg, unwrap_ruby_scope_call, value_union_type,
+};
 
 impl<'m, 'a> FnBuilder<'m, 'a> {
     // -------------------------------------------------------------------------
@@ -28,7 +32,15 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
 
     pub(super) fn lower_expr(&mut self, expr: &HirExpr) -> Operand {
         match expr {
-            HirExpr::Lit { value, .. } => lower_literal(value),
+            HirExpr::Lit { value, span } => {
+                if self.mctx.lang == "bash"
+                    && let HirLiteral::Str(s) = value
+                    && let Some(op) = self.try_expand_bash_interp(s, span_tuple(*span))
+                {
+                    return op;
+                }
+                lower_literal(value)
+            }
 
             HirExpr::Ident { name, span } => self.lower_ident_expr(name, span_tuple(*span)),
 
@@ -187,44 +199,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 body,
                 is_async,
                 span,
-            } => {
-                let sp = span_tuple(*span);
-                let idx = self.mctx.closure_counter;
-                self.mctx.closure_counter += 1;
-                let cname = format!("<closure#{idx}>");
-                let qname = format!("{}::{cname}", self.qualified_name);
-                let captures = self.collect_captured_locals(params, body);
-
-                let synthetic_fn = HirFn {
-                    name: cname,
-                    class_name: None,
-                    params: params.clone(),
-                    return_ty: None,
-                    annotations: Vec::new(),
-                    is_method: false,
-                    is_constructor: false,
-                    is_async: *is_async,
-                    is_test: false,
-                    body: body.clone(),
-                    span: *span,
-                };
-                self.mctx
-                    .lower_function_with_qname(&synthetic_fn, None, qname.clone());
-
-                let tmp = self.alloc_temp(MirType::Ptr { elem_bits: None }, sp);
-                self.callable_locals.insert(tmp);
-                self.emit(
-                    MirInstKind::Assign {
-                        dest: tmp,
-                        rvalue: Rvalue::Closure {
-                            fn_name: qname,
-                            captures,
-                        },
-                    },
-                    sp,
-                );
-                Operand::Copy(Place::Local(tmp))
-            }
+            } => self.lower_closure_expr(params, body, *is_async, *span, false),
 
             HirExpr::Cast { expr, ty, span } => {
                 let sp = span_tuple(*span);
@@ -300,6 +275,56 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
     }
 
+    fn lower_closure_expr(
+        &mut self,
+        params: &[HirParam],
+        body: &[HirStmt],
+        is_async: bool,
+        span: Span,
+        promote_route: bool,
+    ) -> Operand {
+        let sp = span_tuple(span);
+        let eff_params = recover_closure_params(self.mctx.lang, self.mctx.source, span, params);
+        let idx = self.mctx.closure_counter;
+        self.mctx.closure_counter += 1;
+        let cname = format!("<closure#{idx}>");
+        let qname = format!("{}::{cname}", self.qualified_name);
+        let captures = self.collect_captured_locals(&eff_params, body);
+        let annotations = if promote_route {
+            vec!["@route".into()]
+        } else {
+            Vec::new()
+        };
+        let synthetic_fn = HirFn {
+            name: cname,
+            class_name: None,
+            params: eff_params,
+            return_ty: None,
+            annotations,
+            is_method: false,
+            is_constructor: false,
+            is_async,
+            is_test: false,
+            body: body.to_vec(),
+            span,
+        };
+        self.mctx
+            .lower_function_with_qname(&synthetic_fn, None, qname.clone());
+        let tmp = self.alloc_temp(MirType::Ptr { elem_bits: None }, sp);
+        self.callable_locals.insert(tmp);
+        self.emit(
+            MirInstKind::Assign {
+                dest: tmp,
+                rvalue: Rvalue::Closure {
+                    fn_name: qname,
+                    captures,
+                },
+            },
+            sp,
+        );
+        Operand::Copy(Place::Local(tmp))
+    }
+
     fn lower_binary_expr(
         &mut self,
         op: BinOp,
@@ -308,9 +333,18 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         sp: (u32, u32),
     ) -> Operand {
         // Short-circuit evaluation for `&&` and `||` in value position.
+        // In JS/TS/Python/Ruby, `||` and `&&` are value-returning, preserving LHS/RHS value type.
         if matches!(op, BinOp::And | BinOp::Or) {
-            let res = self.alloc_temp(MirType::Bool, sp);
             let lv = self.lower_expr(left);
+            let res_ty = if matches!(
+                self.mctx.lang,
+                "javascript" | "typescript" | "python" | "ruby"
+            ) {
+                value_union_type(self.operand_type(&lv), self.infer_expr_type(right))
+            } else {
+                MirType::Bool
+            };
+            let res = self.alloc_temp(res_ty, sp);
             self.emit(
                 MirInstKind::Assign {
                     dest: res,
@@ -350,6 +384,34 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
 
         let lv = self.lower_expr(left);
+        // Ruby & Python `str % arg` is printf-style string formatting, NOT integer modulo.
+        if op == BinOp::Mod
+            && matches!(self.mctx.lang, "ruby" | "python")
+            && (matches!(lv, Operand::ConstStr(_)) || self.operand_type(&lv) == MirType::Str)
+        {
+            let fmt_args = match right {
+                HirExpr::List { elements, .. } => {
+                    elements.iter().map(|e| self.lower_expr(e)).collect()
+                }
+                HirExpr::Map { entries, .. } => {
+                    entries.iter().map(|(_, v)| self.lower_expr(v)).collect()
+                }
+                _ => vec![self.lower_expr(right)],
+            };
+            let tmp = self.alloc_temp(MirType::Str, sp);
+            self.emit(
+                MirInstKind::Assign {
+                    dest: tmp,
+                    rvalue: Rvalue::Format {
+                        fmt: lv,
+                        args: fmt_args,
+                    },
+                },
+                sp,
+            );
+            return Operand::Copy(Place::Local(tmp));
+        }
+
         let rv = self.lower_expr(right);
         let ty = match op {
             BinOp::Eq
@@ -365,14 +427,8 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             | BinOp::RegexMatch
             | BinOp::RegexNotMatch => MirType::Bool,
             BinOp::Concat => MirType::Str,
-            _ => {
-                let lt = self.operand_type(&lv);
-                if lt != MirType::Unknown {
-                    lt
-                } else {
-                    self.operand_type(&rv)
-                }
-            }
+            BinOp::NullCoalesce => value_union_type(self.operand_type(&lv), self.operand_type(&rv)),
+            _ => arithmetic_binop_type(&lv, self.operand_type(&lv), &rv, self.operand_type(&rv)),
         };
         let tmp = self.alloc_temp(ty.clone(), sp);
         self.emit(
@@ -391,6 +447,14 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     }
 
     pub(super) fn lower_ident_expr(&mut self, name: &str, sp: (u32, u32)) -> Operand {
+        if self.mctx.lang == "ruby" && name.starts_with(':') && name.len() > 1 {
+            return Operand::ConstStr(name[1..].to_string());
+        }
+        if self.mctx.lang == "bash"
+            && let Some(op) = self.lower_bash_ident(name, sp)
+        {
+            return op;
+        }
         if let Some(id) = self.lookup_local(name) {
             return Operand::Copy(self.local_place(id));
         }
@@ -438,7 +502,21 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             && let HirExpr::Ident { name, .. } = callee
             && name == "sizeof"
         {
+            if args.len() > 1
+                && let Some(raw_arg) =
+                    extract_sizeof_arg(slice_span(self.mctx.source, Span::new(sp.0, sp.1)))
+            {
+                return self.lower_sizeof_text(raw_arg, sp);
+            }
             return self.lower_sizeof_call(args, sp);
+        }
+
+        // Unwrap Ruby `Module::Expr` flat-CST wrapper calls (`ActiveRecord::Base.connection...`).
+        if !is_new
+            && self.mctx.lang == "ruby"
+            && let Some(inner) = unwrap_ruby_scope_call(callee, args)
+        {
+            return self.lower_expr(inner);
         }
 
         // Constructor / `new` expression: emit `Alloc` + constructor call.
@@ -446,11 +524,49 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             return self.lower_new_expr(callee, args, sp);
         }
 
-        // Resolve callee cleanly (applying `#define` alias expansion for direct C/C++ calls).
+        let is_route_reg =
+            is_route_registration_call(self.mctx.lang, self.mctx.source, callee, args);
         let mir_callee = self.lower_callee(callee, sp);
-        let lowered_args: Vec<Operand> = args.iter().map(|a| self.lower_expr(&a.value)).collect();
-        let arg_names: Vec<Option<String>> = args.iter().map(|a| a.name.clone()).collect();
-        let ret_tmp = self.alloc_temp(MirType::Unknown, sp);
+        let mut lowered_args = Vec::with_capacity(args.len());
+        let mut arg_names = Vec::with_capacity(args.len());
+        for a in args {
+            if self.mctx.lang == "ruby"
+                && let Some((kw, val_expr)) = unwrap_ruby_kw_arg(a)
+            {
+                lowered_args.push(self.lower_expr(val_expr));
+                arg_names.push(Some(kw.to_string()));
+                continue;
+            }
+            if is_route_reg {
+                match &a.value {
+                    HirExpr::Closure {
+                        params,
+                        body,
+                        is_async,
+                        span,
+                    } => {
+                        lowered_args
+                            .push(self.lower_closure_expr(params, body, *is_async, *span, true));
+                        arg_names.push(a.name.clone());
+                        continue;
+                    }
+                    HirExpr::Ident { name, .. } => {
+                        self.mctx.route_handler_fns.insert(name.clone());
+                    }
+                    _ => {}
+                }
+            }
+            lowered_args.push(self.lower_expr(&a.value));
+            arg_names.push(a.name.clone());
+        }
+        let ret_ty = if matches!(self.mctx.lang, "javascript" | "typescript")
+            && matches!(&mir_callee, Callee::Direct(n) if n == "String")
+        {
+            MirType::Str
+        } else {
+            MirType::Unknown
+        };
+        let ret_tmp = self.alloc_temp(ret_ty, sp);
         self.emit(
             MirInstKind::Call {
                 dest: Some(ret_tmp),
@@ -711,6 +827,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             return op;
         }
 
+        if self.mctx.lang == "bash"
+            && let Some(op) = self.try_expand_bash_interp(trimmed, sp)
+        {
+            return op;
+        }
         if let Some(arg) = extract_sizeof_arg(trimmed) {
             return self.lower_sizeof_text(arg, sp);
         }
@@ -1168,21 +1289,34 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             HirExpr::Unary {
                 op: UnaryOp::Not, ..
             } => MirType::Bool,
-            HirExpr::Binary { op, left, .. } => match op {
+            HirExpr::Binary {
+                op, left, right, ..
+            } => match op {
                 BinOp::Eq
                 | BinOp::Ne
                 | BinOp::Lt
                 | BinOp::Le
                 | BinOp::Gt
                 | BinOp::Ge
-                | BinOp::And
-                | BinOp::Or
                 | BinOp::In
                 | BinOp::NotIn
                 | BinOp::Is
                 | BinOp::IsNot
                 | BinOp::RegexMatch
                 | BinOp::RegexNotMatch => MirType::Bool,
+                BinOp::And | BinOp::Or => {
+                    if matches!(
+                        self.mctx.lang,
+                        "javascript" | "typescript" | "python" | "ruby"
+                    ) {
+                        value_union_type(self.infer_expr_type(left), self.infer_expr_type(right))
+                    } else {
+                        MirType::Bool
+                    }
+                }
+                BinOp::NullCoalesce => {
+                    value_union_type(self.infer_expr_type(left), self.infer_expr_type(right))
+                }
                 BinOp::Concat => MirType::Str,
                 _ => self.infer_expr_type(left),
             },
@@ -1228,167 +1362,5 @@ fn extract_callee_name(callee: &HirExpr) -> String {
         }
         HirExpr::Raw { text, .. } => text.trim().to_string(),
         _ => String::new(),
-    }
-}
-
-fn collect_stmt_idents(stmts: &[HirStmt], out: &mut Vec<String>) {
-    for s in stmts {
-        match s {
-            HirStmt::VarDecl { init, .. } => {
-                if let Some(e) = init {
-                    collect_expr_idents(e, out);
-                }
-            }
-            HirStmt::Assign { target, value, .. } => {
-                collect_target_idents(target, out);
-                collect_expr_idents(value, out);
-            }
-            HirStmt::Expr { expr, .. } => collect_expr_idents(expr, out),
-            HirStmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                collect_expr_idents(cond, out);
-                collect_stmt_idents(then_body, out);
-                collect_stmt_idents(else_body, out);
-            }
-            HirStmt::Switch {
-                scrutinee,
-                arms,
-                default,
-                ..
-            } => {
-                collect_expr_idents(scrutinee, out);
-                for a in arms {
-                    for p in &a.patterns {
-                        collect_expr_idents(p, out);
-                    }
-                    collect_stmt_idents(&a.body, out);
-                }
-                collect_stmt_idents(default, out);
-            }
-            HirStmt::Loop {
-                init,
-                cond,
-                update,
-                iter_expr,
-                body,
-                ..
-            } => {
-                if let Some(i) = init {
-                    collect_stmt_idents(std::slice::from_ref(i), out);
-                }
-                if let Some(c) = cond {
-                    collect_expr_idents(c, out);
-                }
-                if let Some(u) = update {
-                    collect_stmt_idents(std::slice::from_ref(u), out);
-                }
-                if let Some(ie) = iter_expr {
-                    collect_expr_idents(ie, out);
-                }
-                collect_stmt_idents(body, out);
-            }
-            HirStmt::Try {
-                body,
-                catches,
-                finally,
-                ..
-            } => {
-                collect_stmt_idents(body, out);
-                for c in catches {
-                    collect_stmt_idents(&c.body, out);
-                }
-                collect_stmt_idents(finally, out);
-            }
-            HirStmt::Return { value, .. } | HirStmt::Throw { value, .. } => {
-                if let Some(v) = value {
-                    collect_expr_idents(v, out);
-                }
-            }
-            HirStmt::Block { stmts, .. } => collect_stmt_idents(stmts, out),
-            HirStmt::LocalFn(hf) => collect_stmt_idents(&hf.body, out),
-            HirStmt::Break { .. } | HirStmt::Continue { .. } => {}
-        }
-    }
-}
-
-fn collect_target_idents(target: &HirTarget, out: &mut Vec<String>) {
-    match target {
-        HirTarget::Ident(n) => out.push(n.clone()),
-        HirTarget::Field { base, .. } => collect_expr_idents(base, out),
-        HirTarget::Index { base, index } => {
-            collect_expr_idents(base, out);
-            collect_expr_idents(index, out);
-        }
-        HirTarget::Destructure(items) => {
-            for item in items {
-                collect_target_idents(item, out);
-            }
-        }
-        HirTarget::Wildcard => {}
-    }
-}
-
-fn collect_expr_idents(expr: &HirExpr, out: &mut Vec<String>) {
-    match expr {
-        HirExpr::Ident { name, .. } => out.push(name.clone()),
-        HirExpr::Field { base, .. } => collect_expr_idents(base, out),
-        HirExpr::Index { base, index, .. } => {
-            collect_expr_idents(base, out);
-            collect_expr_idents(index, out);
-        }
-        HirExpr::Unary { operand, .. }
-        | HirExpr::Cast { expr: operand, .. }
-        | HirExpr::AddressOf { expr: operand, .. }
-        | HirExpr::Deref { expr: operand, .. } => collect_expr_idents(operand, out),
-        HirExpr::Binary { left, right, .. } => {
-            collect_expr_idents(left, out);
-            collect_expr_idents(right, out);
-        }
-        HirExpr::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-            ..
-        } => {
-            collect_expr_idents(cond, out);
-            collect_expr_idents(then_expr, out);
-            collect_expr_idents(else_expr, out);
-        }
-        HirExpr::Call { callee, args, .. } => {
-            collect_expr_idents(callee, out);
-            for a in args {
-                collect_expr_idents(&a.value, out);
-            }
-        }
-        HirExpr::Template { parts, .. } => {
-            for p in parts {
-                if let HirTemplatePart::Expr(e) = p {
-                    collect_expr_idents(e, out);
-                }
-            }
-        }
-        HirExpr::List { elements, .. } => {
-            for e in elements {
-                collect_expr_idents(e, out);
-            }
-        }
-        HirExpr::Map { entries, .. } => {
-            for (k, v) in entries {
-                if let Some(ke) = k {
-                    collect_expr_idents(ke, out);
-                }
-                collect_expr_idents(v, out);
-            }
-        }
-        HirExpr::Closure { body, .. } => collect_stmt_idents(body, out),
-        HirExpr::AssignExpr { target, value, .. } => {
-            collect_target_idents(target, out);
-            collect_expr_idents(value, out);
-        }
-        HirExpr::Lit { .. } | HirExpr::Raw { .. } => {}
     }
 }

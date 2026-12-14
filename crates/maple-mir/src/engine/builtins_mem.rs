@@ -8,7 +8,8 @@ use maple_vm::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
 
 use crate::ir::{AllocKind, LocalId, MirType, Operand, Place};
 use crate::state::{
-    DeallocKind, FloatState, InitState, MemFault, MirVal, NumInterval, PtrVal, StrDomain,
+    DeallocKind, FloatState, InitState, MemFault, MirVal, NumInterval, PtrVal, RegionLife,
+    StrDomain, scale_or_div_linear,
 };
 
 use super::exec::{ExecState, FreeOrigin};
@@ -35,13 +36,58 @@ impl<'a> FnAnalyzer<'a> {
         let leaf = info.method_leaf.to_ascii_lowercase();
         let lang = self.module.language;
 
-        // 1. C/C++ heap/stack allocators (`malloc`, `calloc`, `realloc`, `alloca`).
+        // 0. ISO C `_Noreturn` process termination (`exit`, `_exit`, `_Exit`, `quick_exit`, `abort`)
+        //    and `<assert.h>` `assert(cond)` path refinement.
         if matches!(lang, "c" | "cpp")
             && matches!(
                 leaf.as_str(),
-                "malloc" | "calloc" | "realloc" | "alloca" | "_alloca"
+                "exit" | "_exit" | "quick_exit" | "abort" | "__assert_fail"
             )
         {
+            // Push an unsatisfiable contradiction so any dead post-exit fallthrough state
+            // is provably infeasible under `state.mir.is_fault_feasible(&[])`.
+            state.mir.push_path_atom(SmtAtom::BoolPred {
+                key: "__noreturn_exit__".to_string(),
+                val: true,
+            });
+            state.mir.push_path_atom(SmtAtom::BoolPred {
+                key: "__noreturn_exit__".to_string(),
+                val: false,
+            });
+            return true;
+        }
+        if matches!(lang, "c" | "cpp") && leaf == "assert" {
+            if let Some(cond_op) = args.first()
+                && let Some(refined) = state.mir.refine_edge(cond_op, true, self.module)
+            {
+                state.mir = refined;
+            }
+            return true;
+        }
+
+        // 1. C/C++ heap/stack allocators (`malloc`, `calloc`, `realloc`, `alloca`, `strdup`, `strndup`, `wcsdup`).
+        if matches!(lang, "c" | "cpp")
+            && matches!(
+                leaf.as_str(),
+                "malloc"
+                    | "calloc"
+                    | "realloc"
+                    | "alloca"
+                    | "_alloca"
+                    | "__builtin_alloca"
+                    | "_malloca"
+            )
+        {
+            if leaf == "realloc"
+                && let Some(old_ptr_val) = arg_vals.first()
+                && !old_ptr_val.definitely_null
+                && let Some(fault) = state.mir.free_region(old_ptr_val, DeallocKind::Free, span)
+            {
+                if let Some(ptr) = &old_ptr_val.ptr {
+                    self.faulted_regions.insert(ptr.region);
+                }
+                self.emit_mem_fault(fault, span, state);
+            }
             let (kind, bytes_iv, is_zeroed) = match leaf.as_str() {
                 "calloc" => {
                     let n = arg_vals.first().map(|v| &v.num);
@@ -61,7 +107,7 @@ impl<'a> FnAnalyzer<'a> {
                         .unwrap_or_else(|| NumInterval::top(u64_type(), false));
                     (AllocKind::Malloc, sz, false)
                 }
-                "alloca" | "_alloca" => {
+                "alloca" | "_alloca" | "__builtin_alloca" | "_malloca" => {
                     let sz = arg_vals
                         .first()
                         .map(|v| v.num.clone())
@@ -153,7 +199,96 @@ impl<'a> FnAnalyzer<'a> {
             return true;
         }
 
-        // 2. C/C++ deallocators (`free`, `delete`, `delete[]`).
+        // 1b. POSIX string duplicators (`strdup`, `strndup`, `wcsdup`) — heap `AllocKind::Malloc`.
+        if matches!(lang, "c" | "cpp") && matches!(leaf.as_str(), "strdup" | "strndup" | "wcsdup") {
+            let elem_bytes = if leaf == "wcsdup" { 4u32 } else { 1u32 };
+            let src_dom = if let Some(src_v) = arg_vals.first() {
+                self.check_ptr_underflow(src_v, &leaf, false, span, state);
+                state.mir.resolve_str_domain(src_v)
+            } else {
+                StrDomain::unknown_clean()
+            };
+            let src_len = arg_vals.first().and_then(|src_v| {
+                src_dom
+                    .exact_lit
+                    .as_ref()
+                    .map(|s| NumInterval::exact(s.len() as i128, u64_type()))
+                    .or_else(|| {
+                        src_v
+                            .ptr
+                            .as_ref()
+                            .and_then(|p| state.mir.regions.get(p.region.index()))
+                            .and_then(|r| r.str_len.clone())
+                    })
+            });
+            let eff_len = if leaf == "strndup"
+                && let (Some(sl), Some(nv)) = (&src_len, arg_vals.get(1))
+                && sl.is_known
+                && nv.num.is_known
+                && nv.num.lo >= 0
+            {
+                Some(NumInterval::range(
+                    sl.lo.min(nv.num.lo),
+                    sl.hi.min(nv.num.hi),
+                    u64_type(),
+                    sl.external || nv.num.external,
+                ))
+            } else {
+                src_len
+            };
+            let cap_elems = eff_len.as_ref().filter(|iv| iv.is_known).map(|iv| {
+                NumInterval::range(
+                    iv.lo.saturating_add(1),
+                    iv.hi.saturating_add(1),
+                    u64_type(),
+                    iv.external,
+                )
+            });
+            let cap_bytes = cap_elems.as_ref().map(|ce| {
+                NumInterval::range(
+                    ce.lo.saturating_mul(i128::from(elem_bytes)),
+                    ce.hi.saturating_mul(i128::from(elem_bytes)),
+                    u64_type(),
+                    ce.external,
+                )
+            });
+            if let Some(d) = dest {
+                let mut ret = if let Some(rid) = state.mir.alloc_region(
+                    AllocKind::Malloc,
+                    elem_bytes,
+                    cap_elems,
+                    cap_bytes,
+                    None,
+                    span,
+                ) {
+                    let reg = &mut state.mir.regions[rid.index()];
+                    reg.init = InitState::Init;
+                    reg.str_dom = src_dom.clone();
+                    reg.str_len = eff_len;
+                    let mut v = MirVal::from_ptr(
+                        PtrVal::new(rid),
+                        MirType::Ptr {
+                            elem_bits: u8::try_from(elem_bytes * 8).ok(),
+                        },
+                    );
+                    v.str_dom = src_dom;
+                    v
+                } else {
+                    let mut v = MirVal::unknown(MirType::Ptr {
+                        elem_bits: u8::try_from(elem_bytes * 8).ok(),
+                    });
+                    v.str_dom = src_dom;
+                    v
+                };
+                ret.num.sym = Some(format!("local_{}", d.0));
+                let _ = state
+                    .mir
+                    .write_place(&Place::Local(d), ret, span, self.module);
+            }
+            return true;
+        }
+
+        // 2. C/C++ deallocators (`free`, `delete`, `delete[]`) with exact `AllocKind` matching automaton.
         if matches!(lang, "c" | "cpp")
             && matches!(
                 leaf.as_str(),
@@ -166,6 +301,71 @@ impl<'a> FnAnalyzer<'a> {
                 _ => DeallocKind::Free,
             };
             if let Some(ptr_val) = arg_vals.first() {
+                if ptr_val.definitely_null {
+                    return true;
+                }
+                // Freeing a static string literal (`free("abc")`) is always invalid non-heap free (CWE-590).
+                if ptr_val.ptr.is_none() && ptr_val.str_dom.exact_lit.is_some() {
+                    self.emit_mem_fault(
+                        MemFault::InvalidFree {
+                            span,
+                            kind: AllocKind::Static,
+                        },
+                        span,
+                        state,
+                    );
+                    return true;
+                }
+                // C++ scalar `delete obj` on `new ClassName()` (`AllocKind::Object`) is valid;
+                // `free(obj)` and `delete[] obj` remain exact CWE-762 mismatches.
+                let is_valid_cpp_obj_delete = lang == "cpp"
+                    && dk == DeallocKind::DeleteScalar
+                    && ptr_val.ptr.as_ref().is_some_and(|p| {
+                        state
+                            .mir
+                            .regions
+                            .get(p.region.index())
+                            .is_some_and(|r| r.alloc_kind == AllocKind::Object)
+                    });
+                if is_valid_cpp_obj_delete
+                    && let Some(ptr) = &ptr_val.ptr
+                    && let Some(reg) = state.mir.regions.get_mut(ptr.region.index())
+                {
+                    if reg.life == RegionLife::Freed {
+                        let fs = reg.free_span;
+                        self.faulted_regions.insert(ptr.region);
+                        self.emit_mem_fault(
+                            MemFault::DoubleFree {
+                                span,
+                                free_span: fs,
+                            },
+                            span,
+                            state,
+                        );
+                    } else if ptr.is_nonzero_offset() {
+                        self.faulted_regions.insert(ptr.region);
+                        self.emit_mem_fault(
+                            MemFault::InvalidFree {
+                                span,
+                                kind: AllocKind::Object,
+                            },
+                            span,
+                            state,
+                        );
+                    } else {
+                        reg.life = RegionLife::Freed;
+                        reg.free_span = Some(span);
+                        state.region_free_origin.insert(
+                            ptr.region,
+                            FreeOrigin {
+                                file_id: self.module.file_id,
+                                callee_span: span,
+                                call_span: span,
+                            },
+                        );
+                    }
+                    return true;
+                }
                 if let Some(fault) = state.mir.free_region(ptr_val, dk, span) {
                     if let Some(ptr) = &ptr_val.ptr {
                         self.faulted_regions.insert(ptr.region);
@@ -185,8 +385,25 @@ impl<'a> FnAnalyzer<'a> {
             return true;
         }
 
-        // 3. `strlen` / `wcslen` / `mb_strlen` — exact ISO C99 `0 <= len < cap` + SMT atoms!
+        // 3. `strlen` / `wcslen` / `mb_strlen` — exact ISO C99 `0 <= len < cap` + SMT atoms + underread check!
         if matches!(leaf.as_str(), "strlen" | "wcslen" | "strnlen" | "mb_strlen") {
+            if let Some(arg0) = arg_vals.first() {
+                self.check_ptr_underflow(arg0, &leaf, false, span, state);
+                if let Some(ptr) = &arg0.ptr
+                    && let Some(reg) = state.mir.regions.get(ptr.region.index())
+                    && reg.life == RegionLife::Freed
+                {
+                    self.emit_mem_fault(
+                        MemFault::UseAfterFree {
+                            span,
+                            free_span: reg.free_span,
+                            desc: format!("`{leaf}` called on freed region #{}", reg.id.0),
+                        },
+                        span,
+                        state,
+                    );
+                }
+            }
             let sym_name = dest
                 .map(|d| format!("local_{}", d.0))
                 .unwrap_or_else(|| format!("__len_{}", span.0));
@@ -257,54 +474,111 @@ impl<'a> FnAnalyzer<'a> {
             return true;
         }
 
-        // 4. `recv` / `recvfrom` / `read` / `fread` — exact bounded return + SMT `ret <= count_arg` + tainted buffer!
+        // 4. `recv` / `recvfrom` / `read` / `fread` — byte-capacity sound bounds + SMT `ret <= count_arg` + tainted buffer!
         if matches!(lang, "c" | "cpp")
             && matches!(leaf.as_str(), "recv" | "recvfrom" | "read" | "fread")
         {
-            let (buf_idx, count_idx) = if leaf == "fread" { (0, 2) } else { (1, 2) };
+            let is_fread = leaf == "fread";
+            let (buf_idx, count_idx) = if is_fread { (0, 2) } else { (1, 2) };
             let count_val = arg_vals.get(count_idx);
             let count_expr = args
                 .get(count_idx)
                 .and_then(|op| state.operand_linear_expr(op, self.module));
 
-            // Mark destination buffer as tainted + initialized and check write capacity.
+            // Total byte count written: `size * nmemb` for `fread`, `len` bytes for `recv`/`recvfrom`/`read`.
+            let (write_bytes_iv, write_bytes_expr) = if is_fread {
+                let sz_v = arg_vals.get(1);
+                let bytes_iv = match (sz_v, count_val) {
+                    (Some(s), Some(c)) => {
+                        Some(NumInterval::eval_binop(BinOp::Mul, &s.num, &c.num, u64_type()).0)
+                    }
+                    _ => None,
+                };
+                let bytes_expr = match (
+                    sz_v.and_then(|s| s.num.exact_val()),
+                    &count_expr,
+                    count_val.and_then(|c| c.num.exact_val()),
+                    args.get(1)
+                        .and_then(|op| state.operand_linear_expr(op, self.module)),
+                ) {
+                    (Some(sz_c), Some(ce), _, _) => scale_or_div_linear(ce, BinOp::Mul, sz_c),
+                    (_, _, Some(cnt_c), Some(se)) => scale_or_div_linear(&se, BinOp::Mul, cnt_c),
+                    _ => None,
+                };
+                (bytes_iv, bytes_expr)
+            } else {
+                (count_val.map(|c| c.num.clone()), count_expr.clone())
+            };
+
+            // Mark destination buffer as tainted + initialized and check byte capacity + underwrite.
             if let Some(buf_v) = arg_vals.get(buf_idx) {
+                self.check_ptr_underflow(buf_v, &leaf, true, span, state);
                 let mut tainted_buf =
                     MirVal::tainted_str(BIT_IPC_NET, ALL_INJECTION_HAZ, None, Some(span));
                 tainted_buf.num.external = true;
                 if let Some(ptr) = &buf_v.ptr
                     && ptr.region.index() < state.mir.regions.len()
                 {
-                    // Check if count definitely exceeds remaining buffer capacity.
-                    if let Some(cv) = count_val
-                        && let Some(cap) =
-                            state.mir.regions[ptr.region.index()].effective_cap_elems()
-                        && let Some(exact_cap) = cap.exact_val()
-                        && let Some(ref cexpr) = count_expr
+                    // Check if byte count exceeds remaining byte capacity (`cap_elems * elem_bytes`).
+                    let (elem_bytes, cap_bytes_opt) = {
+                        let reg = &state.mir.regions[ptr.region.index()];
+                        (reg.elem_bytes.max(1), reg.effective_cap_bytes())
+                    };
+                    if let Some(ref wb_iv) = write_bytes_iv
+                        && let Some(cap_b) = cap_bytes_opt
+                        && let Some(exact_cap_b) = cap_b.exact_val()
                     {
-                        let base_off = ptr
+                        let base_elem_expr = ptr
                             .offset_elems
                             .exact_val()
                             .map(LinearExpr::from_const)
+                            .or_else(|| {
+                                ptr.offset_elems
+                                    .sym
+                                    .as_ref()
+                                    .map(|s| LinearExpr::from_var(SmtVar(s.clone())))
+                            })
                             .unwrap_or_else(LinearExpr::zero);
-                        if let Some(end_expr) = base_off.add(cexpr) {
+                        let base_byte_expr = scale_or_div_linear(
+                            &base_elem_expr,
+                            BinOp::Mul,
+                            i128::from(elem_bytes),
+                        )
+                        .unwrap_or(base_elem_expr);
+                        let exceeds = if let Some(ref wexpr) = write_bytes_expr
+                            && let Some(end_expr) = base_byte_expr.add(wexpr)
+                        {
                             let over_atom = SmtAtom::LinearCmp {
                                 lhs: end_expr,
                                 op: CmpOp::Gt,
-                                rhs: exact_cap,
+                                rhs: exact_cap_b,
                             };
-                            if state.mir.is_fault_feasible(&[over_atom]) && cv.num.lo > exact_cap {
-                                self.emit_mem_fault(
-                                    MemFault::BufferOverflow {
-                                        span,
-                                        desc: format!(
-                                            "`{leaf}` count exceeds buffer capacity {exact_cap}"
-                                        ),
-                                    },
+                            let rem_b = state.mir.regions[ptr.region.index()]
+                                .remaining_cap_bytes(ptr)
+                                .map(|r| r.hi)
+                                .unwrap_or(exact_cap_b);
+                            state.mir.is_fault_feasible(&[over_atom])
+                                && wb_iv.is_known
+                                && wb_iv.lo > rem_b
+                        } else {
+                            let rem_b = state.mir.regions[ptr.region.index()]
+                                .remaining_cap_bytes(ptr)
+                                .map(|r| r.hi)
+                                .unwrap_or(exact_cap_b);
+                            wb_iv.is_known && wb_iv.lo > rem_b && state.mir.is_fault_feasible(&[])
+                        };
+                        if exceeds {
+                            self.emit_mem_fault(
+                                MemFault::BufferOverflow {
                                     span,
-                                    state,
-                                );
-                            }
+                                    desc: format!(
+                                        "`{leaf}` byte count [{}, {}] exceeds {exact_cap_b}-byte buffer capacity",
+                                        wb_iv.lo, wb_iv.hi
+                                    ),
+                                },
+                                span,
+                                state,
+                            );
                         }
                     }
                     let is_append = ptr.offset_elems.exact_val() != Some(0);
@@ -313,30 +587,46 @@ impl<'a> FnAnalyzer<'a> {
                         .taint_region_str(ptr.region, tainted_buf.str_dom.clone(), is_append);
                     let reg = &mut state.mir.regions[ptr.region.index()];
                     reg.init = InitState::Init;
-                    reg.write_elem(&NumInterval::unknown(), tainted_buf.clone());
+                    reg.any_elem = Some(Box::new(match &reg.any_elem {
+                        Some(prev) => prev.join(&tainted_buf),
+                        None => tainted_buf.clone(),
+                    }));
                 }
                 if let Some(buf_op) = args.get(buf_idx)
                     && let Operand::Copy(buf_place) = buf_op
                 {
                     let (mut cur, _) = self.read_place_exec(buf_place, state, span);
-                    cur.str_dom = tainted_buf.str_dom;
+                    cur.str_dom = buf_v
+                        .ptr
+                        .as_ref()
+                        .and_then(|p| state.mir.regions.get(p.region.index()))
+                        .map(|r| r.str_dom.clone())
+                        .unwrap_or(tainted_buf.str_dom);
+                    cur.init = InitState::Init;
                     let _ = state.mir.write_place(buf_place, cur, span, self.module);
                 }
             }
 
-            // Return value: `[-1, count_hi]` with SMT atom `ret <= count_expr`!
+            // Return value: `[0, nmemb_hi]` for `fread`, `[-1, count_hi]` for `recv`/`read`, with SMT `ret <= count_expr`.
             if let Some(d) = dest {
                 let sym_name = format!("local_{}", d.0);
                 let hi = count_val
                     .filter(|c| c.num.is_known && c.num.hi >= 0)
                     .map(|c| c.num.hi)
                     .unwrap_or(i64::MAX as i128);
-                let mut ret = MirVal::unknown(MirType::Int {
-                    bits: 32,
-                    signed: true,
-                });
-                ret.num =
-                    NumInterval::range(-1, hi, ret.ty.clone(), true).with_sym(sym_name.clone());
+                let (lo_bound, ret_ty) = if is_fread {
+                    (0i128, u64_type())
+                } else {
+                    (
+                        -1i128,
+                        MirType::Int {
+                            bits: 32,
+                            signed: true,
+                        },
+                    )
+                };
+                let mut ret = MirVal::unknown(ret_ty.clone());
+                ret.num = NumInterval::range(lo_bound, hi, ret_ty, true).with_sym(sym_name.clone());
                 ret.str_dom = StrDomain::numeric_clean();
 
                 state
@@ -345,7 +635,7 @@ impl<'a> FnAnalyzer<'a> {
                 state.mir.push_path_atom(SmtAtom::LinearCmp {
                     lhs: LinearExpr::from_var(SmtVar(sym_name.clone())),
                     op: CmpOp::Ge,
-                    rhs: -1,
+                    rhs: lo_bound,
                 });
                 if let Some(cexpr) = count_expr
                     && let Some(diff) = LinearExpr::from_var(SmtVar(sym_name)).sub(&cexpr)
@@ -363,11 +653,19 @@ impl<'a> FnAnalyzer<'a> {
             return true;
         }
 
-        // 5. `gets` (always unbounded BOF) and `fgets`/`fgetws`/`scanf`/`fscanf`/`sscanf`.
+        // 5. `gets` (always unbounded BOF) and `fgets`/`fgetws`/`scanf`/`fscanf`/`sscanf`/`wscanf`/`fwscanf`/`swscanf`.
         if matches!(lang, "c" | "cpp")
             && matches!(
                 leaf.as_str(),
-                "gets" | "fgets" | "fgetws" | "scanf" | "fscanf" | "sscanf"
+                "gets"
+                    | "fgets"
+                    | "fgetws"
+                    | "scanf"
+                    | "fscanf"
+                    | "sscanf"
+                    | "wscanf"
+                    | "fwscanf"
+                    | "swscanf"
             )
         {
             if leaf == "gets" && state.mir.is_fault_feasible(&[]) {
@@ -384,6 +682,31 @@ impl<'a> FnAnalyzer<'a> {
             let tainted = MirVal::tainted_str(BIT_FILE_INPUT, ALL_INJECTION_HAZ, None, Some(span));
             match leaf.as_str() {
                 "gets" | "fgets" | "fgetws" => {
+                    if let Some(dst_v) = arg_vals.first() {
+                        self.check_ptr_underflow(dst_v, &leaf, true, span, state);
+                        if matches!(leaf.as_str(), "fgets" | "fgetws")
+                            && let (Some(ptr), Some(cnt_v)) = (&dst_v.ptr, arg_vals.get(1))
+                            && let Some(reg) = state.mir.regions.get(ptr.region.index())
+                            && let Some(rem_e) = reg.remaining_cap_elems(ptr)
+                            && rem_e.is_known
+                            && ((cnt_v.num.is_known
+                                && (cnt_v.num.lo < 0 || cnt_v.num.hi > rem_e.hi))
+                                || (!cnt_v.num.is_known && cnt_v.num.external))
+                            && state.mir.is_fault_feasible(&[])
+                        {
+                            self.emit_mem_fault(
+                                MemFault::BufferOverflow {
+                                    span,
+                                    desc: format!(
+                                        "`{leaf}` count [{}, {}] exceeds remaining buffer capacity {}",
+                                        cnt_v.num.lo, cnt_v.num.hi, rem_e.hi
+                                    ),
+                                },
+                                span,
+                                state,
+                            );
+                        }
+                    }
                     if let Some(arg0) = args.first() {
                         self.taint_buffer_arg(arg0, arg_vals.first(), &tainted, false, state, span);
                     }
@@ -395,13 +718,17 @@ impl<'a> FnAnalyzer<'a> {
                             .write_place(&Place::Local(d), ret, span, self.module);
                     }
                 }
-                "scanf" | "fscanf" | "sscanf" => {
-                    let fmt_idx = if leaf == "scanf" { 0 } else { 1 };
+                "scanf" | "fscanf" | "sscanf" | "wscanf" | "fwscanf" | "swscanf" => {
+                    let fmt_idx = if matches!(leaf.as_str(), "scanf" | "wscanf") {
+                        0
+                    } else {
+                        1
+                    };
                     let fmt_str = arg_vals
                         .get(fmt_idx)
                         .and_then(|v| state.mir.resolve_str_domain(v).exact_lit)
                         .unwrap_or_default();
-                    let src_external = if leaf == "sscanf" {
+                    let src_external = if matches!(leaf.as_str(), "sscanf" | "swscanf") {
                         arg_vals
                             .first()
                             .is_some_and(|v| state.mir.resolve_str_domain(v).source_bits != 0)
@@ -447,13 +774,16 @@ impl<'a> FnAnalyzer<'a> {
             return true;
         }
 
-        // 6. ISO C/C++ buffer copy/format functions (`memcpy`, `memmove`, `strcpy`, `strncpy`, `strcat`,
-        //    `strncat`, `wcscpy`, `wcsncpy`, `wcscat`, `wcsncat`, `sprintf`, `snprintf`, `swprintf`, `snwprintf`, `memset`, `wmemset`).
+        // 6. ISO C/C++ buffer copy/format functions (`memcpy`, `memmove`, `wmemcpy`, `wmemmove`,
+        //    `strcpy`, `strncpy`, `strcat`, `strncat`, `wcscpy`, `wcsncpy`, `wcscat`, `wcsncat`,
+        //    `sprintf`, `snprintf`, `swprintf`, `snwprintf`, `memset`, `wmemset`).
         if matches!(lang, "c" | "cpp")
             && matches!(
                 leaf.as_str(),
                 "memcpy"
                     | "memmove"
+                    | "wmemcpy"
+                    | "wmemmove"
                     | "strcpy"
                     | "strncpy"
                     | "strcat"
@@ -474,7 +804,7 @@ impl<'a> FnAnalyzer<'a> {
             return true;
         }
 
-        // 7. `printf` / `fprintf` / `vprintf` format-string check.
+        // 7. `printf` / `fprintf` / `vprintf` format-string & negative-offset pointer read check.
         if matches!(lang, "c" | "cpp")
             && matches!(
                 leaf.as_str(),
@@ -485,6 +815,9 @@ impl<'a> FnAnalyzer<'a> {
                 "fprintf" | "fwprintf" | "vfprintf" | "syslog" => 1,
                 _ => 0,
             };
+            for av in arg_vals.iter().skip(fmt_idx) {
+                self.check_ptr_underflow(av, &leaf, false, span, state);
+            }
             if let Some(fmt_v) = arg_vals.get(fmt_idx)
                 && state.mir.resolve_str_domain(fmt_v).source_bits != 0
             {
@@ -517,6 +850,60 @@ impl<'a> FnAnalyzer<'a> {
         false
     }
 
+    /// SMT-verified check for negative pointer-offset underwrite (`is_write == true`, CWE-124)
+    /// or underread (`is_write == false`, CWE-127) on C/C++ buffer pointers.
+    pub(super) fn check_ptr_underflow(
+        &mut self,
+        ptr_val: &MirVal,
+        op_name: &str,
+        is_write: bool,
+        span: (u32, u32),
+        state: &ExecState,
+    ) {
+        let Some(ptr) = &ptr_val.ptr else {
+            return;
+        };
+        if !ptr.may_be_negative() {
+            return;
+        }
+        let extra = if ptr.is_definitely_negative() {
+            Vec::new()
+        } else {
+            ptr.offset_elems
+                .sym
+                .as_ref()
+                .map(|s| {
+                    vec![SmtAtom::LinearCmp {
+                        lhs: LinearExpr::from_var(SmtVar(s.clone())),
+                        op: CmpOp::Lt,
+                        rhs: 0,
+                    }]
+                })
+                .unwrap_or_default()
+        };
+        if !state.mir.is_fault_feasible(&extra) {
+            self.refuted_count += 1;
+            return;
+        }
+        let desc = if is_write {
+            format!(
+                "`{op_name}` writes to pointer at negative offset [{}, {}] before buffer start",
+                ptr.offset_elems.lo, ptr.offset_elems.hi
+            )
+        } else {
+            format!(
+                "`{op_name}` reads from pointer at negative offset [{}, {}] before buffer start",
+                ptr.offset_elems.lo, ptr.offset_elems.hi
+            )
+        };
+        let fault = if is_write {
+            MemFault::BufferOverflow { span, desc }
+        } else {
+            MemFault::OobRead { span, desc }
+        };
+        self.emit_mem_fault(fault, span, state);
+    }
+
     pub(super) fn exec_c_buffer_op(
         &mut self,
         leaf: &str,
@@ -530,10 +917,35 @@ impl<'a> FnAnalyzer<'a> {
             return;
         };
 
+        // Check destination negative-offset underwrite (CWE-124) unconditionally.
+        self.check_ptr_underflow(dst_v, leaf, true, span, state);
+
         // Check `sprintf(dst, fmt, ...)` / `snprintf(dst, n, fmt, ...)` / `swprintf` / `snwprintf` format string + capacity.
         if matches!(leaf, "sprintf" | "snprintf" | "swprintf" | "snwprintf") {
             let fmt_idx = if leaf == "sprintf" { 1 } else { 2 };
+            if fmt_idx == 2
+                && let (Some(dst_ptr), Some(cnt_v)) = (&dst_v.ptr, arg_vals.get(1))
+                && let Some(reg) = state.mir.regions.get(dst_ptr.region.index())
+                && let Some(rem_e) = reg.remaining_cap_elems(dst_ptr)
+                && rem_e.is_known
+                && ((cnt_v.num.is_known && (cnt_v.num.lo < 0 || cnt_v.num.hi > rem_e.hi))
+                    || (!cnt_v.num.is_known && cnt_v.num.external))
+                && state.mir.is_fault_feasible(&[])
+            {
+                self.emit_mem_fault(
+                    MemFault::BufferOverflow {
+                        span,
+                        desc: format!(
+                            "`{leaf}` count [{}, {}] exceeds remaining buffer capacity {}",
+                            cnt_v.num.lo, cnt_v.num.hi, rem_e.hi
+                        ),
+                    },
+                    span,
+                    state,
+                );
+            }
             if let Some(fmt_v) = arg_vals.get(fmt_idx) {
+                self.check_ptr_underflow(fmt_v, leaf, false, span, state);
                 let fmt_dom = state.mir.resolve_str_domain(fmt_v);
                 if fmt_dom.source_bits != 0 {
                     self.verify_and_emit_injection_sink(
@@ -550,6 +962,9 @@ impl<'a> FnAnalyzer<'a> {
                     );
                 }
                 let fmt_args = arg_vals.get(fmt_idx + 1..).unwrap_or(&[]);
+                for av in fmt_args {
+                    self.check_ptr_underflow(av, leaf, false, span, state);
+                }
                 let formatted = format_str_domain(&fmt_dom, fmt_args, &state.mir);
                 let mut res = MirVal::unknown(MirType::Str);
                 res.str_dom = formatted;
@@ -576,11 +991,14 @@ impl<'a> FnAnalyzer<'a> {
             if let (Some(ptr), Some(cnt_v)) = (&dst_v.ptr, arg_vals.get(2))
                 && ptr.region.index() < state.mir.regions.len()
             {
-                let reg = &state.mir.regions[ptr.region.index()];
-                let cap_check = if is_wide {
-                    reg.effective_cap_elems()
-                } else {
-                    reg.cap_bytes.clone().or_else(|| reg.effective_cap_elems())
+                let (cap_check, elem_bytes) = {
+                    let reg = &state.mir.regions[ptr.region.index()];
+                    let cap = if is_wide {
+                        reg.remaining_cap_elems(ptr)
+                    } else {
+                        reg.remaining_cap_bytes(ptr)
+                    };
+                    (cap, reg.elem_bytes.max(1))
                 };
                 if let Some(cap) = cap_check
                     && cap.is_known
@@ -592,52 +1010,83 @@ impl<'a> FnAnalyzer<'a> {
                         MemFault::BufferOverflow {
                             span,
                             desc: format!(
-                                "`{leaf}` count [{}, {}] exceeds destination capacity {}",
-                                cnt_v.num.lo, cnt_v.num.hi, cap.hi
+                                "`{leaf}` count [{}, {}] exceeds destination {} capacity {}",
+                                cnt_v.num.lo,
+                                cnt_v.num.hi,
+                                if is_wide { "element" } else { "byte" },
+                                cap.hi
                             ),
                         },
                         span,
                         state,
                     );
                 }
-                state.mir.regions[ptr.region.index()].init = InitState::Init;
+                let reg = &mut state.mir.regions[ptr.region.index()];
+                reg.init = InitState::Init;
                 if cnt_v.num.is_known && cnt_v.num.lo >= 0 {
                     let fill_is_zero = arg_vals
                         .get(1)
                         .and_then(|v| v.num.exact_val())
                         .is_some_and(|ch| ch == 0);
-                    state.mir.regions[ptr.region.index()].str_len = Some(if fill_is_zero {
-                        NumInterval::exact(0, u64_type())
+                    if fill_is_zero {
+                        reg.str_len = Some(NumInterval::exact(0, u64_type()));
+                        reg.str_dom = StrDomain::constant("");
                     } else {
-                        cnt_v.num.clone()
-                    });
+                        let elem_cnt = if is_wide || elem_bytes <= 1 {
+                            cnt_v.num.clone()
+                        } else {
+                            let eb = i128::from(elem_bytes);
+                            NumInterval::range(
+                                cnt_v.num.lo / eb,
+                                cnt_v.num.hi / eb,
+                                u64_type(),
+                                cnt_v.num.external,
+                            )
+                        };
+                        reg.str_len = Some(elem_cnt);
+                    }
                 }
             }
+            if let Some(Operand::Copy(place)) = args.first() {
+                let (mut cur, _) = self.read_place_exec(place, state, span);
+                cur.init = InitState::Init;
+                let _ = state.mir.write_place(place, cur, span, self.module);
+            }
             if let Some(d) = dest {
+                let mut ret = dst_v.clone();
+                ret.init = InitState::Init;
                 let _ = state
                     .mir
-                    .write_place(&Place::Local(d), dst_v.clone(), span, self.module);
+                    .write_place(&Place::Local(d), ret, span, self.module);
             }
             return;
         }
 
-        // `memcpy`, `memmove`, `strcpy`, `strncpy`, `strcat`, `strncat`, `wcscpy`, `wcsncpy`, `wcscat`, `wcsncat`.
+        // `memcpy`, `memmove`, `wmemcpy`, `wmemmove`, `strcpy`, `strncpy`, `strcat`, `strncat`, `wcscpy`, `wcsncpy`, `wcscat`, `wcsncat`.
         let Some(src_v) = arg_vals.get(1) else {
             return;
         };
+        // Check source negative-offset underread (CWE-127) unconditionally.
+        self.check_ptr_underflow(src_v, leaf, false, span, state);
+
         let is_byte_counted = matches!(leaf, "memcpy" | "memmove");
-        let is_elem_counted = matches!(leaf, "strncpy" | "strncat" | "wcsncpy" | "wcsncat");
+        let is_wide_mem_counted = matches!(leaf, "wmemcpy" | "wmemmove");
+        let is_elem_counted = matches!(
+            leaf,
+            "strncpy" | "strncat" | "wcsncpy" | "wcsncat" | "wmemcpy" | "wmemmove"
+        );
         let is_concat = matches!(leaf, "strcat" | "strncat" | "wcscat" | "wcsncat");
 
         if let Some(dst_ptr) = &dst_v.ptr
             && dst_ptr.region.index() < state.mir.regions.len()
         {
             let dst_reg = &state.mir.regions[dst_ptr.region.index()];
-            let dst_cap_bytes = dst_reg.cap_bytes.clone();
-            let dst_cap_elems = dst_reg.effective_cap_elems();
+            let dst_rem_bytes = dst_reg.remaining_cap_bytes(dst_ptr);
+            let dst_rem_elems = dst_reg.remaining_cap_elems(dst_ptr);
+            let dst_cur_len = dst_reg.str_len.as_ref().and_then(|iv| iv.exact_val());
 
             if is_byte_counted && let Some(cnt_v) = arg_vals.get(2) {
-                if let Some(cap_b) = &dst_cap_bytes
+                if let Some(cap_b) = &dst_rem_bytes
                     && cap_b.is_known
                     && ((cnt_v.num.is_known && (cnt_v.num.lo < 0 || cnt_v.num.hi > cap_b.hi))
                         || (!cnt_v.num.is_known && cnt_v.num.external))
@@ -647,7 +1096,7 @@ impl<'a> FnAnalyzer<'a> {
                         MemFault::BufferOverflow {
                             span,
                             desc: format!(
-                                "`{leaf}` copies [{}, {}] bytes into {}-byte buffer",
+                                "`{leaf}` copies [{}, {}] bytes into {}-byte remaining buffer",
                                 cnt_v.num.lo, cnt_v.num.hi, cap_b.hi
                             ),
                         },
@@ -655,10 +1104,10 @@ impl<'a> FnAnalyzer<'a> {
                         state,
                     );
                 }
-                // Also check source OOB read!
+                // Check source OOB read against remaining byte capacity.
                 if let Some(src_ptr) = &src_v.ptr
                     && let Some(src_reg) = state.mir.regions.get(src_ptr.region.index())
-                    && let Some(src_b) = &src_reg.cap_bytes
+                    && let Some(src_b) = src_reg.remaining_cap_bytes(src_ptr)
                     && src_b.is_known
                     && cnt_v.num.is_known
                     && cnt_v.num.hi > src_b.hi
@@ -668,7 +1117,7 @@ impl<'a> FnAnalyzer<'a> {
                         MemFault::OobRead {
                             span,
                             desc: format!(
-                                "`{leaf}` reads {} bytes from {}-byte source buffer",
+                                "`{leaf}` reads {} bytes from {}-byte remaining source buffer",
                                 cnt_v.num.hi, src_b.hi
                             ),
                         },
@@ -676,27 +1125,48 @@ impl<'a> FnAnalyzer<'a> {
                         state,
                     );
                 }
-            } else if is_elem_counted
-                && let Some(cnt_v) = arg_vals.get(2)
-                && let Some(cap_e) = &dst_cap_elems
-                && cap_e.is_known
-                && ((cnt_v.num.is_known && (cnt_v.num.lo < 0 || cnt_v.num.hi > cap_e.hi))
-                    || (!cnt_v.num.is_known && cnt_v.num.external))
-                && state.mir.is_fault_feasible(&[])
-            {
-                self.emit_mem_fault(
-                    MemFault::BufferOverflow {
+            } else if is_elem_counted && let Some(cnt_v) = arg_vals.get(2) {
+                if let Some(cap_e) = &dst_rem_elems
+                    && cap_e.is_known
+                    && ((cnt_v.num.is_known && (cnt_v.num.lo < 0 || cnt_v.num.hi > cap_e.hi))
+                        || (!cnt_v.num.is_known && cnt_v.num.external))
+                    && state.mir.is_fault_feasible(&[])
+                {
+                    self.emit_mem_fault(
+                        MemFault::BufferOverflow {
+                            span,
+                            desc: format!(
+                                "`{leaf}` count [{}, {}] exceeds remaining buffer capacity {}",
+                                cnt_v.num.lo, cnt_v.num.hi, cap_e.hi
+                            ),
+                        },
                         span,
-                        desc: format!(
-                            "`{leaf}` count [{}, {}] exceeds buffer capacity {}",
-                            cnt_v.num.lo, cnt_v.num.hi, cap_e.hi
-                        ),
-                    },
-                    span,
-                    state,
-                );
+                        state,
+                    );
+                }
+                if is_wide_mem_counted
+                    && let Some(src_ptr) = &src_v.ptr
+                    && let Some(src_reg) = state.mir.regions.get(src_ptr.region.index())
+                    && let Some(src_e) = src_reg.remaining_cap_elems(src_ptr)
+                    && src_e.is_known
+                    && cnt_v.num.is_known
+                    && cnt_v.num.hi > src_e.hi
+                    && state.mir.is_fault_feasible(&[])
+                {
+                    self.emit_mem_fault(
+                        MemFault::OobRead {
+                            span,
+                            desc: format!(
+                                "`{leaf}` reads {} elements from {}-element remaining source buffer",
+                                cnt_v.num.hi, src_e.hi
+                            ),
+                        },
+                        span,
+                        state,
+                    );
+                }
             } else if !is_byte_counted && !is_elem_counted {
-                // Unbounded `strcpy`/`strcat`/`wcscpy`/`wcscat`: check exact source len or taint!
+                // Unbounded `strcpy`/`strcat`/`wcscpy`/`wcscat`: check exact source len (+ dst len for concat) or taint!
                 let resolved_src = state.mir.resolve_str_domain(src_v);
                 let src_len = resolved_src
                     .exact_lit
@@ -710,11 +1180,16 @@ impl<'a> FnAnalyzer<'a> {
                             .and_then(|r| r.str_len.as_ref())
                             .map(|iv| iv.hi)
                     });
-                if let Some(cap_e) = &dst_cap_elems
+                if let Some(cap_e) = &dst_rem_elems
                     && cap_e.is_known
                 {
+                    let base_len = if is_concat {
+                        dst_cur_len.unwrap_or(0)
+                    } else {
+                        0
+                    };
                     let overflows = match src_len {
-                        Some(slen) => slen + 1 > cap_e.hi,
+                        Some(slen) => base_len.saturating_add(slen).saturating_add(1) > cap_e.hi,
                         None => resolved_src.source_bits != 0,
                     };
                     if overflows && state.mir.is_fault_feasible(&[]) {
@@ -722,7 +1197,7 @@ impl<'a> FnAnalyzer<'a> {
                             MemFault::BufferOverflow {
                                 span,
                                 desc: format!(
-                                    "`{leaf}` may overflow buffer of capacity {}",
+                                    "`{leaf}` may overflow remaining buffer capacity {}",
                                     cap_e.hi
                                 ),
                             },
@@ -734,16 +1209,38 @@ impl<'a> FnAnalyzer<'a> {
             }
         }
 
-        // Propagate string domain & taint into destination buffer (and its backing MemoryRegion!).
+        // Propagate symbolic string domain, taint, and exact length onto destination buffer & region!
         let resolved_dst = state.mir.resolve_str_domain(dst_v);
         let resolved_src = state.mir.resolve_str_domain(src_v);
+        let src_len_iv = resolved_src
+            .exact_lit
+            .as_ref()
+            .map(|s| NumInterval::exact(s.len() as i128, u64_type()))
+            .or_else(|| {
+                src_v
+                    .ptr
+                    .as_ref()
+                    .and_then(|p| state.mir.regions.get(p.region.index()))
+                    .and_then(|r| r.str_len.clone())
+            });
+        let dst_prev_len = dst_v
+            .ptr
+            .as_ref()
+            .and_then(|p| state.mir.regions.get(p.region.index()))
+            .and_then(|r| r.str_len.clone());
+
         let new_str_dom = if is_concat {
-            StrDomain::concat(&[resolved_dst, resolved_src.clone()])
+            if is_unpopulated_clean(&resolved_dst) {
+                resolved_src.clone()
+            } else {
+                StrDomain::concat(&[resolved_dst, resolved_src.clone()])
+            }
         } else {
             resolved_src.clone()
         };
         let mut updated = dst_v.clone();
         updated.str_dom = new_str_dom;
+        updated.init = InitState::Init;
         let mut region_write_val = updated.clone();
         if is_concat {
             // `taint_buffer_arg(..., is_append = true)` appends `src_dom` onto the region's existing `str_dom`.
@@ -758,6 +1255,36 @@ impl<'a> FnAnalyzer<'a> {
                 state,
                 span,
             );
+        }
+        // Propagate known symbolic `str_len` onto destination region for chained string ops.
+        if let Some(dst_ptr) = &dst_v.ptr
+            && let Some(reg) = state.mir.regions.get_mut(dst_ptr.region.index())
+        {
+            if is_concat {
+                if let (Some(dl), Some(sl)) = (&dst_prev_len, &src_len_iv)
+                    && dl.is_known
+                    && sl.is_known
+                {
+                    let (sum, _) = NumInterval::eval_binop(BinOp::Add, dl, sl, u64_type());
+                    reg.str_len = Some(sum);
+                }
+            } else if let Some(sl) = src_len_iv {
+                if is_elem_counted
+                    && let Some(cnt_v) = arg_vals.get(2)
+                    && sl.is_known
+                    && cnt_v.num.is_known
+                    && cnt_v.num.lo >= 0
+                {
+                    reg.str_len = Some(NumInterval::range(
+                        sl.lo.min(cnt_v.num.lo),
+                        sl.hi.min(cnt_v.num.hi),
+                        u64_type(),
+                        sl.external || cnt_v.num.external,
+                    ));
+                } else {
+                    reg.str_len = Some(sl);
+                }
+            }
         }
         if let Some(d) = dest {
             let _ = state
@@ -775,6 +1302,7 @@ impl<'a> FnAnalyzer<'a> {
         state: &mut ExecState,
         span: (u32, u32),
     ) {
+        let mut final_region_dom: Option<StrDomain> = None;
         if let Some(bv) = buf_val
             && let Some(ptr) = &bv.ptr
             && ptr.region.index() < state.mir.regions.len()
@@ -788,12 +1316,27 @@ impl<'a> FnAnalyzer<'a> {
             if !append && let Some(ref lit) = new_val.str_dom.exact_lit {
                 reg.set_const_string(lit);
             }
-            reg.write_elem(&NumInterval::unknown(), new_val.clone());
+            // Update `any_elem` directly without calling `write_elem` so `StrDomain::join`
+            // never destroys ordered template `pieces` built by `strcpy` + `strcat` / `sprintf`.
+            let full_dom = reg.str_dom.clone();
+            let mut elem_val = new_val.clone();
+            elem_val.str_dom = full_dom.clone();
+            reg.any_elem = Some(Box::new(match &reg.any_elem {
+                Some(prev) => prev.join(&elem_val),
+                None => elem_val,
+            }));
+            final_region_dom = Some(full_dom);
         }
         if let Operand::Copy(place) = buf_op {
             let (mut cur, _) = self.read_place_exec(place, state, span);
-            cur.str_dom = if is_append {
-                StrDomain::concat(&[cur.str_dom, new_val.str_dom.clone()])
+            cur.str_dom = if let Some(rdom) = final_region_dom {
+                rdom
+            } else if is_append {
+                if is_unpopulated_clean(&cur.str_dom) {
+                    new_val.str_dom.clone()
+                } else {
+                    StrDomain::concat(&[cur.str_dom, new_val.str_dom.clone()])
+                }
             } else {
                 new_val.str_dom.clone()
             };
@@ -801,6 +1344,14 @@ impl<'a> FnAnalyzer<'a> {
             let _ = state.mir.write_place(place, cur, span, self.module);
         }
     }
+}
+
+#[inline]
+fn is_unpopulated_clean(dom: &StrDomain) -> bool {
+    dom.source_bits == 0
+        && dom.exact_lit.is_none()
+        && dom.allowlist.is_none()
+        && dom.pieces.is_empty()
 }
 
 /// Parses the target numeric [`MirType`] from a C `scanf`/`fscanf`/`sscanf` format string.
