@@ -392,12 +392,30 @@ pub fn lookup_os_exec_sink(
         return Some(os_sink(2, HAZ_CMDI, None, false, false));
     }
     if token_list_contains(
-        "execl execlp execle execv execvp execve _execl _execlp _execv _execvp \
-         proc_open spawn spawnsync createprocess shellexecute processbuilder check_output",
+        "_spawnl _spawnlp _spawnle _spawnlpe _spawnv _spawnvp _spawnve _spawnvpe \
+         _wspawnl _wspawnlp _wspawnle _wspawnlpe _wspawnv _wspawnvp _wspawnve _wspawnvpe \
+         spawnl spawnlp spawnle spawnlpe spawnv spawnvp spawnve spawnvpe \
+         posix_spawn posix_spawnp \
+         createprocess createprocessa createprocessw \
+         shellexecute shellexecutea shellexecutew",
+        &leaf,
+    ) {
+        return Some(os_sink(2, HAZ_CMDI, None, false, false));
+    }
+    if token_list_contains(
+        "execl execlp execle execv execvp execve \
+         _execl _execlp _execle _execv _execvp _execve \
+         _wexecl _wexeclp _wexecle _wexecv _wexecvp _wexecve",
+        &leaf,
+    ) {
+        return Some(os_sink(2, HAZ_CMDI, None, true, false));
+    }
+    if token_list_contains(
+        "proc_open spawn spawnsync processbuilder check_output",
         &leaf,
     ) || callee_suffix_matches(
         "process.start command::new subprocess.run subprocess.popen subprocess.call \
-         subprocess.check_call subprocess.check_output exec.command exec.commandcontext",
+             subprocess.check_call subprocess.check_output exec.command exec.commandcontext",
         &full,
     ) {
         let mut s = os_sink(2, HAZ_CMDI, Some(0), true, false);
@@ -408,24 +426,25 @@ pub fn lookup_os_exec_sink(
         return Some(os_sink(2, HAZ_CMDI, None, true, false));
     }
 
-    // 2. Language dynamic code eval / include (CWE-94)
+    // 2. Language dynamic code eval / include / reflection & library load (CWE-94 / CWE-470)
     if leaf == "eval"
-        || leaf == "dlopen"
+        || token_list_contains("dlopen loadlibrary loadlibrarya loadlibraryw", &leaf)
+        || callee_suffix_matches("class.forname type.gettype assembly.loadfrom", &full)
         || (lang == "python" && leaf == "exec")
         || (matches!(lang, "javascript" | "typescript") && leaf == "function")
-        || (matches!(lang, "php" | "php_only")
-            && token_list_contains("include include_once require require_once", &leaf))
     {
         return Some(os_sink(10, HAZ_CODEI, Some(0), false, false));
     }
 
-    // 3. OS filesystem open / read / write (CWE-22)
+    // 3. OS filesystem open / read / write / PHP file inclusion (CWE-22 / CWE-98)
     if token_list_contains(
         "fopen wfopen _wfopen freopen openat readfile readfilesync writefile writefilesync \
          file_get_contents file_put_contents fileinputstream fileoutputstream filereader \
          filewriter ifstream ofstream fstream",
         &leaf,
     ) || (matches!(lang, "python" | "c" | "cpp" | "ruby") && leaf == "open")
+        || (matches!(lang, "php" | "php_only")
+            && token_list_contains("include include_once require require_once", &leaf))
         || callee_suffix_matches(
             "file.readalltext file.open os.open os.readfile os.writefile \
              std::fs::read std::fs::read_to_string fs::read fs::read_to_string \
@@ -651,5 +670,57 @@ mod tests {
         assert!(lookup_os_io_source("java", "req.isEmpty", "isEmpty", true).is_none());
         assert!(lookup_os_io_source("java", "req.getSession", "getSession", true).is_none());
         assert!(lookup_os_io_source("java", "map.get", "get", false).is_none());
+    }
+
+    #[test]
+    fn posix_crt_win32_process_spawn_and_dynamic_load_primitives() {
+        for sym in [
+            "_spawnl",
+            "_spawnlp",
+            "_spawnv",
+            "_spawnvp",
+            "_wspawnlp",
+            "_wspawnvp",
+            "spawnl",
+            "spawnvp",
+            "posix_spawn",
+            "posix_spawnp",
+            "CreateProcessA",
+            "CreateProcessW",
+            "ShellExecuteA",
+            "ShellExecuteW",
+        ] {
+            let s = lookup_os_exec_sink("c", sym, sym, false)
+                .unwrap_or_else(|| panic!("{sym} must resolve as OS process sink"));
+            assert_eq!(s.rule_id, 2);
+            assert_eq!(s.primary_arg, None);
+            assert!(!s.array_execve_safe);
+        }
+
+        for sym in [
+            "_execl", "_execle", "_execve", "_wexecl", "_wexecvp", "_wexecve",
+        ] {
+            let s = lookup_os_exec_sink("c", sym, sym, false)
+                .unwrap_or_else(|| panic!("{sym} must resolve as OS exec sink"));
+            assert_eq!(s.rule_id, 2);
+            assert_eq!(s.primary_arg, None);
+            assert!(s.array_execve_safe);
+        }
+
+        for (lang, full, leaf) in [
+            ("java", "Class.forName", "forName"),
+            ("java", "java.lang.Class.forName", "forName"),
+            ("csharp", "Type.GetType", "GetType"),
+            ("csharp", "Assembly.LoadFrom", "LoadFrom"),
+            ("c", "LoadLibrary", "LoadLibrary"),
+            ("c", "LoadLibraryA", "LoadLibraryA"),
+            ("cpp", "LoadLibraryW", "LoadLibraryW"),
+        ] {
+            let s = lookup_os_exec_sink(lang, full, leaf, false)
+                .unwrap_or_else(|| panic!("{full} must resolve as dynamic code-load sink"));
+            assert_eq!(s.rule_id, 10);
+            assert_eq!(s.hazard_mask, HAZ_CODEI);
+            assert_eq!(s.primary_arg, Some(0));
+        }
     }
 }

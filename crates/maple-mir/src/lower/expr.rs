@@ -447,6 +447,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     }
 
     pub(super) fn lower_ident_expr(&mut self, name: &str, sp: (u32, u32)) -> Operand {
+        if matches!(self.mctx.lang, "php" | "php_only")
+            && let Some(op) = self.try_lower_php_include_expr(name, sp)
+        {
+            return op;
+        }
         if self.mctx.lang == "ruby" && name.starts_with(':') && name.len() > 1 {
             return Operand::ConstStr(name[1..].to_string());
         }
@@ -820,6 +825,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         {
             let inner = &trimmed[1..trimmed.len() - 1];
             return self.lower_backtick_shell_exec(inner, sp);
+        }
+        if matches!(self.mctx.lang, "php" | "php_only")
+            && let Some(op) = self.try_lower_php_include_expr(trimmed, sp)
+        {
+            return op;
         }
 
         // Pre/post increment/decrement fallback when an upstream grammar emits `x++`/`++x`/`x--`/`--x` as Raw.

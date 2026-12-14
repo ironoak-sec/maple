@@ -89,6 +89,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
 
             HirStmt::Expr { expr, span } => {
+                if self.mctx.lang == "csharp"
+                    && self.try_lower_csharp_raw_resource_decl(expr, *span)
+                {
+                    return;
+                }
                 let raw_fallback = match expr {
                     HirExpr::Raw { text, .. } => Some(text.as_str()),
                     _ => None,
@@ -932,6 +937,13 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         span: Span,
     ) {
         let sp = span_tuple(span);
+        if self.mctx.lang == "csharp"
+            && catches.is_empty()
+            && finally.is_empty()
+            && self.try_lower_csharp_using_stmt(body, span)
+        {
+            return;
+        }
         if catches.is_empty() {
             self.push_scope();
             self.lower_stmts(body);

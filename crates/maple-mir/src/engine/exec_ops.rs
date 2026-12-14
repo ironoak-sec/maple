@@ -1045,6 +1045,9 @@ impl<'a> FnAnalyzer<'a> {
         }
 
         if let Place::Local(dest) = place {
+            if let Operand::Copy(Place::Local(src_id)) = value {
+                state.obligations.propagate_copy(*dest, *src_id);
+            }
             if let Some(src) = copy_src
                 && src != Place::Local(*dest)
             {

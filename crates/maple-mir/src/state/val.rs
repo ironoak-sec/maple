@@ -10,6 +10,11 @@ use super::memory::{InitState, PtrVal};
 use super::numeric::{FloatState, NumInterval, NumericFault, join_mir_type};
 use super::string::StrDomain;
 
+/// Typestate bit marking a pointer/string measured or populated as narrow (`char`, 1-byte) text.
+pub const TS_CHAR_NARROW: u64 = 1u64 << 54;
+/// Typestate bit marking a pointer/string measured or populated as wide (`wchar_t`, 4-byte) text.
+pub const TS_CHAR_WIDE: u64 = 1u64 << 55;
+
 /// Dual-boundary HTTP I/O channel provenance for zero-rule request/response algebra.
 ///
 /// - [`ChannelKind::InputHttp`]: inbound HTTP request handle (or derived sub-handle such as
@@ -470,10 +475,7 @@ impl MirVal {
         };
         let str_dom = self.str_dom.join(&other.str_dom);
         let ptr = match (&self.ptr, &other.ptr) {
-            (Some(a), Some(b)) => Some(PtrVal {
-                region: a.region,
-                offset_elems: a.offset_elems.join(&b.offset_elems),
-            }),
+            (Some(a), Some(b)) => Some(a.join(b)),
             (Some(a), None) => Some(a.clone()),
             (None, Some(b)) => Some(b.clone()),
             (None, None) => None,
@@ -566,5 +568,22 @@ mod tests {
             signed: true,
         });
         assert_eq!(casted.channel, ChannelKind::None);
+
+        let pa = MirVal::from_ptr(
+            PtrVal::new(super::super::memory::RegionId(3)),
+            MirType::Ptr {
+                elem_bits: Some(32),
+            },
+        );
+        let pb = MirVal::from_ptr(
+            PtrVal::new(super::super::memory::RegionId(1)),
+            MirType::Ptr {
+                elem_bits: Some(32),
+            },
+        );
+        let pj = pa.join(&pb);
+        let p = pj.ptr.as_ref().expect("joined ptr");
+        assert_eq!(p.region, super::super::memory::RegionId(1));
+        assert_eq!(p.alt_regions, vec![super::super::memory::RegionId(3)]);
     }
 }

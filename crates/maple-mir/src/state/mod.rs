@@ -449,7 +449,11 @@ impl MirState {
             RegionLife::Alive => {}
         }
 
-        if idx.is_known && idx.lo < 0 {
+        let is_widened_top_int = idx
+            .ty
+            .int_bounds()
+            .is_some_and(|(tmin, tmax)| idx.lo == tmin && idx.hi == tmax);
+        if idx.is_known && idx.lo < 0 && (!is_widened_top_int || idx.external) {
             return Some(if is_write {
                 MemFault::BufferOverflow {
                     span,

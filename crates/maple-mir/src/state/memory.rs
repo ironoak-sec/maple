@@ -15,6 +15,8 @@ use super::val::MirVal;
 pub const MAX_CONCRETE_ELEMS: usize = 64;
 /// Maximum live + freed memory regions tracked per [`super::MirState`].
 pub const MAX_REGIONS: usize = 256;
+/// Maximum alternate candidate regions retained on a joined [`PtrVal`].
+pub const MAX_ALT_REGIONS: usize = 4;
 
 /// Unique identifier for an allocated memory region in [`super::MirState::regions`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -473,12 +475,12 @@ impl MemoryRegion {
     /// Sound lattice join of two snapshots of the same memory region.
     pub fn join(&self, other: &Self) -> Self {
         let cap_elems = match (&self.cap_elems, &other.cap_elems) {
-            (Some(a), Some(b)) => Some(a.join(b)),
+            (Some(a), Some(b)) => Some(join_capacity_interval(a, b)),
             (Some(a), None) | (None, Some(a)) => Some(a.clone()),
             (None, None) => None,
         };
         let cap_bytes = match (&self.cap_bytes, &other.cap_bytes) {
-            (Some(a), Some(b)) => Some(a.join(b)),
+            (Some(a), Some(b)) => Some(join_capacity_interval(a, b)),
             (Some(a), None) | (None, Some(a)) => Some(a.clone()),
             (None, None) => None,
         };
@@ -536,11 +538,13 @@ impl MemoryRegion {
     }
 }
 
-/// Pointer value pointing to a [`MemoryRegion`] at an element offset interval.
+/// Pointer value pointing to a [`MemoryRegion`] at an element offset interval,
+/// optionally retaining alternate candidate regions from CFG pointer joins.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PtrVal {
     pub region: RegionId,
     pub offset_elems: NumInterval,
+    pub alt_regions: Vec<RegionId>,
 }
 
 impl PtrVal {
@@ -556,6 +560,7 @@ impl PtrVal {
                     signed: true,
                 },
             ),
+            alt_regions: Vec::new(),
         }
     }
 
@@ -565,7 +570,32 @@ impl PtrVal {
         Self {
             region,
             offset_elems,
+            alt_regions: Vec::new(),
         }
+    }
+
+    /// Sound commutative, associative, idempotent join of two pointers across CFG merges.
+    pub fn join(&self, other: &Self) -> Self {
+        let primary = self.region.min(other.region);
+        let mut alts: Vec<RegionId> = Vec::new();
+        for r in self.all_regions().chain(other.all_regions()) {
+            if r != primary && !alts.contains(&r) {
+                alts.push(r);
+            }
+        }
+        alts.sort_unstable();
+        alts.truncate(MAX_ALT_REGIONS);
+        Self {
+            region: primary,
+            offset_elems: self.offset_elems.join(&other.offset_elems),
+            alt_regions: alts,
+        }
+    }
+
+    /// Iterates over the primary region followed by any alternate joined regions.
+    #[inline]
+    pub fn all_regions(&self) -> impl Iterator<Item = RegionId> + '_ {
+        std::iter::once(self.region).chain(self.alt_regions.iter().copied())
     }
 
     /// Pointer addition `p + delta`.
@@ -579,6 +609,7 @@ impl PtrVal {
         Self {
             region: self.region,
             offset_elems,
+            alt_regions: self.alt_regions.clone(),
         }
     }
 
@@ -593,6 +624,7 @@ impl PtrVal {
         Self {
             region: self.region,
             offset_elems,
+            alt_regions: self.alt_regions.clone(),
         }
     }
 
@@ -614,6 +646,39 @@ impl PtrVal {
         self.offset_elems.exact_val().is_some_and(|off| off != 0)
             || (self.offset_elems.is_known
                 && (self.offset_elems.lo > 0 || self.offset_elems.hi < 0))
+    }
+}
+
+/// Conservative lower-envelope capacity join across CFG branches.
+///
+/// When two incoming paths allocate different capacities for the same region slot
+/// (e.g. `alloca(10)` vs `alloca(40)`), the guaranteed-safe capacity is the minimum
+/// across paths so out-of-bounds accesses on the undersized path remain detectable.
+fn join_capacity_interval(a: &NumInterval, b: &NumInterval) -> NumInterval {
+    match (a.is_known, b.is_known) {
+        (true, true) => {
+            let mut out = NumInterval::range(
+                a.lo.min(b.lo),
+                a.hi.min(b.hi),
+                a.ty.clone(),
+                a.external || b.external,
+            );
+            if a.sym == b.sym {
+                out.sym = a.sym.clone();
+            }
+            out
+        }
+        (true, false) => {
+            let mut out = a.clone();
+            out.external |= b.external;
+            out
+        }
+        (false, true) => {
+            let mut out = b.clone();
+            out.external |= a.external;
+            out
+        }
+        (false, false) => a.join(b),
     }
 }
 
@@ -726,5 +791,53 @@ mod memory_tests {
         assert!(!DeallocKind::DeleteArray.matches_alloc(AllocKind::NewScalar));
         assert!(!DeallocKind::DeleteArray.matches_alloc(AllocKind::Object));
         assert!(!DeallocKind::DeleteArray.matches_alloc(AllocKind::Stack));
+    }
+
+    #[test]
+    fn region_capacity_join_preserves_undersized_branch_and_ptr_alt_regions() {
+        let small = MemoryRegion::new(
+            RegionId(1),
+            AllocKind::Stack,
+            4,
+            Some(NumInterval::exact(2, u64_ty())),
+            Some(NumInterval::exact(10, u64_ty())),
+            (0, 10),
+        );
+        let big = MemoryRegion::new(
+            RegionId(1),
+            AllocKind::Stack,
+            4,
+            Some(NumInterval::exact(10, u64_ty())),
+            Some(NumInterval::exact(40, u64_ty())),
+            (10, 20),
+        );
+        let joined_ab = small.join(&big);
+        let joined_ba = big.join(&small);
+        assert_eq!(
+            joined_ab.effective_cap_elems().unwrap().exact_val(),
+            Some(2)
+        );
+        assert_eq!(
+            joined_ab.effective_cap_bytes().unwrap().exact_val(),
+            Some(10)
+        );
+        assert_eq!(
+            joined_ab.effective_cap_elems().unwrap().exact_val(),
+            joined_ba.effective_cap_elems().unwrap().exact_val()
+        );
+        assert!(joined_ab.elem_access_exceeds_bytes(&NumInterval::exact(2, i32_ty())));
+
+        let p0 = PtrVal::new(RegionId(2));
+        let p1 = PtrVal::new(RegionId(0)).add_offset(&NumInterval::exact(3, i32_ty()));
+        let pj = p0.join(&p1);
+        assert_eq!(pj, p1.join(&p0));
+        assert_eq!(pj.region, RegionId(0));
+        assert_eq!(pj.alt_regions, vec![RegionId(2)]);
+        assert_eq!(
+            pj.all_regions().collect::<Vec<_>>(),
+            vec![RegionId(0), RegionId(2)]
+        );
+        assert_eq!(pj.offset_elems.lo, 0);
+        assert_eq!(pj.offset_elems.hi, 3);
     }
 }

@@ -48,17 +48,13 @@ impl<'a> FnAnalyzer<'a> {
 
         // 0. Loop iterator protocol (`__has_next__`, `__next__`) lowered from enhanced `for` / `for-in`.
         if leaf == "__has_next__" {
-            if let Some(d) = dest {
-                let mut ret = MirVal::unknown(MirType::Bool);
-                ret.str_dom = StrDomain::numeric_clean();
-                let _ = state
-                    .mir
-                    .write_place(&Place::Local(d), ret, span, self.module);
-            }
+            let mut ret = MirVal::unknown(MirType::Bool);
+            ret.str_dom = StrDomain::numeric_clean();
+            self.write_dest(call, ret, state);
             return true;
         }
         if leaf == "__next__" {
-            if let Some(d) = dest {
+            if dest.is_some() {
                 let mut elem_val = MirVal::unknown(MirType::Unknown);
                 if let Callee::Method { receiver, .. } = callee {
                     let (rv, _) = self.eval_operand(receiver, state, span);
@@ -92,9 +88,7 @@ impl<'a> FnAnalyzer<'a> {
                         elem_val = rv;
                     }
                 }
-                let _ = state
-                    .mir
-                    .write_place(&Place::Local(d), elem_val, span, self.module);
+                self.write_dest(call, elem_val, state);
             }
             return true;
         }
@@ -132,11 +126,7 @@ impl<'a> FnAnalyzer<'a> {
                 out.str_dom = StrDomain::concat(&doms);
             }
             out.str_dom.canonicalized = true;
-            if let Some(d) = dest {
-                let _ = state
-                    .mir
-                    .write_place(&Place::Local(d), out, span, self.module);
-            }
+            self.write_dest(call, out, state);
             return true;
         }
 
@@ -196,19 +186,26 @@ impl<'a> FnAnalyzer<'a> {
             return true;
         }
 
-        // 0d. Mutable StringBuilder / StringBuffer (`new StringBuilder(s)`, `.append(x)`, `.toString()`).
+        // 0d. Mutable StringBuilder / StringBuffer (`new StringBuilder(s|cap)`, `.append(x)`, `.toString()`).
         if call.is_new
             && matches!(leaf.as_str(), "stringbuilder" | "stringbuffer")
             && let Callee::Method { receiver, .. } = callee
         {
+            let is_cap = arg_vals.first().is_some_and(|a0| {
+                self.check_collection_capacity_arg(a0, &info.method_leaf, state, span)
+            });
             let (rv, _) = self.eval_operand(receiver, state, span);
             if let Some(ptr) = &rv.ptr
                 && ptr.region.index() < state.mir.regions.len()
             {
-                let init_v = arg_vals
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| MirVal::from_string(""));
+                let init_v = if is_cap {
+                    MirVal::from_string("")
+                } else {
+                    arg_vals
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| MirVal::from_string(""))
+                };
                 state.mir.regions[ptr.region.index()].write_field("__sb_buf__".to_string(), init_v);
             }
             return true;
@@ -236,11 +233,7 @@ impl<'a> FnAnalyzer<'a> {
                 combined.str_dom = StrDomain::concat(&[prev.str_dom, arg0.str_dom.clone()]);
                 state.mir.regions[ptr.region.index()]
                     .write_field("__sb_buf__".to_string(), combined);
-                if let Some(d) = dest {
-                    let _ = state
-                        .mir
-                        .write_place(&Place::Local(d), rv, span, self.module);
-                }
+                self.write_dest(call, rv, state);
                 return true;
             }
         }
@@ -252,11 +245,7 @@ impl<'a> FnAnalyzer<'a> {
                 && let Some(reg) = state.mir.regions.get(ptr.region.index())
                 && let Some(buf) = reg.read_field("__sb_buf__").cloned()
             {
-                if let Some(d) = dest {
-                    let _ = state
-                        .mir
-                        .write_place(&Place::Local(d), buf, span, self.module);
-                }
+                self.write_dest(call, buf, state);
                 return true;
             }
         }
@@ -330,11 +319,7 @@ impl<'a> FnAnalyzer<'a> {
                     reg.read_elem(&arg_vals[0].num)
                 };
                 if let Some(found) = lookup_res {
-                    if let Some(d) = dest {
-                        let _ = state
-                            .mir
-                            .write_place(&Place::Local(d), found, span, self.module);
-                    }
+                    self.write_dest(call, found, state);
                     return true;
                 }
             }
@@ -370,22 +355,11 @@ impl<'a> FnAnalyzer<'a> {
                 let _ = state.mir.write_place(rp, rv, span, self.module);
                 return true;
             }
-            if let Some(d) = dest {
+            if dest.is_some() {
                 let mut out = path_v;
                 out.ty = MirType::Str;
-                if let Some(rid) = state.mir.alloc_region(
-                    AllocKind::Object,
-                    1,
-                    None,
-                    None,
-                    Some("Path".to_string()),
-                    span,
-                ) {
-                    out.ptr = Some(PtrVal::new(rid));
-                }
-                let _ = state
-                    .mir
-                    .write_place(&Place::Local(d), out, span, self.module);
+                out.ptr = self.alloc_obj_ptr(Some("Path"), span, state);
+                self.write_dest(call, out, state);
             }
             return true;
         }
@@ -393,7 +367,7 @@ impl<'a> FnAnalyzer<'a> {
             && !arg_vals.is_empty()
             && (full.contains("path") || full.contains("file.") || lang == "rust")
         {
-            if let Some(d) = dest {
+            if dest.is_some() {
                 let mut doms: Vec<StrDomain> = Vec::with_capacity(arg_vals.len() * 2 + 1);
                 if lang == "rust"
                     && let Callee::Method { receiver, .. } = callee
@@ -410,9 +384,7 @@ impl<'a> FnAnalyzer<'a> {
                 }
                 let mut out = MirVal::unknown(MirType::Str);
                 out.str_dom = StrDomain::concat(&doms);
-                let _ = state
-                    .mir
-                    .write_place(&Place::Local(d), out, span, self.module);
+                self.write_dest(call, out, state);
             }
             return true;
         }
@@ -422,25 +394,16 @@ impl<'a> FnAnalyzer<'a> {
             let norm = full.replace("::", ".");
             norm == "command.new" || norm.ends_with(".command.new")
         } {
-            if let Some(d) = dest {
+            if dest.is_some() {
                 let mut out = MirVal::unknown(MirType::Aggregate);
-                if let Some(rid) = state.mir.alloc_region(
-                    AllocKind::Object,
-                    1,
-                    None,
-                    None,
-                    Some("Command".to_string()),
-                    span,
-                ) {
+                if let Some(ptr) = self.alloc_obj_ptr(Some("Command"), span, state) {
                     if let Some(bin_v) = arg_vals.first() {
                         let iv = NumInterval::exact(0, i64_type());
-                        state.mir.regions[rid.index()].write_elem(&iv, bin_v.clone());
+                        state.mir.regions[ptr.region.index()].write_elem(&iv, bin_v.clone());
                     }
-                    out.ptr = Some(PtrVal::new(rid));
+                    out.ptr = Some(ptr);
                 }
-                let _ = state
-                    .mir
-                    .write_place(&Place::Local(d), out, span, self.module);
+                self.write_dest(call, out, state);
             }
             return true;
         }
@@ -462,11 +425,7 @@ impl<'a> FnAnalyzer<'a> {
                     let iv = NumInterval::exact(i128::from(next_idx), i64_type());
                     reg.write_elem(&iv, av.clone());
                 }
-                if let Some(d) = dest {
-                    let _ = state
-                        .mir
-                        .write_place(&Place::Local(d), rv, span, self.module);
-                }
+                self.write_dest(call, rv, state);
                 return true;
             }
         }
@@ -533,11 +492,7 @@ impl<'a> FnAnalyzer<'a> {
                 let fmt_dom = state.mir.resolve_str_domain(&fmt_v);
                 let mut out = MirVal::unknown(MirType::Str);
                 out.str_dom = format_str_domain(&fmt_dom, fmt_args, &state.mir);
-                if let Some(d) = dest {
-                    let _ = state
-                        .mir
-                        .write_place(&Place::Local(d), out, span, self.module);
-                }
+                self.write_dest(call, out, state);
                 return true;
             }
         }
@@ -549,7 +504,7 @@ impl<'a> FnAnalyzer<'a> {
             leaf.as_str(),
             "getwriter" | "getoutputstream" | "getsession" | "getservletcontext"
         ) && args.len() <= 1
-            && let Some(d) = dest
+            && dest.is_some()
         {
             let cls = match leaf.as_str() {
                 "getwriter" => "PrintWriter",
@@ -558,24 +513,13 @@ impl<'a> FnAnalyzer<'a> {
                 _ => "ServletContext",
             };
             let mut out = MirVal::unknown(MirType::Aggregate);
-            if let Some(rid) = state.mir.alloc_region(
-                AllocKind::Object,
-                1,
-                None,
-                None,
-                Some(cls.to_string()),
-                span,
-            ) {
-                out.ptr = Some(PtrVal::new(rid));
-            }
-            let _ = state
-                .mir
-                .write_place(&Place::Local(d), out, span, self.module);
+            out.ptr = self.alloc_obj_ptr(Some(cls), span, state);
+            self.write_dest(call, out, state);
             return true;
         }
 
-        // 0h3. Collection initial-capacity constructors (`new ArrayList(n)`, `new ArrayList<T>(n)`, `new HashMap(n)`, `new List<T>(n)`, ...):
-        //      check external unbounded integer capacity against `MAX_SAFE_ALLOC_BYTES`.
+        // 0h3. Collection initial-capacity constructors (`new ArrayList(n)`, `new HashMap(n)`,
+        //      `new List<T>(n)`, `Vec::with_capacity(n)`, Go `make([]T, n)`).
         let ctor_cls_low = if call.is_new {
             info.recv_class_hint
                 .as_deref()
@@ -599,81 +543,58 @@ impl<'a> FnAnalyzer<'a> {
                     | "concurrenthashmap"
                     | "arraydeque"
                     | "priorityqueue"
+                    | "stack"
+                    | "queue"
+                    | "sortedlist"
+                    | "bitarray"
+                    | "memorystream"
             )
         {
-            if let Some(cap_v) = arg_vals.first()
-                && cap_v.ptr.is_none()
-                && (cap_v.ty.is_int() || cap_v.num.is_known)
-                && cap_v.num.external
-                && (!cap_v.num.is_known || cap_v.num.hi > MAX_SAFE_ALLOC_BYTES)
-            {
-                let extra = cap_v
-                    .num
-                    .sym
-                    .as_ref()
-                    .map(|s| {
-                        vec![SmtAtom::LinearCmp {
-                            lhs: LinearExpr::from_var(SmtVar(s.clone())),
-                            op: CmpOp::Gt,
-                            rhs: MAX_SAFE_ALLOC_BYTES,
-                        }]
-                    })
-                    .unwrap_or_default();
-                if state.mir.is_fault_feasible(&extra) {
-                    self.emit_finding(
-                        RULE_UNCONTROLLED_ALLOC,
-                        span,
-                        format!(
-                            "Unbounded external initial capacity passed to collection constructor `{}`.",
-                            info.method_leaf
-                        ),
-                        format!(
-                            "collection capacity upper bound {} exceeds safe limit",
-                            cap_v.num.hi
-                        ),
-                        true,
-                        vec![MirTraceStep {
-                            file_id: self.module.file_id,
-                            span,
-                            label: format!("unbounded `{}` allocation", info.method_leaf),
-                        }],
-                    );
+            if let Some(cap_v) = arg_vals.first() {
+                if cap_v.ptr.is_some() && ctor_cls_low == "hashset" {
+                    // Let `0j` copy compile-time string allowlists from `new HashSet(coll)`.
                 } else {
-                    self.refuted_count += 1;
+                    self.check_collection_capacity_arg(cap_v, &info.method_leaf, state, span);
+                    return true;
                 }
+            } else {
+                return true;
+            }
+        }
+        if (leaf == "with_capacity" && !arg_vals.is_empty())
+            || (lang == "go" && leaf == "make" && arg_vals.len() >= 2)
+        {
+            let idx = usize::from(leaf == "make");
+            self.check_collection_capacity_arg(&arg_vals[idx], &info.method_leaf, state, span);
+            if leaf == "make"
+                && let Some(cap_v) = arg_vals.get(2)
+            {
+                self.check_collection_capacity_arg(cap_v, &info.method_leaf, state, span);
+            }
+            if dest.is_some()
+                && let Some(ptr) = self.alloc_obj_ptr(None, span, state)
+            {
+                state.mir.regions[ptr.region.index()].init = InitState::Init;
+                let mut out = MirVal::from_ptr(ptr, MirType::Aggregate);
+                (out.may_be_null, out.definitely_null) = (false, false);
+                self.write_dest(call, out, state);
             }
             return true;
         }
 
         // 0h4. Array / collection length calls (`arr.size()`, `arr.length()`, `len(arr)`) -> symbolic `region_length_val`.
-        if matches!(leaf.as_str(), "size" | "length")
+        let len_ptr = if matches!(leaf.as_str(), "size" | "length")
             && args.is_empty()
             && let Callee::Method { receiver, .. } = callee
         {
-            let (rv, _) = self.eval_operand(receiver, state, span);
-            if let Some(ptr) = &rv.ptr
-                && let Some(len_val) = state.mir.region_length_val(ptr)
-            {
-                if let Some(d) = dest {
-                    if let Some(c) = len_val.num.exact_val() {
-                        state.linear_exprs.insert(d, LinearExpr::from_const(c));
-                    } else if let Some(ref sym) = len_val.num.sym {
-                        state
-                            .linear_exprs
-                            .insert(d, LinearExpr::from_var(SmtVar(sym.clone())));
-                    }
-                    let _ = state
-                        .mir
-                        .write_place(&Place::Local(d), len_val, span, self.module);
-                }
-                return true;
-            }
-        }
-        if leaf == "len"
-            && args.len() == 1
-            && let Some(arg0) = arg_vals.first()
-            && let Some(ptr) = &arg0.ptr
-            && let Some(len_val) = state.mir.region_length_val(ptr)
+            self.eval_operand(receiver, state, span).0.ptr
+        } else if leaf == "len" && args.len() == 1 {
+            arg_vals.first().and_then(|a| a.ptr.clone())
+        } else {
+            None
+        };
+        if let Some(ptr) = len_ptr
+            && let Some(len_val) = state.mir.region_length_val(&ptr)
         {
             if let Some(d) = dest {
                 if let Some(c) = len_val.num.exact_val() {
@@ -762,11 +683,7 @@ impl<'a> FnAnalyzer<'a> {
             ret.flt = Some(flt_res);
             ret.num = num_res;
             ret.str_dom = StrDomain::numeric_clean();
-            if let Some(d) = dest {
-                let _ = state
-                    .mir
-                    .write_place(&Place::Local(d), ret, span, self.module);
-            }
+            self.write_dest(call, ret, state);
             return true;
         }
 
@@ -801,11 +718,7 @@ impl<'a> FnAnalyzer<'a> {
                 _ => None,
             };
             if let Some(bv) = bound_val {
-                if let Some(d) = dest {
-                    let _ = state
-                        .mir
-                        .write_place(&Place::Local(d), bv, span, self.module);
-                }
+                self.write_dest(call, bv, state);
                 return true;
             }
         }
@@ -815,11 +728,7 @@ impl<'a> FnAnalyzer<'a> {
             && let Callee::Method { receiver, .. } = callee
         {
             let (rv, _) = self.eval_operand(receiver, state, span);
-            if let Some(d) = dest {
-                let _ = state
-                    .mir
-                    .write_place(&Place::Local(d), rv, span, self.module);
-            }
+            self.write_dest(call, rv, state);
             return true;
         }
         if call.is_new
@@ -840,7 +749,7 @@ impl<'a> FnAnalyzer<'a> {
             && let Some(idx_v) = arg_vals.first()
         {
             let (rv, _) = self.eval_operand(receiver, state, span);
-            if let Some(d) = dest {
+            if dest.is_some() {
                 let out = if let (Some(s), Some(i)) = (&rv.str_dom.exact_lit, idx_v.num.exact_val())
                     && i >= 0
                     && let Some(ch) = s.chars().nth(i as usize)
@@ -851,35 +760,22 @@ impl<'a> FnAnalyzer<'a> {
                 } else {
                     MirVal::unknown(i64_type())
                 };
-                let _ = state
-                    .mir
-                    .write_place(&Place::Local(d), out, span, self.module);
+                self.write_dest(call, out, state);
             }
             return true;
         }
         if matches!(leaf.as_str(), "getencoder" | "getdecoder")
             && (full.contains("base64") || lang == "java")
         {
-            if let Some(d) = dest {
+            if dest.is_some() {
                 let cls = if leaf == "getencoder" {
                     "Base64Encoder"
                 } else {
                     "Base64Decoder"
                 };
                 let mut out = MirVal::unknown(MirType::Aggregate);
-                if let Some(rid) = state.mir.alloc_region(
-                    AllocKind::Object,
-                    1,
-                    None,
-                    None,
-                    Some(cls.to_string()),
-                    span,
-                ) {
-                    out.ptr = Some(PtrVal::new(rid));
-                }
-                let _ = state
-                    .mir
-                    .write_place(&Place::Local(d), out, span, self.module);
+                out.ptr = self.alloc_obj_ptr(Some(cls), span, state);
+                self.write_dest(call, out, state);
             }
             return true;
         }
@@ -888,15 +784,13 @@ impl<'a> FnAnalyzer<'a> {
             "encodetostring" | "b64encode" | "base64_encode"
         ) && let Some(a0) = arg_vals.first()
         {
-            if let Some(d) = dest {
+            if dest.is_some() {
                 let out = if let Some(ref lit) = a0.str_dom.exact_lit {
                     MirVal::from_string(base64_encode_bytes(lit.as_bytes()))
                 } else {
                     a0.clone()
                 };
-                let _ = state
-                    .mir
-                    .write_place(&Place::Local(d), out, span, self.module);
+                self.write_dest(call, out, state);
             }
             return true;
         }
@@ -909,7 +803,7 @@ impl<'a> FnAnalyzer<'a> {
                         .is_some_and(|t| t.contains("base64")))))
             && let Some(a0) = arg_vals.first()
         {
-            if let Some(d) = dest {
+            if dest.is_some() {
                 let out = if let Some(ref lit) = a0.str_dom.exact_lit
                     && let Some(decoded) = base64_decode_str(lit)
                 {
@@ -924,9 +818,7 @@ impl<'a> FnAnalyzer<'a> {
                 } else {
                     a0.clone()
                 };
-                let _ = state
-                    .mir
-                    .write_place(&Place::Local(d), out, span, self.module);
+                self.write_dest(call, out, state);
             }
             return true;
         }
@@ -947,7 +839,7 @@ impl<'a> FnAnalyzer<'a> {
                                 .as_deref()
                                 .is_some_and(|r| matches!(r, "list" | "set"))))));
         if is_const_coll_factory {
-            if let Some(d) = dest
+            if dest.is_some()
                 && let Some(rid) = state.mir.alloc_region(
                     AllocKind::Object,
                     1,
@@ -962,11 +854,8 @@ impl<'a> FnAnalyzer<'a> {
                     state.mir.regions[rid.index()].write_elem(&iv, av.clone());
                 }
                 let mut out = MirVal::from_ptr(PtrVal::new(rid), MirType::Aggregate);
-                out.may_be_null = false;
-                out.definitely_null = false;
-                let _ = state
-                    .mir
-                    .write_place(&Place::Local(d), out, span, self.module);
+                (out.may_be_null, out.definitely_null) = (false, false);
+                self.write_dest(call, out, state);
             }
             return true;
         }
@@ -995,7 +884,7 @@ impl<'a> FnAnalyzer<'a> {
                     let needle_p = resolve_membership_needle_place(&args[0], &arg_vals[0], state)?;
                     Some((needle_p, literals))
                 });
-            if let Some(d) = dest {
+            if dest.is_some() {
                 let mut ret = if let Some((_, ref literals)) = pred
                     && let Some(ref ex) = arg_vals[0].str_dom.exact_lit
                 {
@@ -1011,9 +900,7 @@ impl<'a> FnAnalyzer<'a> {
                         negated: false,
                     });
                 }
-                let _ = state
-                    .mir
-                    .write_place(&Place::Local(d), ret, span, self.module);
+                self.write_dest(call, ret, state);
             }
             return true;
         }
@@ -1026,7 +913,7 @@ impl<'a> FnAnalyzer<'a> {
                 && let Some(needle_p) =
                     resolve_membership_needle_place(&args[0], &arg_vals[0], state)
             {
-                if let Some(d) = dest {
+                if dest.is_some() {
                     let mut ret = if let Some(ref ex) = arg_vals[0].str_dom.exact_lit {
                         MirVal::from_bool(literals.contains(ex))
                     } else {
@@ -1038,9 +925,7 @@ impl<'a> FnAnalyzer<'a> {
                         literals,
                         negated: false,
                     });
-                    let _ = state
-                        .mir
-                        .write_place(&Place::Local(d), ret, span, self.module);
+                    self.write_dest(call, ret, state);
                 }
                 return true;
             }
@@ -1081,13 +966,9 @@ impl<'a> FnAnalyzer<'a> {
                     let _ = self.write_place_exec(target_place, nv, span, state);
                 }
             }
-            if let Some(d) = dest {
-                let mut ret = MirVal::unknown(MirType::Bool);
-                ret.str_dom = StrDomain::numeric_clean();
-                let _ = state
-                    .mir
-                    .write_place(&Place::Local(d), ret, span, self.module);
-            }
+            let mut ret = MirVal::unknown(MirType::Bool);
+            ret.str_dom = StrDomain::numeric_clean();
+            self.write_dest(call, ret, state);
             return true;
         }
 
@@ -1134,11 +1015,7 @@ impl<'a> FnAnalyzer<'a> {
             {
                 self.write_out_arg(out_op, arg_vals.get(1), out_tainted.clone(), state, span);
             }
-            if let Some(d) = dest {
-                let _ = state
-                    .mir
-                    .write_place(&Place::Local(d), out_tainted, span, self.module);
-            }
+            self.write_dest(call, out_tainted, state);
             return true;
         }
 
@@ -1165,7 +1042,7 @@ impl<'a> FnAnalyzer<'a> {
                     },
                     state,
                 );
-                if let Some(d) = dest {
+                if dest.is_some() {
                     let arg0_dom = state.mir.resolve_str_domain(arg0);
                     let mut ret = if arg0_dom.source_bits != 0 {
                         let mut v = arg0.clone();
@@ -1179,9 +1056,7 @@ impl<'a> FnAnalyzer<'a> {
                     } else {
                         0
                     };
-                    let _ = state
-                        .mir
-                        .write_place(&Place::Local(d), ret, span, self.module);
+                    self.write_dest(call, ret, state);
                 }
             }
             return true;
@@ -1200,15 +1075,16 @@ impl<'a> FnAnalyzer<'a> {
             return true;
         }
 
-        // 16. Generic string-replacement / regex-strip sanitizers (`str_replace`, `replace`, `replaceAll`, `re.sub`, `preg_replace`, `gsub`).
+        // 15b. Universal string splits, PHP `array_keys`/`array_values`, character-transducer `str_replace`, and PHP `filter_var`.
+        if self.try_exec_str_transducer(&leaf, &full, call, state) {
+            return true;
+        }
+
+        // 16. Generic string-replacement / regex-strip sanitizers (`replace`, `replaceAll`, `re.sub`, `preg_replace`, `gsub`).
         if let Some(res_val) =
             self.try_exec_string_replace(&leaf, &full, callee, arg_vals, state, span)
         {
-            if let Some(d) = dest {
-                let _ = state
-                    .mir
-                    .write_place(&Place::Local(d), res_val, span, self.module);
-            }
+            self.write_dest(call, res_val, state);
             return true;
         }
 
@@ -1216,7 +1092,13 @@ impl<'a> FnAnalyzer<'a> {
         //     bit-width types & external propagation (`Byte.parseByte`, `byte.Parse`, `int.TryParse`,
         //     `Integer.parseInt`, `Double.parseDouble`, `atoi`/`strtol`/`strtod`, `int`/`float`,
         //     `parseInt`/`parseFloat`/`Number`, `rand()`/`Random.Next`/`nextInt`).
+        let raw_low = info
+            .recv_raw_class
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
         let is_random_recv = full.contains("random")
+            || raw_low.contains("random")
             || info
                 .recv_type_lower
                 .as_deref()
@@ -1226,6 +1108,7 @@ impl<'a> FnAnalyzer<'a> {
                 .as_deref()
                 .is_some_and(|r| r.contains("random"));
         let is_secure_random = full.contains("securerandom")
+            || raw_low.contains("securerandom")
             || info
                 .recv_type_lower
                 .as_deref()
@@ -1248,13 +1131,9 @@ impl<'a> FnAnalyzer<'a> {
                 None,
             );
             self.write_out_arg(&args[1], arg_vals.get(1), parsed_val, state, span);
-            if let Some(d) = dest {
-                let mut ret = MirVal::unknown(MirType::Bool);
-                ret.str_dom = StrDomain::numeric_clean();
-                let _ = state
-                    .mir
-                    .write_place(&Place::Local(d), ret, span, self.module);
-            }
+            let mut ret = MirVal::unknown(MirType::Bool);
+            ret.str_dom = StrDomain::numeric_clean();
+            self.write_dest(call, ret, state);
             return true;
         }
 
@@ -1331,6 +1210,79 @@ impl<'a> FnAnalyzer<'a> {
         false
     }
 
+    fn write_dest(&self, call: &CallCtx<'_>, val: MirVal, state: &mut ExecState) {
+        if let Some(d) = call.dest {
+            let _ = state
+                .mir
+                .write_place(&Place::Local(d), val, call.span, self.module);
+        }
+    }
+
+    fn alloc_obj_ptr(
+        &self,
+        cls: Option<&str>,
+        span: (u32, u32),
+        state: &mut ExecState,
+    ) -> Option<PtrVal> {
+        state
+            .mir
+            .alloc_region(
+                AllocKind::Object,
+                1,
+                None,
+                None,
+                cls.map(str::to_string),
+                span,
+            )
+            .map(PtrVal::new)
+    }
+
+    fn check_collection_capacity_arg(
+        &mut self,
+        cap_v: &MirVal,
+        label: &str,
+        state: &ExecState,
+        span: (u32, u32),
+    ) -> bool {
+        let limit = MAX_SAFE_ALLOC_BYTES / 4;
+        let is_num = cap_v.ptr.is_none()
+            && !matches!(cap_v.ty, MirType::Str)
+            && cap_v.str_dom.exact_lit.is_none()
+            && (cap_v.ty.is_int() || cap_v.num.is_known || cap_v.num.external);
+        let is_ext = cap_v.num.external || cap_v.str_dom.source_bits != 0;
+        if is_num && is_ext && (!cap_v.num.is_known || cap_v.num.hi > limit) {
+            let extra = cap_v
+                .num
+                .sym
+                .as_ref()
+                .map(|s| {
+                    vec![SmtAtom::LinearCmp {
+                        lhs: LinearExpr::from_var(SmtVar(s.clone())),
+                        op: CmpOp::Gt,
+                        rhs: limit,
+                    }]
+                })
+                .unwrap_or_default();
+            if state.mir.is_fault_feasible(&extra) {
+                self.emit_finding(
+                    RULE_UNCONTROLLED_ALLOC,
+                    span,
+                    format!("Unbounded external initial capacity passed to `{label}`."),
+                    format!("capacity upper bound {} exceeds safe limit", cap_v.num.hi),
+                    true,
+                    vec![MirTraceStep {
+                        file_id: self.module.file_id,
+                        span,
+                        label: format!("unbounded `{label}` allocation"),
+                    }],
+                );
+            } else {
+                self.refuted_count += 1;
+            }
+        }
+        is_num
+    }
+
     fn try_eval_random_numeric(
         &mut self,
         leaf: &str,
@@ -1358,6 +1310,37 @@ impl<'a> FnAnalyzer<'a> {
             v.str_dom = StrDomain::numeric_clean();
             v
         };
+        let res_arg = |idx: usize| -> Option<MirVal> {
+            let v = call.arg_vals.get(idx)?;
+            if !v.num.is_known
+                && v.flt.is_none()
+                && let Some(path) = call.args.get(idx).and_then(|o| self.operand_expr_path(o))
+                && let Some(b) = resolve_primitive_type_bound(&path)
+            {
+                return Some(primitive_bound_to_val(b));
+            }
+            Some(v.clone())
+        };
+        let range2 = |a0: &MirVal, a1: &MirVal| -> (i128, i128) {
+            if a0.num.is_known && a1.num.is_known && a0.num.lo == a1.num.hi {
+                return (a0.num.lo, a0.num.lo);
+            }
+            let lo = if a0.num.is_known {
+                a0.num.lo
+            } else {
+                i128::from(i32::MIN)
+            };
+            let hi = if a1.num.is_known {
+                a1.num.hi.saturating_sub(1)
+            } else {
+                i128::from(i32::MAX)
+            };
+            if lo <= hi {
+                (lo, hi)
+            } else {
+                (i128::from(i32::MIN), i128::from(i32::MAX))
+            }
+        };
 
         let (val, run_boundary) = if matches!(lang, "c" | "cpp")
             && matches!(leaf, "rand" | "random")
@@ -1367,27 +1350,34 @@ impl<'a> FnAnalyzer<'a> {
         } else if is_random_recv {
             let v = match leaf {
                 "next" if lang == "csharp" => {
-                    let (lo, hi) = match call.arg_vals {
-                        [max_v] if max_v.num.is_known && max_v.num.hi > 0 => (0, max_v.num.hi - 1),
-                        [min_v, max_v]
-                            if min_v.num.is_known
-                                && max_v.num.is_known
-                                && min_v.num.lo < max_v.num.hi =>
-                        {
-                            (min_v.num.lo, max_v.num.hi - 1)
-                        }
-                        _ => (0, i128::from(i32::MAX)),
+                    let (lo, hi) = match (res_arg(0), res_arg(1)) {
+                        (None, _) => (0, i128::from(i32::MAX)),
+                        (Some(m), None) if m.num.is_known && m.num.hi > 0 => (0, m.num.hi - 1),
+                        (Some(_), None) => (0, i128::from(i32::MAX)),
+                        (Some(a0), Some(a1)) => range2(&a0, &a1),
                     };
                     mk_int(lo, hi, i32_t)
                 }
                 "nextint" => {
-                    let (lo, hi) = match call.arg_vals.first() {
-                        Some(b) if b.num.is_known && b.num.hi > 0 => (0, b.num.hi - 1),
-                        _ => (i128::from(i32::MIN), i128::from(i32::MAX)),
+                    let (lo, hi) = match (res_arg(0), res_arg(1)) {
+                        (None, _) => (i128::from(i32::MIN), i128::from(i32::MAX)),
+                        (Some(b), None) if b.num.is_known && b.num.hi > 0 => (0, b.num.hi - 1),
+                        (Some(_), None) => (0, i128::from(i32::MAX)),
+                        (Some(a0), Some(a1)) => range2(&a0, &a1),
                     };
                     mk_int(lo, hi, i32_t)
                 }
-                "nextlong" | "nextint64" => MirVal::tainted_int(i64_type(), None),
+                "nextlong" | "nextint64" => match (res_arg(0), res_arg(1)) {
+                    (Some(m), None) if m.num.is_known && m.num.hi > 0 => {
+                        mk_int(0, m.num.hi - 1, i64_type())
+                    }
+                    (Some(a0), Some(a1))
+                        if a0.num.is_known && a1.num.is_known && a0.num.lo < a1.num.hi =>
+                    {
+                        mk_int(a0.num.lo, a1.num.hi - 1, i64_type())
+                    }
+                    _ => MirVal::tainted_int(i64_type(), None),
+                },
                 "nextfloat" | "nextsingle" => mk_flt(32),
                 "nextdouble" => mk_flt(64),
                 _ => return None,

@@ -1028,3 +1028,83 @@ fn eval_const_int_cmp(op: BinOp, lhs: i128, rhs: i128) -> bool {
         _ => true,
     }
 }
+
+#[cfg(test)]
+mod iso_c_semantics_tests {
+    use super::super::obligations::RULE_WRONG_RETURN_CHECK;
+    use super::super::{
+        RULE_BUFFER_OVERFLOW, RULE_INT_OVERFLOW, RULE_OOB_READ, analyze_workspace_mir,
+        lower_file_to_mir,
+    };
+
+    fn rules(lang: &'static str, src: &str) -> Vec<u32> {
+        let mut parser = ironoak::Parser::new(ironoak::Language::by_name(lang).expect("lang"));
+        let tree = parser.parse(src).expect("parse");
+        let module = lower_file_to_mir(0, lang, "sample", &tree, src);
+        analyze_workspace_mir(&[module], &[None], 1)
+            .findings
+            .into_iter()
+            .map(|f| f.rule_id)
+            .collect()
+    }
+
+    #[test]
+    fn fscanf_char_overflow_and_guarded_safe() {
+        let bad_add = r#"void f(void) { char c = ' '; if (fscanf(stdin, "%c", &c) == 1) { char r = c + 1; (void)r; } }"#;
+        let bad_mul = r#"void f(void) { char c = ' '; if (fscanf(stdin, "%c", &c) == 1) { char r = c * 2; (void)r; } }"#;
+        let safe_add = r#"void f(void) { char c = ' '; if (fscanf(stdin, "%c", &c) == 1 && c < CHAR_MAX) { char r = c + 1; (void)r; } }"#;
+        assert!(rules("c", bad_add).contains(&RULE_INT_OVERFLOW));
+        assert!(rules("c", bad_mul).contains(&RULE_INT_OVERFLOW));
+        assert!(!rules("c", safe_add).contains(&RULE_INT_OVERFLOW));
+    }
+
+    #[test]
+    fn discarded_temp_return_and_fread_short_read_sentinel() {
+        let discarded_fgets = r#"void f(void) { char buf[100]; fgets(buf, 100, stdin); }"#;
+        let checked_fgets =
+            r#"void f(void) { char buf[100]; if (fgets(buf, 100, stdin) == NULL) { return; } }"#;
+        let bad_fread =
+            r#"void f(void) { char buf[100]; if (fread(buf, 1, 99, stdin) == 0) { return; } }"#;
+        let streaming_fread =
+            r#"void f(void) { char buf[100]; while (fread(buf, 1, 99, stdin) > 0) {} }"#;
+        let single_fread = r#"void f(void) { char buf[100]; if (fread(buf, sizeof(buf), 1, stdin) == 0) { return; } }"#;
+        assert!(rules("c", discarded_fgets).contains(&RULE_WRONG_RETURN_CHECK));
+        assert!(!rules("c", checked_fgets).contains(&RULE_WRONG_RETURN_CHECK));
+        assert!(rules("c", bad_fread).contains(&RULE_WRONG_RETURN_CHECK));
+        assert!(!rules("c", streaming_fread).contains(&RULE_WRONG_RETURN_CHECK));
+        assert!(!rules("c", single_fread).contains(&RULE_WRONG_RETURN_CHECK));
+    }
+
+    #[test]
+    fn joined_branch_alloca_loop_bounds_and_wide_narrow_mismatch() {
+        let bad_loop = r#"
+int coin(void);
+void f(void) {
+    int *data = NULL;
+    if (coin()) { data = (int *)alloca(10); } else { data = (int *)alloca(10 * sizeof(int)); }
+    int src[10] = {0};
+    size_t i;
+    for (i = 0; i < 10; i++) { data[i] = src[i]; }
+}"#;
+        let safe_loop = r#"
+int coin(void);
+void f(void) {
+    int *data = NULL;
+    if (coin()) { data = (int *)alloca(10 * sizeof(int)); } else { data = (int *)alloca(10 * sizeof(int)); }
+    int src[10] = {0};
+    size_t i;
+    for (i = 0; i < 10; i++) { data[i] = src[i]; }
+}"#;
+        assert!(rules("c", bad_loop).contains(&RULE_BUFFER_OVERFLOW));
+        assert!(!rules("c", safe_loop).contains(&RULE_BUFFER_OVERFLOW));
+
+        let bad_wide_strlen = r#"void f(void) { void *data = (void *)L"AAAAAAAAAA"; size_t n = strlen((char *)data); void *dst = calloc(n + 1, sizeof(wchar_t)); if (dst == NULL) { exit(1); } wcscpy((wchar_t *)dst, (wchar_t *)data); free(dst); }"#;
+        let bad_wide_bytes = r#"void f(void) { void *data = (void *)L"AAAAAAAAAA"; size_t n = wcslen((wchar_t *)data); void *dst = calloc(n + 1, 1); if (dst == NULL) { exit(1); } wcscpy((wchar_t *)dst, (wchar_t *)data); free(dst); }"#;
+        let safe_wide = r#"void f(void) { void *data = (void *)L"AAAAAAAAAA"; size_t n = wcslen((wchar_t *)data); void *dst = calloc(n + 1, sizeof(wchar_t)); if (dst == NULL) { exit(1); } wcscpy((wchar_t *)dst, (wchar_t *)data); free(dst); }"#;
+        let bad_narrow_wcslen = r#"void f(void) { char buf[20] = "hello"; size_t n = wcslen((wchar_t *)buf); (void)n; }"#;
+        assert!(rules("c", bad_wide_strlen).contains(&RULE_BUFFER_OVERFLOW));
+        assert!(rules("c", bad_wide_bytes).contains(&RULE_BUFFER_OVERFLOW));
+        assert!(!rules("c", safe_wide).contains(&RULE_BUFFER_OVERFLOW));
+        assert!(rules("c", bad_narrow_wcslen).contains(&RULE_OOB_READ));
+    }
+}

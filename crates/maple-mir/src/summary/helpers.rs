@@ -542,12 +542,16 @@ pub(super) fn is_c_exec_family(method_leaf: &str) -> bool {
             | "execve"
             | "_execl"
             | "_execlp"
+            | "_execle"
             | "_execv"
             | "_execvp"
+            | "_execve"
             | "_wexecl"
             | "_wexeclp"
+            | "_wexecle"
             | "_wexecv"
             | "_wexecvp"
+            | "_wexecve"
     )
 }
 
@@ -894,7 +898,7 @@ const POSIX_SHELL_COMMANDS: &[&str] = &[
 
 fn is_sql_template_grammar(template: &str) -> bool {
     let up = template.to_ascii_uppercase();
-    let trimmed = up.trim_start();
+    let trimmed = up.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ';');
     (trimmed.starts_with("SELECT ") && trimmed.contains(" FROM "))
         || trimmed.starts_with("INSERT INTO ")
         || (trimmed.starts_with("UPDATE ") && trimmed.contains(" SET "))
@@ -993,12 +997,22 @@ fn is_ldap_template_grammar(template: &str) -> bool {
     if low.contains("://") || low.contains('<') || low.contains('>') || low.contains('?') {
         return false;
     }
-    // RFC-4515 compound boolean filters: `(&(`, `(|(`, `(!(`
-    if low.starts_with("(&(") || low.starts_with("(|(") || low.starts_with("(!(") {
+    // RFC-4515 compound boolean filters: `(&(`, `(|(`, `(!(` and `(&attr=...)`, `(|attr=...)`, `(!attr=...)`.
+    if low.starts_with("(&(")
+        || low.starts_with("(|(")
+        || low.starts_with("(!(")
+        || ((low.starts_with("(&") || low.starts_with("(|") || low.starts_with("(!"))
+            && low.contains('='))
+    {
         return true;
     }
-    // RFC-4515 parenthesized attribute filters: `(cn=...`, `(uid=...`, `(objectClass=...`
-    if low.starts_with('(')
+    // Strip optional leading NOT operator `!` (`!(name=...)`, `!name='...'`, `!cn='...'`, `!uid='...'`).
+    let body = low
+        .strip_prefix('!')
+        .map(str::trim_start)
+        .unwrap_or(low.as_str());
+    // RFC-4515 parenthesized attribute filters: `(cn=...`, `!(name=...`, `(uid=...`, `(objectClass=...`
+    if body.starts_with('(')
         && [
             "(uid=",
             "(cn=",
@@ -1022,7 +1036,7 @@ fn is_ldap_template_grammar(template: &str) -> bool {
             "(title=",
         ]
         .iter()
-        .any(|pat| low.contains(pat))
+        .any(|pat| body.contains(pat))
     {
         return true;
     }
@@ -1035,13 +1049,16 @@ fn is_ldap_template_grammar(template: &str) -> bool {
     {
         return true;
     }
-    // Standalone LDAP attribute-assertion syntax (`cn='<HOLE>'`, `uid='<HOLE>'`, `name='<HOLE>'`)
+    // Standalone LDAP attribute-assertion syntax (`cn='<HOLE>'`, `!name='<HOLE>'`, `!uid='<HOLE>'`)
     // guarded against query strings (`&`), command lists (`;`), and SQL clauses.
-    if !low.contains('&')
-        && !low.contains(';')
-        && !low.contains(" where ")
-        && !low.contains(" from ")
-        && !low.contains(" select ")
+    if !body.contains('&')
+        && !body.contains(';')
+        && !body.contains(" where ")
+        && !body.contains(" from ")
+        && !body.contains(" select ")
+        && !body.contains(" update ")
+        && !body.contains(" insert ")
+        && !body.contains(" delete ")
     {
         let explicit_ldap_attr = [
             "cn=",
@@ -1059,8 +1076,8 @@ fn is_ldap_template_grammar(template: &str) -> bool {
             "mail=",
         ]
         .iter()
-        .any(|p| low.starts_with(p));
-        if explicit_ldap_attr || low.starts_with("name='") || low.starts_with("name=\"") {
+        .any(|p| body.starts_with(p));
+        if explicit_ldap_attr || body.starts_with("name='") || body.starts_with("name=\"") {
             return true;
         }
     }
@@ -1370,6 +1387,29 @@ mod grammar_tests {
         assert_eq!(
             infer_embedded_grammar_enhanced("uid='", "'", "uid='__HOLE__'"),
             Some((8, SinkGrammar::Ldap))
+        );
+        // Negated LDAP NOT filters (`!name='...'`, `!cn='...'`, `!uid='...'`, `!(name=...)`, `(!uid=...)`)
+        for (pre, suf, tpl) in [
+            ("!name='", "'", "!name='__HOLE__'"),
+            ("!cn='", "'", "!cn='__HOLE__'"),
+            ("!uid='", "'", "!uid='__HOLE__'"),
+            ("!(name=", ")", "!(name=__HOLE__)"),
+            ("(!uid=", ")", "(!uid=__HOLE__)"),
+        ] {
+            assert_eq!(
+                infer_embedded_grammar_enhanced(pre, suf, tpl),
+                Some((8, SinkGrammar::Ldap)),
+                "{tpl} must classify as LDAP"
+            );
+        }
+        // Non-LDAP negations must NOT collide!
+        assert_eq!(
+            infer_embedded_grammar_enhanced("(!", ")", "(!__HOLE__)"),
+            None
+        );
+        assert_eq!(
+            infer_embedded_grammar_enhanced("name!='", "'", "name!='__HOLE__'"),
+            None
         );
         // SQL WHERE name='...' MUST still classify as SQL first!
         assert_eq!(

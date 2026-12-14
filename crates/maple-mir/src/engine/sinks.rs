@@ -78,18 +78,18 @@ impl<'a> FnAnalyzer<'a> {
         if val.ty.is_numeric() || matches!(val.ty, MirType::Bool) {
             return false;
         }
-        let rdom = state.mir.resolve_str_domain(val);
-        if rdom.source_bits == 0 || rdom.exact_lit.is_some() {
+        let norm = super::channels::strip_leading_clean_holes(val, state);
+        if norm.str_dom.source_bits == 0 || norm.str_dom.exact_lit.is_some() {
             return false;
         }
-        let (prefix, suffix, has_ctx) = extract_template_affixes(&rdom, None);
+        let (prefix, suffix, has_ctx) = extract_template_affixes(&norm.str_dom, None);
         if !has_ctx {
             return false;
         }
         let skeleton = format!("{prefix}__HOLE__{suffix}");
         if let Some((rule_id, grammar)) = infer_embedded_grammar(&prefix, &suffix, &skeleton) {
             self.verify_and_emit_injection_sink(
-                val,
+                &norm,
                 SinkCheckSpec {
                     rule_id,
                     hazard_mask: rule_id_to_hazard_mask(rule_id),
@@ -507,6 +507,14 @@ impl<'a> FnAnalyzer<'a> {
             }
             return;
         }
+        if self.try_exec_php_filter_var(&leaf_low, call, state) {
+            return;
+        }
+
+        // 4b. Universal format-string specifier operational semantics (runs BEFORE `!recv_is_stdout`)
+        //     and cookie value mutation / non-OutputHttp cookie-jar header verification.
+        self.check_format_string_sink(info, &leaf_low, call, state);
+        self.check_cookie_mutation_or_sink(info, &leaf_low, call, state);
 
         // 5. Minimal OS / language runtime execution primitives (`system`, `exec`, `eval`, `open`, `fopen`, `pickle.loads`, `echo`, `redirect`, ...).
         let recv_is_stdout = is_stdout_stderr_receiver(info.recv_expr_lower.as_deref());
@@ -781,19 +789,25 @@ impl<'a> FnAnalyzer<'a> {
                     } else {
                         v.typestate |= bits;
                     }
+                    if bits == TS_COOKIE_NO_SECURE {
+                        super::channels::record_cookie_ctor_args(&mut v, arg_vals, state, span);
+                    }
                     let _ = state
                         .mir
                         .write_place(&Place::Local(d), v, span, self.module);
                     return true;
                 }
                 // For `new Cookie(...)` lowered as `Alloc` + `Call { dest: None, is_new: true }`,
-                // apply typestate bits directly to the newly allocated receiver object!
+                // apply typestate bits and constructor args directly to the receiver object!
                 if is_new && let Some(ref rp) = recv_place {
                     let (mut rv, _) = self.read_place_exec(rp, state, span);
                     if bits == TS_XML_HARDENED || recv_hardened {
                         rv.ts_must_safe |= TS_XML_HARDENED;
                     } else {
                         rv.typestate |= bits;
+                    }
+                    if bits == TS_COOKIE_NO_SECURE {
+                        super::channels::record_cookie_ctor_args(&mut rv, arg_vals, state, span);
                     }
                     let _ = state.mir.write_place(rp, rv, span, self.module);
                 }
@@ -1122,11 +1136,11 @@ impl<'a> FnAnalyzer<'a> {
             if av.ty.is_numeric() || matches!(av.ty, MirType::Bool) {
                 continue;
             }
-            let rdom = state.mir.resolve_str_domain(av);
-            if rdom.source_bits == 0 || rdom.exact_lit.is_some() {
+            let norm = super::channels::strip_leading_clean_holes(av, state);
+            if norm.str_dom.source_bits == 0 || norm.str_dom.exact_lit.is_some() {
                 continue;
             }
-            let (prefix, suffix, has_ctx) = extract_template_affixes(&rdom, None);
+            let (prefix, suffix, has_ctx) = extract_template_affixes(&norm.str_dom, None);
             if !has_ctx {
                 continue;
             }
@@ -1134,7 +1148,7 @@ impl<'a> FnAnalyzer<'a> {
             if let Some((rule_id, grammar)) = infer_embedded_grammar(&prefix, &suffix, &skeleton) {
                 let before = self.findings.len();
                 self.verify_and_emit_injection_sink(
-                    av,
+                    &norm,
                     SinkCheckSpec {
                         rule_id,
                         hazard_mask: rule_id_to_hazard_mask(rule_id),
@@ -1158,23 +1172,28 @@ impl<'a> FnAnalyzer<'a> {
         spec: SinkCheckSpec<'_>,
         state: &ExecState,
     ) -> bool {
+        let mk = || SinkCheckSpec {
+            custom_trace: None,
+            ..spec
+        };
         for v in vals {
             if state.mir.resolve_str_domain(v).source_bits != 0 {
                 let before = self.findings.len();
-                self.verify_and_emit_injection_sink(
-                    v,
-                    SinkCheckSpec {
-                        rule_id: spec.rule_id,
-                        hazard_mask: spec.hazard_mask,
-                        grammar: spec.grammar,
-                        recv_expr_lower: spec.recv_expr_lower,
-                        span: spec.span,
-                        custom_trace: None,
-                    },
-                    state,
-                );
+                self.verify_and_emit_injection_sink(v, mk(), state);
                 if self.findings.len() > before {
                     return true;
+                }
+            } else if v.ptr.is_some() {
+                let mut leaves = Vec::new();
+                collect_region_leaf_vals(v, &state.mir.regions, 0, &mut leaves);
+                for lv in &leaves {
+                    if state.mir.resolve_str_domain(lv).source_bits != 0 {
+                        let before = self.findings.len();
+                        self.verify_and_emit_injection_sink(lv, mk(), state);
+                        if self.findings.len() > before {
+                            return true;
+                        }
+                    }
                 }
             }
         }
@@ -1404,7 +1423,7 @@ impl<'a> FnAnalyzer<'a> {
                 self.emit_finding(rule_id, span, msg, witness.to_string(), true, trace);
                 return;
             }
-            if has_ctx || (resolved_dom.hazards & hazard_mask) == 0 {
+            if has_ctx || g == SinkGrammar::Html || (resolved_dom.hazards & hazard_mask) == 0 {
                 self.refuted_count += 1;
                 return;
             }

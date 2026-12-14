@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use ironoak_hir::BinOp;
 use maple_vm::smt::SmtAtom;
 
-use crate::ir::{LocalId, MirFn, MirModule, Operand, Place};
+use crate::ir::{Callee, LocalId, MirFn, MirInstKind, MirModule, MirTerm, Operand, Place, Rvalue};
 use crate::state::{MirVal, PredOrigin, RegionId};
 
 use super::exec::ExecState;
@@ -23,7 +23,7 @@ pub(super) enum SentinelKind {
     NullPtr,
     NegInt(bool),
     ZeroOkNonZeroErr,
-    UnsignedCount,
+    UnsignedCount(Option<i128>),
 }
 
 /// Per-path lattice of active fallible-return obligations (stored on `ExecState`).
@@ -123,8 +123,13 @@ impl ObligationState {
         fm: (&MirFn, &MirModule),
         mir: &crate::state::MirState,
     ) -> Option<ObFinding> {
-        let (s, disc, sidx) = classify_fallible_c_call(fm.1.language, leaf)?;
-        if let Some(d) = c.dest {
+        let (mut s, disc, sidx) = classify_fallible_c_call(fm.1.language, leaf)?;
+        if matches!(s, SentinelKind::UnsignedCount(_)) {
+            s = SentinelKind::UnsignedCount(c.arg_vals.get(2).and_then(|v| v.num.exact_val()));
+        }
+        if let Some(d) = c.dest
+            && !is_discarded_temp(fm.0, Some(d))
+        {
             let reg = mir
                 .locals
                 .get(d.index())
@@ -210,7 +215,7 @@ pub(super) fn classify_fallible_c_call(
         }
         "fclose" | "fflush" | "unlink" | "rmdir" | "chmod" | "chown" | "mkdir" | "chdir"
         | "setuid" | "setgid" | "seteuid" | "setegid" => Some((ZeroOkNonZeroErr, false, None)),
-        "fread" | "fwrite" => Some((UnsignedCount, true, None)),
+        "fread" | "fwrite" => Some((UnsignedCount(None), true, None)),
         _ => None,
     }
 }
@@ -230,9 +235,12 @@ pub(super) fn wrong_sentinel_reason(
         (NegInt(true), Eq, _, Some(0)) => Some("EOF-returning call checked against == 0"),
         (ZeroOkNonZeroErr, _, true, _) => Some("0-on-success call compared to NULL"),
         (ZeroOkNonZeroErr, Gt | Le, _, Some(0)) => Some("0-on-success checked with > 0 or <= 0"),
-        (UnsignedCount, _, true, _) => Some("unsigned count compared to NULL"),
-        (UnsignedCount, Lt | Ge, _, Some(0)) | (UnsignedCount, Eq | Ne | Le, _, Some(-1)) => {
+        (UnsignedCount(_), _, true, _) => Some("unsigned count compared to NULL"),
+        (UnsignedCount(_), Lt | Ge, _, Some(0)) | (UnsignedCount(_), Eq | Ne | Le, _, Some(-1)) => {
             Some("unsigned size_t cannot be < 0 or EOF")
+        }
+        (UnsignedCount(Some(n)), Eq, _, Some(0)) if n > 1 => {
+            Some("multi-item fread/fwrite checked only against == 0")
         }
         _ => None,
     }
@@ -299,6 +307,67 @@ fn snprintf_fits(leaf: &str, vals: &[MirVal], mir: &crate::state::MirState) -> b
     num_only && ((fmt.len() + specs.len() * 24) as i128) < cap
 }
 
+/// Returns `true` iff `dest` is `None`, or a compiler temporary (`_t*`) never read in `func`.
+pub(super) fn is_discarded_temp(func: &MirFn, dest: Option<LocalId>) -> bool {
+    let Some(d) = dest else {
+        return true;
+    };
+    if !func
+        .locals
+        .get(d.index())
+        .is_some_and(|l| l.name.starts_with("_t"))
+    {
+        return false;
+    }
+    !local_is_read_in_fn(func, d)
+}
+
+fn local_is_read_in_fn(func: &MirFn, id: LocalId) -> bool {
+    func.blocks.iter().any(|bb| {
+        let in_insts = bb.insts.iter().any(|inst| match &inst.kind {
+            MirInstKind::Assign { rvalue, .. } => rvalue_uses_local(rvalue, id),
+            MirInstKind::Store { place, value } => {
+                value.uses_local(id)
+                    || (!matches!(place, Place::Local(p) if *p == id) && place.uses_local(id))
+            }
+            MirInstKind::Call { callee, args, .. } => {
+                let in_callee = match callee {
+                    Callee::Method { receiver, .. } | Callee::Indirect(receiver) => {
+                        receiver.uses_local(id)
+                    }
+                    Callee::Direct(_) => false,
+                };
+                in_callee || args.iter().any(|a| a.uses_local(id))
+            }
+            MirInstKind::Nop => false,
+        });
+        let in_term = match &bb.term {
+            MirTerm::Branch { cond, .. } => cond.uses_local(id),
+            MirTerm::Return(Some(op), _) => op.uses_local(id),
+            MirTerm::Goto(_) | MirTerm::Return(None, _) | MirTerm::Unreachable => false,
+        };
+        in_insts || in_term
+    })
+}
+
+fn rvalue_uses_local(rv: &Rvalue, id: LocalId) -> bool {
+    match rv {
+        Rvalue::Use(op)
+        | Rvalue::UnaryOp { operand: op, .. }
+        | Rvalue::Cast { operand: op, .. }
+        | Rvalue::Alloc { count: op, .. } => op.uses_local(id),
+        Rvalue::BinaryOp { left, right, .. } => left.uses_local(id) || right.uses_local(id),
+        Rvalue::AddrOf(p) => p.uses_local(id),
+        Rvalue::StringConcat(ops) | Rvalue::ArrayLit(ops) => ops.iter().any(|o| o.uses_local(id)),
+        Rvalue::Format { fmt, args } => fmt.uses_local(id) || args.iter().any(|o| o.uses_local(id)),
+        Rvalue::MapLit(entries) => entries
+            .iter()
+            .any(|(k, v)| k.as_ref().is_some_and(|ko| ko.uses_local(id)) || v.uses_local(id)),
+        Rvalue::Closure { captures, .. } => captures.contains(&id),
+        Rvalue::SizeOf(_) | Rvalue::RawExpr(_) => false,
+    }
+}
+
 impl<'a> FnAnalyzer<'a> {
     pub(super) fn emit_obligation_finding(
         &mut self,
@@ -340,6 +409,12 @@ mod tests {
         assert!(
             !ok("fread", BinOp::Eq, false, Some(0)) && non_null_c_arg_indices("free").is_empty()
         );
+        let ucnt = |n, op| {
+            wrong_sentinel_reason(SentinelKind::UnsignedCount(Some(n)), op, false, Some(0))
+                .is_some()
+        };
+        assert!(ucnt(99, BinOp::Eq) && !ucnt(1, BinOp::Eq));
+        assert!(!ucnt(99, BinOp::Gt) && !ucnt(99, BinOp::Ne));
         let mut a = ObligationState::default();
         a.record(
             LocalId(1),

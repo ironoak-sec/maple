@@ -1793,6 +1793,65 @@ pub fn charset_for_php_html_escape(arg_texts: &[String]) -> MapleCharSet128 {
     MapleCharSet128::after_html_escape()
 }
 
+/// Pure RFC character-class abstract transformer for PHP `filter_var($val, FILTER_*)`.
+///
+/// Returns `(allowed_charset, clears_all_injection)`:
+/// - `FILTER_SANITIZE_EMAIL` / `FILTER_VALIDATE_EMAIL`: exact RFC-5322 / PHP `ext/filter`
+///   email alphabet `[A-Za-z0-9!#$%&'*+-=?^_`{|}~@.[]]` (`clears_all = false`, so `<`, `>`,
+///   `"`, `\r`, `\n`, space, `(`, `)`, `;`, `:`, `\`, `,`, `/` are excluded while `'`, `` ` ``,
+///   `$`, `|` survive for HTML5/JS, SQL, and Bash differential noninterference oracles).
+/// - `FILTER_SANITIZE_URL` / `FILTER_VALIDATE_URL`: exact RFC-3986 / PHP `ext/filter` URL
+///   alphabet (`clears_all = false`).
+/// - `FILTER_SANITIZE_NUMBER_INT` / `FILTER_VALIDATE_INT`: `[0-9+-]` (`clears_all = true`).
+/// - `FILTER_SANITIZE_NUMBER_FLOAT` / `FILTER_VALIDATE_FLOAT`: `[0-9+-.eE,]` (`clears_all = true`).
+/// - `FILTER_VALIDATE_BOOLEAN` / `FILTER_VALIDATE_BOOL`: `[a-zA-Z01]` (`clears_all = true`).
+/// - `FILTER_VALIDATE_IP`: `[0-9a-fA-F.:]` (`clears_all = true`).
+/// - `FILTER_SANITIZE_SPECIAL_CHARS` / `FILTER_SANITIZE_FULL_SPECIAL_CHARS` /
+///   `FILTER_SANITIZE_ENCODED`: `MapleCharSet128::after_html_escape()` (`clears_all = false`).
+/// - `FILTER_SANITIZE_ADD_SLASHES` / `FILTER_SANITIZE_MAGIC_QUOTES`:
+///   `MapleCharSet128::after_sql_escape()` (`clears_all = false`).
+pub fn charset_for_php_filter_var(flag_name: &str) -> Option<(MapleCharSet128, bool)> {
+    let norm = flag_name
+        .trim()
+        .trim_start_matches('\\')
+        .to_ascii_uppercase();
+    match norm.as_str() {
+        "FILTER_SANITIZE_EMAIL" | "FILTER_VALIDATE_EMAIL" => Some((
+            MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(b"!#$%&'*+-=?^_`{|}~@.[]")),
+            false,
+        )),
+        "FILTER_SANITIZE_URL" | "FILTER_VALIDATE_URL" => Some((
+            MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(
+                b"$-_.+!*'(),{}|\\^~[]`<>#%\";/?:@&=",
+            )),
+            false,
+        )),
+        "FILTER_SANITIZE_NUMBER_INT" | "FILTER_VALIDATE_INT" => Some((
+            MapleCharSet128::digits().union(MapleCharSet128::from_bytes(b"+-")),
+            true,
+        )),
+        "FILTER_SANITIZE_NUMBER_FLOAT" | "FILTER_VALIDATE_FLOAT" => Some((
+            MapleCharSet128::digits().union(MapleCharSet128::from_bytes(b"+-.eE,")),
+            true,
+        )),
+        "FILTER_VALIDATE_BOOLEAN" | "FILTER_VALIDATE_BOOL" => Some((
+            MapleCharSet128::alpha().union(MapleCharSet128::from_bytes(b"01")),
+            true,
+        )),
+        "FILTER_VALIDATE_IP" => Some((
+            MapleCharSet128::hex().union(MapleCharSet128::from_bytes(b".:")),
+            true,
+        )),
+        "FILTER_SANITIZE_SPECIAL_CHARS"
+        | "FILTER_SANITIZE_FULL_SPECIAL_CHARS"
+        | "FILTER_SANITIZE_ENCODED" => Some((MapleCharSet128::after_html_escape(), false)),
+        "FILTER_SANITIZE_ADD_SLASHES" | "FILTER_SANITIZE_MAGIC_QUOTES" => {
+            Some((MapleCharSet128::after_sql_escape(), false))
+        }
+        _ => None,
+    }
+}
+
 /// Computes the exact Plane-3 vulnerability hazard bits provably neutralized when a string's
 /// ASCII alphabet is restricted to `cs`.
 pub fn hazards_cleared_by_charset(cs: MapleCharSet128) -> u64 {
@@ -2591,5 +2650,101 @@ mod tests {
             "ENT_NOQUOTES leaves \" unescaped"
         );
         assert!(!cs_noquotes.contains_byte(b'<'));
+    }
+
+    #[test]
+    fn php_filter_var_rfc_character_class_transformers() {
+        // RFC-5322 / PHP ext/filter email alphabet
+        for flag in ["FILTER_SANITIZE_EMAIL", "FILTER_VALIDATE_EMAIL"] {
+            let (cs, clears_all) =
+                charset_for_php_filter_var(flag).expect("email filter charset must exist");
+            assert!(!clears_all, "{flag} must not clear all hazards");
+            for &blocked in b"<>\"() \t\r\n;:\\,/" {
+                assert!(
+                    !cs.contains_byte(blocked),
+                    "{flag} must exclude {:?}",
+                    blocked as char
+                );
+            }
+            for &allowed in b"aZ09'`$|&=+-!?^_{}~@.[]" {
+                assert!(
+                    cs.contains_byte(allowed),
+                    "{flag} must preserve {:?}",
+                    allowed as char
+                );
+            }
+            let cleared = hazards_cleared_by_charset(cs);
+            assert_ne!(cleared & HAZ_PATH, 0);
+            assert_ne!(cleared & HAZ_HEADER, 0);
+            assert_eq!(cleared & HAZ_SQLI, 0, "single quote survives email filter");
+            assert_eq!(
+                cleared & HAZ_CMDI,
+                0,
+                "backtick/dollar/pipe survive email filter"
+            );
+            assert_eq!(
+                cleared & HAZ_XSS,
+                0,
+                "single quote survives for script/attr contexts"
+            );
+        }
+
+        // RFC-3986 / PHP ext/filter URL alphabet
+        let (url_cs, url_all) =
+            charset_for_php_filter_var("FILTER_SANITIZE_URL").expect("URL filter charset");
+        assert!(!url_all);
+        assert!(!url_cs.contains_byte(b' '));
+        assert!(!url_cs.contains_byte(b'\r'));
+        assert!(!url_cs.contains_byte(b'\n'));
+        assert!(url_cs.contains_byte(b'<'));
+        assert!(url_cs.contains_byte(b'\''));
+        assert!(url_cs.contains_byte(b'/'));
+        assert_ne!(hazards_cleared_by_charset(url_cs) & HAZ_HEADER, 0);
+
+        // Strict numeric / bool / IP validators clear all injection hazards
+        for flag in [
+            "FILTER_SANITIZE_NUMBER_INT",
+            "FILTER_VALIDATE_INT",
+            "FILTER_SANITIZE_NUMBER_FLOAT",
+            "FILTER_VALIDATE_FLOAT",
+            "FILTER_VALIDATE_BOOLEAN",
+            "FILTER_VALIDATE_BOOL",
+            "FILTER_VALIDATE_IP",
+        ] {
+            let (cs, clears_all) =
+                charset_for_php_filter_var(flag).expect("scalar/IP filter charset");
+            assert!(clears_all, "{flag} must clear all injection hazards");
+            assert!(!cs.contains_byte(b'\''));
+            assert!(!cs.contains_byte(b'<'));
+            assert!(!cs.contains_byte(b';'));
+        }
+
+        // Special-chars HTML escape clears HAZ_XSS
+        for flag in [
+            "FILTER_SANITIZE_SPECIAL_CHARS",
+            "FILTER_SANITIZE_FULL_SPECIAL_CHARS",
+            "FILTER_SANITIZE_ENCODED",
+        ] {
+            let (cs, clears_all) =
+                charset_for_php_filter_var(flag).expect("special chars filter charset");
+            assert!(!clears_all);
+            assert_eq!(cs, MapleCharSet128::after_html_escape());
+            assert_ne!(hazards_cleared_by_charset(cs) & HAZ_XSS, 0);
+        }
+
+        // Add-slashes / magic-quotes SQL quote escape
+        for flag in [
+            "FILTER_SANITIZE_ADD_SLASHES",
+            "FILTER_SANITIZE_MAGIC_QUOTES",
+        ] {
+            let (cs, clears_all) =
+                charset_for_php_filter_var(flag).expect("addslashes filter charset");
+            assert!(!clears_all);
+            assert_eq!(cs, MapleCharSet128::after_sql_escape());
+        }
+
+        // Unknown / raw flags return None
+        assert!(charset_for_php_filter_var("FILTER_UNSAFE_RAW").is_none());
+        assert!(charset_for_php_filter_var("FILTER_DEFAULT").is_none());
     }
 }

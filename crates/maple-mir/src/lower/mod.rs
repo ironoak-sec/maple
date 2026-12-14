@@ -777,7 +777,21 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
         }
 
-        for (idx, p) in hir_params.iter().enumerate() {
+        // Recover leading named parameters of C/C++ variadic functions (`void f(char *data, ...)`)
+        // when upstream HIR omits the parameter list due to `...`.
+        let recovered_variadic: Vec<HirParam> =
+            if matches!(self.mctx.lang, "c" | "cpp") && hir_params.is_empty() {
+                lang_ops::recover_c_variadic_params(self.mctx.source, self.fn_span)
+            } else {
+                Vec::new()
+            };
+        let eff_params: &[HirParam] = if recovered_variadic.is_empty() {
+            hir_params
+        } else {
+            &recovered_variadic
+        };
+
+        for (idx, p) in eff_params.iter().enumerate() {
             if matches!(self.mctx.lang, "c" | "cpp") && p.name.trim() == "void" && p.ty.is_none() {
                 continue;
             }

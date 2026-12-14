@@ -20,6 +20,7 @@ mod inline;
 mod obligations;
 mod partition;
 mod sinks;
+mod str_transducers;
 
 #[cfg(test)]
 mod tests;

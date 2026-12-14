@@ -457,30 +457,37 @@ impl<'a> FnAnalyzer<'a> {
                         }
                         return (MirVal::unknown(MirType::Unknown), None);
                     }
-                    let bounds_fault = self
-                        .check_index_access(
-                            IndexAccessCtx {
-                                reg,
-                                ptr,
-                                index_op: index,
-                                idx_val: &idx_val,
-                                is_write: false,
-                                span,
-                            },
-                            state,
-                        )
-                        .or_else(|| {
-                            state
-                                .obligations
-                                .check_deref(
-                                    Some(base.as_ref()),
-                                    &base_val,
-                                    state,
+                    let mut bounds_fault = None;
+                    for rid in ptr.all_regions() {
+                        if let Some(r) = state.mir.regions.get(rid.index())
+                            && let Some(f) = self.check_index_access(
+                                IndexAccessCtx {
+                                    reg: r,
+                                    ptr,
+                                    index_op: index,
+                                    idx_val: &idx_val,
+                                    is_write: false,
                                     span,
-                                    "indexed without NULL check",
-                                )
-                                .map(|f| MemFault::NullDeref { span, desc: f.3 })
-                        });
+                                },
+                                state,
+                            )
+                        {
+                            bounds_fault = Some(f);
+                            break;
+                        }
+                    }
+                    let bounds_fault = bounds_fault.or_else(|| {
+                        state
+                            .obligations
+                            .check_deref(
+                                Some(base.as_ref()),
+                                &base_val,
+                                state,
+                                span,
+                                "indexed without NULL check",
+                            )
+                            .map(|f| MemFault::NullDeref { span, desc: f.3 })
+                    });
                     let eff_idx = combine_ptr_idx(&ptr.offset_elems, &idx_val.num);
                     let elem = reg.read_elem(&eff_idx).unwrap_or_else(|| {
                         if base_val.str_dom.source_bits != 0 {
@@ -492,6 +499,13 @@ impl<'a> FnAnalyzer<'a> {
                     return (elem, bounds_fault);
                 }
                 // Propagate monotonic InputHttp channel & taint through indexing (`$_GET['id']`, `cookies[:k]`).
+                if base_val.channel == crate::state::ChannelKind::OutputHttp {
+                    return (
+                        MirVal::unknown(MirType::Unknown)
+                            .with_channel(crate::state::ChannelKind::OutputHttp),
+                        None,
+                    );
+                }
                 if let Some(ch_val) =
                     super::channels::propagate_input_channel_access(&base_val, span)
                 {
@@ -561,6 +575,13 @@ impl<'a> FnAnalyzer<'a> {
                     {
                         return (len_val, None);
                     }
+                }
+                if base_val.channel == crate::state::ChannelKind::OutputHttp {
+                    return (
+                        MirVal::unknown(MirType::Unknown)
+                            .with_channel(crate::state::ChannelKind::OutputHttp),
+                        None,
+                    );
                 }
                 if let Some(ch_val) =
                     super::channels::propagate_input_channel_access(&base_val, span)
@@ -653,7 +674,11 @@ impl<'a> FnAnalyzer<'a> {
         }
 
         let eff_idx = combine_ptr_idx(&ptr.offset_elems, &idx_val.num);
-        if eff_idx.is_known && eff_idx.lo < 0 {
+        let is_widened_top_int = eff_idx
+            .ty
+            .int_bounds()
+            .is_some_and(|(tmin, tmax)| eff_idx.lo == tmin && eff_idx.hi == tmax);
+        if eff_idx.is_known && eff_idx.lo < 0 && (!is_widened_top_int || eff_idx.external) {
             return Some(if is_write {
                 MemFault::BufferOverflow {
                     span,
@@ -863,30 +888,37 @@ impl<'a> FnAnalyzer<'a> {
                         state.mir.regions[ptr.region.index()].write_field(key_str.clone(), val);
                         return None;
                     }
-                    let bounds_fault = self
-                        .check_index_access(
-                            IndexAccessCtx {
-                                reg: &state.mir.regions[ptr.region.index()],
-                                ptr,
-                                index_op: index,
-                                idx_val: &idx_val,
-                                is_write: true,
-                                span,
-                            },
-                            state,
-                        )
-                        .or_else(|| {
-                            state
-                                .obligations
-                                .check_deref(
-                                    Some(base.as_ref()),
-                                    &base_val,
-                                    state,
+                    let mut bounds_fault = None;
+                    for rid in ptr.all_regions() {
+                        if let Some(r) = state.mir.regions.get(rid.index())
+                            && let Some(f) = self.check_index_access(
+                                IndexAccessCtx {
+                                    reg: r,
+                                    ptr,
+                                    index_op: index,
+                                    idx_val: &idx_val,
+                                    is_write: true,
                                     span,
-                                    "indexed without NULL check",
-                                )
-                                .map(|f| MemFault::NullDeref { span, desc: f.3 })
-                        });
+                                },
+                                state,
+                            )
+                        {
+                            bounds_fault = Some(f);
+                            break;
+                        }
+                    }
+                    let bounds_fault = bounds_fault.or_else(|| {
+                        state
+                            .obligations
+                            .check_deref(
+                                Some(base.as_ref()),
+                                &base_val,
+                                state,
+                                span,
+                                "indexed without NULL check",
+                            )
+                            .map(|f| MemFault::NullDeref { span, desc: f.3 })
+                    });
                     let eff_idx = combine_ptr_idx(&ptr.offset_elems, &idx_val.num);
                     state.mir.regions[ptr.region.index()].write_elem(&eff_idx, val);
                     return bounds_fault;
