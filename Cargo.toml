@@ -5,6 +5,7 @@ members = [
     "crates/maple-vm",
     "crates/maple-lower",
     "crates/maple-verify",
+    "crates/maple-mir",
     "crates/maple",
 ]
 resolver = "2"
@@ -24,6 +25,7 @@ maple-runtime = { version = "0.2.0", path = "crates/maple-runtime" }
 maple-vm = { version = "0.2.0", path = "crates/maple-vm" }
 maple-lower = { version = "0.2.0", path = "crates/maple-lower" }
 maple-verify = { version = "0.2.0", path = "crates/maple-verify" }
+maple-mir = { version = "0.2.0", path = "crates/maple-mir" }
 
 [profile.dev.build-override]
 opt-level = 3

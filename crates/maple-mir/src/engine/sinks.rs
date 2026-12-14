@@ -1,0 +1,1293 @@
+//! Unified Sink, External Boundary Contract, Typestate, Template XSS,
+//! Zero-Catalog Embedded SQL, HTTP Header, and Differential Oracle Gate.
+
+use std::collections::HashMap;
+
+use maple_abi::{
+    ALL_INJECTION_HAZ, HAZ_HEADER, HAZ_REDIRECT, MapleCharSet128, TS_COOKIE_NO_SECURE,
+    TS_DESER_SAFE, TS_DESER_UNSAFE, TS_XML_UNSAFE,
+};
+use maple_lower::catalog::{
+    self, CharsetEffect, SinkRule, TS_XML_HARDENED, TypestateAction, rule_by_id,
+};
+use maple_lower::charset::{
+    charset_for_builtin_sanitizer_for_lang, charset_for_php_html_escape, hazards_cleared_by_charset,
+};
+use maple_lower::host_context::HtmlHostContext;
+use maple_vm::oracle::SinkGrammar;
+
+use crate::ir::{Callee, MirType, Operand, Place};
+use crate::state::{DeallocKind, MirVal, StrPiece};
+use crate::summary::rule_id_to_sink_grammar;
+
+use super::exec::ExecState;
+use super::helpers::{
+    collect_region_leaf_vals, detect_embedded_sql_skeleton, effective_hole_charset,
+    effective_hole_exclusions, extract_location_header_value, extract_template_affixes,
+    extract_template_holes, is_stdout_stderr_receiver, run_differential_oracle,
+    str_dom_provably_safe, tainted_val_from_mask,
+};
+use super::{
+    CallCtx, FnAnalyzer, MirTraceStep, RULE_HEADER, RULE_REDIRECT, RULE_XSS, ResolvedCalleeInfo,
+    SinkCheckSpec,
+};
+
+impl<'a> FnAnalyzer<'a> {
+    pub(super) fn check_store_sinks(
+        &mut self,
+        place: &Place,
+        val: &MirVal,
+        state: &ExecState,
+        span: (u32, u32),
+    ) {
+        match place {
+            Place::Field { base, field } => {
+                let base_path = self.place_expr_path(base).map(|s| s.to_ascii_lowercase());
+                let base_ty = self
+                    .place_class_hint(base, state)
+                    .map(|s| s.to_ascii_lowercase());
+                if let Some(rule) = catalog::lookup_field_sink(
+                    self.module.language,
+                    field,
+                    base_path.as_deref(),
+                    base_ty.as_deref(),
+                ) {
+                    self.verify_and_emit_injection_sink(
+                        val,
+                        SinkCheckSpec {
+                            rule_id: rule.rule_id,
+                            hazard_mask: rule.hazard_mask,
+                            grammar: rule_id_to_sink_grammar(rule.rule_id),
+                            recv_expr_lower: base_path.as_deref(),
+                            span,
+                            custom_trace: None,
+                        },
+                        state,
+                    );
+                }
+            }
+            Place::Index { base, index } => {
+                let base_path = self.place_expr_path(base).map(|s| s.to_ascii_lowercase());
+                let base_ty = self
+                    .place_class_hint(base, state)
+                    .map(|s| s.to_ascii_lowercase());
+                if let Some(rule) = catalog::lookup_index_sink(
+                    self.module.language,
+                    base_path.as_deref(),
+                    base_ty.as_deref(),
+                ) {
+                    let spec = SinkCheckSpec {
+                        rule_id: rule.rule_id,
+                        hazard_mask: rule.hazard_mask,
+                        grammar: rule_id_to_sink_grammar(rule.rule_id),
+                        recv_expr_lower: base_path.as_deref(),
+                        span,
+                        custom_trace: None,
+                    };
+                    if state.mir.resolve_str_domain(val).source_bits != 0 {
+                        self.verify_and_emit_injection_sink(val, spec, state);
+                    } else {
+                        let (idx_v, _) = self.eval_operand(index, state, span);
+                        if state.mir.resolve_str_domain(&idx_v).source_bits != 0 {
+                            self.verify_and_emit_injection_sink(&idx_v, spec, state);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn exec_http_header_call(
+        &mut self,
+        _args: &[Operand],
+        arg_vals: &[MirVal],
+        state: &ExecState,
+        span: (u32, u32),
+    ) {
+        if arg_vals.len() >= 2 {
+            // Two-arg form: `setHeader("Location", url)`
+            let header_name = state
+                .mir
+                .resolve_str_domain(&arg_vals[0])
+                .exact_lit
+                .unwrap_or_default();
+            let header_val = &arg_vals[1];
+            self.verify_and_emit_injection_sink(
+                header_val,
+                SinkCheckSpec {
+                    rule_id: RULE_HEADER,
+                    hazard_mask: HAZ_HEADER,
+                    grammar: Some(SinkGrammar::HttpHeader),
+                    recv_expr_lower: None,
+                    span,
+                    custom_trace: None,
+                },
+                state,
+            );
+            let norm_header = header_name.trim().trim_matches(['\'', '"']).trim();
+            if norm_header.eq_ignore_ascii_case("location")
+                || crate::state::is_location_header_prefix(&header_name)
+            {
+                self.verify_and_emit_injection_sink(
+                    header_val,
+                    SinkCheckSpec {
+                        rule_id: RULE_REDIRECT,
+                        hazard_mask: HAZ_REDIRECT,
+                        grammar: Some(SinkGrammar::UrlRedirect),
+                        recv_expr_lower: None,
+                        span,
+                        custom_trace: None,
+                    },
+                    state,
+                );
+            }
+        } else if let Some(arg0) = arg_vals.first() {
+            // Single-arg form: PHP `header("Location: " . $url)`
+            self.verify_and_emit_injection_sink(
+                arg0,
+                SinkCheckSpec {
+                    rule_id: RULE_HEADER,
+                    hazard_mask: HAZ_HEADER,
+                    grammar: Some(SinkGrammar::HttpHeader),
+                    recv_expr_lower: None,
+                    span,
+                    custom_trace: None,
+                },
+                state,
+            );
+            let mut resolved_arg0 = arg0.clone();
+            resolved_arg0.str_dom = state.mir.resolve_str_domain(arg0);
+            if let Some(url_val) = extract_location_header_value(&resolved_arg0) {
+                self.verify_and_emit_injection_sink(
+                    &url_val,
+                    SinkCheckSpec {
+                        rule_id: RULE_REDIRECT,
+                        hazard_mask: HAZ_REDIRECT,
+                        grammar: Some(SinkGrammar::UrlRedirect),
+                        recv_expr_lower: None,
+                        span,
+                        custom_trace: None,
+                    },
+                    state,
+                );
+            }
+        }
+    }
+
+    pub(super) fn exec_external_boundary_call(
+        &mut self,
+        info: &ResolvedCalleeInfo,
+        call: &CallCtx<'_>,
+        state: &mut ExecState,
+    ) {
+        let CallCtx {
+            dest,
+            callee,
+            args,
+            arg_vals,
+            span,
+            ..
+        } = *call;
+        let lang = self.module.language;
+        let full_low = info.full_callee.to_ascii_lowercase();
+        let leaf_low = info.method_leaf.to_ascii_lowercase();
+
+        // 1. Direct posture rules (weak cipher, weak hash, weak PRNG, TLS bypass).
+        //    Also checks constructor calls (`new java.util.Random()`, `new Random()`) and chained calls on `Random`.
+        let const_arg_strs: Vec<Option<String>> = arg_vals
+            .iter()
+            .map(|v| {
+                state.mir.resolve_str_domain(v).exact_lit.or_else(|| {
+                    if matches!(v.ty, MirType::Bool) {
+                        v.num
+                            .exact_val()
+                            .map(|n| if n != 0 { "true" } else { "false" }.to_string())
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
+        let direct_hit = catalog::lookup_direct_call(
+            lang,
+            &info.full_callee,
+            &info.method_leaf,
+            &const_arg_strs,
+        )
+        .or_else(|| {
+            if call.is_new {
+                if let Some(ref raw_cls) = info.recv_raw_class
+                    && let Some(r) = catalog::lookup_direct_call(
+                        lang,
+                        raw_cls,
+                        &info.method_leaf,
+                        &const_arg_strs,
+                    )
+                {
+                    return Some(r);
+                }
+                if matches!(lang, "java" | "kotlin" | "csharp")
+                    && info.recv_class_hint.as_deref() == Some("Random")
+                {
+                    return catalog::lookup_direct_call(
+                        lang,
+                        "java.util.Random",
+                        &info.method_leaf,
+                        &const_arg_strs,
+                    );
+                }
+            } else if matches!(lang, "java" | "kotlin" | "csharp")
+                && info.recv_class_hint.as_deref() == Some("Random")
+                && matches!(
+                    leaf_low.as_str(),
+                    "nextint"
+                        | "nextlong"
+                        | "nextfloat"
+                        | "nextdouble"
+                        | "nextbytes"
+                        | "nextboolean"
+                        | "next"
+                )
+            {
+                return catalog::lookup_direct_call(
+                    lang,
+                    "java.util.Random",
+                    &info.method_leaf,
+                    &const_arg_strs,
+                );
+            }
+            None
+        });
+        if let Some(drule) = direct_hit
+            && state.mir.is_fault_feasible(&[])
+        {
+            self.emit_finding(
+                drule.rule_id,
+                span,
+                drule.message.to_string(),
+                format!("direct posture violation at `{}`", info.full_callee),
+                true,
+                vec![MirTraceStep {
+                    file_id: self.module.file_id,
+                    span,
+                    label: format!("call to `{}`", info.full_callee),
+                }],
+            );
+        }
+
+        // 2. Typestate rules (XXE, unsafe deserialization, insecure cookie).
+        let mut typestate_wrote_dest = false;
+        if let Some(trule) = catalog::lookup_typestate(lang, &info.full_callee, &info.method_leaf) {
+            typestate_wrote_dest = self.exec_typestate_rule(trule.action, call, state);
+        }
+        // Also check parser arguments passed to XML parse sinks (e.g. `minidom.parseString(data, parser)`).
+        if matches!(leaf_low.as_str(), "parse" | "parsestring" | "parsefile") {
+            for av in arg_vals {
+                if (av.typestate & TS_XML_UNSAFE) != 0
+                    && (av.ts_must_safe & TS_XML_HARDENED) == 0
+                    && state.mir.is_fault_feasible(&[])
+                {
+                    let msg = rule_by_id(7)
+                        .map(|r| r.description.to_string())
+                        .unwrap_or_else(|| "XML external entity processing enabled.".to_string());
+                    self.emit_finding(
+                        7,
+                        span,
+                        msg,
+                        "unhardened XML parser passed to XML parse sink".to_string(),
+                        true,
+                        vec![MirTraceStep {
+                            file_id: self.module.file_id,
+                            span,
+                            label: "unhardened XML parser used here".to_string(),
+                        }],
+                    );
+                    break;
+                }
+            }
+        }
+        if typestate_wrote_dest {
+            return;
+        }
+
+        // 2b. Constant template rendering XSS verification (`render_template_string`, ERB, XSLT).
+        if let Some(tpl_rule) =
+            catalog::lookup_template_rule(lang, &info.full_callee, &info.method_leaf)
+        {
+            self.check_constant_template_xss(tpl_rule, call, state);
+        }
+
+        // 3. Boundary taint sources (`getenv`, `Console.ReadLine`, `getParameter`, etc.).
+        if let Some(src_mask) =
+            catalog::lookup_source_call(lang, &info.full_callee, &info.method_leaf)
+        {
+            if let Some(d) = dest {
+                let mut tv =
+                    tainted_val_from_mask(src_mask, Some(info.full_callee.clone()), Some(span));
+                tv.num.sym = Some(format!("local_{}", d.0));
+                let _ = state
+                    .mir
+                    .write_place(&Place::Local(d), tv, span, self.module);
+            }
+            return;
+        }
+
+        // 4. Boundary sanitizers (`htmlspecialchars`, `mysqli_real_escape_string`, `escapeshellarg`, `basename`, etc.).
+        if let Some(srule) = catalog::lookup_sanitizer(lang, &info.full_callee, &info.method_leaf) {
+            let input_val = match callee {
+                Callee::Method { receiver, .. } if arg_vals.is_empty() => {
+                    self.eval_operand(receiver, state, span).0
+                }
+                _ => {
+                    // For 2-arg SQL escape (`mysqli_real_escape_string($conn, $val)`), input is arg 1 if arg 1 is tainted!
+                    if arg_vals.len() >= 2
+                        && matches!(srule.charset_effect, CharsetEffect::AfterSqlEscape)
+                        && arg_vals[0].str_dom.source_bits == 0
+                    {
+                        arg_vals[1].clone()
+                    } else {
+                        arg_vals
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| MirVal::unknown(MirType::Str))
+                    }
+                }
+            };
+            let mut out = input_val;
+            let cs_opt = match srule.charset_effect {
+                CharsetEffect::None => charset_for_builtin_sanitizer_for_lang(&full_low, lang),
+                CharsetEffect::Fixed(cs) => Some(cs),
+                CharsetEffect::PhpHtmlEscape => {
+                    let arg_texts: Vec<String> = args
+                        .iter()
+                        .enumerate()
+                        .map(|(i, op)| {
+                            arg_vals
+                                .get(i)
+                                .and_then(|v| v.str_dom.exact_lit.clone())
+                                .or_else(|| self.operand_expr_path(op))
+                                .unwrap_or_default()
+                        })
+                        .collect();
+                    Some(charset_for_php_html_escape(&arg_texts))
+                }
+                CharsetEffect::AfterSqlEscape => Some(MapleCharSet128::after_sql_escape()),
+            };
+            if let Some(cs) = cs_opt {
+                out.str_dom.intersect_charset(cs);
+            }
+            if matches!(srule.charset_effect, CharsetEffect::AfterSqlEscape) {
+                out.str_dom.backslash_escaped_quotes = true;
+            }
+            if srule.clear_mask != 0 {
+                // Only clear hazards when NOT PHP HTML escape with weakened ENT_COMPAT/ENT_NOQUOTES
+                // (so single-quoted attribute bypasses still fire in HTML5 context!).
+                let clear = if matches!(srule.charset_effect, CharsetEffect::PhpHtmlEscape) {
+                    hazards_cleared_by_charset(out.str_dom.charset)
+                } else {
+                    srule.clear_mask
+                };
+                out.str_dom.hazards &= !clear;
+                for piece in &mut out.str_dom.pieces {
+                    if let StrPiece::Hole { hazards, .. } = piece {
+                        *hazards &= !clear;
+                    }
+                }
+            }
+            if let Some(d) = dest {
+                let _ = state
+                    .mir
+                    .write_place(&Place::Local(d), out, span, self.module);
+            }
+            return;
+        }
+
+        // 5. Boundary sinks (`system`, `executeQuery`, `echo`, `fopen`, `popen`, `SqlCommand`, etc.).
+        let mut matched_catalog_sink = false;
+        if let Some(sink) = catalog::lookup_sink(
+            lang,
+            &info.full_callee,
+            &info.method_leaf,
+            info.recv_expr_lower.as_deref(),
+            info.recv_type_lower.as_deref(),
+        ) {
+            matched_catalog_sink = true;
+            self.check_catalog_sink(sink, info, call, state);
+        }
+
+        // 5b. Zero-catalog embedded SQL/HTML differential prover (Theorem 2 & unseen frameworks):
+        // when an unresolved non-logging/non-formatter external call receives a dynamically
+        // constructed SQL or HTML template containing tainted holes, prove noninterference directly!
+        if !matched_catalog_sink
+            && !catalog::is_non_exec_for_zero_catalog(&full_low, &leaf_low)
+            && !is_stdout_stderr_receiver(info.recv_expr_lower.as_deref())
+        {
+            self.check_zero_catalog_embedded_sinks(call, state);
+        }
+
+        // 6. Reversible decoders restore full charset & injection hazards if input or receiver was tainted.
+        if catalog::is_reversible_decoder(&info.full_callee, &info.method_leaf) {
+            if let Some(d) = dest {
+                let mut candidate: Option<MirVal> = None;
+                if let Some(a0) = arg_vals.first()
+                    && state.mir.resolve_str_domain(a0).source_bits != 0
+                {
+                    candidate = Some(a0.clone());
+                } else if let Callee::Method { receiver, .. } = callee {
+                    let rv = self.eval_operand(receiver, state, span).0;
+                    if state.mir.resolve_str_domain(&rv).source_bits != 0 {
+                        candidate = Some(rv);
+                    }
+                }
+                let src_val = candidate.or_else(|| arg_vals.first().cloned());
+                if let Some(a0) = src_val {
+                    let dom = state.mir.resolve_str_domain(&a0);
+                    let out = if dom.source_bits != 0 {
+                        MirVal::tainted_str(
+                            dom.source_bits,
+                            ALL_INJECTION_HAZ,
+                            None,
+                            dom.origin_span.or(Some(span)),
+                        )
+                    } else {
+                        a0
+                    };
+                    let _ = state
+                        .mir
+                        .write_place(&Place::Local(d), out, span, self.module);
+                }
+            }
+            return;
+        }
+
+        // 7. String-view & non-sanitizing value-extraction methods (`trim`, `strip`, `toString`,
+        //    `substring`, `slice`, `toLowerCase`, `toUpperCase`, `nextElement`, `next`, `getValue`,
+        //    `getHeader`, `getParameter`, `readLine`, `decode`, `get`, `elementAt`, `peek`, `pop`, `poll`).
+        let is_value_extractor = matches!(
+            leaf_low.as_str(),
+            "nextelement"
+                | "next"
+                | "getvalue"
+                | "getheader"
+                | "getparameter"
+                | "readline"
+                | "trim"
+                | "strip"
+                | "tostring"
+                | "substring"
+                | "slice"
+                | "tolowercase"
+                | "touppercase"
+                | "decode"
+                | "get"
+                | "elementat"
+                | "peek"
+                | "pop"
+                | "poll"
+        );
+        if catalog::is_string_view_passthrough(&leaf_low) || is_value_extractor {
+            let mut pass = match callee {
+                Callee::Method { receiver, .. } => {
+                    let mut rv = self.eval_operand(receiver, state, span).0;
+                    let resolved = state.mir.resolve_str_domain(&rv);
+                    if resolved.source_bits != 0 && rv.str_dom.source_bits == 0 {
+                        rv.str_dom = resolved;
+                    } else if rv.str_dom.source_bits == 0
+                        && let Some(ptr) = &rv.ptr
+                        && let Some(reg) = state.mir.regions.get(ptr.region.index())
+                    {
+                        // Propagate element taint from collections/iterators (`peek`, `pop`, `poll`, `next`, `nextElement`, `elementAt`).
+                        let mut elem_acc: Option<MirVal> = None;
+                        for ev in reg.elems.values() {
+                            if state.mir.resolve_str_domain(ev).source_bits != 0 {
+                                elem_acc = Some(match elem_acc {
+                                    None => ev.clone(),
+                                    Some(prev) => prev.join(ev),
+                                });
+                            }
+                        }
+                        if let Some(ea) = elem_acc {
+                            rv = ea;
+                        }
+                    }
+                    rv
+                }
+                _ => arg_vals
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| MirVal::unknown(MirType::Unknown)),
+            };
+            // Constant-fold exact `substring`/`slice` or clear stale `exact_lit` when slicing.
+            if matches!(leaf_low.as_str(), "substring" | "slice")
+                && !arg_vals.is_empty()
+                && let Some(ref lit) = pass.str_dom.exact_lit
+            {
+                let start = arg_vals
+                    .first()
+                    .and_then(|v| v.num.exact_val())
+                    .and_then(|n| usize::try_from(n).ok());
+                let end = arg_vals
+                    .get(1)
+                    .and_then(|v| v.num.exact_val())
+                    .and_then(|n| usize::try_from(n).ok());
+                let chars: Vec<char> = lit.chars().collect();
+                if let Some(s) = start {
+                    let e = end.unwrap_or(chars.len()).min(chars.len());
+                    if s <= e {
+                        let sliced: String = chars[s..e].iter().collect();
+                        pass = MirVal::from_string(sliced);
+                    } else {
+                        pass.str_dom.exact_lit = None;
+                    }
+                } else {
+                    pass.str_dom.exact_lit = None;
+                }
+            }
+            if let Some(d) = dest {
+                let _ = state
+                    .mir
+                    .write_place(&Place::Local(d), pass, span, self.module);
+            }
+            return;
+        }
+
+        // 8. Default return value for unknown external calls:
+        // propagate taint from a tainted receiver on non-predicate method calls (e.g.
+        // `request.args.get("q", "")`, `fiberCtx.QueryParam("id")`, `c.getValue()`).
+        if let Some(d) = dest {
+            let mut ret = if !catalog::is_pure_predicate_or_numeric(&leaf_low)
+                && let Callee::Method { receiver, .. } = callee
+            {
+                let (rv, _) = self.eval_operand(receiver, state, span);
+                let rdom = state.mir.resolve_str_domain(&rv);
+                if rdom.source_bits != 0 {
+                    MirVal::tainted_str(
+                        rdom.source_bits,
+                        rdom.hazards,
+                        None,
+                        rdom.origin_span.or(Some(span)),
+                    )
+                } else {
+                    MirVal::unknown(MirType::Unknown)
+                }
+            } else {
+                MirVal::unknown(MirType::Unknown)
+            };
+            ret.num.sym = Some(format!("local_{}", d.0));
+            let _ = state
+                .mir
+                .write_place(&Place::Local(d), ret, span, self.module);
+        }
+    }
+
+    pub(super) fn exec_typestate_rule(
+        &mut self,
+        action: TypestateAction,
+        call: &CallCtx<'_>,
+        state: &mut ExecState,
+    ) -> bool {
+        let CallCtx {
+            dest,
+            callee,
+            args,
+            arg_vals,
+            is_new,
+            span,
+            ..
+        } = *call;
+        let recv_place = match callee {
+            Callee::Method {
+                receiver: Operand::Copy(p),
+                ..
+            } => Some(p.clone()),
+            _ => None,
+        };
+
+        match action {
+            TypestateAction::SetRet(bits) => {
+                // Propagate factory hardening (`TS_XML_HARDENED`) from receiver when constructing
+                // a derived builder (`dbf.newDocumentBuilder()`, `spf.newSAXParser()`).
+                let recv_hardened = if bits == TS_XML_UNSAFE
+                    && let Some(ref rp) = recv_place
+                {
+                    let (rv, _) = self.read_place_exec(rp, state, span);
+                    (rv.ts_must_safe & TS_XML_HARDENED) != 0
+                } else {
+                    false
+                };
+                if let Some(d) = dest {
+                    let mut v = MirVal::unknown(MirType::Aggregate);
+                    if bits == TS_XML_HARDENED || recv_hardened {
+                        v.ts_must_safe |= TS_XML_HARDENED;
+                    } else {
+                        v.typestate |= bits;
+                    }
+                    let _ = state
+                        .mir
+                        .write_place(&Place::Local(d), v, span, self.module);
+                    return true;
+                }
+                // For `new Cookie(...)` lowered as `Alloc` + `Call { dest: None, is_new: true }`,
+                // apply typestate bits directly to the newly allocated receiver object!
+                if is_new && let Some(ref rp) = recv_place {
+                    let (mut rv, _) = self.read_place_exec(rp, state, span);
+                    if bits == TS_XML_HARDENED || recv_hardened {
+                        rv.ts_must_safe |= TS_XML_HARDENED;
+                    } else {
+                        rv.typestate |= bits;
+                    }
+                    let _ = state.mir.write_place(rp, rv, span, self.module);
+                }
+                false
+            }
+            TypestateAction::SetRecv(bits) => {
+                if let Some(ref rp) = recv_place {
+                    let (mut rv, _) = self.read_place_exec(rp, state, span);
+                    if bits == TS_DESER_SAFE {
+                        rv.ts_must_safe |= TS_DESER_SAFE;
+                        rv.typestate &= !TS_DESER_UNSAFE;
+                    } else {
+                        rv.typestate |= bits;
+                    }
+                    let _ = state.mir.write_place(rp, rv, span, self.module);
+                }
+                false
+            }
+            TypestateAction::ClearRecv(bits) => {
+                if let Some(ref rp) = recv_place {
+                    let (mut rv, _) = self.read_place_exec(rp, state, span);
+                    rv.typestate &= !bits;
+                    let _ = state.mir.write_place(rp, rv, span, self.module);
+                }
+                false
+            }
+            TypestateAction::CheckRecv { rule_id, mask } => {
+                if let Some(ref rp) = recv_place {
+                    let (rv, _) = self.read_place_exec(rp, state, span);
+                    let hardened = (mask == TS_XML_UNSAFE
+                        && (rv.ts_must_safe & TS_XML_HARDENED) != 0)
+                        || (mask == TS_DESER_UNSAFE && (rv.ts_must_safe & TS_DESER_SAFE) != 0);
+                    if (rv.typestate & mask) != 0 && !hardened && state.mir.is_fault_feasible(&[]) {
+                        let msg = rule_by_id(rule_id)
+                            .map(|r| r.description.to_string())
+                            .unwrap_or_else(|| "Typestate safety violation.".to_string());
+                        self.emit_finding(
+                            rule_id,
+                            span,
+                            msg,
+                            format!("object typestate bit {mask:#x} active at sink"),
+                            true,
+                            vec![MirTraceStep {
+                                file_id: self.module.file_id,
+                                span,
+                                label: "typestate violation".to_string(),
+                            }],
+                        );
+                    }
+                }
+                // For `addCookie(cookie)`, check arg 0's `TS_COOKIE_NO_SECURE` bit as well!
+                if mask == TS_COOKIE_NO_SECURE
+                    && let Some(c0) = arg_vals.first()
+                    && (c0.typestate & TS_COOKIE_NO_SECURE) != 0
+                    && state.mir.is_fault_feasible(&[])
+                {
+                    self.emit_finding(
+                        rule_id,
+                        span,
+                        "HTTP cookie added without Secure flag enabled.".to_string(),
+                        "cookie lacks setSecure(true)".to_string(),
+                        true,
+                        vec![MirTraceStep {
+                            file_id: self.module.file_id,
+                            span,
+                            label: "insecure cookie added".to_string(),
+                        }],
+                    );
+                }
+                false
+            }
+            TypestateAction::ToggleRecvOnBoolArg {
+                arg_idx,
+                on_true_clear,
+                on_true_set,
+                on_false_clear,
+                on_false_set,
+            } => {
+                if let (Some(rp), Some(av)) = (recv_place, arg_vals.get(arg_idx))
+                    && let Some(b) = av.num.exact_val().map(|n| n != 0)
+                {
+                    let (mut rv, _) = self.read_place_exec(&rp, state, span);
+                    if b {
+                        rv.typestate &= !on_true_clear;
+                        rv.typestate |= on_true_set;
+                    } else {
+                        rv.typestate &= !on_false_clear;
+                        rv.typestate |= on_false_set;
+                    }
+                    let _ = state.mir.write_place(&rp, rv, span, self.module);
+                }
+                false
+            }
+            TypestateAction::XmlFeatureToggle => {
+                if let Some(rp) = recv_place {
+                    let feat = arg_vals
+                        .first()
+                        .and_then(|v| v.str_dom.exact_lit.clone())
+                        .or_else(|| args.first().and_then(|op| self.operand_expr_path(op)))
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let flag_val = arg_vals
+                        .get(1)
+                        .and_then(|v| v.num.exact_val())
+                        .map(|n| n != 0);
+                    let disables_xxe = (feat.contains("disallow-doctype-decl")
+                        && flag_val == Some(true))
+                        || ((feat.contains("external-general-entities")
+                            || feat.contains("external-parameter-entities")
+                            || feat.contains("load-external-dtd")
+                            || feat.contains("feature_external_ges")
+                            || feat.contains("feature_external_pes")
+                            || feat.contains("support_dtd"))
+                            && flag_val == Some(false));
+                    let enables_xxe = (feat.contains("feature_external_ges")
+                        || feat.contains("feature_external_pes")
+                        || feat.contains("external-general-entities")
+                        || feat.contains("external-parameter-entities"))
+                        && flag_val == Some(true);
+                    if disables_xxe {
+                        let (mut rv, _) = self.read_place_exec(&rp, state, span);
+                        rv.typestate &= !TS_XML_UNSAFE;
+                        rv.ts_must_safe |= TS_XML_HARDENED;
+                        let _ = state.mir.write_place(&rp, rv, span, self.module);
+                    } else if enables_xxe {
+                        let (mut rv, _) = self.read_place_exec(&rp, state, span);
+                        rv.ts_must_safe &= !TS_XML_HARDENED;
+                        rv.typestate |= TS_XML_UNSAFE;
+                        let _ = state.mir.write_place(&rp, rv, span, self.module);
+                    }
+                }
+                false
+            }
+            TypestateAction::DeserPermissionCheck => {
+                if let Some(rp) = recv_place {
+                    let (mut rv, _) = self.read_place_exec(&rp, state, span);
+                    rv.ts_must_safe |= TS_DESER_SAFE;
+                    rv.typestate &= !TS_DESER_UNSAFE;
+                    let _ = state.mir.write_place(&rp, rv, span, self.module);
+                }
+                false
+            }
+            TypestateAction::FreeArg { arg_idx, .. } => {
+                if let Some(av) = arg_vals.get(arg_idx)
+                    && let Some(fault) = state.mir.free_region(av, DeallocKind::Free, span)
+                {
+                    if let Some(ptr) = &av.ptr {
+                        self.faulted_regions.insert(ptr.region);
+                    }
+                    self.emit_mem_fault(fault, span, state);
+                }
+                let _ = args;
+                false
+            }
+        }
+    }
+
+    pub(super) fn check_constant_template_xss(
+        &mut self,
+        tpl_rule: &catalog::TemplateRule,
+        call: &CallCtx<'_>,
+        state: &ExecState,
+    ) {
+        let Some(tpl_val) = call.arg_vals.get(tpl_rule.template_arg) else {
+            return;
+        };
+        let Some(ref tpl) = tpl_val.str_dom.exact_lit else {
+            return;
+        };
+        if !state.mir.is_fault_feasible(&[]) {
+            return;
+        }
+        // Collect tainted context variables (keyword args or any tainted non-template arg).
+        let mut tainted_vars: HashMap<String, MirVal> = HashMap::new();
+        let mut any_tainted: Option<MirVal> = None;
+        for (i, av) in call.arg_vals.iter().enumerate() {
+            if i == tpl_rule.template_arg {
+                continue;
+            }
+            let rdom = state.mir.resolve_str_domain(av);
+            if rdom.source_bits != 0 {
+                let mut rv = av.clone();
+                rv.str_dom = rdom;
+                if any_tainted.is_none() {
+                    any_tainted = Some(rv.clone());
+                }
+                if let Some(Some(kw)) = call.arg_names.get(i) {
+                    tainted_vars.insert(kw.clone(), rv);
+                }
+            }
+        }
+        if any_tainted.is_none() {
+            return;
+        }
+
+        // Scan template interpolations and verify each tainted slot via HTML5 Differential Oracle.
+        let holes = extract_template_holes(tpl, tpl_rule.syntax);
+        for (start, end, var_name, raw_unescaped) in holes {
+            let matching_val = tainted_vars.get(&var_name).or(any_tainted.as_ref());
+            let Some(tval) = matching_val else {
+                continue;
+            };
+            let slot_cs = if raw_unescaped {
+                effective_hole_charset(&tval.str_dom)
+            } else {
+                effective_hole_charset(&tval.str_dom)
+                    .intersect(MapleCharSet128::after_html_escape())
+            };
+            let prefix = &tpl[..start];
+            let suffix = &tpl[end..];
+            if let Some(witness) =
+                run_differential_oracle(SinkGrammar::Html, prefix, suffix, slot_cs, &[])
+            {
+                self.verified_count += 1;
+                let trace = self.build_direct_sink_trace(tval, call.span, RULE_XSS);
+                let msg = rule_by_id(RULE_XSS)
+                    .map(|r| r.description.to_string())
+                    .unwrap_or_else(|| "Cross-site scripting via template rendering.".to_string());
+                self.emit_finding(RULE_XSS, call.span, msg, witness.to_string(), true, trace);
+                return;
+            }
+        }
+    }
+
+    pub(super) fn check_zero_catalog_embedded_sinks(
+        &mut self,
+        call: &CallCtx<'_>,
+        state: &ExecState,
+    ) {
+        if !state.mir.is_fault_feasible(&[]) {
+            return;
+        }
+        // Skip parameterized SQL calls where arg 0 is a constant SQL template and bind args follow.
+        if call.arg_vals.len() >= 2
+            && let Some(a0) = call.arg_vals.first()
+            && a0.str_dom.source_bits == 0
+            && let Some(ref lit) = a0.str_dom.exact_lit
+            && detect_embedded_sql_skeleton(lit)
+        {
+            return;
+        }
+        for av in call.arg_vals {
+            let rdom = state.mir.resolve_str_domain(av);
+            if rdom.source_bits == 0 || rdom.exact_lit.is_some() {
+                continue;
+            }
+            if av.ty.is_numeric() || matches!(av.ty, MirType::Bool) {
+                continue;
+            }
+            let (prefix, suffix, has_ctx) = extract_template_affixes(&rdom, None);
+            if !has_ctx {
+                continue;
+            }
+            let skeleton = format!("{prefix}__HOLE__{suffix}");
+            let grammar_opt = if detect_embedded_sql_skeleton(&skeleton) {
+                Some((SinkGrammar::Sql, 1u32, maple_abi::HAZ_SQLI))
+            } else {
+                None
+            };
+            if let Some((grammar, rule_id, _haz)) = grammar_opt {
+                let hole_cs = effective_hole_charset(&rdom);
+                let hole_excl = effective_hole_exclusions(&rdom);
+                if let Some(witness) =
+                    run_differential_oracle(grammar, &prefix, &suffix, hole_cs, &hole_excl)
+                {
+                    self.verified_count += 1;
+                    let mut rv = av.clone();
+                    rv.str_dom = rdom;
+                    let trace = self.build_direct_sink_trace(&rv, call.span, rule_id);
+                    let msg = rule_by_id(rule_id)
+                        .map(|r| r.description.to_string())
+                        .unwrap_or_else(|| {
+                            "Embedded injection vulnerability detected.".to_string()
+                        });
+                    self.emit_finding(rule_id, call.span, msg, witness.to_string(), true, trace);
+                    return;
+                }
+            }
+        }
+    }
+
+    pub(super) fn check_catalog_sink(
+        &mut self,
+        sink: &SinkRule,
+        info: &ResolvedCalleeInfo,
+        call: &CallCtx<'_>,
+        state: &ExecState,
+    ) {
+        let CallCtx {
+            callee,
+            arg_vals,
+            arg_names,
+            span,
+            ..
+        } = *call;
+        let grammar = rule_id_to_sink_grammar(sink.rule_id);
+        let shell_true_kwarg = arg_names.iter().enumerate().any(|(i, kw)| {
+            kw.as_deref()
+                .is_some_and(|k| k.eq_ignore_ascii_case("shell"))
+                && arg_vals
+                    .get(i)
+                    .and_then(|v| v.num.exact_val())
+                    .is_some_and(|n| n != 0)
+        });
+
+        // Array execve handling (`subprocess.run(["ls", user])` vs `subprocess.run(["sh", "-c", user])`
+        // and Java `Runtime.exec(safeCmd, taintedEnvp)`).
+        if sink.array_execve_safe
+            && let Some(arg0) = arg_vals.first()
+            && arg0.ptr.is_some()
+        {
+            let mut arg0_leaves = Vec::new();
+            collect_region_leaf_vals(arg0, &state.mir.regions, 0, &mut arg0_leaves);
+            let bin_is_const_non_shell = arg0_leaves
+                .first()
+                .and_then(|v| state.mir.resolve_str_domain(v).exact_lit)
+                .is_some_and(|bin| !catalog::is_shell_binary(&bin));
+            if bin_is_const_non_shell && !shell_true_kwarg {
+                // Still check secondary envp array argument (`Runtime.exec(cmdArray, envp)`).
+                if let Some(envp) = arg_vals.get(1) {
+                    let mut envp_leaves = Vec::new();
+                    collect_region_leaf_vals(envp, &state.mir.regions, 0, &mut envp_leaves);
+                    for ev in &envp_leaves {
+                        if state.mir.resolve_str_domain(ev).source_bits != 0 {
+                            let before = self.findings.len();
+                            self.verify_and_emit_injection_sink(
+                                ev,
+                                SinkCheckSpec {
+                                    rule_id: sink.rule_id,
+                                    hazard_mask: sink.hazard_mask,
+                                    grammar,
+                                    recv_expr_lower: info.recv_expr_lower.as_deref(),
+                                    span,
+                                    custom_trace: None,
+                                },
+                                state,
+                            );
+                            if self.findings.len() > before {
+                                break;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            // Shell binary (`sh -c ...`) or tainted binary or `shell=True`: verify tainted array elements!
+            for ev in &arg0_leaves {
+                if state.mir.resolve_str_domain(ev).source_bits != 0 {
+                    let before = self.findings.len();
+                    self.verify_and_emit_injection_sink(
+                        ev,
+                        SinkCheckSpec {
+                            rule_id: sink.rule_id,
+                            hazard_mask: sink.hazard_mask,
+                            grammar,
+                            recv_expr_lower: info.recv_expr_lower.as_deref(),
+                            span,
+                            custom_trace: None,
+                        },
+                        state,
+                    );
+                    if self.findings.len() > before {
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Go `exec.Command("sh", "-c", cmd)` / C `execl("/bin/sh", "sh", "-c", data, NULL)` / `execv("/bin/sh", argv)` check:
+        if sink.array_execve_safe
+            && arg_vals.len() >= 2
+            && let Some(bin) = arg_vals
+                .first()
+                .and_then(|v| state.mir.resolve_str_domain(v).exact_lit)
+            && !shell_true_kwarg
+        {
+            if catalog::is_shell_binary(&bin) {
+                for av in &arg_vals[1..] {
+                    if state.mir.resolve_str_domain(av).source_bits != 0 {
+                        let before = self.findings.len();
+                        self.verify_and_emit_injection_sink(
+                            av,
+                            SinkCheckSpec {
+                                rule_id: sink.rule_id,
+                                hazard_mask: sink.hazard_mask,
+                                grammar,
+                                recv_expr_lower: info.recv_expr_lower.as_deref(),
+                                span,
+                                custom_trace: None,
+                            },
+                            state,
+                        );
+                        if self.findings.len() > before {
+                            return;
+                        }
+                    } else if av.ptr.is_some() {
+                        let mut leaves = Vec::new();
+                        collect_region_leaf_vals(av, &state.mir.regions, 0, &mut leaves);
+                        for lv in &leaves {
+                            if state.mir.resolve_str_domain(lv).source_bits != 0 {
+                                let before = self.findings.len();
+                                self.verify_and_emit_injection_sink(
+                                    lv,
+                                    SinkCheckSpec {
+                                        rule_id: sink.rule_id,
+                                        hazard_mask: sink.hazard_mask,
+                                        grammar,
+                                        recv_expr_lower: info.recv_expr_lower.as_deref(),
+                                        span,
+                                        custom_trace: None,
+                                    },
+                                    state,
+                                );
+                                if self.findings.len() > before {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                return;
+            }
+        }
+
+        // Hardened XML parser argument check (`minidom.parseString(data, hardened_parser)`).
+        if sink.rule_id == 7
+            && arg_vals.iter().any(|av| {
+                (av.ts_must_safe & TS_XML_HARDENED) != 0 && (av.typestate & TS_XML_UNSAFE) == 0
+            })
+        {
+            self.refuted_count += 1;
+            return;
+        }
+
+        // Parameterized SQL check: if primary SQL query arg is untainted/constant and bind params follow, safe.
+        if let Some(param_idx) = sink.param_sql_arg
+            && arg_vals.len() > param_idx
+            && let Some(primary) = sink.primary_arg
+            && let Some(sql_v) = arg_vals.get(primary)
+            && state.mir.resolve_str_domain(sql_v).source_bits == 0
+        {
+            return;
+        }
+
+        if sink.check_recv
+            && let Callee::Method { receiver, .. } = callee
+        {
+            let (rv, _) = self.eval_operand(receiver, state, span);
+            self.verify_and_emit_injection_sink(
+                &rv,
+                SinkCheckSpec {
+                    rule_id: sink.rule_id,
+                    hazard_mask: sink.hazard_mask,
+                    grammar,
+                    recv_expr_lower: info.recv_expr_lower.as_deref(),
+                    span,
+                    custom_trace: None,
+                },
+                state,
+            );
+        }
+
+        if let Some(idx) = sink.primary_arg {
+            if let Some(v) = arg_vals.get(idx) {
+                self.verify_and_emit_injection_sink(
+                    v,
+                    SinkCheckSpec {
+                        rule_id: sink.rule_id,
+                        hazard_mask: sink.hazard_mask,
+                        grammar,
+                        recv_expr_lower: info.recv_expr_lower.as_deref(),
+                        span,
+                        custom_trace: None,
+                    },
+                    state,
+                );
+            }
+        } else {
+            // Check ALL tainted arguments (e.g. `response.getWriter().format(Locale.US, param, obj)`).
+            for v in arg_vals {
+                if state.mir.resolve_str_domain(v).source_bits != 0 {
+                    let before = self.findings.len();
+                    self.verify_and_emit_injection_sink(
+                        v,
+                        SinkCheckSpec {
+                            rule_id: sink.rule_id,
+                            hazard_mask: sink.hazard_mask,
+                            grammar,
+                            recv_expr_lower: info.recv_expr_lower.as_deref(),
+                            span,
+                            custom_trace: None,
+                        },
+                        state,
+                    );
+                    if self.findings.len() > before {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // 9. Unified Sink, Loop-Bound, Memory-Leak & Fault Verification Gate
+    // =========================================================================
+
+    /// Single Unified Injection Sink Verification Gate (ZERO bypass paths!).
+    pub(super) fn verify_and_emit_injection_sink(
+        &mut self,
+        val: &MirVal,
+        spec: SinkCheckSpec<'_>,
+        state: &ExecState,
+    ) {
+        let SinkCheckSpec {
+            rule_id,
+            hazard_mask,
+            grammar,
+            recv_expr_lower,
+            span,
+            custom_trace,
+        } = spec;
+        // Gate 1: Never fire XSS on stdout / stderr console sinks!
+        if rule_id == RULE_XSS && is_stdout_stderr_receiver(recv_expr_lower) {
+            return;
+        }
+
+        // Gate 2: Universal numeric type theorem — numeric/boolean primitives cannot carry injection.
+        if val.ty.is_numeric() || matches!(val.ty, MirType::Bool) {
+            return;
+        }
+
+        // Resolve effective `StrDomain`, following pointer provenance into backing `MemoryRegion`!
+        let resolved_dom = state.mir.resolve_str_domain(val);
+        // Must carry attacker taint provenance.
+        if resolved_dom.source_bits == 0 {
+            return;
+        }
+
+        // Gate 3: SMT path-feasibility check.
+        if !state.mir.is_fault_feasible(&[]) {
+            self.refuted_count += 1;
+            return;
+        }
+
+        // Determine host HTML5 context when checking XSS in embedded server scripts (PHP).
+        let html_host = if grammar == Some(SinkGrammar::Html) {
+            self.host_ctx.and_then(|hc| hc.context_at(span.0))
+        } else {
+            None
+        };
+        let host_needs_context_oracle = matches!(
+            html_host,
+            Some(
+                HtmlHostContext::RawScript
+                    | HtmlHostContext::RawStyle
+                    | HtmlHostContext::HtmlComment
+                    | HtmlHostContext::TagOpen { .. }
+                    | HtmlHostContext::TagAttr { .. }
+            )
+        );
+
+        // Gate 4: Allowlist / CharSet / Excluded-Substring safety theorem.
+        let has_inline_html_template = grammar == Some(SinkGrammar::Html)
+            && !resolved_dom.pieces.is_empty()
+            && resolved_dom.allowlist.is_none();
+        let needs_xpath_backslash_oracle =
+            grammar == Some(SinkGrammar::XPath) && resolved_dom.backslash_escaped_quotes;
+        if !host_needs_context_oracle
+            && !has_inline_html_template
+            && !needs_xpath_backslash_oracle
+            && str_dom_provably_safe(&resolved_dom, hazard_mask)
+        {
+            self.refuted_count += 1;
+            return;
+        }
+        // Even in a host HTML context, exact literals or finite safe allowlists are safe.
+        if resolved_dom.exact_lit.is_some() {
+            self.refuted_count += 1;
+            return;
+        }
+
+        let mut trace_val = val.clone();
+        trace_val.str_dom = resolved_dom.clone();
+
+        // Gate 5: Differential Noninterference Oracle (`AST(O_attack) != AST(O_benign)`).
+        if let Some(g) = grammar {
+            let (prefix, suffix, has_concrete_context) =
+                extract_template_affixes(&resolved_dom, html_host);
+            let mut hole_cs = effective_hole_charset(&resolved_dom);
+            if needs_xpath_backslash_oracle {
+                // W3C XPath 1.0 has no backslash escape sequences: `addslashes()` turns `'` into `\'`,
+                // which STILL contains an unescaped quote closing `'...'` in XPath 1.0!
+                hole_cs = hole_cs.union(MapleCharSet128::from_bytes(b"'\"\\"));
+            }
+            let hole_excl = effective_hole_exclusions(&resolved_dom);
+
+            if has_concrete_context || html_host.is_some() {
+                if let Some(witness) =
+                    run_differential_oracle(g, &prefix, &suffix, hole_cs, &hole_excl)
+                {
+                    self.verified_count += 1;
+                    let trace = custom_trace
+                        .unwrap_or_else(|| self.build_direct_sink_trace(&trace_val, span, rule_id));
+                    let msg = rule_by_id(rule_id)
+                        .map(|r| r.description.to_string())
+                        .unwrap_or_else(|| "Injection vulnerability detected.".to_string());
+                    self.emit_finding(rule_id, span, msg, witness.to_string(), true, trace);
+                    return;
+                }
+                // Differential noninterference PROVED SAFE for exact concrete template!
+                self.refuted_count += 1;
+                return;
+            }
+
+            // Pure opaque symbolic hole (no surrounding prefix/suffix): test directly with probes
+            // so `echo $x`, `system($x)`, `fopen($x)` still get formal witnesses when vulnerable!
+            if let Some(witness) = run_differential_oracle(g, "", "", hole_cs, &hole_excl) {
+                self.verified_count += 1;
+                let trace = custom_trace
+                    .unwrap_or_else(|| self.build_direct_sink_trace(&trace_val, span, rule_id));
+                let msg = rule_by_id(rule_id)
+                    .map(|r| r.description.to_string())
+                    .unwrap_or_else(|| "Injection vulnerability detected.".to_string());
+                self.emit_finding(rule_id, span, msg, witness.to_string(), true, trace);
+                return;
+            }
+            if (resolved_dom.hazards & hazard_mask) == 0 {
+                self.refuted_count += 1;
+                return;
+            }
+        } else if (resolved_dom.hazards & hazard_mask) == 0 {
+            self.refuted_count += 1;
+            return;
+        }
+
+        // Unrefuted tainted flow without a grammar-specific oracle (e.g. Deserialization, TrustBoundary, SSTI).
+        let trace =
+            custom_trace.unwrap_or_else(|| self.build_direct_sink_trace(&trace_val, span, rule_id));
+        let msg = rule_by_id(rule_id)
+            .map(|r| r.description.to_string())
+            .unwrap_or_else(|| "Tainted data reaches security sink.".to_string());
+        self.emit_finding(
+            rule_id,
+            span,
+            msg,
+            format!(
+                "untrusted source ({:#x}) reaches sink",
+                resolved_dom.source_bits
+            ),
+            false,
+            trace,
+        );
+    }
+}

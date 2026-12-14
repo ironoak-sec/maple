@@ -4,7 +4,7 @@
 //! and WHATWG HTML5 + W3C SVG 2 + MathML Core active-content specifications —
 //! zero regex signature lists, zero external dependencies.
 
-use crate::vm::VmFinding;
+use crate::VmFinding;
 
 // =============================================================================
 // 1. Formal ISO SQL Injection Payload Folding Oracle

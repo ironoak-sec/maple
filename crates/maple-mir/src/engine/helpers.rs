@@ -1,0 +1,900 @@
+//! Pure differential oracle, template affix/hole extraction, string-domain
+//! safety, Base64, numeric limit/parser lookup, and type/name utilities.
+
+use ironoak_hir::BinOp;
+use maple_abi::{ALL_INJECTION_HAZ, ALL_SOURCE_BITS, HAZ_PATH, MapleCharSet128};
+use maple_lower::catalog;
+use maple_lower::charset::hazards_cleared_by_charset;
+use maple_lower::host_context::HtmlHostContext;
+use maple_vm::oracle::{NoninterferenceWitness, SinkGrammar, check_noninterference};
+
+use crate::ir::{AllocKind, MirType, Operand, Place};
+use crate::state::{DeallocKind, MemFault, MirState, MirVal, NumInterval, StrDomain, StrPiece};
+use crate::summary::SinkTemplate;
+
+use super::exec::ExecState;
+
+/// Runs Maple's Differential Noninterference Oracle over template `(prefix, suffix)`
+/// constrained by attacker character set `charset` and `excluded_substrings`.
+pub(super) fn run_differential_oracle(
+    grammar: SinkGrammar,
+    prefix: &str,
+    suffix: &str,
+    charset: MapleCharSet128,
+    excluded_substrings: &[String],
+) -> Option<NoninterferenceWitness> {
+    let benign_token = benign_token_for_charset(charset);
+    let benign_out = format!("{prefix}{benign_token}{suffix}");
+
+    for &(_label, raw_probe) in grammar.adversarial_probes() {
+        let filtered: String = raw_probe
+            .bytes()
+            .filter(|&b| b >= 128 || charset.contains_byte(b))
+            .map(char::from)
+            .collect();
+        if filtered.is_empty() {
+            continue;
+        }
+        if excluded_substrings
+            .iter()
+            .any(|excl| !excl.is_empty() && filtered.contains(excl.as_str()))
+        {
+            continue;
+        }
+        let attack_out = format!("{prefix}{filtered}{suffix}");
+        if let Some(witness) = check_noninterference(grammar, &benign_out, &attack_out) {
+            return Some(witness);
+        }
+    }
+    None
+}
+
+pub(super) fn benign_token_for_charset(charset: MapleCharSet128) -> String {
+    let candidate = "mapleval1";
+    let filtered: String = candidate
+        .bytes()
+        .filter(|&b| charset.contains_byte(b))
+        .map(char::from)
+        .collect();
+    if !filtered.is_empty() {
+        return filtered;
+    }
+    for b in b'a'..=b'z' {
+        if charset.contains_byte(b) {
+            return (b as char).to_string();
+        }
+    }
+    for b in b'0'..=b'9' {
+        if charset.contains_byte(b) {
+            return (b as char).to_string();
+        }
+    }
+    "1".to_string()
+}
+
+/// Reconstructs `(prefix, suffix, has_concrete_context)` around the first tainted hole
+/// of `dom`, optionally wrapping inside a host HTML5 syntactic slot.
+pub(super) fn extract_template_affixes(
+    dom: &StrDomain,
+    html_host: Option<&HtmlHostContext>,
+) -> (String, String, bool) {
+    let mut prefix = String::new();
+    let mut suffix = String::new();
+    let mut saw_tainted_hole = false;
+
+    for piece in &dom.pieces {
+        match piece {
+            StrPiece::Lit(s) => {
+                if !saw_tainted_hole {
+                    prefix.push_str(s);
+                } else {
+                    suffix.push_str(s);
+                }
+            }
+            StrPiece::Hole { source_bits, .. } => {
+                if !saw_tainted_hole && *source_bits != 0 {
+                    saw_tainted_hole = true;
+                } else if saw_tainted_hole {
+                    suffix.push_str("mapleval");
+                } else {
+                    prefix.push_str("mapleval");
+                }
+            }
+        }
+    }
+
+    let has_inner_context = !prefix.is_empty() || !suffix.is_empty();
+
+    if let Some(host) = html_host {
+        const MARKER: &str = "__MAPLE_H0__";
+        let wrapped = host.wrap_template(&format!("{prefix}{MARKER}{suffix}"));
+        if let Some((wp, ws)) = wrapped.split_once(MARKER) {
+            return (wp.to_string(), ws.to_string(), true);
+        }
+    }
+
+    (prefix, suffix, has_inner_context)
+}
+
+pub(super) fn extract_template_holes(
+    tpl: &str,
+    syntax: catalog::TemplateSyntax,
+) -> Vec<(usize, usize, String, bool)> {
+    let mut holes = Vec::new();
+    match syntax {
+        catalog::TemplateSyntax::BraceDouble => {
+            let bytes = tpl.as_bytes();
+            let mut i = 0usize;
+            while i + 3 < bytes.len() {
+                if bytes[i..].starts_with(b"{{{")
+                    && let Some(rel) = tpl[i + 3..].find("}}}")
+                {
+                    let inner = tpl[i + 3..i + 3 + rel].trim();
+                    let var = inner
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    holes.push((i, i + 3 + rel + 3, var, true));
+                    i = i + 3 + rel + 3;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"{!!")
+                    && let Some(rel) = tpl[i + 3..].find("!!}")
+                {
+                    let inner = tpl[i + 3..i + 3 + rel].trim();
+                    let var = inner
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    holes.push((i, i + 3 + rel + 3, var, true));
+                    i = i + 3 + rel + 3;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"{{")
+                    && let Some(rel) = tpl[i + 2..].find("}}")
+                {
+                    let inner = tpl[i + 2..i + 2 + rel].trim();
+                    let var = inner
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    let raw = inner.split('|').skip(1).any(|flt| {
+                        let f = flt.trim().to_ascii_lowercase();
+                        matches!(f.as_str(), "safe" | "raw" | "unescape")
+                    });
+                    holes.push((i, i + 2 + rel + 2, var, raw));
+                    i = i + 2 + rel + 2;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+        catalog::TemplateSyntax::Erb {
+            require_explicit_escape,
+        } => {
+            let bytes = tpl.as_bytes();
+            let mut i = 0usize;
+            while i + 4 < bytes.len() {
+                if bytes[i..].starts_with(b"<%=")
+                    && let Some(rel) = tpl[i + 3..].find("%>")
+                {
+                    let inner = tpl[i + 3..i + 3 + rel].trim();
+                    let low = inner.to_ascii_lowercase();
+                    let raw = low.contains("raw(")
+                        || low.contains(".html_safe")
+                        || (require_explicit_escape
+                            && !low.starts_with("h(")
+                            && !low.contains("html_escape")
+                            && !low.contains("escape_html"));
+                    let var = inner
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .find(|s| !s.is_empty())
+                        .unwrap_or("")
+                        .to_string();
+                    holes.push((i, i + 3 + rel + 2, var, raw));
+                    i = i + 3 + rel + 2;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+        catalog::TemplateSyntax::Xslt => {
+            if tpl.to_ascii_lowercase().contains("disable-output-escaping") {
+                holes.push((0, tpl.len(), String::new(), true));
+            }
+        }
+    }
+    holes
+}
+
+/// Detects standard ISO SQL statement shapes in a concrete template skeleton for
+/// zero-catalog embedded sink verification (Theorem 2).
+/// Recursively flattens leaf element values from nested array/list regions (bounded depth 3)
+/// in deterministic index order so `new String[]{"echo", "hello"}` and `new String[]{bar}`
+/// expose their exact elements cleanly.
+pub(super) fn collect_region_leaf_vals(
+    val: &MirVal,
+    regions: &[crate::state::MemoryRegion],
+    depth: usize,
+    out: &mut Vec<MirVal>,
+) {
+    if depth >= 3 {
+        out.push(val.clone());
+        return;
+    }
+    if let Some(ptr) = &val.ptr
+        && let Some(reg) = regions.get(ptr.region.index())
+        && (!reg.elems.is_empty() || reg.any_elem.is_some())
+    {
+        let start_len = out.len();
+        let mut keys: Vec<i64> = reg.elems.keys().copied().collect();
+        keys.sort_unstable();
+        for k in keys {
+            if let Some(ev) = reg.elems.get(&k)
+                && (ev.ptr.is_some()
+                    || ev.str_dom.exact_lit.is_some()
+                    || ev.str_dom.source_bits != 0)
+            {
+                collect_region_leaf_vals(ev, regions, depth + 1, out);
+            }
+        }
+        if let Some(ref unk) = reg.any_elem
+            && (unk.ptr.is_some()
+                || unk.str_dom.exact_lit.is_some()
+                || unk.str_dom.source_bits != 0)
+        {
+            collect_region_leaf_vals(unk, regions, depth + 1, out);
+        }
+        if out.len() > start_len {
+            return;
+        }
+    }
+    out.push(val.clone());
+}
+
+pub(super) fn detect_embedded_sql_skeleton(skeleton: &str) -> bool {
+    let up = skeleton.to_ascii_uppercase();
+    let trimmed = up.trim_start();
+    (trimmed.starts_with("SELECT ") && trimmed.contains(" FROM "))
+        || trimmed.starts_with("INSERT INTO ")
+        || (trimmed.starts_with("UPDATE ") && trimmed.contains(" SET "))
+        || trimmed.starts_with("DELETE FROM ")
+}
+
+pub(super) fn base64_encode_bytes(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub(super) fn base64_decode_str(input: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+pub(super) fn effective_hole_charset(dom: &StrDomain) -> MapleCharSet128 {
+    let mut acc = MapleCharSet128::EMPTY;
+    let mut saw_hole = false;
+    for piece in &dom.pieces {
+        if let StrPiece::Hole {
+            source_bits,
+            charset,
+            ..
+        } = piece
+            && *source_bits != 0
+        {
+            acc = acc.union(*charset);
+            saw_hole = true;
+        }
+    }
+    if saw_hole { acc } else { dom.charset }
+}
+
+pub(super) fn effective_hole_exclusions(dom: &StrDomain) -> Vec<String> {
+    let mut out = dom.excluded_substrings.clone();
+    let mut hole_sets: Vec<&[String]> = Vec::new();
+    for piece in &dom.pieces {
+        if let StrPiece::Hole {
+            source_bits,
+            excluded_substrings,
+            ..
+        } = piece
+            && *source_bits != 0
+        {
+            hole_sets.push(excluded_substrings.as_slice());
+        }
+    }
+    if let Some((first, rest)) = hole_sets.split_first() {
+        for excl in *first {
+            if rest.iter().all(|s| s.contains(excl)) && !out.contains(excl) {
+                out.push(excl.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Extended safety check covering both outer `StrDomain` and per-piece `StrPiece::Hole`
+/// exclusions (e.g. Python `if '../' in bar: return; open(f"/data/{bar}")`).
+pub(super) fn str_dom_provably_safe(dom: &StrDomain, hazard_mask: u64) -> bool {
+    if dom.is_provably_safe_for_hazard(hazard_mask) {
+        return true;
+    }
+    if !dom.pieces.is_empty() {
+        let mut saw_tainted_hole = false;
+        let mut all_holes_safe = true;
+        for piece in &dom.pieces {
+            if let StrPiece::Hole {
+                source_bits,
+                charset,
+                hazards,
+                excluded_substrings,
+                ..
+            } = piece
+                && *source_bits != 0
+            {
+                saw_tainted_hole = true;
+                let remaining = (hazard_mask & *hazards) & !hazards_cleared_by_charset(*charset);
+                let path_blocked =
+                    remaining == HAZ_PATH && excluded_substrings.iter().any(|s| s == "..");
+                if remaining != 0 && !path_blocked {
+                    all_holes_safe = false;
+                    break;
+                }
+            }
+        }
+        if saw_tainted_hole && all_holes_safe {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks if a single-argument HTTP header string starts with `"Location:"` (case-insensitive,
+/// tolerating optional leading quotes/whitespace such as `header("'Location: " . $u . "'")`)
+/// and returns a `MirVal` representing the redirect URL portion.
+pub(super) fn extract_location_header_value(arg0: &MirVal) -> Option<MirVal> {
+    let first_lit = match arg0.str_dom.pieces.first() {
+        Some(StrPiece::Lit(s)) => s.as_str(),
+        _ => return None,
+    };
+    if !crate::state::is_location_header_prefix(first_lit) {
+        return None;
+    }
+    let after_colon = crate::state::strip_location_header_prefix(first_lit)?;
+    let mut new_pieces = Vec::with_capacity(arg0.str_dom.pieces.len());
+    if !after_colon.is_empty() {
+        new_pieces.push(StrPiece::Lit(after_colon.to_string()));
+    }
+    new_pieces.extend(arg0.str_dom.pieces[1..].iter().cloned());
+
+    let mut out = arg0.clone();
+    out.str_dom.pieces = new_pieces;
+    Some(out)
+}
+
+pub(super) fn wrap_val_with_template(cand: &MirVal, tmpl: &SinkTemplate) -> MirVal {
+    if tmpl.prefix.is_empty() && tmpl.suffix.is_empty() {
+        return cand.clone();
+    }
+    let mut parts = Vec::new();
+    if !tmpl.prefix.is_empty() {
+        parts.push(StrDomain::constant(tmpl.prefix.clone()));
+    }
+    parts.push(cand.str_dom.clone());
+    if !tmpl.suffix.is_empty() {
+        parts.push(StrDomain::constant(tmpl.suffix.clone()));
+    }
+    let mut out = cand.clone();
+    out.str_dom = StrDomain::concat(&parts);
+    out
+}
+
+pub(super) fn format_str_domain(fmt: &StrDomain, args: &[MirVal], mir: &MirState) -> StrDomain {
+    let Some(fmt_lit) = &fmt.exact_lit else {
+        let mut parts = vec![fmt.clone()];
+        parts.extend(args.iter().map(|a| mir.resolve_str_domain(a)));
+        return StrDomain::concat(&parts);
+    };
+
+    let bytes = fmt_lit.as_bytes();
+    let mut parts = Vec::new();
+    let mut lit_buf = String::new();
+    let mut arg_idx = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'%' {
+                lit_buf.push('%');
+                i += 2;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < bytes.len()
+                && matches!(
+                    bytes[j],
+                    b'-' | b'+' | b' ' | b'#' | b'0'..=b'9' | b'.' | b'*' | b'h' | b'l' | b'z'
+                )
+            {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                let spec = bytes[j];
+                if !lit_buf.is_empty() {
+                    parts.push(StrDomain::constant(std::mem::take(&mut lit_buf)));
+                }
+                if matches!(
+                    spec,
+                    b'd' | b'i'
+                        | b'u'
+                        | b'o'
+                        | b'x'
+                        | b'X'
+                        | b'f'
+                        | b'F'
+                        | b'e'
+                        | b'E'
+                        | b'g'
+                        | b'G'
+                ) {
+                    parts.push(StrDomain::numeric_clean());
+                } else if let Some(av) = args.get(arg_idx) {
+                    parts.push(mir.resolve_str_domain(av));
+                }
+                arg_idx += 1;
+                i = j + 1;
+                continue;
+            }
+        }
+        // Brace format placeholders (`{}`, `{0}`, `{:?}`, `{name}`) used in Rust/Python/C#.
+        if bytes[i] == b'{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                lit_buf.push('{');
+                i += 2;
+                continue;
+            }
+            if let Some(rel_close) = fmt_lit[i + 1..].find('}') {
+                let inner = &fmt_lit[i + 1..i + 1 + rel_close];
+                if !lit_buf.is_empty() {
+                    parts.push(StrDomain::constant(std::mem::take(&mut lit_buf)));
+                }
+                let explicit_idx = inner
+                    .split(':')
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok());
+                let target_idx = explicit_idx.unwrap_or(arg_idx);
+                if let Some(av) = args.get(target_idx) {
+                    if av.ty.is_numeric() || matches!(av.ty, MirType::Bool) {
+                        parts.push(StrDomain::numeric_clean());
+                    } else {
+                        parts.push(mir.resolve_str_domain(av));
+                    }
+                }
+                if explicit_idx.is_none() {
+                    arg_idx += 1;
+                }
+                i = i + 1 + rel_close + 1;
+                continue;
+            }
+        }
+        lit_buf.push(bytes[i] as char);
+        i += 1;
+    }
+    if !lit_buf.is_empty() {
+        parts.push(StrDomain::constant(lit_buf));
+    }
+    StrDomain::concat(&parts)
+}
+
+pub(super) fn is_stdout_stderr_receiver(recv_lower: Option<&str>) -> bool {
+    let Some(r) = recv_lower else {
+        return false;
+    };
+    let clean = r.trim();
+    matches!(
+        clean,
+        "system.out"
+            | "system.err"
+            | "console"
+            | "stdout"
+            | "stderr"
+            | "std::cout"
+            | "std::cerr"
+            | "cout"
+            | "cerr"
+            | "process.stdout"
+            | "process.stderr"
+            | "sys.stdout"
+            | "sys.stderr"
+    ) || clean.ends_with(".system.out")
+        || clean.ends_with(".system.err")
+}
+
+/// Resolves standard language numeric boundary constants (`Byte.MAX_VALUE`, `Integer.MAX_VALUE`,
+/// `sbyte.MaxValue`, `double.MaxValue`, `CHAR_MAX`, `INT_MAX`, `i32::MAX`, etc.).
+pub(super) fn lookup_numeric_limit_const(path: &str) -> Option<MirVal> {
+    let i8_t = MirType::Int {
+        bits: 8,
+        signed: true,
+    };
+    let u8_t = MirType::Int {
+        bits: 8,
+        signed: false,
+    };
+    let i16_t = MirType::Int {
+        bits: 16,
+        signed: true,
+    };
+    let u16_t = MirType::Int {
+        bits: 16,
+        signed: false,
+    };
+    let i32_t = MirType::Int {
+        bits: 32,
+        signed: true,
+    };
+    let u32_t = MirType::Int {
+        bits: 32,
+        signed: false,
+    };
+    let i64_t = MirType::Int {
+        bits: 64,
+        signed: true,
+    };
+    let u64_t = MirType::Int {
+        bits: 64,
+        signed: false,
+    };
+    let f32_t = MirType::Float { bits: 32 };
+    let f64_t = MirType::Float { bits: 64 };
+
+    let norm_owned = path.replace("::", ".");
+    let norm = norm_owned
+        .strip_prefix("java.lang.")
+        .or_else(|| norm_owned.strip_prefix("System."))
+        .unwrap_or(norm_owned.as_str());
+    match norm {
+        "Byte.MAX_VALUE" | "sbyte.MaxValue" | "SByte.MaxValue" | "SCHAR_MAX" | "CHAR_MAX"
+        | "i8.MAX" => Some(MirVal::from_int(i128::from(i8::MAX), i8_t)),
+        "Byte.MIN_VALUE" | "sbyte.MinValue" | "SByte.MinValue" | "SCHAR_MIN" | "CHAR_MIN"
+        | "i8.MIN" => Some(MirVal::from_int(i128::from(i8::MIN), i8_t)),
+        "byte.MaxValue" | "Byte.MaxValue" | "UCHAR_MAX" | "u8.MAX" => {
+            Some(MirVal::from_int(i128::from(u8::MAX), u8_t))
+        }
+        "byte.MinValue" | "Byte.MinValue" | "u8.MIN" => Some(MirVal::from_int(0, u8_t)),
+        "Short.MAX_VALUE" | "short.MaxValue" | "Int16.MaxValue" | "SHRT_MAX" | "i16.MAX" => {
+            Some(MirVal::from_int(i128::from(i16::MAX), i16_t))
+        }
+        "Short.MIN_VALUE" | "short.MinValue" | "Int16.MinValue" | "SHRT_MIN" | "i16.MIN" => {
+            Some(MirVal::from_int(i128::from(i16::MIN), i16_t))
+        }
+        "ushort.MaxValue" | "UInt16.MaxValue" | "USHRT_MAX" | "u16.MAX" => {
+            Some(MirVal::from_int(i128::from(u16::MAX), u16_t))
+        }
+        "ushort.MinValue" | "UInt16.MinValue" | "u16.MIN" => Some(MirVal::from_int(0, u16_t)),
+        "Integer.MAX_VALUE" | "int.MaxValue" | "Int32.MaxValue" | "INT_MAX" | "i32.MAX" => {
+            Some(MirVal::from_int(i128::from(i32::MAX), i32_t))
+        }
+        "Integer.MIN_VALUE" | "int.MinValue" | "Int32.MinValue" | "INT_MIN" | "i32.MIN" => {
+            Some(MirVal::from_int(i128::from(i32::MIN), i32_t))
+        }
+        "uint.MaxValue" | "UInt32.MaxValue" | "UINT_MAX" | "u32.MAX" => {
+            Some(MirVal::from_int(i128::from(u32::MAX), u32_t))
+        }
+        "uint.MinValue" | "UInt32.MinValue" | "u32.MIN" => Some(MirVal::from_int(0, u32_t)),
+        "Long.MAX_VALUE" | "long.MaxValue" | "Int64.MaxValue" | "LONG_MAX" | "LLONG_MAX"
+        | "i64.MAX" => Some(MirVal::from_int(i128::from(i64::MAX), i64_t)),
+        "Long.MIN_VALUE" | "long.MinValue" | "Int64.MinValue" | "LONG_MIN" | "LLONG_MIN"
+        | "i64.MIN" => Some(MirVal::from_int(i128::from(i64::MIN), i64_t)),
+        "ulong.MaxValue" | "UInt64.MaxValue" | "ULONG_MAX" | "ULLONG_MAX" | "SIZE_MAX"
+        | "u64.MAX" => Some(MirVal::from_int(i128::from(u64::MAX), u64_t)),
+        "ulong.MinValue" | "UInt64.MinValue" | "u64.MIN" => Some(MirVal::from_int(0, u64_t)),
+        "Float.MAX_VALUE" | "float.MaxValue" | "Single.MaxValue" | "FLT_MAX" | "f32.MAX" => {
+            Some(MirVal::from_float(f64::from(f32::MAX), f32_t))
+        }
+        "Float.MIN_VALUE" => Some(MirVal::from_float(f64::from(f32::MIN_POSITIVE), f32_t)),
+        "float.MinValue" | "Single.MinValue" | "f32.MIN" => {
+            Some(MirVal::from_float(f64::from(f32::MIN), f32_t))
+        }
+        "Double.MAX_VALUE" | "double.MaxValue" | "Double.MaxValue" | "DBL_MAX" | "f64.MAX" => {
+            Some(MirVal::from_float(f64::MAX, f64_t))
+        }
+        "Double.MIN_VALUE" => Some(MirVal::from_float(f64::MIN_POSITIVE, f64_t)),
+        "double.MinValue" | "Double.MinValue" | "f64.MIN" => {
+            Some(MirVal::from_float(f64::MIN, f64_t))
+        }
+        _ => None,
+    }
+}
+
+/// Unwraps a local copy or numeric cast chain (`(long)data`) to its underlying source [`Place`].
+pub(super) fn unwrap_value_place(op: &Operand, state: &ExecState) -> Option<Place> {
+    let Operand::Copy(mut place) = op.clone() else {
+        return None;
+    };
+    for _ in 0..8 {
+        if let Place::Local(id) = &place {
+            if let Some(orig) = state.cast_sources.get(id) {
+                place = orig.clone();
+                continue;
+            }
+            if let Some(orig) = state.copy_aliases.get(id) {
+                place = orig.clone();
+                continue;
+            }
+        }
+        break;
+    }
+    Some(place)
+}
+
+/// Resolves standard cross-language numeric parsers to `(exact_target_type, inherently_external)`.
+pub(super) fn resolve_numeric_parser_type(
+    lang: &str,
+    leaf: &str,
+    full: &str,
+    is_random_recv: bool,
+) -> Option<(MirType, bool)> {
+    let i8_t = MirType::Int {
+        bits: 8,
+        signed: true,
+    };
+    let u8_t = MirType::Int {
+        bits: 8,
+        signed: false,
+    };
+    let i16_t = MirType::Int {
+        bits: 16,
+        signed: true,
+    };
+    let u16_t = MirType::Int {
+        bits: 16,
+        signed: false,
+    };
+    let i32_t = MirType::Int {
+        bits: 32,
+        signed: true,
+    };
+    let u32_t = MirType::Int {
+        bits: 32,
+        signed: false,
+    };
+    let i64_t = MirType::Int {
+        bits: 64,
+        signed: true,
+    };
+    let u64_t = MirType::Int {
+        bits: 64,
+        signed: false,
+    };
+    let f32_t = MirType::Float { bits: 32 };
+    let f64_t = MirType::Float { bits: 64 };
+
+    match leaf {
+        // Java `Byte.parseByte`, `Short.parseShort`, `Integer.parseInt`, `Long.parseLong`, `Float.parseFloat`, `Double.parseDouble`
+        "parsebyte" => Some((i8_t, false)),
+        "parseshort" => Some((i16_t, false)),
+        "parseint" => Some((i32_t, false)),
+        "parselong" => Some((i64_t, false)),
+        "parsefloat" => Some((f32_t, false)),
+        "parsedouble" => Some((f64_t, false)),
+        // C# `Convert.To*`
+        "tosbyte" => Some((i8_t, false)),
+        "tobyte" => Some((u8_t, false)),
+        "toint16" => Some((i16_t, false)),
+        "touint16" => Some((u16_t, false)),
+        "toint32" => Some((i32_t, false)),
+        "touint32" => Some((u32_t, false)),
+        "toint64" => Some((i64_t, false)),
+        "touint64" => Some((u64_t, false)),
+        "tosingle" => Some((f32_t, false)),
+        "todouble" => Some((f64_t, false)),
+        // Java `Scanner.nextByte/nextShort/nextInt/nextLong/nextFloat/nextDouble` (NEVER on `Random`!)
+        "nextbyte" if !is_random_recv => Some((i8_t, true)),
+        "nextshort" if !is_random_recv => Some((i16_t, true)),
+        "nextint" if !is_random_recv => Some((i32_t, true)),
+        "nextlong" if !is_random_recv => Some((i64_t, true)),
+        "nextfloat" if !is_random_recv => Some((f32_t, true)),
+        "nextdouble" if !is_random_recv => Some((f64_t, true)),
+        // C/C++ stdlib parsers
+        "atoi" => Some((i32_t, false)),
+        "atol" | "atoll" | "strtol" | "strtoll" => Some((i64_t, false)),
+        "strtoul" | "strtoull" => Some((u64_t, false)),
+        "strtof" => Some((f32_t, false)),
+        "atof" | "strtod" => Some((f64_t, false)),
+        // PHP / Python numeric casts
+        "intval" | "int" => Some((i32_t, false)),
+        "floatval" | "float" => Some((f64_t, false)),
+        // C# `T.Parse(...)`
+        "parse" => {
+            let prefix = full.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+            let base = prefix.rsplit('.').next().unwrap_or(prefix);
+            match base {
+                "sbyte" => Some((i8_t, false)),
+                "byte" => Some((if lang == "csharp" { u8_t } else { i8_t }, false)),
+                "short" | "int16" => Some((i16_t, false)),
+                "ushort" | "uint16" => Some((u16_t, false)),
+                "int" | "int32" => Some((i32_t, false)),
+                "uint" | "uint32" => Some((u32_t, false)),
+                "long" | "int64" => Some((i64_t, false)),
+                "ulong" | "uint64" => Some((u64_t, false)),
+                "float" | "single" => Some((f32_t, false)),
+                "double" | "decimal" => Some((f64_t, false)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn lookup_source_expr_flex(lang: &str, path: &str) -> Option<u64> {
+    if let Some(m) = catalog::lookup_source_expr(lang, path) {
+        return Some(m);
+    }
+    if matches!(lang, "php" | "php_only") && !path.starts_with('$') {
+        let with_dollar = format!("${path}");
+        if let Some(m) = catalog::lookup_source_expr(lang, &with_dollar) {
+            return Some(m);
+        }
+    }
+    None
+}
+
+pub(super) fn tainted_val_from_mask(
+    mask: u64,
+    origin_var: Option<String>,
+    origin_span: Option<(u32, u32)>,
+) -> MirVal {
+    let src = mask & ALL_SOURCE_BITS;
+    let haz = mask & ALL_INJECTION_HAZ;
+    let mut v = MirVal::tainted_str(src, haz, origin_var, origin_span);
+    v.num.external = true;
+    v
+}
+
+pub(super) fn parse_wide_or_raw_c_string(text: &str) -> Option<String> {
+    let t = text.trim();
+    let stripped = t
+        .strip_prefix("L\"")
+        .or_else(|| t.strip_prefix("u\""))
+        .or_else(|| t.strip_prefix("U\""))
+        .or_else(|| t.strip_prefix("u8\""))?;
+    let body = stripped.strip_suffix('"')?;
+    Some(body.to_string())
+}
+
+pub(super) fn combine_ptr_idx(offset: &NumInterval, idx: &NumInterval) -> NumInterval {
+    if offset.exact_val() == Some(0) {
+        return idx.clone();
+    }
+    NumInterval::eval_binop(BinOp::Add, offset, idx, i64_type()).0
+}
+
+pub(super) fn flip_cmp(op: BinOp) -> Option<BinOp> {
+    match op {
+        BinOp::Eq => Some(BinOp::Eq),
+        BinOp::Ne => Some(BinOp::Ne),
+        BinOp::Lt => Some(BinOp::Gt),
+        BinOp::Le => Some(BinOp::Ge),
+        BinOp::Gt => Some(BinOp::Lt),
+        BinOp::Ge => Some(BinOp::Le),
+        _ => None,
+    }
+}
+
+pub(super) fn alloc_kind_to_dealloc(kind: AllocKind) -> DeallocKind {
+    match kind {
+        AllocKind::NewScalar => DeallocKind::DeleteScalar,
+        AllocKind::NewArray => DeallocKind::DeleteArray,
+        _ => DeallocKind::Free,
+    }
+}
+
+pub(super) fn fault_span(fault: &MemFault) -> (u32, u32) {
+    match *fault {
+        MemFault::NullDeref { span, .. }
+        | MemFault::UseAfterFree { span, .. }
+        | MemFault::DoubleFree { span, .. }
+        | MemFault::InvalidFree { span, .. }
+        | MemFault::OobRead { span, .. }
+        | MemFault::BufferOverflow { span, .. }
+        | MemFault::UninitializedRead { span, .. } => span,
+    }
+}
+
+pub(super) fn mir_type_hint_str(ty: &MirType) -> Option<String> {
+    match ty {
+        MirType::Bool => Some("bool".into()),
+        MirType::Int { bits, signed } => Some(format!("{}{bits}", if *signed { "i" } else { "u" })),
+        MirType::Float { bits } => Some(format!("f{bits}")),
+        MirType::Str => Some("string".into()),
+        _ => None,
+    }
+}
+
+pub(super) fn simple_type_name(raw: &str) -> &str {
+    let base = raw.split('<').next().unwrap_or(raw).trim();
+    base.rsplit([':', '.', '\\', '/'])
+        .next()
+        .unwrap_or(base)
+        .trim()
+}
+
+pub(super) fn split_qualified(callee: &str) -> (Option<&str>, &str) {
+    if let Some((prefix, tail)) = callee.rsplit_once("::") {
+        let cls = simple_type_name(prefix);
+        return ((!cls.is_empty()).then_some(cls), tail.trim());
+    }
+    if let Some((prefix, tail)) = callee.rsplit_once('.') {
+        let cls = simple_type_name(prefix);
+        return ((!cls.is_empty()).then_some(cls), tail.trim());
+    }
+    (None, callee)
+}
+
+#[inline]
+pub(super) const fn u64_type() -> MirType {
+    MirType::Int {
+        bits: 64,
+        signed: false,
+    }
+}
+
+#[inline]
+pub(super) const fn i64_type() -> MirType {
+    MirType::Int {
+        bits: 64,
+        signed: true,
+    }
+}

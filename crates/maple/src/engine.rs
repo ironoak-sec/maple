@@ -4,19 +4,16 @@
 //! 1. Recursive file discovery + parallel file reading on 8 MiB worker threads.
 //! 2. Parallel Ironoak CST parsing (`Parser::with_limits`, per-worker reuse),
 //!    assembly SIMD line indexing (`maple_runtime::index_lines`), assembly SIMD
-//!    prefiltering (`maple_runtime::scan_bytes`), `ironoak-hir` + `maple-lower`
-//!    Micro-IR compilation, unified IaC/CDK evaluation (`maple_verify::analyze_iac_file`),
+//!    prefiltering (`maple_runtime::scan_bytes`), unified `maple-mir` lowering
+//!    (`ironoak-hir` -> `MirModule`), unified IaC/CDK evaluation
+//!    (`maple_verify::analyze_iac_file` + `maple_vm::evaluate_declarative_world`),
 //!    polyglot static checks (`maple_verify::analyze_polyglot_static_file`), and
 //!    optional `.ioq` rule evaluation (`ironoak-ir`).
-//! 3. Closed-world cross-file linking (`maple_lower::link_workspace`) + 3-pass
-//!    assembly solver (`maple_runtime::{solve_cfg_summary_only_with_masks,
-//!    compose_summaries, solve_cfg_with_masks}`):
-//!    - Pass 1 (bottom-up topological order): leaf/local summary synthesis.
-//!    - Pass 2 (assembly Kleene closure): transitive inter-procedural composition.
-//!    - Pass 3 (parallel 8 MiB workers): final taint, CharSet128, typestate,
-//!      bounds, memory-leak, and `maple-verify` grammar/path/URL verification.
+//! 3. Single unified Maple MIR workspace verification (`maple_mir::analyze_workspace_mir`)
+//!    for intra- and inter-procedural taint, CharSet128, interval, memory-safety,
+//!    typestate, SMT, and differential AST noninterference verification.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,25 +23,15 @@ use ironoak::{
     Error as ParseError, Language, Limits, ParallelConfig, Parser, Tree, choose_workers_for_lengths,
 };
 use ironoak_ir::{FileId, FileIr, WorkspaceIr, lower_tree};
-use maple_abi::{
-    ALL_SOURCE_BITS, HAZ_XSS, MAPLE_ERR_HIT_CAP, MAPLE_ERR_KEY_CAP, MAPLE_MAX_PARAMS,
-    MAPLE_NO_BLOCK, MAPLE_NO_ORIGIN, MapleCharSet128, MapleFuncSummary, MapleHit, MapleNeedle,
-    MapleSummaryEdge, OP_CALL_SUMMARY, OP_CHARSET_SINK, OP_INT_CHECK, OP_SINK, OP_TYPESTATE,
-    TS_ALLOCATED, TS_FREED,
-};
-use maple_lower::{
-    DirectFinding, LinkedWorkspace, LoweredFile, LoweredFunction, SinkMeta, link_workspace,
-    lower_file, rule_by_id,
-};
-use maple_runtime::{
-    SolverScratch, compose_summaries, index_lines, scan_bytes, solve_cfg_summary_only_with_masks,
-    solve_cfg_with_masks,
-};
+use maple_abi::MapleNeedle;
+use maple_lower::host_context::HtmlHostContextMap;
+use maple_lower::rule_by_id;
+use maple_mir::ir::MirModule;
+use maple_mir::{MirFinding, analyze_workspace_mir, lower_file_to_mir};
+use maple_runtime::{index_lines, scan_bytes};
 use maple_verify::{
-    DifferentialVerdict, EmbeddedLang, HoleConstraint, IacFinding, PathVerdict, UrlVerdict,
-    all_iac_rules, all_polyglot_static_rules, analyze_iac_file, analyze_polyglot_static_file,
-    detect_and_prove_embedded_shape, format_witness_chars, prove_differential_ast,
-    prove_path_containment, prove_url_origin_invariance,
+    IacFinding, all_iac_rules, all_polyglot_static_rules, analyze_iac_file,
+    analyze_polyglot_static_file,
 };
 
 use crate::ioq::evaluate_ioq_rules;
@@ -242,7 +229,8 @@ struct ParsedWork {
     file_idx: usize,
     line_offsets: Vec<u32>,
     parse_ok: bool,
-    lowered: Option<LoweredFile>,
+    mir_module: Option<MirModule>,
+    host_ctx: Option<HtmlHostContextMap>,
     iac_findings: Vec<IacFinding>,
     static_findings: Vec<IacFinding>,
     ir_file: Option<FileIr>,
@@ -325,17 +313,24 @@ fn run_pipeline(
                     file_idx: idx,
                     line_offsets,
                     parse_ok: false,
-                    lowered: None,
+                    mir_module: None,
+                    host_ctx: None,
                     iac_findings: Vec::new(),
                     static_findings: Vec::new(),
                     ir_file: None,
                 };
             };
 
-            let lowered = if run_sast && is_sast_language(lang_name) {
-                Some(lower_file(idx as u32, lang_name, path, &tree, src))
+            let (mir_module, host_ctx) = if run_sast && is_sast_language(lang_name) {
+                let mir_mod = lower_file_to_mir(idx as u32, lang_name, path, &tree, src);
+                let host = if lang_name == "php" {
+                    HtmlHostContextMap::parse_php(src)
+                } else {
+                    None
+                };
+                (Some(mir_mod), host)
             } else {
-                None
+                (None, None)
             };
 
             let mut iac_findings = if run_any_iac
@@ -414,7 +409,8 @@ fn run_pipeline(
                 file_idx: idx,
                 line_offsets,
                 parse_ok: true,
-                lowered,
+                mir_module,
+                host_ctx,
                 iac_findings,
                 static_findings,
                 ir_file,
@@ -431,9 +427,8 @@ fn run_pipeline(
         })
         .collect();
 
-    let mut lowered_files: Vec<LoweredFile> = Vec::new();
-    let mut file_direct_findings: Vec<(usize, DirectFinding)> = Vec::new();
-    let mut certified_safe_lines: HashSet<(String, &'static str, u32)> = HashSet::new();
+    let mut mir_modules: Vec<MirModule> = Vec::new();
+    let mut host_contexts: Vec<Option<HtmlHostContextMap>> = Vec::new();
     let mut ir_files: Vec<FileIr> = Vec::new();
     let mut findings: Vec<Finding> = Vec::new();
 
@@ -458,17 +453,9 @@ fn run_pipeline(
                 findings.push(convert_iac_finding(st, RulePack::Sast, frec));
             }
         }
-        if let Some(mut lf) = work.lowered {
-            for df in lf.direct_findings.drain(..) {
-                file_direct_findings.push((fidx, df));
-            }
-            for (rid, (s0, _)) in lf.certified_safe.drain(..) {
-                if let Some(rule) = rule_by_id(rid) {
-                    let (line, _) = byte_to_line_col(&frec.line_offsets, s0);
-                    certified_safe_lines.insert((frec.path.clone(), rule.id, line));
-                }
-            }
-            lowered_files.push(lf);
+        if let Some(mir_mod) = work.mir_module {
+            mir_modules.push(mir_mod);
+            host_contexts.push(work.host_ctx);
         }
         if let Some(ir) = work.ir_file {
             ir_files.push(ir);
@@ -476,72 +463,19 @@ fn run_pipeline(
     }
 
     // -------------------------------------------------------------------------
-    // Phase 2: Whole-Repo Bi-Abductive IPC + Closed-World Linking & 3-Pass Solver
+    // Phase 2: Single Unified Maple MIR Workspace Verification
     // -------------------------------------------------------------------------
-    if run_sast {
-        for (fidx, df) in file_direct_findings {
-            findings.push(direct_to_finding(&df, &files[fidx]));
-        }
+    if run_sast && !mir_modules.is_empty() {
+        let mir_out = analyze_workspace_mir(&mir_modules, &host_contexts, config.max_workers);
+        stats.functions_analyzed = mir_out.functions_analyzed;
+        stats.cross_file_edges = mir_out.resolved_edges;
+        stats.secondary_verified = mir_out.verified_count;
+        stats.secondary_suppressed = mir_out.refuted_count;
 
-        // Collect compact Maple-MVM file summaries BEFORE `link_workspace` consumes `lowered_files`.
-        let mut vm_summaries: Vec<maple_vm::VmFileSummary> =
-            Vec::with_capacity(lowered_files.len());
-        for lf in &mut lowered_files {
-            if let Some(summary) = lf.vm_summary.take() {
-                vm_summaries.push(summary);
+        for mf in &mir_out.findings {
+            if let Some(finding) = mir_to_finding(mf, &files) {
+                findings.push(finding);
             }
-        }
-
-        let mut ipc_edges = 0usize;
-        if vm_summaries.len() >= 2 {
-            let ipc_out = maple_vm::analyze_workspace_ipc(&vm_summaries);
-            ipc_edges = ipc_out.resolved_edges;
-            let mut ipc_finding_keys: HashSet<(String, &'static str, u32)> = HashSet::new();
-            for ipcf in &ipc_out.findings {
-                if let Some(finding) = ipc_to_finding(ipcf, &files) {
-                    if let Some(rule) = rule_by_id(ipcf.rule_id) {
-                        ipc_finding_keys.insert((
-                            finding.location.path.clone(),
-                            rule.id,
-                            finding.location.start_line,
-                        ));
-                    }
-                    findings.push(finding);
-                }
-            }
-            for (fid, rid, (s0, _)) in ipc_out.certified_safe {
-                if let Some(frec) = files.get(fid as usize)
-                    && let Some(rule) = rule_by_id(rid)
-                {
-                    let (line, _) = byte_to_line_col(&frec.line_offsets, s0);
-                    let key = (frec.path.clone(), rule.id, line);
-                    if !ipc_finding_keys.contains(&key) {
-                        certified_safe_lines.insert(key);
-                    }
-                }
-            }
-        }
-
-        let linked = link_workspace(lowered_files);
-        stats.functions_analyzed = linked.functions.len();
-        stats.cross_file_edges = linked.edges.len() + ipc_edges;
-
-        let (sast_findings, sec_suppressed, sec_verified) =
-            run_three_pass_solver(&linked, &files, config.max_workers);
-        stats.secondary_suppressed += sec_suppressed;
-        stats.secondary_verified += sec_verified;
-        for f in sast_findings {
-            if !certified_safe_lines.is_empty()
-                && certified_safe_lines.contains(&(
-                    f.location.path.clone(),
-                    f.rule_id.as_str(),
-                    f.location.start_line,
-                ))
-            {
-                stats.secondary_suppressed += 1;
-                continue;
-            }
-            findings.push(f);
         }
     }
 
@@ -623,860 +557,50 @@ fn run_pipeline(
 }
 
 // -----------------------------------------------------------------------------
-// 3-Pass Assembly Inter-Procedural Solver + `maple-verify` Provers
-// -----------------------------------------------------------------------------
-
-fn run_three_pass_solver(
-    linked: &LinkedWorkspace,
-    files: &[FileRecord],
-    max_workers: usize,
-) -> (Vec<Finding>, usize, usize) {
-    let n_funcs = linked.functions.len();
-    if n_funcs == 0 {
-        return (Vec::new(), 0, 0);
-    }
-
-    let mut summaries: Vec<MapleFuncSummary> = linked
-        .functions
-        .iter()
-        .map(|f| MapleFuncSummary {
-            num_params: f.num_params.min(MAPLE_MAX_PARAMS as u32),
-            ..MapleFuncSummary::default()
-        })
-        .collect();
-
-    // Pass 1: Bottom-up topological summary extraction (callees before callers)
-    let topo_order = compute_bottom_up_order(n_funcs, &linked.edges);
-    let mut scratch = SolverScratch::new();
-    for fn_idx in topo_order {
-        let func = &linked.functions[fn_idx];
-        if func.blocks.is_empty() || func.num_vars == 0 {
-            continue;
-        }
-        let mut out_sum = summaries[fn_idx];
-        if solve_summary_with_retry(func, &summaries, &mut scratch, &mut out_sum).is_ok() {
-            summaries[fn_idx] = out_sum;
-        }
-    }
-
-    // Pass 2: Assembly Kleene transitive inter-procedural summary composition
-    let _ = compose_summaries(&linked.edges, &mut summaries);
-
-    // Pass 3: Final verification (parallel over non-test functions on 8 MiB workers)
-    let work_indices: Vec<usize> = (0..n_funcs)
-        .filter(|&i| !linked.functions[i].is_test)
-        .collect();
-    if work_indices.is_empty() {
-        return (Vec::new(), 0, 0);
-    }
-
-    let workers = effective_workers(max_workers, work_indices.len());
-    if workers <= 1 || work_indices.len() < 16 {
-        let mut out = Vec::new();
-        let mut sup = 0usize;
-        let mut ver = 0usize;
-        for fn_idx in work_indices {
-            analyze_function_final(
-                fn_idx,
-                linked,
-                &summaries,
-                files,
-                &mut scratch,
-                &mut out,
-                &mut sup,
-                &mut ver,
-            );
-        }
-        return (out, sup, ver);
-    }
-
-    let chunk_size = work_indices.len().div_ceil(workers);
-    let summaries_ref = &summaries;
-    let partials: Vec<(Vec<Finding>, usize, usize)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = work_indices
-            .chunks(chunk_size)
-            .map(|chunk| {
-                spawn_worker_scoped(scope, "maple-solve-pass3", move || {
-                    let mut local_scratch = SolverScratch::new();
-                    let mut local_findings = Vec::new();
-                    let mut local_sup = 0usize;
-                    let mut local_ver = 0usize;
-                    for &fn_idx in chunk {
-                        analyze_function_final(
-                            fn_idx,
-                            linked,
-                            summaries_ref,
-                            files,
-                            &mut local_scratch,
-                            &mut local_findings,
-                            &mut local_sup,
-                            &mut local_ver,
-                        );
-                    }
-                    (local_findings, local_sup, local_ver)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("pass-3 solver worker panicked"))
-            .collect()
-    });
-
-    let mut all_findings = Vec::new();
-    let mut total_sup = 0usize;
-    let mut total_ver = 0usize;
-    for (f, s, v) in partials {
-        all_findings.extend(f);
-        total_sup += s;
-        total_ver += v;
-    }
-    (all_findings, total_sup, total_ver)
-}
-
-/// Computes a bottom-up postorder traversal (callees before callers) over the
-/// call graph so Pass 1 summarizes leaf functions before their callers.
-fn compute_bottom_up_order(n_funcs: usize, edges: &[MapleSummaryEdge]) -> Vec<usize> {
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_funcs];
-    for e in edges {
-        let caller = e.caller_idx as usize;
-        let callee = e.callee_idx as usize;
-        if caller < n_funcs && callee < n_funcs && caller != callee {
-            adj[caller].push(callee);
-        }
-    }
-
-    let mut visited = vec![false; n_funcs];
-    let mut order = Vec::with_capacity(n_funcs);
-    let mut stack: Vec<(usize, usize)> = Vec::new();
-
-    for start in 0..n_funcs {
-        if visited[start] {
-            continue;
-        }
-        visited[start] = true;
-        stack.push((start, 0));
-        while let Some((node, next_edge)) = stack.last_mut() {
-            let u = *node;
-            if *next_edge < adj[u].len() {
-                let v = adj[u][*next_edge];
-                *next_edge += 1;
-                if !visited[v] {
-                    visited[v] = true;
-                    stack.push((v, 0));
-                }
-            } else {
-                stack.pop();
-                order.push(u);
-            }
-        }
-    }
-    order
-}
-
-fn solve_summary_with_retry(
-    func: &LoweredFunction,
-    summaries: &[MapleFuncSummary],
-    scratch: &mut SolverScratch,
-    out_summary: &mut MapleFuncSummary,
-) -> Result<(), i32> {
-    let mut key_cap = scratch.key_table().len().max(256);
-    loop {
-        match solve_cfg_summary_only_with_masks(
-            &func.blocks,
-            &func.insts,
-            func.num_vars as usize,
-            summaries,
-            &func.charset_masks,
-            0,
-            scratch,
-            Some(out_summary),
-        ) {
-            Ok(_) => return Ok(()),
-            Err(MAPLE_ERR_KEY_CAP) if key_cap < 4096 => {
-                key_cap *= 2;
-                scratch.set_key_cap(key_cap);
-            }
-            Err(code) => return Err(code),
-        }
-    }
-}
-
-fn solve_final_with_retry(
-    func: &LoweredFunction,
-    summaries: &[MapleFuncSummary],
-    scratch: &mut SolverScratch,
-) -> Result<(), i32> {
-    let mut key_cap = scratch.key_table().len().max(256);
-    let mut hit_cap = 1024usize;
-    loop {
-        match solve_cfg_with_masks(
-            &func.blocks,
-            &func.insts,
-            func.num_vars as usize,
-            summaries,
-            &func.charset_masks,
-            0,
-            scratch,
-            None,
-        ) {
-            Ok(_) => return Ok(()),
-            Err(MAPLE_ERR_KEY_CAP) if key_cap < 4096 => {
-                key_cap *= 2;
-                scratch.set_key_cap(key_cap);
-            }
-            Err(MAPLE_ERR_HIT_CAP) if hit_cap < 65536 => {
-                hit_cap *= 2;
-                scratch.set_hit_cap(hit_cap);
-            }
-            Err(code) => return Err(code),
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn analyze_function_final(
-    fn_idx: usize,
-    linked: &LinkedWorkspace,
-    summaries: &[MapleFuncSummary],
-    files: &[FileRecord],
-    scratch: &mut SolverScratch,
-    out: &mut Vec<Finding>,
-    suppressed: &mut usize,
-    verified: &mut usize,
-) {
-    let func = &linked.functions[fn_idx];
-    let Some(frec) = files.get(func.file_id as usize) else {
-        return;
-    };
-
-    // Emit direct posture/crypto/secret/template findings for this function
-    for df in &func.direct_findings {
-        out.push(direct_to_finding(df, frec));
-    }
-
-    if func.blocks.is_empty() || func.num_vars == 0 {
-        return;
-    }
-
-    if solve_final_with_retry(func, summaries, scratch).is_err() {
-        return;
-    }
-
-    // Copy hits out so we can query `scratch` freely during verification
-    let hits: Vec<MapleHit> = scratch.hits().to_vec();
-    let mut hit_insts: HashSet<u32> = HashSet::with_capacity(hits.len());
-
-    for hit in &hits {
-        let Some(inst) = func.insts.get(hit.inst_idx as usize) else {
-            continue;
-        };
-
-        // Filter non-source parameter-summary placeholders on dataflow sinks
-        if matches!(inst.op, OP_SINK | OP_CHARSET_SINK | OP_CALL_SUMMARY)
-            && (hit.taint_mask & ALL_SOURCE_BITS) == 0
-        {
-            continue;
-        }
-
-        hit_insts.insert(hit.inst_idx);
-
-        // Secondary verification via `maple-verify` when `SinkMeta` is present
-        let mut extra_detail: Option<String> = None;
-        let mut confidence = Confidence::High;
-
-        if let Some(meta) = func.sink_meta.get(&hit.inst_idx) {
-            match verify_sink_meta(func, meta, Some(hit), scratch) {
-                VerifyDecision::Suppress => {
-                    *suppressed += 1;
-                    continue;
-                }
-                VerifyDecision::Confirm(detail) => {
-                    *verified += 1;
-                    extra_detail = Some(detail);
-                    confidence = Confidence::High;
-                }
-                VerifyDecision::KeepUnverified => {
-                    confidence = Confidence::Medium;
-                }
-            }
-        } else if matches!(inst.op, OP_TYPESTATE | OP_INT_CHECK) {
-            confidence = Confidence::High;
-        }
-
-        if let Some(finding) = hit_to_finding(
-            fn_idx,
-            func,
-            hit,
-            inst.op,
-            linked,
-            files,
-            frec,
-            confidence,
-            extra_detail.as_deref(),
-        ) {
-            out.push(finding);
-        }
-    }
-
-    // Wrong-slot HTML sanitizer bypass check: even if `html.escape` cleared `HAZ_XSS`
-    // so `OP_SINK` did not fire, check whether a tainted HTML-escaped value landed in
-    // an executable nested JS/URI slot (e.g. `<a href="html.escape(x)">` or `<script>`).
-    for (&inst_idx, meta) in &func.sink_meta {
-        if hit_insts.contains(&inst_idx)
-            || meta.rule_id != 3
-            || meta.secondary_lang != Some("html")
-            || meta.holes.is_empty()
-        {
-            continue;
-        }
-        let Some(tpl) = meta.template.as_deref() else {
-            continue;
-        };
-        let Some(b_idx) = block_containing_inst(func, inst_idx) else {
-            continue;
-        };
-        if scratch.block_reach().get(b_idx).copied().unwrap_or(0) == 0 {
-            continue;
-        }
-
-        let mut holes = Vec::with_capacity(meta.holes.len());
-        let mut origin_inst = MAPLE_NO_ORIGIN;
-        let mut sample_taint = 0u64;
-        for &(hole_id, var_id) in &meta.holes {
-            let Some(slot) = scratch.block_out_slot(b_idx, var_id) else {
-                continue;
-            };
-            if (slot.taint & ALL_SOURCE_BITS) != 0 && !slot.charset.is_empty() {
-                if origin_inst == MAPLE_NO_ORIGIN {
-                    origin_inst = scratch
-                        .origins()
-                        .get(var_id as usize)
-                        .copied()
-                        .unwrap_or(MAPLE_NO_ORIGIN);
-                    sample_taint = slot.taint;
-                }
-                holes.push(HoleConstraint {
-                    hole_id,
-                    var_id,
-                    taint_mask: slot.taint | HAZ_XSS,
-                    charset: slot.charset,
-                    trailing_only_nl: meta.trailing_only_nl,
-                });
-            }
-        }
-        if holes.is_empty() {
-            continue;
-        }
-
-        if let DifferentialVerdict::AstMutated {
-            slot_description,
-            witness_chars,
-            ..
-        } = prove_differential_ast(EmbeddedLang::Html, tpl, &holes)
-        {
-            *verified += 1;
-            let detail = format!(
-                "HTML Differential AST prover confirmed wrong-slot XSS bypass in {slot_description} (surviving chars: {})",
-                format_witness_chars(witness_chars)
-            );
-            let synth_hit = MapleHit {
-                rule_id: 3,
-                inst_idx,
-                var_id: holes[0].var_id as u32,
-                origin_inst,
-                taint_mask: sample_taint | HAZ_XSS,
-                sink_mask: HAZ_XSS,
-                charset_lo: holes[0].charset.lo,
-                charset_hi: holes[0].charset.hi,
-            };
-            if let Some(finding) = hit_to_finding(
-                fn_idx,
-                func,
-                &synth_hit,
-                OP_SINK,
-                linked,
-                files,
-                frec,
-                Confidence::High,
-                Some(&detail),
-            ) {
-                out.push(finding);
-            }
-        }
-    }
-
-    // Theorem 2: Zero-catalog embedded-sink verification via Ironoak differential AST provers
-    // (`detect_and_prove_embedded_shape`) on unresolved external calls carrying dynamic SQL/HTML/Bash templates.
-    for zs in &func.zero_catalog_sinks {
-        if hit_insts.contains(&zs.call_inst_idx) || zs.holes.is_empty() {
-            continue;
-        }
-        let Some(b_idx) = block_containing_inst(func, zs.call_inst_idx) else {
-            continue;
-        };
-        if scratch.block_reach().get(b_idx).copied().unwrap_or(0) == 0 {
-            continue;
-        }
-
-        let mut holes = Vec::with_capacity(zs.holes.len());
-        let mut any_tainted = false;
-        for &(hole_id, var_id) in &zs.holes {
-            let Some(slot) = scratch.block_out_slot(b_idx, var_id) else {
-                continue;
-            };
-            if (slot.taint & ALL_SOURCE_BITS) != 0 && !slot.charset.is_empty() {
-                any_tainted = true;
-                holes.push(HoleConstraint {
-                    hole_id,
-                    var_id,
-                    taint_mask: slot.taint,
-                    charset: slot.charset,
-                    trailing_only_nl: zs.trailing_only_nl,
-                });
-            }
-        }
-        if !any_tainted {
-            continue;
-        }
-
-        if let Some(DifferentialVerdict::AstMutated {
-            lang,
-            var_id,
-            slot_description,
-            witness_chars,
-            ..
-        }) = detect_and_prove_embedded_shape(&zs.template, &zs.const_skeleton, &holes)
-        {
-            *verified += 1;
-            let origin_inst = scratch
-                .origins()
-                .get(var_id as usize)
-                .copied()
-                .unwrap_or(MAPLE_NO_ORIGIN);
-            let hole_slot = scratch.block_out_slot(b_idx, var_id);
-            let sample_taint = hole_slot.map_or(0, |s| s.taint);
-            let sample_cs = hole_slot.map_or(MapleCharSet128::ALL, |s| s.charset);
-            let detail = format!(
-                "{} Zero-Catalog Differential AST prover confirmed breakout in {slot_description} (surviving chars: {})",
-                lang.lang_name().to_ascii_uppercase(),
-                format_witness_chars(witness_chars)
-            );
-            let synth_hit = MapleHit {
-                rule_id: lang.rule_id(),
-                inst_idx: zs.call_inst_idx,
-                var_id: var_id as u32,
-                origin_inst,
-                taint_mask: sample_taint,
-                sink_mask: lang.hazard_bit(),
-                charset_lo: sample_cs.lo,
-                charset_hi: sample_cs.hi,
-            };
-            if let Some(finding) = hit_to_finding(
-                fn_idx,
-                func,
-                &synth_hit,
-                OP_SINK,
-                linked,
-                files,
-                frec,
-                Confidence::High,
-                Some(&detail),
-            ) {
-                out.push(finding);
-            }
-        }
-    }
-
-    // Memory leak check (`rule_id = 29`): check `TS_ALLOCATED` surviving to any
-    // reachable exit block without `TS_FREED`.
-    if !func.has_leak_check_vars.is_empty() {
-        let reach = scratch.block_reach();
-        let exit_blocks: Vec<usize> = func
-            .blocks
-            .iter()
-            .enumerate()
-            .filter(|&(b, blk)| {
-                reach.get(b).copied().unwrap_or(0) != 0
-                    && blk.succ_true == MAPLE_NO_BLOCK
-                    && blk.succ_false == MAPLE_NO_BLOCK
-            })
-            .map(|(b, _)| b)
-            .collect();
-
-        for &(var_id, alloc_span) in &func.has_leak_check_vars {
-            let leaked = exit_blocks.iter().any(|&b| {
-                scratch.block_out_slot(b, var_id).is_some_and(|slot| {
-                    (slot.taint & TS_ALLOCATED) != 0 && (slot.taint & TS_FREED) == 0
-                })
-            });
-            if leaked {
-                let df = DirectFinding {
-                    rule_id: 29,
-                    span: alloc_span,
-                    message: format!(
-                        "Heap allocation in `{}` can reach function exit without being freed.",
-                        func.qualified_name
-                    ),
-                };
-                out.push(direct_to_finding(&df, frec));
-            }
-        }
-    }
-}
-
-enum VerifyDecision {
-    Suppress,
-    Confirm(String),
-    KeepUnverified,
-}
-
-fn verify_sink_meta(
-    func: &LoweredFunction,
-    meta: &SinkMeta,
-    hit: Option<&MapleHit>,
-    scratch: &SolverScratch,
-) -> VerifyDecision {
-    let Some(tpl) = meta.template.as_deref() else {
-        return VerifyDecision::KeepUnverified;
-    };
-    if meta.holes.is_empty() {
-        return VerifyDecision::KeepUnverified;
-    }
-    let Some(hit) = hit else {
-        return VerifyDecision::KeepUnverified;
-    };
-    let Some(b_idx) = block_containing_inst(func, hit.inst_idx) else {
-        return VerifyDecision::KeepUnverified;
-    };
-
-    let holes = build_hole_constraints(meta, b_idx, hit, scratch);
-    if holes.is_empty() {
-        return VerifyDecision::KeepUnverified;
-    }
-
-    if meta.rule_id == 4 {
-        return match prove_path_containment(tpl, &holes) {
-            PathVerdict::PathInvariant { .. } => VerifyDecision::Suppress,
-            PathVerdict::PathEscapable { detail, .. } => VerifyDecision::Confirm(detail),
-            PathVerdict::Inconclusive => VerifyDecision::KeepUnverified,
-        };
-    }
-
-    if meta.rule_id == 5 || meta.rule_id == 11 {
-        return match prove_url_origin_invariance(tpl, &holes, meta.rule_id) {
-            UrlVerdict::OriginInvariant { .. } => VerifyDecision::Suppress,
-            UrlVerdict::OriginMutable { detail, .. } => VerifyDecision::Confirm(detail),
-            UrlVerdict::Inconclusive => VerifyDecision::KeepUnverified,
-        };
-    }
-
-    if meta.rule_id == 9 {
-        return verify_xpath_quoted_slots(tpl, &holes);
-    }
-
-    if let Some(sl) = meta.secondary_lang
-        && let Some(elang) = EmbeddedLang::from_name(sl)
-    {
-        return match prove_differential_ast(elang, tpl, &holes) {
-            DifferentialVerdict::AstInvariant { .. } => VerifyDecision::Suppress,
-            DifferentialVerdict::AstMutated {
-                slot_description,
-                witness_chars,
-                ..
-            } => VerifyDecision::Confirm(format!(
-                "{} Differential AST prover confirmed breakout in {slot_description} (surviving chars: {})",
-                elang.lang_name().to_ascii_uppercase(),
-                format_witness_chars(witness_chars)
-            )),
-            DifferentialVerdict::Inconclusive => VerifyDecision::KeepUnverified,
-        };
-    }
-
-    VerifyDecision::KeepUnverified
-}
-
-/// W3C XPath 1.0/2.0/3.1 quoted string literal verifier: XPath string literals (`'...'` and
-/// `"..."`) have NO backslash escape sequences, so a hole strictly inside a closed `'...'`
-/// (respectively `"..."`) is syntax-invariant iff its solved `MapleCharSet128` excludes `'`
-/// (respectively `"`). Unquoted slots (e.g. `[@id=__MAPLE_H0__]`) or mismatched quotes ALWAYS fire.
-fn verify_xpath_quoted_slots(tpl: &str, holes: &[HoleConstraint]) -> VerifyDecision {
-    let bytes = tpl.as_bytes();
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    let mut seen_holes = 0usize;
-    let mut saw_tainted = false;
-
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"__MAPLE_H") {
-            let mut j = i + 9;
-            let num_start = j;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j > num_start
-                && j + 2 <= bytes.len()
-                && &bytes[j..j + 2] == b"__"
-                && let Ok(hid) = tpl[num_start..j].parse::<u8>()
-            {
-                if let Some(hole) = holes.iter().find(|h| h.hole_id == hid) {
-                    seen_holes += 1;
-                    if (hole.taint_mask & ALL_SOURCE_BITS) != 0 {
-                        saw_tainted = true;
-                        match quote {
-                            Some(q) if !hole.charset.contains_byte(q) => {}
-                            _ => return VerifyDecision::KeepUnverified,
-                        }
-                    }
-                }
-                i = j + 2;
-                continue;
-            }
-        }
-        let b = bytes[i];
-        if b == b'\'' || b == b'"' {
-            match quote {
-                None => quote = Some(b),
-                Some(q) if q == b => quote = None,
-                Some(_) => {}
-            }
-        }
-        i += 1;
-    }
-
-    if quote.is_none() && saw_tainted && seen_holes >= holes.len() {
-        VerifyDecision::Suppress
-    } else {
-        VerifyDecision::KeepUnverified
-    }
-}
-
-fn build_hole_constraints(
-    meta: &SinkMeta,
-    b_idx: usize,
-    hit: &MapleHit,
-    scratch: &SolverScratch,
-) -> Vec<HoleConstraint> {
-    let mut holes = Vec::with_capacity(meta.holes.len());
-    for &(hole_id, var_id) in &meta.holes {
-        let (taint_mask, charset) = if hit.var_id == var_id as u32 {
-            (
-                hit.taint_mask,
-                MapleCharSet128 {
-                    lo: hit.charset_lo,
-                    hi: hit.charset_hi,
-                },
-            )
-        } else if let Some(slot) = scratch.block_out_slot(b_idx, var_id) {
-            (slot.taint, slot.charset)
-        } else {
-            continue;
-        };
-        holes.push(HoleConstraint {
-            hole_id,
-            var_id,
-            taint_mask,
-            charset,
-            trailing_only_nl: meta.trailing_only_nl,
-        });
-    }
-    holes
-}
-
-fn block_containing_inst(func: &LoweredFunction, inst_idx: u32) -> Option<usize> {
-    func.blocks
-        .iter()
-        .position(|b| inst_idx >= b.inst_start && inst_idx < b.inst_start + b.inst_len)
-}
-
-// -----------------------------------------------------------------------------
 // Finding & Trace Construction
 // -----------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-fn hit_to_finding(
-    fn_idx: usize,
-    func: &LoweredFunction,
-    hit: &MapleHit,
-    op: u8,
-    linked: &LinkedWorkspace,
-    files: &[FileRecord],
-    frec: &FileRecord,
-    confidence: Confidence,
-    extra_detail: Option<&str>,
-) -> Option<Finding> {
-    let meta = rule_by_id(hit.rule_id)?;
-    let (sb, eb) = func
-        .inst_spans
-        .get(hit.inst_idx as usize)
-        .copied()
-        .unwrap_or(func.span);
-    let loc = resolve_span(&frec.path, &frec.line_offsets, sb, eb);
-    let snippet = extract_snippet(&frec.src, &frec.line_offsets, loc.start_line);
-
-    let mut trace = Vec::new();
-    if hit.origin_inst != MAPLE_NO_ORIGIN
-        && hit.origin_inst != hit.inst_idx
-        && let Some(&(osb, oeb)) = func.inst_spans.get(hit.origin_inst as usize)
-    {
-        let oloc = resolve_span(&frec.path, &frec.line_offsets, osb, oeb);
-        let osnip = extract_snippet(&frec.src, &frec.line_offsets, oloc.start_line);
-        trace.push(TaintStepRecord {
-            location: oloc,
-            message: format!(
-                "{} originates in `{}`",
-                describe_source_bits(hit.taint_mask),
-                func.qualified_name
-            ),
-            snippet: (!osnip.is_empty()).then_some(osnip),
-        });
-    }
-
-    let mut message = match op {
-        OP_TYPESTATE => format!(
-            "{} detected in `{}`.",
-            meta.description.trim_end_matches('.'),
-            func.qualified_name
-        ),
-        OP_INT_CHECK => format!(
-            "{} detected in `{}`.",
-            meta.description.trim_end_matches('.'),
-            func.qualified_name
-        ),
-        OP_CALL_SUMMARY => {
-            if let Some(&callee_idx) = linked.resolved_calls.get(&(fn_idx as u32, hit.inst_idx))
-                && let Some(callee) = linked.functions.get(callee_idx as usize)
-            {
-                trace.push(TaintStepRecord {
-                    location: loc.clone(),
-                    message: format!(
-                        "tainted {} passed to `{}`",
-                        describe_source_bits(hit.taint_mask),
-                        callee.qualified_name
-                    ),
-                    snippet: (!snippet.is_empty()).then_some(snippet.clone()),
-                });
-                if let Some(cfrec) = files.get(callee.file_id as usize) {
-                    let cloc = resolve_span(
-                        &cfrec.path,
-                        &cfrec.line_offsets,
-                        callee.span.0,
-                        callee.span.1,
-                    );
-                    let csnip = extract_snippet(&cfrec.src, &cfrec.line_offsets, cloc.start_line);
-                    trace.push(TaintStepRecord {
-                        location: cloc,
-                        message: format!(
-                            "flows into {} sink inside `{}`",
-                            meta.name, callee.qualified_name
-                        ),
-                        snippet: (!csnip.is_empty()).then_some(csnip),
-                    });
-                }
-                format!(
-                    "Untrusted {} flows from `{}` into `{}` ({}).",
-                    describe_source_bits(hit.taint_mask),
-                    func.qualified_name,
-                    callee.qualified_name,
-                    meta.name
-                )
-            } else {
-                format!(
-                    "Untrusted {} reaches {} sink via inter-procedural call in `{}`.",
-                    describe_source_bits(hit.taint_mask),
-                    meta.name,
-                    func.qualified_name
-                )
-            }
-        }
-        _ => format!(
-            "Untrusted {} reaches {} sink in `{}`.",
-            describe_source_bits(hit.taint_mask),
-            meta.name,
-            func.qualified_name
-        ),
-    };
-
-    if let Some(detail) = extra_detail {
-        message.push(' ');
-        message.push_str(detail);
-    }
-
-    if !trace.is_empty() && op != OP_CALL_SUMMARY {
-        trace.push(TaintStepRecord {
-            location: loc.clone(),
-            message: format!("reaches {} sink in `{}`", meta.name, func.qualified_name),
-            snippet: (!snippet.is_empty()).then_some(snippet.clone()),
-        });
-    }
-
-    Some(Finding {
-        rule_id: meta.id.to_string(),
-        rule_name: meta.name.to_string(),
-        cwe: meta.cwe.to_string(),
-        severity: Severity::from_sast_str(meta.severity),
-        confidence,
-        pack: RulePack::Sast,
-        language: func.language,
-        location: loc,
-        message,
-        remediation: sast_remediation(meta.rule_id).to_string(),
-        snippet,
-        trace,
-    })
-}
-
-fn direct_to_finding(df: &DirectFinding, frec: &FileRecord) -> Finding {
-    let meta = rule_by_id(df.rule_id);
+fn mir_to_finding(mf: &MirFinding, files: &[FileRecord]) -> Option<Finding> {
+    let frec = files.get(mf.file_id as usize)?;
+    let meta = rule_by_id(mf.rule_id);
     let rule_id = meta.map_or_else(
-        || format!("maple/rule-{}", df.rule_id),
+        || format!("maple/rule-{}", mf.rule_id),
         |m| m.id.to_string(),
     );
     let rule_name = meta.map_or("Security Violation", |m| m.name).to_string();
     let cwe = meta.map_or("", |m| m.cwe).to_string();
-    let severity = meta.map_or(Severity::Medium, |m| Severity::from_sast_str(m.severity));
-    let loc = resolve_span(&frec.path, &frec.line_offsets, df.span.0, df.span.1);
-    let snippet = extract_snippet(&frec.src, &frec.line_offsets, loc.start_line);
-
-    Finding {
-        rule_id,
-        rule_name,
-        cwe,
-        severity,
-        confidence: Confidence::High,
-        pack: RulePack::Sast,
-        language: frec.lang,
-        location: loc,
-        message: df.message.clone(),
-        remediation: sast_remediation(df.rule_id).to_string(),
-        snippet,
-        trace: Vec::new(),
-    }
-}
-
-fn ipc_to_finding(ipcf: &maple_vm::IpcFinding, files: &[FileRecord]) -> Option<Finding> {
-    let frec = files.get(ipcf.file_id as usize)?;
-    let meta = rule_by_id(ipcf.rule_id);
-    let rule_id = meta.map_or_else(
-        || format!("maple/rule-{}", ipcf.rule_id),
-        |m| m.id.to_string(),
-    );
-    let rule_name = meta
-        .map_or("Cross-File Security Violation", |m| m.name)
-        .to_string();
-    let cwe = meta.map_or("", |m| m.cwe).to_string();
     let severity = meta.map_or(Severity::High, |m| Severity::from_sast_str(m.severity));
-    let loc = resolve_span(&frec.path, &frec.line_offsets, ipcf.span.0, ipcf.span.1);
+    let confidence = if mf.verified {
+        Confidence::High
+    } else {
+        Confidence::Medium
+    };
+
+    let src_len = frec.src.len() as u32;
+    let start_b = mf.span.0.min(src_len);
+    let end_b = mf.span.1.min(src_len).max(start_b);
+    let loc = resolve_span(&frec.path, &frec.line_offsets, start_b, end_b);
     let snippet = extract_snippet(&frec.src, &frec.line_offsets, loc.start_line);
 
-    let mut trace = Vec::with_capacity(ipcf.trace.len());
-    for (step_fid, (s0, s1), desc) in &ipcf.trace {
-        if let Some(sfrec) = files.get(*step_fid as usize) {
-            let sloc = resolve_span(&sfrec.path, &sfrec.line_offsets, *s0, *s1);
+    let mut message = mf.message.clone();
+    if !mf.witness.is_empty() && !message.contains(&mf.witness) {
+        if !message.is_empty() && !message.ends_with(' ') {
+            message.push(' ');
+        }
+        message.push_str(&mf.witness);
+    }
+
+    let mut trace = Vec::with_capacity(mf.trace.len());
+    for step in &mf.trace {
+        if let Some(sfrec) = files.get(step.file_id as usize) {
+            let slen = sfrec.src.len() as u32;
+            let s0 = step.span.0.min(slen);
+            let s1 = step.span.1.min(slen).max(s0);
+            let sloc = resolve_span(&sfrec.path, &sfrec.line_offsets, s0, s1);
             let ssnip = extract_snippet(&sfrec.src, &sfrec.line_offsets, sloc.start_line);
             trace.push(TaintStepRecord {
                 location: sloc,
-                message: desc.clone(),
+                message: step.label.clone(),
                 snippet: (!ssnip.is_empty()).then_some(ssnip),
             });
         }
@@ -1487,12 +611,12 @@ fn ipc_to_finding(ipcf: &maple_vm::IpcFinding, files: &[FileRecord]) -> Option<F
         rule_name,
         cwe,
         severity,
-        confidence: Confidence::High,
+        confidence,
         pack: RulePack::Sast,
         language: frec.lang,
         location: loc,
-        message: ipcf.message.clone(),
-        remediation: sast_remediation(ipcf.rule_id).to_string(),
+        message,
+        remediation: sast_remediation(mf.rule_id).to_string(),
         snippet,
         trace,
     })
@@ -1870,28 +994,6 @@ fn byte_to_line_col(line_offsets: &[u32], byte_offset: u32) -> (u32, u32) {
     let line_1based = (idx as u32) + 1;
     let col_1based = byte_offset.saturating_sub(line_start) + 1;
     (line_1based, col_1based)
-}
-
-fn describe_source_bits(taint: u64) -> &'static str {
-    if (taint & maple_abi::BIT_HTTP_PARAM) != 0 {
-        "HTTP parameter"
-    } else if (taint & maple_abi::BIT_HTTP_HEADER) != 0 {
-        "HTTP header"
-    } else if (taint & maple_abi::BIT_HTTP_BODY) != 0 {
-        "HTTP body"
-    } else if (taint & maple_abi::BIT_HTTP_COOKIE) != 0 {
-        "HTTP cookie"
-    } else if (taint & maple_abi::BIT_CLI_ARG) != 0 {
-        "CLI argument"
-    } else if (taint & maple_abi::BIT_ENV_VAR) != 0 {
-        "environment variable"
-    } else if (taint & maple_abi::BIT_FILE_INPUT) != 0 {
-        "file input"
-    } else if (taint & maple_abi::BIT_IPC_NET) != 0 {
-        "network input"
-    } else {
-        "external input"
-    }
 }
 
 fn normalize_uri_path(raw: &str) -> String {

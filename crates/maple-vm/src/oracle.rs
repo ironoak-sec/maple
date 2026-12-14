@@ -81,7 +81,9 @@ impl SinkGrammar {
             ],
             Self::Html => &[
                 ("xss-tag-attr", "'\"<svg onload=alert(1)>"),
+                ("xss-comment", "--><svg onload=alert(1)><!--"),
                 ("xss-css-js", "a;background:url(x)};alert(1)//"),
+                ("xss-css-expr", "red;expression(alert(1))"),
                 ("xss-url", "javascript:alert(1)"),
             ],
             Self::XPath => &[
@@ -105,6 +107,7 @@ impl SinkGrammar {
             ],
             Self::FilePath => &[
                 ("path-dotdot", "../../../../etc/passwd"),
+                ("path-dotdot-bare", ".."),
                 ("path-abs", "/etc/passwd"),
             ],
             Self::FormatString => &[("fmt-spec", "%n%s%x")],
@@ -1274,4 +1277,45 @@ fn diff_code_eval(benign: &str, attack: &str) -> Option<String> {
         ));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html5_comment_breakout_detected_and_escaped_safe() {
+        let benign = "<!--\nmapleval1\n-->";
+        let breakout = "<!--\n--><svg onload=alert(1)><!--\n-->";
+        assert!(
+            check_noninterference(SinkGrammar::Html, benign, breakout).is_some(),
+            "HTML5 comment breakout must be detected"
+        );
+        // When `<` and `>` are stripped/escaped, comment cannot be broken out of.
+        let escaped = "<!--\n--svg onload=alert(1)--\n-->";
+        assert!(
+            check_noninterference(SinkGrammar::Html, benign, escaped).is_none(),
+            "Escaped content inside HTML5 comment must remain noninterfering"
+        );
+    }
+
+    #[test]
+    fn html5_inline_css_style_breakout_detected_and_alnum_safe() {
+        let benign = "<span style=\"color:mapleval1\">Hey</span>";
+        let css_inject = "<span style=\"color:red;expression(alert(1))\">Hey</span>";
+        assert!(
+            check_noninterference(SinkGrammar::Html, benign, css_inject).is_some(),
+            "CSS expression injection inside inline style must be detected"
+        );
+        let attr_break = "<span style=\"color:\";background:url(javascript:alert(1))\">Hey</span>";
+        assert!(
+            check_noninterference(SinkGrammar::Html, benign, attr_break).is_some(),
+            "Attribute breakout inside inline style must be detected"
+        );
+        let safe_color = "<span style=\"color:#ff00aa\">Hey</span>";
+        assert!(
+            check_noninterference(SinkGrammar::Html, benign, safe_color).is_none(),
+            "Hex color token inside inline style must remain noninterfering"
+        );
+    }
 }

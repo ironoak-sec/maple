@@ -14,3 +14,4 @@ maple-runtime.workspace = true
 maple-lower.workspace = true
 maple-verify.workspace = true
 maple-vm.workspace = true
+maple-mir.workspace = true

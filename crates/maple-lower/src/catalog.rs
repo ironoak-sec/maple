@@ -12,7 +12,19 @@ use maple_abi::{
     HAZ_XPATHI, HAZ_XSS, HAZ_XXE, MapleCharSet128, TS_ALLOCATED, TS_COOKIE_NO_SECURE,
     TS_DESER_SAFE, TS_DESER_UNSAFE, TS_FREED, TS_MAYBE_NULL, TS_PTR_OFFSET, TS_XML_UNSAFE,
 };
-use maple_verify::TemplateSyntax;
+
+/// Template interpolation syntax for HTML/XML template rendering sinks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateSyntax {
+    /// Auto-escaped `{{ ... }}` templates (Jinja2, minijinja, Twig, Blade, Django,
+    /// Handlebars, Go `html/template`).
+    BraceDouble,
+    /// ERB `<%= ... %>` templates (`require_explicit_escape` distinguishes raw `ERB.new`
+    /// from auto-escaped ActionView / Rails templates).
+    Erb { require_explicit_escape: bool },
+    /// XSLT stylesheets (`<xsl:value-of .../>` and `{...}` attribute value templates).
+    Xslt,
+}
 
 /// Compiler-internal typestate bit for XML factories/parsers proven hardened against XXE
 /// (lives in `ts_must_safe`, AND-joined across CFG branches).
@@ -1175,10 +1187,10 @@ pub const SINK_RULES: &[SinkRule] = &[
         Some(0),
     ),
     sink_rule(
-        "java csharp kotlin",
-        "compile evaluate select",
+        "java csharp kotlin php php_only python javascript typescript ruby",
+        "compile evaluate select query",
         "",
-        "xpath navigator",
+        "xpath domxpath navigator",
         9,
         HAZ_XPATHI,
         None,
