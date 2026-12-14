@@ -899,3 +899,549 @@ function incJs() {
     assert!(js_add_count >= 2, "expected Add ops for JS n++ and ++n");
     assert!(js_sub_count >= 2, "expected Sub ops for JS n-- and --n");
 }
+
+// =============================================================================
+// Upstream Lowering Shape 5: C / C++ / C# `switch` Statement Lowering
+// =============================================================================
+
+#[test]
+fn c_switch_const_case_and_default_break_to_exit() {
+    use crate::ir::MirTerm;
+
+    let src = r#"
+void run(void) {
+    int x = 0;
+    switch (6) {
+        case 6:
+            x = get();
+            break;
+        default:
+            x = 0;
+            break;
+    }
+    switch (7) {
+        case 7:
+            use(x);
+            break;
+        default:
+            break;
+    }
+}
+"#;
+    let m = parse_and_lower("c", src);
+    let f = find_fn(&m, "run");
+
+    // Locate the `6 == 6` comparison and its Branch terminator.
+    let (case6_bb, default_bb) = f
+        .blocks
+        .iter()
+        .find_map(|bb| {
+            let has_eq_6_6 = bb.insts.iter().any(|i| {
+                matches!(
+                    &i.kind,
+                    MirInstKind::Assign {
+                        rvalue: Rvalue::BinaryOp {
+                            op: BinOp::Eq,
+                            left: Operand::ConstInt(6, _),
+                            right: Operand::ConstInt(6, _),
+                            ..
+                        },
+                        ..
+                    }
+                )
+            });
+            if has_eq_6_6
+                && let MirTerm::Branch {
+                    then_bb, else_bb, ..
+                } = bb.term
+            {
+                Some((then_bb, else_bb))
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected Branch comparing 6 == 6 in C switch; blocks={:#?}",
+                f.blocks
+            )
+        });
+
+    let case6 = &f.blocks[case6_bb.index()];
+    let calls_get = case6.insts.iter().any(|i| {
+        matches!(
+            &i.kind,
+            MirInstKind::Call {
+                callee: Callee::Direct(name),
+                ..
+            } if name == "get"
+        )
+    });
+    assert!(calls_get, "case 6 arm must call get(); block={:#?}", case6);
+
+    // Crucial: `break;` in `case 6:` MUST jump to exit (NOT fall through into `default:`)!
+    let MirTerm::Goto(case6_exit) = case6.term else {
+        panic!(
+            "case 6 must terminate with Goto(exit_bb), got {:?}",
+            case6.term
+        );
+    };
+    assert_ne!(
+        case6_exit, default_bb,
+        "case 6 `break;` must jump to exit_bb, NOT fall through into default_bb!"
+    );
+
+    let default_block = &f.blocks[default_bb.index()];
+    let default_stores_zero = default_block.insts.iter().any(|i| {
+        matches!(
+            &i.kind,
+            MirInstKind::Store {
+                value: Operand::ConstInt(0, _),
+                ..
+            }
+        )
+    });
+    assert!(
+        default_stores_zero,
+        "default arm must store 0 into x; block={:#?}",
+        default_block
+    );
+    assert_eq!(
+        default_block.term,
+        MirTerm::Goto(case6_exit),
+        "default arm `break;` must converge to the same exit_bb"
+    );
+
+    // Second switch (`switch (7)`) must also compare `7 == 7` and call `use(x)`.
+    let calls_use = f.blocks.iter().any(|bb| {
+        bb.insts.iter().any(|i| {
+            matches!(
+                &i.kind,
+                MirInstKind::Call {
+                    callee: Callee::Direct(name),
+                    ..
+                } if name == "use"
+            )
+        })
+    });
+    assert!(calls_use, "expected use(x) call inside second C switch");
+}
+
+#[test]
+fn csharp_switch_const_case_and_stacked_labels() {
+    use crate::ir::MirTerm;
+
+    let src = r#"
+class SwitchDemo {
+    public int Run(int y) {
+        int x = 0;
+        switch (6) {
+            case 6:
+                x = Get();
+                break;
+            default:
+                x = 0;
+                break;
+        }
+        switch (y) {
+            case 1:
+            case 2:
+                Use(x);
+                break;
+            default:
+                break;
+        }
+        return x;
+    }
+}
+"#;
+    let m = parse_and_lower("csharp", src);
+    let f = find_fn(&m, "SwitchDemo::Run");
+
+    // Verify `6 == 6` Branch dispatches to `case 6:` (calling `Get()`) and `default:` (storing `0`).
+    let (case6_bb, default_bb) = f
+        .blocks
+        .iter()
+        .find_map(|bb| {
+            let has_eq_6_6 = bb.insts.iter().any(|i| {
+                matches!(
+                    &i.kind,
+                    MirInstKind::Assign {
+                        rvalue: Rvalue::BinaryOp {
+                            op: BinOp::Eq,
+                            left: Operand::ConstInt(6, _),
+                            right: Operand::ConstInt(6, _),
+                            ..
+                        },
+                        ..
+                    }
+                )
+            });
+            if has_eq_6_6
+                && let MirTerm::Branch {
+                    then_bb, else_bb, ..
+                } = bb.term
+            {
+                Some((then_bb, else_bb))
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected Branch comparing 6 == 6 in C# switch; blocks={:#?}",
+                f.blocks
+            )
+        });
+
+    let case6 = &f.blocks[case6_bb.index()];
+    let calls_get = case6.insts.iter().any(|i| {
+        matches!(
+            &i.kind,
+            MirInstKind::Call {
+                callee: Callee::Direct(name),
+                ..
+            } if name == "Get"
+        )
+    });
+    assert!(
+        calls_get,
+        "C# case 6 arm must lower `x = Get();`; block={:#?}",
+        case6
+    );
+
+    let default_block = &f.blocks[default_bb.index()];
+    let default_stores_zero = default_block.insts.iter().any(|i| {
+        matches!(
+            &i.kind,
+            MirInstKind::Store {
+                value: Operand::ConstInt(0, _),
+                ..
+            }
+        )
+    });
+    assert!(
+        default_stores_zero,
+        "C# default arm must lower `x = 0;`; block={:#?}",
+        default_block
+    );
+
+    // Stacked C# labels `case 1: case 2: Use(x); break;` must fall through from case 1 to case 2.
+    let (case1_bb, case2_bb) = {
+        let find_case_target = |n: i128| {
+            f.blocks.iter().find_map(|bb| {
+                let has_cmp = bb.insts.iter().any(|i| {
+                    matches!(
+                        &i.kind,
+                        MirInstKind::Assign {
+                            rvalue: Rvalue::BinaryOp {
+                                op: BinOp::Eq,
+                                right: Operand::ConstInt(v, _),
+                                ..
+                            },
+                            ..
+                        } if *v == n
+                    )
+                });
+                if has_cmp && let MirTerm::Branch { then_bb, .. } = bb.term {
+                    Some(then_bb)
+                } else {
+                    None
+                }
+            })
+        };
+        (
+            find_case_target(1).expect("case 1 branch"),
+            find_case_target(2).expect("case 2 branch"),
+        )
+    };
+    assert_eq!(
+        f.blocks[case1_bb.index()].term,
+        MirTerm::Goto(case2_bb),
+        "empty stacked C# `case 1:` must fall through into `case 2:`"
+    );
+    let calls_use = f.blocks[case2_bb.index()].insts.iter().any(|i| {
+        matches!(
+            &i.kind,
+            MirInstKind::Call {
+                callee: Callee::Direct(name),
+                ..
+            } if name == "Use"
+        )
+    });
+    assert!(calls_use, "C# case 2 arm must call Use(x)");
+}
+
+#[test]
+fn cpp_switch_multiple_cases_fallthrough_and_default() {
+    use crate::ir::MirTerm;
+
+    let src = r#"
+int classify(int k) {
+    int out = 0;
+    switch (k) {
+        case 1:
+        case 2:
+            out = 10;
+            out = out + 5;
+            break;
+        case 3:
+            out = 30;
+        default:
+            out += 1;
+            break;
+    }
+    return out;
+}
+"#;
+    let m = parse_and_lower("cpp", src);
+    let f = find_fn(&m, "classify");
+
+    let find_case_bb = |n: i128| {
+        f.blocks
+            .iter()
+            .find_map(|bb| {
+                let has_cmp = bb.insts.iter().any(|i| {
+                    matches!(
+                        &i.kind,
+                        MirInstKind::Assign {
+                            rvalue: Rvalue::BinaryOp {
+                                op: BinOp::Eq,
+                                right: Operand::ConstInt(v, _),
+                                ..
+                            },
+                            ..
+                        } if *v == n
+                    )
+                });
+                if has_cmp && let MirTerm::Branch { then_bb, .. } = bb.term {
+                    Some(then_bb)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| panic!("expected Branch for C++ case {n}; blocks={:#?}", f.blocks))
+    };
+
+    let c1_bb = find_case_bb(1);
+    let c2_bb = find_case_bb(2);
+    let c3_bb = find_case_bb(3);
+
+    // `case 1:` falls through directly into `case 2:`.
+    assert_eq!(
+        f.blocks[c1_bb.index()].term,
+        MirTerm::Goto(c2_bb),
+        "C++ `case 1:` must fall through into `case 2:`"
+    );
+
+    // `case 2:` executes both `out = 10;` and `out = out + 5;` and breaks to exit.
+    let c2 = &f.blocks[c2_bb.index()];
+    let c2_has_add_5 = c2.insts.iter().any(|i| {
+        matches!(
+            &i.kind,
+            MirInstKind::Assign {
+                rvalue: Rvalue::BinaryOp {
+                    op: BinOp::Add,
+                    right: Operand::ConstInt(5, _),
+                    ..
+                },
+                ..
+            }
+        )
+    });
+    assert!(
+        c2_has_add_5,
+        "C++ `case 2:` must lower multi-statement body (`out = out + 5;`); block={:#?}",
+        c2
+    );
+    let MirTerm::Goto(exit_bb) = c2.term else {
+        panic!("C++ `case 2:` break must Goto(exit_bb)");
+    };
+    assert_ne!(
+        exit_bb, c3_bb,
+        "C++ `case 2:` break must NOT fall through into `case 3:`"
+    );
+
+    // `case 3:` has no `break;`, so it MUST fall through into `default:`.
+    let MirTerm::Goto(default_bb) = f.blocks[c3_bb.index()].term else {
+        panic!("C++ `case 3:` must fall through with Goto(default_bb)");
+    };
+    assert_ne!(
+        default_bb, exit_bb,
+        "C++ `case 3:` without break must fall through into default, not exit"
+    );
+    let def_has_add_1 = f.blocks[default_bb.index()].insts.iter().any(|i| {
+        matches!(
+            &i.kind,
+            MirInstKind::Assign {
+                rvalue: Rvalue::BinaryOp {
+                    op: BinOp::Add,
+                    right: Operand::ConstInt(1, _),
+                    ..
+                },
+                ..
+            }
+        )
+    });
+    assert!(
+        def_has_add_1,
+        "C++ `default:` must lower `out += 1;`; block={:#?}",
+        f.blocks[default_bb.index()]
+    );
+    assert_eq!(
+        f.blocks[default_bb.index()].term,
+        MirTerm::Goto(exit_bb),
+        "C++ `default:` break must converge to exit_bb"
+    );
+}
+
+// =============================================================================
+// Upstream Lowering Shape 6: Inline C/C++ Local Function-Pointer Declarators
+// =============================================================================
+
+#[test]
+fn c_and_cpp_inline_local_fn_ptr_declarators_emit_fnref_and_indirect_call() {
+    // 1. C inline local function-pointer declarators (initialized, address-of, uninitialized+assign, nested).
+    let c_src = r#"
+void dispatch_c(char *data, int n) {
+    void (*funcPtr) (char *) = mySink;
+    funcPtr(data);
+    void (*intPtr)(int) = &intSink;
+    intPtr(n);
+    void (*latePtr)(char *);
+    latePtr = mySink;
+    latePtr(data);
+}
+"#;
+    let m_c = parse_and_lower("c", c_src);
+    let f_c = find_fn(&m_c, "dispatch_c");
+
+    for (var_name, target_fn) in [
+        ("funcPtr", "mySink"),
+        ("intPtr", "intSink"),
+        ("latePtr", "mySink"),
+    ] {
+        let fp_loc = f_c
+            .locals
+            .iter()
+            .find(|l| l.name == var_name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected C local `{var_name}`; locals={:#?}, blocks={:#?}",
+                    f_c.locals, f_c.blocks
+                )
+            });
+
+        let assigns_fnref = f_c.blocks.iter().any(|bb| {
+            bb.insts.iter().any(|i| {
+                matches!(
+                    &i.kind,
+                    MirInstKind::Assign {
+                        dest,
+                        rvalue: Rvalue::Use(Operand::FnRef(name)),
+                    } if *dest == fp_loc.id && name == target_fn
+                ) || matches!(
+                    &i.kind,
+                    MirInstKind::Store {
+                        place: Place::Local(dest),
+                        value: Operand::FnRef(name),
+                    } if *dest == fp_loc.id && name == target_fn
+                )
+            })
+        });
+        assert!(
+            assigns_fnref,
+            "expected `{var_name}` to receive FnRef(\"{target_fn}\") in C; blocks={:#?}",
+            f_c.blocks
+        );
+
+        let calls_indirect = f_c.blocks.iter().any(|bb| {
+            bb.insts.iter().any(|i| {
+                matches!(
+                    &i.kind,
+                    MirInstKind::Call {
+                        callee: Callee::Indirect(Operand::Copy(Place::Local(id))),
+                        ..
+                    } if *id == fp_loc.id
+                )
+            })
+        });
+        assert!(
+            calls_indirect,
+            "expected `{var_name}(...)` to emit Callee::Indirect(Copy(Local({var_name}))) in C; blocks={:#?}",
+            f_c.blocks
+        );
+    }
+
+    // 2. C++ inline local function-pointer declarators (including space before param list & uninitialized).
+    let cpp_src = r#"
+void dispatch_cpp(char *data, int n) {
+    void (*funcPtr) (char *) = mySink;
+    funcPtr(data);
+    void (*intPtr)(int) = &intSink;
+    intPtr(n);
+    void (*latePtr)(char *);
+    latePtr = mySink;
+    latePtr(data);
+}
+"#;
+    let m_cpp = parse_and_lower("cpp", cpp_src);
+    let f_cpp = find_fn(&m_cpp, "dispatch_cpp");
+
+    for (var_name, target_fn) in [
+        ("funcPtr", "mySink"),
+        ("intPtr", "intSink"),
+        ("latePtr", "mySink"),
+    ] {
+        let fp_loc = f_cpp
+            .locals
+            .iter()
+            .find(|l| l.name == var_name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected C++ local `{var_name}`; locals={:#?}, blocks={:#?}",
+                    f_cpp.locals, f_cpp.blocks
+                )
+            });
+
+        let assigns_fnref = f_cpp.blocks.iter().any(|bb| {
+            bb.insts.iter().any(|i| {
+                matches!(
+                    &i.kind,
+                    MirInstKind::Assign {
+                        dest,
+                        rvalue: Rvalue::Use(Operand::FnRef(name)),
+                    } if *dest == fp_loc.id && name == target_fn
+                ) || matches!(
+                    &i.kind,
+                    MirInstKind::Store {
+                        place: Place::Local(dest),
+                        value: Operand::FnRef(name),
+                    } if *dest == fp_loc.id && name == target_fn
+                )
+            })
+        });
+        assert!(
+            assigns_fnref,
+            "expected `{var_name}` to receive FnRef(\"{target_fn}\") in C++; blocks={:#?}",
+            f_cpp.blocks
+        );
+
+        let calls_indirect = f_cpp.blocks.iter().any(|bb| {
+            bb.insts.iter().any(|i| {
+                matches!(
+                    &i.kind,
+                    MirInstKind::Call {
+                        callee: Callee::Indirect(Operand::Copy(Place::Local(id))),
+                        ..
+                    } if *id == fp_loc.id
+                )
+            })
+        });
+        assert!(
+            calls_indirect,
+            "expected `{var_name}(...)` to emit Callee::Indirect(Copy(Local({var_name}))) in C++; blocks={:#?}",
+            f_cpp.blocks
+        );
+    }
+}

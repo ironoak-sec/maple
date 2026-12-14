@@ -358,3 +358,291 @@ header("'Location: " . $u . "'");
         loc_res.findings
     );
 }
+
+#[test]
+fn shape_07_context_sensitive_inlining_callee_guard_and_trace() {
+    let safe_src = r#"
+public class InlineSafe {
+    private void goodSink(int d) {
+        if (d < 10) {
+            int r = d * d;
+        }
+    }
+
+    public void run(int data) {
+        if (data >= 0) {
+            goodSink(data);
+        }
+    }
+}
+"#;
+    let safe_res = analyze_single("java", safe_src);
+    assert!(
+        !safe_res
+            .findings
+            .iter()
+            .any(|f| f.rule_id == RULE_INT_OVERFLOW),
+        "Context-sensitive inlining combining caller `data >= 0` + callee `d < 10` MUST emit ZERO int-overflow FP; got {:?}",
+        safe_res.findings
+    );
+
+    let vuln_src = r#"
+public class InlineVuln {
+    private void badSink(int d) {
+        int r = d * d;
+    }
+
+    public void run(int data) {
+        badSink(data);
+    }
+}
+"#;
+    let vuln_res = analyze_single("java", vuln_src);
+    let overflow = vuln_res
+        .findings
+        .iter()
+        .find(|f| f.rule_id == RULE_INT_OVERFLOW)
+        .unwrap_or_else(|| {
+            panic!(
+                "Unguarded `badSink(data)` MUST fire maple/int-overflow; got {:?}",
+                vuln_res.findings
+            )
+        });
+    assert!(
+        overflow.trace.len() >= 2 && overflow.trace[0].label.contains("badSink"),
+        "Inlined callee fault MUST carry >= 2-step caller->callee trace; got {:?}",
+        overflow.trace
+    );
+}
+
+#[test]
+fn shape_08_small_loop_unrolling_recv_cmdi_and_zero_bof_fp() {
+    let src = r#"
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+
+void recv_and_exec(int sock) {
+    char dataBuffer[100] = "";
+    char * data = dataBuffer;
+    int i;
+    for (i = 0; i < 1; i++) {
+        size_t dataLen = strlen(data);
+        int recvResult = recv(sock, (char *)(data + dataLen), sizeof(char) * (100 - dataLen - 1), 0);
+        if (recvResult == -1 || recvResult == 0) {
+            break;
+        }
+        data[dataLen + recvResult] = '\0';
+    }
+    system(data);
+}
+"#;
+    let res = analyze_single("c", src);
+    assert!(
+        res.findings.iter().any(|f| f.rule_id == RULE_CMDI),
+        "Small 1-iteration loop `recv` -> `system(data)` MUST fire maple/cmdi; got {:?}",
+        res.findings
+    );
+    assert!(
+        !res.findings
+            .iter()
+            .any(|f| f.rule_id == RULE_BUFFER_OVERFLOW),
+        "Small 1-iteration loop `data[dataLen + recvResult] = '\\0'` MUST emit ZERO buffer-overflow FP; got {:?}",
+        res.findings
+    );
+}
+
+#[test]
+fn shape_09_managed_non_null_new_array_zero_null_deref_fp() {
+    let src = r#"
+public class ManagedAlloc {
+    public void init(int size) {
+        if (size > 0 && size <= 10) {
+            int[] arr = new int[size];
+            arr[0] = 1;
+        }
+    }
+}
+"#;
+    let res = analyze_single("java", src);
+    assert!(
+        !res.findings.iter().any(|f| f.rule_id == RULE_NULL_DEREF),
+        "Managed Java `new int[size]; arr[0] = 1;` MUST emit ZERO null-deref FP; got {:?}",
+        res.findings
+    );
+    assert!(
+        !res.findings
+            .iter()
+            .any(|f| f.rule_id == RULE_UNCONTROLLED_ALLOC),
+        "Guarded `size <= 10` `new int[size]` MUST emit ZERO uncontrolled-allocation FP; got {:?}",
+        res.findings
+    );
+}
+
+#[test]
+fn shape_10_cwe789_uncontrolled_alloc_vs_cwe400_loop_exhaustion() {
+    let alloc_vuln_src = r#"
+import java.util.*;
+
+public class AllocVuln {
+    public void build(int externalSize) {
+        ArrayList<String> list = new ArrayList<String>(externalSize);
+    }
+}
+"#;
+    let alloc_vuln = analyze_single("java", alloc_vuln_src);
+    assert!(
+        alloc_vuln
+            .findings
+            .iter()
+            .any(|f| f.rule_id == RULE_UNCONTROLLED_ALLOC),
+        "Unbounded `new ArrayList(externalSize)` MUST fire maple/uncontrolled-allocation (40); got {:?}",
+        alloc_vuln.findings
+    );
+    assert!(
+        !alloc_vuln
+            .findings
+            .iter()
+            .any(|f| f.rule_id == RULE_RESOURCE_EXHAUSTION),
+        "Unbounded `new ArrayList(externalSize)` must emit rule 40, not rule 39; got {:?}",
+        alloc_vuln.findings
+    );
+
+    let alloc_safe_src = r#"
+import java.util.*;
+
+public class AllocSafe {
+    public void build(int externalSize) {
+        if (externalSize >= 0 && externalSize <= 100) {
+            ArrayList<String> list = new ArrayList<String>(externalSize);
+        }
+    }
+}
+"#;
+    let alloc_safe = analyze_single("java", alloc_safe_src);
+    assert!(
+        !alloc_safe
+            .findings
+            .iter()
+            .any(|f| f.rule_id == RULE_UNCONTROLLED_ALLOC || f.rule_id == RULE_RESOURCE_EXHAUSTION),
+        "Guarded `externalSize <= 100` `new ArrayList(externalSize)` MUST emit ZERO FP; got {:?}",
+        alloc_safe.findings
+    );
+
+    let cpp_arr_vuln_src = r#"
+void alloc_arr(int externalSize) {
+    int *buf = new int[externalSize];
+    delete[] buf;
+}
+"#;
+    let cpp_arr_vuln = analyze_single("cpp", cpp_arr_vuln_src);
+    assert!(
+        cpp_arr_vuln
+            .findings
+            .iter()
+            .any(|f| f.rule_id == RULE_UNCONTROLLED_ALLOC),
+        "Unbounded `new int[externalSize]` MUST fire maple/uncontrolled-allocation (40); got {:?}",
+        cpp_arr_vuln.findings
+    );
+
+    let cpp_arr_safe_src = r#"
+void alloc_arr_safe(int externalSize) {
+    if (externalSize > 0 && externalSize <= 100) {
+        int *buf = new int[externalSize];
+        delete[] buf;
+    }
+}
+"#;
+    let cpp_arr_safe = analyze_single("cpp", cpp_arr_safe_src);
+    assert!(
+        !cpp_arr_safe
+            .findings
+            .iter()
+            .any(|f| f.rule_id == RULE_UNCONTROLLED_ALLOC || f.rule_id == RULE_RESOURCE_EXHAUSTION),
+        "Guarded `externalSize <= 100` `new int[externalSize]` MUST emit ZERO FP; got {:?}",
+        cpp_arr_safe.findings
+    );
+
+    let loop_vuln_src = r#"
+public class LoopVuln {
+    public int spin(int externalSize) {
+        int sum = 0;
+        for (int i = 0; i < externalSize; i++) {
+            sum += 1;
+        }
+        return sum;
+    }
+}
+"#;
+    let loop_vuln = analyze_single("java", loop_vuln_src);
+    assert!(
+        loop_vuln
+            .findings
+            .iter()
+            .any(|f| f.rule_id == RULE_RESOURCE_EXHAUSTION),
+        "Unbounded `for (int i = 0; i < externalSize; i++)` MUST fire maple/resource-exhaustion (39); got {:?}",
+        loop_vuln.findings
+    );
+    assert!(
+        !loop_vuln
+            .findings
+            .iter()
+            .any(|f| f.rule_id == RULE_UNCONTROLLED_ALLOC),
+        "Unbounded loop must emit rule 39, not rule 40; got {:?}",
+        loop_vuln.findings
+    );
+}
+
+#[test]
+fn pointer_to_pointer_alias_cycles_terminate_cleanly() {
+    // Classic pointer-to-pointer linked-list traversal (`p = &(*p)->next`), straight-line
+    // self-rebind, mutual `&*` cycles, and struct-field-stored pointer cycles must all
+    // terminate cleanly in both summary extraction and path-sensitive MIR execution.
+    let src = r#"
+#include <stddef.h>
+struct ListNode {
+    struct ListNode *next;
+    int value;
+};
+struct CursorHolder {
+    struct ListNode **cursor;
+};
+
+void append_tail(struct ListNode **head, struct ListNode *item) {
+    struct ListNode **p = head;
+    while (*p != NULL) {
+        p = &(*p)->next;
+    }
+    *p = item;
+    item->next = NULL;
+}
+
+struct ListNode *advance_once(struct ListNode *head) {
+    struct ListNode **p = &head;
+    p = &(*p)->next;
+    return *p;
+}
+
+int mutual_deref_cycle(int *x, int *y) {
+    int **a = &x;
+    int **b = &y;
+    a = &*b;
+    b = &*a;
+    *a = x;
+    return **b;
+}
+
+void field_cursor_cycle(struct CursorHolder *ctx, struct ListNode *item) {
+    while (*ctx->cursor != NULL) {
+        ctx->cursor = &(*ctx->cursor)->next;
+    }
+    *ctx->cursor = item;
+}
+"#;
+    let res = analyze_single("c", src);
+    assert!(
+        res.functions_analyzed >= 4,
+        "all four cyclic pointer-alias functions must complete analysis without stack overflow; analyzed {}",
+        res.functions_analyzed
+    );
+}

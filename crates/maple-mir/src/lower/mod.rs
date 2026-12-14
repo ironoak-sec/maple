@@ -6,9 +6,11 @@
 //! references, stack array allocations, and lifted closures/local functions.
 //! Zero security heuristics or framework catalogs live in this module.
 
+mod c_decl;
 mod expr;
 mod preproc;
 mod stmt;
+mod switch;
 
 #[cfg(test)]
 mod tests;
@@ -26,6 +28,7 @@ use crate::ir::{
     MirLocal, MirModule, MirTerm, MirType, Operand,
 };
 
+use self::c_decl::{PendingFnPtrDecl, extract_c_fn_ptr_decls};
 use self::preproc::{
     contains_single_amp, eval_const_int_expr, extract_c_defines, extract_c_unions,
     is_ident_continue, is_simple_ident, is_union_type, parse_c_literal_operand, strip_outer_parens,
@@ -612,6 +615,7 @@ impl<'a> ModuleCtx<'a> {
         );
         fb.bind_params(&hf.params);
         fb.lower_stmts(&hf.body);
+        fb.flush_outer_c_fn_ptr_decls();
         let (params, locals, blocks) = fb.finish();
 
         let slot = &mut self.functions[fn_id.index()];
@@ -637,6 +641,8 @@ struct FnBuilder<'m, 'a> {
     scopes: Vec<HashMap<String, LocalId>>,
     /// Locals known to hold a function pointer or closure value.
     callable_locals: HashSet<LocalId>,
+    /// Recovered C inline function-pointer declarations interleaved by source span.
+    pending_c_fn_ptr_decls: Vec<PendingFnPtrDecl>,
     this_local: Option<LocalId>,
     blocks: Vec<BasicBlock>,
     cur_bb: BlockId,
@@ -656,6 +662,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         is_module_fn: bool,
         fn_span: (u32, u32),
     ) -> Self {
+        let pending_c_fn_ptr_decls = if mctx.lang == "c" && !is_module_fn {
+            extract_c_fn_ptr_decls(mctx.source, fn_span)
+        } else {
+            Vec::new()
+        };
         let entry = BasicBlock {
             id: BlockId(0),
             insts: Vec::new(),
@@ -674,6 +685,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             local_raw_tys: HashMap::new(),
             scopes: vec![HashMap::new()],
             callable_locals: HashSet::new(),
+            pending_c_fn_ptr_decls,
             this_local: None,
             blocks: vec![entry],
             cur_bb: BlockId(0),

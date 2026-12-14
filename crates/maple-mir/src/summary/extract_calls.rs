@@ -52,6 +52,7 @@ impl<'a> FnExtractor<'a> {
         if let Some(d) = dest {
             env.param_scales.remove(&d);
             env.addr_of.remove(&d);
+            env.addr_of.retain(|_, p| !p.addr_depends_on_local(d));
             env.ptr_base.remove(&d);
             env.fn_refs.remove(&d);
             env.local_objs.remove(&d);
@@ -104,11 +105,13 @@ impl<'a> FnExtractor<'a> {
             return;
         }
 
-        // 2. Boundary taint sources (`getenv`, `Console.ReadLine`, `fgets`, `scanf`, `recv`, ...).
-        if let Some(src_mask) = catalog::lookup_source_call(
+        // 2. OS / language process-boundary input sources (`getenv`, `Console.ReadLine`, `fgets`, `scanf`, `recv`, ...).
+        let recv_is_req = self.callee_recv_is_request_param(callee);
+        if let Some(src_mask) = catalog::lookup_os_io_source(
             self.module.language,
             &call_info.full_callee,
             &call_info.method_leaf,
+            recv_is_req,
         ) {
             let tainted = tainted_from_mask(src_mask);
             self.apply_out_buffer_source(
@@ -796,22 +799,35 @@ impl<'a> FnExtractor<'a> {
         let lang = self.module.language;
         let leaf_low = info.method_leaf.to_ascii_lowercase();
 
-        if let Some(san) = catalog::lookup_sanitizer(lang, &info.full_callee, &info.method_leaf) {
+        if let Some(enc) =
+            charset::lookup_stdlib_encoder(lang, &info.full_callee, &info.method_leaf)
+        {
             let target_eff = match site.callee {
                 Callee::Method { receiver, .. } if site.args.is_empty() => {
                     self.eval_operand_readonly(receiver, env)
                 }
-                _ => site
-                    .arg_effects
-                    .first()
-                    .cloned()
-                    .unwrap_or(ValueEffect::Unknown),
+                _ => {
+                    if site.arg_effects.len() >= 2
+                        && matches!(enc.kind, charset::EncoderKind::SqlQuoteEscape)
+                        && !site.arg_effects[0].is_tainted()
+                        && !matches!(
+                            site.arg_effects[0],
+                            ValueEffect::Param(_) | ValueEffect::ParamTransformed { .. }
+                        )
+                    {
+                        site.arg_effects[1].clone()
+                    } else {
+                        site.arg_effects
+                            .first()
+                            .cloned()
+                            .unwrap_or(ValueEffect::Unknown)
+                    }
+                }
             };
-            let cs_opt = match san.charset_effect {
-                catalog::CharsetEffect::None => None,
-                catalog::CharsetEffect::Fixed(cs) => Some(cs),
-                catalog::CharsetEffect::AfterSqlEscape => Some(MapleCharSet128::after_sql_escape()),
-                catalog::CharsetEffect::PhpHtmlEscape => {
+            let cs_opt = match enc.kind {
+                charset::EncoderKind::Charset(cs) => Some(cs),
+                charset::EncoderKind::SqlQuoteEscape => Some(MapleCharSet128::after_sql_escape()),
+                charset::EncoderKind::PhpHtmlEscape => {
                     let arg_strs: Vec<String> = site
                         .args
                         .iter()
@@ -819,10 +835,11 @@ impl<'a> FnExtractor<'a> {
                         .collect();
                     Some(charset::charset_for_php_html_escape(&arg_strs))
                 }
+                charset::EncoderKind::ShellQuote | charset::EncoderKind::LdapEscape => None,
             };
-            let mut clear = san.clear_mask;
+            let mut clear = enc.clear_mask;
             if let Some(cs) = cs_opt
-                && !matches!(san.charset_effect, catalog::CharsetEffect::AfterSqlEscape)
+                && !matches!(enc.kind, charset::EncoderKind::SqlQuoteEscape)
             {
                 clear |= charset::hazards_cleared_by_charset(cs);
             }
@@ -834,6 +851,43 @@ impl<'a> FnExtractor<'a> {
         }
 
         self.eval_string_replace_or_regex_strip(lang, &leaf_low, site, env)
+    }
+
+    fn callee_recv_is_request_param(&self, callee: &Callee) -> bool {
+        let Callee::Method { receiver, .. } = callee else {
+            return false;
+        };
+        let Operand::Copy(p) = receiver else {
+            return false;
+        };
+        let mut place: &Place = p;
+        for _ in 0..6 {
+            match place {
+                Place::Field { base, .. }
+                | Place::Index { base, .. }
+                | Place::Deref(base)
+                | Place::UnionAlias(base) => place = base.as_ref(),
+                Place::Local(loc) => {
+                    let Some(local) = self.func.locals.get(loc.index()) else {
+                        return false;
+                    };
+                    if !local.is_param {
+                        return false;
+                    }
+                    if catalog::is_request_param(
+                        self.module.language,
+                        local.type_name.as_deref(),
+                        &[],
+                    ) {
+                        return true;
+                    }
+                    let nlow = local.name.trim_start_matches('$').to_ascii_lowercase();
+                    return matches!(nlow.as_str(), "req" | "request");
+                }
+                Place::Global(_) => return false,
+            }
+        }
+        false
     }
 
     fn eval_string_replace_or_regex_strip(

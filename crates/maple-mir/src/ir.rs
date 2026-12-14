@@ -445,6 +445,58 @@ impl Place {
             | Self::Deref(base) => base.root_global(),
         }
     }
+
+    /// Returns `true` if computing the address of `self` depends on the runtime value
+    /// of `Local(id)` (e.g. `&*p`, `&(*p)->next`, `&arr[i]`), as opposed to taking the fixed
+    /// storage address of `Local(id)` itself (`&x`, `&u.f`).
+    pub fn addr_depends_on_local(&self, id: LocalId) -> bool {
+        match self {
+            Self::Local(_) | Self::Global(_) => false,
+            Self::UnionAlias(inner) => match inner.as_ref() {
+                Self::Local(_) | Self::Global(_) => false,
+                other => other.uses_local(id),
+            },
+            Self::Deref(inner) | Self::Field { base: inner, .. } => inner.uses_local(id),
+            Self::Index { base, index } => base.uses_local(id) || index.uses_local(id),
+        }
+    }
+
+    /// Returns `true` if `self` references `Local(id)` anywhere in its base or index operands.
+    pub fn uses_local(&self, id: LocalId) -> bool {
+        match self {
+            Self::Local(loc) => *loc == id,
+            Self::Global(_) => false,
+            Self::Deref(inner) | Self::UnionAlias(inner) | Self::Field { base: inner, .. } => {
+                inner.uses_local(id)
+            }
+            Self::Index { base, index } => base.uses_local(id) || index.uses_local(id),
+        }
+    }
+
+    /// Global-variable analogue of [`Self::addr_depends_on_local`].
+    pub fn addr_depends_on_global(&self, gid: GlobalId) -> bool {
+        match self {
+            Self::Local(_) | Self::Global(_) => false,
+            Self::UnionAlias(inner) => match inner.as_ref() {
+                Self::Local(_) | Self::Global(_) => false,
+                other => other.uses_global(gid),
+            },
+            Self::Deref(inner) | Self::Field { base: inner, .. } => inner.uses_global(gid),
+            Self::Index { base, index } => base.uses_global(gid) || index.uses_global(gid),
+        }
+    }
+
+    /// Returns `true` if `self` references `Global(gid)` anywhere in its base or index operands.
+    pub fn uses_global(&self, gid: GlobalId) -> bool {
+        match self {
+            Self::Global(g) => *g == gid,
+            Self::Local(_) => false,
+            Self::Deref(inner) | Self::UnionAlias(inner) | Self::Field { base: inner, .. } => {
+                inner.uses_global(gid)
+            }
+            Self::Index { base, index } => base.uses_global(gid) || index.uses_global(gid),
+        }
+    }
 }
 
 /// Atomic value operand used by instructions and terminators.
@@ -458,6 +510,18 @@ pub enum Operand {
     ConstRegex { pattern: String, flags: String },
     ConstNull,
     FnRef(String),
+}
+
+impl Operand {
+    /// Returns `true` if this operand reads `Local(id)`.
+    pub fn uses_local(&self, id: LocalId) -> bool {
+        matches!(self, Self::Copy(p) if p.uses_local(id))
+    }
+
+    /// Returns `true` if this operand reads `Global(gid)`.
+    pub fn uses_global(&self, gid: GlobalId) -> bool {
+        matches!(self, Self::Copy(p) if p.uses_global(gid))
+    }
 }
 
 /// Right-hand side expression evaluated by [`MirInstKind::Assign`].

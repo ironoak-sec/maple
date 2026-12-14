@@ -88,6 +88,11 @@ pub enum ValueEffect {
     },
     GlobalRead(String),
     ThisFieldRead(String),
+    ThisFieldTemplate {
+        field: String,
+        prefix: String,
+        suffix: String,
+    },
     DerefParam(usize),
 }
 
@@ -205,12 +210,17 @@ impl ValueEffect {
                 p.clone()
             }
 
-            (r @ (Self::GlobalRead(_) | Self::ThisFieldRead(_)), other)
-            | (other, r @ (Self::GlobalRead(_) | Self::ThisFieldRead(_)))
-                if matches!(
-                    other,
-                    Self::ConstInt(..) | Self::ConstBool(_) | Self::ConstStr(_) | Self::Null
-                ) =>
+            (
+                r @ (Self::GlobalRead(_) | Self::ThisFieldRead(_) | Self::ThisFieldTemplate { .. }),
+                other,
+            )
+            | (
+                other,
+                r @ (Self::GlobalRead(_) | Self::ThisFieldRead(_) | Self::ThisFieldTemplate { .. }),
+            ) if matches!(
+                other,
+                Self::ConstInt(..) | Self::ConstBool(_) | Self::ConstStr(_) | Self::Null
+            ) =>
             {
                 r.clone()
             }
@@ -571,6 +581,212 @@ pub const fn rule_id_to_sink_grammar(rule_id: u32) -> Option<SinkGrammar> {
         25 => Some(SinkGrammar::FormatString),
         _ => None,
     }
+}
+
+/// Maps a built-in Maple SAST `rule_id` to its Plane-3 injection hazard bit.
+#[inline]
+pub const fn rule_id_to_hazard_mask(rule_id: u32) -> u64 {
+    match rule_id {
+        1 => maple_abi::HAZ_SQLI,
+        2 => maple_abi::HAZ_CMDI,
+        3 => maple_abi::HAZ_XSS,
+        4 => maple_abi::HAZ_PATH,
+        5 => maple_abi::HAZ_SSRF,
+        6 => maple_abi::HAZ_DESER,
+        7 => maple_abi::HAZ_XXE,
+        8 => maple_abi::HAZ_LDAPI,
+        9 => maple_abi::HAZ_XPATHI,
+        10 => maple_abi::HAZ_CODEI,
+        11 => maple_abi::HAZ_REDIRECT,
+        12 => maple_abi::HAZ_HEADER,
+        15 => maple_abi::HAZ_TRUSTBOUND,
+        _ => maple_abi::ALL_INJECTION_HAZ,
+    }
+}
+
+/// Returns `true` when `template` exhibits standard ISO SQL DDL/DML syntax.
+pub(crate) fn is_sql_template(template: &str) -> bool {
+    let up = template.to_ascii_uppercase();
+    let trimmed = up.trim_start();
+    (trimmed.starts_with("SELECT ") && trimmed.contains(" FROM "))
+        || trimmed.starts_with("INSERT INTO ")
+        || (trimmed.starts_with("UPDATE ") && trimmed.contains(" SET "))
+        || trimmed.starts_with("DELETE FROM ")
+        || (trimmed.starts_with("WITH ")
+            && trimmed.contains(" SELECT ")
+            && trimmed.contains(" FROM "))
+        || trimmed.starts_with("EXEC ")
+}
+
+fn is_xpath_template(template: &str) -> bool {
+    let trimmed = template.trim_start();
+    if trimmed.starts_with("//")
+        && (trimmed.contains('[')
+            || trimmed.contains("[@")
+            || trimmed.contains("/text()")
+            || trimmed.contains("contains("))
+    {
+        return true;
+    }
+    if trimmed.starts_with('/') && trimmed.contains("[@") {
+        return true;
+    }
+    if (trimmed.contains("[@") && trimmed.contains(']')) || trimmed.contains("/text()") {
+        return true;
+    }
+    trimmed.contains("ancestor::")
+        || trimmed.contains("descendant::")
+        || trimmed.contains("following-sibling::")
+}
+
+fn is_ldap_template(template: &str) -> bool {
+    let low = template.trim().to_ascii_lowercase();
+    if low.starts_with("(&(") || low.starts_with("(|(") || low.starts_with("(!(") {
+        return true;
+    }
+    if low.starts_with('(')
+        && low.ends_with(')')
+        && [
+            "(uid=",
+            "(cn=",
+            "(sn=",
+            "(mail=",
+            "(objectclass=",
+            "(samaccountname=",
+            "(memberof=",
+            "(ou=",
+            "(dc=",
+            "(userprincipalname=",
+            "(givenname=",
+            "(displayname=",
+        ]
+        .iter()
+        .any(|pat| low.contains(pat))
+    {
+        return true;
+    }
+    low.contains("dc=") && (low.contains("ou=") || low.contains("cn=") || low.contains("uid="))
+}
+
+fn is_html_template(template: &str) -> bool {
+    let low = template.to_ascii_lowercase();
+    if low.contains("<!--") {
+        return true;
+    }
+    let bytes = low.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'<' {
+            let next = bytes[i + 1];
+            if (next.is_ascii_alphabetic() || (next == b'/' && bytes[i + 2].is_ascii_alphabetic()))
+                && low[i + 1..].contains('>')
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    for attr in ["href=", "src=", "style=", "action=", "formaction="] {
+        if low.contains(attr) {
+            return true;
+        }
+    }
+    for (idx, _) in low.match_indices("on") {
+        let preceded_ok = idx == 0 || matches!(bytes[idx - 1], b' ' | b'\t' | b'\n' | b'\r' | b'<');
+        if preceded_ok {
+            let rest = &bytes[idx + 2..];
+            let alpha_len = rest.iter().take_while(|b| b.is_ascii_alphabetic()).count();
+            if alpha_len >= 3 && rest.get(alpha_len) == Some(&b'=') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_filepath_template(prefix: &str) -> bool {
+    let p = prefix.trim_start();
+    if p.starts_with("./") || p.starts_with("../") || p.starts_with(".\\") || p.starts_with("..\\")
+    {
+        return true;
+    }
+    let bytes = p.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return true;
+    }
+    let low = p.to_ascii_lowercase();
+    [
+        "/var/",
+        "/tmp/",
+        "/etc/",
+        "/home/",
+        "/opt/",
+        "/srv/",
+        "/usr/",
+        "/data/",
+        "/mnt/",
+        "/app/",
+        "/uploads/",
+        "/files/",
+        "/public/",
+        "/static/",
+    ]
+    .iter()
+    .any(|root| low.starts_with(root))
+}
+
+/// Pure Grammar-Driven Boundary Inference: inspects a dynamically constructed
+/// tainted string template `(prefix, suffix, full_template)` crossing any
+/// unresolved external call or external object store and infers the embedded
+/// target language `(rule_id, SinkGrammar)` for strict verification by Maple's
+/// differential parser oracles (`maple_vm::oracle::check_noninterference`).
+pub(crate) fn infer_embedded_grammar(
+    prefix: &str,
+    suffix: &str,
+    full_template: &str,
+) -> Option<(u32, SinkGrammar)> {
+    let _ = suffix;
+    if is_sql_template(full_template) {
+        return Some((1, SinkGrammar::Sql));
+    }
+    if is_xpath_template(full_template) {
+        return Some((9, SinkGrammar::XPath));
+    }
+    if is_ldap_template(full_template) {
+        return Some((8, SinkGrammar::Ldap));
+    }
+    if is_html_template(full_template) {
+        return Some((3, SinkGrammar::Html));
+    }
+    if crate::state::is_location_header_prefix(prefix) {
+        return Some((11, SinkGrammar::UrlRedirect));
+    }
+    let low_trim = full_template.trim_start().to_ascii_lowercase();
+    if low_trim.starts_with("http://") || low_trim.starts_with("https://") {
+        return Some((5, SinkGrammar::Ssrf));
+    }
+    if is_filepath_template(prefix) {
+        return Some((4, SinkGrammar::FilePath));
+    }
+    None
+}
+
+/// Returns `true` when `name_lower` denotes an HTTP server-side session trust store
+/// (`session`, `$_session`, `httpsession`, `flask.session`, `request.getsession`).
+#[inline]
+pub(crate) fn is_session_boundary_name(name_lower: &str) -> bool {
+    name_lower == "session"
+        || name_lower == "$_session"
+        || name_lower == "httpsession"
+        || name_lower.ends_with(".session")
+        || name_lower.ends_with(".httpsession")
+        || name_lower.ends_with(".getsession")
+        || name_lower == "getsession"
+        || name_lower.contains("httpsession")
 }
 
 /// Returns the implicit/explicit receiver `this`/`self`/`cls` [`LocalId`] of `func`, if any.

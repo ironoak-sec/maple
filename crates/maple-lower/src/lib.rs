@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod boundary;
 pub mod catalog;
 pub mod charset;
 pub mod host_context;
@@ -18,9 +19,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_all_38_sast_rules_integrity() {
+    fn test_all_sast_rules_integrity() {
         let rules = all_sast_rules();
-        assert_eq!(rules.len(), 39);
+        assert_eq!(rules.len(), 40);
         let mut ids = HashSet::new();
         for (i, r) in rules.iter().enumerate() {
             let expected_id = (i + 1) as u32;
@@ -30,37 +31,42 @@ mod tests {
         }
         assert_eq!(rule_by_id(1).unwrap().id, "maple/sqli");
         assert_eq!(rule_by_id(39).unwrap().id, "maple/resource-exhaustion");
-        assert_eq!(rule_by_id(40), None);
+        assert_eq!(rule_by_id(40).unwrap().id, "maple/uncontrolled-allocation");
+        assert_eq!(rule_by_id(41), None);
     }
 
     #[test]
-    fn test_catalog_declarative_lookups() {
-        assert!(catalog::lookup_source_expr("php", "$_GET").is_some());
-        assert!(catalog::lookup_source_expr("javascript", "req.query").is_some());
-        assert!(catalog::lookup_source_call("java", "req.getParameter", "getParameter").is_some());
+    fn test_process_boundary_abi_and_stdlib_encoders() {
+        assert!(catalog::lookup_process_source_expr("php", "$_GET").is_some());
+        assert!(catalog::lookup_process_source_expr("javascript", "process.argv").is_some());
         assert!(
-            catalog::lookup_sink("python", "cursor.execute", "execute", Some("cursor"), None)
-                .is_some_and(|s| s.rule_id == 1)
+            catalog::lookup_os_io_source("java", "req.getParameter", "getParameter", true)
+                .is_some()
         );
         assert!(
-            catalog::lookup_sink("javascript", "child_process.exec", "exec", None, None)
+            catalog::lookup_os_io_source("java", "map.get", "get", false).is_none(),
+            "non-request receiver `.get()` must NOT be treated as an OS I/O source"
+        );
+        assert!(
+            catalog::lookup_os_exec_sink("javascript", "child_process.exec", "exec", false)
                 .is_some_and(|s| s.rule_id == 2)
         );
         assert!(
-            catalog::lookup_sanitizer("python", "html.escape", "escape")
+            catalog::lookup_os_exec_sink("java", "System.out.println", "println", true).is_none(),
+            "stdout receiver must NOT be treated as an HTTP output sink"
+        );
+        assert!(
+            charset::lookup_stdlib_encoder("python", "html.escape", "escape")
                 .is_some_and(|s| (s.clear_mask & HAZ_XSS) != 0)
         );
         // SQL quote escape MUST NOT clear HAZ_SQLI directly!
-        let sql_esc = catalog::lookup_sanitizer(
+        let sql_esc = charset::lookup_stdlib_encoder(
             "php",
             "mysqli_real_escape_string",
             "mysqli_real_escape_string",
         )
-        .expect("mysqli_real_escape_string catalog entry");
+        .expect("mysqli_real_escape_string stdlib encoder");
         assert_eq!(sql_esc.clear_mask, 0);
-        assert_eq!(
-            sql_esc.charset_effect,
-            catalog::CharsetEffect::AfterSqlEscape
-        );
+        assert_eq!(sql_esc.kind, charset::EncoderKind::SqlQuoteEscape);
     }
 }

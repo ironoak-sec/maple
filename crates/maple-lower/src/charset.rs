@@ -1643,222 +1643,130 @@ pub fn charset_for_literal_allowlist(literals: &[String]) -> Option<MapleCharSet
     (!cs.is_empty()).then_some(cs)
 }
 
-/// Maps a standard-library sanitizer, encoder, or validator name (lowercased) to the exact
-/// `MapleCharSet128` of ASCII bytes its output (or accepted input) can contain.
-pub fn charset_for_builtin_sanitizer(callee_lower: &str) -> Option<MapleCharSet128> {
-    charset_for_builtin_sanitizer_for_lang(callee_lower, "")
+/// Exact RFC / language-stdlib character-bijection effect on an ASCII string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderKind {
+    /// Fixed output ASCII alphabet (HTML entity escape, RFC 3986 percent-encode, POSIX basename).
+    Charset(MapleCharSet128),
+    /// PHP `htmlspecialchars` / `htmlentities` (output alphabet depends on 2nd-arg quote flags).
+    PhpHtmlEscape,
+    /// SQL quote escape (`mysqli_real_escape_string`, `pg_escape_string`, `addslashes`):
+    /// restricts to `after_sql_escape()` + sets `backslash_escaped_quotes = true`; NEVER clears `HAZ_SQLI` directly.
+    SqlQuoteEscape,
+    /// POSIX shell single-quote wrapper (`shlex.quote`, `escapeshellarg`, `escapeshellcmd`).
+    ShellQuote,
+    /// RFC 4515 LDAP filter/DN escape (`ldap_escape`).
+    LdapEscape,
 }
 
-/// Language-aware variant of [`charset_for_builtin_sanitizer`] that accounts for
-/// stdlib functions whose semantics differ by language (e.g. Ruby `CGI.escape` is
-/// RFC 3986 URL percent-encoding, whereas legacy Python `cgi.escape` was HTML-escaping).
-pub fn charset_for_builtin_sanitizer_for_lang(
-    callee_lower: &str,
-    language: &str,
-) -> Option<MapleCharSet128> {
-    if language == "ruby"
-        && matches!(
-            callee_lower,
-            "cgi.escape" | "rack::utils.escape" | "rack::utils.set_cookie_header"
-        )
-    {
-        return Some(MapleCharSet128::urlencoded_alphabet());
-    }
-    let leaf = callee_lower
-        .rsplit(['.', ':', '>'])
-        .next()
-        .unwrap_or(callee_lower);
+/// Result of [`lookup_stdlib_encoder`] for an exact RFC/language-stdlib character bijection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StdlibEncoder {
+    pub kind: EncoderKind,
+    pub clear_mask: u64,
+}
 
-    // HTML entity escaping & HTML framework sanitizers
+const BASENAME_CHARSET: MapleCharSet128 =
+    MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"/\\\0"));
+const URL_CLEAR_MASK: u64 =
+    HAZ_XSS | HAZ_HEADER | HAZ_LOGI | HAZ_REDIRECT | HAZ_SQLI | HAZ_CMDI | HAZ_PATH;
+
+/// Maps ONLY exact RFC / language-stdlib character-bijection functions (whose byte output
+/// is specified by the language or RFC standard itself) to their exact [`StdlibEncoder`].
+/// Everything else is proven by type narrowing, guard refinement, regex `CharSet128`,
+/// and in-repo behavioral MIR execution.
+pub fn lookup_stdlib_encoder(
+    lang: &str,
+    full_callee: &str,
+    method_leaf: &str,
+) -> Option<StdlibEncoder> {
+    let full_owned = full_callee.to_ascii_lowercase().replace("::", ".");
+    let full = full_owned.as_str();
+    let leaf_owned = method_leaf.to_ascii_lowercase();
+    let leaf = leaf_owned.as_str();
+
+    // 1. HTML entity escaping (PHP quote-flag-aware & language stdlib)
+    if matches!(lang, "php" | "php_only") && matches!(leaf, "htmlspecialchars" | "htmlentities") {
+        return Some(StdlibEncoder {
+            kind: EncoderKind::PhpHtmlEscape,
+            clear_mask: HAZ_XSS,
+        });
+    }
+    if matches!(full, "html.escape" | "html.escapestring")
+        || full.ends_with(".html.escape")
+        || matches!(leaf, "escapehtml" | "htmlspecialchars" | "htmlentities")
+    {
+        return Some(StdlibEncoder {
+            kind: EncoderKind::Charset(MapleCharSet128::after_html_escape()),
+            clear_mask: HAZ_XSS,
+        });
+    }
+
+    // 2. RFC 3986 URL percent-encoding
     if matches!(
-        callee_lower,
-        "html.escape"
-            | "html.escapestring"
-            | "template.htmlescapestring"
-            | "cgi.escapehtml"
-            | "cgi.escape"
-            | "htmlutils.htmlescape"
-            | "stringescapeutils.escapehtml4"
-            | "stringescapeutils.escapehtml"
-            | "markupsafe.escape"
-            | "erb::util.html_escape"
-            | "bleach.clean"
-            | "dompurify.sanitize"
-            | "ammonia::clean"
-            | "nh3::clean"
-            | "strip_tags"
-            | "xss_clean"
+        leaf,
+        "urlencode" | "rawurlencode" | "encodeuricomponent" | "quote_plus" | "http_build_query"
     ) || matches!(
-        leaf,
-        "escapehtml"
-            | "escape_html"
-            | "htmlescapestring"
-            | "htmlspecialchars"
-            | "htmlentities"
-            | "htmlescape"
-            | "escapehtml4"
-            | "encodeforhtml"
-            | "encodeforhtmlattribute"
-            | "sanitizehtml"
-            | "sanitize_html"
-            | "conditional_escape"
-    ) || (leaf == "escapestring" && callee_lower.contains("html"))
-    {
-        return Some(MapleCharSet128::after_html_escape());
-    }
-
-    // SQL quote/backslash escaping (strips `'`, `\`, `\0`, leaving whitespace/operators intact)
-    if matches!(
-        leaf,
-        "mysqli_real_escape_string"
-            | "mysql_real_escape_string"
-            | "real_escape_string"
-            | "pg_escape_string"
-            | "escape_sql"
-            | "sql_escape"
-            | "sqlescape"
-            | "addslashes"
-    ) || (matches!(leaf, "escape_string" | "escapestring")
-        && (callee_lower.contains("sql")
-            || callee_lower.contains("sqlite")
-            || callee_lower.contains("db")
-            || callee_lower.contains("conn")
-            || callee_lower.contains("pg")
-            || callee_lower.contains("mysql")
-            || callee_lower.contains("cursor")))
-    {
-        return Some(MapleCharSet128::after_sql_escape());
-    }
-
-    // Path / filename sanitizers
-    if callee_lower == "secure_filename" || leaf == "secure_filename" {
-        return Some(MapleCharSet128::alnum().union(MapleCharSet128::from_bytes(b"_-")));
-    }
-    // POSIX / Win32 `basename(path)`: strips directory separators `/` and `\` and NUL byte.
-    if matches!(
-        callee_lower,
-        "basename" | "path.basename" | "os.path.basename" | "filepath.base" | "file.basename"
-    ) || leaf == "basename"
-    {
-        return Some(MapleCharSet128::ALL.difference(MapleCharSet128::from_bytes(b"/\\\0")));
-    }
-
-    // RFC 3986 percent/URL encoding
-    if matches!(
-        callee_lower,
-        "urllib.parse.quote"
+        full,
+        "urlencoder.encode"
+            | "urllib.parse.quote"
             | "urllib.parse.quote_plus"
-            | "urlencoder.encode"
             | "url.queryescape"
             | "url.pathescape"
-            | "uri.encode_www_form_component"
-            | "erb::util.url_encode"
-    ) || matches!(
-        leaf,
-        "urlencode"
-            | "rawurlencode"
-            | "quote"
-            | "quote_plus"
-            | "encodeuricomponent"
-            | "queryescape"
-            | "pathescape"
-            | "encode_www_form_component"
-            | "url_encode"
-    ) {
-        // Avoid matching `shlex.quote` / `pipes.quote` (which keep single quotes)
-        if leaf == "quote"
-            && (callee_lower.contains("shlex")
-                || callee_lower.contains("pipes")
-                || callee_lower.contains("sql"))
-        {
-            return None;
-        }
-        return Some(MapleCharSet128::urlencoded_alphabet());
-    }
-
-    // Standard / URL-safe Base64 encoding
-    if matches!(
-        leaf,
-        "b64encode"
-            | "encodebase64"
-            | "base64_encode"
-            | "encodetostring"
-            | "btoa"
-            | "encode64"
-            | "strict_encode64"
-            | "urlsafe_encode64"
-    ) && (leaf != "encodetostring"
-        || callee_lower.contains("base64")
-        || callee_lower.contains("enc"))
+    ) || full.ends_with(".urlencoder.encode")
+        || full.ends_with(".urllib.parse.quote")
+        || full.ends_with(".urllib.parse.quote_plus")
+        || (lang == "ruby" && full == "cgi.escape")
     {
-        return Some(MapleCharSet128::base64_alphabet());
+        return Some(StdlibEncoder {
+            kind: EncoderKind::Charset(MapleCharSet128::urlencoded_alphabet()),
+            clear_mask: URL_CLEAR_MASK,
+        });
     }
 
-    // Numeric parsers and predicates
-    if matches!(
-        callee_lower,
-        "int"
-            | "float"
-            | "integer.parseint"
-            | "long.parselong"
-            | "double.parsedouble"
-            | "strconv.atoi"
-            | "strconv.parseint"
-            | "strconv.parseuint"
-            | "strconv.parsefloat"
-            | "int32.parse"
-            | "int64.parse"
-            | "int.parse"
-    ) || matches!(
-        leaf,
-        "parseint"
-            | "parsefloat"
-            | "parselong"
-            | "parsedouble"
-            | "atoi"
-            | "atol"
-            | "strtol"
-            | "strtod"
-            | "strtoul"
-            | "intval"
-            | "floatval"
-            | "to_i"
-            | "to_f"
-            | "toint"
-            | "tolong"
-            | "todouble"
-            | "is_numeric"
-    ) {
-        return Some(MapleCharSet128::digits().with_byte(b'-').with_byte(b'.'));
-    }
-
-    // Strict ASCII digit predicates (no `-` or `.`)
-    if matches!(
-        leaf,
-        "isdigit" | "isnumeric" | "isdecimal" | "is_ascii_digit"
-    ) {
-        return Some(MapleCharSet128::digits());
-    }
-
-    // Alphanumeric / alphabetic / hex-digit predicates
-    if matches!(
-        leaf,
-        "isalnum" | "is_alphanumeric" | "is_ascii_alphanumeric"
-    ) {
-        return Some(MapleCharSet128::alnum());
-    }
-    if matches!(leaf, "isalpha" | "is_alphabetic" | "is_ascii_alphabetic") {
-        return Some(MapleCharSet128::alpha());
-    }
-    if leaf == "is_ascii_hexdigit" {
-        return Some(MapleCharSet128::hex());
-    }
-
-    // UUID / GUID parsers
-    if matches!(callee_lower, "uuid.fromstring" | "uuid.uuid" | "guid.parse")
-        || (leaf == "fromstring" && callee_lower.contains("uuid"))
+    // 3. POSIX shell single-quote wrapping
+    if matches!(leaf, "escapeshellarg" | "escapeshellcmd")
+        || full == "shlex.quote"
+        || full.ends_with(".shlex.quote")
     {
-        return Some(MapleCharSet128::hex().with_byte(b'-'));
+        return Some(StdlibEncoder {
+            kind: EncoderKind::ShellQuote,
+            clear_mask: HAZ_CMDI,
+        });
+    }
+
+    // 4. SQL backslash quote escaping (NEVER clears HAZ_SQLI directly; verified by SQL oracle!)
+    if matches!(
+        leaf,
+        "mysqli_real_escape_string" | "pg_escape_string" | "pg_escape_literal" | "addslashes"
+    ) {
+        return Some(StdlibEncoder {
+            kind: EncoderKind::SqlQuoteEscape,
+            clear_mask: 0,
+        });
+    }
+
+    // 5. POSIX / Win32 path leaf extraction (strips `/`, `\`, NUL)
+    if leaf == "basename"
+        || matches!(
+            full,
+            "path.basename" | "os.path.basename" | "path.getfilename"
+        )
+        || full.ends_with(".path.basename")
+        || full.ends_with(".path.getfilename")
+    {
+        return Some(StdlibEncoder {
+            kind: EncoderKind::Charset(BASENAME_CHARSET),
+            clear_mask: HAZ_PATH,
+        });
+    }
+
+    // 6. RFC 4515 LDAP filter/DN escape
+    if leaf == "ldap_escape" {
+        return Some(StdlibEncoder {
+            kind: EncoderKind::LdapEscape,
+            clear_mask: HAZ_LDAPI,
+        });
     }
 
     None
@@ -2076,20 +1984,24 @@ mod tests {
     fn sql_identifier_quoting_sanitizers_do_not_yield_narrow_charset() {
         // SQL identifier quoting wraps arbitrary strings in quotes (e.g. `"<script>"`, `"$(id)"`);
         // it does NOT restrict characters to `[A-Za-z0-9_]` and MUST NOT clear XSS or CMDi!
-        // (`catalog.rs` clears ONLY `HAZ_SQLI` for these primitives.)
         for callee in [
             "pg_escape_identifier",
             "pg.quote_ident",
             "mysql.escapeid",
             "pg.escapeidentifier",
         ] {
+            let leaf = callee.rsplit('.').next().unwrap_or(callee);
             assert_eq!(
-                charset_for_builtin_sanitizer(callee),
+                lookup_stdlib_encoder("php", callee, leaf),
                 None,
                 "{callee} must NOT return an alnum/_ charset that would falsely clear XSS/CMDi"
             );
         }
-        let base_cs = charset_for_builtin_sanitizer("basename").expect("basename charset");
+        let base_enc = lookup_stdlib_encoder("python", "os.path.basename", "basename")
+            .expect("basename stdlib encoder");
+        let EncoderKind::Charset(base_cs) = base_enc.kind else {
+            panic!("expected Charset encoder for basename");
+        };
         assert!(!base_cs.contains_byte(b'/'));
         assert!(!base_cs.contains_byte(b'\\'));
         assert!(!base_cs.contains_byte(0));

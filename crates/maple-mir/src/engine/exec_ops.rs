@@ -9,15 +9,34 @@ use maple_vm::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
 
 use crate::ir::{AllocKind, LocalId, MirType, Operand, Place};
 use crate::state::{
-    FloatState, InitState, MirVal, NumInterval, NumericFault, PredOrigin, PtrVal, StrDomain,
+    FloatState, InitState, MirVal, NumInterval, NumericFault, PredOrigin, PtrVal, RegionLife,
+    StrDomain,
 };
 
 use super::exec::ExecState;
 use super::helpers::{flip_cmp, format_str_domain, i64_type, simple_type_name, u64_type};
 use super::{
     BinOpSpec, FnAnalyzer, MAX_SAFE_ALLOC_BYTES, MirTraceStep, RULE_FORMAT_STRING,
-    RULE_HARDCODED_SECRET, RULE_RESOURCE_EXHAUSTION, RULE_TLS_BYPASS, SinkCheckSpec,
+    RULE_HARDCODED_SECRET, RULE_TLS_BYPASS, RULE_UNCONTROLLED_ALLOC, SinkCheckSpec,
 };
+
+/// Returns `true` for memory-managed languages where `new` / array / object allocation
+/// never returns `null` (throwing OOM / exception instead of returning a null pointer).
+fn is_managed_language(lang: &str) -> bool {
+    matches!(
+        lang,
+        "java"
+            | "csharp"
+            | "kotlin"
+            | "swift"
+            | "python"
+            | "javascript"
+            | "typescript"
+            | "ruby"
+            | "php"
+            | "php_only"
+    )
+}
 
 impl<'a> FnAnalyzer<'a> {
     pub(super) fn eval_addr_of(
@@ -120,10 +139,13 @@ impl<'a> FnAnalyzer<'a> {
             )
         });
 
-        // Resource exhaustion check on unbounded external heap allocations.
-        if matches!(kind, AllocKind::Malloc | AllocKind::NewArray)
-            && count_val.num.external
-            && count_val.num.hi.saturating_mul(i128::from(eb)) > MAX_SAFE_ALLOC_BYTES
+        // Uncontrolled allocation check (`RULE_UNCONTROLLED_ALLOC = 40`, CWE-789) on unbounded external allocations.
+        if matches!(
+            kind,
+            AllocKind::Malloc | AllocKind::NewArray | AllocKind::Object
+        ) && count_val.num.external
+            && (!count_val.num.is_known
+                || count_val.num.hi.saturating_mul(i128::from(eb)) > MAX_SAFE_ALLOC_BYTES)
         {
             let max_elems = MAX_SAFE_ALLOC_BYTES / i128::from(eb);
             let extra = count_val
@@ -140,9 +162,9 @@ impl<'a> FnAnalyzer<'a> {
                 .unwrap_or_default();
             if state.mir.is_fault_feasible(&extra) {
                 self.emit_finding(
-                    RULE_RESOURCE_EXHAUSTION,
+                    RULE_UNCONTROLLED_ALLOC,
                     span,
-                    "External unbounded size passed to heap allocation without an upper bound."
+                    "External unbounded size passed to heap or array allocation without an upper bound."
                         .to_string(),
                     format!(
                         "allocation count upper bound {} exceeds safe limit",
@@ -152,7 +174,7 @@ impl<'a> FnAnalyzer<'a> {
                     vec![MirTraceStep {
                         file_id: self.module.file_id,
                         span,
-                        label: "unbounded heap allocation".to_string(),
+                        label: "unbounded allocation".to_string(),
                     }],
                 );
             } else {
@@ -207,7 +229,15 @@ impl<'a> FnAnalyzer<'a> {
                 elem_bits: u8::try_from(eb * 8).ok(),
             }
         };
-        MirVal::from_ptr(PtrVal::new(rid), ptr_ty)
+        let mut out = MirVal::from_ptr(PtrVal::new(rid), ptr_ty);
+        // Managed-language non-null Alloc invariant: `new T[n]` / `new Obj()` never returns `null`.
+        if is_managed_language(self.module.language) {
+            out.may_be_null = false;
+            out.definitely_null = false;
+            state.mir.regions[rid.index()].life = RegionLife::Alive;
+            state.mir.regions[rid.index()].init = InitState::Init;
+        }
+        out
     }
 
     pub(super) fn eval_binary_op(

@@ -56,6 +56,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             if self.terminated {
                 break;
             }
+            self.emit_pending_c_fn_ptr_decls_before(stmt.span());
             self.lower_stmt(stmt);
         }
     }
@@ -75,10 +76,22 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 op,
                 value,
                 span,
-            } => self.lower_assign_stmt(target, *op, value, *span),
+            } => {
+                if matches!(target, HirTarget::Wildcard)
+                    && *op == AssignOp::Assign
+                    && self.try_lower_inline_fn_ptr_stmt(*span, Some(value), None)
+                {
+                    return;
+                }
+                self.lower_assign_stmt(target, *op, value, *span);
+            }
 
             HirStmt::Expr { expr, span } => {
-                if self.try_lower_c_fn_ptr_raw_stmt(expr, *span) {
+                let raw_fallback = match expr {
+                    HirExpr::Raw { text, .. } => Some(text.as_str()),
+                    _ => None,
+                };
+                if self.try_lower_inline_fn_ptr_stmt(*span, None, raw_fallback) {
                     return;
                 }
                 let _ = self.lower_expr(expr);
@@ -157,9 +170,10 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 }
             }
 
-            HirStmt::Block { stmts, .. } => {
+            HirStmt::Block { stmts, span } => {
                 self.push_scope();
                 self.lower_stmts(stmts);
+                self.flush_pending_c_fn_ptr_decls_in_block(span_tuple(*span));
                 self.pop_scope();
             }
 
@@ -297,7 +311,12 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     if matches!(init_expr, HirExpr::Closure { .. }) {
                         self.callable_locals.insert(local_id);
                     }
-                    let val = self.lower_expr(init_expr);
+                    let val = if is_fn_ptr {
+                        self.lower_fn_ptr_rhs(Some(init_expr), None, sp)
+                            .unwrap_or_else(|| self.lower_expr(init_expr))
+                    } else {
+                        self.lower_expr(init_expr)
+                    };
                     if matches!(val, Operand::FnRef(_)) {
                         self.callable_locals.insert(local_id);
                     }
@@ -564,7 +583,15 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             place = Place::Deref(Box::new(place));
         }
 
-        let rhs = self.lower_expr(value);
+        let rhs = if op == AssignOp::Assign
+            && let Place::Local(id) = &place
+            && self.callable_locals.contains(id)
+        {
+            self.lower_fn_ptr_rhs(Some(value), None, sp)
+                .unwrap_or_else(|| self.lower_expr(value))
+        } else {
+            self.lower_expr(value)
+        };
 
         // Track locals assigned a closure or function pointer.
         if let Place::Local(id) = &place
@@ -608,67 +635,6 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             sp,
         );
         final_val
-    }
-
-    /// Handles C/C++ function-pointer variable declarations that arrive as `HirExpr::Raw`
-    /// (e.g. `void (*funcPtr)(char *) = badSink;`).
-    fn try_lower_c_fn_ptr_raw_stmt(&mut self, expr: &HirExpr, span: Span) -> bool {
-        if !matches!(self.mctx.lang, "c" | "cpp") {
-            return false;
-        }
-        let HirExpr::Raw { text, .. } = expr else {
-            return false;
-        };
-        let s = text.trim().trim_end_matches(';').trim();
-        let Some(lp) = s.find("(*") else {
-            return false;
-        };
-        let after_star = s[lp + 2..].trim_start();
-        let name_len = after_star
-            .bytes()
-            .take_while(|&b| is_ident_continue(b))
-            .count();
-        if name_len == 0 {
-            return false;
-        }
-        let name = after_star[..name_len].to_string();
-        let rest = after_star[name_len..].trim_start();
-        if !rest.starts_with(')') {
-            return false;
-        }
-        let sp = span_tuple(span);
-        let id = self.alloc_local(LocalDecl {
-            name: name.clone(),
-            ty: MirType::Ptr { elem_bits: None },
-            type_name: None,
-            is_param: false,
-            is_ref_param: false,
-            is_const: false,
-            is_union: false,
-            stack_array_len: None,
-            span: sp,
-        });
-        self.callable_locals.insert(id);
-        self.bind_name(&name, id);
-
-        if let Some(eq_pos) = rest.find('=') {
-            let rhs_str = rest[eq_pos + 1..].trim().trim_start_matches('&').trim();
-            if is_simple_ident(rhs_str) {
-                let op = if let Some(loc) = self.lookup_local(rhs_str) {
-                    Operand::Copy(Place::Local(loc))
-                } else {
-                    Operand::FnRef(rhs_str.to_string())
-                };
-                self.emit(
-                    MirInstKind::Assign {
-                        dest: id,
-                        rvalue: Rvalue::Use(op),
-                    },
-                    sp,
-                );
-            }
-        }
-        true
     }
 
     fn lower_if(&mut self, cond: &HirExpr, then_body: &[HirStmt], else_body: &[HirStmt]) {
@@ -768,124 +734,6 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                 });
             }
         }
-    }
-
-    fn lower_switch(
-        &mut self,
-        scrutinee: &HirExpr,
-        arms: &[ironoak_hir::HirSwitchArm],
-        default: &[HirStmt],
-        span: Span,
-    ) {
-        let scrut_op = self.lower_expr(scrutinee);
-        let exit_bb = self.new_block();
-        let default_bb = if default.is_empty() {
-            exit_bb
-        } else {
-            self.new_block()
-        };
-        let arm_bbs: Vec<BlockId> = (0..arms.len()).map(|_| self.new_block()).collect();
-
-        // Dispatch chain.
-        if arms.is_empty() {
-            self.terminate(MirTerm::Goto(default_bb));
-        } else {
-            for (i, arm) in arms.iter().enumerate() {
-                let next_arm_test = if i + 1 < arms.len() {
-                    self.new_block()
-                } else {
-                    default_bb
-                };
-
-                if arm.patterns.is_empty() {
-                    self.terminate(MirTerm::Goto(arm_bbs[i]));
-                } else {
-                    for (pi, pat) in arm.patterns.iter().enumerate() {
-                        let is_last_pat = pi + 1 == arm.patterns.len();
-                        let fail_bb = if is_last_pat {
-                            next_arm_test
-                        } else {
-                            self.new_block()
-                        };
-
-                        if is_wildcard_pattern(pat) {
-                            self.terminate(MirTerm::Goto(arm_bbs[i]));
-                            break;
-                        }
-
-                        let pat_op = self.lower_expr(pat);
-                        let psp = span_tuple(pat.span());
-                        let cmp = self.alloc_temp(MirType::Bool, psp);
-                        self.emit(
-                            MirInstKind::Assign {
-                                dest: cmp,
-                                rvalue: Rvalue::BinaryOp {
-                                    op: BinOp::Eq,
-                                    left: scrut_op.clone(),
-                                    right: pat_op,
-                                    ty: MirType::Bool,
-                                },
-                            },
-                            psp,
-                        );
-                        self.terminate(MirTerm::Branch {
-                            cond: Operand::Copy(Place::Local(cmp)),
-                            then_bb: arm_bbs[i],
-                            else_bb: fail_bb,
-                            span: psp,
-                        });
-                        if !is_last_pat {
-                            self.switch_to(fail_bb);
-                        }
-                    }
-                }
-
-                if i + 1 < arms.len() {
-                    self.switch_to(next_arm_test);
-                }
-            }
-        }
-
-        // Push break target (switch does not capture `continue`).
-        self.loop_stack.push(LoopTarget {
-            label: None,
-            break_bb: exit_bb,
-            continue_bb: None,
-        });
-
-        // Lower arm bodies (respecting C fallthrough).
-        for (i, arm) in arms.iter().enumerate() {
-            self.switch_to(arm_bbs[i]);
-            self.push_scope();
-            self.lower_stmts(&arm.body);
-            self.pop_scope();
-            if !self.terminated {
-                if arm.falls_through {
-                    let next_body = if i + 1 < arms.len() {
-                        arm_bbs[i + 1]
-                    } else {
-                        default_bb
-                    };
-                    self.terminate(MirTerm::Goto(next_body));
-                } else {
-                    self.terminate(MirTerm::Goto(exit_bb));
-                }
-            }
-        }
-
-        if !default.is_empty() {
-            self.switch_to(default_bb);
-            self.push_scope();
-            self.lower_stmts(default);
-            self.pop_scope();
-            if !self.terminated {
-                self.terminate(MirTerm::Goto(exit_bb));
-            }
-        }
-
-        self.loop_stack.pop();
-        let _ = span;
-        self.switch_to(exit_bb);
     }
 
     fn lower_loop(&mut self, lp: LoopParts<'_>) {
@@ -1284,11 +1132,6 @@ fn assign_op_to_binop(op: AssignOp) -> Option<BinOp> {
         AssignOp::BitAndAssign => Some(BinOp::BitAnd),
         AssignOp::NullCoalesceAssign => Some(BinOp::NullCoalesce),
     }
-}
-
-fn is_wildcard_pattern(pat: &HirExpr) -> bool {
-    matches!(pat, HirExpr::Ident { name, .. } if name == "_")
-        || matches!(pat, HirExpr::Raw { text, .. } if text.trim() == "_")
 }
 
 /// Recovers Go `for k, v := range xs { ... }` / `for _, v := range xs { ... }`

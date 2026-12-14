@@ -872,7 +872,7 @@ ldap_search($ds, "dc=example,dc=com", "name='$tainted'");
     );
 }
 
-// 27. Java collection initial-capacity `new ArrayList(n)`: unbounded -> CAUGHT, bounded -> ZERO FP
+// 27. Java collection initial-capacity `new ArrayList(n)`: unbounded -> CAUGHT (CWE-789), bounded -> ZERO FP
 #[test]
 fn theorem_27_java_collection_initial_capacity_resource_exhaustion() {
     let vuln_src = r#"
@@ -885,8 +885,8 @@ public void build(int n) {
 "#;
     let vuln_res = analyze_single("java", vuln_src);
     assert!(
-        has_rule(&vuln_res, RULE_RESOURCE_EXHAUSTION),
-        "unbounded external `new ArrayList(n)` MUST fire maple/resource-exhaustion; got {:?}",
+        has_rule(&vuln_res, RULE_UNCONTROLLED_ALLOC),
+        "unbounded external `new ArrayList(n)` MUST fire maple/uncontrolled-allocation (40); got {:?}",
         vuln_res.findings
     );
 
@@ -902,8 +902,118 @@ public void build(int n) {
 "#;
     let safe_res = analyze_single("java", safe_src);
     assert!(
-        !has_rule(&safe_res, RULE_RESOURCE_EXHAUSTION),
-        "bounded `if (n >= 0 && n <= 100) new ArrayList(n)` MUST NOT FP resource-exhaustion; got {:?}",
+        !has_rule(&safe_res, RULE_UNCONTROLLED_ALLOC),
+        "bounded `if (n >= 0 && n <= 100) new ArrayList(n)` MUST NOT FP uncontrolled-allocation; got {:?}",
         safe_res.findings
+    );
+}
+
+// 28. Pure Grammar-Driven Boundary Inference across arbitrary unseen external APIs & field stores
+//     + strict Anti-FP invariant on logging/formatting/container/regex/assertion calls!
+#[test]
+fn theorem_28_pure_grammar_driven_boundary_inference_and_anti_fp() {
+    const RULE_SSRF: u32 = 5;
+    const RULE_LDAPI: u32 = 8;
+    const RULE_XPATHI: u32 = 9;
+    const RULE_TRUST_BOUNDARY: u32 = 15;
+
+    // TP: Completely unseen external APIs inferred purely from embedded grammar + verified by parsers
+    let py_unseen = r#"
+def handle(request, my_db, my_xpath, my_ldap, my_http, my_view, session):
+    u = request.args["u"]
+    my_db.arbitrary_sql_wire("SELECT * FROM accounts WHERE user = '" + u + "'")
+    my_view.render_widget("<div class='card'>" + u + "</div>")
+    my_xpath.run_expr("//account[@name='" + u + "']")
+    my_ldap.find_entries("(&(uid=" + u + ")(objectClass=person))")
+    my_http.dispatch("https://" + u + "/v1/data")
+    session.put("user_key", u)
+"#;
+    let r_py = analyze_single("python", py_unseen);
+    assert!(
+        has_rule(&r_py, RULE_SQLI),
+        "unseen SQL call must be inferred via SQL grammar: {:?}",
+        r_py.findings
+    );
+    assert!(
+        has_rule(&r_py, RULE_XSS),
+        "unseen HTML call must be inferred via HTML grammar: {:?}",
+        r_py.findings
+    );
+    assert!(
+        has_rule(&r_py, RULE_XPATHI),
+        "unseen XPath call must be inferred via XPath grammar: {:?}",
+        r_py.findings
+    );
+    assert!(
+        has_rule(&r_py, RULE_LDAPI),
+        "unseen LDAP call must be inferred via LDAP grammar: {:?}",
+        r_py.findings
+    );
+    assert!(
+        has_rule(&r_py, RULE_SSRF),
+        "unseen HTTP URL call must be inferred via URL grammar: {:?}",
+        r_py.findings
+    );
+    assert!(
+        has_rule(&r_py, RULE_TRUST_BOUNDARY),
+        "session.put(k, v) must fire trust-boundary: {:?}",
+        r_py.findings
+    );
+
+    // TP: External object field stores (`cmd.CommandText = sql`, `el.innerHTML = html`)
+    let cs_field = r#"
+public class Dal {
+    public void Run(object cmd, string uid) {
+        cmd.CommandText = "SELECT * FROM items WHERE id = '" + uid + "'";
+    }
+}
+"#;
+    assert!(
+        has_rule(&analyze_single("csharp", cs_field), RULE_SQLI),
+        "external object field store `cmd.CommandText = sql` must infer SQLi via grammar"
+    );
+
+    let js_dom = r#"
+function render(req, el) {
+    const name = req.query.name;
+    el.innerHTML = "<span>" + name + "</span>";
+}
+"#;
+    assert!(
+        has_rule(&analyze_single("javascript", js_dom), RULE_XSS),
+        "external DOM store `el.innerHTML = html` must infer XSS via grammar"
+    );
+
+    // TN (Anti-FP Invariant): logging, stdout, formatting, containers, assertions, regex search MUST NOT fire!
+    let py_antifp = r#"
+import re
+def benign(request, logger, store):
+    u = request.args["u"]
+    logger.info("SELECT * FROM users WHERE id = '" + u + "'")
+    print("<div>" + u + "</div>")
+    re.search("(uid=" + u + ")", "target")
+    d = {}
+    d["q"] = "SELECT * FROM users WHERE id = '" + u + "'"
+    assert("<div>" + u + "</div>")
+"#;
+    let r_antifp = analyze_single("python", py_antifp);
+    assert!(
+        r_antifp.findings.is_empty(),
+        "anti-FP invariant violated on logging/stdout/regex/local-dict/assert: {:?}",
+        r_antifp.findings
+    );
+
+    let js_antifp = r#"
+function benign(req) {
+    const u = req.query.u;
+    console.log("SELECT * FROM users WHERE id = '" + u + "'");
+    console.error("<h1>" + u + "</h1>");
+}
+"#;
+    let r_js_antifp = analyze_single("javascript", js_antifp);
+    assert!(
+        r_js_antifp.findings.is_empty(),
+        "console.log/error must NOT trigger Grammar-Driven Boundary Inference: {:?}",
+        r_js_antifp.findings
     );
 }

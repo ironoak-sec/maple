@@ -210,8 +210,6 @@ pub(super) fn extract_template_holes(
     holes
 }
 
-/// Detects standard ISO SQL statement shapes in a concrete template skeleton for
-/// zero-catalog embedded sink verification (Theorem 2).
 /// Recursively flattens leaf element values from nested array/list regions (bounded depth 3)
 /// in deterministic index order so `new String[]{"echo", "hello"}` and `new String[]{bar}`
 /// expose their exact elements cleanly.
@@ -253,15 +251,6 @@ pub(super) fn collect_region_leaf_vals(
         }
     }
     out.push(val.clone());
-}
-
-pub(super) fn detect_embedded_sql_skeleton(skeleton: &str) -> bool {
-    let up = skeleton.to_ascii_uppercase();
-    let trimmed = up.trim_start();
-    (trimmed.starts_with("SELECT ") && trimmed.contains(" FROM "))
-        || trimmed.starts_with("INSERT INTO ")
-        || (trimmed.starts_with("UPDATE ") && trimmed.contains(" SET "))
-        || trimmed.starts_with("DELETE FROM ")
 }
 
 pub(super) fn base64_encode_bytes(input: &[u8]) -> String {
@@ -779,12 +768,12 @@ pub(super) fn resolve_numeric_parser_type(
 }
 
 pub(super) fn lookup_source_expr_flex(lang: &str, path: &str) -> Option<u64> {
-    if let Some(m) = catalog::lookup_source_expr(lang, path) {
+    if let Some(m) = catalog::lookup_process_source_expr(lang, path) {
         return Some(m);
     }
     if matches!(lang, "php" | "php_only") && !path.starts_with('$') {
         let with_dollar = format!("${path}");
-        if let Some(m) = catalog::lookup_source_expr(lang, &with_dollar) {
+        if let Some(m) = catalog::lookup_process_source_expr(lang, &with_dollar) {
             return Some(m);
         }
     }

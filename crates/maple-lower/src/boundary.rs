@@ -1,0 +1,494 @@
+//! Minimal OS / language process-boundary ABI kernel & entrypoint classifiers.
+//!
+//! Zero framework catalogs! This module defines ONLY:
+//! - Irreducible OS/language process-boundary inputs (`lookup_process_source_expr`,
+//!   `lookup_os_io_source`)
+//! - Irreducible OS/language runtime execution primitives (`lookup_os_exec_sink`)
+//! - Entrypoint & runtime-enforced scalar type predicates
+//! - Pure non-exec / reversible-decoder classifiers for Grammar-Driven Boundary Inference
+
+use maple_abi::{
+    ALL_INJECTION_HAZ, BIT_CLI_ARG, BIT_ENV_VAR, BIT_FILE_INPUT, BIT_HTTP_BODY, BIT_HTTP_COOKIE,
+    BIT_HTTP_HEADER, BIT_HTTP_PARAM, BIT_IPC_NET, HAZ_CMDI, HAZ_CODEI, HAZ_DESER, HAZ_HEADER,
+    HAZ_PATH, HAZ_REDIRECT, HAZ_SSRF, HAZ_XSS,
+};
+
+use crate::catalog::{callee_suffix_matches, token_list_contains};
+
+// -----------------------------------------------------------------------------
+// Entrypoint & Runtime-Enforced Scalar Type Classifiers
+// -----------------------------------------------------------------------------
+
+pub const ENTRYPOINT_DECORATORS: &str = "route get post put delete patch head options \
+    requestmapping getmapping postmapping putmapping deletemapping patchmapping \
+    httpget httppost httpput httpdelete httppatch api_view endpoint webservlet webfilter \
+    path controller restcontroller apicontroller handler websocket graphql query_field mutation_field";
+
+pub const REQUEST_PARAM_TYPES: &str = "httpservletrequest servletrequest httprequest httprequestbase \
+    httpcontext http.request *http.request serverrequest webrequest incomingmessage request \
+    iformcollection iformfile multipartfile routingcontext applicationcall routingcall \
+    gin.context echo.context fiber.ctx";
+
+pub const ENTRYPOINT_PARAM_HINTS: &str = "requestparam pathvariable requestbody requestheader \
+    cookievalue queryparam pathparam headerparam formparam matrixparam beanparam \
+    fromquery frombody fromroute fromheader fromform query path body header cookie form";
+
+const RUST_REQUEST_EXTRACTORS: &str = "query path form json httprequest";
+
+const INFRA_PARAM_NAMES: &str = "self this cls res resp response w out writer ctx context \
+    logger log conn db tx pool client bus store repo service helper config cfg opts options _";
+
+const INFRA_PARAM_TYPES: &str = "connection sqlconnection idbconnection dbconnection datasource \
+    entitymanager jdbctemplate statement preparedstatement callablestatement \
+    httpresponse httpservletresponse servletresponse responsewriter writer printwriter \
+    outputstream logger ilogger context httpcontext cancellationtoken bus client httpclient \
+    sql.db sql.tx db tx pool";
+
+const STRICT_SCALAR_TYPES: &str = "int integer int8 int16 int32 int64 uint uint8 uint16 uint32 \
+    uint64 uintptr i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 float float32 \
+    float64 double decimal short long byte sbyte bool boolean size_t ssize_t ptrdiff_t off_t \
+    int32_t int64_t uint32_t uint64_t unsigned signed number";
+
+/// Returns `true` when `ty` is a compile/runtime-enforced numeric or boolean scalar in `lang`.
+/// Erased type annotations in Python/TypeScript are NEVER treated as runtime-safe.
+pub fn is_typed_scalar_safe(lang: &str, ty: &str) -> bool {
+    if matches!(
+        lang,
+        "python" | "typescript" | "javascript" | "ruby" | "bash"
+    ) {
+        return false;
+    }
+    let clean = ty
+        .trim()
+        .trim_start_matches("const ")
+        .trim_start_matches("mut ")
+        .trim_start_matches('&')
+        .trim_end_matches('?')
+        .trim()
+        .to_ascii_lowercase();
+    if clean.contains('*') || clean.contains('[') || clean.contains("char") || clean.contains("str")
+    {
+        return false;
+    }
+    token_list_contains(STRICT_SCALAR_TYPES, &clean)
+}
+
+fn normalize_annotation_leaf(ann: &str) -> String {
+    let s = ann
+        .trim()
+        .trim_start_matches('@')
+        .trim_start_matches("#[")
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let head = s.split('(').next().unwrap_or(s).trim();
+    head.rsplit(['.', ':', ' '])
+        .next()
+        .unwrap_or(head)
+        .to_ascii_lowercase()
+}
+
+pub fn is_entrypoint_fn(
+    lang: &str,
+    name: &str,
+    annotations: &[String],
+    params: &[(String, Option<String>, Vec<String>)],
+) -> bool {
+    if annotations
+        .iter()
+        .any(|a| token_list_contains(ENTRYPOINT_DECORATORS, &normalize_annotation_leaf(a)))
+    {
+        return true;
+    }
+    if matches!(
+        name,
+        "doGet" | "doPost" | "doPut" | "doDelete" | "doPatch" | "service" | "ServeHTTP"
+    ) {
+        return true;
+    }
+    if lang == "go"
+        && params.len() == 2
+        && params[1]
+            .1
+            .as_deref()
+            .is_some_and(|t| t.to_ascii_lowercase().contains("http.request"))
+    {
+        return true;
+    }
+    params
+        .iter()
+        .any(|(_, ty, anns)| is_request_param(lang, ty.as_deref(), anns))
+}
+
+pub fn is_request_param(lang: &str, ty: Option<&str>, annotations: &[String]) -> bool {
+    if annotations
+        .iter()
+        .any(|a| token_list_contains(ENTRYPOINT_PARAM_HINTS, &normalize_annotation_leaf(a)))
+    {
+        return true;
+    }
+    if let Some(t) = ty {
+        let low = t.trim().to_ascii_lowercase();
+        let has_generics = low.contains('<');
+        let leaf = low
+            .split('<')
+            .next()
+            .unwrap_or(&low)
+            .trim_start_matches('*')
+            .trim_start_matches('&')
+            .trim();
+        let tail = leaf.rsplit(['.', ':', '/']).next().unwrap_or(leaf);
+        if token_list_contains(REQUEST_PARAM_TYPES, leaf)
+            || token_list_contains(REQUEST_PARAM_TYPES, tail)
+        {
+            return true;
+        }
+        if lang == "rust" && has_generics && token_list_contains(RUST_REQUEST_EXTRACTORS, tail) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if a parameter is an infrastructure/context/connection/response handle
+/// rather than attacker-controlled data (used when seeding standalone uncalled entrypoints).
+pub fn is_infra_param(param_name: &str, param_ty: Option<&str>) -> bool {
+    let nlow = param_name.trim().to_ascii_lowercase();
+    if token_list_contains(INFRA_PARAM_NAMES, &nlow) {
+        return true;
+    }
+    if let Some(t) = param_ty {
+        let low = t.trim().to_ascii_lowercase();
+        let leaf = low
+            .split('<')
+            .next()
+            .unwrap_or(&low)
+            .trim_start_matches('*')
+            .trim_start_matches('&')
+            .trim_start_matches("mut ")
+            .trim();
+        let tail = leaf.rsplit(['.', ':', '/']).next().unwrap_or(leaf);
+        if token_list_contains(INFRA_PARAM_TYPES, leaf)
+            || token_list_contains(INFRA_PARAM_TYPES, tail)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// -----------------------------------------------------------------------------
+// OS / Language Process-Boundary Input ABI Primitives
+// -----------------------------------------------------------------------------
+
+/// Irreducible OS/language process-boundary input expressions (superglobals,
+/// `argv`, `env`, `stdin`, bash positional args).
+pub fn lookup_process_source_expr(lang: &str, expr_path: &str) -> Option<u64> {
+    let low = expr_path.to_ascii_lowercase();
+    if matches!(lang, "php" | "php_only") {
+        return match low.as_str() {
+            "$_get" | "$_post" | "$_request" => Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ),
+            "$_cookie" => Some(BIT_HTTP_COOKIE | ALL_INJECTION_HAZ),
+            "$_files" => Some(BIT_HTTP_BODY | ALL_INJECTION_HAZ),
+            "$_server" => Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ),
+            "$_env" => Some(BIT_ENV_VAR | ALL_INJECTION_HAZ),
+            _ => None,
+        };
+    }
+    if lang == "bash"
+        && token_list_contains(
+            "$1 $2 $3 $4 $5 $6 $7 $8 $9 $@ $* 1 2 3 4 5 6 7 8 9 @ *",
+            &low,
+        )
+    {
+        return Some(BIT_CLI_ARG | ALL_INJECTION_HAZ);
+    }
+    if token_list_contains("argv sys.argv process.argv os.args std::env::args", &low) {
+        return Some(BIT_CLI_ARG | ALL_INJECTION_HAZ);
+    }
+    if token_list_contains("os.environ process.env env", &low) {
+        return Some(BIT_ENV_VAR | ALL_INJECTION_HAZ);
+    }
+    if token_list_contains("stdin sys.stdin system.in cin std::cin", &low) {
+        return Some(BIT_FILE_INPUT | ALL_INJECTION_HAZ);
+    }
+    None
+}
+
+/// Irreducible OS/network/file I/O syscalls & language process-boundary input calls,
+/// plus HTTP request parameter getters ONLY when the receiver is an entrypoint request param.
+pub fn lookup_os_io_source(
+    lang: &str,
+    full_callee: &str,
+    leaf: &str,
+    recv_is_request_param: bool,
+) -> Option<u64> {
+    let full = full_callee.to_ascii_lowercase();
+    let leaf = leaf.to_ascii_lowercase();
+    if token_list_contains("getenv wgetenv _wgetenv", &leaf)
+        || callee_suffix_matches(
+            "os.getenv os.environ.get std::env::var env::var env::var_os std::env::args \
+             env::args system.getenv environment.getenvironmentvariable",
+            &full,
+        )
+    {
+        return Some(BIT_ENV_VAR | ALL_INJECTION_HAZ);
+    }
+    if token_list_contains("recv recvfrom recvmsg", &leaf) {
+        return Some(BIT_IPC_NET | ALL_INJECTION_HAZ);
+    }
+    if token_list_contains(
+        "fgets fgetws gets scanf fscanf getline fread readline read_line input raw_input \
+         stream_get_contents",
+        &leaf,
+    ) || (matches!(lang, "c" | "cpp" | "bash") && leaf == "read")
+    {
+        return Some(BIT_FILE_INPUT | ALL_INJECTION_HAZ);
+    }
+    if recv_is_request_param {
+        if token_list_contains(
+            "getparameter getparametervalues getparametermap getparameternames getquerystring \
+             getpathinfo getrequesturi getrequesturl formvalue postformvalue queryparam \
+             pathparam postform get query param",
+            &leaf,
+        ) {
+            return Some(BIT_HTTP_PARAM | ALL_INJECTION_HAZ);
+        }
+        if token_list_contains("getheader getheaders getheadernames header", &leaf) {
+            return Some(BIT_HTTP_HEADER | ALL_INJECTION_HAZ);
+        }
+        if token_list_contains("getcookies getcookie cookie", &leaf) {
+            return Some(BIT_HTTP_COOKIE | ALL_INJECTION_HAZ);
+        }
+        if token_list_contains("getinputstream getreader", &leaf) {
+            return Some(BIT_HTTP_BODY | ALL_INJECTION_HAZ);
+        }
+    }
+    None
+}
+
+// -----------------------------------------------------------------------------
+// OS / Language Runtime Execution ABI Primitives
+// -----------------------------------------------------------------------------
+
+/// Irreducible OS/language runtime execution boundary where a bare string variable
+/// (with no embedded SQL/HTML/XPath/LDAP syntax) executes directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OsExecSink {
+    pub rule_id: u32,
+    pub hazard_mask: u64,
+    pub primary_arg: Option<usize>,
+    pub array_execve_safe: bool,
+    pub check_recv: bool,
+}
+
+const fn os_sink(
+    rule_id: u32,
+    hazard_mask: u64,
+    primary_arg: Option<usize>,
+    array_execve_safe: bool,
+    check_recv: bool,
+) -> OsExecSink {
+    OsExecSink {
+        rule_id,
+        hazard_mask,
+        primary_arg,
+        array_execve_safe,
+        check_recv,
+    }
+}
+
+/// Matches ONLY irreducible OS/language process-boundary execution primitives
+/// (process exec, dynamic code eval/include, filesystem open, language
+/// deserialization, outbound network request, and non-stdout HTTP output/header/redirect).
+pub fn lookup_os_exec_sink(
+    lang: &str,
+    full_callee: &str,
+    leaf: &str,
+    recv_is_stdout: bool,
+) -> Option<OsExecSink> {
+    let full = full_callee.to_ascii_lowercase();
+    let leaf = leaf.to_ascii_lowercase();
+
+    // 1. OS process execution (CWE-78)
+    if token_list_contains(
+        "system wsystem _wsystem popen _popen wpopen _wpopen shell_exec passthru execsync",
+        &leaf,
+    ) || callee_suffix_matches(
+        "os.system os.popen child_process.exec child_process.execsync kernel.system",
+        &full,
+    ) || (matches!(lang, "c" | "cpp" | "php" | "php_only" | "ruby") && leaf == "exec")
+    {
+        return Some(os_sink(2, HAZ_CMDI, Some(0), false, false));
+    }
+    if lang == "bash" && token_list_contains("eval sh bash zsh dash", &leaf) {
+        return Some(os_sink(2, HAZ_CMDI, None, false, false));
+    }
+    if token_list_contains(
+        "execl execlp execle execv execvp execve _execl _execlp _execv _execvp \
+         proc_open spawn spawnsync createprocess shellexecute processbuilder",
+        &leaf,
+    ) || callee_suffix_matches(
+        "process.start command::new subprocess.run subprocess.popen subprocess.call \
+         subprocess.check_call subprocess.check_output exec.command exec.commandcontext",
+        &full,
+    ) {
+        return Some(os_sink(2, HAZ_CMDI, Some(0), true, false));
+    }
+    if callee_suffix_matches("runtime.exec runtime.getruntime.exec", &full) {
+        return Some(os_sink(2, HAZ_CMDI, None, true, false));
+    }
+
+    // 2. Language dynamic code eval / include (CWE-94)
+    if leaf == "eval"
+        || leaf == "dlopen"
+        || (lang == "python" && leaf == "exec")
+        || (matches!(lang, "javascript" | "typescript") && leaf == "function")
+        || (matches!(lang, "php" | "php_only")
+            && token_list_contains("include include_once require require_once", &leaf))
+    {
+        return Some(os_sink(10, HAZ_CODEI, Some(0), false, false));
+    }
+
+    // 3. OS filesystem open / read / write (CWE-22)
+    if token_list_contains(
+        "fopen wfopen _wfopen freopen openat readfile readfilesync writefile writefilesync \
+         file_get_contents file_put_contents fileinputstream fileoutputstream filereader \
+         filewriter ifstream ofstream fstream",
+        &leaf,
+    ) || (matches!(lang, "python" | "c" | "cpp" | "ruby") && leaf == "open")
+        || callee_suffix_matches(
+            "file.readalltext file.open os.open os.readfile os.writefile \
+             std::fs::read std::fs::read_to_string fs::read fs::read_to_string \
+             std::fs::file::open file::open",
+            &full,
+        )
+    {
+        return Some(os_sink(4, HAZ_PATH, Some(0), false, false));
+    }
+
+    // 4. Language deserialization (CWE-502)
+    if token_list_contains("unserialize readobject", &leaf)
+        || callee_suffix_matches(
+            "pickle.loads pickle.load yaml.load yaml.unsafe_load marshal.load \
+             marshal.loads binaryformatter.deserialize",
+            &full,
+        )
+    {
+        return Some(os_sink(6, HAZ_DESER, Some(0), false, false));
+    }
+
+    // 5. Outbound OS/language network I/O (CWE-918)
+    if leaf == "openconnection" {
+        return Some(os_sink(5, HAZ_SSRF, Some(0), false, true));
+    }
+    if token_list_contains("urlopen fetch curl_exec", &leaf)
+        || callee_suffix_matches(
+            "http.get https.get requests.get requests.post requests.request net.dial",
+            &full,
+        )
+    {
+        return Some(os_sink(5, HAZ_SSRF, Some(0), false, false));
+    }
+
+    // 6. HTTP output / header / redirect primitives (never when receiver is stdout/stderr)
+    if !recv_is_stdout {
+        if (matches!(lang, "php" | "php_only") && token_list_contains("echo print", &leaf))
+            || callee_suffix_matches(
+                "res.send res.write response.write getwriter.print getwriter.println \
+                 getwriter.write getwriter.format getwriter.printf printwriter.print \
+                 printwriter.println printwriter.write printwriter.format printwriter.printf \
+                 servletoutputstream.print servletoutputstream.println servletoutputstream.write",
+                &full,
+            )
+        {
+            return Some(os_sink(3, HAZ_XSS, None, false, false));
+        }
+        if token_list_contains("sendredirect redirect", &leaf) {
+            return Some(os_sink(11, HAZ_REDIRECT, Some(0), false, false));
+        }
+        if (matches!(lang, "php" | "php_only") && leaf == "header")
+            || token_list_contains("setheader addheader set_header", &leaf)
+        {
+            return Some(os_sink(12, HAZ_HEADER, None, false, false));
+        }
+    }
+
+    None
+}
+
+// -----------------------------------------------------------------------------
+// Reversible Decoders & Pure Non-Exec Call Classifiers
+// -----------------------------------------------------------------------------
+
+const DECODER_METHODS: &str = "unquote unquote_plus urldecode rawurldecode decodeuricomponent \
+    decodeuri html_entity_decode htmlspecialchars_decode b64decode base64_decode atob hex2bin \
+    queryunescape pathunescape frombase64string decode_www_form_component";
+
+const DECODER_CALLEES: &str = "urllib.parse.unquote urllib.parse.unquote_plus urldecoder.decode \
+    html.unescape base64.b64decode base64.decode base64.getdecoder.decode \
+    convert.frombase64string url.queryunescape url.pathunescape uri.decode_www_form_component \
+    cgi.unescapehtml";
+
+pub fn is_reversible_decoder(full_callee: &str, method_leaf: &str) -> bool {
+    let full_low = full_callee.to_ascii_lowercase();
+    let leaf_low = method_leaf.to_ascii_lowercase();
+    token_list_contains(DECODER_METHODS, &leaf_low)
+        || callee_suffix_matches(DECODER_CALLEES, &full_low)
+}
+
+const PURE_PREDICATE_OR_NUMERIC_METHODS: &str = "is_empty isempty startswith starts_with \
+    endswith ends_with contains includes equals equalsignorecase matches test is_match \
+    is_some is_none is_ok is_err has haskey containskey containsvalue isset empty \
+    is_null isnull is_numeric isnumeric isdigit isalpha isalnum isdecimal iswhitespace \
+    isblank isdefined exists is_file isfile is_dir isdir isdirectory canread canwrite \
+    instanceof isinstance issubclass callable hasattr defined respond_to \
+    len length strlen size count indexof lastindexof index_of find rfind strpos stripos strrpos \
+    cmp compare compareto compare_to strcmp strncmp strcasecmp hashcode hash_code hash \
+    ord charcodeat codepointat byte_length bytesize capacity cap";
+
+pub fn is_pure_predicate_or_numeric(leaf_low: &str) -> bool {
+    leaf_low.ends_with('?') || token_list_contains(PURE_PREDICATE_OR_NUMERIC_METHODS, leaf_low)
+}
+
+const STRING_VIEW_PASSTHROUGH_METHODS: &str = "trim strip lstrip rstrip trimstart trimend \
+    trim_start trim_end lower upper tolowercase touppercase to_lowercase to_uppercase \
+    as_str as_ptr as_bytes c_str to_string tostring to_owned clone into string getvalue \
+    unwrap expect unwrap_or unwrap_or_default unwrap_or_else ok as_ref deref borrow str";
+
+pub fn is_string_view_passthrough(leaf_low: &str) -> bool {
+    token_list_contains(STRING_VIEW_PASSTHROUGH_METHODS, leaf_low)
+}
+
+const NON_EXEC_ZERO_CATALOG_METHODS: &str = "trim strip lstrip rstrip lower upper \
+    tolowercase touppercase to_lowercase to_uppercase as_str as_ptr as_bytes c_str \
+    to_string tostring to_owned clone into string getvalue append push push_str write_str \
+    writestring format sprintf snprintf vsprintf vsnprintf println print eprintln eprint \
+    printf fprintf log logger debug info warn warning error trace fatal write_to_buffer \
+    escape unescape encode decode quote unquote split join concat replace replaceall sub gsub \
+    substr substring slice len length strlen size count contains includes startswith starts_with \
+    endswith ends_with indexof find match matches test equals compare strcmp hash puts p \
+    writeline assert assert_eq assert_ne assertequals asserttrue assertfalse put set add \
+    insert extend realpath canonicalize abspath normpath getcanonicalpath getfullpath";
+
+const NON_EXEC_ZERO_CATALOG_CALLEES: &str = "console.log console.info console.warn console.error \
+    console.debug fmt.println fmt.printf fmt.print system.out.println system.out.print \
+    console.writeline console.write log.println log.printf log.print re.search re.match \
+    re.fullmatch re.compile re.sub re.findall pattern.compile regex.new";
+
+pub fn is_non_exec_for_zero_catalog(full_low: &str, leaf_low: &str) -> bool {
+    token_list_contains(NON_EXEC_ZERO_CATALOG_METHODS, leaf_low)
+        || callee_suffix_matches(NON_EXEC_ZERO_CATALOG_CALLEES, full_low)
+        || is_pure_predicate_or_numeric(leaf_low)
+}
+
+const SHELL_BINARIES: &str = "sh bash zsh dash ash ksh csh tcsh fish cmd cmd.exe \
+    powershell pwsh python python3 perl ruby node php";
+
+pub fn is_shell_binary(bin: &str) -> bool {
+    let leaf = bin
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(bin)
+        .to_ascii_lowercase();
+    token_list_contains(SHELL_BINARIES, &leaf)
+}

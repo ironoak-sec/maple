@@ -66,12 +66,12 @@ pub(super) fn tainted_from_mask(mask: u64) -> ValueEffect {
 }
 
 pub(super) fn lookup_source_expr_flex(lang: &str, path: &str) -> Option<u64> {
-    if let Some(m) = catalog::lookup_source_expr(lang, path) {
+    if let Some(m) = catalog::lookup_process_source_expr(lang, path) {
         return Some(m);
     }
     if matches!(lang, "php" | "php_only") && !path.starts_with('$') {
         let with_dollar = format!("${path}");
-        if let Some(m) = catalog::lookup_source_expr(lang, &with_dollar) {
+        if let Some(m) = catalog::lookup_process_source_expr(lang, &with_dollar) {
             return Some(m);
         }
     }

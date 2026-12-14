@@ -28,6 +28,37 @@ use super::{
     ValueEffect, WorkspaceSummaries, fn_explicit_params, fn_this_local,
 };
 
+/// Maximum `env.addr_of` resolution hops in a single summary place read/write.
+const MAX_SUMMARY_ADDR_DEPTH: usize = 8;
+
+/// Stack-allocated cycle-detection trail of visited `env.addr_of` [`LocalId`]s.
+#[derive(Copy, Clone, Default)]
+pub(super) struct LocalTrail {
+    locals: [LocalId; MAX_SUMMARY_ADDR_DEPTH],
+    len: usize,
+}
+
+impl LocalTrail {
+    pub(super) fn push(&mut self, id: LocalId) -> bool {
+        if self.len >= MAX_SUMMARY_ADDR_DEPTH || self.locals[..self.len].contains(&id) {
+            return false;
+        }
+        self.locals[self.len] = id;
+        self.len += 1;
+        true
+    }
+
+    pub(super) fn pop(&mut self) {
+        self.len = self.len.saturating_sub(1);
+    }
+}
+
+struct WritePayload {
+    eff: ValueEffect,
+    nr: Option<NumRangeEffect>,
+    obj: Option<u32>,
+}
+
 /// Shared extraction context for a single `MirFn`.
 pub(super) struct FnExtractor<'a> {
     pub(super) module: &'a MirModule,
@@ -441,6 +472,7 @@ impl<'a> FnExtractor<'a> {
     ) {
         env.param_scales.remove(&dest);
         env.addr_of.remove(&dest);
+        env.addr_of.retain(|_, p| !p.addr_depends_on_local(dest));
         env.ptr_base.remove(&dest);
         env.fn_refs.remove(&dest);
         env.local_objs.remove(&dest);
@@ -516,7 +548,9 @@ impl<'a> FnExtractor<'a> {
                 eval_cast(inner, dst_ty)
             }
             Rvalue::AddrOf(place) => {
-                env.addr_of.insert(dest, place.clone());
+                if !place.addr_depends_on_local(dest) {
+                    env.addr_of.insert(dest, place.clone());
+                }
                 if self.module.language == "rust" {
                     self.eval_place_readonly(place, env)
                 } else {
@@ -682,6 +716,7 @@ impl<'a> FnExtractor<'a> {
         if let Place::Local(dest) = place {
             env.param_scales.remove(dest);
             env.addr_of.remove(dest);
+            env.addr_of.retain(|_, p| !p.addr_depends_on_local(*dest));
             env.ptr_base.remove(dest);
             env.fn_refs.remove(dest);
             env.local_transforms.remove(dest);
@@ -731,9 +766,45 @@ impl<'a> FnExtractor<'a> {
         env: &mut AbsEnv,
         span: (u32, u32),
     ) {
+        self.write_place_with_num_inner(
+            place,
+            WritePayload {
+                eff: val_eff,
+                nr: val_nr,
+                obj: val_obj,
+            },
+            env,
+            span,
+            &mut LocalTrail::default(),
+        );
+    }
+
+    fn write_place_with_num_inner(
+        &mut self,
+        place: &Place,
+        payload: WritePayload,
+        env: &mut AbsEnv,
+        span: (u32, u32),
+        trail: &mut LocalTrail,
+    ) {
+        let WritePayload {
+            eff: val_eff,
+            nr: val_nr,
+            obj: val_obj,
+        } = payload;
         match place {
             Place::UnionAlias(inner) => {
-                self.write_place_with_num(inner, val_eff, val_nr, val_obj, env, span);
+                self.write_place_with_num_inner(
+                    inner,
+                    WritePayload {
+                        eff: val_eff,
+                        nr: val_nr,
+                        obj: val_obj,
+                    },
+                    env,
+                    span,
+                    trail,
+                );
             }
             Place::Local(loc) => {
                 if loc.index() < env.locals.len() {
@@ -779,8 +850,20 @@ impl<'a> FnExtractor<'a> {
                 }
                 if let Place::Local(loc) = inner.as_ref()
                     && let Some(target_place) = env.addr_of.get(loc).cloned()
+                    && trail.push(*loc)
                 {
-                    self.write_place_with_num(&target_place, val_eff, val_nr, val_obj, env, span);
+                    self.write_place_with_num_inner(
+                        &target_place,
+                        WritePayload {
+                            eff: val_eff,
+                            nr: val_nr,
+                            obj: val_obj,
+                        },
+                        env,
+                        span,
+                        trail,
+                    );
+                    trail.pop();
                 }
             }
             Place::Field { base, field } => {

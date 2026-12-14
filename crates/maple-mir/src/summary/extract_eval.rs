@@ -6,7 +6,7 @@ use ironoak_hir::BinOp;
 use crate::ir::{LocalId, MirType, Operand, Place};
 
 use super::env::AbsEnv;
-use super::extract::{BinOpArgs, FnExtractor};
+use super::extract::{BinOpArgs, FnExtractor, LocalTrail};
 use super::helpers::{
     append_capped, cap_str, const_operand_to_effect, const_operand_to_num_range, format_field_key,
     lookup_numeric_limit_range, lookup_obj_field, lookup_source_expr_flex, tainted_from_mask,
@@ -26,7 +26,9 @@ impl<'a> FnExtractor<'a> {
                 if let Some(target) = env.fn_refs.get(src).cloned() {
                     env.fn_refs.insert(dest, target);
                 }
-                if let Some(p) = env.addr_of.get(src).cloned() {
+                if let Some(p) = env.addr_of.get(src).cloned()
+                    && !p.addr_depends_on_local(dest)
+                {
                     env.addr_of.insert(dest, p);
                 }
                 if dest != *src {
@@ -77,6 +79,16 @@ impl<'a> FnExtractor<'a> {
         env: &AbsEnv,
         span: (u32, u32),
     ) -> ValueEffect {
+        self.eval_operand_inner(op, env, span, &mut LocalTrail::default())
+    }
+
+    fn eval_operand_inner(
+        &mut self,
+        op: &Operand,
+        env: &AbsEnv,
+        span: (u32, u32),
+        trail: &mut LocalTrail,
+    ) -> ValueEffect {
         match op {
             Operand::ConstInt(v, ty) => ValueEffect::ConstInt(*v, ty.clone()),
             Operand::ConstBool(b) => ValueEffect::ConstBool(*b),
@@ -85,7 +97,7 @@ impl<'a> FnExtractor<'a> {
             Operand::ConstFloat(..) | Operand::ConstRegex { .. } | Operand::FnRef(_) => {
                 ValueEffect::Unknown
             }
-            Operand::Copy(place) => self.eval_place(place, env, span),
+            Operand::Copy(place) => self.eval_place_inner(place, env, span, trail),
         }
     }
 
@@ -106,13 +118,22 @@ impl<'a> FnExtractor<'a> {
         place: &Place,
         env: &AbsEnv,
     ) -> Option<NumRangeEffect> {
+        self.eval_place_num_range_inner(place, env, &mut LocalTrail::default())
+    }
+
+    fn eval_place_num_range_inner(
+        &self,
+        place: &Place,
+        env: &AbsEnv,
+        trail: &mut LocalTrail,
+    ) -> Option<NumRangeEffect> {
         if let Some(path) = self.place_expr_path(place)
             && let Some((_, nr)) = lookup_numeric_limit_range(&path)
         {
             return Some(nr);
         }
         match place {
-            Place::UnionAlias(inner) => self.eval_place_num_range(inner, env),
+            Place::UnionAlias(inner) => self.eval_place_num_range_inner(inner, env, trail),
             Place::Local(loc) => env.local_num_ranges.get(loc).cloned(),
             Place::Global(gid) => {
                 let g = &self.module.globals[gid.index()];
@@ -134,10 +155,13 @@ impl<'a> FnExtractor<'a> {
                 }
                 if let Place::Local(loc) = inner.as_ref()
                     && let Some(target) = env.addr_of.get(loc)
+                    && trail.push(*loc)
                 {
-                    return self.eval_place_num_range(target, env);
+                    let res = self.eval_place_num_range_inner(target, env, trail);
+                    trail.pop();
+                    return res;
                 }
-                self.eval_place_num_range(inner, env)
+                self.eval_place_num_range_inner(inner, env, trail)
             }
             Place::Field { base, field } => {
                 if self.is_this_place(base) {
@@ -154,15 +178,16 @@ impl<'a> FnExtractor<'a> {
                 }
                 None
             }
-            Place::Index { base, .. } => self.eval_place_num_range(base, env),
+            Place::Index { base, .. } => self.eval_place_num_range_inner(base, env, trail),
         }
     }
 
-    pub(super) fn eval_place(
+    fn eval_place_inner(
         &mut self,
         place: &Place,
         env: &AbsEnv,
         span: (u32, u32),
+        trail: &mut LocalTrail,
     ) -> ValueEffect {
         if let Some(path) = self.place_expr_path(place) {
             if let Some((Some(eff), _)) = lookup_numeric_limit_range(&path) {
@@ -174,7 +199,7 @@ impl<'a> FnExtractor<'a> {
         }
 
         match place {
-            Place::UnionAlias(inner) => self.eval_place(inner, env, span),
+            Place::UnionAlias(inner) => self.eval_place_inner(inner, env, span, trail),
             Place::Local(loc) => {
                 let eff = env
                     .locals
@@ -247,10 +272,13 @@ impl<'a> FnExtractor<'a> {
                 }
                 if let Place::Local(loc) = inner.as_ref()
                     && let Some(target) = env.addr_of.get(loc)
+                    && trail.push(*loc)
                 {
-                    return self.eval_place(target, env, span);
+                    let res = self.eval_place_inner(target, env, span, trail);
+                    trail.pop();
+                    return res;
                 }
-                self.eval_place(inner, env, span)
+                self.eval_place_inner(inner, env, span, trail)
             }
             Place::Field { base, field } => {
                 if self.is_this_place(base) {
@@ -264,14 +292,14 @@ impl<'a> FnExtractor<'a> {
                 {
                     return found;
                 }
-                let base_eff = self.eval_place(base, env, span);
+                let base_eff = self.eval_place_inner(base, env, span, trail);
                 if base_eff.is_tainted() {
                     return base_eff;
                 }
                 ValueEffect::Unknown
             }
             Place::Index { base, index } => {
-                let idx_eff = self.eval_operand(index, env, span);
+                let idx_eff = self.eval_operand_inner(index, env, span, trail);
                 let const_idx = match idx_eff {
                     ValueEffect::ConstInt(n, _) => i64::try_from(n).ok(),
                     _ => None,
@@ -306,7 +334,7 @@ impl<'a> FnExtractor<'a> {
                     }
                 }
 
-                let base_eff = self.eval_place(base, env, span);
+                let base_eff = self.eval_place_inner(base, env, span, trail);
                 match base_eff {
                     t @ ValueEffect::Tainted { .. } => t,
                     ValueEffect::Param(p) => ValueEffect::Param(p),
@@ -588,6 +616,50 @@ impl<'a> FnExtractor<'a> {
                     prefix,
                     suffix,
                     numeric_cast,
+                }
+            }
+            (ValueEffect::ConstStr(pre), ValueEffect::ThisFieldRead(field)) => {
+                ValueEffect::ThisFieldTemplate {
+                    field,
+                    prefix: cap_str(pre),
+                    suffix: String::new(),
+                }
+            }
+            (ValueEffect::ThisFieldRead(field), ValueEffect::ConstStr(suf)) => {
+                ValueEffect::ThisFieldTemplate {
+                    field,
+                    prefix: String::new(),
+                    suffix: cap_str(suf),
+                }
+            }
+            (
+                ValueEffect::ConstStr(mut pre),
+                ValueEffect::ThisFieldTemplate {
+                    field,
+                    prefix,
+                    suffix,
+                },
+            ) => {
+                append_capped(&mut pre, &prefix);
+                ValueEffect::ThisFieldTemplate {
+                    field,
+                    prefix: pre,
+                    suffix,
+                }
+            }
+            (
+                ValueEffect::ThisFieldTemplate {
+                    field,
+                    prefix,
+                    mut suffix,
+                },
+                ValueEffect::ConstStr(suf),
+            ) => {
+                append_capped(&mut suffix, &suf);
+                ValueEffect::ThisFieldTemplate {
+                    field,
+                    prefix,
+                    suffix,
                 }
             }
             (l, r) => l.join(&r),

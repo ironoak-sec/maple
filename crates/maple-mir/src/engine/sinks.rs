@@ -1,31 +1,32 @@
-//! Unified Sink, External Boundary Contract, Typestate, Template XSS,
-//! Zero-Catalog Embedded SQL, HTTP Header, and Differential Oracle Gate.
+//! Unified Sink, OS/Process-Boundary ABI, Pure Grammar-Driven Boundary
+//! Inference, Typestate, Template XSS, HTTP Header, and Differential Oracle Gate.
 
 use std::collections::HashMap;
 
 use maple_abi::{
-    ALL_INJECTION_HAZ, HAZ_HEADER, HAZ_REDIRECT, MapleCharSet128, TS_COOKIE_NO_SECURE,
-    TS_DESER_SAFE, TS_DESER_UNSAFE, TS_XML_UNSAFE,
+    ALL_INJECTION_HAZ, HAZ_HEADER, HAZ_PATH, HAZ_REDIRECT, HAZ_TRUSTBOUND, HAZ_XSS,
+    MapleCharSet128, TS_COOKIE_NO_SECURE, TS_DESER_SAFE, TS_DESER_UNSAFE, TS_XML_UNSAFE,
 };
-use maple_lower::catalog::{
-    self, CharsetEffect, SinkRule, TS_XML_HARDENED, TypestateAction, rule_by_id,
-};
+use maple_lower::catalog::{self, OsExecSink, TS_XML_HARDENED, TypestateAction, rule_by_id};
 use maple_lower::charset::{
-    charset_for_builtin_sanitizer_for_lang, charset_for_php_html_escape, hazards_cleared_by_charset,
+    EncoderKind, charset_for_php_html_escape, hazards_cleared_by_charset, lookup_stdlib_encoder,
 };
 use maple_lower::host_context::HtmlHostContext;
 use maple_vm::oracle::SinkGrammar;
 
-use crate::ir::{Callee, MirType, Operand, Place};
-use crate::state::{DeallocKind, MirVal, StrPiece};
-use crate::summary::rule_id_to_sink_grammar;
+use crate::ir::{AllocKind, Callee, MirType, Operand, Place};
+use crate::state::{MirVal, StrPiece};
+use crate::summary::{
+    infer_embedded_grammar, is_session_boundary_name, is_sql_template, rule_id_to_hazard_mask,
+    rule_id_to_sink_grammar,
+};
 
 use super::exec::ExecState;
 use super::helpers::{
-    collect_region_leaf_vals, detect_embedded_sql_skeleton, effective_hole_charset,
-    effective_hole_exclusions, extract_location_header_value, extract_template_affixes,
-    extract_template_holes, is_stdout_stderr_receiver, run_differential_oracle,
-    str_dom_provably_safe, tainted_val_from_mask,
+    collect_region_leaf_vals, effective_hole_charset, effective_hole_exclusions,
+    extract_location_header_value, extract_template_affixes, extract_template_holes,
+    is_stdout_stderr_receiver, run_differential_oracle, str_dom_provably_safe,
+    tainted_val_from_mask,
 };
 use super::{
     CallCtx, FnAnalyzer, MirTraceStep, RULE_HEADER, RULE_REDIRECT, RULE_XSS, ResolvedCalleeInfo,
@@ -33,6 +34,76 @@ use super::{
 };
 
 impl<'a> FnAnalyzer<'a> {
+    fn is_internal_store_base(&self, base: &Place, state: &ExecState) -> bool {
+        if let Place::Local(loc) = base
+            && Some(*loc) == self.this_local
+        {
+            return true;
+        }
+        let (bv, _) = state.mir.read_place(base, self.module);
+        if let Some(ptr) = &bv.ptr
+            && let Some(reg) = state.mir.regions.get(ptr.region.index())
+        {
+            if matches!(
+                reg.alloc_kind,
+                AllocKind::Stack | AllocKind::Malloc | AllocKind::NewArray
+            ) {
+                return true;
+            }
+            if reg.alloc_kind == AllocKind::Object {
+                let Some(ref cls) = reg.class_name else {
+                    return true;
+                };
+                let low = cls.to_ascii_lowercase();
+                if matches!(
+                    low.as_str(),
+                    "dict" | "list" | "map" | "hashmap" | "arraylist" | "array" | "object" | "set"
+                ) || self.module.classes.iter().any(|c| &c.name == cls)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn try_check_grammar_store_val(
+        &mut self,
+        val: &MirVal,
+        base_path: Option<&str>,
+        state: &ExecState,
+        span: (u32, u32),
+    ) -> bool {
+        if val.ty.is_numeric() || matches!(val.ty, MirType::Bool) {
+            return false;
+        }
+        let rdom = state.mir.resolve_str_domain(val);
+        if rdom.source_bits == 0 || rdom.exact_lit.is_some() {
+            return false;
+        }
+        let (prefix, suffix, has_ctx) = extract_template_affixes(&rdom, None);
+        if !has_ctx {
+            return false;
+        }
+        let skeleton = format!("{prefix}__HOLE__{suffix}");
+        if let Some((rule_id, grammar)) = infer_embedded_grammar(&prefix, &suffix, &skeleton) {
+            self.verify_and_emit_injection_sink(
+                val,
+                SinkCheckSpec {
+                    rule_id,
+                    hazard_mask: rule_id_to_hazard_mask(rule_id),
+                    grammar: Some(grammar),
+                    recv_expr_lower: base_path,
+                    span,
+                    custom_trace: None,
+                },
+                state,
+            );
+            return true;
+        }
+        false
+    }
+
     pub(super) fn check_store_sinks(
         &mut self,
         place: &Place,
@@ -42,22 +113,41 @@ impl<'a> FnAnalyzer<'a> {
     ) {
         match place {
             Place::Field { base, field } => {
+                if self.is_internal_store_base(base, state) {
+                    return;
+                }
                 let base_path = self.place_expr_path(base).map(|s| s.to_ascii_lowercase());
-                let base_ty = self
-                    .place_class_hint(base, state)
-                    .map(|s| s.to_ascii_lowercase());
-                if let Some(rule) = catalog::lookup_field_sink(
-                    self.module.language,
-                    field,
-                    base_path.as_deref(),
-                    base_ty.as_deref(),
+                if self.try_check_grammar_store_val(val, base_path.as_deref(), state, span) {
+                    return;
+                }
+                // Bare-string DOM/browser execution properties (`innerHTML`, `outerHTML`, `location.href`).
+                let flow = field.to_ascii_lowercase();
+                if matches!(
+                    flow.as_str(),
+                    "innerhtml" | "outerhtml" | "dangerouslysetinnerhtml"
                 ) {
                     self.verify_and_emit_injection_sink(
                         val,
                         SinkCheckSpec {
-                            rule_id: rule.rule_id,
-                            hazard_mask: rule.hazard_mask,
-                            grammar: rule_id_to_sink_grammar(rule.rule_id),
+                            rule_id: RULE_XSS,
+                            hazard_mask: HAZ_XSS,
+                            grammar: Some(SinkGrammar::Html),
+                            recv_expr_lower: base_path.as_deref(),
+                            span,
+                            custom_trace: None,
+                        },
+                        state,
+                    );
+                } else if matches!(self.module.language, "javascript" | "typescript")
+                    && flow == "href"
+                    && base_path.as_deref().is_some_and(|b| b.contains("location"))
+                {
+                    self.verify_and_emit_injection_sink(
+                        val,
+                        SinkCheckSpec {
+                            rule_id: RULE_REDIRECT,
+                            hazard_mask: HAZ_REDIRECT,
+                            grammar: Some(SinkGrammar::UrlRedirect),
                             recv_expr_lower: base_path.as_deref(),
                             span,
                             custom_trace: None,
@@ -71,15 +161,14 @@ impl<'a> FnAnalyzer<'a> {
                 let base_ty = self
                     .place_class_hint(base, state)
                     .map(|s| s.to_ascii_lowercase());
-                if let Some(rule) = catalog::lookup_index_sink(
-                    self.module.language,
-                    base_path.as_deref(),
-                    base_ty.as_deref(),
-                ) {
+                // HTTP server-side session trust boundary (`flask.session[k] = v`, `$_SESSION[k] = v`).
+                if base_path.as_deref().is_some_and(is_session_boundary_name)
+                    || base_ty.as_deref().is_some_and(is_session_boundary_name)
+                {
                     let spec = SinkCheckSpec {
-                        rule_id: rule.rule_id,
-                        hazard_mask: rule.hazard_mask,
-                        grammar: rule_id_to_sink_grammar(rule.rule_id),
+                        rule_id: 15,
+                        hazard_mask: HAZ_TRUSTBOUND,
+                        grammar: None,
                         recv_expr_lower: base_path.as_deref(),
                         span,
                         custom_trace: None,
@@ -92,6 +181,30 @@ impl<'a> FnAnalyzer<'a> {
                             self.verify_and_emit_injection_sink(&idx_v, spec, state);
                         }
                     }
+                    return;
+                }
+                if self.module.language == "csharp"
+                    && (base_path
+                        .as_deref()
+                        .is_some_and(|b| b == "headers" || b.ends_with(".headers"))
+                        || base_ty.as_deref().is_some_and(|t| t.contains("headers")))
+                {
+                    self.verify_and_emit_injection_sink(
+                        val,
+                        SinkCheckSpec {
+                            rule_id: RULE_HEADER,
+                            hazard_mask: HAZ_HEADER,
+                            grammar: Some(SinkGrammar::HttpHeader),
+                            recv_expr_lower: base_path.as_deref(),
+                            span,
+                            custom_trace: None,
+                        },
+                        state,
+                    );
+                    return;
+                }
+                if !self.is_internal_store_base(base, state) {
+                    self.try_check_grammar_store_val(val, base_path.as_deref(), state, span);
                 }
             }
             _ => {}
@@ -318,9 +431,10 @@ impl<'a> FnAnalyzer<'a> {
             self.check_constant_template_xss(tpl_rule, call, state);
         }
 
-        // 3. Boundary taint sources (`getenv`, `Console.ReadLine`, `getParameter`, etc.).
+        // 3. OS / language process-boundary input sources (`getenv`, `Console.ReadLine`, `req.getParameter`, ...).
+        let recv_is_req = self.callee_recv_is_request_param(callee);
         if let Some(src_mask) =
-            catalog::lookup_source_call(lang, &info.full_callee, &info.method_leaf)
+            catalog::lookup_os_io_source(lang, &info.full_callee, &info.method_leaf, recv_is_req)
         {
             if let Some(d) = dest {
                 let mut tv =
@@ -333,16 +447,17 @@ impl<'a> FnAnalyzer<'a> {
             return;
         }
 
-        // 4. Boundary sanitizers (`htmlspecialchars`, `mysqli_real_escape_string`, `escapeshellarg`, `basename`, etc.).
-        if let Some(srule) = catalog::lookup_sanitizer(lang, &info.full_callee, &info.method_leaf) {
+        // 4. Tiny RFC / language-stdlib character-bijection encoders (`htmlspecialchars`, `html.escape`,
+        //    `urlencode`, `shlex.quote`, `mysqli_real_escape_string`, `basename`, `ldap_escape`).
+        if let Some(enc) = lookup_stdlib_encoder(lang, &info.full_callee, &info.method_leaf) {
             let input_val = match callee {
                 Callee::Method { receiver, .. } if arg_vals.is_empty() => {
                     self.eval_operand(receiver, state, span).0
                 }
                 _ => {
-                    // For 2-arg SQL escape (`mysqli_real_escape_string($conn, $val)`), input is arg 1 if arg 1 is tainted!
+                    // For 2-arg SQL escape (`mysqli_real_escape_string($conn, $val)`), input is arg 1 if arg 0 is untainted!
                     if arg_vals.len() >= 2
-                        && matches!(srule.charset_effect, CharsetEffect::AfterSqlEscape)
+                        && matches!(enc.kind, EncoderKind::SqlQuoteEscape)
                         && arg_vals[0].str_dom.source_bits == 0
                     {
                         arg_vals[1].clone()
@@ -355,10 +470,9 @@ impl<'a> FnAnalyzer<'a> {
                 }
             };
             let mut out = input_val;
-            let cs_opt = match srule.charset_effect {
-                CharsetEffect::None => charset_for_builtin_sanitizer_for_lang(&full_low, lang),
-                CharsetEffect::Fixed(cs) => Some(cs),
-                CharsetEffect::PhpHtmlEscape => {
+            let cs_opt = match enc.kind {
+                EncoderKind::Charset(cs) => Some(cs),
+                EncoderKind::PhpHtmlEscape => {
                     let arg_texts: Vec<String> = args
                         .iter()
                         .enumerate()
@@ -372,21 +486,22 @@ impl<'a> FnAnalyzer<'a> {
                         .collect();
                     Some(charset_for_php_html_escape(&arg_texts))
                 }
-                CharsetEffect::AfterSqlEscape => Some(MapleCharSet128::after_sql_escape()),
+                EncoderKind::SqlQuoteEscape => Some(MapleCharSet128::after_sql_escape()),
+                EncoderKind::ShellQuote | EncoderKind::LdapEscape => None,
             };
             if let Some(cs) = cs_opt {
                 out.str_dom.intersect_charset(cs);
             }
-            if matches!(srule.charset_effect, CharsetEffect::AfterSqlEscape) {
+            if matches!(enc.kind, EncoderKind::SqlQuoteEscape) {
                 out.str_dom.backslash_escaped_quotes = true;
             }
-            if srule.clear_mask != 0 {
+            if enc.clear_mask != 0 {
                 // Only clear hazards when NOT PHP HTML escape with weakened ENT_COMPAT/ENT_NOQUOTES
                 // (so single-quoted attribute bypasses still fire in HTML5 context!).
-                let clear = if matches!(srule.charset_effect, CharsetEffect::PhpHtmlEscape) {
+                let clear = if matches!(enc.kind, EncoderKind::PhpHtmlEscape) {
                     hazards_cleared_by_charset(out.str_dom.charset)
                 } else {
-                    srule.clear_mask
+                    enc.clear_mask
                 };
                 out.str_dom.hazards &= !clear;
                 for piece in &mut out.str_dom.pieces {
@@ -403,27 +518,77 @@ impl<'a> FnAnalyzer<'a> {
             return;
         }
 
-        // 5. Boundary sinks (`system`, `executeQuery`, `echo`, `fopen`, `popen`, `SqlCommand`, etc.).
-        let mut matched_catalog_sink = false;
-        if let Some(sink) = catalog::lookup_sink(
+        // 5. Minimal OS / language runtime execution primitives (`system`, `exec`, `eval`, `open`, `fopen`, `pickle.loads`, `echo`, `redirect`, ...).
+        let recv_is_stdout = is_stdout_stderr_receiver(info.recv_expr_lower.as_deref());
+        let mut matched_os_sink = false;
+        let os_sink_opt = catalog::lookup_os_exec_sink(
             lang,
             &info.full_callee,
             &info.method_leaf,
-            info.recv_expr_lower.as_deref(),
-            info.recv_type_lower.as_deref(),
-        ) {
-            matched_catalog_sink = true;
-            self.check_catalog_sink(sink, info, call, state);
+            recv_is_stdout,
+        )
+        .or_else(|| {
+            if matches!(lang, "java" | "kotlin")
+                && leaf_low == "exec"
+                && info
+                    .recv_type_lower
+                    .as_deref()
+                    .is_some_and(|t| t.contains("runtime"))
+            {
+                catalog::lookup_os_exec_sink(lang, "Runtime.exec", "exec", recv_is_stdout)
+            } else {
+                None
+            }
+        });
+        if let Some(sink) = os_sink_opt {
+            matched_os_sink = true;
+            self.check_os_exec_sink(sink, info, call, state);
         }
 
-        // 5b. Zero-catalog embedded SQL/HTML differential prover (Theorem 2 & unseen frameworks):
-        // when an unresolved non-logging/non-formatter external call receives a dynamically
-        // constructed SQL or HTML template containing tainted holes, prove noninterference directly!
-        if !matched_catalog_sink
-            && !catalog::is_non_exec_for_zero_catalog(&full_low, &leaf_low)
-            && !is_stdout_stderr_receiver(info.recv_expr_lower.as_deref())
+        // 5a. HTTP server-side session trust-boundary mutators (`session.setAttribute`, `session.put`, `session.set`).
+        if !matched_os_sink
+            && matches!(
+                leaf_low.as_str(),
+                "setattribute" | "putvalue" | "put" | "set"
+            )
+            && (info
+                .recv_expr_lower
+                .as_deref()
+                .is_some_and(is_session_boundary_name)
+                || info
+                    .recv_type_lower
+                    .as_deref()
+                    .is_some_and(is_session_boundary_name)
+                || full_low.contains("getsession."))
         {
-            self.check_zero_catalog_embedded_sinks(call, state);
+            matched_os_sink = true;
+            for v in arg_vals {
+                if state.mir.resolve_str_domain(v).source_bits != 0 {
+                    let before = self.findings.len();
+                    self.verify_and_emit_injection_sink(
+                        v,
+                        SinkCheckSpec {
+                            rule_id: 15,
+                            hazard_mask: HAZ_TRUSTBOUND,
+                            grammar: None,
+                            recv_expr_lower: info.recv_expr_lower.as_deref(),
+                            span,
+                            custom_trace: None,
+                        },
+                        state,
+                    );
+                    if self.findings.len() > before {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 5b. Pure Grammar-Driven Boundary Inference across ANY unresolved external call:
+        // inspects tainted SQL/HTML/XPath/LDAP/URL/FilePath templates crossing external calls
+        // and verifies strictly through Ironoak's real parsers & differential noninterference oracles!
+        if !matched_os_sink && !recv_is_stdout {
+            self.check_grammar_boundary_inference(info, &full_low, &leaf_low, call, state);
         }
 
         // 6. Reversible decoders restore full charset & injection hazards if input or receiver was tainted.
@@ -778,19 +943,44 @@ impl<'a> FnAnalyzer<'a> {
                 }
                 false
             }
-            TypestateAction::FreeArg { arg_idx, .. } => {
-                if let Some(av) = arg_vals.get(arg_idx)
-                    && let Some(fault) = state.mir.free_region(av, DeallocKind::Free, span)
-                {
-                    if let Some(ptr) = &av.ptr {
-                        self.faulted_regions.insert(ptr.region);
+        }
+    }
+
+    fn callee_recv_is_request_param(&self, callee: &Callee) -> bool {
+        let Callee::Method { receiver, .. } = callee else {
+            return false;
+        };
+        let Operand::Copy(p) = receiver else {
+            return false;
+        };
+        let mut place: &Place = p;
+        for _ in 0..6 {
+            match place {
+                Place::Field { base, .. }
+                | Place::Index { base, .. }
+                | Place::Deref(base)
+                | Place::UnionAlias(base) => place = base.as_ref(),
+                Place::Local(loc) => {
+                    let Some(local) = self.func.locals.get(loc.index()) else {
+                        return false;
+                    };
+                    if !local.is_param {
+                        return false;
                     }
-                    self.emit_mem_fault(fault, span, state);
+                    if catalog::is_request_param(
+                        self.module.language,
+                        local.type_name.as_deref(),
+                        &[],
+                    ) {
+                        return true;
+                    }
+                    let nlow = local.name.trim_start_matches('$').to_ascii_lowercase();
+                    return matches!(nlow.as_str(), "req" | "request");
                 }
-                let _ = args;
-                false
+                Place::Global(_) => return false,
             }
         }
+        false
     }
 
     pub(super) fn check_constant_template_xss(
@@ -860,29 +1050,90 @@ impl<'a> FnAnalyzer<'a> {
         }
     }
 
-    pub(super) fn check_zero_catalog_embedded_sinks(
+    pub(super) fn check_grammar_boundary_inference(
         &mut self,
+        info: &ResolvedCalleeInfo,
+        full_low: &str,
+        leaf_low: &str,
         call: &CallCtx<'_>,
         state: &ExecState,
     ) {
         if !state.mir.is_fault_feasible(&[]) {
             return;
         }
+        // Filesystem-path object query methods (`Path.exists()`, `File.exists()`, `Path.read_text()`, ...):
+        // inspect a receiver carrying a concrete FilePath template crossing an OS stat/open method.
+        if matches!(
+            leaf_low,
+            "exists"
+                | "is_file"
+                | "isfile"
+                | "is_dir"
+                | "isdir"
+                | "isdirectory"
+                | "stat"
+                | "read_text"
+                | "readtext"
+                | "read_bytes"
+                | "readbytes"
+                | "write_text"
+                | "writetext"
+                | "write_bytes"
+                | "writebytes"
+                | "delete"
+                | "createnewfile"
+        ) && let Callee::Method { receiver, .. } = call.callee
+        {
+            let (rv, _) = self.eval_operand(receiver, state, call.span);
+            let rdom = state.mir.resolve_str_domain(&rv);
+            if rdom.source_bits != 0 && rdom.exact_lit.is_none() {
+                let (prefix, suffix, has_ctx) = extract_template_affixes(&rdom, None);
+                if has_ctx {
+                    let skeleton = format!("{prefix}__HOLE__{suffix}");
+                    if matches!(
+                        infer_embedded_grammar(&prefix, &suffix, &skeleton),
+                        Some((4, SinkGrammar::FilePath))
+                    ) {
+                        self.verify_and_emit_injection_sink(
+                            &rv,
+                            SinkCheckSpec {
+                                rule_id: 4,
+                                hazard_mask: HAZ_PATH,
+                                grammar: Some(SinkGrammar::FilePath),
+                                recv_expr_lower: info.recv_expr_lower.as_deref(),
+                                span: call.span,
+                                custom_trace: None,
+                            },
+                            state,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Anti-FP invariant: never fire Grammar-Driven Boundary Inference on pure string
+        // manipulation, formatting, logging, comparison, assertion, regex, or container calls!
+        if catalog::is_non_exec_for_zero_catalog(full_low, leaf_low) {
+            return;
+        }
+
         // Skip parameterized SQL calls where arg 0 is a constant SQL template and bind args follow.
         if call.arg_vals.len() >= 2
             && let Some(a0) = call.arg_vals.first()
-            && a0.str_dom.source_bits == 0
-            && let Some(ref lit) = a0.str_dom.exact_lit
-            && detect_embedded_sql_skeleton(lit)
+            && state.mir.resolve_str_domain(a0).source_bits == 0
+            && let Some(ref lit) = state.mir.resolve_str_domain(a0).exact_lit
+            && is_sql_template(lit)
         {
             return;
         }
+
         for av in call.arg_vals {
-            let rdom = state.mir.resolve_str_domain(av);
-            if rdom.source_bits == 0 || rdom.exact_lit.is_some() {
+            if av.ty.is_numeric() || matches!(av.ty, MirType::Bool) {
                 continue;
             }
-            if av.ty.is_numeric() || matches!(av.ty, MirType::Bool) {
+            let rdom = state.mir.resolve_str_domain(av);
+            if rdom.source_bits == 0 || rdom.exact_lit.is_some() {
                 continue;
             }
             let (prefix, suffix, has_ctx) = extract_template_affixes(&rdom, None);
@@ -890,36 +1141,30 @@ impl<'a> FnAnalyzer<'a> {
                 continue;
             }
             let skeleton = format!("{prefix}__HOLE__{suffix}");
-            let grammar_opt = if detect_embedded_sql_skeleton(&skeleton) {
-                Some((SinkGrammar::Sql, 1u32, maple_abi::HAZ_SQLI))
-            } else {
-                None
-            };
-            if let Some((grammar, rule_id, _haz)) = grammar_opt {
-                let hole_cs = effective_hole_charset(&rdom);
-                let hole_excl = effective_hole_exclusions(&rdom);
-                if let Some(witness) =
-                    run_differential_oracle(grammar, &prefix, &suffix, hole_cs, &hole_excl)
-                {
-                    self.verified_count += 1;
-                    let mut rv = av.clone();
-                    rv.str_dom = rdom;
-                    let trace = self.build_direct_sink_trace(&rv, call.span, rule_id);
-                    let msg = rule_by_id(rule_id)
-                        .map(|r| r.description.to_string())
-                        .unwrap_or_else(|| {
-                            "Embedded injection vulnerability detected.".to_string()
-                        });
-                    self.emit_finding(rule_id, call.span, msg, witness.to_string(), true, trace);
+            if let Some((rule_id, grammar)) = infer_embedded_grammar(&prefix, &suffix, &skeleton) {
+                let before = self.findings.len();
+                self.verify_and_emit_injection_sink(
+                    av,
+                    SinkCheckSpec {
+                        rule_id,
+                        hazard_mask: rule_id_to_hazard_mask(rule_id),
+                        grammar: Some(grammar),
+                        recv_expr_lower: info.recv_expr_lower.as_deref(),
+                        span: call.span,
+                        custom_trace: None,
+                    },
+                    state,
+                );
+                if self.findings.len() > before {
                     return;
                 }
             }
         }
     }
 
-    pub(super) fn check_catalog_sink(
+    pub(super) fn check_os_exec_sink(
         &mut self,
-        sink: &SinkRule,
+        sink: OsExecSink,
         info: &ResolvedCalleeInfo,
         call: &CallCtx<'_>,
         state: &ExecState,
@@ -932,6 +1177,14 @@ impl<'a> FnAnalyzer<'a> {
             ..
         } = *call;
         let grammar = rule_id_to_sink_grammar(sink.rule_id);
+        let mk_spec = || SinkCheckSpec {
+            rule_id: sink.rule_id,
+            hazard_mask: sink.hazard_mask,
+            grammar,
+            recv_expr_lower: info.recv_expr_lower.as_deref(),
+            span,
+            custom_trace: None,
+        };
         let shell_true_kwarg = arg_names.iter().enumerate().any(|(i, kw)| {
             kw.as_deref()
                 .is_some_and(|k| k.eq_ignore_ascii_case("shell"))
@@ -961,18 +1214,7 @@ impl<'a> FnAnalyzer<'a> {
                     for ev in &envp_leaves {
                         if state.mir.resolve_str_domain(ev).source_bits != 0 {
                             let before = self.findings.len();
-                            self.verify_and_emit_injection_sink(
-                                ev,
-                                SinkCheckSpec {
-                                    rule_id: sink.rule_id,
-                                    hazard_mask: sink.hazard_mask,
-                                    grammar,
-                                    recv_expr_lower: info.recv_expr_lower.as_deref(),
-                                    span,
-                                    custom_trace: None,
-                                },
-                                state,
-                            );
+                            self.verify_and_emit_injection_sink(ev, mk_spec(), state);
                             if self.findings.len() > before {
                                 break;
                             }
@@ -985,18 +1227,7 @@ impl<'a> FnAnalyzer<'a> {
             for ev in &arg0_leaves {
                 if state.mir.resolve_str_domain(ev).source_bits != 0 {
                     let before = self.findings.len();
-                    self.verify_and_emit_injection_sink(
-                        ev,
-                        SinkCheckSpec {
-                            rule_id: sink.rule_id,
-                            hazard_mask: sink.hazard_mask,
-                            grammar,
-                            recv_expr_lower: info.recv_expr_lower.as_deref(),
-                            span,
-                            custom_trace: None,
-                        },
-                        state,
-                    );
+                    self.verify_and_emit_injection_sink(ev, mk_spec(), state);
                     if self.findings.len() > before {
                         return;
                     }
@@ -1016,18 +1247,7 @@ impl<'a> FnAnalyzer<'a> {
                 for av in &arg_vals[1..] {
                     if state.mir.resolve_str_domain(av).source_bits != 0 {
                         let before = self.findings.len();
-                        self.verify_and_emit_injection_sink(
-                            av,
-                            SinkCheckSpec {
-                                rule_id: sink.rule_id,
-                                hazard_mask: sink.hazard_mask,
-                                grammar,
-                                recv_expr_lower: info.recv_expr_lower.as_deref(),
-                                span,
-                                custom_trace: None,
-                            },
-                            state,
-                        );
+                        self.verify_and_emit_injection_sink(av, mk_spec(), state);
                         if self.findings.len() > before {
                             return;
                         }
@@ -1037,18 +1257,7 @@ impl<'a> FnAnalyzer<'a> {
                         for lv in &leaves {
                             if state.mir.resolve_str_domain(lv).source_bits != 0 {
                                 let before = self.findings.len();
-                                self.verify_and_emit_injection_sink(
-                                    lv,
-                                    SinkCheckSpec {
-                                        rule_id: sink.rule_id,
-                                        hazard_mask: sink.hazard_mask,
-                                        grammar,
-                                        recv_expr_lower: info.recv_expr_lower.as_deref(),
-                                        span,
-                                        custom_trace: None,
-                                    },
-                                    state,
-                                );
+                                self.verify_and_emit_injection_sink(lv, mk_spec(), state);
                                 if self.findings.len() > before {
                                     return;
                                 }
@@ -1071,66 +1280,23 @@ impl<'a> FnAnalyzer<'a> {
             return;
         }
 
-        // Parameterized SQL check: if primary SQL query arg is untainted/constant and bind params follow, safe.
-        if let Some(param_idx) = sink.param_sql_arg
-            && arg_vals.len() > param_idx
-            && let Some(primary) = sink.primary_arg
-            && let Some(sql_v) = arg_vals.get(primary)
-            && state.mir.resolve_str_domain(sql_v).source_bits == 0
-        {
-            return;
-        }
-
         if sink.check_recv
             && let Callee::Method { receiver, .. } = callee
         {
             let (rv, _) = self.eval_operand(receiver, state, span);
-            self.verify_and_emit_injection_sink(
-                &rv,
-                SinkCheckSpec {
-                    rule_id: sink.rule_id,
-                    hazard_mask: sink.hazard_mask,
-                    grammar,
-                    recv_expr_lower: info.recv_expr_lower.as_deref(),
-                    span,
-                    custom_trace: None,
-                },
-                state,
-            );
+            self.verify_and_emit_injection_sink(&rv, mk_spec(), state);
         }
 
         if let Some(idx) = sink.primary_arg {
             if let Some(v) = arg_vals.get(idx) {
-                self.verify_and_emit_injection_sink(
-                    v,
-                    SinkCheckSpec {
-                        rule_id: sink.rule_id,
-                        hazard_mask: sink.hazard_mask,
-                        grammar,
-                        recv_expr_lower: info.recv_expr_lower.as_deref(),
-                        span,
-                        custom_trace: None,
-                    },
-                    state,
-                );
+                self.verify_and_emit_injection_sink(v, mk_spec(), state);
             }
         } else {
             // Check ALL tainted arguments (e.g. `response.getWriter().format(Locale.US, param, obj)`).
             for v in arg_vals {
                 if state.mir.resolve_str_domain(v).source_bits != 0 {
                     let before = self.findings.len();
-                    self.verify_and_emit_injection_sink(
-                        v,
-                        SinkCheckSpec {
-                            rule_id: sink.rule_id,
-                            hazard_mask: sink.hazard_mask,
-                            grammar,
-                            recv_expr_lower: info.recv_expr_lower.as_deref(),
-                            span,
-                            custom_trace: None,
-                        },
-                        state,
-                    );
+                    self.verify_and_emit_injection_sink(v, mk_spec(), state);
                     if self.findings.len() > before {
                         break;
                     }

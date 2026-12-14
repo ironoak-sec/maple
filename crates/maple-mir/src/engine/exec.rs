@@ -19,9 +19,35 @@ use super::helpers::{
     parse_wide_or_raw_c_string, tainted_val_from_mask, u64_type, unwrap_value_place,
 };
 use super::{
-    BinOpSpec, FnAnalyzer, IndexAccessCtx, MAX_LOOP_VISITS, MAX_STATES_PER_BLOCK, MAX_TOTAL_STEPS,
-    MirTraceStep, RULE_HARDCODED_SECRET, RULE_TLS_BYPASS,
+    BinOpSpec, FnAnalyzer, IndexAccessCtx, MAX_LOOP_UNROLL, MAX_LOOP_WIDEN, MAX_STATES_PER_BLOCK,
+    MAX_TOTAL_STEPS, MirTraceStep, RULE_HARDCODED_SECRET, RULE_TLS_BYPASS,
 };
+
+/// Maximum alias-resolution hops followed through [`ExecState::addr_aliases`] in a single
+/// place read or write (prevents cyclic pointer-to-pointer chains like `p = &(*p)->next`).
+const MAX_ADDR_ALIAS_DEPTH: usize = 8;
+
+/// Stack-allocated cycle-detection trail of visited `addr_aliases` [`RegionId`]s.
+#[derive(Copy, Clone, Default)]
+struct AliasTrail {
+    regions: [RegionId; MAX_ADDR_ALIAS_DEPTH],
+    len: usize,
+}
+
+impl AliasTrail {
+    fn push(&mut self, rid: RegionId) -> bool {
+        if self.len >= MAX_ADDR_ALIAS_DEPTH || self.regions[..self.len].contains(&rid) {
+            return false;
+        }
+        self.regions[self.len] = rid;
+        self.len += 1;
+        true
+    }
+
+    fn pop(&mut self) {
+        self.len = self.len.saturating_sub(1);
+    }
+}
 
 /// Cross-file deallocation provenance recording both the callee `free` location and the caller callsite.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -66,6 +92,8 @@ pub(super) struct ExecState {
     pub(super) region_alloc_origin: HashMap<RegionId, (u32, (u32, u32))>,
     /// Tracks regions created inside the current function that have escaped via return/global/field/out-param.
     pub(super) escaped_regions: HashSet<RegionId>,
+    /// Tracks exact per-loop-header back-edge unroll counts before Cousot-Cousot widening kicks in.
+    pub(super) loop_iters: HashMap<BlockId, u8>,
 }
 
 impl ExecState {
@@ -82,6 +110,7 @@ impl ExecState {
             region_free_origin: HashMap::new(),
             region_alloc_origin: HashMap::new(),
             escaped_regions: HashSet::new(),
+            loop_iters: HashMap::new(),
         }
     }
 
@@ -149,6 +178,14 @@ impl ExecState {
         let mut escaped_regions = self.escaped_regions.clone();
         escaped_regions.extend(other.escaped_regions.iter().copied());
 
+        let mut loop_iters = self.loop_iters.clone();
+        for (&bb, &cnt) in &other.loop_iters {
+            loop_iters
+                .entry(bb)
+                .and_modify(|e| *e = (*e).max(cnt))
+                .or_insert(cnt);
+        }
+
         Self {
             mir,
             addr_aliases,
@@ -161,6 +198,7 @@ impl ExecState {
             region_free_origin,
             region_alloc_origin,
             escaped_regions,
+            loop_iters,
         }
     }
 
@@ -189,7 +227,8 @@ impl ExecState {
         joined
     }
 
-    /// Clears stale copy-alias, linear-expr, abs, and cast-source entries whenever `target` is overwritten.
+    /// Clears stale copy-alias, linear-expr, abs, cast-source, and indirect `addr_aliases`
+    /// entries whenever `target` is overwritten.
     pub(super) fn invalidate_on_write(&mut self, target: &Place) {
         if let Place::Local(id) = target {
             self.copy_aliases.remove(id);
@@ -202,13 +241,30 @@ impl ExecState {
             self.abs_of.retain(|_, src| src.root_local() != Some(*id));
             self.cast_sources
                 .retain(|_, src| src.root_local() != Some(*id));
+            self.addr_aliases
+                .retain(|_, aliased| !aliased.addr_depends_on_local(*id));
         } else if let Place::Global(gid) = target {
             self.copy_aliases
                 .retain(|_, src| src.root_global() != Some(*gid));
             self.abs_of.retain(|_, src| src.root_global() != Some(*gid));
             self.cast_sources
                 .retain(|_, src| src.root_global() != Some(*gid));
+            self.addr_aliases
+                .retain(|_, aliased| !aliased.addr_depends_on_global(*gid));
         }
+    }
+
+    /// Purges stale SMT `path_atoms` and `active_guards` referencing `id` once `id` is
+    /// overwritten (required for soundness in non-SSA loops with exact unrolling).
+    pub(super) fn purge_local_constraints(&mut self, id: LocalId) {
+        let var_name = format!("local_{}", id.0);
+        let len_var = format!("__len__local_{}", id.0);
+        self.mir
+            .path_atoms
+            .retain(|a| !atom_mentions_var(a, &var_name, &len_var));
+        self.mir
+            .active_guards
+            .retain(|g| !pred_mentions_local(g, id));
     }
 
     /// Marks any region referenced by `val` as escaped from the current function.
@@ -370,7 +426,7 @@ impl<'a> FnAnalyzer<'a> {
         &self,
         from_bb: BlockId,
         target_bb: BlockId,
-        incoming: ExecState,
+        mut incoming: ExecState,
         seen_states: &mut [Vec<ExecState>],
         loop_visits: &mut [usize],
         worklist: &mut VecDeque<(BlockId, ExecState)>,
@@ -387,7 +443,38 @@ impl<'a> FnAnalyzer<'a> {
                 .unwrap_or(usize::MAX);
 
         if is_back_edge {
-            if loop_visits[ti] >= MAX_LOOP_VISITS {
+            let iter = incoming
+                .loop_iters
+                .get(&target_bb)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            if iter <= MAX_LOOP_UNROLL {
+                // Exact small-loop unrolling: preserve exact intervals, LinearExpr, and PathCond.
+                incoming.loop_iters.insert(target_bb, iter);
+                let bucket = &mut seen_states[ti];
+                if bucket.iter().any(|s| s == &incoming) {
+                    return;
+                }
+                if bucket.len() < MAX_STATES_PER_BLOCK + usize::from(MAX_LOOP_UNROLL) {
+                    bucket.push(incoming.clone());
+                    worklist.push_back((target_bb, incoming));
+                } else {
+                    let last = bucket.last_mut().expect("non-empty bucket");
+                    let merged = last.join(&incoming);
+                    if merged != *last {
+                        *last = merged.clone();
+                        worklist.push_back((target_bb, merged));
+                    }
+                }
+                return;
+            }
+
+            // Cap `loop_iters[target_bb]` during widening so fixed-point `widened == *prev` converges.
+            incoming
+                .loop_iters
+                .insert(target_bb, MAX_LOOP_UNROLL.saturating_add(1));
+            if loop_visits[ti] >= MAX_LOOP_WIDEN {
                 return;
             }
             loop_visits[ti] += 1;
@@ -493,19 +580,39 @@ impl<'a> FnAnalyzer<'a> {
         state: &ExecState,
         span: (u32, u32),
     ) -> (MirVal, Option<MemFault>) {
+        self.eval_operand_inner(op, state, span, &mut AliasTrail::default())
+    }
+
+    fn eval_operand_inner(
+        &self,
+        op: &Operand,
+        state: &ExecState,
+        span: (u32, u32),
+        trail: &mut AliasTrail,
+    ) -> (MirVal, Option<MemFault>) {
         match op {
-            Operand::Copy(place) => self.read_place_exec(place, state, span),
+            Operand::Copy(place) => self.read_place_exec_inner(place, state, span, trail),
             _ => state.mir.eval_operand(op, self.module),
         }
     }
 
-    /// Reads a [`Place`] with full source-expr detection, `addr_aliases` resolution,
+    /// Reads a [`Place`] with full source-expr detection, cycle-safe `addr_aliases` resolution,
     /// and relational SMT index bounds checking.
     pub(super) fn read_place_exec(
         &self,
         place: &Place,
         state: &ExecState,
         span: (u32, u32),
+    ) -> (MirVal, Option<MemFault>) {
+        self.read_place_exec_inner(place, state, span, &mut AliasTrail::default())
+    }
+
+    fn read_place_exec_inner(
+        &self,
+        place: &Place,
+        state: &ExecState,
+        span: (u32, u32),
+        trail: &mut AliasTrail,
     ) -> (MirVal, Option<MemFault>) {
         // Check standard language numeric limit constants (`Integer.MAX_VALUE`, `INT_MAX`, `i32::MAX`, etc.).
         if let Some(path) = self.place_expr_path(place) {
@@ -520,7 +627,7 @@ impl<'a> FnAnalyzer<'a> {
 
         match place {
             Place::Deref(inner) => {
-                let (ptr_val, fault) = self.read_place_exec(inner, state, span);
+                let (ptr_val, fault) = self.read_place_exec_inner(inner, state, span, trail);
                 if fault.is_some() {
                     return (MirVal::unknown(ptr_val.ty.pointee_type()), fault);
                 }
@@ -536,10 +643,12 @@ impl<'a> FnAnalyzer<'a> {
                 if let Some(ptr) = &ptr_val.ptr
                     && ptr.offset_elems.exact_val() == Some(0)
                     && let Some(aliased) = state.addr_aliases.get(&ptr.region)
+                    && trail.push(ptr.region)
                 {
                     if let Some(reg) = state.mir.regions.get(ptr.region.index())
                         && reg.life == RegionLife::Freed
                     {
+                        trail.pop();
                         return (
                             MirVal::unknown(ptr_val.ty.pointee_type()),
                             Some(MemFault::UseAfterFree {
@@ -549,16 +658,18 @@ impl<'a> FnAnalyzer<'a> {
                             }),
                         );
                     }
-                    return self.read_place_exec(aliased, state, span);
+                    let res = self.read_place_exec_inner(aliased, state, span, trail);
+                    trail.pop();
+                    return res;
                 }
                 state.mir.read_place(place, self.module)
             }
             Place::Index { base, index } => {
-                let (base_val, base_fault) = self.read_place_exec(base, state, span);
+                let (base_val, base_fault) = self.read_place_exec_inner(base, state, span, trail);
                 if base_fault.is_some() {
                     return (MirVal::unknown(base_val.ty.pointee_type()), base_fault);
                 }
-                let (idx_val, idx_fault) = self.eval_operand(index, state, span);
+                let (idx_val, idx_fault) = self.eval_operand_inner(index, state, span, trail);
                 if idx_fault.is_some() {
                     return (MirVal::unknown(base_val.ty.pointee_type()), idx_fault);
                 }
@@ -611,7 +722,7 @@ impl<'a> FnAnalyzer<'a> {
                 (MirVal::unknown(base_val.ty.pointee_type()), None)
             }
             Place::Field { base, field } => {
-                let (base_val, base_fault) = self.read_place_exec(base, state, span);
+                let (base_val, base_fault) = self.read_place_exec_inner(base, state, span, trail);
                 if base_fault.is_some() {
                     return (MirVal::unknown(MirType::Unknown), base_fault);
                 }
@@ -812,7 +923,7 @@ impl<'a> FnAnalyzer<'a> {
         None
     }
 
-    /// Writes `val` to `place`, synchronizing `addr_aliases`, updating `str_len` on
+    /// Writes `val` to `place`, synchronizing `addr_aliases` cycle-safely, updating `str_len` on
     /// stack array string initialization, and checking bounds/UAF/null-deref.
     pub(super) fn write_place_exec(
         &self,
@@ -820,6 +931,17 @@ impl<'a> FnAnalyzer<'a> {
         val: MirVal,
         span: (u32, u32),
         state: &mut ExecState,
+    ) -> Option<MemFault> {
+        self.write_place_exec_inner(place, val, span, state, &mut AliasTrail::default())
+    }
+
+    fn write_place_exec_inner(
+        &self,
+        place: &Place,
+        val: MirVal,
+        span: (u32, u32),
+        state: &mut ExecState,
+        trail: &mut AliasTrail,
     ) -> Option<MemFault> {
         state.invalidate_on_write(place);
 
@@ -842,7 +964,7 @@ impl<'a> FnAnalyzer<'a> {
 
         match place {
             Place::Deref(inner) => {
-                let (ptr_val, fault) = self.read_place_exec(inner, state, span);
+                let (ptr_val, fault) = self.read_place_exec_inner(inner, state, span, trail);
                 if fault.is_some() {
                     return fault;
                 }
@@ -862,18 +984,21 @@ impl<'a> FnAnalyzer<'a> {
                     // Sync back through `AddrOf(aliased_place)` for C++ `T&` and C `*p = v`.
                     if ptr.offset_elems.exact_val() == Some(0)
                         && let Some(aliased) = state.addr_aliases.get(&ptr.region).cloned()
+                        && trail.push(ptr.region)
                     {
-                        let _ = self.write_place_exec(&aliased, val.clone(), span, state);
+                        let _ =
+                            self.write_place_exec_inner(&aliased, val.clone(), span, state, trail);
+                        trail.pop();
                     }
                 }
                 state.mir.write_place(place, val, span, self.module)
             }
             Place::Index { base, index } => {
-                let (base_val, base_fault) = self.read_place_exec(base, state, span);
+                let (base_val, base_fault) = self.read_place_exec_inner(base, state, span, trail);
                 if base_fault.is_some() {
                     return base_fault;
                 }
-                let (idx_val, idx_fault) = self.eval_operand(index, state, span);
+                let (idx_val, idx_fault) = self.eval_operand_inner(index, state, span, trail);
                 if idx_fault.is_some() {
                     return idx_fault;
                 }
@@ -905,6 +1030,10 @@ impl<'a> FnAnalyzer<'a> {
                     state.mir.regions[ptr.region.index()].write_elem(&eff_idx, val);
                     return bounds_fault;
                 }
+                state.mir.write_place(place, val, span, self.module)
+            }
+            Place::Local(id) => {
+                state.purge_local_constraints(*id);
                 state.mir.write_place(place, val, span, self.module)
             }
             _ => state.mir.write_place(place, val, span, self.module),
@@ -1107,8 +1236,12 @@ impl<'a> FnAnalyzer<'a> {
                         let idx = NumInterval::exact(i as i128, i64_type());
                         state.mir.regions[rid.index()].write_elem(&idx, ev);
                     }
+                    state.mir.regions[rid.index()].life = RegionLife::Alive;
                     state.mir.regions[rid.index()].init = InitState::Init;
-                    MirVal::from_ptr(PtrVal::new(rid), MirType::Aggregate)
+                    let mut out = MirVal::from_ptr(PtrVal::new(rid), MirType::Aggregate);
+                    out.may_be_null = false;
+                    out.definitely_null = false;
+                    out
                 } else {
                     MirVal::unknown(MirType::Aggregate)
                 }
@@ -1168,8 +1301,12 @@ impl<'a> FnAnalyzer<'a> {
                             state.mir.regions[rid.index()].write_elem(&idx, vv);
                         }
                     }
+                    state.mir.regions[rid.index()].life = RegionLife::Alive;
                     state.mir.regions[rid.index()].init = InitState::Init;
-                    MirVal::from_ptr(PtrVal::new(rid), MirType::Aggregate)
+                    let mut out = MirVal::from_ptr(PtrVal::new(rid), MirType::Aggregate);
+                    out.may_be_null = false;
+                    out.definitely_null = false;
+                    out
                 } else {
                     MirVal::unknown(MirType::Aggregate)
                 }
@@ -1233,8 +1370,64 @@ impl<'a> FnAnalyzer<'a> {
             );
         }
 
+        state.purge_local_constraints(dest);
+        state
+            .addr_aliases
+            .retain(|_, aliased| !aliased.addr_depends_on_local(dest));
         let _ = state
             .mir
             .write_place(&Place::Local(dest), val, span, self.module);
+    }
+}
+
+fn atom_mentions_var(atom: &SmtAtom, var_name: &str, len_var: &str) -> bool {
+    let matches_v = |v: &SmtVar| v.0 == var_name || v.0 == len_var;
+    match atom {
+        SmtAtom::LinearCmp { lhs, .. } => lhs.terms.keys().any(matches_v),
+        SmtAtom::StrEq(v, _)
+        | SmtAtom::StrNe(v, _)
+        | SmtAtom::StrPrefix(v, _)
+        | SmtAtom::StrSuffix(v, _)
+        | SmtAtom::StrContains(v, _)
+        | SmtAtom::StrLenCmp { var: v, .. }
+        | SmtAtom::StrCharset { var: v, .. }
+        | SmtAtom::IsNull { var: v, .. } => matches_v(v),
+        SmtAtom::StrVarEq(a, b)
+        | SmtAtom::StrVarNe(a, b)
+        | SmtAtom::VarAlias { a, b }
+        | SmtAtom::VarNotAlias { a, b } => matches_v(a) || matches_v(b),
+        SmtAtom::BoolPred { key, .. } => key == var_name || key == len_var,
+    }
+}
+
+fn pred_mentions_local(pred: &crate::state::PredOrigin, id: LocalId) -> bool {
+    use crate::state::PredOrigin;
+    match pred {
+        PredOrigin::Cmp { lhs, rhs_place, .. } => {
+            lhs.as_ref().is_some_and(|p| p.root_local() == Some(id))
+                || rhs_place
+                    .as_ref()
+                    .is_some_and(|p| p.root_local() == Some(id))
+        }
+        PredOrigin::StrStartsWith {
+            place,
+            prefix_place,
+            ..
+        } => {
+            place.root_local() == Some(id)
+                || prefix_place
+                    .as_ref()
+                    .is_some_and(|p| p.root_local() == Some(id))
+        }
+        PredOrigin::NullCheck { place, .. }
+        | PredOrigin::StrEq { place, .. }
+        | PredOrigin::StrInAllowlist { place, .. }
+        | PredOrigin::StrContains { place, .. }
+        | PredOrigin::RegexMatch { place, .. }
+        | PredOrigin::AbsCmp { place, .. } => place.root_local() == Some(id),
+        PredOrigin::And(a, b) | PredOrigin::Or(a, b) => {
+            pred_mentions_local(a, id) || pred_mentions_local(b, id)
+        }
+        PredOrigin::Not(inner) => pred_mentions_local(inner, id),
     }
 }

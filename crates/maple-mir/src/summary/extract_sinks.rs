@@ -19,7 +19,8 @@ use super::helpers::{
 };
 use super::{
     FieldWrite, GlobalWrite, NumRangeEffect, NumericFaultTemplate, OutParamWrite,
-    ParamFaultTemplate, ParamFree, SinkTemplate, SinkTrigger, ValueEffect, rule_id_to_sink_grammar,
+    ParamFaultTemplate, ParamFree, SinkTemplate, SinkTrigger, ValueEffect, infer_embedded_grammar,
+    is_session_boundary_name, is_sql_template, rule_id_to_hazard_mask, rule_id_to_sink_grammar,
 };
 
 impl<'a> FnExtractor<'a> {
@@ -29,50 +30,142 @@ impl<'a> FnExtractor<'a> {
 
     pub(super) fn check_call_sinks(&mut self, info: &CallInfo, site: &CallSite<'_>, env: &AbsEnv) {
         let lang = self.module.language;
+        let full_low = info.full_callee.to_ascii_lowercase();
+        let leaf_low = info.method_leaf.to_ascii_lowercase();
+        let recv_is_stdout = info.recv_expr_lower.as_deref().is_some_and(|r| {
+            matches!(
+                r,
+                "stdout" | "stderr" | "system.out" | "system.err" | "console" | "os.stdout"
+            ) || r.ends_with(".stdout")
+                || r.ends_with(".stderr")
+                || r.ends_with("system.out")
+                || r.ends_with("system.err")
+        });
 
-        // 1. Standard catalog sinks (`lookup_sink`).
-        if let Some(rule) = catalog::lookup_sink(
+        // 1. Minimal OS / language process-boundary execution primitives (`lookup_os_exec_sink`).
+        let mut matched_os_sink = false;
+        let os_sink_opt = catalog::lookup_os_exec_sink(
             lang,
             &info.full_callee,
             &info.method_leaf,
-            info.recv_expr_lower.as_deref(),
-            info.recv_type_lower.as_deref(),
-        ) {
-            let is_param_sql = rule.param_sql_arg.is_some_and(|bind_idx| {
-                site.args.len() > bind_idx
-                    && matches!(site.arg_effects.first(), Some(ValueEffect::ConstStr(_)))
-            });
-            if !is_param_sql {
-                let template = SinkTemplate {
-                    rule_id: rule.rule_id,
-                    hazard_mask: rule.hazard_mask,
-                    grammar: rule_id_to_sink_grammar(rule.rule_id),
-                    prefix: String::new(),
-                    suffix: String::new(),
-                    span: site.span,
-                };
+            recv_is_stdout,
+        )
+        .or_else(|| {
+            if matches!(lang, "java" | "kotlin")
+                && leaf_low == "exec"
+                && info
+                    .recv_type_lower
+                    .as_deref()
+                    .is_some_and(|t| t.contains("runtime"))
+            {
+                catalog::lookup_os_exec_sink(lang, "Runtime.exec", "exec", recv_is_stdout)
+            } else {
+                None
+            }
+        });
 
-                let is_exec_multi_arg = (matches!(lang, "c" | "cpp")
-                    && is_c_exec_family(&info.method_leaf))
-                    || rule.array_execve_safe;
+        if let Some(rule) = os_sink_opt {
+            matched_os_sink = true;
+            let template = SinkTemplate {
+                rule_id: rule.rule_id,
+                hazard_mask: rule.hazard_mask,
+                grammar: rule_id_to_sink_grammar(rule.rule_id),
+                prefix: String::new(),
+                suffix: String::new(),
+                span: site.span,
+            };
 
-                if is_exec_multi_arg {
-                    self.check_exec_family_sink(site, &template, env);
-                } else if let Some(idx) = rule.primary_arg {
-                    if let Some(eff) = site.arg_effects.get(idx) {
-                        self.record_sink_from_effect(eff, &template, env, site.span);
-                    }
-                } else {
-                    for eff in site.arg_effects {
-                        self.record_sink_from_effect(eff, &template, env, site.span);
-                    }
+            let is_exec_multi_arg = (matches!(lang, "c" | "cpp")
+                && is_c_exec_family(&info.method_leaf))
+                || rule.array_execve_safe;
+
+            if is_exec_multi_arg {
+                self.check_exec_family_sink(site, &template, env);
+            } else if let Some(idx) = rule.primary_arg {
+                if let Some(eff) = site.arg_effects.get(idx) {
+                    self.record_sink_from_effect(eff, &template, env, site.span);
                 }
+            } else {
+                for eff in site.arg_effects {
+                    self.record_sink_from_effect(eff, &template, env, site.span);
+                }
+            }
 
-                if rule.check_recv
-                    && let Callee::Method { receiver, .. } = site.callee
-                {
-                    let recv_eff = self.eval_operand_readonly(receiver, env);
-                    self.record_sink_from_effect(&recv_eff, &template, env, site.span);
+            if rule.check_recv
+                && let Callee::Method { receiver, .. } = site.callee
+            {
+                let recv_eff = self.eval_operand_readonly(receiver, env);
+                self.record_sink_from_effect(&recv_eff, &template, env, site.span);
+            }
+        }
+
+        // 1b. HTTP session trust-boundary mutators (`session.setAttribute`, `session.put`, `session.set`).
+        if !matched_os_sink
+            && matches!(
+                leaf_low.as_str(),
+                "setattribute" | "putvalue" | "put" | "set"
+            )
+            && (info
+                .recv_expr_lower
+                .as_deref()
+                .is_some_and(is_session_boundary_name)
+                || info
+                    .recv_type_lower
+                    .as_deref()
+                    .is_some_and(is_session_boundary_name)
+                || full_low.contains("getsession."))
+        {
+            matched_os_sink = true;
+            let template = SinkTemplate {
+                rule_id: 15,
+                hazard_mask: maple_abi::HAZ_TRUSTBOUND,
+                grammar: None,
+                prefix: String::new(),
+                suffix: String::new(),
+                span: site.span,
+            };
+            for eff in site.arg_effects {
+                self.record_sink_from_effect(eff, &template, env, site.span);
+            }
+        }
+
+        // 1c. Pure Grammar-Driven Boundary Inference on any unresolved external call argument.
+        if !matched_os_sink
+            && !recv_is_stdout
+            && !catalog::is_non_exec_for_zero_catalog(&full_low, &leaf_low)
+        {
+            let is_param_sql = site.args.len() >= 2
+                && matches!(
+                    site.arg_effects.first(),
+                    Some(ValueEffect::ConstStr(lit)) if is_sql_template(lit)
+                );
+            if !is_param_sql {
+                for eff in site.arg_effects {
+                    let affixes = match eff {
+                        ValueEffect::ParamTransformed { prefix, suffix, .. }
+                        | ValueEffect::ThisFieldTemplate { prefix, suffix, .. }
+                            if !prefix.is_empty() || !suffix.is_empty() =>
+                        {
+                            Some((prefix.as_str(), suffix.as_str()))
+                        }
+                        _ => None,
+                    };
+                    if let Some((prefix, suffix)) = affixes {
+                        let skeleton = format!("{prefix}__HOLE__{suffix}");
+                        if let Some((rule_id, grammar)) =
+                            infer_embedded_grammar(prefix, suffix, &skeleton)
+                        {
+                            let template = SinkTemplate {
+                                rule_id,
+                                hazard_mask: rule_id_to_hazard_mask(rule_id),
+                                grammar: Some(grammar),
+                                prefix: String::new(),
+                                suffix: String::new(),
+                                span: site.span,
+                            };
+                            self.record_sink_from_effect(eff, &template, env, site.span);
+                        }
+                    }
                 }
             }
         }
@@ -153,21 +246,54 @@ impl<'a> FnExtractor<'a> {
         let lang = self.module.language;
         match place {
             Place::Field { base, field } => {
+                if self.is_this_place(base) {
+                    return;
+                }
                 let base_expr = self.place_expr_path(base).map(|s| s.to_ascii_lowercase());
-                let base_ty = self
-                    .place_obj_id(base, env)
-                    .and_then(|oid| env.obj_class.get(&oid))
-                    .map(|s| s.to_ascii_lowercase());
-                if let Some(rule) = catalog::lookup_field_sink(
-                    lang,
-                    field,
-                    base_expr.as_deref(),
-                    base_ty.as_deref(),
+                // Pure Grammar-Driven Boundary Inference on external object field stores
+                // (`cmd.CommandText = sql`, `el.innerHTML = html`, `searcher.Filter = ldap`).
+                if let ValueEffect::ParamTransformed { prefix, suffix, .. } = val_eff
+                    && (!prefix.is_empty() || !suffix.is_empty())
+                {
+                    let skeleton = format!("{prefix}__HOLE__{suffix}");
+                    if let Some((rule_id, grammar)) =
+                        infer_embedded_grammar(prefix, suffix, &skeleton)
+                    {
+                        let template = SinkTemplate {
+                            rule_id,
+                            hazard_mask: rule_id_to_hazard_mask(rule_id),
+                            grammar: Some(grammar),
+                            prefix: String::new(),
+                            suffix: String::new(),
+                            span,
+                        };
+                        self.record_sink_from_effect(val_eff, &template, env, span);
+                        return;
+                    }
+                }
+                // Bare-string DOM/browser execution properties (`innerHTML`, `outerHTML`, `location.href`).
+                let flow = field.to_ascii_lowercase();
+                if matches!(
+                    flow.as_str(),
+                    "innerhtml" | "outerhtml" | "dangerouslysetinnerhtml"
                 ) {
                     let template = SinkTemplate {
-                        rule_id: rule.rule_id,
-                        hazard_mask: rule.hazard_mask,
-                        grammar: rule_id_to_sink_grammar(rule.rule_id),
+                        rule_id: 3,
+                        hazard_mask: maple_abi::HAZ_XSS,
+                        grammar: Some(SinkGrammar::Html),
+                        prefix: String::new(),
+                        suffix: String::new(),
+                        span,
+                    };
+                    self.record_sink_from_effect(val_eff, &template, env, span);
+                } else if matches!(lang, "javascript" | "typescript")
+                    && flow == "href"
+                    && base_expr.as_deref().is_some_and(|b| b.contains("location"))
+                {
+                    let template = SinkTemplate {
+                        rule_id: 11,
+                        hazard_mask: maple_abi::HAZ_REDIRECT,
+                        grammar: Some(SinkGrammar::UrlRedirect),
                         prefix: String::new(),
                         suffix: String::new(),
                         span,
@@ -181,13 +307,28 @@ impl<'a> FnExtractor<'a> {
                     .place_obj_id(base, env)
                     .and_then(|oid| env.obj_class.get(&oid))
                     .map(|s| s.to_ascii_lowercase());
-                if let Some(rule) =
-                    catalog::lookup_index_sink(lang, base_expr.as_deref(), base_ty.as_deref())
+                if base_expr.as_deref().is_some_and(is_session_boundary_name)
+                    || base_ty.as_deref().is_some_and(is_session_boundary_name)
                 {
                     let template = SinkTemplate {
-                        rule_id: rule.rule_id,
-                        hazard_mask: rule.hazard_mask,
-                        grammar: rule_id_to_sink_grammar(rule.rule_id),
+                        rule_id: 15,
+                        hazard_mask: maple_abi::HAZ_TRUSTBOUND,
+                        grammar: None,
+                        prefix: String::new(),
+                        suffix: String::new(),
+                        span,
+                    };
+                    self.record_sink_from_effect(val_eff, &template, env, span);
+                } else if lang == "csharp"
+                    && (base_expr
+                        .as_deref()
+                        .is_some_and(|b| b == "headers" || b.ends_with(".headers"))
+                        || base_ty.as_deref().is_some_and(|t| t.contains("headers")))
+                {
+                    let template = SinkTemplate {
+                        rule_id: 12,
+                        hazard_mask: maple_abi::HAZ_HEADER,
+                        grammar: Some(SinkGrammar::HttpHeader),
                         prefix: String::new(),
                         suffix: String::new(),
                         span,
@@ -274,6 +415,30 @@ impl<'a> FnExtractor<'a> {
                     SinkTrigger::ThisField {
                         field: field.clone(),
                         template: tmpl,
+                    },
+                    env,
+                );
+            }
+            ValueEffect::ThisFieldTemplate {
+                field,
+                prefix,
+                suffix,
+            } => {
+                let mut merged_prefix = base_template.prefix.clone();
+                append_capped(&mut merged_prefix, prefix);
+                let mut merged_suffix = suffix.clone();
+                append_capped(&mut merged_suffix, &base_template.suffix);
+                self.push_sink_trigger(
+                    SinkTrigger::ThisField {
+                        field: field.clone(),
+                        template: SinkTemplate {
+                            rule_id: base_template.rule_id,
+                            hazard_mask: base_template.hazard_mask,
+                            grammar: base_template.grammar,
+                            prefix: merged_prefix,
+                            suffix: merged_suffix,
+                            span,
+                        },
                     },
                     env,
                 );

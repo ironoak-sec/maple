@@ -19,7 +19,7 @@ use super::helpers::{
 };
 use super::{
     CallCtx, FnAnalyzer, MAX_SAFE_ALLOC_BYTES, MirTraceStep, RULE_CMDI, RULE_DESER,
-    RULE_RESOURCE_EXHAUSTION, ResolvedCalleeInfo, SinkCheckSpec,
+    RULE_UNCONTROLLED_ALLOC, ResolvedCalleeInfo, SinkCheckSpec,
 };
 
 impl<'a> FnAnalyzer<'a> {
@@ -608,7 +608,7 @@ impl<'a> FnAnalyzer<'a> {
                     .unwrap_or_default();
                 if state.mir.is_fault_feasible(&extra) {
                     self.emit_finding(
-                        RULE_RESOURCE_EXHAUSTION,
+                        RULE_UNCONTROLLED_ALLOC,
                         span,
                         format!(
                             "Unbounded external initial capacity passed to collection constructor `{}`.",

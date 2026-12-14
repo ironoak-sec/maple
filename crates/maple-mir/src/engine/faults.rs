@@ -15,7 +15,7 @@ use super::{
     FnAnalyzer, MAX_SAFE_ALLOC_BYTES, MAX_SAFE_LOOP_BOUND, MirFinding, MirTraceStep,
     RULE_BUFFER_OVERFLOW, RULE_DIV_BY_ZERO, RULE_DOUBLE_FREE, RULE_INT_OVERFLOW,
     RULE_INVALID_FREE_OFFSET, RULE_MEMORY_LEAK, RULE_NULL_DEREF, RULE_OOB_READ,
-    RULE_RESOURCE_EXHAUSTION, RULE_UAF, RULE_UNINIT_VAR,
+    RULE_RESOURCE_EXHAUSTION, RULE_UAF, RULE_UNCONTROLLED_ALLOC, RULE_UNINIT_VAR,
 };
 
 struct InterprocOverflowSpec<'a> {
@@ -876,7 +876,7 @@ impl<'a> FnAnalyzer<'a> {
         }
         self.verified_count += 1;
         self.emit_finding(
-            RULE_RESOURCE_EXHAUSTION,
+            RULE_UNCONTROLLED_ALLOC,
             call_span,
             format!(
                 "Unbounded external allocation size flows into `{}`.",

@@ -14,6 +14,7 @@ mod exec;
 mod exec_ops;
 mod faults;
 mod helpers;
+mod inline;
 mod sinks;
 
 #[cfg(test)]
@@ -228,6 +229,7 @@ pub(super) const RULE_INVALID_FREE_OFFSET: u32 = 30;
 pub(super) const RULE_INT_OVERFLOW: u32 = 31;
 pub(super) const RULE_UNINIT_VAR: u32 = 38;
 pub(super) const RULE_RESOURCE_EXHAUSTION: u32 = 39;
+pub(super) const RULE_UNCONTROLLED_ALLOC: u32 = 40;
 
 /// Maximum distinct path-sensitive states kept per basic block before joining.
 pub(super) const MAX_STATES_PER_BLOCK: usize = 4;
@@ -237,8 +239,10 @@ pub(super) const MAX_TOTAL_STEPS: usize = 2048;
 pub(super) const MAX_SAFE_LOOP_BOUND: i128 = 10_000;
 /// Maximum single allocation size (bytes) considered safe for external/tainted counts.
 pub(super) const MAX_SAFE_ALLOC_BYTES: i128 = 256 * 1024 * 1024;
-/// Maximum back-edge visits per loop header before stopping loop re-expansion.
-pub(super) const MAX_LOOP_VISITS: usize = 6;
+/// Maximum exact unrolled back-edge iterations per loop header before widening.
+pub(super) const MAX_LOOP_UNROLL: u8 = 2;
+/// Maximum widened back-edge visits per loop header before stopping loop re-expansion.
+pub(super) const MAX_LOOP_WIDEN: usize = 4;
 
 // =============================================================================
 // 4. Per-Module & Per-Function Analysis Driver
@@ -268,6 +272,9 @@ fn analyze_module(
         if func.blocks.is_empty() || func.is_test {
             continue;
         }
+        if inline::is_skippable_called_helper(module, modules, func, summaries) {
+            continue;
+        }
         out.functions_analyzed += 1;
         let mut analyzer = FnAnalyzer::new(module, modules, func, summaries, host_ctx);
         analyzer.run();
@@ -288,6 +295,10 @@ pub(super) struct FnAnalyzer<'a> {
     pub(super) this_local: Option<LocalId>,
     pub(super) rpo_rank: Vec<usize>,
     pub(super) loop_headers: Vec<bool>,
+    pub(super) inline_depth: u8,
+    pub(super) inline_budget: usize,
+    pub(super) inline_calls_left: usize,
+    pub(super) call_stack: Vec<SymFnKey>,
     pub(super) faulted_regions: HashSet<RegionId>,
     pub(super) findings: Vec<MirFinding>,
     pub(super) verified_count: usize,
@@ -301,6 +312,34 @@ impl<'a> FnAnalyzer<'a> {
         func: &'a MirFn,
         summaries: &'a WorkspaceSummaries,
         host_ctx: Option<&'a HtmlHostContextMap>,
+    ) -> Self {
+        let root_key = SymFnKey {
+            file_id: module.file_id,
+            fn_id: func.id,
+        };
+        Self::new_inlined(
+            module,
+            modules,
+            func,
+            summaries,
+            host_ctx,
+            InlineContext {
+                depth: 0,
+                budget: inline::MAX_TOTAL_INLINE_STEPS,
+                calls_left: inline::MAX_TOTAL_INLINE_CALLS,
+                call_stack: vec![root_key],
+                faulted_regions: HashSet::new(),
+            },
+        )
+    }
+
+    pub(super) fn new_inlined(
+        module: &'a MirModule,
+        modules: &'a [MirModule],
+        func: &'a MirFn,
+        summaries: &'a WorkspaceSummaries,
+        host_ctx: Option<&'a HtmlHostContextMap>,
+        inline_ctx: InlineContext,
     ) -> Self {
         let n = func.blocks.len();
         let rpo = func.rpo_order();
@@ -333,7 +372,11 @@ impl<'a> FnAnalyzer<'a> {
             this_local: fn_this_local(func),
             rpo_rank,
             loop_headers,
-            faulted_regions: HashSet::new(),
+            inline_depth: inline_ctx.depth,
+            inline_budget: inline_ctx.budget,
+            inline_calls_left: inline_ctx.calls_left,
+            call_stack: inline_ctx.call_stack,
+            faulted_regions: inline_ctx.faulted_regions,
             findings: Vec::new(),
             verified_count: 0,
             refuted_count: 0,
@@ -498,6 +541,14 @@ impl<'a> FnAnalyzer<'a> {
 
         ExecState::from_mir(mir)
     }
+}
+
+pub(super) struct InlineContext {
+    pub(super) depth: u8,
+    pub(super) budget: usize,
+    pub(super) calls_left: usize,
+    pub(super) call_stack: Vec<SymFnKey>,
+    pub(super) faulted_regions: HashSet<RegionId>,
 }
 
 pub(super) struct ResolvedCalleeInfo {

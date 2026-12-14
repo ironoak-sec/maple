@@ -130,7 +130,7 @@ class Handler {
 
     private void RunSink() {
         string data = queryData;
-        SqlCommand cmd = new SqlCommand(data, null);
+        SqlCommand cmd = new SqlCommand("SELECT * FROM users WHERE id = '" + data + "'", null);
     }
 
     public void Run() {
@@ -1148,5 +1148,128 @@ void trigger_disabled(char * input) {
         disabled.sink_triggers.is_empty(),
         "caller setting `activeFlag = 0` before calling `guarded_sink` must suppress sink trigger; got {:?}",
         disabled.sink_triggers
+    );
+}
+
+#[test]
+fn parallel_workspace_summary_extraction_is_bit_for_bit_deterministic() {
+    const NUM_FILES: usize = 15; // 15 files x 10 functions = 150 functions (>= 128 parallel threshold)
+
+    let mut mods = Vec::with_capacity(NUM_FILES);
+    for i in 0..NUM_FILES {
+        let prev = (i + NUM_FILES - 1) % NUM_FILES;
+        let src = format!(
+            r#"
+#include <stdlib.h>
+
+char * src_leaf_{i}(void) {{
+    return getenv("INPUT_{i}");
+}}
+
+void sink_leaf_{i}(char * cmd) {{
+    system(cmd);
+}}
+
+const char * pure_leaf_{i}(void) {{
+    return "const_{i}";
+}}
+
+int unresolved_only_{i}(int x) {{
+    return external_unknown_{i}(x);
+}}
+
+char * intra_src_relay_{i}(void) {{
+    return src_leaf_{i}();
+}}
+
+void intra_sink_wrap_{i}(char * arg) {{
+    sink_leaf_{i}(arg);
+}}
+
+char * cross_src_relay_{i}(void) {{
+    return src_leaf_{prev}();
+}}
+
+void cross_sink_wrap_{i}(char * arg) {{
+    sink_leaf_{prev}(arg);
+}}
+
+char * cycle_a_{i}(int n) {{
+    if (n <= 0) {{
+        return getenv("CYCLE_{i}");
+    }}
+    return cycle_b_{i}(n - 1);
+}}
+
+char * cycle_b_{i}(int n) {{
+    if (n <= 0) {{
+        return "base_{i}";
+    }}
+    return cycle_a_{i}(n - 1);
+}}
+"#
+        );
+        mods.push(parse_lower(i as u32, &format!("mod_{i}.c"), "c", &src));
+    }
+
+    let ws_seq = compose::build_workspace_summaries_with_workers(&mods, 1);
+    let ws_par = compose::build_workspace_summaries_with_workers(&mods, 4);
+    let ws_auto = build_workspace_summaries(&mods);
+
+    assert!(
+        ws_seq.by_key.len() >= 150,
+        "expected >= 150 functions to exercise parallel threshold; got {}",
+        ws_seq.by_key.len()
+    );
+    assert!(
+        ws_seq.resolved_edges >= NUM_FILES * 6,
+        "expected intra-file, cross-file, and cyclic edges; got {}",
+        ws_seq.resolved_edges
+    );
+
+    // Exact bit-for-bit parity between 1-worker, 4-worker, and auto-parallel builds.
+    assert_eq!(ws_par.resolved_edges, ws_seq.resolved_edges);
+    assert_eq!(ws_par.called_fns, ws_seq.called_fns);
+    assert_eq!(ws_par.by_key.len(), ws_seq.by_key.len());
+    for (key, seq_sum) in &ws_seq.by_key {
+        let par_sum = ws_par
+            .by_key
+            .get(key)
+            .unwrap_or_else(|| panic!("missing key {key:?} in parallel summaries"));
+        assert_eq!(
+            par_sum, seq_sum,
+            "summary mismatch for `{}` ({key:?}) between parallel and sequential builds",
+            seq_sum.qualified_name
+        );
+    }
+
+    assert_eq!(ws_auto.resolved_edges, ws_seq.resolved_edges);
+    assert_eq!(ws_auto.called_fns, ws_seq.called_fns);
+    assert_eq!(ws_auto.by_key, ws_seq.by_key);
+
+    // Sanity-check key semantic results across leaf, cross-file, and cyclic SCCs.
+    assert_eq!(
+        summary_by_name(&ws_par, "pure_leaf_0").ret,
+        ValueEffect::ConstStr("const_0".to_string())
+    );
+    assert!(
+        summary_by_name(&ws_par, "cross_src_relay_7")
+            .ret
+            .is_tainted()
+    );
+    assert!(
+        summary_by_name(&ws_par, "cross_sink_wrap_7")
+            .sink_triggers
+            .iter()
+            .any(|t| matches!(
+                t,
+                SinkTrigger::Param { param_idx: 0, template } if template.rule_id == 2
+            ))
+    );
+    assert!(summary_by_name(&ws_par, "cycle_b_3").ret.is_tainted());
+    assert!(
+        summary_by_name(&ws_par, "unresolved_only_5")
+            .sink_triggers
+            .is_empty()
     );
 }

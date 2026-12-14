@@ -247,6 +247,15 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             }
 
             HirExpr::AddressOf { expr, span } => {
+                if matches!(self.mctx.lang, "c" | "cpp")
+                    && let HirExpr::Ident { name, .. } = expr.as_ref()
+                    && self.lookup_local(name).is_none()
+                    && self.resolve_enclosing_class_field(name).is_none()
+                    && !self.mctx.global_by_name.contains_key(name)
+                    && self.mctx.known_fn_names.contains(name)
+                {
+                    return Operand::FnRef(name.clone());
+                }
                 let sp = span_tuple(*span);
                 let place = self.lower_expr_as_place(expr);
                 let elem_bits = self
@@ -941,7 +950,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
     }
 
-    fn resolve_enclosing_class_field(&self, name: &str) -> Option<Place> {
+    pub(super) fn resolve_enclosing_class_field(&self, name: &str) -> Option<Place> {
         let cls = self.class_name.as_deref()?;
         let this_id = self.this_local?;
         let fields = self.mctx.class_fields.get(cls)?;

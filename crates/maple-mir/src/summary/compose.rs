@@ -13,7 +13,16 @@ use crate::ir::MirModule;
 
 use super::extract::extract_fn_summary;
 use super::helpers::{const_operand_to_effect, effect_depends_on_param, format_field_key};
-use super::{SymFnKey, ValueEffect, WorkspaceSummaries};
+use super::{MirFnSummary, SymFnKey, ValueEffect, WorkspaceSummaries};
+
+/// Minimum function count before spawning parallel worker threads for summary extraction.
+const PARALLEL_EXTRACT_THRESHOLD: usize = 128;
+
+/// Maximum worker threads spawned during parallel summary extraction and call-graph building.
+const MAX_EXTRACT_WORKERS: usize = 16;
+
+/// Explicit 8 MiB stack size per worker thread for deep CFG / expression traversal.
+const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 // =============================================================================
 // 1. Whole-Workspace Builder (Base Extraction + Iterative Tarjan SCC Composition)
@@ -22,8 +31,25 @@ use super::{SymFnKey, ValueEffect, WorkspaceSummaries};
 /// Extracts and composes bi-abductive MIR summaries across all functions in `modules`.
 ///
 /// Works identically for a single file (`modules.len() == 1`) or an entire repository
-/// (`modules.len() >= 2`). Runs in strictly linear $O(V + E)$ time via iterative Tarjan SCC.
+/// (`modules.len() >= 2`). Runs in strictly linear $O(V + E)$ time via iterative Tarjan SCC,
+/// automatically parallelizing read-only base extraction across available CPU cores when
+/// `modules` contains at least 128 functions.
 pub fn build_workspace_summaries(modules: &[MirModule]) -> WorkspaceSummaries {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_EXTRACT_WORKERS);
+    build_workspace_summaries_with_workers(modules, workers)
+}
+
+/// Extracts and composes bi-abductive MIR summaries across all functions in `modules`
+/// using up to `max_workers` threads (clamped to `1..=16`).
+///
+/// Produces bit-for-bit identical summaries regardless of `max_workers`.
+pub fn build_workspace_summaries_with_workers(
+    modules: &[MirModule],
+    max_workers: usize,
+) -> WorkspaceSummaries {
+    let workers = max_workers.clamp(1, MAX_EXTRACT_WORKERS);
     let mut ws = WorkspaceSummaries::default();
 
     // Ordered vertex table mapping dense SCC indices `0..N` to `(SymFnKey, mod_idx, fn_idx)`.
@@ -117,42 +143,19 @@ pub fn build_workspace_summaries(modules: &[MirModule]) -> WorkspaceSummaries {
         }
     }
 
-    // 2. Base pass: extract single-function summaries without callee composition.
-    for &(key, mi, fi) in &vertices {
-        let module = &modules[mi];
-        let func = &module.functions[fi];
-        let summary = extract_fn_summary(module, func, None, modules);
-        ws.by_key.insert(key, summary);
-    }
+    // 2. Base pass: extract single-function summaries without callee composition
+    //    (parallelized across read-only chunks when `vertices.len() >= 128`).
+    extract_base_summaries_into(&vertices, modules, workers, &mut ws.by_key);
 
     // Seed `class_field_inits` from base constructor field writes that don't depend on params.
     seed_class_field_inits_from_ctors(&mut ws);
 
     // 3. Build call graph adjacency list using the exact 4-tier resolver.
-    let n = vertices.len();
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (u, &(key, mi, fi)) in vertices.iter().enumerate() {
-        let caller_file = modules[mi].file_id;
-        let caller_class = modules[mi].functions[fi].class_name.as_deref();
-        let callees = ws
-            .by_key
-            .get(&key)
-            .map(|s| s.direct_callees.clone())
-            .unwrap_or_default();
-        for (callee_name, recv_hint) in &callees {
-            if let Some(target_key) = ws.resolve_call(
-                caller_file,
-                caller_class,
-                recv_hint.as_deref(),
-                callee_name,
-                modules,
-            ) && let Some(&v) = key_to_vertex.get(&target_key)
-                && !adj[u].contains(&v)
-            {
-                adj[u].push(v);
-                ws.called_fns.insert(target_key);
-                ws.resolved_edges += 1;
-            }
+    let adj = build_call_graph(&vertices, &key_to_vertex, &ws, modules, workers);
+    for edges in &adj {
+        for &v in edges {
+            ws.called_fns.insert(vertices[v].0);
+            ws.resolved_edges += 1;
         }
     }
 
@@ -161,15 +164,23 @@ pub fn build_workspace_summaries(modules: &[MirModule]) -> WorkspaceSummaries {
 
     // 5. Bottom-up composition over SCCs (1 pass for acyclic SCCs, bounded 2 passes for cycles).
     for scc in &sccs {
+        // Trivial leaf / unresolved-only singleton SCC: its Step 2 base summary is already exact.
+        if scc.len() == 1 && adj[scc[0]].is_empty() {
+            continue;
+        }
         let is_cyclic = scc.len() > 1 || (scc.len() == 1 && adj[scc[0]].contains(&scc[0]));
         let has_any_callee = scc.iter().any(|&u| !adj[u].is_empty());
         if !has_any_callee {
             continue;
         }
         let max_rounds = if is_cyclic { 2 } else { 1 };
+        let mut updated_ctors: Vec<SymFnKey> = Vec::new();
         for _round in 0..max_rounds {
             let mut changed = false;
             for &u in scc {
+                if adj[u].is_empty() {
+                    continue;
+                }
                 let (key, mi, fi) = vertices[u];
                 let module = &modules[mi];
                 let func = &module.functions[fi];
@@ -177,21 +188,158 @@ pub fn build_workspace_summaries(modules: &[MirModule]) -> WorkspaceSummaries {
                 if ws.by_key.get(&key) != Some(&composed) {
                     ws.by_key.insert(key, composed);
                     changed = true;
+                    if func.is_constructor && !updated_ctors.contains(&key) {
+                        updated_ctors.push(key);
+                    }
                 }
             }
             if !changed {
                 break;
             }
         }
-        if scc
-            .iter()
-            .any(|&u| modules[vertices[u].1].functions[vertices[u].2].is_constructor)
-        {
-            seed_class_field_inits_from_ctors(&mut ws);
+        for ctor_key in updated_ctors {
+            seed_single_ctor_field_inits(&mut ws, ctor_key);
         }
     }
 
     ws
+}
+
+fn extract_base_summaries_into(
+    vertices: &[(SymFnKey, usize, usize)],
+    modules: &[MirModule],
+    workers: usize,
+    by_key: &mut HashMap<SymFnKey, MirFnSummary>,
+) {
+    by_key.reserve(vertices.len());
+    if vertices.len() < PARALLEL_EXTRACT_THRESHOLD || workers <= 1 {
+        for &(key, mi, fi) in vertices {
+            let module = &modules[mi];
+            let func = &module.functions[fi];
+            by_key.insert(key, extract_fn_summary(module, func, None, modules));
+        }
+        return;
+    }
+
+    let worker_count = workers.min(vertices.len());
+    let chunk_size = vertices.len().div_ceil(worker_count);
+
+    let chunk_results: Vec<Vec<(SymFnKey, MirFnSummary)>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for chunk in vertices.chunks(chunk_size) {
+            let spawned = std::thread::Builder::new()
+                .name("maple-mir-summary".to_string())
+                .stack_size(WORKER_STACK_BYTES)
+                .spawn_scoped(scope, move || extract_base_chunk(chunk, modules));
+            match spawned {
+                Ok(handle) => handles.push(Ok(handle)),
+                Err(_) => handles.push(Err(extract_base_chunk(chunk, modules))),
+            }
+        }
+        let mut out = Vec::with_capacity(handles.len());
+        for entry in handles {
+            match entry {
+                Ok(handle) => out.push(handle.join().expect("maple-mir summary worker panicked")),
+                Err(local) => out.push(local),
+            }
+        }
+        out
+    });
+
+    for chunk_out in chunk_results {
+        for (key, summary) in chunk_out {
+            by_key.insert(key, summary);
+        }
+    }
+}
+
+fn extract_base_chunk(
+    chunk: &[(SymFnKey, usize, usize)],
+    modules: &[MirModule],
+) -> Vec<(SymFnKey, MirFnSummary)> {
+    let mut local = Vec::with_capacity(chunk.len());
+    for &(key, mi, fi) in chunk {
+        let module = &modules[mi];
+        let func = &module.functions[fi];
+        local.push((key, extract_fn_summary(module, func, None, modules)));
+    }
+    local
+}
+
+fn build_call_graph(
+    vertices: &[(SymFnKey, usize, usize)],
+    key_to_vertex: &HashMap<SymFnKey, usize>,
+    ws: &WorkspaceSummaries,
+    modules: &[MirModule],
+    workers: usize,
+) -> Vec<Vec<usize>> {
+    if vertices.len() < PARALLEL_EXTRACT_THRESHOLD || workers <= 1 {
+        return resolve_adj_chunk(vertices, key_to_vertex, ws, modules);
+    }
+
+    let worker_count = workers.min(vertices.len());
+    let chunk_size = vertices.len().div_ceil(worker_count);
+
+    let chunk_results: Vec<Vec<Vec<usize>>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for chunk in vertices.chunks(chunk_size) {
+            let spawned = std::thread::Builder::new()
+                .name("maple-mir-callgraph".to_string())
+                .stack_size(WORKER_STACK_BYTES)
+                .spawn_scoped(scope, move || {
+                    resolve_adj_chunk(chunk, key_to_vertex, ws, modules)
+                });
+            match spawned {
+                Ok(handle) => handles.push(Ok(handle)),
+                Err(_) => handles.push(Err(resolve_adj_chunk(chunk, key_to_vertex, ws, modules))),
+            }
+        }
+        let mut out = Vec::with_capacity(handles.len());
+        for entry in handles {
+            match entry {
+                Ok(handle) => out.push(handle.join().expect("maple-mir callgraph worker panicked")),
+                Err(local) => out.push(local),
+            }
+        }
+        out
+    });
+
+    let mut adj = Vec::with_capacity(vertices.len());
+    for chunk_adj in chunk_results {
+        adj.extend(chunk_adj);
+    }
+    adj
+}
+
+fn resolve_adj_chunk(
+    chunk: &[(SymFnKey, usize, usize)],
+    key_to_vertex: &HashMap<SymFnKey, usize>,
+    ws: &WorkspaceSummaries,
+    modules: &[MirModule],
+) -> Vec<Vec<usize>> {
+    let mut adj_chunk = Vec::with_capacity(chunk.len());
+    for &(key, mi, fi) in chunk {
+        let caller_file = modules[mi].file_id;
+        let caller_class = modules[mi].functions[fi].class_name.as_deref();
+        let mut edges = Vec::new();
+        if let Some(summary) = ws.by_key.get(&key) {
+            for (callee_name, recv_hint) in &summary.direct_callees {
+                if let Some(target_key) = ws.resolve_call(
+                    caller_file,
+                    caller_class,
+                    recv_hint.as_deref(),
+                    callee_name,
+                    modules,
+                ) && let Some(&v) = key_to_vertex.get(&target_key)
+                    && !edges.contains(&v)
+                {
+                    edges.push(v);
+                }
+            }
+        }
+        adj_chunk.push(edges);
+    }
+    adj_chunk
 }
 
 fn push_unique(vec: &mut Vec<SymFnKey>, key: SymFnKey) {
@@ -214,6 +362,32 @@ fn seed_class_field_inits_from_ctors(ws: &mut WorkspaceSummaries) {
             }
         }
     }
+    for (k, eff) in updates {
+        ws.class_field_inits
+            .entry(k)
+            .and_modify(|existing| *existing = existing.join(&eff))
+            .or_insert(eff);
+    }
+}
+
+fn seed_single_ctor_field_inits(ws: &mut WorkspaceSummaries, key: SymFnKey) {
+    let Some(summary) = ws.by_key.get(&key) else {
+        return;
+    };
+    let Some(ref cls) = summary.class_name else {
+        return;
+    };
+    let updates: Vec<((String, String), ValueEffect)> = summary
+        .this_field_writes
+        .iter()
+        .filter(|fw| !effect_depends_on_param(&fw.effect))
+        .map(|fw| {
+            (
+                (cls.clone(), format_field_key(&fw.field, fw.index)),
+                fw.effect.clone(),
+            )
+        })
+        .collect();
     for (k, eff) in updates {
         ws.class_field_inits
             .entry(k)

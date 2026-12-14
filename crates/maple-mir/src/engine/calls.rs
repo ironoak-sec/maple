@@ -67,6 +67,10 @@ impl<'a> FnAnalyzer<'a> {
             arg_vals.push(v);
         }
 
+        if let Some(d) = dest {
+            state.purge_local_constraints(d);
+        }
+
         if is_va_macro {
             if let Some(Operand::Copy(ap_place)) = args.first() {
                 if let Place::Local(id) = ap_place
@@ -141,12 +145,16 @@ impl<'a> FnAnalyzer<'a> {
             span,
         };
 
-        // Step A: Resolve internal / cross-file workspace function via Tarjan SCC summaries!
-        if let Some(target_key) = self.resolve_workspace_callee(&info, is_new)
-            && let Some(callee_sum) = self.summaries.get(target_key)
-        {
-            self.apply_workspace_summary(callee_sum, &call_ctx, state);
-            return;
+        // Step A: Resolve internal / cross-file workspace function via bounded context-sensitive
+        // MIR CFG inlining, falling back to Tarjan SCC bi-abductive summaries when outside bounds.
+        if let Some(target_key) = self.resolve_workspace_callee(&info, is_new) {
+            if self.try_inline_call(target_key, &call_ctx, state) {
+                return;
+            }
+            if let Some(callee_sum) = self.summaries.get(target_key) {
+                self.apply_workspace_summary(callee_sum, &call_ctx, state);
+                return;
+            }
         }
 
         // Step A2: Indirect invocation on a freshly allocated object (e.g., PHP `new Class(...)`
@@ -194,7 +202,9 @@ impl<'a> FnAnalyzer<'a> {
                             is_new: false,
                             span,
                         };
-                        self.apply_workspace_summary(callee_sum, &mctx, state);
+                        if !self.try_inline_call(k, &mctx, state) {
+                            self.apply_workspace_summary(callee_sum, &mctx, state);
+                        }
                         return;
                     }
                     if !args.is_empty()
@@ -216,7 +226,9 @@ impl<'a> FnAnalyzer<'a> {
                             is_new: true,
                             span,
                         };
-                        self.apply_workspace_summary(ctor_sum, &cctx, state);
+                        if !self.try_inline_call(ctor_key, &cctx, state) {
+                            self.apply_workspace_summary(ctor_sum, &cctx, state);
+                        }
                     }
                 }
                 if let Some(d) = dest {
@@ -948,6 +960,27 @@ impl<'a> FnAnalyzer<'a> {
                     return v;
                 }
                 MirVal::unknown(MirType::Unknown)
+            }
+            ValueEffect::ThisFieldTemplate {
+                field,
+                prefix,
+                suffix,
+            } => {
+                let mut base = recv_region
+                    .and_then(|rid| self.read_object_field_key(rid, field, state))
+                    .unwrap_or_else(|| MirVal::unknown(MirType::Str));
+                if !prefix.is_empty() || !suffix.is_empty() {
+                    let mut parts = Vec::new();
+                    if !prefix.is_empty() {
+                        parts.push(StrDomain::constant(prefix.clone()));
+                    }
+                    parts.push(base.str_dom);
+                    if !suffix.is_empty() {
+                        parts.push(StrDomain::constant(suffix.clone()));
+                    }
+                    base.str_dom = StrDomain::concat(&parts);
+                }
+                base
             }
         }
     }
