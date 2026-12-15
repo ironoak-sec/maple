@@ -637,7 +637,7 @@ pub const TEMPLATE_RULES: &[TemplateRule] = &[
     TemplateRule {
         langs: "python php php_only javascript typescript go rust",
         methods: "render_template_string from_string createtemplate renderstring",
-        callees: "blade::render twig.createtemplate handlebars.compile nunjucks.renderstring",
+        callees: "",
         template_arg: 0,
         syntax: TemplateSyntax::BraceDouble,
     },

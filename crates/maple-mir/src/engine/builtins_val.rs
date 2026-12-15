@@ -20,8 +20,7 @@ use super::exec_ops::{
 };
 use super::helpers::{
     base64_decode_str, base64_encode_bytes, format_str_domain, i64_type, immediate_int_cast_target,
-    is_ipc_db_result_method, is_os_input_stream_ctor, primitive_numeric_type,
-    resolve_numeric_parser_type,
+    primitive_numeric_type, resolve_numeric_parser_type,
 };
 use super::{CallCtx, FnAnalyzer, RULE_CMDI, RULE_DESER, ResolvedCalleeInfo, SinkCheckSpec};
 
@@ -508,37 +507,6 @@ impl<'a> FnAnalyzer<'a> {
             } else {
                 return true;
             }
-        }
-        // 0h3b. OS file/network input stream constructors (`FileInputStream`, `FileReader`,
-        //       `BufferedReader`, `InputStreamReader`, `StreamReader`, `DataInputStream`,
-        //       `ObjectInputStream`, `Scanner`): check path/boundary sinks first, then tag stream.
-        if call.is_new && is_os_input_stream_ctor(&ctor_cls_low) {
-            self.exec_external_boundary_call(info, call, state);
-            let arg_src = arg_vals.iter().fold(0u64, |acc, v| {
-                acc | state.mir.resolve_str_domain(v).source_bits
-            });
-            let eff_src = if arg_src != 0 {
-                arg_src
-            } else {
-                BIT_FILE_INPUT
-            };
-            let out = tainted_external(eff_src, info.full_callee.clone(), span);
-            if let Callee::Method { receiver, .. } = callee {
-                self.taint_receiver_stream(receiver, out.str_dom.clone(), state, span);
-            }
-            self.write_dest(call, out, state);
-            return true;
-        }
-        // 0h3c. External IPC / database query result streams (`executeReader`, `executeQuery`,
-        //       `executeScalar`, `fetchall`, `fetchone`, `fetchmany`, `queryRow`).
-        if is_ipc_db_result_method(&leaf) {
-            self.exec_external_boundary_call(info, call, state);
-            if let Some(d) = dest {
-                let mut out = tainted_external(BIT_IPC_NET, info.full_callee.clone(), span);
-                out.num.sym = Some(format!("local_{}", d.0));
-                self.write_dest(call, out, state);
-            }
-            return true;
         }
         if (leaf == "with_capacity" && !arg_vals.is_empty())
             || (lang == "go" && leaf == "make" && arg_vals.len() >= 2)
@@ -1188,6 +1156,12 @@ impl<'a> FnAnalyzer<'a> {
                 self.write_dest(call, ret, state);
                 return true;
             }
+        }
+
+        // 19. Fallback: OS file-open constructors, monotonic stream wrappers, and
+        //     SQL-`SELECT`-grammar cursor inference (runs after all stdlib/C/string builtins).
+        if self.try_exec_stream_or_sql_cursor(info, &leaf, &ctor_cls_low, call, state) {
+            return true;
         }
 
         false

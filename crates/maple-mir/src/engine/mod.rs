@@ -536,13 +536,26 @@ impl<'a> FnAnalyzer<'a> {
                 v
             };
 
+            let has_route_ann = !self.func.annotations.is_empty()
+                && catalog::is_entrypoint_fn(
+                    self.module.language,
+                    &self.func.name,
+                    &self.func.annotations,
+                    &[],
+                );
             channels::seed_param_channel(
                 self.module.language,
                 &local.name,
                 ty_hint.as_deref(),
                 &[],
+                has_route_ann,
                 &mut pval,
             );
+            if pval.channel == crate::state::ChannelKind::None
+                && helpers::is_dual_http_context_param(self.func, local.id)
+            {
+                pval.channel = crate::state::ChannelKind::InputHttp;
+            }
 
             if local.is_ref_param {
                 let elem_bytes = local.ty.byte_width().unwrap_or(8).max(1);

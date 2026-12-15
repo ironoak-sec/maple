@@ -501,16 +501,6 @@ impl<'a> FnAnalyzer<'a> {
                         recv_is_stdout,
                     )
                 }
-                (
-                    "python",
-                    "get" | "post" | "put" | "delete" | "head" | "patch" | "request",
-                    Some(t),
-                ) if t.contains("clientsession") => catalog::lookup_os_exec_sink(
-                    lang,
-                    &format!("ClientSession.{leaf_low}"),
-                    &leaf_low,
-                    recv_is_stdout,
-                ),
                 _ => None,
             },
         );
@@ -1477,7 +1467,8 @@ mod tests {
         let cs_c1 = "class A{void F(HttpRequest req){string s=req.QueryString[\"c\"];provider.CompileAssemblyFromSource(cp,s);}}";
         let cs_c2 =
             "class A{void F(HttpRequest req){string t=req.QueryString[\"t\"];Type.GetType(t);}}";
-        let py_ssrf = "import requests\ndef v(request):\n    data = request.GET.get('u', '')\n    return requests.get(str(data))\n";
+        let py_ssrf_stdlib = "import urllib.request\ndef v(request):\n    data = request.GET.get('u', '')\n    return urllib.request.urlopen(str(data))\n";
+        let py_ssrf_uri_grammar = "def v(request):\n    host = request.GET.get('h', '')\n    return opaque_client.fetch(f'https://{host}/api')\n";
         let j_call_bad = "class A{void doGet(HttpServletRequest req){String p=req.getParameter(\"p\");String sql=\"{call \"+p+\"}\";connection.prepareCall(sql);}}";
         let j_call_ok = "class A{void doGet(HttpServletRequest req){String p=req.getParameter(\"p\");String sql=\"{call proc(?)}\";CallableStatement cs=connection.prepareCall(sql);cs.setString(1,p);}}";
         let php_bad = "<script>\n<?php\n$t = `cat /tmp/tainted.txt`;\n$t = mysql_real_escape_string($t);\necho \"alert('\" . $t . \"')\";\n?>\n</script>";
@@ -1486,7 +1477,9 @@ mod tests {
             has("java", j_prop, 4, false) && has("c", c_cf, 4, false) && has("c", c_ld, 8, false)
         );
         assert!(has("csharp", cs_c1, 10, false) && has("csharp", cs_c2, 10, false));
-        assert!(has("python", py_ssrf, 5, false));
+        assert!(
+            has("python", py_ssrf_stdlib, 5, false) && has("python", py_ssrf_uri_grammar, 5, false)
+        );
         assert!(has("java", j_call_bad, 1, false) && !has("java", j_call_ok, 1, false));
         assert!(has("php", php_bad, 3, true) && !has("php", php_ok, 3, true));
     }

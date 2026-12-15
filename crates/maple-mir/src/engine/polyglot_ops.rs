@@ -4,15 +4,25 @@
 //! - JS/TS unbounded typed-buffer allocation (`ArrayBuffer`, `Uint8Array`, `Buffer.alloc*`) & `Math.trunc`
 //! - Rust `data.parse()` (with/without turbofish), `.unwrap*()`, and `vec![elem; count]` bounds
 
+use std::collections::HashMap;
+
+use maple_abi::{ALL_INJECTION_HAZ, BIT_FILE_INPUT, BIT_IPC_NET, MapleCharSet128};
+use maple_lower::catalog;
 use maple_vm::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
 
-use crate::ir::{AllocKind, Callee, LocalId, MirFn, MirInstKind, MirType, Operand, Place, Rvalue};
+use crate::ir::{
+    AllocKind, Callee, GlobalId, LocalId, MirFn, MirInstKind, MirModule, MirType, Operand, Place,
+    Rvalue,
+};
 use crate::state::val::ChannelKind;
 use crate::state::{InitState, MirState, MirVal, NumInterval, PtrVal, RegionLife, StrDomain};
 
 use super::exec::ExecState;
 use super::exec_ops::build_parsed_numeric_val;
-use super::helpers::{i64_type, u64_type};
+use super::helpers::{
+    extract_template_holes, i64_type, is_sql_select_query, is_stdlib_file_input_open,
+    region_holds_sql_select, u64_type,
+};
 use super::{CallCtx, FnAnalyzer, MirTraceStep, RULE_UNCONTROLLED_ALLOC, ResolvedCalleeInfo};
 
 const EXT_LIM: i128 = 10_000_000;
@@ -301,6 +311,302 @@ impl<'a> FnAnalyzer<'a> {
         }
         true
     }
+
+    /// Irreducible OS file-open constructors + universal monotonic stream-wrapper propagation +
+    /// SQL-`SELECT`-grammar-driven external result-cursor inference (zero DB/wrapper name lists).
+    pub(super) fn try_exec_stream_or_sql_cursor(
+        &mut self,
+        info: &ResolvedCalleeInfo,
+        leaf: &str,
+        ctor_cls_low: &str,
+        call: &CallCtx<'_>,
+        state: &mut ExecState,
+    ) -> bool {
+        let CallCtx {
+            dest,
+            callee,
+            arg_vals,
+            span,
+            ..
+        } = *call;
+        let stream_bits = arg_vals.iter().fold(0u64, |acc, v| {
+            acc | (state.mir.resolve_str_domain(v).source_bits & (BIT_FILE_INPUT | BIT_IPC_NET))
+        });
+        let is_file_open = call.is_new && is_stdlib_file_input_open(ctor_cls_low);
+        let is_stream_wrap = call.is_new
+            && !is_file_open
+            && stream_bits != 0
+            && !matches!(
+                ctor_cls_low,
+                "string"
+                    | "stringbuilder"
+                    | "stringbuffer"
+                    | "file"
+                    | "path"
+                    | "uri"
+                    | "url"
+                    | "cookie"
+                    | "httpcookie"
+                    | "exception"
+                    | "runtimeexception"
+            );
+        if is_file_open || is_stream_wrap {
+            self.exec_external_boundary_call(info, call, state);
+            let src = if stream_bits != 0 {
+                stream_bits
+            } else {
+                BIT_FILE_INPUT
+            };
+            let mut out = MirVal::tainted_str(
+                src,
+                ALL_INJECTION_HAZ,
+                Some(info.full_callee.clone()),
+                Some(span),
+            );
+            out.num.external = true;
+            if let Callee::Method { receiver, .. } = callee {
+                let (mut rv, _) = self.eval_operand(receiver, state, span);
+                if let Some(ptr) = &rv.ptr {
+                    state
+                        .mir
+                        .taint_region_str(ptr.region, out.str_dom.clone(), false);
+                }
+                if let Operand::Copy(rp) = receiver {
+                    rv.str_dom = out.str_dom.clone();
+                    rv.num.external = true;
+                    let _ = state.mir.write_place(rp, rv, span, self.module);
+                }
+            }
+            return self.put_poly(call, out, state);
+        }
+        let sql_arg = arg_vals.iter().find(|v| {
+            state
+                .mir
+                .resolve_str_domain(v)
+                .exact_lit
+                .as_deref()
+                .is_some_and(is_sql_select_query)
+        });
+        let recv_sql = if let Callee::Method { receiver, .. } = callee {
+            let (rv, _) = self.eval_operand(receiver, state, span);
+            region_holds_sql_select(&rv, &state.mir)
+        } else {
+            false
+        };
+        if (sql_arg.is_some() || recv_sql)
+            && !matches!(
+                leaf,
+                "append"
+                    | "concat"
+                    | "format"
+                    | "replace"
+                    | "split"
+                    | "join"
+                    | "print"
+                    | "println"
+                    | "printf"
+                    | "fprintf"
+                    | "sprintf"
+                    | "snprintf"
+                    | "swprintf"
+                    | "snwprintf"
+                    | "asprintf"
+                    | "vsnprintf"
+                    | "vsprintf"
+                    | "log"
+                    | "debug"
+                    | "info"
+                    | "warn"
+                    | "error"
+                    | "write"
+                    | "writeln"
+            )
+        {
+            self.exec_external_boundary_call(info, call, state);
+            if let Some(sv) = sql_arg
+                && let Callee::Method { receiver, .. } = callee
+            {
+                let (mut rv, _) = self.eval_operand(receiver, state, span);
+                let ptr = if let Some(p) = rv.ptr.clone() {
+                    Some(p)
+                } else if let Operand::Copy(rp) = receiver
+                    && let Some(rid) = state.mir.alloc_region(
+                        AllocKind::Object,
+                        1,
+                        None,
+                        None,
+                        Some("SqlCursor".into()),
+                        span,
+                    )
+                {
+                    let p = PtrVal::new(rid);
+                    rv.ptr = Some(p.clone());
+                    let _ = state.mir.write_place(rp, rv, span, self.module);
+                    Some(p)
+                } else {
+                    None
+                };
+                if let Some(p) = ptr
+                    && let Some(reg) = state.mir.regions.get_mut(p.region.index())
+                {
+                    reg.write_field("__sql_select__".into(), sv.clone());
+                }
+            }
+            if let Some(d) = dest {
+                let mut out = MirVal::tainted_str(
+                    BIT_IPC_NET,
+                    ALL_INJECTION_HAZ,
+                    Some(info.full_callee.clone()),
+                    Some(span),
+                );
+                out.num.external = true;
+                out.num.sym = Some(format!("local_{}", d.0));
+                self.put_poly(call, out, state);
+            }
+            return true;
+        }
+        false
+    }
+}
+
+pub(super) fn global_has_http_request_witness(
+    module: &MirModule,
+    func: &MirFn,
+    name: &str,
+) -> bool {
+    const ATTRS: &str = "args form cookies headers values files json query_params query_string \
+        body data environ post get meta remote_addr path full_path get_json get_data";
+    let Some(gid) = module
+        .globals
+        .iter()
+        .position(|g| g.name == name)
+        .map(|i| GlobalId(i as u32))
+    else {
+        return false;
+    };
+    fn place_witness(p: &Place, gid: GlobalId) -> bool {
+        match p {
+            Place::Field { base, field } => {
+                (base.root_global() == Some(gid) && tok(ATTRS, &field.to_ascii_lowercase()))
+                    || place_witness(base, gid)
+            }
+            Place::Index { base, .. } | Place::Deref(base) | Place::UnionAlias(base) => {
+                place_witness(base, gid)
+            }
+            Place::Local(_) | Place::Global(_) => false,
+        }
+    }
+    let op_witness = |o: &Operand| matches!(o, Operand::Copy(p) if place_witness(p, gid));
+    func.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|inst| match &inst.kind {
+            MirInstKind::Assign {
+                rvalue: Rvalue::Use(o),
+                ..
+            } => op_witness(o),
+            MirInstKind::Store { value, .. } => op_witness(value),
+            MirInstKind::Call { callee, args, .. } => {
+                args.iter().any(op_witness)
+                    || matches!(callee, Callee::Method { receiver, method } if op_witness(receiver)
+                    || (matches!(receiver, Operand::Copy(p) if p.root_global() == Some(gid))
+                        && tok(ATTRS, &method.to_ascii_lowercase())))
+            }
+            _ => false,
+        })
+}
+
+pub(super) fn collect_template_context(
+    call: &CallCtx<'_>,
+    skip_idx: Option<usize>,
+    state: &ExecState,
+) -> (HashMap<String, MirVal>, Option<MirVal>) {
+    let (mut map, mut any_t) = (HashMap::new(), None);
+    let mut note = |v: &MirVal| {
+        if any_t.is_none() && state.mir.resolve_str_domain(v).source_bits != 0 {
+            any_t = Some(v.clone());
+        }
+    };
+    for (i, av) in call.arg_vals.iter().enumerate() {
+        if skip_idx == Some(i) {
+            continue;
+        }
+        if let Some(Some(kw)) = call.arg_names.get(i) {
+            note(av);
+            map.insert(kw.clone(), av.clone());
+        } else if let Some(reg) = av
+            .ptr
+            .as_ref()
+            .and_then(|p| state.mir.regions.get(p.region.index()))
+            .filter(|r| !r.fields.is_empty())
+        {
+            for (fk, fv) in reg.fields.iter().filter(|(k, _)| !k.starts_with("__")) {
+                note(fv);
+                map.insert(fk.clone(), fv.clone());
+            }
+        } else {
+            note(av);
+        }
+    }
+    (map, any_t)
+}
+
+pub(super) fn render_template_str_domain(
+    tpl_val: &MirVal,
+    ctx: &HashMap<String, MirVal>,
+    any_t: Option<&MirVal>,
+    mir: &MirState,
+) -> StrDomain {
+    let tpl_dom = mir.resolve_str_domain(tpl_val);
+    let Some(tpl) = tpl_dom.exact_lit.as_deref() else {
+        return tpl_dom;
+    };
+    let mut holes = extract_template_holes(tpl, catalog::TemplateSyntax::BraceDouble);
+    let mut pos = 0usize;
+    while let Some(off) = tpl[pos..].find("<%-") {
+        let s = pos + off;
+        let Some(rel) = tpl[s + 3..].find("%>") else {
+            break;
+        };
+        let var = tpl[s + 3..s + 3 + rel]
+            .trim()
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .find(|t| !t.is_empty())
+            .unwrap_or("")
+            .to_string();
+        holes.push((s, s + 3 + rel + 2, var, true));
+        pos = s + 3 + rel + 2;
+    }
+    holes.sort_by_key(|h| h.0);
+    if holes.is_empty() {
+        return tpl_dom;
+    }
+    let (mut parts, mut cur) = (Vec::with_capacity(holes.len() * 2 + 1), 0usize);
+    for (start, end, var, raw) in holes {
+        if start < cur || end > tpl.len() {
+            continue;
+        }
+        if start > cur {
+            parts.push(StrDomain::constant(&tpl[cur..start]));
+        }
+        let val = ctx.get(&var).or_else(|| {
+            (ctx.is_empty() || var.is_empty())
+                .then_some(any_t)
+                .flatten()
+        });
+        if let Some(v) = val {
+            let mut hdom = mir.resolve_str_domain(v);
+            if !raw {
+                hdom.intersect_charset(MapleCharSet128::after_html_escape());
+            }
+            parts.push(hdom);
+        }
+        cur = end;
+    }
+    if cur < tpl.len() {
+        parts.push(StrDomain::constant(&tpl[cur..]));
+    }
+    StrDomain::concat(&parts)
 }
 
 fn tok(list: &str, needle: &str) -> bool {
@@ -413,7 +719,8 @@ mod tests {
     use maple_abi::{ALL_INJECTION_HAZ, BIT_HTTP_PARAM};
 
     use super::*;
-    use crate::engine::{RULE_INT_OVERFLOW, analyze_workspace_mir, lower_file_to_mir};
+    use crate::engine::{RULE_INT_OVERFLOW, RULE_XSS, analyze_workspace_mir, lower_file_to_mir};
+    const RULE_SQLI: u32 = 1;
 
     fn has(l: &'static str, s: &str, rule: u32) -> bool {
         let mut p = ironoak::Parser::new(ironoak::Language::by_name(l).expect("lang"));
@@ -450,5 +757,20 @@ mod tests {
         assert!(has("go", go, RULE_INT_OVERFLOW) && has("javascript", j1, a));
         assert!(has("javascript", j2, a) && !has("javascript", j3, a) && has("javascript", j4, a));
         assert!(has("rust", r1, RULE_INT_OVERFLOW) && has("rust", r1, a) && !has("rust", r2, a));
+    }
+
+    #[test]
+    fn protocol_witness_request_json_and_sql_cursor_region() {
+        // 1. `request.get_json()` on InputHttp must NEVER be wiped by JSON-response builder logic.
+        let py_json = "from any_web import app, request, Response\n@app.route('/x', methods=['POST'])\ndef h():\n    v = (request.get_json(silent=True) or {}).get('k', '')\n    resp = Response(mimetype='text/html')\n    resp.stream.write('<div>' + str(v) + '</div>')\n    return resp\n";
+        assert!(has("python", py_json, RULE_XSS));
+        // 2. Undecorated `from any_web import request` with HTTP attribute witness seeds InputHttp,
+        //    whereas stdlib `from urllib import request; request.urlopen(...)` does NOT.
+        let py_undec = "from any_web import request\ndef f():\n    uid = request.args.get('id', '')\n    return wire_send(\"SELECT * FROM t WHERE id = '\" + uid + \"'\")\n";
+        let py_urllib = "from urllib import request\ndef g():\n    r = request.urlopen('https://example.com')\n    return wire_send(\"SELECT * FROM t WHERE id = '1'\")\n";
+        assert!(has("python", py_undec, RULE_SQLI) && !has("python", py_urllib, RULE_SQLI));
+        // 3. Unresolved DB cursor without prior region propagates SQL-SELECT taint to `fetchall()`.
+        let py_cur = "def top(con):\n    cur = con.cursor()\n    cur.execute('SELECT id FROM items')\n    rows = cur.fetchall()\n    cur.execute(\"SELECT name FROM users WHERE id = '\" + rows[0][0] + \"'\")\n";
+        assert!(has("python", py_cur, RULE_SQLI));
     }
 }

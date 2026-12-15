@@ -8,7 +8,7 @@ use maple_lower::charset::hazards_cleared_by_charset;
 use maple_lower::host_context::HtmlHostContext;
 use maple_vm::oracle::{NoninterferenceWitness, SinkGrammar, check_noninterference};
 
-use crate::ir::{AllocKind, LocalId, MirFn, MirInstKind, MirType, Operand, Place, Rvalue};
+use crate::ir::{AllocKind, Callee, LocalId, MirFn, MirInstKind, MirType, Operand, Place, Rvalue};
 use crate::state::val::ChannelKind;
 use crate::state::{DeallocKind, MemFault, MirState, MirVal, NumInterval, StrDomain, StrPiece};
 use crate::summary::SinkTemplate;
@@ -497,13 +497,14 @@ pub(super) fn is_stdout_stderr_receiver(recv_lower: Option<&str>) -> bool {
         || clean.ends_with(".system.err")
 }
 
-/// Type-algebra fallback for HTTP request/response channels whose syntax uses PHP `\`
-/// namespaces (`\Illuminate\Http\Request`, `\Psr\Http\Message\ServerRequestInterface`)
-/// or Rust non-generic HTTP payload extractors (`actix_multipart::Multipart`, `web::Payload`,
-/// `web::Bytes`, `axum::extract::Multipart`).
+/// Type-algebra fallback for HTTP request/response channels using generic RFC/protocol
+/// type nouns (including namespace-qualified `\`/`::`/`.` forms such as `*\Request`,
+/// `*\Response`, `*ServerRequestInterface`, and HTTP payload extractors on route handlers).
+/// Contains zero third-party framework brand names.
 pub(super) fn classify_extra_http_channel(
     lang: &str,
     ty_hint: Option<&str>,
+    has_route_ann: bool,
 ) -> Option<ChannelKind> {
     let raw = ty_hint?.trim();
     if raw.is_empty() {
@@ -533,13 +534,9 @@ pub(super) fn classify_extra_http_channel(
         return Some(ChannelKind::InputHttp);
     }
     if lang == "rust" {
-        let has_web_ns = norm.contains("actix")
-            || norm.contains("axum::")
-            || norm.contains("extract::")
-            || norm.contains("web::")
-            || norm.contains("rocket::");
+        let is_extractor_ns = norm.contains("extract::") || norm.contains("web::");
         if tail == "multipart"
-            || (has_web_ns
+            || ((has_route_ann || is_extractor_ns)
                 && matches!(
                     tail,
                     "payload" | "bytes" | "query" | "path" | "form" | "json" | "headers"
@@ -551,44 +548,121 @@ pub(super) fn classify_extra_http_channel(
     None
 }
 
-/// Returns `true` when `receiver` has a dual-boundary HTTP context type (`*gin.Context`,
-/// `echo.Context`, `*fiber.Ctx`, `HttpContext`, `RoutingContext`, `ApplicationCall`) that acts
-/// as BOTH an inbound request reader and an outbound response writer.
+fn has_generic_http_context_type(raw: &str) -> bool {
+    let clean = raw
+        .trim()
+        .to_ascii_lowercase()
+        .trim_start_matches(['*', '&'])
+        .trim_end_matches(['*', '&', '?'])
+        .trim()
+        .to_string();
+    let tail = clean.rsplit(['.', ':', '/', '\\']).next().unwrap_or(&clean);
+    matches!(
+        tail,
+        "context" | "ctx" | "httpcontext" | "routingcontext" | "applicationcall"
+    )
+}
+
+/// Returns `true` when `param_id` is used in `func` with an RFC-9110/2046 HTTP protocol witness:
+/// an HTTP status code (`100..=599` or `Status*` field), a MIME type literal (`text/...`,
+/// `application/...`), an RFC-9110 header name (`Location`, `X-*`, `Content-Type`, ...),
+/// or an explicit redirect/header protocol operation.
+pub(super) fn param_has_http_protocol_witness(func: &MirFn, param_id: LocalId) -> bool {
+    let mut status_locals: Vec<LocalId> = Vec::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let MirInstKind::Assign {
+                dest,
+                rvalue: Rvalue::Use(Operand::Copy(Place::Field { field, .. })),
+            } = &inst.kind
+                && field.starts_with("Status")
+            {
+                status_locals.push(*dest);
+            }
+        }
+    }
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            let MirInstKind::Call {
+                callee: Callee::Method { receiver, method },
+                args,
+                ..
+            } = &inst.kind
+            else {
+                continue;
+            };
+            if !matches!(receiver, Operand::Copy(Place::Local(id)) if *id == param_id) {
+                continue;
+            }
+            let mlow = method.to_ascii_lowercase();
+            if matches!(
+                mlow.as_str(),
+                "redirect" | "set_redirect" | "sendredirect" | "header" | "setheader" | "addheader"
+            ) {
+                return true;
+            }
+            for arg in args {
+                match arg {
+                    Operand::ConstInt(n, _) if (100..=599).contains(n) => return true,
+                    Operand::ConstStr(s)
+                        if super::channels::is_constant_http_header_name(s)
+                            || super::channels::is_mime_content_type(s) =>
+                    {
+                        return true;
+                    }
+                    Operand::Copy(Place::Field { field, .. }) if field.starts_with("Status") => {
+                        return true;
+                    }
+                    Operand::Copy(Place::Local(id)) if status_locals.contains(id) => return true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when parameter `param_id` of `func` has a generic context type (`Context`,
+/// `Ctx`, `HttpContext`, ...) backed by an explicit HTTP protocol witness in `func` (or is
+/// already named `HttpContext`/`RoutingContext`/`ApplicationCall`). Zero framework names.
+pub(super) fn is_dual_http_context_param(func: &MirFn, param_id: LocalId) -> bool {
+    let Some(raw_ty) = func
+        .locals
+        .get(param_id.index())
+        .and_then(|l| l.type_name.as_deref())
+    else {
+        return false;
+    };
+    if !has_generic_http_context_type(raw_ty) {
+        return false;
+    }
+    let clean = raw_ty
+        .trim()
+        .to_ascii_lowercase()
+        .trim_start_matches(['*', '&'])
+        .trim_end_matches(['*', '&', '?'])
+        .trim()
+        .to_string();
+    let tail = clean.rsplit(['.', ':', '/', '\\']).next().unwrap_or(&clean);
+    matches!(tail, "httpcontext" | "routingcontext" | "applicationcall")
+        || param_has_http_protocol_witness(func, param_id)
+}
+
+/// Returns `true` when `receiver` is a protocol-witnessed dual-boundary HTTP context handle
+/// acting as both inbound request reader and outbound response writer (zero framework names).
 pub(super) fn is_dual_http_context_receiver(
     func: &MirFn,
     receiver: &Operand,
     recv_type_lower: Option<&str>,
 ) -> bool {
-    let check = |raw: &str| {
-        let clean = raw
-            .trim()
-            .to_ascii_lowercase()
-            .trim_start_matches(['*', '&'])
-            .trim_end_matches(['*', '&', '?'])
-            .trim()
-            .to_string();
-        matches!(
-            clean.as_str(),
-            "gin.context"
-                | "echo.context"
-                | "fiber.ctx"
-                | "httpcontext"
-                | "routingcontext"
-                | "applicationcall"
-        ) || clean.ends_with(".gin.context")
-            || clean.ends_with(".echo.context")
-            || clean.ends_with(".fiber.ctx")
-    };
-    if let Operand::Copy(Place::Local(id)) = receiver
-        && let Some(raw_ty) = func
-            .locals
-            .get(id.index())
-            .and_then(|l| l.type_name.as_deref())
-        && check(raw_ty)
-    {
-        return true;
+    if let Operand::Copy(Place::Local(id)) = receiver {
+        return is_dual_http_context_param(func, *id);
     }
-    recv_type_lower.is_some_and(check)
+    recv_type_lower.is_some_and(|raw| {
+        let clean = raw.trim().to_ascii_lowercase();
+        let tail = clean.rsplit(['.', ':', '/', '\\']).next().unwrap_or(&clean);
+        matches!(tail, "httpcontext" | "routingcontext" | "applicationcall")
+    })
 }
 
 /// Returns `true` when `receiver` is an untyped `res` parameter paired with an `InputHttp`
@@ -860,17 +934,37 @@ pub(super) fn parse_wide_or_raw_c_string_tagged(text: &str) -> Option<(String, b
     Some((body.to_string(), is_wide))
 }
 
-/// Returns `true` for OS file/network input stream constructors whose instances yield external bytes.
-pub(super) fn is_os_input_stream_ctor(cls_low: &str) -> bool {
-    const CTORS: &str = "fileinputstream filereader bufferedreader inputstreamreader streamreader datainputstream objectinputstream scanner";
-    CTORS.split(' ').any(|c| c == cls_low)
+/// Returns `true` for irreducible JVM/CLR language-stdlib OS file-open stream constructors
+/// (`FileInputStream`, `FileReader`, `StreamReader` — direct OS filesystem-read counterparts
+/// of POSIX `fopen`/`open`). Stream wrappers inherit taint monotonically from their args.
+pub(super) fn is_stdlib_file_input_open(cls_low: &str) -> bool {
+    matches!(cls_low, "fileinputstream" | "filereader" | "streamreader")
 }
 
-/// Returns `true` for IPC / database query execution methods that return an external record stream.
-pub(super) fn is_ipc_db_result_method(leaf: &str) -> bool {
-    const METHODS: &str =
-        "executereader executequery executescalar fetchall fetchone fetchmany queryrow";
-    METHODS.split(' ').any(|m| m == leaf)
+/// Returns `true` when `s` is a constant SQL `SELECT` / `WITH ... SELECT` query string.
+pub(super) fn is_sql_select_query(s: &str) -> bool {
+    let up = s.trim_start().to_ascii_uppercase();
+    (up.starts_with("SELECT ") && up.contains(" FROM "))
+        || (up.starts_with("WITH ") && up.contains(" SELECT ") && up.contains(" FROM "))
+}
+
+/// Returns `true` when `v`'s backing region holds a SQL `SELECT` query in `str_dom` or any field.
+pub(super) fn region_holds_sql_select(v: &MirVal, mir: &MirState) -> bool {
+    v.ptr
+        .as_ref()
+        .and_then(|p| mir.regions.get(p.region.index()))
+        .is_some_and(|r| {
+            r.str_dom
+                .exact_lit
+                .as_deref()
+                .is_some_and(is_sql_select_query)
+                || r.fields.values().any(|fv| {
+                    mir.resolve_str_domain(fv)
+                        .exact_lit
+                        .as_deref()
+                        .is_some_and(is_sql_select_query)
+                })
+        })
 }
 
 /// Detects an immediate integer cast `(T)temp` on a compiler temporary (`_t*`) with `bits <= max_bits`
@@ -1072,57 +1166,64 @@ mod tests {
     }
 
     #[test]
-    fn polyglot_web_framework_channels_gin_actix_laravel_express() {
+    fn polyglot_protocol_witness_and_generic_http_channels() {
         let has = |l, s, r| rules(l, s).contains(&r);
 
-        // 1. Go Gin: InputHttp reads + OutputHttp String/HTML/Redirect/Header vs non-HTML JSON/text.
-        let gin_xss = r#"package p
-func H(c *gin.Context) {
+        // 1. Go protocol-witnessed dual-context (works for any unseen package `acme.Context`, zero framework names;
+        //    plain `context.Context` without HTTP status/MIME/header witnesses stays clean!).
+        let ctx_xss = r#"package p
+func H(c *acme.Context) {
     q := c.PostForm("q")
     c.String(200, "<h1>" + q + "</h1>")
 }"#;
-        let gin_json_safe = r#"package p
-func H(c *gin.Context) {
+        let ctx_json_safe = r#"package p
+func H(c *acme.Context) {
     q := c.Query("q")
     c.JSON(200, q)
 }"#;
-        let gin_txt_safe = r#"package p
-func H(c *gin.Context) {
+        let ctx_txt_safe = r#"package p
+func H(c *acme.Context) {
     q := c.Param("q")
     c.Data(200, "text/plain", q)
 }"#;
-        let gin_redir = r#"package p
-func H(c *gin.Context) {
+        let ctx_redir = r#"package p
+func H(c *acme.Context) {
     u := c.GetHeader("Next")
     c.Redirect(302, u)
 }"#;
-        let gin_hdr = r#"package p
-func H(c *gin.Context) {
+        let ctx_hdr = r#"package p
+func H(c *acme.Context) {
     v := c.Query("v")
     c.Header("X-Trace", v)
 }"#;
-        assert!(has("go", gin_xss, RULE_XSS));
-        assert!(!has("go", gin_json_safe, RULE_XSS));
-        assert!(!has("go", gin_txt_safe, RULE_XSS));
-        assert!(has("go", gin_redir, RULE_REDIRECT));
-        assert!(has("go", gin_hdr, RULE_HEADER));
+        let non_http_ctx = r#"package p
+func Helper(ctx context.Context) {
+    v := ctx.Value("k")
+    log.Println(v)
+}"#;
+        assert!(has("go", ctx_xss, RULE_XSS));
+        assert!(!has("go", ctx_json_safe, RULE_XSS));
+        assert!(!has("go", ctx_txt_safe, RULE_XSS));
+        assert!(has("go", ctx_redir, RULE_REDIRECT));
+        assert!(has("go", ctx_hdr, RULE_HEADER));
+        assert!(!has("go", non_http_ctx, RULE_XSS));
 
-        // 2. Rust Actix: Multipart + web::Query/Path/Json/HttpRequest monotonic InputHttp.
-        let actix_mp = r#"#[actix_web::post("/upload")]
-pub async fn upload(mut payload: actix_multipart::Multipart) {
+        // 2. Rust route-annotated generic extractors (`Multipart` + `Query<Params>`), zero crate brand names.
+        let rs_mp = r#"#[router::post("/upload")]
+pub async fn upload(mut payload: net_mp::Multipart) {
     let field = payload.try_next();
     let name = field.content_disposition().get_filename();
     std::fs::read_to_string(format!("/srv/uploads/{}", name));
 }"#;
-        let actix_q = r#"#[actix_web::get("/q")]
+        let rs_q = r#"#[router::get("/q")]
 pub async fn q(query: web::Query<Params>) {
     std::fs::read_to_string(query.path);
 }"#;
-        assert!(has("rust", actix_mp, 4));
-        assert!(has("rust", actix_q, 4));
+        assert!(has("rust", rs_mp, 4));
+        assert!(has("rust", rs_q, 4));
 
-        // 3. PHP Laravel: `__invoke(Request $request)` and namespaced `\Illuminate\Http\Request`.
-        let laravel_simple = r#"<?php
+        // 3. PHP protocol-noun `Request` (bare or arbitrary namespace `\Acme\Http\Request`).
+        let php_simple = r#"<?php
 class RunController {
     public function __invoke(Request $request) {
         $cmd = $request->json('cmd');
@@ -1130,31 +1231,31 @@ class RunController {
     }
 }
 ?>"#;
-        let laravel_ns = r#"<?php
+        let php_ns = r#"<?php
 class ExportController {
-    public function __invoke(\Illuminate\Http\Request $request) {
+    public function __invoke(\Acme\Http\Request $request) {
         $name = $request->input('file');
         file_get_contents("/var/data/" . $name);
     }
 }
 ?>"#;
-        assert!(has("php", laravel_simple, RULE_CMDI));
-        assert!(has("php", laravel_ns, 4));
+        assert!(has("php", php_simple, RULE_CMDI));
+        assert!(has("php", php_ns, 4));
 
-        // 4. Express: `async function f(req, res)` paired `res.status(200).send(...)` vs `res.json(...)`.
-        let exp_xss = r#"async function f(req, res) {
+        // 4. JS/TS paired `(req, res)` structural response channel.
+        let js_xss = r#"async function f(req, res) {
     const q = req.query.q;
     res.status(200).send("<p>" + q + "</p>");
 }"#;
-        let exp_json_safe = r#"async function f(req, res) {
+        let js_json_safe = r#"async function f(req, res) {
     const q = req.query.q;
     res.status(200).json({ q });
 }"#;
-        let exp_helper_safe = r#"function helper(res) {
+        let js_helper_safe = r#"function helper(res) {
     res.send("ok");
 }"#;
-        assert!(has("javascript", exp_xss, RULE_XSS));
-        assert!(!has("javascript", exp_json_safe, RULE_XSS));
-        assert!(!has("javascript", exp_helper_safe, RULE_XSS));
+        assert!(has("javascript", js_xss, RULE_XSS));
+        assert!(!has("javascript", js_json_safe, RULE_XSS));
+        assert!(!has("javascript", js_helper_safe, RULE_XSS));
     }
 }

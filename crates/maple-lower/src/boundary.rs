@@ -25,13 +25,12 @@ pub const ENTRYPOINT_DECORATORS: &str = "route get post put delete patch head op
     path controller restcontroller apicontroller handler websocket graphql query_field mutation_field";
 
 pub const REQUEST_PARAM_TYPES: &str = "httpservletrequest servletrequest httprequest httprequestbase \
-    wsgirequest httplib::request httplib::request& \
+    wsgirequest \
     httpcontext http.request *http.request serverrequest webrequest incomingmessage request \
-    iformcollection iformfile multipartfile routingcontext applicationcall routingcall \
-    gin.context echo.context fiber.ctx";
+    iformcollection iformfile multipartfile routingcontext applicationcall routingcall";
 
 pub const RESPONSE_PARAM_TYPES: &str = "httpservletresponse servletresponse httpresponse \
-    httpresponsebase httplib::response httplib::response& response http.responsewriter \
+    httpresponsebase response http.responsewriter \
     responsewriter printwriter servletoutputstream serverresponse webresponse \
     httpserverresponse outgoingmessage";
 
@@ -46,7 +45,7 @@ const INFRA_PARAM_NAMES: &str = "self this cls res resp response w out writer ct
 
 const INFRA_PARAM_TYPES: &str = "connection sqlconnection idbconnection dbconnection datasource \
     entitymanager jdbctemplate statement preparedstatement callablestatement \
-    httpresponse httpservletresponse servletresponse httplib::response httplib::response& \
+    httpresponse httpservletresponse servletresponse \
     responsewriter writer printwriter \
     outputstream logger ilogger context httpcontext cancellationtoken bus client httpclient \
     sql.db sql.tx db tx pool";
@@ -494,7 +493,7 @@ pub fn lookup_os_exec_sink(
         return Some(os_sink(6, HAZ_DESER, Some(0), false, false));
     }
 
-    // 5. Outbound OS/language network I/O (CWE-918)
+    // 5. Outbound OS/language-stdlib network I/O (CWE-918; zero third-party client lists)
     if leaf == "openconnection" {
         return Some(os_sink(5, HAZ_SSRF, Some(0), false, true));
     }
@@ -504,10 +503,7 @@ pub fn lookup_os_exec_sink(
     if callee_suffix_matches("http.newrequestwithcontext", &full) {
         return Some(os_sink(5, HAZ_SSRF, Some(2), false, false));
     }
-    if callee_suffix_matches(
-        "requests.request httpx.request aiohttp.request clientsession.request http.newrequest",
-        &full,
-    ) {
+    if callee_suffix_matches("http.newrequest", &full) {
         return Some(os_sink(5, HAZ_SSRF, Some(1), false, false));
     }
     if token_list_contains(
@@ -516,17 +512,11 @@ pub fn lookup_os_exec_sink(
          downloadstring downloadstringasync downloaddata downloaddataasync \
          downloadfile downloadfileasync",
         &leaf,
-    ) || (matches!(lang, "javascript" | "typescript") && leaf == "axios")
-        || callee_suffix_matches(
-            "http.get https.get http.post https.post http.head https.head http.request https.request \
-             requests.get requests.post requests.put requests.delete requests.head requests.patch \
-             httpx.get httpx.post httpx.put httpx.delete httpx.head httpx.patch \
-             axios.get axios.post axios.put axios.delete axios.head axios.patch axios.request \
-             clientsession.get clientsession.post clientsession.put clientsession.delete \
-             clientsession.head clientsession.patch webclient.openread net.dial",
-            &full,
-        )
-    {
+    ) || callee_suffix_matches(
+        "http.get https.get http.post https.post http.head https.head http.request https.request \
+         webclient.openread net.dial",
+        &full,
+    ) {
         return Some(os_sink(5, HAZ_SSRF, Some(0), false, false));
     }
 
@@ -811,24 +801,28 @@ mod tests {
             "handle",
             &[],
             &[
-                ("req".into(), Some("const httplib::Request&".into()), vec![]),
-                ("res".into(), Some("httplib::Response&".into()), vec![]),
+                (
+                    "req".into(),
+                    Some("const http_mod::Request&".into()),
+                    vec![]
+                ),
+                ("res".into(), Some("http_mod::Response&".into()), vec![]),
             ]
         ));
         assert!(is_request_channel_param(
             "cpp",
             "req",
-            Some("const httplib::Request&"),
+            Some("const http_mod::Request&"),
             &[]
         ));
         assert!(is_request_channel_param(
             "cpp",
             "req",
-            Some("const httplib::Request"),
+            Some("const http_mod::Request"),
             &[]
         ));
-        assert!(is_response_param("cpp", "out", Some("httplib::Response&")));
-        assert!(is_infra_param("out", Some("httplib::Response&")));
+        assert!(is_response_param("cpp", "out", Some("http_mod::Response&")));
+        assert!(is_infra_param("out", Some("http_mod::Response&")));
         assert!(!is_request_param("cpp", Some("const std::string&"), &[]));
 
         let py_open = lookup_os_exec_sink("python", "codecs.open", "open", false).unwrap();
@@ -928,15 +922,9 @@ mod tests {
         assert_eq!(jdbc.hazard_mask, HAZ_SQLI);
         assert_eq!(jdbc.primary_arg, Some(0));
 
-        // Outbound HTTP client boundaries
+        // Outbound OS/language-stdlib HTTP boundaries (third-party clients are NOT hardcoded)
         for (lang, full, leaf, arg) in [
-            ("python", "requests.get", "get", Some(0)),
-            ("python", "requests.put", "put", Some(0)),
-            ("python", "requests.request", "request", Some(1)),
-            ("python", "httpx.get", "get", Some(0)),
-            ("python", "httpx.request", "request", Some(1)),
             ("python", "urllib.request.urlopen", "urlopen", Some(0)),
-            ("python", "aiohttp.request", "request", Some(1)),
             ("go", "http.Get", "Get", Some(0)),
             ("go", "http.NewRequest", "NewRequest", Some(1)),
             (
@@ -946,7 +934,6 @@ mod tests {
                 Some(2),
             ),
             ("javascript", "fetch", "fetch", Some(0)),
-            ("javascript", "axios.post", "post", Some(0)),
             ("csharp", "client.GetAsync", "GetAsync", Some(0)),
             ("csharp", "wc.DownloadString", "DownloadString", Some(0)),
         ] {
@@ -956,5 +943,6 @@ mod tests {
             assert_eq!(s.hazard_mask, HAZ_SSRF);
             assert_eq!(s.primary_arg, arg);
         }
+        assert!(lookup_os_exec_sink("python", "thirdparty.get", "get", false).is_none());
     }
 }

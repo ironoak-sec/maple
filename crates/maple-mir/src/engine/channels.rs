@@ -10,11 +10,8 @@
 //!   fluent `res.status(200).send(s)`). Tainted writes verify redirect, header, or HTML5
 //!   noninterference directly through Maple's formal differential oracles.
 
-use std::collections::HashMap;
-
 use maple_abi::{
-    ALL_INJECTION_HAZ, BIT_HTTP_PARAM, HAZ_HEADER, HAZ_REDIRECT, HAZ_XSS, MapleCharSet128,
-    TS_COOKIE_NO_SECURE,
+    ALL_INJECTION_HAZ, BIT_HTTP_PARAM, HAZ_HEADER, HAZ_REDIRECT, HAZ_XSS, TS_COOKIE_NO_SECURE,
 };
 use maple_lower::charset::{
     charset_for_php_filter_var, hazards_cleared_by_charset, lookup_stdlib_encoder,
@@ -30,9 +27,12 @@ use crate::summary::{fn_explicit_params, is_session_boundary_name};
 use super::exec::ExecState;
 use super::helpers::{
     classify_extra_http_channel, collect_region_leaf_vals, effective_hole_charset,
-    extract_location_header_value, extract_template_affixes, extract_template_holes,
-    format_str_domain, i64_type, is_dual_http_context_receiver, is_json_response_method,
-    is_paired_response_receiver, is_stdout_stderr_receiver, mir_type_hint_str,
+    extract_location_header_value, extract_template_affixes, format_str_domain, i64_type,
+    is_dual_http_context_receiver, is_json_response_method, is_paired_response_receiver,
+    is_stdout_stderr_receiver, mir_type_hint_str,
+};
+use super::polyglot_ops::{
+    collect_template_context, global_has_http_request_witness, render_template_str_domain,
 };
 use super::{
     CallCtx, FnAnalyzer, RULE_FORMAT_STRING, RULE_HEADER, RULE_REDIRECT, RULE_XSS,
@@ -45,48 +45,46 @@ pub(super) fn seed_param_channel(
     name: &str,
     ty_hint: Option<&str>,
     annotations: &[String],
+    has_route_ann: bool,
     val: &mut MirVal,
 ) {
     if boundary::is_response_param(lang, name, ty_hint) {
         val.channel = ChannelKind::OutputHttp;
     } else if boundary::is_request_channel_param(lang, name, ty_hint, annotations) {
         val.channel = ChannelKind::InputHttp;
-    } else if let Some(ch) = classify_extra_http_channel(lang, ty_hint) {
+    } else if let Some(ch) = classify_extra_http_channel(lang, ty_hint, has_route_ann) {
         val.channel = ch;
     }
 }
 
-/// Seeds Python context-local HTTP `request` proxy globals (e.g. `from flask import request`,
-/// `from bottle import request`, or `@route`/`@get`/`@post` handlers referencing global `request`).
+/// Seeds Python context-local HTTP `request` proxy globals from pure structural cues:
+/// `from <any_module> import request` in a route-decorated module/handler (zero framework names).
 pub(super) fn seed_module_request_globals(module: &MirModule, func: &MirFn, mir: &mut MirState) {
     if module.language != "python" {
         return;
     }
+    let fn_route = !func.annotations.is_empty()
+        && catalog::is_entrypoint_fn("python", &func.name, &func.annotations, &[]);
+    let mod_route = fn_route
+        || module.functions.iter().any(|f| {
+            !f.annotations.is_empty()
+                && catalog::is_entrypoint_fn("python", &f.name, &f.annotations, &[])
+        });
     let mut names: Vec<String> = Vec::new();
     for imp in &module.imports {
-        let root = imp
-            .module
-            .split('.')
-            .next()
-            .unwrap_or(&imp.module)
-            .to_ascii_lowercase();
-        if matches!(
-            root.as_str(),
-            "flask" | "bottle" | "quart" | "sanic" | "aiohttp" | "pyramid" | "tornado"
-        ) {
-            for (orig, alias) in &imp.names {
-                if orig == "request" {
-                    let b = alias.as_deref().unwrap_or(orig).to_string();
-                    if !names.contains(&b) {
-                        names.push(b);
-                    }
+        for (orig, alias) in &imp.names {
+            if orig == "request" {
+                let b = alias.as_deref().unwrap_or(orig).to_string();
+                if (mod_route || global_has_http_request_witness(module, func, &b))
+                    && !names.contains(&b)
+                {
+                    names.push(b);
                 }
             }
         }
     }
     if !names.iter().any(|n| n == "request")
-        && !func.annotations.is_empty()
-        && catalog::is_entrypoint_fn("python", &func.name, &func.annotations, &[])
+        && fn_route
         && module.globals.iter().any(|g| g.name == "request")
     {
         names.push("request".into());
@@ -428,9 +426,9 @@ fn try_format_output_args(
     None
 }
 
-fn is_non_html_content_type(ct: &str) -> bool {
+pub(super) fn is_mime_content_type(ct: &str) -> bool {
     let low = ct.trim().to_ascii_lowercase();
-    let is_mime = [
+    [
         "text/",
         "application/",
         "image/",
@@ -439,101 +437,19 @@ fn is_non_html_content_type(ct: &str) -> bool {
         "font/",
     ]
     .iter()
-    .any(|p| low.starts_with(p));
-    is_mime && !low.contains("html") && !low.contains("xml") && !low.contains("svg")
+    .any(|p| low.starts_with(p))
 }
 
-fn collect_template_context(
-    call: &CallCtx<'_>,
-    skip_idx: Option<usize>,
-    state: &ExecState,
-) -> (HashMap<String, MirVal>, Option<MirVal>) {
-    let (mut map, mut any_t) = (HashMap::new(), None);
-    let mut note = |v: &MirVal| {
-        if any_t.is_none() && state.mir.resolve_str_domain(v).source_bits != 0 {
-            any_t = Some(v.clone());
-        }
-    };
-    for (i, av) in call.arg_vals.iter().enumerate() {
-        if skip_idx == Some(i) {
-            continue;
-        }
-        if let Some(Some(kw)) = call.arg_names.get(i) {
-            note(av);
-            map.insert(kw.clone(), av.clone());
-        } else if let Some(reg) = av
-            .ptr
-            .as_ref()
-            .and_then(|p| state.mir.regions.get(p.region.index()))
-            .filter(|r| !r.fields.is_empty())
-        {
-            for (fk, fv) in reg.fields.iter().filter(|(k, _)| !k.starts_with("__")) {
-                note(fv);
-                map.insert(fk.clone(), fv.clone());
-            }
-        } else {
-            note(av);
-        }
-    }
-    (map, any_t)
+fn is_non_html_content_type(ct: &str) -> bool {
+    let low = ct.trim().to_ascii_lowercase();
+    is_mime_content_type(&low)
+        && !low.contains("html")
+        && !low.contains("xml")
+        && !low.contains("svg")
 }
 
-fn render_template_str_domain(
-    tpl_val: &MirVal,
-    ctx: &HashMap<String, MirVal>,
-    any_t: Option<&MirVal>,
-    mir: &MirState,
-) -> StrDomain {
-    let tpl_dom = mir.resolve_str_domain(tpl_val);
-    let Some(tpl) = tpl_dom.exact_lit.as_deref() else {
-        return tpl_dom;
-    };
-    let mut holes = extract_template_holes(tpl, catalog::TemplateSyntax::BraceDouble);
-    let mut pos = 0usize;
-    while let Some(off) = tpl[pos..].find("<%-") {
-        let s = pos + off;
-        let Some(rel) = tpl[s + 3..].find("%>") else {
-            break;
-        };
-        let var = tpl[s + 3..s + 3 + rel]
-            .trim()
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .find(|t| !t.is_empty())
-            .unwrap_or("")
-            .to_string();
-        holes.push((s, s + 3 + rel + 2, var, true));
-        pos = s + 3 + rel + 2;
-    }
-    holes.sort_by_key(|h| h.0);
-    if holes.is_empty() {
-        return tpl_dom;
-    }
-    let (mut parts, mut cur) = (Vec::with_capacity(holes.len() * 2 + 1), 0usize);
-    for (start, end, var, raw) in holes {
-        if start < cur || end > tpl.len() {
-            continue;
-        }
-        if start > cur {
-            parts.push(StrDomain::constant(&tpl[cur..start]));
-        }
-        let val = ctx.get(&var).or_else(|| {
-            (ctx.is_empty() || var.is_empty())
-                .then_some(any_t)
-                .flatten()
-        });
-        if let Some(v) = val {
-            let mut hdom = mir.resolve_str_domain(v);
-            if !raw {
-                hdom.intersect_charset(MapleCharSet128::after_html_escape());
-            }
-            parts.push(hdom);
-        }
-        cur = end;
-    }
-    if cur < tpl.len() {
-        parts.push(StrDomain::constant(&tpl[cur..]));
-    }
-    StrDomain::concat(&parts)
+fn has_template_interp_syntax(s: &str) -> bool {
+    (s.contains("{{") && s.contains("}}")) || (s.contains("<%") && s.contains("%>"))
 }
 
 impl<'a> FnAnalyzer<'a> {
@@ -779,9 +695,7 @@ impl<'a> FnAnalyzer<'a> {
         self.findings.len() > before
     }
 
-    /// Handles HTTP response constructors (`HttpResponse`, `HTMLResponse`, `make_response`,
-    /// `Response`, `render_template_string`, `jsonify`/`JsonResponse`) and pure auto-escape vs
-    /// explicit `|safe`/`{{{ }}}`/`<%- %>` `Template(...).render(Context(...))` semantics.
+    /// Syntax- & protocol-driven template and HTTP response inference (zero framework names).
     fn try_exec_template_or_response_ctor(
         &mut self,
         info: &ResolvedCalleeInfo,
@@ -789,6 +703,11 @@ impl<'a> FnAnalyzer<'a> {
         call: &CallCtx<'_>,
         state: &mut ExecState,
     ) -> bool {
+        if let Callee::Method { receiver, .. } = call.callee
+            && self.eval_operand(receiver, state, call.span).0.channel == ChannelKind::InputHttp
+        {
+            return false;
+        }
         let cap_or_direct = call.is_new
             || matches!(call.callee, Callee::Direct(_))
             || info
@@ -797,43 +716,8 @@ impl<'a> FnAnalyzer<'a> {
                 .first()
                 .is_some_and(u8::is_ascii_uppercase);
 
-        // 1. `Template(src)` / `from_string(src)` object capture.
-        if ((leaf_low == "template" && cap_or_direct) || leaf_low == "from_string")
-            && call.arg_vals.len() == 1
-            && let Some(rid) = state.mir.alloc_region(
-                AllocKind::Object,
-                1,
-                None,
-                None,
-                Some("Template".into()),
-                call.span,
-            )
-        {
-            state.mir.regions[rid.index()].write_field("__tpl__".into(), call.arg_vals[0].clone());
-            let mut out = MirVal::from_ptr(PtrVal::new(rid), MirType::Aggregate);
-            (out.may_be_null, out.definitely_null) = (false, false);
-            self.write_dest_val(call, out, state);
-            return true;
-        }
-
-        // 2. `Context(dict)` / `RequestContext(req, dict)` wrapper passthrough.
-        if matches!(leaf_low, "context" | "requestcontext")
-            && cap_or_direct
-            && !call.arg_vals.is_empty()
-        {
-            let ctx_val = call
-                .arg_vals
-                .iter()
-                .find(|v| reg_of(v, state).is_some_and(|r| !r.fields.is_empty()))
-                .cloned()
-                .unwrap_or_else(|| call.arg_vals[0].clone());
-            self.write_dest_val(call, ctx_val, state);
-            return true;
-        }
-
-        // 3. `tpl.render(ctx_or_kwargs)` on a captured `Template` object.
-        if leaf_low == "render"
-            && let Callee::Method { receiver, .. } = call.callee
+        // 1. Captured template object render: ANY method on a receiver carrying `__tpl__`.
+        if let Callee::Method { receiver, .. } = call.callee
             && let (rv, _) = self.eval_operand(receiver, state, call.span)
             && let Some(tpl_val) = reg_of(&rv, state)
                 .and_then(|r| r.read_field("__tpl__"))
@@ -847,32 +731,93 @@ impl<'a> FnAnalyzer<'a> {
             return true;
         }
 
-        // 4. `jsonify(...)` / `JsonResponse(...)` -> non-HTML JSON response (0 FPs).
-        if matches!(leaf_low, "jsonify" | "jsonresponse") {
+        // 2. Syntax-driven template capture / inline render: ANY call with `{{ ... }}` / `<% ... %>`.
+        if !matches!(
+            leaf_low,
+            "format" | "printf" | "sprintf" | "replace" | "sub"
+        ) && let Some((ti, tpl_v)) = call.arg_vals.iter().enumerate().find(|(_, v)| {
+            state
+                .mir
+                .resolve_str_domain(v)
+                .exact_lit
+                .as_deref()
+                .is_some_and(has_template_interp_syntax)
+        }) {
+            if call.arg_vals.len() == 1
+                && let Some(rid) = state.mir.alloc_region(
+                    AllocKind::Object,
+                    1,
+                    None,
+                    None,
+                    Some("Template".into()),
+                    call.span,
+                )
+            {
+                state.mir.regions[rid.index()].write_field("__tpl__".into(), tpl_v.clone());
+                let mut out = MirVal::from_ptr(PtrVal::new(rid), MirType::Aggregate);
+                (out.may_be_null, out.definitely_null) = (false, false);
+                self.write_dest_val(call, out, state);
+                return true;
+            }
+            let (ctx, any_t) = collect_template_context(call, Some(ti), state);
+            if !ctx.is_empty() || any_t.is_some() {
+                let mut out = MirVal::unknown(MirType::Str).with_channel(ChannelKind::OutputHttp);
+                out.str_dom = render_template_str_domain(tpl_v, &ctx, any_t.as_ref(), &state.mir);
+                if self.verify_xss_once(&out, info.recv_expr_lower.as_deref(), call.span, state) {
+                    out.str_dom = StrDomain::unknown_clean();
+                }
+                self.write_dest_val(call, out, state);
+                return true;
+            }
+        }
+
+        // 3. Structural map-wrapper passthrough when a captured template exists in scope.
+        if cap_or_direct
+            && !call.arg_vals.is_empty()
+            && !leaf_low.contains("json")
+            && state
+                .mir
+                .regions
+                .iter()
+                .any(|r| r.read_field("__tpl__").is_some())
+            && let Some(map_v) = call
+                .arg_vals
+                .iter()
+                .find(|v| reg_of(v, state).is_some_and(|r| !r.fields.is_empty()))
+                .cloned()
+        {
+            self.write_dest_val(call, map_v, state);
+            return true;
+        }
+
+        // 4. Structural JSON response builders (`*json*` direct/ctor on map/aggregate or route) -> non-HTML.
+        if cap_or_direct
+            && leaf_low.contains("json")
+            && !leaf_low.starts_with("get")
+            && !leaf_low.starts_with("read")
+            && !leaf_low.starts_with("parse")
+            && !leaf_low.starts_with("from")
+            && !leaf_low.starts_with("load")
+            && !leaf_low.starts_with("decode")
+            && !matches!(
+                leaf_low,
+                "loads" | "load" | "parse" | "decode" | "json_decode"
+            )
+            && (call.arg_vals.iter().any(|v| {
+                reg_of(v, state).is_some_and(|r| !r.fields.is_empty()) || v.ty == MirType::Aggregate
+            }) || (!self.func.annotations.is_empty()
+                && catalog::is_entrypoint_fn(
+                    self.module.language,
+                    &self.func.name,
+                    &self.func.annotations,
+                    &[],
+                )))
+        {
             self.write_dest_val(call, MirVal::unknown(MirType::Aggregate), state);
             return true;
         }
 
-        // 5. `render_template_string(tpl, **kwargs)` -> splice + verify XSS + tag `OutputHttp`.
-        if leaf_low == "render_template_string"
-            && let Some(tpl_v) = call.arg_vals.first()
-        {
-            let (ctx, any_t) = collect_template_context(call, Some(0), state);
-            let mut out = MirVal::unknown(MirType::Str).with_channel(ChannelKind::OutputHttp);
-            out.str_dom = render_template_str_domain(tpl_v, &ctx, any_t.as_ref(), &state.mir);
-            if self.verify_xss_once(&out, info.recv_expr_lower.as_deref(), call.span, state) {
-                out.str_dom = StrDomain::unknown_clean();
-            }
-            self.write_dest_val(call, out, state);
-            return true;
-        }
-
-        // 6. `HttpResponse(page)` / `HTMLResponse(page)` / `make_response(page)` / `Response(page)`.
-        let is_resp = matches!(leaf_low, "httpresponse" | "htmlresponse" | "make_response")
-            || (leaf_low == "response" && cap_or_direct && !call.arg_vals.is_empty());
-        if !is_resp {
-            return false;
-        }
+        // 5. Generic RFC HTTP response constructors OR RFC-2046 `"text/html"` protocol witness.
         let ct_non_html = |v: &MirVal| {
             state
                 .mir
@@ -880,6 +825,22 @@ impl<'a> FnAnalyzer<'a> {
                 .exact_lit
                 .is_some_and(|ct| is_non_html_content_type(&ct))
         };
+        let has_html_mime = call.arg_vals.iter().any(|v| {
+            state
+                .mir
+                .resolve_str_domain(v)
+                .exact_lit
+                .as_deref()
+                .is_some_and(|ct| {
+                    let l = ct.trim().to_ascii_lowercase();
+                    l.starts_with("text/html") || l.starts_with("application/xhtml+xml")
+                })
+        });
+        let is_resp = matches!(leaf_low, "httpresponse" | "htmlresponse")
+            || (leaf_low == "response" && cap_or_direct && !call.arg_vals.is_empty());
+        if !is_resp && !has_html_mime {
+            return false;
+        }
         let non_html = call.arg_vals.get(1).is_some_and(ct_non_html)
             || call.arg_names.iter().enumerate().any(|(i, kw)| {
                 kw.as_deref().is_some_and(|k| {
@@ -896,7 +857,16 @@ impl<'a> FnAnalyzer<'a> {
                 .iter()
                 .position(|k| matches!(k.as_deref(), Some("content" | "body")))
                 .and_then(|i| call.arg_vals.get(i))
-                .or_else(|| call.arg_vals.first())
+                .or_else(|| {
+                    call.arg_vals.iter().find(|v| {
+                        state
+                            .mir
+                            .resolve_str_domain(v)
+                            .exact_lit
+                            .as_deref()
+                            .is_none_or(|ct| !is_mime_content_type(ct))
+                    })
+                })
         {
             out.str_dom = state.mir.resolve_str_domain(body);
             if self.verify_xss_once(&out, info.recv_expr_lower.as_deref(), call.span, state) {
@@ -1331,12 +1301,19 @@ mod tests {
         assert!(is_location_header_arg(None, Some("HttpHeaders.LOCATION")));
         assert!(!is_location_header_arg(Some("Content-Type"), None));
         let mut req = MirVal::unknown(MirType::Aggregate);
-        seed_param_channel("go", "r", Some("*http.Request"), &[], &mut req);
+        seed_param_channel("go", "r", Some("*http.Request"), &[], false, &mut req);
         assert_eq!(req.channel, ChannelKind::InputHttp);
         let url = propagate_input_channel_access(&req, (1, 10)).expect("InputHttp");
         assert!(url.channel == ChannelKind::InputHttp && url.str_dom.source_bits != 0);
         let mut resp = MirVal::unknown(MirType::Aggregate);
-        seed_param_channel("java", "resp", Some("HttpServletResponse"), &[], &mut resp);
+        seed_param_channel(
+            "java",
+            "resp",
+            Some("HttpServletResponse"),
+            &[],
+            false,
+            &mut resp,
+        );
         assert_eq!(resp.channel, ChannelKind::OutputHttp);
         assert!(propagate_input_channel_access(&resp, (1, 10)).is_none());
     }
@@ -1375,7 +1352,14 @@ mod tests {
                 Some(loc.name.clone()),
                 Some(loc.span),
             );
-            seed_param_channel("python", &loc.name, loc.type_name.as_deref(), &[], &mut v);
+            seed_param_channel(
+                "python",
+                &loc.name,
+                loc.type_name.as_deref(),
+                &[],
+                !func.annotations.is_empty(),
+                &mut v,
+            );
             mir.locals[loc.id.index()] = v;
         }
         let mut state = ExecState::from_mir(mir);
@@ -1461,23 +1445,23 @@ mod tests {
     }
 
     #[test]
-    fn flask_global_request_django_templates_route_return_and_cpp_httplib() {
+    fn generic_request_proxy_template_syntax_route_return_and_mime_protocol() {
         let has = |l, s, r| scan_rules(l, s, false).contains(&r);
-        let flask_path = "from flask import request\nimport codecs, urllib.parse\n@app.route('/f')\ndef get_file():\n    p = request.cookies.get('k', 'def')\n    bar = urllib.parse.unquote_plus(p)\n    f = codecs.open(f'/srv/data/{bar}', 'r', 'utf-8')\n    return f.read()\n";
-        assert!(run_py_fn_with_channel_hooks(flask_path, "get_file").contains(&4));
-        let flask_ret = "from flask import request, jsonify\nimport html\n@app.route('/bad')\ndef bad():\n    return f'<h1>{request.args.get(\"q\")}</h1>'\n@app.route('/safe')\ndef safe():\n    return f'<h1>{html.escape(request.args.get(\"q\"))}</h1>'\n@app.route('/json')\ndef api():\n    return jsonify({'q': request.args.get('q')})\ndef helper(request):\n    return request.args.get('q')\n";
-        assert!(run_py_fn_with_channel_hooks(flask_ret, "bad").contains(&RULE_XSS));
-        assert!(!run_py_fn_with_channel_hooks(flask_ret, "safe").contains(&RULE_XSS));
-        assert!(!run_py_fn_with_channel_hooks(flask_ret, "api").contains(&RULE_XSS));
-        assert!(!run_py_fn_with_channel_hooks(flask_ret, "helper").contains(&RULE_XSS));
-        let dj_join = "def view(request):\n    fwd = request.META.get('HTTP_X_FORWARDED_FOR', '')\n    ip = ' '.join(str(fwd).split())\n    return HttpResponse(ip)\n";
-        let dj_bad = "def view(request):\n    data = request.GET.get('v', '')\n    page = Template('<div>{{ value|safe }}</div>').render(Context({'value': str(data)}))\n    return HttpResponse(page)\n";
-        let dj_ok = "def view(request):\n    data = request.GET.get('v', '')\n    page = Template('<div>{{ value }}</div>').render(Context({'value': str(data)}))\n    return HttpResponse(page)\n";
-        let dj_txt = "def view(request):\n    data = request.GET.get('v', '')\n    return HttpResponse(data, content_type='text/plain')\n";
-        assert!(has("python", dj_join, RULE_XSS) && has("python", dj_bad, RULE_XSS));
-        assert!(!has("python", dj_ok, RULE_XSS) && !has("python", dj_txt, RULE_XSS));
-        let cpp_bad = "void handle(const httplib::Request& req, httplib::Response& res) { std::string q = req.get_param_value(\"q\"); res.set_content(\"<b>\" + q + \"</b>\", \"text/html\"); }";
-        let cpp_ok = "void handle(const httplib::Request& req, httplib::Response& res) { std::string q = req.get_param_value(\"q\"); res.set_content(q, \"text/plain\"); }";
+        let py_path = "from web_fw import request\nimport codecs, urllib.parse\n@app.route('/f')\ndef get_file():\n    p = request.cookies.get('k', 'def')\n    bar = urllib.parse.unquote_plus(p)\n    f = codecs.open(f'/srv/data/{bar}', 'r', 'utf-8')\n    return f.read()\n";
+        assert!(run_py_fn_with_channel_hooks(py_path, "get_file").contains(&4));
+        let py_ret = "from web_fw import request, to_json_resp\nimport html\n@app.route('/bad')\ndef bad():\n    return f'<h1>{request.args.get(\"q\")}</h1>'\n@app.route('/safe')\ndef safe():\n    return f'<h1>{html.escape(request.args.get(\"q\"))}</h1>'\n@app.route('/json')\ndef api():\n    return to_json_resp({'q': request.args.get('q')})\ndef helper(request):\n    return request.args.get('q')\n";
+        assert!(run_py_fn_with_channel_hooks(py_ret, "bad").contains(&RULE_XSS));
+        assert!(!run_py_fn_with_channel_hooks(py_ret, "safe").contains(&RULE_XSS));
+        assert!(!run_py_fn_with_channel_hooks(py_ret, "api").contains(&RULE_XSS));
+        assert!(!run_py_fn_with_channel_hooks(py_ret, "helper").contains(&RULE_XSS));
+        let tpl_join = "def view(request):\n    fwd = request.META.get('HTTP_X_FORWARDED_FOR', '')\n    ip = ' '.join(str(fwd).split())\n    return HttpResponse(ip)\n";
+        let tpl_bad = "def view(request):\n    data = request.GET.get('v', '')\n    page = CustomTpl('<div>{{ value|safe }}</div>').eval(ViewBag({'value': str(data)}))\n    return HttpResponse(page)\n";
+        let tpl_ok = "def view(request):\n    data = request.GET.get('v', '')\n    page = CustomTpl('<div>{{ value }}</div>').eval(ViewBag({'value': str(data)}))\n    return HttpResponse(page)\n";
+        let mime_txt = "def view(request):\n    data = request.GET.get('v', '')\n    return HttpResponse(data, content_type='text/plain')\n";
+        assert!(has("python", tpl_join, RULE_XSS) && has("python", tpl_bad, RULE_XSS));
+        assert!(!has("python", tpl_ok, RULE_XSS) && !has("python", mime_txt, RULE_XSS));
+        let cpp_bad = "void handle(const http_mod::Request& req, http_mod::Response& res) { std::string q = req.get_param_value(\"q\"); res.set_content(\"<b>\" + q + \"</b>\", \"text/html\"); }";
+        let cpp_ok = "void handle(const http_mod::Request& req, http_mod::Response& res) { std::string q = req.get_param_value(\"q\"); res.set_content(q, \"text/plain\"); }";
         assert!(has("cpp", cpp_bad, RULE_XSS) && !has("cpp", cpp_ok, RULE_XSS));
     }
 }

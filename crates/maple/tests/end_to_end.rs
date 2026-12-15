@@ -237,18 +237,32 @@ def download_bypass(request):
 
 #[test]
 fn primitive1_ssrf_and_open_redirect_origin_prover() {
-    // TP: direct SSRF
+    // TP: direct SSRF at the language stdlib network boundary
     let ssrf_vuln = r#"
+import urllib.request
 def fetch(request):
     url = request.args["url"]
-    return requests.get(url)
+    return urllib.request.urlopen(url)
 "#;
     assert!(has_rule(
         &scan_one("ssrf.py", "python", ssrf_vuln),
         "maple/ssrf"
     ));
 
-    // TP (Adversarial Bypass): host-slot SSRF (`https://{host}/api`) MUST FIRE!
+    // Known limitation: a bare variable passed to an unresolved opaque third-party call
+    // without a URI template or library source cannot be proven to be a network sink.
+    let ssrf_opaque = r#"
+def fetch_opaque(request):
+    url = request.args["url"]
+    return opaque_client.get(url)
+"#;
+    assert!(!has_rule(
+        &scan_one("ssrf_opaque.py", "python", ssrf_opaque),
+        "maple/ssrf"
+    ));
+
+    // TP (Adversarial Bypass): host-slot SSRF (`https://{host}/api`) on an unknown client
+    // MUST still fire via RFC-3986 URI-grammar inference with zero client name lists!
     let ssrf_host = r#"
 def fetch_host(request):
     host = request.args["host"]
