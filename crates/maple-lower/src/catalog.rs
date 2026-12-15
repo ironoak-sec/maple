@@ -455,6 +455,15 @@ pub const SAST_RULES: &[RuleInfo] = &[
         0,
         "Untrusted external input controls heap, array, or collection allocation capacity without an upper-bound check.",
     ),
+    rule_info(
+        41,
+        "maple/resource-leak",
+        "Improper Resource Shutdown or Release",
+        "CWE-775",
+        "medium",
+        0,
+        "An acquired OS file descriptor, stream, or handle is leaked on exit or released with a mismatched shutdown API.",
+    ),
 ];
 
 /// Returns all built-in Maple SAST rules.

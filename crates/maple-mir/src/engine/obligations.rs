@@ -22,7 +22,7 @@ pub(super) type ReturnObligation = (String, SentinelKind, (u32, u32));
 pub(super) enum SentinelKind {
     NullPtr,
     NegInt(bool),
-    ZeroOkNonZeroErr,
+    ZeroOkNonZeroErr(bool),
     UnsignedCount(Option<i128>),
 }
 
@@ -200,7 +200,7 @@ pub(super) fn classify_fallible_c_call(
         "malloc" | "calloc" | "realloc" | "strdup" | "strndup" | "wcsdup" | "getenv"
         | "wgetenv" | "_wgetenv" | "strchr" | "strrchr" | "strstr" | "memchr" | "wcschr"
         | "wcsrchr" | "wcsstr" => Some((NullPtr, false, None)),
-        "fopen" | "fdopen" | "freopen" | "tmpfile" | "fgets" | "fgetws" => {
+        "fopen" | "_wfopen" | "fdopen" | "freopen" | "tmpfile" | "fgets" | "fgetws" => {
             Some((NullPtr, true, None))
         }
         "fputs" | "fputws" | "puts" | "putchar" | "putc" | "fputc" | "scanf" | "fscanf"
@@ -208,11 +208,12 @@ pub(super) fn classify_fallible_c_call(
         "fprintf" | "fwprintf" => Some((NegInt(true), true, Some(0))),
         "snprintf" | "vsnprintf" | "swprintf" | "snwprintf" | "recv" | "recvfrom" | "send"
         | "sendto" | "read" | "write" | "ftell" => Some((NegInt(false), true, None)),
-        "rename" | "remove" | "fseek" | "fgetpos" | "fsetpos" => {
-            Some((ZeroOkNonZeroErr, true, None))
-        }
+        "remove" | "_wremove" | "rename" | "_wrename" => Some((ZeroOkNonZeroErr(true), true, None)),
+        "fseek" | "fgetpos" | "fsetpos" => Some((ZeroOkNonZeroErr(false), true, None)),
         "fclose" | "fflush" | "unlink" | "rmdir" | "chmod" | "chown" | "mkdir" | "chdir"
-        | "setuid" | "setgid" | "seteuid" | "setegid" => Some((ZeroOkNonZeroErr, false, None)),
+        | "setuid" | "setgid" | "seteuid" | "setegid" => {
+            Some((ZeroOkNonZeroErr(false), false, None))
+        }
         "fread" | "fwrite" => Some((UnsignedCount(None), true, None)),
         _ => None,
     }
@@ -231,8 +232,9 @@ pub(super) fn wrong_sentinel_reason(
         (NullPtr, Eq | Ne, _, Some(-1)) => Some("pointer compared to -1/EOF"),
         (NegInt(_), _, true, _) => Some("integer return compared to NULL"),
         (NegInt(true), Eq, _, Some(0)) => Some("EOF-returning call checked against == 0"),
-        (ZeroOkNonZeroErr, _, true, _) => Some("0-on-success call compared to NULL"),
-        (ZeroOkNonZeroErr, Gt | Le, _, Some(0)) => Some("0-on-success checked with > 0 or <= 0"),
+        (ZeroOkNonZeroErr(_), _, true, _) => Some("0-on-success call compared to NULL"),
+        (ZeroOkNonZeroErr(_), Gt | Le, _, Some(0)) => Some("0-on-success checked with > 0 or <= 0"),
+        (ZeroOkNonZeroErr(true), Eq, _, Some(0)) => Some("0-on-success call checked against == 0"),
         (UnsignedCount(_), _, true, _) => Some("unsigned count compared to NULL"),
         (UnsignedCount(_), Lt | Ge, _, Some(0)) | (UnsignedCount(_), Eq | Ne | Le, _, Some(-1)) => {
             Some("unsigned size_t cannot be < 0 or EOF")
@@ -248,11 +250,12 @@ pub(super) fn non_null_c_arg_indices(leaf: &str) -> &'static [usize] {
     match leaf {
         "strcpy" | "strncpy" | "strcat" | "strncat" | "wcscpy" | "wcsncpy" | "wcscat"
         | "wcsncat" | "memcpy" | "memmove" | "wmemcpy" | "wmemmove" | "strcmp" | "strncmp"
-        | "wcscmp" | "wcsncmp" | "memcmp" | "fputs" | "fputws" | "fprintf" | "fwprintf" => &[0, 1],
+        | "wcscmp" | "wcsncmp" | "memcmp" | "fputs" | "fputws" | "fprintf" | "fwprintf"
+        | "rename" | "_wrename" => &[0, 1],
         "strlen" | "wcslen" | "strnlen" | "memset" | "wmemset" | "sprintf" | "snprintf"
         | "swprintf" | "snwprintf" | "fclose" | "fflush" | "fseek" | "ftell" | "fgetpos"
         | "fsetpos" | "fscanf" | "fwscanf" | "sscanf" | "swscanf" | "atoi" | "atol" | "atoll"
-        | "atof" | "strtol" | "strtoul" | "strtod" => &[0],
+        | "atof" | "strtol" | "strtoul" | "strtod" | "remove" | "_wremove" => &[0],
         "fgets" | "fgetws" => &[0, 2],
         "fread" | "fwrite" => &[0, 3],
         _ => &[],
@@ -464,6 +467,14 @@ mod tests {
         );
         assert!(!ok("fputs", BinOp::Lt, false, Some(0)) && ok("rename", BinOp::Gt, false, Some(0)));
         assert!(!ok("rename", BinOp::Ne, false, Some(0)) && ok("fread", BinOp::Lt, false, Some(0)));
+        for c in ["remove", "_wremove", "rename", "_wrename"] {
+            assert!(ok(c, BinOp::Eq, false, Some(0)));
+            assert!(ok(c, BinOp::Gt, false, Some(0)));
+            assert!(ok(c, BinOp::Le, false, Some(0)));
+            assert!(!ok(c, BinOp::Ne, false, Some(0)));
+            assert!(!ok(c, BinOp::Lt, false, Some(0)));
+        }
+        assert!(!ok("fseek", BinOp::Eq, false, Some(0)));
         assert!(
             !ok("fread", BinOp::Eq, false, Some(0)) && non_null_c_arg_indices("free").is_empty()
         );

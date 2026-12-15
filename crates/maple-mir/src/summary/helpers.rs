@@ -907,6 +907,7 @@ fn is_sql_template_grammar(template: &str) -> bool {
             && trimmed.contains(" SELECT ")
             && trimmed.contains(" FROM "))
         || trimmed.starts_with("EXEC ")
+        || maple_vm::oracle::is_odbc_call_escape(template)
 }
 
 fn has_xpath_predicate_body(s: &str) -> bool {

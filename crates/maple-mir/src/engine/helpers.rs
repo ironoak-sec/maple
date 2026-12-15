@@ -9,6 +9,7 @@ use maple_lower::host_context::HtmlHostContext;
 use maple_vm::oracle::{NoninterferenceWitness, SinkGrammar, check_noninterference};
 
 use crate::ir::{AllocKind, LocalId, MirFn, MirInstKind, MirType, Operand, Place, Rvalue};
+use crate::state::val::ChannelKind;
 use crate::state::{DeallocKind, MemFault, MirState, MirVal, NumInterval, StrDomain, StrPiece};
 use crate::summary::SinkTemplate;
 
@@ -496,6 +497,145 @@ pub(super) fn is_stdout_stderr_receiver(recv_lower: Option<&str>) -> bool {
         || clean.ends_with(".system.err")
 }
 
+/// Type-algebra fallback for HTTP request/response channels whose syntax uses PHP `\`
+/// namespaces (`\Illuminate\Http\Request`, `\Psr\Http\Message\ServerRequestInterface`)
+/// or Rust non-generic HTTP payload extractors (`actix_multipart::Multipart`, `web::Payload`,
+/// `web::Bytes`, `axum::extract::Multipart`).
+pub(super) fn classify_extra_http_channel(
+    lang: &str,
+    ty_hint: Option<&str>,
+) -> Option<ChannelKind> {
+    let raw = ty_hint?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let low = raw.to_ascii_lowercase();
+    let head = low.split('<').next().unwrap_or(&low).trim();
+    let norm = head
+        .trim_start_matches("const ")
+        .trim_start_matches("mut ")
+        .trim_start_matches(['*', '&', '\\'])
+        .trim_start_matches("mut ")
+        .trim_end_matches(|c: char| c.is_ascii_whitespace() || matches!(c, '&' | '*' | '?'))
+        .trim();
+    let tail = norm.rsplit(['.', ':', '/', '\\']).next().unwrap_or(norm);
+
+    if matches!(
+        tail,
+        "response" | "httpresponse" | "responseinterface" | "serverresponse"
+    ) {
+        return Some(ChannelKind::OutputHttp);
+    }
+    if matches!(
+        tail,
+        "request" | "httprequest" | "serverrequest" | "serverrequestinterface" | "requestinterface"
+    ) {
+        return Some(ChannelKind::InputHttp);
+    }
+    if lang == "rust" {
+        let has_web_ns = norm.contains("actix")
+            || norm.contains("axum::")
+            || norm.contains("extract::")
+            || norm.contains("web::")
+            || norm.contains("rocket::");
+        if tail == "multipart"
+            || (has_web_ns
+                && matches!(
+                    tail,
+                    "payload" | "bytes" | "query" | "path" | "form" | "json" | "headers"
+                ))
+        {
+            return Some(ChannelKind::InputHttp);
+        }
+    }
+    None
+}
+
+/// Returns `true` when `receiver` has a dual-boundary HTTP context type (`*gin.Context`,
+/// `echo.Context`, `*fiber.Ctx`, `HttpContext`, `RoutingContext`, `ApplicationCall`) that acts
+/// as BOTH an inbound request reader and an outbound response writer.
+pub(super) fn is_dual_http_context_receiver(
+    func: &MirFn,
+    receiver: &Operand,
+    recv_type_lower: Option<&str>,
+) -> bool {
+    let check = |raw: &str| {
+        let clean = raw
+            .trim()
+            .to_ascii_lowercase()
+            .trim_start_matches(['*', '&'])
+            .trim_end_matches(['*', '&', '?'])
+            .trim()
+            .to_string();
+        matches!(
+            clean.as_str(),
+            "gin.context"
+                | "echo.context"
+                | "fiber.ctx"
+                | "httpcontext"
+                | "routingcontext"
+                | "applicationcall"
+        ) || clean.ends_with(".gin.context")
+            || clean.ends_with(".echo.context")
+            || clean.ends_with(".fiber.ctx")
+    };
+    if let Operand::Copy(Place::Local(id)) = receiver
+        && let Some(raw_ty) = func
+            .locals
+            .get(id.index())
+            .and_then(|l| l.type_name.as_deref())
+        && check(raw_ty)
+    {
+        return true;
+    }
+    recv_type_lower.is_some_and(check)
+}
+
+/// Returns `true` when `receiver` is an untyped `res` parameter paired with an `InputHttp`
+/// request parameter or route decorator (e.g. Express `async function f(req, res)`).
+pub(super) fn is_paired_response_receiver(
+    func: &MirFn,
+    lang: &str,
+    receiver: &Operand,
+    mir: &MirState,
+) -> bool {
+    if !matches!(
+        lang,
+        "javascript" | "typescript" | "python" | "ruby" | "php" | "php_only"
+    ) {
+        return false;
+    }
+    let Operand::Copy(Place::Local(id)) = receiver else {
+        return false;
+    };
+    let Some(loc) = func.locals.get(id.index()) else {
+        return false;
+    };
+    if !loc.is_param || !loc.name.trim_start_matches('$').eq_ignore_ascii_case("res") {
+        return false;
+    }
+    let has_input_sibling = func.locals.iter().any(|p| {
+        p.is_param
+            && p.id != *id
+            && mir
+                .locals
+                .get(p.id.index())
+                .is_some_and(|v| v.channel == ChannelKind::InputHttp)
+    });
+    has_input_sibling
+        || (!func.annotations.is_empty()
+            && catalog::is_entrypoint_fn(lang, &func.name, &func.annotations, &[]))
+}
+
+/// Returns `true` for pure JSON response serialization methods (`application/json` MIME,
+/// never HTML/JSONP).
+pub(super) fn is_json_response_method(leaf_low: &str) -> bool {
+    matches!(
+        leaf_low,
+        "json" | "indentedjson" | "purejson" | "securejson" | "asciijson"
+    )
+}
+
 #[inline]
 const fn int_ty(bits: u8, signed: bool) -> MirType {
     MirType::Int { bits, signed }
@@ -858,8 +998,9 @@ pub(super) const fn i64_type() -> MirType {
 mod tests {
     use super::parse_wide_or_raw_c_string_tagged;
     use crate::engine::{
-        RULE_BUFFER_OVERFLOW, RULE_INT_OVERFLOW, RULE_OOB_READ, RULE_RESOURCE_EXHAUSTION,
-        analyze_workspace_mir, lower_file_to_mir,
+        RULE_BUFFER_OVERFLOW, RULE_CMDI, RULE_HEADER, RULE_INT_OVERFLOW, RULE_OOB_READ,
+        RULE_REDIRECT, RULE_RESOURCE_EXHAUSTION, RULE_XSS, analyze_workspace_mir,
+        lower_file_to_mir,
     };
 
     fn rules(lang: &'static str, src: &str) -> Vec<u32> {
@@ -928,5 +1069,92 @@ mod tests {
         assert!(rules("c", cwe135_bad).contains(&RULE_BUFFER_OVERFLOW));
         assert!(rules("c", cwe135_narrow_wcslen).contains(&RULE_OOB_READ));
         assert!(rules("c", cwe135_safe_narrow).is_empty());
+    }
+
+    #[test]
+    fn polyglot_web_framework_channels_gin_actix_laravel_express() {
+        let has = |l, s, r| rules(l, s).contains(&r);
+
+        // 1. Go Gin: InputHttp reads + OutputHttp String/HTML/Redirect/Header vs non-HTML JSON/text.
+        let gin_xss = r#"package p
+func H(c *gin.Context) {
+    q := c.PostForm("q")
+    c.String(200, "<h1>" + q + "</h1>")
+}"#;
+        let gin_json_safe = r#"package p
+func H(c *gin.Context) {
+    q := c.Query("q")
+    c.JSON(200, q)
+}"#;
+        let gin_txt_safe = r#"package p
+func H(c *gin.Context) {
+    q := c.Param("q")
+    c.Data(200, "text/plain", q)
+}"#;
+        let gin_redir = r#"package p
+func H(c *gin.Context) {
+    u := c.GetHeader("Next")
+    c.Redirect(302, u)
+}"#;
+        let gin_hdr = r#"package p
+func H(c *gin.Context) {
+    v := c.Query("v")
+    c.Header("X-Trace", v)
+}"#;
+        assert!(has("go", gin_xss, RULE_XSS));
+        assert!(!has("go", gin_json_safe, RULE_XSS));
+        assert!(!has("go", gin_txt_safe, RULE_XSS));
+        assert!(has("go", gin_redir, RULE_REDIRECT));
+        assert!(has("go", gin_hdr, RULE_HEADER));
+
+        // 2. Rust Actix: Multipart + web::Query/Path/Json/HttpRequest monotonic InputHttp.
+        let actix_mp = r#"#[actix_web::post("/upload")]
+pub async fn upload(mut payload: actix_multipart::Multipart) {
+    let field = payload.try_next();
+    let name = field.content_disposition().get_filename();
+    std::fs::read_to_string(format!("/srv/uploads/{}", name));
+}"#;
+        let actix_q = r#"#[actix_web::get("/q")]
+pub async fn q(query: web::Query<Params>) {
+    std::fs::read_to_string(query.path);
+}"#;
+        assert!(has("rust", actix_mp, 4));
+        assert!(has("rust", actix_q, 4));
+
+        // 3. PHP Laravel: `__invoke(Request $request)` and namespaced `\Illuminate\Http\Request`.
+        let laravel_simple = r#"<?php
+class RunController {
+    public function __invoke(Request $request) {
+        $cmd = $request->json('cmd');
+        system("tool " . $cmd);
+    }
+}
+?>"#;
+        let laravel_ns = r#"<?php
+class ExportController {
+    public function __invoke(\Illuminate\Http\Request $request) {
+        $name = $request->input('file');
+        file_get_contents("/var/data/" . $name);
+    }
+}
+?>"#;
+        assert!(has("php", laravel_simple, RULE_CMDI));
+        assert!(has("php", laravel_ns, 4));
+
+        // 4. Express: `async function f(req, res)` paired `res.status(200).send(...)` vs `res.json(...)`.
+        let exp_xss = r#"async function f(req, res) {
+    const q = req.query.q;
+    res.status(200).send("<p>" + q + "</p>");
+}"#;
+        let exp_json_safe = r#"async function f(req, res) {
+    const q = req.query.q;
+    res.status(200).json({ q });
+}"#;
+        let exp_helper_safe = r#"function helper(res) {
+    res.send("ok");
+}"#;
+        assert!(has("javascript", exp_xss, RULE_XSS));
+        assert!(!has("javascript", exp_json_safe, RULE_XSS));
+        assert!(!has("javascript", exp_helper_safe, RULE_XSS));
     }
 }

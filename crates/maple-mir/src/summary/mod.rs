@@ -616,6 +616,7 @@ pub(crate) fn is_sql_template(template: &str) -> bool {
             && trimmed.contains(" SELECT ")
             && trimmed.contains(" FROM "))
         || trimmed.starts_with("EXEC ")
+        || maple_vm::oracle::is_odbc_call_escape(template)
 }
 
 /// Pure Grammar-Driven Boundary Inference: inspects a dynamically constructed

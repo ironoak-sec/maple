@@ -17,8 +17,8 @@ use crate::ir::{
 
 use super::lang_ops::recover_closure_params;
 use super::preproc::{
-    extract_sizeof_arg, is_ident_continue, is_ident_start, is_simple_ident,
-    parse_c_literal_operand, strip_outer_parens,
+    extract_new_array_dim, extract_sizeof_arg, is_ident_continue, is_ident_start, is_simple_ident,
+    parse_c_literal_operand, parse_cpp_placement_new, strip_outer_parens,
 };
 use super::stmt::{LocalDecl, collect_stmt_idents};
 use super::{
@@ -236,9 +236,11 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
                     && self.lookup_local(name).is_none()
                     && self.resolve_enclosing_class_field(name).is_none()
                     && !self.mctx.global_by_name.contains_key(name)
-                    && self.mctx.known_fn_names.contains(name)
                 {
-                    return Operand::FnRef(name.clone());
+                    let resolved = self.resolve_define_callee(name, 0);
+                    if self.mctx.known_fn_names.contains(&resolved) || resolved != *name {
+                        return Operand::FnRef(resolved);
+                    }
                 }
                 let sp = span_tuple(*span);
                 let place = self.lower_expr_as_place(expr);
@@ -600,6 +602,26 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
     }
 
     fn lower_new_expr(&mut self, callee: &HirExpr, args: &[HirArg], sp: (u32, u32)) -> Operand {
+        let raw_slice = slice_span(self.mctx.source, Span::new(sp.0, sp.1));
+
+        // C++ placement `new (placement_ptr) Type`: evaluate & return `placement_ptr` directly
+        // so the resulting pointer inherits the buffer's `AllocKind` (`Stack` / `Static` / etc.).
+        if self.mctx.lang == "cpp"
+            && let Some((open, close, placement_str, after_ty)) = parse_cpp_placement_new(raw_slice)
+        {
+            let p_norm = placement_str.trim().trim_start_matches(':');
+            if matches!(p_norm, "nothrow" | "std::nothrow") {
+                return self.lower_cpp_heap_new_from_text(after_ty, sp);
+            }
+            let csp = span_tuple(callee.span());
+            if csp.0 > sp.0 + (open as u32) && csp.1 <= sp.0 + (close as u32) {
+                return self.lower_expr(callee);
+            }
+            if let Some(op) = self.lower_c_expr_text(placement_str, sp, 0) {
+                return op;
+            }
+        }
+
         // C++ `new T[n]` array allocation.
         if self.mctx.lang == "cpp"
             && let HirExpr::Index { base, index, .. } = callee
@@ -629,6 +651,37 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         }
 
         let class_name = extract_callee_name(callee);
+
+        // Java / C# / Kotlin sized array allocation `new T[dim]` -> `Rvalue::Alloc(NewArray)`.
+        if !matches!(self.mctx.lang, "c" | "cpp")
+            && let Some(dim_str) = extract_new_array_dim(raw_slice)
+        {
+            let elem_ty = parse_mir_type(self.mctx.lang, &class_name);
+            let elem_bytes = elem_ty.byte_width().unwrap_or(4).max(1);
+            let elem_bits = elem_ty
+                .byte_width()
+                .filter(|&b| b > 0)
+                .and_then(|b| u8::try_from(b * 8).ok());
+            let count = if args.len() == 1 {
+                self.lower_expr(&args[0].value)
+            } else {
+                self.lower_managed_dim_expr(dim_str, sp)
+            };
+            let dest = self.alloc_temp(MirType::Ptr { elem_bits }, sp);
+            self.emit(
+                MirInstKind::Assign {
+                    dest,
+                    rvalue: Rvalue::Alloc {
+                        kind: AllocKind::NewArray,
+                        count,
+                        elem_bytes,
+                        class_name: None,
+                    },
+                },
+                sp,
+            );
+            return Operand::Copy(Place::Local(dest));
+        }
 
         // Java / C# / Kotlin array initializer `new String[]{"a", "b"}` -> `Rvalue::ArrayLit`.
         if !matches!(self.mctx.lang, "c" | "cpp")

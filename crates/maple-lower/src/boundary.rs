@@ -10,7 +10,7 @@
 use maple_abi::{
     ALL_INJECTION_HAZ, BIT_CLI_ARG, BIT_ENV_VAR, BIT_FILE_INPUT, BIT_HTTP_BODY, BIT_HTTP_COOKIE,
     BIT_HTTP_HEADER, BIT_HTTP_PARAM, BIT_IPC_NET, HAZ_CMDI, HAZ_CODEI, HAZ_DESER, HAZ_HEADER,
-    HAZ_PATH, HAZ_REDIRECT, HAZ_SSRF, HAZ_XSS,
+    HAZ_LDAPI, HAZ_PATH, HAZ_REDIRECT, HAZ_SQLI, HAZ_SSRF, HAZ_XSS,
 };
 
 use crate::catalog::{callee_suffix_matches, token_list_contains};
@@ -293,6 +293,10 @@ pub fn lookup_os_io_source(
              env::args system.getenv environment.getenvironmentvariable",
             &full,
         )
+        || matches!(
+            full_callee.rsplit_once('.'),
+            Some(("System" | "java.lang.System", "getProperty"))
+        )
     {
         return Some(BIT_ENV_VAR | ALL_INJECTION_HAZ);
     }
@@ -432,17 +436,25 @@ pub fn lookup_os_exec_sink(
     if leaf == "eval"
         || token_list_contains("dlopen loadlibrary loadlibrarya loadlibraryw", &leaf)
         || callee_suffix_matches("class.forname type.gettype assembly.loadfrom", &full)
-        || (lang == "python" && leaf == "exec")
+        || (lang == "python"
+            && (leaf == "exec" || matches!(full.as_str(), "compile" | "builtins.compile")))
         || (matches!(lang, "javascript" | "typescript") && leaf == "function")
     {
         return Some(os_sink(10, HAZ_CODEI, Some(0), false, false));
     }
+    if token_list_contains(
+        "compileassemblyfromsource compileassemblyfromfile compileassemblyfromdom",
+        &leaf,
+    ) || callee_suffix_matches("activator.createinstance assembly.createinstance", &full)
+    {
+        return Some(os_sink(10, HAZ_CODEI, None, false, false));
+    }
 
     // 3. OS filesystem open / read / write / PHP file inclusion (CWE-22 / CWE-98)
     if token_list_contains(
-        "fopen wfopen _wfopen freopen openat readfile readfilesync writefile writefilesync \
-         file_get_contents file_put_contents fileinputstream fileoutputstream filereader \
-         filewriter ifstream ofstream fstream",
+        "fopen wfopen _wfopen _wopen _wsopen freopen openat createfile createfilea createfilew \
+         readfile readfilesync writefile writefilesync file_get_contents file_put_contents \
+         fileinputstream fileoutputstream filereader filewriter ifstream ofstream fstream",
         &leaf,
     ) || (matches!(lang, "python" | "c" | "cpp" | "ruby") && leaf == "open")
         || (matches!(lang, "php" | "php_only")
@@ -455,6 +467,20 @@ pub fn lookup_os_exec_sink(
         )
     {
         return Some(os_sink(4, HAZ_PATH, Some(0), false, false));
+    }
+
+    // 3b. Win32 / POSIX LDAP C-API search boundary (CWE-90): `ldap_search_*(ld, base, scope, filter, ...)`
+    if token_list_contains(
+        "ldap_search_s ldap_search_ext_s ldap_search_st ldap_search_sa ldap_search_sw \
+         ldap_search_ext_sa ldap_search_ext_sw ldap_search_ext ldap_search_exta ldap_search_extw",
+        &leaf,
+    ) {
+        return Some(os_sink(8, HAZ_LDAPI, Some(3), false, false));
+    }
+
+    // 3c. JDK JDBC stored-procedure SQL preparation boundary (CWE-89)
+    if matches!(lang, "java" | "kotlin") && leaf == "preparecall" {
+        return Some(os_sink(1, HAZ_SQLI, Some(0), false, false));
     }
 
     // 4. Language deserialization (CWE-502)
@@ -475,9 +501,29 @@ pub fn lookup_os_exec_sink(
     if lang == "bash" && token_list_contains("curl wget", &leaf) {
         return Some(os_sink(5, HAZ_SSRF, None, false, false));
     }
-    if token_list_contains("urlopen fetch curl_exec", &leaf)
+    if callee_suffix_matches("http.newrequestwithcontext", &full) {
+        return Some(os_sink(5, HAZ_SSRF, Some(2), false, false));
+    }
+    if callee_suffix_matches(
+        "requests.request httpx.request aiohttp.request clientsession.request http.newrequest",
+        &full,
+    ) {
+        return Some(os_sink(5, HAZ_SSRF, Some(1), false, false));
+    }
+    if token_list_contains(
+        "urlopen fetch curl_exec getasync postasync putasync deleteasync patchasync \
+         getstringasync getstreamasync getbytearrayasync sendasync \
+         downloadstring downloadstringasync downloaddata downloaddataasync \
+         downloadfile downloadfileasync",
+        &leaf,
+    ) || (matches!(lang, "javascript" | "typescript") && leaf == "axios")
         || callee_suffix_matches(
-            "http.get https.get requests.get requests.post requests.request net.dial",
+            "http.get https.get http.post https.post http.head https.head http.request https.request \
+             requests.get requests.post requests.put requests.delete requests.head requests.patch \
+             httpx.get httpx.post httpx.put httpx.delete httpx.head httpx.patch \
+             axios.get axios.post axios.put axios.delete axios.head axios.patch axios.request \
+             clientsession.get clientsession.post clientsession.put clientsession.delete \
+             clientsession.head clientsession.patch webclient.openread net.dial",
             &full,
         )
     {
@@ -792,5 +838,123 @@ mod tests {
         assert_eq!(php_inc.rule_id, 4);
         let php_req = lookup_os_exec_sink("php", "require_once", "require_once", false).unwrap();
         assert_eq!(php_req.rule_id, 4);
+    }
+
+    #[test]
+    fn os_runtime_spec_boundaries_jvm_win32_ldap_clr_jdbc_and_http() {
+        // JVM System.getProperty (case-sensitive receiver)
+        assert_eq!(
+            lookup_os_io_source("java", "System.getProperty", "getProperty", false),
+            Some(BIT_ENV_VAR | ALL_INJECTION_HAZ)
+        );
+        assert_eq!(
+            lookup_os_io_source("java", "java.lang.System.getProperty", "getProperty", false),
+            Some(BIT_ENV_VAR | ALL_INJECTION_HAZ)
+        );
+        assert!(lookup_os_io_source("java", "props.getProperty", "getProperty", false).is_none());
+        assert!(lookup_os_io_source("java", "system.getProperty", "getProperty", false).is_none());
+
+        // Win32 filesystem open primitives
+        for sym in [
+            "CreateFile",
+            "CreateFileA",
+            "CreateFileW",
+            "_wfopen",
+            "_wopen",
+            "_wsopen",
+        ] {
+            let s = lookup_os_exec_sink("c", sym, sym, false)
+                .unwrap_or_else(|| panic!("{sym} must resolve as filesystem open sink"));
+            assert_eq!(s.rule_id, 4);
+            assert_eq!(s.hazard_mask, HAZ_PATH);
+            assert_eq!(s.primary_arg, Some(0));
+        }
+
+        // Win32 / POSIX LDAP C-API search primitives (filter is arg 3)
+        for sym in [
+            "ldap_search_s",
+            "ldap_search_ext_s",
+            "ldap_search_st",
+            "ldap_search_sA",
+            "ldap_search_sW",
+            "ldap_search_ext_sA",
+            "ldap_search_ext_sW",
+            "ldap_search_ext",
+        ] {
+            let s = lookup_os_exec_sink("c", sym, sym, false)
+                .unwrap_or_else(|| panic!("{sym} must resolve as LDAP search sink"));
+            assert_eq!(s.rule_id, 8);
+            assert_eq!(s.hazard_mask, HAZ_LDAPI);
+            assert_eq!(s.primary_arg, Some(3));
+        }
+
+        // .NET CLR reflection / CodeDom & Python builtin compile (without colliding on re.compile)
+        for (lang, full, leaf, arg) in [
+            ("csharp", "Type.GetType", "GetType", Some(0)),
+            ("csharp", "Activator.CreateInstance", "CreateInstance", None),
+            ("csharp", "Assembly.CreateInstance", "CreateInstance", None),
+            (
+                "csharp",
+                "provider.CompileAssemblyFromSource",
+                "CompileAssemblyFromSource",
+                None,
+            ),
+            (
+                "csharp",
+                "provider.CompileAssemblyFromFile",
+                "CompileAssemblyFromFile",
+                None,
+            ),
+            (
+                "csharp",
+                "provider.CompileAssemblyFromDom",
+                "CompileAssemblyFromDom",
+                None,
+            ),
+            ("python", "compile", "compile", Some(0)),
+        ] {
+            let s = lookup_os_exec_sink(lang, full, leaf, false)
+                .unwrap_or_else(|| panic!("{full} must resolve as dynamic code boundary"));
+            assert_eq!(s.rule_id, 10);
+            assert_eq!(s.hazard_mask, HAZ_CODEI);
+            assert_eq!(s.primary_arg, arg);
+        }
+        assert!(lookup_os_exec_sink("python", "re.compile", "compile", false).is_none());
+
+        // JDBC stored-procedure preparation boundary
+        let jdbc = lookup_os_exec_sink("java", "connection.prepareCall", "prepareCall", false)
+            .expect("prepareCall must resolve as SQL boundary");
+        assert_eq!(jdbc.rule_id, 1);
+        assert_eq!(jdbc.hazard_mask, HAZ_SQLI);
+        assert_eq!(jdbc.primary_arg, Some(0));
+
+        // Outbound HTTP client boundaries
+        for (lang, full, leaf, arg) in [
+            ("python", "requests.get", "get", Some(0)),
+            ("python", "requests.put", "put", Some(0)),
+            ("python", "requests.request", "request", Some(1)),
+            ("python", "httpx.get", "get", Some(0)),
+            ("python", "httpx.request", "request", Some(1)),
+            ("python", "urllib.request.urlopen", "urlopen", Some(0)),
+            ("python", "aiohttp.request", "request", Some(1)),
+            ("go", "http.Get", "Get", Some(0)),
+            ("go", "http.NewRequest", "NewRequest", Some(1)),
+            (
+                "go",
+                "http.NewRequestWithContext",
+                "NewRequestWithContext",
+                Some(2),
+            ),
+            ("javascript", "fetch", "fetch", Some(0)),
+            ("javascript", "axios.post", "post", Some(0)),
+            ("csharp", "client.GetAsync", "GetAsync", Some(0)),
+            ("csharp", "wc.DownloadString", "DownloadString", Some(0)),
+        ] {
+            let s = lookup_os_exec_sink(lang, full, leaf, false)
+                .unwrap_or_else(|| panic!("{full} must resolve as outbound HTTP boundary"));
+            assert_eq!(s.rule_id, 5);
+            assert_eq!(s.hazard_mask, HAZ_SSRF);
+            assert_eq!(s.primary_arg, arg);
+        }
     }
 }

@@ -1,10 +1,11 @@
 //! Universal string-to-container split, PHP `array_keys`/`array_values` & `str_replace`
 //! character-transducer abstract interpretation, and PHP `filter_var` charset narrowing.
 
-use maple_abi::{ALL_INJECTION_HAZ, HAZ_LDAPI, MapleCharSet128 as Cs};
+use maple_abi::{ALL_INJECTION_HAZ, BIT_HTTP_PARAM, HAZ_LDAPI, MapleCharSet128 as Cs};
 use maple_lower::charset::unescape_literal_bytes;
 
 use crate::ir::{AllocKind, Callee, MirType, Operand, Place};
+use crate::state::val::ChannelKind;
 use crate::state::{
     InitState, MirVal, NumInterval, PredOrigin, PtrVal, RegionLife, StrDomain, StrPiece,
 };
@@ -83,6 +84,16 @@ impl<'a> FnAnalyzer<'a> {
     ) -> bool {
         let (lang, av) = (self.module.language, call.arg_vals);
         let php = matches!(lang, "php" | "php_only");
+
+        // 0. C++ `std::string(ptr)` / `push_back(ch)` / `append(...)` / `c_str()` / `data()`.
+        if matches!(lang, "c" | "cpp") && self.try_exec_cpp_string(leaf, full, call, state) {
+            return true;
+        }
+        // 0b. JSON parsers (`json.loads`, `JSON.parse`, `serde_json::from_str`, `json_decode`,
+        //     `json.Unmarshal`) & string/bytes decoders (`b'...'.decode(...)`, `str(x)`, `String(x)`).
+        if self.try_exec_json_and_decode(lang, leaf, full, call, state) {
+            return true;
+        }
 
         // 1. PHP `array_keys` / `array_values` (deterministic sorted key-value parity).
         if php && matches!(leaf, "array_keys" | "array_values") {
@@ -215,6 +226,33 @@ impl<'a> FnAnalyzer<'a> {
             return true;
         }
 
+        // 4b. String-partition 3-tuples: Go `strings.Cut(s, sep)` -> `(before, after, found)` and
+        //     Python `s.partition(sep)` / `s.rpartition(sep)` -> `(head, sep, tail)`.
+        if (lang == "go" && leaf == "cut" && is_gs && av.len() >= 2)
+            || (lang == "python"
+                && matches!(leaf, "partition" | "rpartition")
+                && av.len() == 1
+                && matches!(call.callee, Callee::Method { .. }))
+        {
+            let rv_p;
+            let (subj, sep, right, py_part) = if lang == "go" {
+                (&av[0], &av[1], false, false)
+            } else if let Callee::Method { receiver, .. } = call.callee {
+                rv_p = self.eval_operand(receiver, state, call.span).0;
+                (&rv_p, &av[0], leaf == "rpartition", true)
+            } else {
+                return false;
+            };
+            let (a, b, ok) = eval_partition_tuple(subj, sep, right, &state.mir);
+            let tuple = if py_part {
+                vec![a, sep.join(&MirVal::from_string("")), b]
+            } else {
+                vec![a, b, ok]
+            };
+            self.write_arr(call, tuple, None, state);
+            return true;
+        }
+
         // 5. Universal string-to-array split (`split`, `Split`, `explode`, `preg_split`, `strings.Split`).
         let rv_owned;
         let is_re = full.starts_with("re.") || full.contains(".re.");
@@ -301,6 +339,240 @@ impl<'a> FnAnalyzer<'a> {
         (out.may_be_null, out.definitely_null) = (false, false);
         let _ = m.write_place(&Place::Local(id), out, c.span, self.module);
     }
+
+    fn try_exec_cpp_string(
+        &mut self,
+        leaf: &str,
+        full: &str,
+        call: &CallCtx<'_>,
+        s: &mut ExecState,
+    ) -> bool {
+        let (av, sp) = (call.arg_vals, call.span);
+        let rc = match call.callee {
+            Callee::Method { receiver, .. } => Some(receiver),
+            _ => None,
+        };
+        if matches!(leaf, "string" | "wstring")
+            && (rc.is_none()
+                || full.starts_with("std.")
+                || full.contains("std::string")
+                || full.contains("std.string")
+                || call.is_new)
+        {
+            let mut o = av
+                .first()
+                .map_or_else(|| MirVal::from_string(""), |a| str_resolved_copy(a, &s.mir));
+            (o.ty, o.may_be_null, o.definitely_null, o.init) =
+                (MirType::Str, false, false, InitState::Init);
+            if call.is_new
+                && let Some(Operand::Copy(rp)) = rc
+            {
+                let _ = self.write_place_exec(rp, o.clone(), sp, s);
+            }
+            if let Some(d) = call.dest {
+                let _ = s.mir.write_place(&Place::Local(d), o, sp, self.module);
+            }
+            return true;
+        }
+        let Some(op) = rc else {
+            return false;
+        };
+        if matches!(leaf, "c_str" | "data") && av.is_empty() {
+            let mut o = str_resolved_copy(&self.eval_operand(op, s, sp).0, &s.mir);
+            (o.may_be_null, o.definitely_null, o.init) = (false, false, InitState::Init);
+            if let Some(d) = call.dest {
+                let _ = s.mir.write_place(&Place::Local(d), o, sp, self.module);
+            }
+            return true;
+        }
+        if matches!(leaf, "push_back" | "append") && !av.is_empty() {
+            let mut rv = self.eval_operand(op, s, sp).0;
+            let src = if leaf == "append" && av.len() >= 2 && av[0].ty.is_int() {
+                &av[1]
+            } else {
+                &av[0]
+            };
+            let (rd, ad) = (s.mir.resolve_str_domain(&rv), s.mir.resolve_str_domain(src));
+            let nd = if rd.is_unpopulated_clean() || rd.exact_lit.as_deref() == Some("") {
+                ad
+            } else {
+                StrDomain::concat(&[rd, ad])
+            };
+            rv.num.external = rv.num.external || src.num.external || nd.source_bits != 0;
+            (rv.str_dom, rv.init) = (nd.clone(), InitState::Init);
+            if let Some(p) = &rv.ptr
+                && p.region.index() < s.mir.regions.len()
+            {
+                if nd.is_tainted() || nd.exact_lit.is_some() {
+                    s.mir.taint_region_str(p.region, nd, false);
+                }
+                if leaf == "push_back" && !matches!(rv.ty, MirType::Str) {
+                    let r = &mut s.mir.regions[p.region.index()];
+                    let k = r.elems.keys().copied().max().map_or(0, |m| m + 1);
+                    r.write_elem(
+                        &NumInterval::exact(i128::from(k), i64_type()),
+                        av[0].clone(),
+                    );
+                }
+            }
+            if let Operand::Copy(rp) = op {
+                let _ = self.write_place_exec(rp, rv.clone(), sp, s);
+            }
+            if let Some(d) = call.dest {
+                let _ = s.mir.write_place(&Place::Local(d), rv, sp, self.module);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn try_exec_json_and_decode(
+        &mut self,
+        lang: &str,
+        leaf: &str,
+        full: &str,
+        call: &CallCtx<'_>,
+        s: &mut ExecState,
+    ) -> bool {
+        let (av, sp) = (call.arg_vals, call.span);
+        let has_json = full.contains("json");
+        let is_json = (lang == "python" && matches!(leaf, "loads" | "load") && has_json)
+            || (matches!(lang, "javascript" | "typescript") && leaf == "parse" && has_json)
+            || (lang == "rust"
+                && matches!(leaf, "from_str" | "from_slice" | "from_reader")
+                && full.contains("serde_json"))
+            || (matches!(lang, "php" | "php_only") && leaf == "json_decode")
+            || (lang == "go" && leaf == "unmarshal" && has_json);
+        if is_json && let Some(a0) = av.first() {
+            let dom = s.mir.resolve_str_domain(a0);
+            let tainted =
+                dom.source_bits != 0 || a0.num.external || a0.channel == ChannelKind::InputHttp;
+            let out = if let Some(id) = s.mir.alloc_region(
+                AllocKind::Object,
+                1,
+                None,
+                None,
+                Some("JsonObject".into()),
+                sp,
+            ) {
+                let r = &mut s.mir.regions[id.index()];
+                (r.life, r.init) = (RegionLife::Alive, InitState::Init);
+                let mut o = MirVal::from_ptr(PtrVal::new(id), MirType::Aggregate);
+                (o.may_be_null, o.definitely_null) = (false, false);
+                if tainted {
+                    let src = if dom.source_bits != 0 {
+                        dom.source_bits
+                    } else {
+                        BIT_HTTP_PARAM
+                    };
+                    let mut el = MirVal::tainted_str(
+                        src,
+                        ALL_INJECTION_HAZ,
+                        None,
+                        dom.origin_span.or(Some(sp)),
+                    )
+                    .with_channel(a0.channel);
+                    el.num.external = true;
+                    r.any_elem = Some(Box::new(el.clone()));
+                    (o.str_dom, o.num.external, o.channel) = (el.str_dom, true, a0.channel);
+                }
+                o
+            } else {
+                MirVal::unknown(MirType::Aggregate)
+            };
+            if lang == "go" && leaf == "unmarshal" && call.args.len() >= 2 {
+                self.write_out_arg(&call.args[1], av.get(1), out, s, sp);
+                if let Some(d) = call.dest {
+                    let mut err = MirVal::unknown(MirType::Aggregate);
+                    err.may_be_null = true;
+                    let _ = s.mir.write_place(&Place::Local(d), err, sp, self.module);
+                }
+            } else if let Some(d) = call.dest {
+                let _ = s.mir.write_place(&Place::Local(d), out, sp, self.module);
+            }
+            return true;
+        }
+        let py_dec = lang == "python"
+            && leaf == "decode"
+            && matches!(call.callee, Callee::Method { .. })
+            && !full.contains("base64");
+        let str_cast = !call.is_new
+            && av.len() == 1
+            && matches!(call.callee, Callee::Direct(_))
+            && ((lang == "python" && leaf == "str")
+                || (matches!(lang, "javascript" | "typescript") && leaf == "string"));
+        if py_dec || str_cast {
+            let src = if py_dec && let Callee::Method { receiver, .. } = call.callee {
+                self.eval_operand(receiver, s, sp).0
+            } else {
+                av[0].clone()
+            };
+            let mut o = str_resolved_copy(&src, &s.mir);
+            o.ty = MirType::Str;
+            if let Some(d) = call.dest {
+                let _ = s.mir.write_place(&Place::Local(d), o, sp, self.module);
+            }
+            return true;
+        }
+        false
+    }
+}
+
+fn str_resolved_copy(v: &MirVal, mir: &crate::state::MirState) -> MirVal {
+    let dom = mir.resolve_str_domain(v);
+    let mut o = v.clone();
+    (o.num.external, o.str_dom) = (v.num.external || dom.source_bits != 0, dom);
+    o
+}
+
+fn eval_partition_tuple(
+    subj: &MirVal,
+    sep: &MirVal,
+    right: bool,
+    mir: &crate::state::MirState,
+) -> (MirVal, MirVal, MirVal) {
+    let (sdom, ddom) = (mir.resolve_str_domain(subj), mir.resolve_str_domain(sep));
+    if sdom.source_bits == 0
+        && ddom.source_bits == 0
+        && let (Some(sl), Some(dl)) = (&sdom.exact_lit, &ddom.exact_lit)
+        && !dl.is_empty()
+    {
+        let hit = if right {
+            sl.rsplit_once(dl.as_str())
+        } else {
+            sl.split_once(dl.as_str())
+        };
+        return match hit {
+            Some((a, b)) => (
+                MirVal::from_string(a),
+                MirVal::from_string(b),
+                MirVal::from_bool(true),
+            ),
+            None => (
+                MirVal::from_string(sl.clone()),
+                MirVal::from_string(""),
+                MirVal::from_bool(false),
+            ),
+        };
+    }
+    let mut base = sdom;
+    (base.exact_lit, base.allowlist) = (None, None);
+    let (mut a, mut b) = (base.clone(), base);
+    if let Some(dl) = ddom.exact_lit.filter(|x| !x.is_empty()) {
+        if right {
+            b.exclude_substring(dl);
+        } else {
+            a.exclude_substring(dl);
+        }
+    }
+    let mk = |d: StrDomain| {
+        let mut v = MirVal::unknown(MirType::Str).with_channel(subj.channel);
+        (v.num.external, v.str_dom) = (subj.num.external || d.source_bits != 0, d);
+        v
+    };
+    let mut ok = MirVal::unknown(MirType::Bool);
+    ok.str_dom = StrDomain::numeric_clean();
+    (mk(a), mk(b), ok)
 }
 
 fn reg_of<'s>(v: &MirVal, s: &'s ExecState) -> Option<&'s crate::state::MemoryRegion> {
@@ -440,5 +712,27 @@ mod tests {
         assert!(has("python", py, RULE_CMDI) && has("javascript", js, RULE_XSS));
         assert!(has("java", jv, RULE_XSS) && has("csharp", cs, RULE_XSS));
         assert!(has("go", go, RULE_XSS) && has("php", ph, RULE_XSS));
+    }
+
+    #[test]
+    fn string_partition_cut_and_python_partition() {
+        let has = |l, s, r| scan(l, s).contains(&r);
+        let go_cut = "package p\nimport (\"net/http\";\"strings\")\nfunc H(w http.ResponseWriter,r *http.Request){a,b,_:=strings.Cut(r.URL.Query().Get(\"x\"),\":\");w.Write([]byte(\"<b>\"+a+b+\"</b>\"))}";
+        let go_cut_safe = "package p\nimport (\"net/http\";\"strings\")\nfunc H(w http.ResponseWriter,r *http.Request){a,_,_:=strings.Cut(\"hello:world\",\":\");w.Write([]byte(\"<b>\"+a+\"</b>\"))}";
+        let py_part = "import os\ndef f(request):\n    p=request.args.get('x').partition(':')\n    os.system(p[0])\n";
+        let py_rpart = "import os\ndef f(request):\n    p=request.args.get('x').rpartition('/')\n    os.system(p[2])\n";
+        assert!(has("go", go_cut, RULE_XSS) && !has("go", go_cut_safe, RULE_XSS));
+        assert!(has("python", py_part, RULE_CMDI) && has("python", py_rpart, RULE_CMDI));
+
+        let cpp_pb = "void f(std::string u){std::string d;size_t w=0;while(w<u.size()){d.push_back(u[w]);++w;}system(d.c_str());}";
+        let cpp_ctor = "void g(const char *p){std::string s=std::string(p);system(s.data());}";
+        let py_json = "import os, json\ndef f(request):\n    d = json.loads(request.body or b'{}')\n    os.system(d.get('cmd'))\n";
+        let py_dec =
+            "import os\ndef f(request):\n    s = request.body.decode('utf-8')\n    os.system(s)\n";
+        let js_json = "async function f(req,res){const d=JSON.parse(req.body||'{}');res.status(200).send('<b>'+d.name+'</b>');}";
+        let php_json = "<?php $d=json_decode($_POST['p'],true);system($d['c']);?>";
+        assert!(has("cpp", cpp_pb, RULE_CMDI) && has("cpp", cpp_ctor, RULE_CMDI));
+        assert!(has("python", py_json, RULE_CMDI) && has("python", py_dec, RULE_CMDI));
+        assert!(has("javascript", js_json, RULE_XSS) && has("php", php_json, RULE_CMDI));
     }
 }

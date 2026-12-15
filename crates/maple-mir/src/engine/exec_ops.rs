@@ -23,6 +23,9 @@ use super::{
     RULE_HARDCODED_SECRET, RULE_TLS_BYPASS, RULE_UNCONTROLLED_ALLOC, SinkCheckSpec,
 };
 
+/// Minimum provably-constant element/capacity count flagged as excessive (`CWE-789`).
+pub(super) const EXCESSIVE_CONST_ALLOC_COUNT: i128 = 100_000_000;
+
 /// Returns `true` for memory-managed languages where `new` / array / object allocation
 /// never returns `null` (throwing OOM / exception instead of returning a null pointer).
 fn is_managed_language(lang: &str) -> bool {
@@ -126,6 +129,7 @@ impl<'a> FnAnalyzer<'a> {
         if let Some(f) = fault {
             self.emit_mem_fault(f, span, state);
         }
+        let count_val = self.resolve_operand_bound(count_op, count_val);
 
         let eb = elem_bytes.max(1);
         let cap_elems = if count_val.num.is_known {
@@ -142,47 +146,12 @@ impl<'a> FnAnalyzer<'a> {
             )
         });
 
-        // Uncontrolled allocation check (`RULE_UNCONTROLLED_ALLOC = 40`, CWE-789) on unbounded external allocations.
+        // Uncontrolled / excessive allocation check (`RULE_UNCONTROLLED_ALLOC = 40`, CWE-789).
         if matches!(
             kind,
             AllocKind::Malloc | AllocKind::NewArray | AllocKind::Object
-        ) && count_val.num.external
-            && (!count_val.num.is_known
-                || count_val.num.hi.saturating_mul(i128::from(eb)) > MAX_SAFE_ALLOC_BYTES)
-        {
-            let max_elems = MAX_SAFE_ALLOC_BYTES / i128::from(eb);
-            let extra = count_val
-                .num
-                .sym
-                .as_ref()
-                .map(|s| {
-                    vec![SmtAtom::LinearCmp {
-                        lhs: LinearExpr::from_var(SmtVar(s.clone())),
-                        op: CmpOp::Gt,
-                        rhs: max_elems,
-                    }]
-                })
-                .unwrap_or_default();
-            if state.mir.is_fault_feasible(&extra) {
-                self.emit_finding(
-                    RULE_UNCONTROLLED_ALLOC,
-                    span,
-                    "External unbounded size passed to heap or array allocation without an upper bound."
-                        .to_string(),
-                    format!(
-                        "allocation count upper bound {} exceeds safe limit",
-                        count_val.num.hi
-                    ),
-                    true,
-                    vec![MirTraceStep {
-                        file_id: self.module.file_id,
-                        span,
-                        label: "unbounded allocation".to_string(),
-                    }],
-                );
-            } else {
-                self.refuted_count += 1;
-            }
+        ) {
+            self.check_uncontrolled_alloc_count(&count_val, eb, None, state, span);
         }
 
         let clean_cls = class_name.map(|c| simple_type_name(c).to_string());
@@ -304,6 +273,15 @@ impl<'a> FnAnalyzer<'a> {
 
         // Logical And / Or combining PredOrigins.
         if matches!(op, BinOp::And | BinOp::Or) {
+            if op == BinOp::Or
+                && let Some(val) = super::polyglot_ops::preserve_short_circuit_or_val(
+                    self.module.language,
+                    &lv,
+                    &rv,
+                )
+            {
+                return val;
+            }
             let (num, _) = NumInterval::eval_binop(op, &lv.num, &rv.num, MirType::Bool);
             let mut out = MirVal::unknown(MirType::Bool);
             out.num = num;
@@ -430,7 +408,8 @@ impl<'a> FnAnalyzer<'a> {
             };
             let lf = lift_float(&lv);
             let rf = lift_float(&rv);
-            let (fres, nfault) = FloatState::eval_binop(op, &lf, &rf);
+            let (mut fres, nfault) = FloatState::eval_binop(op, &lf, &rf);
+            bump_f32_ulp_overflow(op, &lf, &rf, &mut fres);
             if let Some(nf) = nfault {
                 let div_zero_external = rf.external || rf.val == Some(0.0);
                 let extra = if matches!(nf, NumericFault::DivByZero { .. }) && rv.flt.is_none() {
@@ -468,7 +447,12 @@ impl<'a> FnAnalyzer<'a> {
         }
 
         // Integer arithmetic (`Add`, `Sub`, `Mul`, `Div`, `Mod`, bitwise, shifts).
-        let eff_ty = if ty.is_int() {
+        let eff_ty = if matches!(right, Operand::ConstInt(_, _))
+            && let (MirType::Int { bits: lb, .. }, MirType::Int { bits: tb, .. }) = (&lv.ty, &ty)
+            && lb < tb
+        {
+            lv.ty.clone()
+        } else if ty.is_int() {
             ty.clone()
         } else if let Operand::Copy(Place::Local(id)) = left
             && let Some(loc) = self.func.locals.get(id.index())
@@ -879,6 +863,16 @@ impl<'a> FnAnalyzer<'a> {
             inner.ty.clone()
         });
         out.num = num;
+        if let Some(ref f) = inner.flt {
+            out.flt = Some(match op {
+                UnaryOp::Neg => {
+                    let mut nf = FloatState::range(-f.hi, -f.lo, f.external);
+                    nf.may_be_zero = f.may_be_zero;
+                    nf
+                }
+                _ => f.clone(),
+            });
+        }
         out.str_dom = StrDomain::numeric_clean();
         out
     }
@@ -1068,6 +1062,78 @@ impl<'a> FnAnalyzer<'a> {
         }
     }
 
+    pub(super) fn check_uncontrolled_alloc_count(
+        &mut self,
+        count_val: &MirVal,
+        elem_bytes: u32,
+        coll_label: Option<&str>,
+        state: &ExecState,
+        span: (u32, u32),
+    ) {
+        let eb = i128::from(elem_bytes.max(1));
+        let max_elems = MAX_SAFE_ALLOC_BYTES / eb;
+        let is_ext = count_val.num.external || count_val.str_dom.source_bits != 0;
+        let is_ext_huge = is_ext && (!count_val.num.is_known || count_val.num.hi > max_elems);
+        let is_const_huge =
+            count_val.num.is_known && count_val.num.lo >= EXCESSIVE_CONST_ALLOC_COUNT;
+        if !(is_ext_huge || is_const_huge) {
+            return;
+        }
+        let extra = if is_const_huge {
+            Vec::new()
+        } else {
+            count_val
+                .num
+                .sym
+                .as_ref()
+                .map(|s| {
+                    vec![SmtAtom::LinearCmp {
+                        lhs: LinearExpr::from_var(SmtVar(s.clone())),
+                        op: CmpOp::Gt,
+                        rhs: max_elems,
+                    }]
+                })
+                .unwrap_or_default()
+        };
+        if state.mir.is_fault_feasible(&extra) {
+            let (msg, step_lbl) = match (coll_label, is_const_huge && !is_ext) {
+                (Some(lbl), true) => (
+                    format!("Excessive constant initial capacity passed to `{lbl}`."),
+                    format!("excessive `{lbl}` allocation"),
+                ),
+                (Some(lbl), false) => (
+                    format!("Unbounded external initial capacity passed to `{lbl}`."),
+                    format!("unbounded `{lbl}` allocation"),
+                ),
+                (None, true) => (
+                    "Excessive constant size passed to heap or array allocation.".to_string(),
+                    "excessive constant allocation".to_string(),
+                ),
+                (None, false) => (
+                    "External unbounded size passed to heap or array allocation without an upper bound.".to_string(),
+                    "unbounded allocation".to_string(),
+                ),
+            };
+            self.emit_finding(
+                RULE_UNCONTROLLED_ALLOC,
+                span,
+                msg,
+                format!(
+                    "allocation count bound {} exceeds safe limit",
+                    count_val.num.hi
+                ),
+                true,
+                vec![MirTraceStep {
+                    file_id: self.module.file_id,
+                    span,
+                    label: step_lbl,
+                }],
+            );
+        } else {
+            self.refuted_count += 1;
+        }
+    }
+
     fn resolve_operand_bound(&self, op: &Operand, val: MirVal) -> MirVal {
         if !val.num.is_known
             && val.flt.is_none()
@@ -1077,6 +1143,47 @@ impl<'a> FnAnalyzer<'a> {
             return primitive_bound_to_val(bound);
         }
         val
+    }
+}
+
+/// Soundly over-approximates real-number overflow beyond `f32::MAX` (and below `-f32::MAX`)
+/// when IEEE-754 `f64` ULP absorption would otherwise collapse `(f32::MAX as f64) + k` back to
+/// `f32::MAX as f64`.
+fn bump_f32_ulp_overflow(op: BinOp, a: &FloatState, b: &FloatState, res: &mut FloatState) {
+    const F32_MAX: f64 = f32::MAX as f64;
+    const F32_OVER: f64 = (f32::MAX as f64) * 1.0001;
+    let (hi_over, lo_over, lo_under, hi_under) = match op {
+        BinOp::Add => (
+            (a.hi >= F32_MAX && b.hi > 0.0) || (b.hi >= F32_MAX && a.hi > 0.0),
+            (a.lo >= F32_MAX && b.lo > 0.0) || (b.lo >= F32_MAX && a.lo > 0.0),
+            (a.lo <= -F32_MAX && b.lo < 0.0) || (b.lo <= -F32_MAX && a.lo < 0.0),
+            (a.hi <= -F32_MAX && b.hi < 0.0) || (b.hi <= -F32_MAX && a.hi < 0.0),
+        ),
+        BinOp::Sub => (
+            a.hi >= F32_MAX && b.lo < 0.0,
+            a.lo >= F32_MAX && b.hi < 0.0,
+            a.lo <= -F32_MAX && b.hi > 0.0,
+            a.hi <= -F32_MAX && b.lo > 0.0,
+        ),
+        _ => return,
+    };
+    if hi_over && res.hi <= F32_MAX {
+        res.hi = F32_OVER;
+        if lo_over {
+            res.lo = F32_OVER;
+            res.val = Some(F32_OVER);
+        } else {
+            res.val = None;
+        }
+    }
+    if lo_under && res.lo >= -F32_MAX {
+        res.lo = -F32_OVER;
+        if hi_under {
+            res.hi = -F32_OVER;
+            res.val = Some(-F32_OVER);
+        } else {
+            res.val = None;
+        }
     }
 }
 
@@ -1166,6 +1273,24 @@ pub(super) fn extract_const_string_allowlist(
         out.push(lit.clone());
     }
     (!out.is_empty()).then_some(out)
+}
+
+pub(super) fn resolve_membership_needle_place(
+    op: &Operand,
+    val: &MirVal,
+    state: &ExecState,
+) -> Option<Place> {
+    if let Some(p) = val
+        .ptr
+        .as_ref()
+        .and_then(|ptr| state.addr_aliases.get(&ptr.region))
+    {
+        return Some(p.clone());
+    }
+    match op {
+        Operand::Copy(p) => Some(p.clone()),
+        _ => None,
+    }
 }
 
 pub(super) fn resolve_numeric_parser_ext(
@@ -1344,43 +1469,13 @@ void bad_dec() {
 
     #[test]
     fn f64_to_f32_truncation_rand_overflow_and_finite_set_narrowing() {
-        let c_f64_f32 = r#"
-float narrow_env() {
-    char *s = getenv("VAL");
-    double d = strtod(s, NULL);
-    float f = d;
-    return f;
-}
-"#;
+        let c_f64_f32 = "float narrow_env(){char *s=getenv(\"VAL\");double d=strtod(s,NULL);float f=d;return f;}";
         assert!(scan("c", c_f64_f32).contains(&RULE_INT_OVERFLOW));
-
-        let c_rand_ovf = r#"
-int rand_add() {
-    int n = rand();
-    return n + 1;
-}
-"#;
+        let c_rand_ovf = "int rand_add(){int n=rand();return n+1;}";
         assert!(scan("c", c_rand_ovf).contains(&RULE_INT_OVERFLOW));
-
-        let php_in_array = r#"<?php
-$cmd = $_GET['mode'];
-$allowed = array("status", "version");
-if (in_array($cmd, $allowed)) {
-    system("tool " . $cmd);
-}
-?>"#;
-        assert!(!scan("php", php_in_array).contains(&RULE_CMDI));
-
-        let js_includes = r#"
-const cp = require("child_process");
-function run(req) {
-    const mode = req.query.mode;
-    const allowed = ["status", "version"];
-    if (allowed.includes(mode)) {
-        cp.execSync("tool " + mode);
-    }
-}
-"#;
-        assert!(!scan("javascript", js_includes).contains(&RULE_CMDI));
+        let php_in = "<?php $cmd=$_GET['mode']; $allowed=array(\"status\",\"version\"); if(in_array($cmd,$allowed)){system(\"tool \".$cmd);} ?>";
+        assert!(!scan("php", php_in).contains(&RULE_CMDI));
+        let js_inc = "const cp=require(\"child_process\"); function run(req){const m=req.query.mode; const a=[\"status\",\"version\"]; if(a.includes(m)){cp.execSync(\"tool \"+m);}}";
+        assert!(!scan("javascript", js_inc).contains(&RULE_CMDI));
     }
 }

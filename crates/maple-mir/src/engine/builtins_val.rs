@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use maple_abi::{ALL_INJECTION_HAZ, BIT_FILE_INPUT, BIT_IPC_NET, HAZ_CMDI, HAZ_DESER};
 use maple_lower::catalog;
 use maple_vm::oracle::SinkGrammar;
-use maple_vm::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
+use maple_vm::smt::{LinearExpr, SmtVar};
 
 use crate::ir::{AllocKind, Callee, MirFn, MirType, Operand, Place};
 use crate::state::numeric::resolve_primitive_type_bound;
@@ -16,17 +16,14 @@ use crate::state::{FloatState, InitState, MirVal, NumInterval, PredOrigin, PtrVa
 use super::exec::ExecState;
 use super::exec_ops::{
     build_parsed_numeric_val, extract_const_string_allowlist, primitive_bound_to_val,
-    resolve_numeric_parser_ext,
+    resolve_membership_needle_place, resolve_numeric_parser_ext,
 };
 use super::helpers::{
     base64_decode_str, base64_encode_bytes, format_str_domain, i64_type, immediate_int_cast_target,
     is_ipc_db_result_method, is_os_input_stream_ctor, primitive_numeric_type,
     resolve_numeric_parser_type,
 };
-use super::{
-    CallCtx, FnAnalyzer, MAX_SAFE_ALLOC_BYTES, MirTraceStep, RULE_CMDI, RULE_DESER,
-    RULE_UNCONTROLLED_ALLOC, ResolvedCalleeInfo, SinkCheckSpec,
-};
+use super::{CallCtx, FnAnalyzer, RULE_CMDI, RULE_DESER, ResolvedCalleeInfo, SinkCheckSpec};
 
 impl<'a> FnAnalyzer<'a> {
     pub(super) fn try_exec_runtime_builtin(
@@ -703,6 +700,12 @@ impl<'a> FnAnalyzer<'a> {
 
         // 0i. Small-string & Base64 micro-evaluator (`getBytes`, `new String(x)`, `charAt`, `substring`, Base64 encode/decode).
         if leaf == "getbytes"
+            && !matches!(
+                info.recv_type_lower.as_deref(),
+                Some(t) if t.contains("rng") || t.contains("random")
+            )
+            && !full.contains("rng")
+            && !full.contains("random")
             && let Callee::Method { receiver, .. } = callee
         {
             let (rv, _) = self.eval_operand(receiver, state, span);
@@ -1020,6 +1023,11 @@ impl<'a> FnAnalyzer<'a> {
             return true;
         }
 
+        // 15a. Polyglot Go/JS/TS/Rust value, tuple-return, and typed-buffer ops.
+        if self.try_exec_polyglot_op(info, call, state) {
+            return true;
+        }
+
         // 15b. Universal string splits, PHP `array_keys`/`array_values`, character-transducer `str_replace`, and PHP `filter_var`.
         if self.try_exec_str_transducer(&leaf, &full, call, state) {
             return true;
@@ -1050,12 +1058,15 @@ impl<'a> FnAnalyzer<'a> {
                     .as_deref()
                     .is_some_and(|t| t.contains(needle))
         };
-        let is_random_recv = has_recv_tag("random")
+        let is_secure_random = has_recv_tag("securerandom")
+            || has_recv_tag("rngcrypto")
+            || has_recv_tag("randomnumbergenerator");
+        let is_random_recv = is_secure_random
+            || has_recv_tag("random")
             || info
                 .recv_expr_lower
                 .as_deref()
                 .is_some_and(|r| r.contains("random"));
-        let is_secure_random = has_recv_tag("securerandom");
 
         // 17a. C# `T.TryParse(str, out result)` -> write exact-width parsed value to out-param.
         if leaf == "tryparse"
@@ -1234,41 +1245,12 @@ impl<'a> FnAnalyzer<'a> {
         state: &ExecState,
         span: (u32, u32),
     ) -> bool {
-        let limit = MAX_SAFE_ALLOC_BYTES / 4;
         let is_num = cap_v.ptr.is_none()
             && !matches!(cap_v.ty, MirType::Str)
             && cap_v.str_dom.exact_lit.is_none()
             && (cap_v.ty.is_int() || cap_v.num.is_known || cap_v.num.external);
-        let is_ext = cap_v.num.external || cap_v.str_dom.source_bits != 0;
-        if is_num && is_ext && (!cap_v.num.is_known || cap_v.num.hi > limit) {
-            let extra = cap_v
-                .num
-                .sym
-                .as_ref()
-                .map(|s| {
-                    vec![SmtAtom::LinearCmp {
-                        lhs: LinearExpr::from_var(SmtVar(s.clone())),
-                        op: CmpOp::Gt,
-                        rhs: limit,
-                    }]
-                })
-                .unwrap_or_default();
-            if state.mir.is_fault_feasible(&extra) {
-                self.emit_finding(
-                    RULE_UNCONTROLLED_ALLOC,
-                    span,
-                    format!("Unbounded external initial capacity passed to `{label}`."),
-                    format!("capacity upper bound {} exceeds safe limit", cap_v.num.hi),
-                    true,
-                    vec![MirTraceStep {
-                        file_id: self.module.file_id,
-                        span,
-                        label: format!("unbounded `{label}` allocation"),
-                    }],
-                );
-            } else {
-                self.refuted_count += 1;
-            }
+        if is_num {
+            self.check_uncontrolled_alloc_count(cap_v, 4, Some(label), state, span);
         }
         is_num
     }
@@ -1311,24 +1293,26 @@ impl<'a> FnAnalyzer<'a> {
             }
             Some(v.clone())
         };
-        let range2 = |a0: &MirVal, a1: &MirVal| -> (i128, i128) {
-            if a0.num.is_known && a1.num.is_known && a0.num.lo == a1.num.hi {
-                return (a0.num.lo, a0.num.lo);
-            }
-            let lo = if a0.num.is_known {
-                a0.num.lo
-            } else {
-                i128::from(i32::MIN)
-            };
-            let hi = if a1.num.is_known {
-                a1.num.hi.saturating_sub(1)
-            } else {
-                i128::from(i32::MAX)
-            };
-            if lo <= hi {
-                (lo, hi)
-            } else {
-                (i128::from(i32::MIN), i128::from(i32::MAX))
+        let (min32, max32) = (i128::from(i32::MIN), i128::from(i32::MAX));
+        let range_args = |default_lo: i128| -> (i128, i128) {
+            match (res_arg(0), res_arg(1)) {
+                (None, _) => (default_lo, max32),
+                (Some(m), None) if m.num.is_known && m.num.hi > 0 => (0, m.num.hi - 1),
+                (Some(a0), Some(a1))
+                    if a0.num.is_known && a1.num.is_known && a0.num.lo == a1.num.hi =>
+                {
+                    (a0.num.lo, a0.num.lo)
+                }
+                (Some(a0), Some(a1)) => {
+                    let lo = if a0.num.is_known { a0.num.lo } else { min32 };
+                    let hi = if a1.num.is_known {
+                        a1.num.hi.saturating_sub(1)
+                    } else {
+                        max32
+                    };
+                    if lo <= hi { (lo, hi) } else { (min32, max32) }
+                }
+                _ => (0, max32),
             }
         };
 
@@ -1355,36 +1339,67 @@ impl<'a> FnAnalyzer<'a> {
             (v, matches!(leaf, "rand" | "random"))
         } else if is_random_recv {
             let v = match leaf {
-                "next" if lang == "csharp" => {
-                    let (lo, hi) = match (res_arg(0), res_arg(1)) {
-                        (Some(m), None) if m.num.is_known && m.num.hi > 0 => (0, m.num.hi - 1),
-                        (Some(a0), Some(a1)) => range2(&a0, &a1),
-                        _ => (0, i128::from(i32::MAX)),
-                    };
-                    mk_int(lo, hi, i32_t)
+                "next" | "getint32" if lang == "csharp" => {
+                    if call.args.is_empty()
+                        && let Some(cty) = call
+                            .dest
+                            .and_then(|d| immediate_int_cast_target(self.func, d, 32))
+                    {
+                        MirVal::tainted_int(cty, None)
+                    } else {
+                        let (lo, hi) = range_args(0);
+                        mk_int(lo, hi, i32_t)
+                    }
                 }
                 "nextint" => {
-                    let (lo, hi) = match (res_arg(0), res_arg(1)) {
-                        (None, _) => (i128::from(i32::MIN), i128::from(i32::MAX)),
-                        (Some(b), None) if b.num.is_known && b.num.hi > 0 => (0, b.num.hi - 1),
-                        (Some(a0), Some(a1)) => range2(&a0, &a1),
-                        _ => (0, i128::from(i32::MAX)),
-                    };
+                    let (lo, hi) = range_args(i128::from(i32::MIN));
                     mk_int(lo, hi, i32_t)
                 }
                 "nextlong" | "nextint64" => match (res_arg(0), res_arg(1)) {
                     (Some(m), None) if m.num.is_known && m.num.hi > 0 => {
                         mk_int(0, m.num.hi - 1, i64_type())
                     }
-                    (Some(a0), Some(a1))
-                        if a0.num.is_known && a1.num.is_known && a0.num.lo < a1.num.hi =>
+                    (Some(a), Some(b))
+                        if a.num.is_known && b.num.is_known && a.num.lo < b.num.hi =>
                     {
-                        mk_int(a0.num.lo, a1.num.hi - 1, i64_type())
+                        mk_int(a.num.lo, b.num.hi - 1, i64_type())
                     }
                     _ => MirVal::tainted_int(i64_type(), None),
                 },
                 "nextfloat" | "nextsingle" => mk_flt(32),
                 "nextdouble" => mk_flt(64),
+                "nextbytes" | "getbytes" | "getnonzerobytes" | "fill" => {
+                    let elem = MirVal::tainted_int(
+                        MirType::Int {
+                            bits: 8,
+                            signed: lang != "csharp",
+                        },
+                        None,
+                    );
+                    if let Some(ptr) = call.arg_vals.first().and_then(|a| a.ptr.as_ref())
+                        && let Some(reg) = state.mir.regions.get_mut(ptr.region.index())
+                    {
+                        reg.elems.clear();
+                        reg.any_elem = Some(Box::new(elem));
+                        reg.init = InitState::Init;
+                        MirVal::unknown(MirType::Void)
+                    } else if leaf == "getbytes"
+                        && let Some(ptr) = self.alloc_obj_ptr(None, call.span, state)
+                    {
+                        let reg = &mut state.mir.regions[ptr.region.index()];
+                        (reg.any_elem, reg.init) = (Some(Box::new(elem)), InitState::Init);
+                        let mut out = MirVal::from_ptr(ptr, MirType::Ptr { elem_bits: Some(8) });
+                        (out.may_be_null, out.definitely_null) = (false, false);
+                        out
+                    } else {
+                        MirVal::unknown(MirType::Void)
+                    }
+                }
+                "create" if is_secure_random => {
+                    let mut out = MirVal::unknown(MirType::Aggregate);
+                    out.ptr = self.alloc_obj_ptr(Some("RandomNumberGenerator"), call.span, state);
+                    out
+                }
                 _ => return None,
             };
             (v, !is_secure_random)
@@ -1441,46 +1456,35 @@ fn val_is_external_numeric(v: &MirVal, state: &ExecState) -> bool {
     state.mir.resolve_str_domain(v).source_bits != 0
         || v.num.external
         || v.flt.as_ref().is_some_and(|f| f.external)
+        || v.ptr
+            .as_ref()
+            .and_then(|p| state.mir.regions.get(p.region.index()))
+            .is_some_and(|r| r.any_elem.as_deref().is_some_and(|e| e.num.external))
 }
 
 /// Unwraps compiler-generated temporary locals (`_t*`) across cast/copy chains so
-/// `Math.Abs((long)data)` attaches to `Place::Local(data)` while `Math.Abs(data)` never
-/// jumps past a named user variable into an earlier cast source.
+/// `Math.Abs((long)data)` attaches to `Place::Local(data)` while never jumping past a named local.
 fn unwrap_abs_target_place(op: &Operand, state: &ExecState, func: &MirFn) -> Option<Place> {
     let Operand::Copy(mut place) = op.clone() else {
         return None;
     };
     for _ in 0..8 {
-        if let Place::Local(id) = &place {
-            if !func
-                .locals
-                .get(id.index())
-                .is_some_and(|l| l.name.starts_with("_t"))
-            {
-                break;
-            }
-            if let Some(orig) = state
-                .cast_sources
-                .get(id)
-                .or_else(|| state.copy_aliases.get(id))
-            {
-                place = orig.clone();
-                continue;
-            }
+        let Place::Local(id) = &place else { break };
+        if !func
+            .locals
+            .get(id.index())
+            .is_some_and(|l| l.name.starts_with("_t"))
+        {
+            break;
         }
-        break;
+        let Some(orig) = state
+            .cast_sources
+            .get(id)
+            .or_else(|| state.copy_aliases.get(id))
+        else {
+            break;
+        };
+        place = orig.clone();
     }
     Some(place)
-}
-
-fn resolve_membership_needle_place(op: &Operand, val: &MirVal, state: &ExecState) -> Option<Place> {
-    if let Some(ptr) = &val.ptr
-        && let Some(aliased) = state.addr_aliases.get(&ptr.region)
-    {
-        return Some(aliased.clone());
-    }
-    match op {
-        Operand::Copy(p) => Some(p.clone()),
-        _ => None,
-    }
 }

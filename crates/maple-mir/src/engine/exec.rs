@@ -9,7 +9,8 @@ use crate::ir::{
     AllocKind, BlockId, LocalId, MirInst, MirInstKind, MirTerm, MirType, Operand, Place, Rvalue,
 };
 use crate::state::{
-    InitState, MemFault, MirVal, NumInterval, PtrVal, RegionId, RegionLife, StrDomain,
+    ChannelKind, InitState, MemFault, MirState, MirVal, NumInterval, PtrVal, RegionId, RegionLife,
+    StrDomain,
 };
 
 pub(super) use super::exec_state::{CallInst, ExecState, FreeOrigin};
@@ -144,6 +145,7 @@ impl<'a> FnAnalyzer<'a> {
                         self.check_route_return_output(&ret_val, *span, &state);
                     }
                     self.check_memory_leaks(&state, *span);
+                    self.check_resource_leaks(&state, *span);
                 }
                 MirTerm::Unreachable => {}
             }
@@ -286,6 +288,7 @@ impl<'a> FnAnalyzer<'a> {
         let refined_mir = state.mir.refine_edge(&eff_cond, eff_true, self.module)?;
         let mut next = state.clone();
         next.mir = refined_mir;
+        preserve_channel_handles_after_refine(&state.mir, &mut next.mir);
 
         // Propagate branch refinements across live value-copy aliases (`arg = data`).
         let mut updated_locals: Vec<(LocalId, MirVal)> = Vec::new();
@@ -297,6 +300,12 @@ impl<'a> FnAnalyzer<'a> {
             }
         }
         for (src_id, refined_val) in updated_locals {
+            if refined_val.num.is_known && refined_val.num.lo > 0 {
+                let sym = format!("local_{}", src_id.0);
+                for r in &mut next.mir.regions {
+                    r.advance_init_from_sym_bound(&sym, refined_val.num.lo);
+                }
+            }
             // Forward: `alias = src_id` -> update `alias`
             let forward_targets: Vec<LocalId> = next
                 .copy_aliases
@@ -456,6 +465,21 @@ impl<'a> FnAnalyzer<'a> {
                         if let Some(ref unk) = reg.any_elem {
                             return ((**unk).clone(), None);
                         }
+                        if base_val.channel == ChannelKind::OutputHttp {
+                            return (
+                                MirVal::unknown(MirType::Unknown)
+                                    .with_channel(ChannelKind::OutputHttp),
+                                None,
+                            );
+                        }
+                        if let Some(ch_val) =
+                            super::channels::propagate_input_channel_access(&base_val, span)
+                        {
+                            return (ch_val, None);
+                        }
+                        if base_val.str_dom.source_bits != 0 {
+                            return (base_val, None);
+                        }
                         return (MirVal::unknown(MirType::Unknown), None);
                     }
                     let mut bounds_fault = None;
@@ -490,6 +514,7 @@ impl<'a> FnAnalyzer<'a> {
                             .map(|f| MemFault::NullDeref { span, desc: f.3 })
                     });
                     let eff_idx = combine_ptr_idx(&ptr.offset_elems, &idx_val.num);
+                    let bounds_fault = bounds_fault.or_else(|| reg.check_elem_init(&eff_idx, span));
                     let elem = reg.read_elem(&eff_idx).unwrap_or_else(|| {
                         if base_val.str_dom.source_bits != 0 {
                             base_val.clone()
@@ -1303,5 +1328,167 @@ impl<'a> FnAnalyzer<'a> {
         let _ = state
             .mir
             .write_place(&Place::Local(dest), val, span, self.module);
+    }
+}
+
+/// Preserves monotonic `InputHttp` / `OutputHttp` channel provenance when branch refinement
+/// (`MirState::refine_edge` -> `write_place`) materializes synthetic object regions for nested
+/// field/index predicates such as `if (req.QueryString["id"] != null)`.
+fn preserve_channel_handles_after_refine(old: &MirState, new: &mut MirState) {
+    let old_reg_len = old.regions.len();
+    let mut synth_roots: Vec<(RegionId, ChannelKind, StrDomain)> = Vec::new();
+
+    for (idx, old_val) in old.locals.iter().enumerate() {
+        if old_val.channel == ChannelKind::None {
+            continue;
+        }
+        if let Some(new_val) = new.locals.get_mut(idx) {
+            restore_channel_root(old_val, new_val, old_reg_len, &mut synth_roots);
+        }
+    }
+    for (name, old_val) in &old.globals {
+        if old_val.channel == ChannelKind::None {
+            continue;
+        }
+        if let Some(new_val) = new.globals.get_mut(name) {
+            restore_channel_root(old_val, new_val, old_reg_len, &mut synth_roots);
+        }
+    }
+
+    let mut visited = 0usize;
+    while let Some((rid, ch, src_dom)) = synth_roots.pop() {
+        if visited >= 16 || rid.index() < old_reg_len || rid.index() >= new.regions.len() {
+            continue;
+        }
+        visited += 1;
+        let reg = &mut new.regions[rid.index()];
+        for fv in reg
+            .fields
+            .values_mut()
+            .chain(reg.elems.values_mut())
+            .chain(reg.any_elem.as_deref_mut())
+        {
+            if let Some(sub_ptr) = &fv.ptr
+                && sub_ptr.region.index() >= old_reg_len
+            {
+                fv.channel = ch;
+                if ch == ChannelKind::InputHttp {
+                    fv.num.external = true;
+                    if fv.str_dom.source_bits == 0 {
+                        fv.str_dom = src_dom.clone();
+                    }
+                }
+                synth_roots.push((sub_ptr.region, ch, src_dom.clone()));
+            } else if ch == ChannelKind::InputHttp
+                && !fv.definitely_null
+                && fv.str_dom.source_bits == 0
+                && fv.str_dom.exact_lit.is_none()
+                && fv.str_dom.allowlist.is_none()
+            {
+                let saved_cs = fv.str_dom.charset;
+                let saved_excl = std::mem::take(&mut fv.str_dom.excluded_substrings);
+                let saved_canon = fv.str_dom.canonicalized;
+                fv.str_dom = src_dom.clone();
+                fv.str_dom.intersect_charset(saved_cs);
+                for ex in saved_excl {
+                    fv.str_dom.exclude_substring(ex);
+                }
+                fv.str_dom.canonicalized |= saved_canon;
+                fv.channel = ChannelKind::InputHttp;
+                fv.num.external = true;
+            } else if ch == ChannelKind::OutputHttp && fv.channel == ChannelKind::None {
+                fv.channel = ChannelKind::OutputHttp;
+            }
+        }
+    }
+}
+
+fn restore_channel_root(
+    old_val: &MirVal,
+    new_val: &mut MirVal,
+    old_reg_len: usize,
+    synth_roots: &mut Vec<(RegionId, ChannelKind, StrDomain)>,
+) {
+    if old_val.ptr.is_none()
+        && let Some(ref ptr) = new_val.ptr
+        && ptr.region.index() >= old_reg_len
+    {
+        if new_val.channel == ChannelKind::None {
+            new_val.channel = old_val.channel;
+        }
+        if old_val.channel == ChannelKind::InputHttp {
+            new_val.num.external |= old_val.num.external;
+            if new_val.str_dom.source_bits == 0 && old_val.str_dom.source_bits != 0 {
+                new_val.str_dom = old_val.str_dom.clone();
+            }
+        }
+        synth_roots.push((ptr.region, old_val.channel, old_val.str_dom.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        RULE_INT_OVERFLOW, RULE_RESOURCE_EXHAUSTION, RULE_UNCONTROLLED_ALLOC,
+        analyze_workspace_mir, lower_file_to_mir,
+    };
+
+    fn rules(lang: &'static str, src: &str) -> Vec<u32> {
+        let mut p = ironoak::Parser::new(ironoak::Language::by_name(lang).expect("lang"));
+        let tree = p.parse(src).expect("parse");
+        let m = lower_file_to_mir(0, lang, "sample", &tree, src);
+        analyze_workspace_mir(&[m], &[None], 1)
+            .findings
+            .into_iter()
+            .map(|f| f.rule_id)
+            .collect()
+    }
+
+    #[test]
+    fn csharp_loop_bound_const_alloc_random_and_f32_ulp_truncation() {
+        let loop_bad = "class C{public void Bad(HttpRequest req,HttpResponse resp){int count=int.MinValue;if(req.QueryString[\"id\"]!=null){try{count=int.Parse(req.QueryString[\"id\"]);}catch(FormatException e){}}for(int i=0;i<count;i++){IO.WriteLine(\"Hi\");}}}";
+        let loop_safe = "class C{public void Good(HttpRequest req,HttpResponse resp){int count=int.MinValue;if(req.QueryString[\"id\"]!=null){try{count=int.Parse(req.QueryString[\"id\"]);}catch(FormatException e){}}if(count>0&&count<=20){for(int i=0;i<count;i++){IO.WriteLine(\"Hi\");}}}}";
+        let loop_const = "class C{public void Const(){int count=2;for(int i=0;i<count;i++){IO.WriteLine(\"Hi\");}}}";
+        assert!(rules("csharp", loop_bad).contains(&RULE_RESOURCE_EXHAUSTION));
+        assert!(!rules("csharp", loop_safe).contains(&RULE_RESOURCE_EXHAUSTION));
+        assert!(!rules("csharp", loop_const).contains(&RULE_RESOURCE_EXHAUSTION));
+
+        let cs_list_huge = "class C{void F(){var a=new ArrayList(int.MaxValue);}}";
+        let cs_arr_huge = "class C{void F(){int[] a=new int[int.MaxValue];}}";
+        let cs_arr_ok = "class C{void F(){byte[] a=new byte[65536];var b=new ArrayList(1024);}}";
+        let java_arr_huge = "class C{void f(){int[] a=new int[Integer.MAX_VALUE];}}";
+        let java_list_huge = "class C{void f(){ArrayList a=new ArrayList(Integer.MAX_VALUE);}}";
+        let java_ok = "class C{void f(){int[] a=new int[1024];ArrayList b=new ArrayList(1024);}}";
+        assert!(rules("csharp", cs_list_huge).contains(&RULE_UNCONTROLLED_ALLOC));
+        assert!(rules("csharp", cs_arr_huge).contains(&RULE_UNCONTROLLED_ALLOC));
+        assert!(!rules("csharp", cs_arr_ok).contains(&RULE_UNCONTROLLED_ALLOC));
+        assert!(rules("java", java_arr_huge).contains(&RULE_UNCONTROLLED_ALLOC));
+        assert!(rules("java", java_list_huge).contains(&RULE_UNCONTROLLED_ALLOC));
+        assert!(!rules("java", java_ok).contains(&RULE_UNCONTROLLED_ALLOC));
+
+        let rnd_ovf = "class C{void F(){byte d=(byte)(new Random()).Next();byte r=(byte)(d+1);}}";
+        let rnd_safe = "class C{void F(){byte d=(byte)(new Random()).Next();if(d<byte.MaxValue){byte r=(byte)(d+1);}}}";
+        let rng_bytes = "class C{void F(){byte[] b=new byte[4];new RNGCryptoServiceProvider().GetBytes(b);int d=BitConverter.ToInt32(b,0);int r=d+1;}}";
+        let rnd_next_bytes = "class C{void F(){byte[] b=new byte[4];new Random().NextBytes(b);byte d=b[0];byte r=(byte)(d+1);}}";
+        let rng_int32 =
+            "class C{void F(){int d=RandomNumberGenerator.GetInt32(int.MaxValue);int r=d*2;}}";
+        assert!(rules("csharp", rnd_ovf).contains(&RULE_INT_OVERFLOW));
+        assert!(!rules("csharp", rnd_safe).contains(&RULE_INT_OVERFLOW));
+        let rng_f = rules("csharp", rng_bytes);
+        assert!(rng_f.contains(&RULE_INT_OVERFLOW) && !rng_f.contains(&18));
+        assert!(rules("csharp", rnd_next_bytes).contains(&RULE_INT_OVERFLOW));
+        let rng32_f = rules("csharp", rng_int32);
+        assert!(rng32_f.contains(&RULE_INT_OVERFLOW) && !rng32_f.contains(&18));
+
+        let flt_add = "class C{void F(){double data=float.MaxValue+5;IO.WriteLine((float)data);}}";
+        let flt_dbl = "class C{void F(){double data=Double.MaxValue;IO.WriteLine((float)data);}}";
+        let flt_neg = "class C{void F(){double data=-float.MaxValue-5;IO.WriteLine((float)data);}}";
+        let flt_ok = "class C{void F(){double data=2.0;IO.WriteLine((float)data);}}";
+        let flt_guarded = "class C{void F(){double data=double.Parse(Environment.GetEnvironmentVariable(\"V\"));if(Math.Abs(data)<=float.MaxValue){IO.WriteLine((float)data);}}}";
+        assert!(rules("csharp", flt_add).contains(&RULE_INT_OVERFLOW));
+        assert!(rules("csharp", flt_dbl).contains(&RULE_INT_OVERFLOW));
+        assert!(rules("csharp", flt_neg).contains(&RULE_INT_OVERFLOW));
+        assert!(!rules("csharp", flt_ok).contains(&RULE_INT_OVERFLOW));
+        assert!(!rules("csharp", flt_guarded).contains(&RULE_INT_OVERFLOW));
     }
 }

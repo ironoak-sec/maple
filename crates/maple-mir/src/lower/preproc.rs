@@ -9,13 +9,18 @@ use crate::ir::{MirInstKind, MirType, Operand, Place, Rvalue};
 
 use super::{FnBuilder, MAX_DEFINE_DEPTH, parse_mir_type, slice_span};
 
+const U64_TY: MirType = MirType::Int {
+    bits: 64,
+    signed: false,
+};
+
 // =============================================================================
 // C/C++ Preprocessor `#define` & `union` Extraction
 // =============================================================================
 
 /// Extracts simple object-like C/C++ `#define NAME VALUE` definitions.
 pub(super) fn extract_c_defines(source: &str) -> HashMap<String, String> {
-    let mut out = HashMap::new();
+    let mut out: HashMap<String, String> = HashMap::new();
     let logical_lines = join_backslash_lines(source);
 
     for line in logical_lines {
@@ -41,17 +46,79 @@ pub(super) fn extract_c_defines(source: &str) -> HashMap<String, String> {
         }
         let name = &rest[..name_len];
         let after_name = &rest[name_len..];
-        // Skip function-like macros `#define FOO(x) ...` where `(` immediately follows `NAME`.
-        if after_name.starts_with('(') {
-            continue;
-        }
-        let stripped = strip_c_comments(after_name);
-        let val = stripped.trim();
+        let val_owned: String;
+        let val = if after_name.starts_with('(') {
+            // Only record trivial 1-to-1 forwarding function-like macros (`#define REMOVE(x) remove(x)`).
+            let Some(target) = extract_forwarding_macro_target(after_name) else {
+                continue;
+            };
+            val_owned = target;
+            val_owned.as_str()
+        } else {
+            val_owned = strip_c_comments(after_name);
+            val_owned.trim()
+        };
         if !val.is_empty() {
-            out.insert(name.to_string(), val.to_string());
+            // When `#ifndef _WIN32 ... #else ... #endif` defines both `open` and `_open`,
+            // preserve the canonical non-underscore POSIX target.
+            let keep_posix = out.get(name).is_some_and(|prev| {
+                is_simple_ident(prev)
+                    && !prev.starts_with('_')
+                    && val.strip_prefix('_').is_some_and(|s| s == prev)
+            });
+            if !keep_posix {
+                out.insert(name.to_string(), val.to_string());
+            }
         }
     }
     out
+}
+
+/// Recognizes trivial 1-to-1 forwarding function-like macros such as
+/// `#define REMOVE(x) remove(x)`, `#define FOPEN(p, m) fopen(p, m)`, or
+/// `#define LOG(...) printf(__VA_ARGS__)` and returns the target function identifier.
+fn extract_forwarding_macro_target(after_name: &str) -> Option<String> {
+    let close = find_matching_delim(after_name, 0, b'(', b')')?;
+    let params_str = after_name[1..close].trim();
+    let params: Vec<&str> = if params_str.is_empty() {
+        Vec::new()
+    } else {
+        params_str.split(',').map(str::trim).collect()
+    };
+    if !params.iter().all(|&p| p == "..." || is_simple_ident(p)) {
+        return None;
+    }
+    let body_raw = strip_c_comments(&after_name[close + 1..]);
+    let body = strip_outer_parens(body_raw.trim());
+    let open_call = body.find('(')?;
+    let close_call = find_matching_delim(body, open_call, b'(', b')')?;
+    if !body[close_call + 1..].trim().is_empty() {
+        return None;
+    }
+    let target = body[..open_call].trim();
+    if !is_qualified_ident(target) {
+        return None;
+    }
+    let call_args_str = body[open_call + 1..close_call].trim();
+    let call_args: Vec<&str> = if call_args_str.is_empty() {
+        Vec::new()
+    } else {
+        call_args_str
+            .split(',')
+            .map(|a| strip_outer_parens(a.trim()))
+            .collect()
+    };
+    if params.len() != call_args.len() {
+        return None;
+    }
+    let matches = params.iter().zip(call_args.iter()).all(|(&p, &a)| {
+        if p == "..." {
+            a == "__VA_ARGS__"
+        } else {
+            p == a
+        }
+    });
+    matches.then(|| target.to_string())
 }
 
 fn join_backslash_lines(source: &str) -> Vec<String> {
@@ -466,6 +533,34 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
         if let Some(arg) = extract_sizeof_arg(s) {
             return Some(self.lower_sizeof_text(arg, sp));
         }
+        if let Some(after_amp) = s.strip_prefix('&')
+            && !after_amp.starts_with('&')
+        {
+            let target_name = strip_outer_parens(after_amp.trim());
+            if is_simple_ident(target_name) {
+                let place = if let Some(id) = self.lookup_local(target_name) {
+                    self.local_place(id)
+                } else if let Some(&gid) = self.mctx.global_by_name.get(target_name) {
+                    Place::Global(gid)
+                } else {
+                    return None;
+                };
+                let elem_bits = self
+                    .place_type(&place)
+                    .byte_width()
+                    .filter(|&b| b > 0)
+                    .and_then(|b| u8::try_from(b * 8).ok());
+                let tmp = self.alloc_temp(MirType::Ptr { elem_bits }, sp);
+                self.emit(
+                    MirInstKind::Assign {
+                        dest: tmp,
+                        rvalue: Rvalue::AddrOf(place),
+                    },
+                    sp,
+                );
+                return Some(Operand::Copy(Place::Local(tmp)));
+            }
+        }
         if is_simple_ident(s) {
             if self.mctx.defines.contains_key(s)
                 && let Some(op) = self.lower_define_value(s, sp, depth + 1)
@@ -487,6 +582,9 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             if let Some(&gid) = self.mctx.global_by_name.get(s) {
                 return Some(Operand::Copy(Place::Global(gid)));
             }
+            return Some(Operand::FnRef(s.to_string()));
+        }
+        if is_qualified_ident(s) {
             return Some(Operand::FnRef(s.to_string()));
         }
 
@@ -526,8 +624,103 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
             if is_simple_ident(trimmed) {
                 return self.resolve_define_callee(trimmed, depth + 1);
             }
+            if is_qualified_ident(trimmed) {
+                return trimmed.to_string();
+            }
         }
         name.to_string()
+    }
+
+    /// Lowers a Java/C#/Kotlin array dimension expression extracted from `new T[dim]`
+    /// (handling numeric literals, dotted constants like `Integer.MAX_VALUE`, locals, and arithmetic).
+    pub(super) fn lower_managed_dim_expr(&mut self, dim_str: &str, sp: (u32, u32)) -> Operand {
+        let s = strip_outer_parens(dim_str.trim());
+        if let Some(op) = parse_c_literal_operand(s) {
+            return op;
+        }
+        if is_simple_ident(s) {
+            return self.lower_ident_expr(s, sp);
+        }
+        if s.contains('.') && s.split('.').all(|seg| is_simple_ident(seg.trim())) {
+            let mut segs = s.split('.').map(str::trim);
+            let root = segs.next().unwrap_or("");
+            let mut place = if let Some(id) = self.lookup_local(root) {
+                self.local_place(id)
+            } else if let Some(p) = self.resolve_enclosing_class_field(root) {
+                p
+            } else if let Some(&gid) = self.mctx.global_by_name.get(root) {
+                Place::Global(gid)
+            } else {
+                let gid = self
+                    .mctx
+                    .register_global(root.to_string(), None, None, false, false, sp);
+                Place::Global(gid)
+            };
+            for field in segs {
+                place = Place::Field {
+                    base: Box::new(place),
+                    field: field.to_string(),
+                };
+            }
+            return Operand::Copy(place);
+        }
+        self.lower_c_expr_text(s, sp, 0)
+            .unwrap_or(Operand::ConstInt(1, U64_TY))
+    }
+
+    /// Lowers the type-and-dimension suffix of `new (std::nothrow) T` / `new (std::nothrow) T[n]`
+    /// as a normal C++ heap allocation (`AllocKind::NewScalar` / `NewArray` / `Object`).
+    pub(super) fn lower_cpp_heap_new_from_text(
+        &mut self,
+        after_ty: &str,
+        sp: (u32, u32),
+    ) -> Operand {
+        let trimmed = after_ty.trim();
+        let (kind, ty_str, count) = if let Some(open) = trimmed.find('[')
+            && let Some(close) = find_matching_delim(trimmed, open, b'[', b']')
+        {
+            let c = self
+                .lower_c_expr_text(trimmed[open + 1..close].trim(), sp, 0)
+                .unwrap_or(Operand::ConstInt(1, U64_TY));
+            (crate::ir::AllocKind::NewArray, trimmed[..open].trim(), c)
+        } else {
+            let base = trimmed.split('(').next().unwrap_or(trimmed).trim();
+            let k = if matches!(
+                parse_mir_type("cpp", base),
+                MirType::Int { .. } | MirType::Float { .. } | MirType::Bool | MirType::Ptr { .. }
+            ) {
+                crate::ir::AllocKind::NewScalar
+            } else {
+                crate::ir::AllocKind::Object
+            };
+            (k, base, Operand::ConstInt(1, U64_TY))
+        };
+        let parsed = parse_mir_type("cpp", ty_str);
+        let elem_bytes = parsed.byte_width().unwrap_or(1).max(1);
+        let elem_bits = parsed
+            .byte_width()
+            .filter(|&b| b > 0)
+            .and_then(|b| u8::try_from(b * 8).ok());
+        let dest_ty = if kind == crate::ir::AllocKind::Object {
+            MirType::Aggregate
+        } else {
+            MirType::Ptr { elem_bits }
+        };
+        let dest = self.alloc_temp(dest_ty, sp);
+        self.emit(
+            MirInstKind::Assign {
+                dest,
+                rvalue: Rvalue::Alloc {
+                    kind,
+                    count,
+                    elem_bytes,
+                    class_name: (kind == crate::ir::AllocKind::Object && !ty_str.is_empty())
+                        .then(|| ty_str.to_string()),
+                },
+            },
+            sp,
+        );
+        Operand::Copy(Place::Local(dest))
     }
 
     // -------------------------------------------------------------------------
@@ -536,13 +729,7 @@ impl<'m, 'a> FnBuilder<'m, 'a> {
 
     pub(super) fn lower_sizeof_call(&mut self, args: &[HirArg], sp: (u32, u32)) -> Operand {
         let Some(first) = args.first() else {
-            let tmp = self.alloc_temp(
-                MirType::Int {
-                    bits: 64,
-                    signed: false,
-                },
-                sp,
-            );
+            let tmp = self.alloc_temp(U64_TY, sp);
             self.emit(
                 MirInstKind::Assign {
                     dest: tmp,
@@ -1101,6 +1288,125 @@ pub(super) fn is_simple_ident(s: &str) -> bool {
         && bytes[1..].iter().all(|&b| is_ident_continue(b))
 }
 
+/// Returns `true` for simple or `::`-qualified C/C++ identifiers (`remove`, `std::remove`, `::remove`).
+pub(super) fn is_qualified_ident(s: &str) -> bool {
+    let rest = s.strip_prefix("::").unwrap_or(s);
+    !rest.is_empty() && rest.split("::").all(is_simple_ident)
+}
+
+/// Finds the byte index of the matching closing delimiter (`close`) for `open` at `start`.
+pub(super) fn find_matching_delim(s: &str, start: usize, open: u8, close: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(start).copied() != Some(open) {
+        return None;
+    }
+    let mut depth = 0u32;
+    let mut in_quote: Option<u8> = None;
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parses C++ placement `new` syntax (`[::] new ( placement_expr ) Type...`).
+///
+/// Returns `(open_paren_idx, close_paren_idx, placement_str, after_type_str)` only when a
+/// non-empty type name follows the closing `)` (excluding `new (int)` and `new (int)[10]`).
+pub(super) fn parse_cpp_placement_new(raw: &str) -> Option<(usize, usize, &str, &str)> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if raw[i..].starts_with("::") {
+        i += 2;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+    }
+    if !raw[i..].starts_with("new") {
+        return None;
+    }
+    i += 3;
+    if bytes.get(i).copied().is_some_and(is_ident_continue) {
+        return None;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i).copied() != Some(b'(') {
+        return None;
+    }
+    let open = i;
+    let close = find_matching_delim(raw, open, b'(', b')')?;
+    let placement = raw[open + 1..close].trim();
+    let after = raw[close + 1..].trim();
+    if placement.is_empty() || after.is_empty() {
+        return None;
+    }
+    let first_after = after.as_bytes()[0];
+    if !is_ident_start(first_after) && !after.starts_with("::") {
+        return None;
+    }
+    Some((open, close, placement, after))
+}
+
+/// Extracts the non-empty dimension expression inside `[dim]` for managed-language array
+/// allocations (`new int[n]`, `new byte[65536]`, `new int[Integer.MAX_VALUE]`), rejecting
+/// array initializers (`new T[]{...}`) and constructor calls (`new ArrayList(arr[0])`).
+pub(super) fn extract_new_array_dim(raw: &str) -> Option<&str> {
+    let t = raw.trim();
+    let rest = t.strip_prefix("new")?;
+    if !rest.starts_with(|c: char| c.is_ascii_whitespace()) || rest.contains('{') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut angle_depth = 0u32;
+    let mut open_idx = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'<' => angle_depth += 1,
+            b'>' => angle_depth = angle_depth.saturating_sub(1),
+            b'(' if angle_depth == 0 => return None,
+            b'[' if angle_depth == 0 => {
+                open_idx = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let open = open_idx?;
+    let close = find_matching_delim(rest, open, b'[', b']')?;
+    let dim = rest[open + 1..close].trim();
+    (!dim.is_empty()).then_some(dim)
+}
+
 pub(super) fn contains_single_amp(s: &str) -> bool {
     let bytes = s.as_bytes();
     for i in 0..bytes.len() {
@@ -1118,4 +1424,54 @@ pub(super) fn contains_single_amp(s: &str) -> bool {
 pub(super) fn count_leading_derefs(slice: &str) -> usize {
     let lhs = slice.split('=').next().unwrap_or(slice).trim_start();
     lhs.bytes().take_while(|&b| b == b'*').count()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::engine::{RULE_INVALID_FREE_OFFSET, analyze_workspace_mir, lower_file_to_mir};
+    use crate::ir::{Callee, MirInstKind};
+
+    fn scan(lang: &'static str, src: &str) -> Vec<u32> {
+        let mut p = ironoak::Parser::new(ironoak::Language::by_name(lang).expect("lang"));
+        let t = p.parse(src).expect("parse");
+        let m = lower_file_to_mir(0, lang, "sample", &t, src);
+        analyze_workspace_mir(&[m], &[None], 1)
+            .findings
+            .into_iter()
+            .map(|f| f.rule_id)
+            .collect()
+    }
+
+    #[test]
+    fn cpp_placement_new_and_c_function_alias_macros() {
+        let pnew_bad = "void f(){char buf[10];char* d=new (buf) char;delete d;}";
+        let pnew_bad2 = "void f(){char buf[16];int* d=new(buf) int(5);delete d;}";
+        let pnew_safe = "void f(){char buf[10];char* d=new (buf) char;*d='A';}";
+        let nothrow_ok = "void f(){int* p=new (std::nothrow) int;if(p!=nullptr){delete p;}}";
+        assert!(scan("cpp", pnew_bad).contains(&RULE_INVALID_FREE_OFFSET));
+        assert!(scan("cpp", pnew_bad2).contains(&RULE_INVALID_FREE_OFFSET));
+        assert!(!scan("cpp", pnew_safe).contains(&RULE_INVALID_FREE_OFFSET));
+        assert!(!scan("cpp", nothrow_ok).contains(&RULE_INVALID_FREE_OFFSET));
+
+        let c_src = "#ifndef _WIN32\n#define OPEN open\n#define EXECV execv\n#else\n#define OPEN _open\n#define EXECV _execv\n#endif\n#define REMOVE remove\n#define RM_FN(x) remove(x)\n#define FOPEN fopen\n#define VSNPRINTF _vsnprintf\nvoid f(char *p,char **a){REMOVE(p);RM_FN(p);EXECV(p,a);OPEN(p,0);FOPEN(p,\"r\");VSNPRINTF(p,1,p,0);}";
+        let mut p = ironoak::Parser::new(ironoak::Language::by_name("c").expect("c"));
+        let t = p.parse(c_src).expect("parse");
+        let m = lower_file_to_mir(0, "c", "a.c", &t, c_src);
+        let calls: Vec<String> = m.functions[0]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter_map(|i| match &i.kind {
+                MirInstKind::Call {
+                    callee: Callee::Direct(n),
+                    ..
+                } => Some(n.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            vec!["remove", "remove", "execv", "open", "fopen", "_vsnprintf"]
+        );
+    }
 }

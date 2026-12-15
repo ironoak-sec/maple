@@ -84,6 +84,8 @@ impl SinkGrammar {
             ],
             Self::Html => &[
                 ("xss-tag-attr", "'\"<svg onload=alert(1)>"),
+                ("xss-script-close", "</script><svg onload=alert(1)>"),
+                ("xss-style-close", "</style><svg onload=alert(1)>"),
                 ("xss-comment", "--><svg onload=alert(1)><!--"),
                 ("xss-css-js", "a;background:url(x)};alert(1)//"),
                 ("xss-css-expr", "red;expression(alert(1))"),
@@ -219,16 +221,17 @@ fn tokenize_sql(s: &str) -> Vec<SqlTok> {
     while i < b.len() {
         match b[i] {
             b' ' | b'\t' | b'\r' | b'\n' => i += 1,
-            b'\'' => {
+            b'\'' | b'"' => {
+                let q = b[i];
                 i += 1;
                 let mut closed = false;
                 while i < b.len() {
                     if b[i] == b'\\' && i + 1 < b.len() {
                         i += 2;
-                    } else if b[i] == b'\'' {
+                    } else if b[i] == q {
                         i += 1;
-                        if i < b.len() && b[i] == b'\'' {
-                            i += 1; // SQL doubled quote ''
+                        if i < b.len() && b[i] == q {
+                            i += 1; // SQL doubled quote
                         } else {
                             closed = true;
                             break;
@@ -237,34 +240,11 @@ fn tokenize_sql(s: &str) -> Vec<SqlTok> {
                         i += 1;
                     }
                 }
-                out.push(if closed {
-                    SqlTok::StrSingle
-                } else {
-                    SqlTok::StrSingleUnterm
-                });
-            }
-            b'"' => {
-                i += 1;
-                let mut closed = false;
-                while i < b.len() {
-                    if b[i] == b'\\' && i + 1 < b.len() {
-                        i += 2;
-                    } else if b[i] == b'"' {
-                        i += 1;
-                        if i < b.len() && b[i] == b'"' {
-                            i += 1;
-                        } else {
-                            closed = true;
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-                out.push(if closed {
-                    SqlTok::StrDouble
-                } else {
-                    SqlTok::StrDoubleUnterm
+                out.push(match (q, closed) {
+                    (b'\'', true) => SqlTok::StrSingle,
+                    (b'\'', false) => SqlTok::StrSingleUnterm,
+                    (_, true) => SqlTok::StrDouble,
+                    (_, false) => SqlTok::StrDoubleUnterm,
                 });
             }
             b'-' if i + 1 < b.len() && b[i + 1] == b'-' => {
@@ -287,20 +267,13 @@ fn tokenize_sql(s: &str) -> Vec<SqlTok> {
                 }
                 i = (i + 2).min(b.len());
             }
-            b'(' => {
-                out.push(SqlTok::LParen);
-                i += 1;
-            }
-            b')' => {
-                out.push(SqlTok::RParen);
-                i += 1;
-            }
-            b',' => {
-                out.push(SqlTok::Comma);
-                i += 1;
-            }
-            b';' => {
-                out.push(SqlTok::Semi);
+            b'(' | b')' | b',' | b';' => {
+                out.push(match b[i] {
+                    b'(' => SqlTok::LParen,
+                    b')' => SqlTok::RParen,
+                    b',' => SqlTok::Comma,
+                    _ => SqlTok::Semi,
+                });
                 i += 1;
             }
             c if c.is_ascii_digit() => {
@@ -332,31 +305,22 @@ fn tokenize_sql(s: &str) -> Vec<SqlTok> {
 }
 
 fn is_sql_keyword(w: &str) -> bool {
-    matches!(
-        w.to_ascii_uppercase().as_str(),
-        "SELECT"
-            | "FROM"
-            | "WHERE"
-            | "AND"
-            | "OR"
-            | "UNION"
-            | "INSERT"
-            | "UPDATE"
-            | "DELETE"
-            | "DROP"
-            | "EXEC"
-            | "EXECUTE"
-            | "ORDER"
-            | "GROUP"
-            | "HAVING"
-            | "LIMIT"
-            | "INTO"
-            | "VALUES"
-            | "SET"
-            | "JOIN"
-            | "CASE"
-            | "WHEN"
-    )
+    const KW: &[&str] = &[
+        "SELECT", "FROM", "WHERE", "AND", "OR", "UNION", "INSERT", "UPDATE", "DELETE", "DROP",
+        "EXEC", "EXECUTE", "CALL", "ORDER", "GROUP", "HAVING", "LIMIT", "INTO", "VALUES", "SET",
+        "JOIN", "CASE", "WHEN",
+    ];
+    KW.iter().any(|k| w.eq_ignore_ascii_case(k))
+}
+
+/// Returns `true` when `s` uses ISO/ODBC/JDBC `{call ...}` or `{?= call ...}` escape syntax.
+pub fn is_odbc_call_escape(s: &str) -> bool {
+    let mut r = s.trim_start().strip_prefix('{').unwrap_or("").trim_start();
+    if let Some(q) = r.strip_prefix('?') {
+        r = q.trim_start().strip_prefix('=').unwrap_or("").trim_start();
+    }
+    let b = r.as_bytes();
+    b.len() >= 5 && b[..4].eq_ignore_ascii_case(b"call") && b[4].is_ascii_whitespace()
 }
 
 fn count_sql_backslash_escapes(s: &str) -> usize {
@@ -1481,5 +1445,27 @@ mod tests {
         assert!(!ht(ev, "\"\\>", email) && ht(ev, "\"\\>", Cs::ALL) && ht(ev, "\"\\>", esc));
         assert!(ht("<div onmouseover=\"x='", "'\">", email));
         assert!(ht("<input value=\"", "\">", Cs::alnum().with_byte(b'"')));
+        // WHATWG HTML5 §13.2.5.17 RAWTEXT breakout: `</script>`/`</style>` breaks JS/CSS literals
+        // even after SQL-only backslash escaping (`after_sql_escape`), while HTML escaping is safe.
+        assert!(ht("<script>alert('", "')</script>", Cs::after_sql_escape()));
+        assert!(!ht("<script>alert('", "')</script>", esc));
+        assert!(ht("<style>p{a:'", "'}</style>", Cs::after_sql_escape()));
+        assert!(!ht("<style>p{a:'", "'}</style>", esc));
+        // ISO/ODBC/JDBC `{call ...}` / `{?= call ...}` stored-procedure SQL grammar.
+        assert!(is_odbc_call_escape("{call proc}") && is_odbc_call_escape("{?= call sp(?)}"));
+        assert!(!is_odbc_call_escape("{callback: 1}") && !is_odbc_call_escape("{\"call\": 1}"));
+        assert!(probes_diverge(SinkGrammar::Sql, "{call ", "}", Cs::ALL));
+        assert!(probes_diverge(
+            SinkGrammar::Sql,
+            "{?= call sp('",
+            "')}",
+            Cs::ALL
+        ));
+        assert!(!probes_diverge(
+            SinkGrammar::Sql,
+            "{call sp('",
+            "')}",
+            Cs::alnum()
+        ));
     }
 }

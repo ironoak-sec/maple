@@ -252,6 +252,18 @@ impl<'a> FnAnalyzer<'a> {
             return;
         }
 
+        if self.try_handle_os_resource_call(&info, &call_ctx, state) {
+            if let Some(f) = state.obligations.observe_call(
+                &ob_leaf,
+                &call_ctx,
+                (self.func, self.module),
+                &state.mir,
+            ) {
+                self.emit_obligation_finding(f, state);
+            }
+            return;
+        }
+
         // Step B: Standard Language / ISO C / POSIX / Runtime Builtins.
         if self.try_exec_runtime_builtin(&info, &call_ctx, state) {
             if let Some(f) = state.obligations.observe_call(

@@ -29,9 +29,10 @@ use crate::summary::{fn_explicit_params, is_session_boundary_name};
 
 use super::exec::ExecState;
 use super::helpers::{
-    collect_region_leaf_vals, effective_hole_charset, extract_location_header_value,
-    extract_template_affixes, extract_template_holes, format_str_domain, i64_type,
-    is_stdout_stderr_receiver, mir_type_hint_str,
+    classify_extra_http_channel, collect_region_leaf_vals, effective_hole_charset,
+    extract_location_header_value, extract_template_affixes, extract_template_holes,
+    format_str_domain, i64_type, is_dual_http_context_receiver, is_json_response_method,
+    is_paired_response_receiver, is_stdout_stderr_receiver, mir_type_hint_str,
 };
 use super::{
     CallCtx, FnAnalyzer, RULE_FORMAT_STRING, RULE_HEADER, RULE_REDIRECT, RULE_XSS,
@@ -50,6 +51,8 @@ pub(super) fn seed_param_channel(
         val.channel = ChannelKind::OutputHttp;
     } else if boundary::is_request_channel_param(lang, name, ty_hint, annotations) {
         val.channel = ChannelKind::InputHttp;
+    } else if let Some(ch) = classify_extra_http_channel(lang, ty_hint) {
+        val.channel = ch;
     }
 }
 
@@ -427,7 +430,17 @@ fn try_format_output_args(
 
 fn is_non_html_content_type(ct: &str) -> bool {
     let low = ct.trim().to_ascii_lowercase();
-    low.contains('/') && !low.contains("html") && !low.contains("xml") && !low.contains("svg")
+    let is_mime = [
+        "text/",
+        "application/",
+        "image/",
+        "audio/",
+        "video/",
+        "font/",
+    ]
+    .iter()
+    .any(|p| low.starts_with(p));
+    is_mime && !low.contains("html") && !low.contains("xml") && !low.contains("svg")
 }
 
 fn collect_template_context(
@@ -556,21 +569,43 @@ impl<'a> FnAnalyzer<'a> {
             return false;
         };
         let (rv, _) = self.eval_operand(receiver, state, call.span);
-        if rv.channel != ChannelKind::OutputHttp
+        let is_dual_ctx = rv.channel == ChannelKind::InputHttp
+            && is_dual_http_context_receiver(self.func, receiver, info.recv_type_lower.as_deref());
+        let is_paired_res = rv.channel == ChannelKind::None
+            && is_paired_response_receiver(self.func, lang, receiver, &state.mir);
+        if is_paired_res
+            && let Operand::Copy(Place::Local(rid)) = receiver
+            && rid.index() < state.mir.locals.len()
+        {
+            state.mir.locals[rid.index()].channel = ChannelKind::OutputHttp;
+        }
+        let is_output_recv = rv.channel == ChannelKind::OutputHttp || is_paired_res;
+        if (!is_output_recv && !is_dual_ctx)
             || is_stdout_stderr_receiver(info.recv_expr_lower.as_deref())
         {
             return false;
         }
 
-        // Respect explicit non-HTML MIME type on `res.set_content(body, "text/plain")` etc.
-        if leaf_low == "set_content"
-            && call
-                .arg_vals
-                .get(1)
-                .and_then(|v| state.mir.resolve_str_domain(v).exact_lit)
+        let has_tainted = call
+            .arg_vals
+            .iter()
+            .any(|v| has_tainted_output_arg(v, state));
+        if is_dual_ctx && !has_tainted {
+            return false;
+        }
+
+        // Respect explicit non-HTML MIME type (`text/plain`, `application/json`) and JSON response writers.
+        let has_non_html_ct = call.arg_vals.iter().any(|v| {
+            state
+                .mir
+                .resolve_str_domain(v)
+                .exact_lit
                 .is_some_and(|ct| is_non_html_content_type(&ct))
-        {
-            self.propagate_output_channel_dest(call, state);
+        });
+        if is_json_response_method(&leaf_low) || has_non_html_ct {
+            if is_output_recv {
+                self.propagate_output_channel_dest(call, state);
+            }
             return true;
         }
 
@@ -621,16 +656,20 @@ impl<'a> FnAnalyzer<'a> {
         if catalog::lookup_os_exec_sink(lang, &info.full_callee, &info.method_leaf, false)
             .is_some_and(|s| s.rule_id == RULE_REDIRECT)
         {
-            if let Some(a0) = call.arg_vals.first()
-                && is_tainted_output_arg(a0, state)
+            if let Some(target) = call
+                .arg_vals
+                .iter()
+                .find(|v| is_tainted_output_arg(v, state))
             {
                 self.verify_and_emit_injection_sink(
-                    a0,
+                    target,
                     mk(RULE_REDIRECT, HAZ_REDIRECT, SinkGrammar::UrlRedirect),
                     state,
                 );
             }
-            self.propagate_output_channel_dest(call, state);
+            if is_output_recv {
+                self.propagate_output_channel_dest(call, state);
+            }
             return true;
         }
 
@@ -639,11 +678,7 @@ impl<'a> FnAnalyzer<'a> {
             self.check_format_string_sink(info, &leaf_low, call, state);
         }
 
-        if call
-            .arg_vals
-            .iter()
-            .any(|v| has_tainted_output_arg(v, state))
-        {
+        if has_tainted {
             if call.arg_vals.len() >= 2 {
                 let arg0_lit = state.mir.resolve_str_domain(&call.arg_vals[0]).exact_lit;
                 let arg0_path = call.args.first().and_then(|op| self.operand_expr_path(op));
@@ -704,7 +739,9 @@ impl<'a> FnAnalyzer<'a> {
             }
         }
 
-        self.propagate_output_channel_dest(call, state);
+        if is_output_recv {
+            self.propagate_output_channel_dest(call, state);
+        }
         true
     }
 

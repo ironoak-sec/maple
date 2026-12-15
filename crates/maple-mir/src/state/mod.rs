@@ -136,6 +136,13 @@ impl MirState {
                     None,
                     local.span,
                 ) {
+                    if local
+                        .type_name
+                        .as_deref()
+                        .is_some_and(memory::is_wide_char_type_name)
+                    {
+                        state.regions[rid.index()].is_wide_char = true;
+                    }
                     val = MirVal::from_ptr(PtrVal::new(rid), local.ty.clone());
                 }
             } else if local.is_union

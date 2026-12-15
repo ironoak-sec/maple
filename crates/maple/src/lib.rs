@@ -543,6 +543,9 @@ pub const fn sast_remediation(rule_id: u32) -> &'static str {
         38 => {
             "Initialize all local variables and buffers before reading them across every control-flow path."
         }
+        41 => {
+            "Release every acquired file descriptor, stream, or OS handle on all exit paths using its matching close routine."
+        }
         _ => {
             "Validate and sanitize untrusted input before passing it to security-sensitive operations."
         }

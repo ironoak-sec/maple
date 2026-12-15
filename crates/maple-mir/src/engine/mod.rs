@@ -19,6 +19,8 @@ mod helpers;
 mod inline;
 mod obligations;
 mod partition;
+mod polyglot_ops;
+mod resource_life;
 mod sinks;
 mod str_transducers;
 
@@ -432,12 +434,20 @@ impl<'a> FnAnalyzer<'a> {
             && !self.func.is_constructor
             && self.func.name != "<module>"
             && !self.func.name.starts_with("<closure#");
-        let is_entry = catalog::is_entrypoint_fn(
-            self.module.language,
-            &self.func.name,
-            &self.func.annotations,
-            &param_meta,
-        ) || self.func.name == "main"
+        let is_called_helper = self.summaries.called_fns.contains(&self_key)
+            && self.func.annotations.is_empty()
+            && !matches!(
+                self.func.name.as_str(),
+                "main" | "doGet" | "doPost" | "doPut" | "doDelete" | "service" | "__invoke"
+            );
+        let is_entry = (!is_called_helper
+            && catalog::is_entrypoint_fn(
+                self.module.language,
+                &self.func.name,
+                &self.func.annotations,
+                &param_meta,
+            ))
+            || self.func.name == "main"
             || is_uncalled_root;
 
         // 3. Seed implicit `this` receiver region with class field initializers & ctor writes.

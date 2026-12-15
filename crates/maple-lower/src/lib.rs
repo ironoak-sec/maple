@@ -21,7 +21,7 @@ mod tests {
     #[test]
     fn test_all_sast_rules_integrity() {
         let rules = all_sast_rules();
-        assert_eq!(rules.len(), 40);
+        assert_eq!(rules.len(), 41);
         let mut ids = HashSet::new();
         for (i, r) in rules.iter().enumerate() {
             let expected_id = (i + 1) as u32;
@@ -32,7 +32,8 @@ mod tests {
         assert_eq!(rule_by_id(1).unwrap().id, "maple/sqli");
         assert_eq!(rule_by_id(39).unwrap().id, "maple/resource-exhaustion");
         assert_eq!(rule_by_id(40).unwrap().id, "maple/uncontrolled-allocation");
-        assert_eq!(rule_by_id(41), None);
+        assert_eq!(rule_by_id(41).unwrap().id, "maple/resource-leak");
+        assert_eq!(rule_by_id(42), None);
     }
 
     #[test]

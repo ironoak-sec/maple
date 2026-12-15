@@ -87,7 +87,11 @@ impl<'a> FnAnalyzer<'a> {
             return false;
         }
         let skeleton = format!("{prefix}__HOLE__{suffix}");
-        if let Some((rule_id, grammar)) = infer_embedded_grammar(&prefix, &suffix, &skeleton) {
+        if let Some((rule_id, grammar)) = infer_embedded_grammar(&prefix, &suffix, &skeleton)
+            .or_else(|| {
+                maple_vm::oracle::is_odbc_call_escape(&skeleton).then_some((1, SinkGrammar::Sql))
+            })
+        {
             self.verify_and_emit_injection_sink(
                 &norm,
                 SinkCheckSpec {
@@ -224,32 +228,15 @@ impl<'a> FnAnalyzer<'a> {
         };
         if arg_vals.len() >= 2 {
             // Two-arg form: `setHeader("Location", url)` or `setHeader(header::LOCATION, url)`
-            let header_name = state
-                .mir
-                .resolve_str_domain(&arg_vals[0])
-                .exact_lit
-                .unwrap_or_default();
+            let header_lit = state.mir.resolve_str_domain(&arg_vals[0]).exact_lit;
             let header_val = &arg_vals[1];
             self.verify_and_emit_injection_sink(
                 header_val,
                 mk(RULE_HEADER, HAZ_HEADER, SinkGrammar::HttpHeader),
                 state,
             );
-            let norm = header_name.trim().trim_matches(['\'', '"']).trim();
-            let path_is_loc = args
-                .first()
-                .and_then(|op| self.operand_expr_path(op))
-                .is_some_and(|p| {
-                    let tail = p
-                        .rsplit(['.', ':', '/'])
-                        .next()
-                        .unwrap_or(&p)
-                        .to_ascii_lowercase();
-                    tail == "location" || tail.ends_with("_location")
-                });
-            if norm.eq_ignore_ascii_case("location")
-                || crate::state::is_location_header_prefix(&header_name)
-                || path_is_loc
+            let arg0_path = args.first().and_then(|op| self.operand_expr_path(op));
+            if super::channels::is_location_header_arg(header_lit.as_deref(), arg0_path.as_deref())
             {
                 self.verify_and_emit_injection_sink(
                     header_val,
@@ -312,36 +299,19 @@ impl<'a> FnAnalyzer<'a> {
                 })
             })
             .collect();
-        let direct_hit = catalog::lookup_direct_call(
-            lang,
-            &info.full_callee,
-            &info.method_leaf,
-            &const_arg_strs,
-        )
-        .or_else(|| {
+        let lookup_direct =
+            |c: &str| catalog::lookup_direct_call(lang, c, &info.method_leaf, &const_arg_strs);
+        let is_jvm_clr_rand = matches!(lang, "java" | "kotlin" | "csharp")
+            && info.recv_class_hint.as_deref() == Some("Random");
+        let direct_hit = lookup_direct(&info.full_callee).or_else(|| {
             if call.is_new {
-                if let Some(ref raw_cls) = info.recv_raw_class
-                    && let Some(r) = catalog::lookup_direct_call(
-                        lang,
-                        raw_cls,
-                        &info.method_leaf,
-                        &const_arg_strs,
-                    )
-                {
+                if let Some(r) = info.recv_raw_class.as_deref().and_then(lookup_direct) {
                     return Some(r);
                 }
-                if matches!(lang, "java" | "kotlin" | "csharp")
-                    && info.recv_class_hint.as_deref() == Some("Random")
-                {
-                    return catalog::lookup_direct_call(
-                        lang,
-                        "java.util.Random",
-                        &info.method_leaf,
-                        &const_arg_strs,
-                    );
+                if is_jvm_clr_rand {
+                    return lookup_direct("java.util.Random");
                 }
-            } else if matches!(lang, "java" | "kotlin" | "csharp")
-                && info.recv_class_hint.as_deref() == Some("Random")
+            } else if is_jvm_clr_rand
                 && matches!(
                     leaf_low.as_str(),
                     "nextint"
@@ -353,12 +323,7 @@ impl<'a> FnAnalyzer<'a> {
                         | "next"
                 )
             {
-                return catalog::lookup_direct_call(
-                    lang,
-                    "java.util.Random",
-                    &info.method_leaf,
-                    &const_arg_strs,
-                );
+                return lookup_direct("java.util.Random");
             }
             None
         });
@@ -448,7 +413,7 @@ impl<'a> FnAnalyzer<'a> {
                     // For 2-arg SQL escape (`mysqli_real_escape_string($conn, $val)`), input is arg 1 if arg 0 is untainted!
                     if arg_vals.len() >= 2
                         && matches!(enc.kind, EncoderKind::SqlQuoteEscape)
-                        && arg_vals[0].str_dom.source_bits == 0
+                        && state.mir.resolve_str_domain(&arg_vals[0]).source_bits == 0
                     {
                         arg_vals[1].clone()
                     } else {
@@ -482,9 +447,7 @@ impl<'a> FnAnalyzer<'a> {
             if let Some(cs) = cs_opt {
                 out.str_dom.intersect_charset(cs);
             }
-            if matches!(enc.kind, EncoderKind::SqlQuoteEscape) {
-                out.str_dom.backslash_escaped_quotes = true;
-            }
+            out.str_dom.backslash_escaped_quotes = matches!(enc.kind, EncoderKind::SqlQuoteEscape);
             if enc.clear_mask != 0 {
                 // Only clear hazards when NOT PHP HTML escape with weakened ENT_COMPAT/ENT_NOQUOTES
                 // (so single-quoted attribute bypasses still fire in HTML5 context!).
@@ -525,19 +488,32 @@ impl<'a> FnAnalyzer<'a> {
             &info.method_leaf,
             recv_is_stdout,
         )
-        .or_else(|| {
-            if matches!(lang, "java" | "kotlin")
-                && leaf_low == "exec"
-                && info
-                    .recv_type_lower
-                    .as_deref()
-                    .is_some_and(|t| t.contains("runtime"))
-            {
-                catalog::lookup_os_exec_sink(lang, "Runtime.exec", "exec", recv_is_stdout)
-            } else {
-                None
-            }
-        });
+        .or_else(
+            || match (lang, leaf_low.as_str(), info.recv_type_lower.as_deref()) {
+                ("java" | "kotlin", "exec", Some(t)) if t.contains("runtime") => {
+                    catalog::lookup_os_exec_sink(lang, "Runtime.exec", "exec", recv_is_stdout)
+                }
+                ("csharp", "createinstance", Some(t)) if t.contains("assembly") => {
+                    catalog::lookup_os_exec_sink(
+                        lang,
+                        "Assembly.CreateInstance",
+                        "CreateInstance",
+                        recv_is_stdout,
+                    )
+                }
+                (
+                    "python",
+                    "get" | "post" | "put" | "delete" | "head" | "patch" | "request",
+                    Some(t),
+                ) if t.contains("clientsession") => catalog::lookup_os_exec_sink(
+                    lang,
+                    &format!("ClientSession.{leaf_low}"),
+                    &leaf_low,
+                    recv_is_stdout,
+                ),
+                _ => None,
+            },
+        );
         if let Some(sink) = os_sink_opt {
             matched_os_sink = true;
             self.check_os_exec_sink(sink, info, call, state);
@@ -782,33 +758,27 @@ impl<'a> FnAnalyzer<'a> {
                 } else {
                     false
                 };
-                if let Some(d) = dest {
-                    let mut v = MirVal::unknown(MirType::Aggregate);
+                let apply_ts = |v: &mut MirVal, st: &mut ExecState| {
                     if bits == TS_XML_HARDENED || recv_hardened {
                         v.ts_must_safe |= TS_XML_HARDENED;
                     } else {
                         v.typestate |= bits;
                     }
                     if bits == TS_COOKIE_NO_SECURE {
-                        super::channels::record_cookie_ctor_args(&mut v, arg_vals, state, span);
+                        super::channels::record_cookie_ctor_args(v, arg_vals, st, span);
                     }
+                };
+                if let Some(d) = dest {
+                    let mut v = MirVal::unknown(MirType::Aggregate);
+                    apply_ts(&mut v, state);
                     let _ = state
                         .mir
                         .write_place(&Place::Local(d), v, span, self.module);
                     return true;
                 }
-                // For `new Cookie(...)` lowered as `Alloc` + `Call { dest: None, is_new: true }`,
-                // apply typestate bits and constructor args directly to the receiver object!
                 if is_new && let Some(ref rp) = recv_place {
                     let (mut rv, _) = self.read_place_exec(rp, state, span);
-                    if bits == TS_XML_HARDENED || recv_hardened {
-                        rv.ts_must_safe |= TS_XML_HARDENED;
-                    } else {
-                        rv.typestate |= bits;
-                    }
-                    if bits == TS_COOKIE_NO_SECURE {
-                        super::channels::record_cookie_ctor_args(&mut rv, arg_vals, state, span);
-                    }
+                    apply_ts(&mut rv, state);
                     let _ = state.mir.write_place(rp, rv, span, self.module);
                 }
                 false
@@ -913,29 +883,28 @@ impl<'a> FnAnalyzer<'a> {
                         .get(1)
                         .and_then(|v| v.num.exact_val())
                         .map(|n| n != 0);
+                    const EXT_ENTS: &[&str] = &[
+                        "external-general-entities",
+                        "external-parameter-entities",
+                        "feature_external_ges",
+                        "feature_external_pes",
+                    ];
+                    let has_ext = EXT_ENTS.iter().any(|k| feat.contains(k));
                     let disables_xxe = (feat.contains("disallow-doctype-decl")
                         && flag_val == Some(true))
-                        || ((feat.contains("external-general-entities")
-                            || feat.contains("external-parameter-entities")
+                        || ((has_ext
                             || feat.contains("load-external-dtd")
-                            || feat.contains("feature_external_ges")
-                            || feat.contains("feature_external_pes")
                             || feat.contains("support_dtd"))
                             && flag_val == Some(false));
-                    let enables_xxe = (feat.contains("feature_external_ges")
-                        || feat.contains("feature_external_pes")
-                        || feat.contains("external-general-entities")
-                        || feat.contains("external-parameter-entities"))
-                        && flag_val == Some(true);
-                    if disables_xxe {
+                    if disables_xxe || (has_ext && flag_val == Some(true)) {
                         let (mut rv, _) = self.read_place_exec(&rp, state, span);
-                        rv.typestate &= !TS_XML_UNSAFE;
-                        rv.ts_must_safe |= TS_XML_HARDENED;
-                        let _ = state.mir.write_place(&rp, rv, span, self.module);
-                    } else if enables_xxe {
-                        let (mut rv, _) = self.read_place_exec(&rp, state, span);
-                        rv.ts_must_safe &= !TS_XML_HARDENED;
-                        rv.typestate |= TS_XML_UNSAFE;
+                        if disables_xxe {
+                            rv.typestate &= !TS_XML_UNSAFE;
+                            rv.ts_must_safe |= TS_XML_HARDENED;
+                        } else {
+                            rv.ts_must_safe &= !TS_XML_HARDENED;
+                            rv.typestate |= TS_XML_UNSAFE;
+                        }
                         let _ = state.mir.write_place(&rp, rv, span, self.module);
                     }
                 }
@@ -1127,7 +1096,7 @@ impl<'a> FnAnalyzer<'a> {
             && let Some(a0) = call.arg_vals.first()
             && state.mir.resolve_str_domain(a0).source_bits == 0
             && let Some(ref lit) = state.mir.resolve_str_domain(a0).exact_lit
-            && is_sql_template(lit)
+            && (is_sql_template(lit) || maple_vm::oracle::is_odbc_call_escape(lit))
         {
             return;
         }
@@ -1145,7 +1114,12 @@ impl<'a> FnAnalyzer<'a> {
                 continue;
             }
             let skeleton = format!("{prefix}__HOLE__{suffix}");
-            if let Some((rule_id, grammar)) = infer_embedded_grammar(&prefix, &suffix, &skeleton) {
+            if let Some((rule_id, grammar)) = infer_embedded_grammar(&prefix, &suffix, &skeleton)
+                .or_else(|| {
+                    maple_vm::oracle::is_odbc_call_escape(&skeleton)
+                        .then_some((1, SinkGrammar::Sql))
+                })
+            {
                 let before = self.findings.len();
                 self.verify_and_emit_injection_sink(
                     &norm,
@@ -1256,9 +1230,14 @@ impl<'a> FnAnalyzer<'a> {
                 }
                 return;
             }
-            if self.verify_first_tainted_in(&arg0_leaves, mk_spec(), state) {
-                return;
+            if !self.verify_first_tainted_in(&arg0_leaves, mk_spec(), state)
+                && let Some(envp) = arg_vals.get(1)
+            {
+                let mut envp_leaves = Vec::new();
+                collect_region_leaf_vals(envp, &state.mir.regions, 0, &mut envp_leaves);
+                self.verify_first_tainted_in(&envp_leaves, mk_spec(), state);
             }
+            return;
         }
 
         // Go `exec.Command("sh", "-c", cmd)` / C `execl("/bin/sh", "sh", "-c", data, NULL)` / `execv("/bin/sh", argv)` check:
@@ -1272,18 +1251,8 @@ impl<'a> FnAnalyzer<'a> {
             if !catalog::is_shell_binary(&bin) {
                 return;
             }
-            for av in &arg_vals[1..] {
-                if state.mir.resolve_str_domain(av).source_bits != 0 {
-                    if self.verify_first_tainted_in(std::slice::from_ref(av), mk_spec(), state) {
-                        return;
-                    }
-                } else if av.ptr.is_some() {
-                    let mut leaves = Vec::new();
-                    collect_region_leaf_vals(av, &state.mir.regions, 0, &mut leaves);
-                    if self.verify_first_tainted_in(&leaves, mk_spec(), state) {
-                        return;
-                    }
-                }
+            if self.verify_first_tainted_in(&arg_vals[1..], mk_spec(), state) {
+                return;
             }
         }
 
@@ -1304,7 +1273,14 @@ impl<'a> FnAnalyzer<'a> {
             self.verify_and_emit_injection_sink(&rv, mk_spec(), state);
         }
 
-        if let Some(idx) = sink.primary_arg {
+        if let Some(mut idx) = sink.primary_arg {
+            if sink.rule_id == 5
+                && let Some(k) = arg_names
+                    .iter()
+                    .position(|n| n.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("url")))
+            {
+                idx = k;
+            }
             if let Some(v) = arg_vals.get(idx) {
                 self.verify_and_emit_injection_sink(v, mk_spec(), state);
             }
@@ -1475,4 +1451,43 @@ fn extract_quoted_location_value(arg0: &MirVal) -> Option<MirVal> {
     let mut out = arg0.clone();
     out.str_dom.pieces = pieces;
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{analyze_workspace_mir, lower_file_to_mir};
+
+    fn has(lang: &'static str, src: &str, rule: u32, php_host: bool) -> bool {
+        let mut p = ironoak::Parser::new(ironoak::Language::by_name(lang).unwrap());
+        let m = lower_file_to_mir(0, lang, "t", &p.parse(src).unwrap(), src);
+        let h = php_host
+            .then(|| maple_lower::host_context::HtmlHostContextMap::parse_php(src))
+            .flatten();
+        analyze_workspace_mir(&[m], &[h], 1)
+            .findings
+            .iter()
+            .any(|f| f.rule_id == rule)
+    }
+
+    #[test]
+    fn os_boundaries_odbc_call_and_html5_rawtext_breakout() {
+        let j_prop = "class A{void f()throws Exception{String d=System.getProperty(\"user.home\");new FileInputStream(\"/srv/\"+d);}}";
+        let c_cf = "void f(){char *d=getenv(\"P\");CreateFileA(d,0,0,NULL,0,0,NULL);}";
+        let c_ld = "void f(){char *d=getenv(\"F\");ldap_search_s(ld,\"dc=x\",2,d,NULL,0,&res);}";
+        let cs_c1 = "class A{void F(HttpRequest req){string s=req.QueryString[\"c\"];provider.CompileAssemblyFromSource(cp,s);}}";
+        let cs_c2 =
+            "class A{void F(HttpRequest req){string t=req.QueryString[\"t\"];Type.GetType(t);}}";
+        let py_ssrf = "import requests\ndef v(request):\n    data = request.GET.get('u', '')\n    return requests.get(str(data))\n";
+        let j_call_bad = "class A{void doGet(HttpServletRequest req){String p=req.getParameter(\"p\");String sql=\"{call \"+p+\"}\";connection.prepareCall(sql);}}";
+        let j_call_ok = "class A{void doGet(HttpServletRequest req){String p=req.getParameter(\"p\");String sql=\"{call proc(?)}\";CallableStatement cs=connection.prepareCall(sql);cs.setString(1,p);}}";
+        let php_bad = "<script>\n<?php\n$t = `cat /tmp/tainted.txt`;\n$t = mysql_real_escape_string($t);\necho \"alert('\" . $t . \"')\";\n?>\n</script>";
+        let php_ok = "<script>\n<?php\n$t = `cat /tmp/tainted.txt`;\n$t = htmlspecialchars($t);\necho \"alert('\" . $t . \"')\";\n?>\n</script>";
+        assert!(
+            has("java", j_prop, 4, false) && has("c", c_cf, 4, false) && has("c", c_ld, 8, false)
+        );
+        assert!(has("csharp", cs_c1, 10, false) && has("csharp", cs_c2, 10, false));
+        assert!(has("python", py_ssrf, 5, false));
+        assert!(has("java", j_call_bad, 1, false) && !has("java", j_call_ok, 1, false));
+        assert!(has("php", php_bad, 3, true) && !has("php", php_ok, 3, true));
+    }
 }

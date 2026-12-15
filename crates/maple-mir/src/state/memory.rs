@@ -5,11 +5,19 @@ use std::collections::HashMap;
 
 use ironoak_hir::BinOp;
 
-use crate::ir::{AllocKind, MirType};
+use crate::ir::{AllocKind, LocalId, MirFn, MirInstKind, MirType, Operand, Place, Rvalue};
 
+use super::MemFault;
 use super::numeric::NumInterval;
 use super::string::StrDomain;
 use super::val::MirVal;
+
+/// OS resource-family typestate tags stored on [`MemoryRegion::resource_family`].
+pub const RES_NONE: u8 = 0;
+pub const RES_STDIO_FILE: u8 = 1;
+pub const RES_PIPE_FILE: u8 = 2;
+pub const RES_POSIX_FD: u8 = 3;
+pub const RES_WIN_HANDLE: u8 = 4;
 
 /// Maximum concrete array indices stored in [`MemoryRegion::elems`].
 pub const MAX_CONCRETE_ELEMS: usize = 64;
@@ -121,6 +129,12 @@ pub struct MemoryRegion {
     pub cap_elems: Option<NumInterval>,
     pub cap_bytes: Option<NumInterval>,
     pub str_len: Option<NumInterval>,
+    pub non_nul_prefix: Option<i128>,
+    pub init_elems_hi: Option<i128>,
+    pub init_elems_sym: Option<String>,
+    pub is_alloca: bool,
+    pub is_wide_char: bool,
+    pub resource_family: u8,
     pub str_dom: StrDomain,
     pub union_slot: Option<Box<MirVal>>,
     pub fields: HashMap<String, MirVal>,
@@ -154,6 +168,12 @@ impl MemoryRegion {
             cap_elems,
             cap_bytes,
             str_len: None,
+            non_nul_prefix: None,
+            init_elems_hi: None,
+            init_elems_sym: None,
+            is_alloca: false,
+            is_wide_char: false,
+            resource_family: RES_NONE,
             str_dom: StrDomain::clean(),
             union_slot: None,
             fields: HashMap::new(),
@@ -255,6 +275,120 @@ impl MemoryRegion {
             );
             elems.sym = Some(format!("__cap__r{}", self.id.0));
             self.cap_elems = Some(elems);
+        }
+    }
+
+    /// Rescales a raw byte allocation (`elem_bytes == 1`) for an opaque struct/class pointer
+    /// whose `sizeof(T)` is modeled as `struct_bytes` (typically `8`) when the byte capacity
+    /// is a positive exact multiple of `struct_bytes`.
+    pub fn rescale_opaque_struct_if_multiple(&mut self, struct_bytes: u32) {
+        if self.elem_bytes != 1 || struct_bytes <= 1 {
+            return;
+        }
+        let sb = i128::from(struct_bytes);
+        if let Some(ref cb) = self.cap_bytes
+            && cb.is_known
+            && cb.lo >= sb
+            && cb.lo % sb == 0
+            && cb.hi % sb == 0
+        {
+            self.rescale_elem_bytes(struct_bytes);
+        }
+    }
+
+    /// Updates initialization, wide-character provenance, non-NUL prefix length, and exact
+    /// string length for ISO C `memset`/`wmemset`.
+    pub fn record_memset(
+        &mut self,
+        fill_val: Option<i128>,
+        count: &NumInterval,
+        is_wide: bool,
+        at_base: bool,
+    ) {
+        let u64_ty = MirType::Int {
+            bits: 64,
+            signed: false,
+        };
+        self.init = InitState::Init;
+        if is_wide {
+            self.is_wide_char = true;
+        }
+        if !count.is_known || count.lo < 0 {
+            return;
+        }
+        if fill_val == Some(0) {
+            if at_base {
+                self.non_nul_prefix = Some(0);
+                self.str_len = Some(NumInterval::exact(0, u64_ty));
+                self.str_dom = StrDomain::constant("");
+            }
+            return;
+        }
+        let eb = i128::from(self.elem_bytes.max(1));
+        let elem_cnt = if is_wide || eb <= 1 {
+            count.clone()
+        } else {
+            NumInterval::range(count.lo / eb, count.hi / eb, u64_ty, count.external)
+        };
+        if at_base {
+            if fill_val.is_some_and(|ch| ch != 0) && elem_cnt.lo > 0 {
+                self.non_nul_prefix = Some(elem_cnt.lo);
+            }
+            self.str_len = Some(elem_cnt);
+        }
+    }
+
+    /// Advances `init_elems_hi` (and promotes `InitState::Init` when full) using the
+    /// relational loop-induction invariant `∀k ∈ [0, idx_var): elem[k] initialized`
+    /// whenever `idx_var`'s lower bound rises on a loop-exit branch refinement.
+    pub fn advance_init_from_sym_bound(&mut self, sym: &str, lo: i128) {
+        if self.init == InitState::Init || lo <= 0 {
+            return;
+        }
+        if self.init_elems_sym.as_deref() == Some(sym) {
+            let hi = lo - 1;
+            self.init_elems_hi = Some(self.init_elems_hi.map_or(hi, |prev| prev.max(hi)));
+            if let Some(cap) = self.effective_cap_elems()
+                && let Some(c) = cap.exact_val()
+                && c > 0
+                && self.init_elems_hi.is_some_and(|h| h >= c - 1)
+            {
+                self.init = InitState::Init;
+            }
+        }
+    }
+
+    /// Checks whether reading an element at `idx` from an `alloca`-backed stack region
+    /// reads uninitialized memory (`CWE-457`).
+    pub fn check_elem_init(&self, idx: &NumInterval, span: (u32, u32)) -> Option<MemFault> {
+        if !self.is_alloca || self.alloc_kind != AllocKind::Stack {
+            return None;
+        }
+        match self.init {
+            InitState::Init => None,
+            InitState::Uninit => Some(MemFault::UninitializedRead {
+                span,
+                var_name: format!("alloca#{}", self.id.0),
+            }),
+            InitState::Partial => {
+                if !idx.is_known || idx.lo < 0 {
+                    return None;
+                }
+                if let Some(k) = idx.exact_val()
+                    && let Ok(k64) = i64::try_from(k)
+                    && self.elems.contains_key(&k64)
+                {
+                    return None;
+                }
+                if self.init_elems_hi.is_none_or(|hi| idx.hi > hi) {
+                    Some(MemFault::UninitializedRead {
+                        span,
+                        var_name: format!("alloca#{}", self.id.0),
+                    })
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -379,13 +513,15 @@ impl MemoryRegion {
 
     /// Records a constant NUL-terminated string literal stored into this buffer.
     pub fn set_const_string(&mut self, s: &str) {
+        let nul_pos = s.bytes().position(|b| b == 0).unwrap_or(s.len()) as i128;
         self.str_len = Some(NumInterval::exact(
-            s.len() as i128,
+            nul_pos,
             MirType::Int {
                 bits: 64,
                 signed: false,
             },
         ));
+        self.non_nul_prefix = Some(nul_pos);
         self.str_dom = StrDomain::constant(s);
         self.init = InitState::Init;
     }
@@ -419,31 +555,70 @@ impl MemoryRegion {
 
     /// Writes an array/buffer element at concrete or symbolic index `idx`.
     pub fn write_elem(&mut self, idx: &NumInterval, val: MirVal) {
-        // ISO C99 NUL-termination initialization idiom: `buf[0] = '\0'` or `wbuf[0] = L'\0'`
-        // initializes an empty C string of exact length 0 (`""`) on the region.
-        let is_nul_at_zero = idx.exact_val() == Some(0)
-            && val.num.exact_val() == Some(0)
-            && val.ptr.is_none()
-            && val.ty.is_numeric()
-            && self.elem_bytes <= 4;
-        if is_nul_at_zero {
-            self.str_len = Some(NumInterval::exact(
-                0,
-                MirType::Int {
-                    bits: 64,
-                    signed: false,
-                },
-            ));
-            self.str_dom = StrDomain::constant("");
-            self.init = InitState::Init;
-        } else if val.str_dom.is_tainted()
-            || (!val.ty.is_numeric()
-                && (val.str_dom.exact_lit.is_some() || val.str_dom.allowlist.is_some()))
+        let u64_ty = MirType::Int {
+            bits: 64,
+            signed: false,
+        };
+        // ISO C99 NUL-termination algebra: writing concrete `0` (`'\0'` / `L'\0'`) at concrete
+        // index `k >= 0` on a raw C/C++ buffer (never a high-level `AllocKind::Object` array)
+        // establishes exact `str_len == 0` when `k == 0`, or exact `str_len == k` when all `k`
+        // preceding elements are proven non-NUL (`non_nul_prefix >= k`).
+        let is_raw_char_buf = self.alloc_kind != AllocKind::Object && self.elem_bytes <= 4;
+        let char_code = is_raw_char_buf.then(|| extract_c_char_code(&val)).flatten();
+        let is_char_nul = char_code == Some(0);
+        if let Some(k) = idx.exact_val().filter(|&k| k >= 0) {
+            if is_char_nul {
+                if k == 0 {
+                    self.str_len = Some(NumInterval::exact(0, u64_ty));
+                    self.non_nul_prefix = Some(0);
+                    self.str_dom = StrDomain::constant("");
+                    self.init = InitState::Init;
+                } else if self.non_nul_prefix.is_some_and(|p| p >= k) {
+                    self.str_len = Some(NumInterval::exact(k, u64_ty));
+                    self.non_nul_prefix = Some(k);
+                }
+            } else if char_code.is_none()
+                && val.num.may_be_zero()
+                && self.non_nul_prefix.is_some_and(|p| p > k)
+            {
+                self.non_nul_prefix = Some(k);
+            }
+        }
+        // Writing a single clean C character (`buf[k] = 'A'` / `buf[k] = '\0'`) never replaces
+        // the whole buffer's `str_dom` with a 1-char literal; only tainted or string-array writes do.
+        let is_clean_c_char = char_code.is_some() && !val.str_dom.is_tainted();
+        if !is_clean_c_char
+            && (val.str_dom.is_tainted()
+                || (!val.ty.is_numeric()
+                    && (val.str_dom.exact_lit.is_some() || val.str_dom.allowlist.is_some())))
         {
             if self.str_dom.is_unpopulated_clean() {
                 self.str_dom = val.str_dom.clone();
             } else {
                 self.str_dom = self.str_dom.join(&val.str_dom);
+            }
+        }
+        // Track highest initialized element index & induction-variable symbol for partial-init detection.
+        if self.init != InitState::Init && idx.is_known && idx.lo >= 0 {
+            let prev_hi = self.init_elems_hi;
+            let new_hi = prev_hi.map_or(idx.hi, |p| p.max(idx.hi));
+            self.init_elems_hi = Some(new_hi);
+            if let Some(ref sym) = idx.sym {
+                let extends_prefix = match (prev_hi, self.init_elems_sym.as_deref()) {
+                    (None, _) => idx.lo == 0,
+                    (Some(p), Some(prev_sym)) => prev_sym == sym.as_str() && idx.lo <= p + 1,
+                    _ => false,
+                };
+                if extends_prefix {
+                    self.init_elems_sym = Some(sym.clone());
+                }
+            }
+            if let Some(cap) = self.effective_cap_elems()
+                && let Some(c) = cap.exact_val()
+                && c > 0
+                && new_hi >= c - 1
+            {
+                self.init = InitState::Init;
             }
         }
         if let Some(k) = idx.exact_val()
@@ -494,6 +669,26 @@ impl MemoryRegion {
             (Some(a), Some(b)) => Some(a.join(b)),
             _ => None,
         };
+        let non_nul_prefix = match (self.non_nul_prefix, other.non_nul_prefix) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            _ => None,
+        };
+        let init_elems_hi = match (self.init_elems_hi, other.init_elems_hi) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            _ => None,
+        };
+        let init_elems_sym = if self.init_elems_sym == other.init_elems_sym {
+            self.init_elems_sym.clone()
+        } else {
+            None
+        };
+        let resource_family = if self.resource_family == other.resource_family {
+            self.resource_family
+        } else if self.resource_family == RES_NONE {
+            other.resource_family
+        } else {
+            self.resource_family
+        };
         let union_slot = match (&self.union_slot, &other.union_slot) {
             (Some(a), Some(b)) => Some(Box::new(a.join(b))),
             (Some(a), None) | (None, Some(a)) => Some(a.clone()),
@@ -532,6 +727,12 @@ impl MemoryRegion {
             cap_elems,
             cap_bytes,
             str_len,
+            non_nul_prefix,
+            init_elems_hi,
+            init_elems_sym,
+            is_alloca: self.is_alloca && other.is_alloca,
+            is_wide_char: self.is_wide_char || other.is_wide_char,
+            resource_family,
             str_dom: self.str_dom.join(&other.str_dom),
             union_slot,
             fields,
@@ -726,6 +927,190 @@ fn join_capacity_interval(a: &NumInterval, b: &NumInterval) -> NumInterval {
     }
 }
 
+/// Extracts a concrete character code from either a numeric scalar (`0`, `67`)
+/// or a single-character C/C++ literal (`'\0'`, `'C'`) lowered as a 1-char `ConstStr`.
+pub fn extract_c_char_code(val: &MirVal) -> Option<i128> {
+    if val.ptr.is_none()
+        && val.ty.is_numeric()
+        && let Some(n) = val.num.exact_val()
+    {
+        return Some(n);
+    }
+    if let Some(ref s) = val.str_dom.exact_lit {
+        let mut chars = s.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            return Some(i128::from(c as u32));
+        }
+    }
+    None
+}
+
+/// Infers `(elem_bytes, opaque_struct_rescale, is_wide_char)` for a C/C++ raw allocator call
+/// (`malloc`/`calloc`/`realloc`/`alloca`) from its `size_op` `sizeof(T)` and target local type.
+pub fn infer_alloc_target_meta(
+    func: &MirFn,
+    dest: Option<LocalId>,
+    size_op: Option<&Operand>,
+) -> (u32, bool, bool) {
+    let sizeof_opaque = size_op.is_some_and(|op| operand_has_opaque_sizeof(func, op, 0));
+    let mut cast_eb: Option<u32> = None;
+    let mut cur = dest;
+    for _ in 0..4 {
+        let Some(cid) = cur else { break };
+        if func
+            .locals
+            .get(cid.index())
+            .is_some_and(|l| !l.name.starts_with("_t"))
+        {
+            break;
+        }
+        let mut next: Option<LocalId> = None;
+        'scan: for bb in &func.blocks {
+            for inst in &bb.insts {
+                match &inst.kind {
+                    MirInstKind::Assign {
+                        dest: d,
+                        rvalue:
+                            Rvalue::Cast {
+                                operand: Operand::Copy(Place::Local(s)),
+                                dst_ty,
+                                ..
+                            },
+                    } if *s == cid => {
+                        if let Some(w) = dst_ty.pointee_type().byte_width().filter(|&b| b > 0) {
+                            cast_eb = Some(w);
+                        }
+                        next = Some(*d);
+                        break 'scan;
+                    }
+                    MirInstKind::Assign {
+                        dest: d,
+                        rvalue: Rvalue::Use(Operand::Copy(Place::Local(s))),
+                    }
+                    | MirInstKind::Store {
+                        place: Place::Local(d),
+                        value: Operand::Copy(Place::Local(s)),
+                    } if *s == cid => {
+                        next = Some(*d);
+                        break 'scan;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if next.is_none() {
+            break;
+        }
+        cur = next;
+    }
+    let loc = cur.and_then(|id| func.locals.get(id.index()));
+    let loc_eb = loc.and_then(|l| l.ty.pointee_type().byte_width().filter(|&b| b > 0));
+    let tname = loc.and_then(|l| l.type_name.as_deref());
+    let wide = tname.is_some_and(is_wide_char_type_name);
+    if let Some(eb) = cast_eb.or(loc_eb) {
+        return (eb.max(1), false, wide);
+    }
+    if tname.is_some_and(is_opaque_struct_ptr_type_name) {
+        return if sizeof_opaque {
+            (8, false, false)
+        } else {
+            (1, true, false)
+        };
+    }
+    (1, sizeof_opaque, wide)
+}
+
+fn operand_has_opaque_sizeof(func: &MirFn, op: &Operand, depth: u8) -> bool {
+    if depth >= 2 {
+        return false;
+    }
+    let Operand::Copy(Place::Local(id)) = op else {
+        return false;
+    };
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let MirInstKind::Assign { dest, rvalue } = &inst.kind
+                && *dest == *id
+            {
+                return match rvalue {
+                    Rvalue::SizeOf(ty) => ty.byte_width().is_none(),
+                    Rvalue::BinaryOp {
+                        op: BinOp::Mul,
+                        left,
+                        right,
+                        ..
+                    } => {
+                        operand_has_opaque_sizeof(func, left, depth + 1)
+                            || operand_has_opaque_sizeof(func, right, depth + 1)
+                    }
+                    Rvalue::Use(inner) | Rvalue::Cast { operand: inner, .. } => {
+                        operand_has_opaque_sizeof(func, inner, depth + 1)
+                    }
+                    _ => false,
+                };
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` iff a C/C++ type annotation names a wide-character type (`wchar_t`, `WCHAR`, etc.).
+pub fn is_wide_char_type_name(raw: &str) -> bool {
+    raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|t| {
+            matches!(
+                t,
+                "wchar_t"
+                    | "WCHAR"
+                    | "char16_t"
+                    | "char32_t"
+                    | "LPWSTR"
+                    | "LPCWSTR"
+                    | "PWSTR"
+                    | "PCWSTR"
+            )
+        })
+}
+
+fn is_opaque_struct_ptr_type_name(raw: &str) -> bool {
+    let Some(base) = raw.trim().strip_suffix('*') else {
+        return false;
+    };
+    let toks: Vec<&str> = base
+        .split_whitespace()
+        .filter(|t| {
+            !matches!(
+                *t,
+                "const"
+                    | "volatile"
+                    | "restrict"
+                    | "static"
+                    | "extern"
+                    | "struct"
+                    | "class"
+                    | "union"
+            )
+        })
+        .collect();
+    !toks.is_empty()
+        && !toks.iter().any(|t| {
+            matches!(
+                *t,
+                "void"
+                    | "char"
+                    | "signed"
+                    | "unsigned"
+                    | "int8_t"
+                    | "uint8_t"
+                    | "bool"
+                    | "_Bool"
+                    | "CHAR"
+                    | "UCHAR"
+                    | "BYTE"
+            )
+        })
+}
+
 #[cfg(test)]
 mod memory_tests {
     use super::*;
@@ -883,5 +1268,149 @@ mod memory_tests {
         );
         assert_eq!(pj.offset_elems.lo, 0);
         assert_eq!(pj.offset_elems.hi, 3);
+    }
+
+    #[test]
+    fn memset_nul_prefix_algebra_and_opaque_struct_rescaling() {
+        let char_ty = MirType::Int {
+            bits: 8,
+            signed: true,
+        };
+        let mut reg = MemoryRegion::new(
+            RegionId(3),
+            AllocKind::Stack,
+            1,
+            Some(NumInterval::exact(100, u64_ty())),
+            Some(NumInterval::exact(100, u64_ty())),
+            (0, 10),
+        );
+        // `memset(buf, 'C', 99); buf[99] = '\0';` -> exact str_len == 99
+        reg.record_memset(
+            Some(i128::from(b'C')),
+            &NumInterval::exact(99, u64_ty()),
+            false,
+            true,
+        );
+        assert_eq!(reg.init, InitState::Init);
+        assert_eq!(reg.non_nul_prefix, Some(99));
+        reg.write_elem(
+            &NumInterval::exact(99, i32_ty()),
+            MirVal::from_int(0, char_ty.clone()),
+        );
+        assert_eq!(reg.str_len.as_ref().and_then(|iv| iv.exact_val()), Some(99));
+
+        // Earlier NUL `buf[40] = '\0'` shrinks exact str_len to 40; later NUL at 80 leaves 40.
+        reg.write_elem(
+            &NumInterval::exact(40, i32_ty()),
+            MirVal::from_int(0, char_ty.clone()),
+        );
+        assert_eq!(reg.str_len.as_ref().and_then(|iv| iv.exact_val()), Some(40));
+        reg.write_elem(
+            &NumInterval::exact(80, i32_ty()),
+            MirVal::from_int(0, char_ty),
+        );
+        assert_eq!(reg.str_len.as_ref().and_then(|iv| iv.exact_val()), Some(40));
+
+        // Zero-fill `wmemset(wbuf, 0, 50)` -> `str_len == 0`, `non_nul_prefix == 0`, `is_wide_char == true`.
+        let mut wreg = MemoryRegion::new(
+            RegionId(4),
+            AllocKind::Stack,
+            4,
+            Some(NumInterval::exact(50, u64_ty())),
+            Some(NumInterval::exact(200, u64_ty())),
+            (0, 10),
+        );
+        wreg.record_memset(Some(0), &NumInterval::exact(50, u64_ty()), true, true);
+        assert!(wreg.is_wide_char);
+        assert_eq!(wreg.non_nul_prefix, Some(0));
+        assert_eq!(wreg.str_len.as_ref().and_then(|iv| iv.exact_val()), Some(0));
+
+        // Opaque struct rescaling: 400 -> 50 elements of 8 bytes; 12 bytes stays untouched.
+        let mut sreg = MemoryRegion::new(
+            RegionId(5),
+            AllocKind::Stack,
+            1,
+            Some(NumInterval::exact(400, u64_ty())),
+            Some(NumInterval::exact(400, u64_ty())),
+            (0, 10),
+        );
+        sreg.rescale_opaque_struct_if_multiple(8);
+        assert_eq!(sreg.elem_bytes, 8);
+        assert_eq!(sreg.effective_cap_elems().unwrap().exact_val(), Some(50));
+
+        let mut odd = MemoryRegion::new(
+            RegionId(6),
+            AllocKind::Stack,
+            1,
+            Some(NumInterval::exact(12, u64_ty())),
+            Some(NumInterval::exact(12, u64_ty())),
+            (0, 10),
+        );
+        odd.rescale_opaque_struct_if_multiple(8);
+        assert_eq!(odd.elem_bytes, 1);
+        assert_eq!(odd.effective_cap_elems().unwrap().exact_val(), Some(12));
+    }
+
+    #[test]
+    fn alloca_partial_init_tracking_and_sym_loop_promotion() {
+        let mut reg = MemoryRegion::new(
+            RegionId(7),
+            AllocKind::Stack,
+            4,
+            Some(NumInterval::exact(10, u64_ty())),
+            Some(NumInterval::exact(40, u64_ty())),
+            (0, 10),
+        );
+        reg.is_alloca = true;
+        // Uninit read at index 0 triggers UninitializedRead.
+        assert!(matches!(
+            reg.check_elem_init(&NumInterval::exact(0, i32_ty()), (1, 5)),
+            Some(MemFault::UninitializedRead { .. })
+        ));
+
+        // Write elements 0..=2 with induction var `local_3`.
+        for k in 0..=2 {
+            let idx = NumInterval::exact(k, i32_ty()).with_sym("local_3".to_string());
+            reg.write_elem(&idx, MirVal::from_int(42, i32_ty()));
+        }
+        assert_eq!(reg.init, InitState::Partial);
+        assert_eq!(reg.init_elems_hi, Some(2));
+        assert_eq!(reg.init_elems_sym.as_deref(), Some("local_3"));
+
+        // Partial loop exit at `i >= 5`: elements 0..=4 initialized, reading 5 faults.
+        let mut partial = reg.clone();
+        partial.advance_init_from_sym_bound("local_3", 5);
+        assert_eq!(partial.init, InitState::Partial);
+        assert_eq!(partial.init_elems_hi, Some(4));
+        assert!(
+            partial
+                .check_elem_init(&NumInterval::exact(4, i32_ty()), (1, 5))
+                .is_none()
+        );
+        assert!(matches!(
+            partial.check_elem_init(&NumInterval::exact(5, i32_ty()), (1, 5)),
+            Some(MemFault::UninitializedRead { .. })
+        ));
+
+        // Full loop exit at `i >= 10`: promotes to `InitState::Init`, reading 0..9 is safe.
+        reg.advance_init_from_sym_bound("local_3", 10);
+        assert_eq!(reg.init, InitState::Init);
+        assert!(
+            reg.check_elem_init(&NumInterval::range(0, 9, i32_ty(), false), (1, 5))
+                .is_none()
+        );
+
+        // Lattice join of `is_wide_char` (`||`) and `non_nul_prefix` (`min`) and `resource_family`.
+        let mut a = MemoryRegion::new(RegionId(8), AllocKind::Object, 1, None, None, (0, 5));
+        a.is_wide_char = true;
+        a.non_nul_prefix = Some(10);
+        a.resource_family = RES_STDIO_FILE;
+        let mut b = MemoryRegion::new(RegionId(8), AllocKind::Object, 1, None, None, (0, 5));
+        b.non_nul_prefix = Some(4);
+        b.resource_family = RES_STDIO_FILE;
+        let j = a.join(&b);
+        assert!(j.is_wide_char);
+        assert_eq!(j.non_nul_prefix, Some(4));
+        assert_eq!(j.resource_family, RES_STDIO_FILE);
     }
 }

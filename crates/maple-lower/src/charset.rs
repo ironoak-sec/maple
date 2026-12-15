@@ -1735,10 +1735,16 @@ pub fn lookup_stdlib_encoder(
         });
     }
 
-    // 4. SQL backslash quote escaping (NEVER clears HAZ_SQLI directly; verified by SQL oracle!)
+    // 4. SQL backslash quote escaping (NEVER clears HAZ_SQLI or HAZ_XSS; verified by grammar oracles!)
     if matches!(
         leaf,
-        "mysqli_real_escape_string" | "pg_escape_string" | "pg_escape_literal" | "addslashes"
+        "mysql_real_escape_string"
+            | "mysql_escape_string"
+            | "mysqli_real_escape_string"
+            | "real_escape_string"
+            | "pg_escape_string"
+            | "pg_escape_literal"
+            | "addslashes"
     ) {
         return Some(StdlibEncoder {
             kind: EncoderKind::SqlQuoteEscape,
@@ -2746,5 +2752,27 @@ mod tests {
         // Unknown / raw flags return None
         assert!(charset_for_php_filter_var("FILTER_UNSAFE_RAW").is_none());
         assert!(charset_for_php_filter_var("FILTER_DEFAULT").is_none());
+    }
+
+    #[test]
+    fn sql_backslash_escapers_never_clear_xss_and_preserve_rawtext_angle_brackets() {
+        for fn_name in [
+            "mysql_real_escape_string",
+            "mysql_escape_string",
+            "mysqli_real_escape_string",
+            "real_escape_string",
+            "addslashes",
+        ] {
+            let enc = lookup_stdlib_encoder("php", fn_name, fn_name)
+                .unwrap_or_else(|| panic!("{fn_name} must classify as SqlQuoteEscape"));
+            assert_eq!(enc.kind, EncoderKind::SqlQuoteEscape);
+            assert_eq!(enc.clear_mask, 0, "{fn_name} must never clear HAZ_XSS");
+        }
+        let cs = MapleCharSet128::after_sql_escape();
+        assert!(cs.contains_byte(b'<'));
+        assert!(cs.contains_byte(b'>'));
+        assert!(cs.contains_byte(b'/'));
+        assert!(!cs.contains_byte(b'\''));
+        assert_eq!(hazards_cleared_by_charset(cs) & HAZ_XSS, 0);
     }
 }

@@ -1136,4 +1136,105 @@ void f(void) {
         assert!(!rules("c", safe_fscanf_lt0).contains(&RULE_WRONG_RETURN_CHECK));
         assert!(!rules("c", safe_fscanf_ne1).contains(&RULE_WRONG_RETURN_CHECK));
     }
+
+    #[test]
+    fn memset_nul_length_algebra_struct_alloca_wide_region_and_remove_zero_ok() {
+        // Deliverable 1: `memset` + NUL-terminator exact length algebra (`strcpy`/`strcat`/`wcscpy`)
+        let memset_bof = r#"
+void f(void) {
+    char dst[50];
+    char src[100];
+    memset(src, 'C', 99);
+    src[99] = '\0';
+    strcpy(dst, src);
+}"#;
+        let memset_short_nul_safe = r#"
+void f(void) {
+    char dst[50];
+    char src[100];
+    memset(src, 'C', 99);
+    src[40] = '\0';
+    strcpy(dst, src);
+}"#;
+        let memset_zero_safe = r#"
+void f(void) {
+    char dst[16];
+    char src[100];
+    memset(src, 0, 100);
+    strcpy(dst, src);
+}"#;
+        let strcat_bof = r#"
+void f(void) {
+    char dst[60];
+    char src[50];
+    memset(dst, 'A', 30);
+    dst[30] = '\0';
+    memset(src, 'B', 35);
+    src[35] = '\0';
+    strcat(dst, src);
+}"#;
+        let cpp_ext_strcpy = r#"
+#include <cstring>
+#include <string>
+void f(std::string ext) {
+    char *dst = new char[16];
+    std::strcpy(dst, ext.c_str());
+    delete[] dst;
+}"#;
+        assert!(rules("c", memset_bof).contains(&RULE_BUFFER_OVERFLOW));
+        assert!(!rules("c", memset_short_nul_safe).contains(&RULE_BUFFER_OVERFLOW));
+        assert!(!rules("c", memset_zero_safe).contains(&RULE_BUFFER_OVERFLOW));
+        assert!(rules("c", strcat_bof).contains(&RULE_BUFFER_OVERFLOW));
+        assert!(rules("cpp", cpp_ext_strcpy).contains(&RULE_BUFFER_OVERFLOW));
+
+        // Deliverable 2: typed `ALLOCA(N * sizeof(T))` opaque-struct element width
+        let struct_alloca_bof = r#"
+typedef struct _pair { int a; int b; } pairStruct;
+void f(void) {
+    pairStruct *data = (pairStruct *)ALLOCA(50 * sizeof(pairStruct));
+    pairStruct src[100];
+    size_t i;
+    for (i = 0; i < 100; i++) { data[i] = src[i]; }
+}"#;
+        let class_alloca_safe = r#"
+class PairClass { public: int a; int b; };
+void f() {
+    PairClass *data = (PairClass *)ALLOCA(10 * sizeof(PairClass));
+    for (int i = 0; i < 10; i++) { data[i].a = 1; data[i].b = 2; }
+}"#;
+        assert!(rules("c", struct_alloca_bof).contains(&RULE_BUFFER_OVERFLOW));
+        assert!(!rules("cpp", class_alloca_safe).contains(&RULE_BUFFER_OVERFLOW));
+
+        // Deliverable 4: region-preserved `is_wide_char` across `(void *)` cast & static global
+        let wide_static_cwe135 = r#"
+static void *g_wide_ptr;
+void f(void) {
+    wchar_t *wbuf = (wchar_t *)malloc(50 * sizeof(wchar_t));
+    if (wbuf == NULL) { exit(1); }
+    wmemset(wbuf, L'A', 49);
+    wbuf[49] = L'\0';
+    g_wide_ptr = (void *)wbuf;
+    size_t n = strlen((char *)g_wide_ptr);
+    void *dst = malloc((n + 1) * sizeof(wchar_t));
+    if (dst == NULL) { exit(1); }
+    wcscpy((wchar_t *)dst, (wchar_t *)g_wide_ptr);
+    free(dst);
+    free(wbuf);
+}"#;
+        assert!(rules("c", wide_static_cwe135).contains(&RULE_BUFFER_OVERFLOW));
+
+        // Deliverable 5A: ISO C99 `remove`/`_wremove`/`rename`/`_wrename` ZeroOk sentinel
+        let bad_remove = r#"void f(void) { if (remove("old.txt") == 0) { return; } }"#;
+        let bad_wremove = r#"void f(void) { if (_wremove(L"old.txt") == 0) { return; } }"#;
+        let bad_rename = r#"void f(void) { if (rename("a", "b") == 0) { return; } }"#;
+        let bad_wrename = r#"void f(void) { if (_wrename(L"a", L"b") == 0) { return; } }"#;
+        let safe_remove = r#"void f(void) { if (remove("old.txt") != 0) { return; } }"#;
+        let safe_rename = r#"void f(void) { if (rename("a", "b") != 0) { return; } }"#;
+        assert!(rules("c", bad_remove).contains(&RULE_WRONG_RETURN_CHECK));
+        assert!(rules("c", bad_wremove).contains(&RULE_WRONG_RETURN_CHECK));
+        assert!(rules("c", bad_rename).contains(&RULE_WRONG_RETURN_CHECK));
+        assert!(rules("c", bad_wrename).contains(&RULE_WRONG_RETURN_CHECK));
+        assert!(!rules("c", safe_remove).contains(&RULE_WRONG_RETURN_CHECK));
+        assert!(!rules("c", safe_rename).contains(&RULE_WRONG_RETURN_CHECK));
+    }
 }
