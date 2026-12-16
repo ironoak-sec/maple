@@ -577,7 +577,8 @@ pub fn is_pure_predicate_or_numeric(leaf_low: &str) -> bool {
 }
 
 const STRING_VIEW_PASSTHROUGH_METHODS: &str = "trim strip lstrip rstrip trimstart trimend \
-    trim_start trim_end lower upper tolowercase touppercase to_lowercase to_uppercase \
+    trim_start trim_end trimspace trimleft trimright trimprefix trimsuffix readall \
+    lower upper tolowercase touppercase to_lowercase to_uppercase \
     as_str as_ptr as_bytes c_str to_string tostring to_owned clone into string getvalue \
     unwrap expect unwrap_or unwrap_or_default unwrap_or_else ok as_ref deref borrow str []byte";
 

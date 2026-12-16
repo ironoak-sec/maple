@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use maple_vm::smt::{LinearExpr, SmtAtom, SmtVar};
 
-use crate::ir::{BlockId, Callee, LocalId, MirModule, Operand, Place};
+use crate::ir::{BlockId, Callee, LocalId, MirFn, MirModule, Operand, Place};
 use crate::state::{MirState, MirVal, RegionId};
 
 /// Cross-file deallocation provenance recording both the callee `free` location and the caller callsite.
@@ -55,6 +55,8 @@ pub(super) struct ExecState {
     pub(super) loop_iters: HashMap<BlockId, u8>,
     /// Active ISO C / POSIX fallible return-sentinel obligations (CWE-252/253/690).
     pub(super) obligations: super::obligations::ObligationState,
+    /// Lexical capture environments snapshotted at `Rvalue::Closure` creation sites.
+    pub(super) closure_envs: HashMap<String, Vec<(String, MirVal)>>,
 }
 
 impl ExecState {
@@ -73,6 +75,30 @@ impl ExecState {
             escaped_regions: HashSet::new(),
             loop_iters: HashMap::new(),
             obligations: super::obligations::ObligationState::default(),
+            closure_envs: HashMap::new(),
+        }
+    }
+
+    /// Snapshots lexical captures for a newly constructed `Rvalue::Closure`.
+    pub(super) fn record_closure_env(&mut self, fn_name: &str, captures: &[LocalId], func: &MirFn) {
+        if captures.is_empty() {
+            return;
+        }
+        let mut env = Vec::with_capacity(captures.len());
+        for &cid in captures {
+            if let (Some(loc), Some(val)) = (
+                func.locals.get(cid.index()),
+                self.mir.locals.get(cid.index()),
+            ) {
+                let mut v = val.clone();
+                if v.str_dom.source_bits == 0 {
+                    v.str_dom = self.mir.resolve_str_domain(val);
+                }
+                env.push((loc.name.clone(), v));
+            }
+        }
+        if !env.is_empty() {
+            self.closure_envs.insert(fn_name.to_string(), env);
         }
     }
 
@@ -154,6 +180,10 @@ impl ExecState {
         }
 
         let obligations = self.obligations.join(&other.obligations);
+        let mut closure_envs = self.closure_envs.clone();
+        for (k, v) in &other.closure_envs {
+            closure_envs.entry(k.clone()).or_insert_with(|| v.clone());
+        }
 
         Self {
             mir,
@@ -169,6 +199,7 @@ impl ExecState {
             escaped_regions,
             loop_iters,
             obligations,
+            closure_envs,
         }
     }
 

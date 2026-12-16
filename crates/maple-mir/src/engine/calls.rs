@@ -1104,6 +1104,24 @@ impl<'a> FnAnalyzer<'a> {
     ) -> ResolvedCalleeInfo {
         match callee {
             Callee::Direct(name) => {
+                if let Some(loc) = self.func.locals.iter().find(|l| l.name == *name)
+                    && let Some(target) = state
+                        .mir
+                        .locals
+                        .get(loc.id.index())
+                        .and_then(|v| v.fn_ref.as_ref())
+                {
+                    let (_, leaf) = split_qualified(target);
+                    return ResolvedCalleeInfo {
+                        full_callee: target.clone(),
+                        method_leaf: leaf.to_string(),
+                        recv_expr_lower: None,
+                        recv_type_lower: None,
+                        recv_class_hint: None,
+                        recv_raw_class: None,
+                        resolve_name: Some(target.clone()),
+                    };
+                }
                 let (_, leaf) = split_qualified(name);
                 ResolvedCalleeInfo {
                     full_callee: name.clone(),

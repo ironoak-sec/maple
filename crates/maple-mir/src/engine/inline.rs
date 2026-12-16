@@ -363,9 +363,25 @@ impl<'a> FnAnalyzer<'a> {
             }
         }
 
+        // Seed snapshotted lexical closure captures into callee globals & matching locals.
+        if let Some(caps) = caller_state.closure_envs.get(&callee_fn.qualified_name) {
+            for (cap_name, cap_val) in caps {
+                callee_mir.globals.insert(cap_name.clone(), cap_val.clone());
+                for loc in &callee_fn.locals {
+                    if !loc.is_param
+                        && loc.name == *cap_name
+                        && loc.id.index() < callee_mir.locals.len()
+                    {
+                        callee_mir.locals[loc.id.index()] = cap_val.clone();
+                    }
+                }
+            }
+        }
+
         // Build callee ExecState preserving caller's region metadata and marking caller-owned
         // regions as pre-escaped so the callee never falsely reports a leak on caller's heap buffers.
         let mut callee_exec = ExecState::from_mir(callee_mir);
+        callee_exec.closure_envs = caller_state.closure_envs.clone();
         callee_exec.region_raw_class = caller_state.region_raw_class.clone();
         callee_exec.region_free_origin = caller_state.region_free_origin.clone();
         callee_exec.region_alloc_origin = caller_state.region_alloc_origin.clone();

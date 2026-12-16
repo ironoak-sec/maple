@@ -111,6 +111,26 @@ pub(crate) fn regex_matches(raw_pat: &str, text: &str, fullmatch: bool) -> bool 
     }
 }
 
+/// Replaces all non-overlapping matches of `raw_pat` in `text` with `repl`.
+pub(crate) fn regex_replace_all(raw_pat: &str, text: &str, repl: &str) -> Option<String> {
+    let pat = strip_regex_delimiters(raw_pat);
+    let ast = parse_regex(pat)?;
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ends = match_node(&ast, bytes, i);
+        if let Some(&best_end) = ends.iter().filter(|&&e| e > i).max() {
+            out.push_str(repl);
+            i = best_end;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
 fn match_node(node: &ReNode, bytes: &[u8], pos: usize) -> Vec<usize> {
     match node {
         ReNode::Lit(c) => {

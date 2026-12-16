@@ -771,6 +771,12 @@ impl MirState {
                         .unwrap_or_else(|| MirVal::unknown(base_val.ty.pointee_type()));
                     return (elem, bounds_fault);
                 }
+                if base_val.str_dom.source_bits != 0 {
+                    let mut elem = base_val;
+                    elem.str_dom.exact_lit = None;
+                    elem.num.external = true;
+                    return (elem, None);
+                }
                 (MirVal::unknown(base_val.ty.pointee_type()), None)
             }
             Place::Deref(inner) => {

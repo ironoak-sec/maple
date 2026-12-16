@@ -1246,7 +1246,10 @@ impl<'a> FnAnalyzer<'a> {
                 }
             }
 
-            Rvalue::Closure { fn_name, .. } => MirVal::from_fn_ref(fn_name.clone()),
+            Rvalue::Closure { fn_name, captures } => {
+                state.record_closure_env(fn_name, captures, self.func);
+                MirVal::from_fn_ref(fn_name.clone())
+            }
 
             Rvalue::RawExpr(text) => {
                 if let Some(mask) = lookup_source_expr_flex(self.module.language, text) {

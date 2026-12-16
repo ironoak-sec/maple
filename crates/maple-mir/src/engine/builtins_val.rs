@@ -146,7 +146,9 @@ impl<'a> FnAnalyzer<'a> {
                 is_new: false,
                 span,
             };
-            self.apply_workspace_summary(cb_sum, &cb_ctx, state);
+            if !self.try_inline_call(cb_key, &cb_ctx, state) {
+                self.apply_workspace_summary(cb_sum, &cb_ctx, state);
+            }
             if is_predicate_filter && dest.is_some() {
                 self.write_dest(call, elem_val, state);
             }

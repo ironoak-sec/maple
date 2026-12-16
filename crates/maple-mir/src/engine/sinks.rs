@@ -254,7 +254,7 @@ impl<'a> FnAnalyzer<'a> {
             let mut resolved_arg0 = arg0.clone();
             resolved_arg0.str_dom = state.mir.resolve_str_domain(arg0);
             let loc_val = extract_location_header_value(&resolved_arg0)
-                .or_else(|| extract_quoted_location_value(&resolved_arg0));
+                .or_else(|| super::polyglot_ops::extract_quoted_location_value(&resolved_arg0));
             if let Some(url_val) = loc_val {
                 self.verify_and_emit_injection_sink(
                     &url_val,
@@ -645,6 +645,13 @@ impl<'a> FnAnalyzer<'a> {
                         if let Some(ea) = elem_acc {
                             rv = ea;
                         }
+                    } else if rv.str_dom.source_bits == 0
+                        && rv.ptr.is_none()
+                        && let Some(ta) = arg_vals
+                            .iter()
+                            .find(|a| state.mir.resolve_str_domain(a).source_bits != 0)
+                    {
+                        rv = ta.clone();
                     }
                     rv
                 }
@@ -1384,6 +1391,7 @@ impl<'a> FnAnalyzer<'a> {
             };
             if let Some(witness) = run_differential_oracle(g, p_ref, s_ref, hole_cs, &hole_excl) {
                 if self.inline_depth == 0
+                    && !host_needs_context_oracle
                     && crate::twin::verify_injection_barrier(self.module, self.func, g, span)
                         == crate::twin::PhysicsVerdict::BarrierRefuted
                 {
@@ -1426,31 +1434,6 @@ impl<'a> FnAnalyzer<'a> {
             trace,
         );
     }
-}
-
-/// Fallback RFC-9110 `Location:` value extractor handling arbitrary combinations of leading
-/// whitespace, single/double quotes, and optional whitespace before `:` (e.g. `"'Location : " . $u`).
-fn extract_quoted_location_value(arg0: &MirVal) -> Option<MirVal> {
-    let Some(StrPiece::Lit(first_lit)) = arg0.str_dom.pieces.first() else {
-        return None;
-    };
-    let trimmed = first_lit.trim_start_matches([' ', '\t', '\r', '\n', '\'', '"']);
-    if !trimmed
-        .as_bytes()
-        .get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"location"))
-    {
-        return None;
-    }
-    let after_colon = trimmed[8..].trim_start().strip_prefix(':')?.trim_start();
-    let mut pieces = Vec::with_capacity(arg0.str_dom.pieces.len());
-    if !after_colon.is_empty() {
-        pieces.push(StrPiece::Lit(after_colon.to_string()));
-    }
-    pieces.extend(arg0.str_dom.pieces[1..].iter().cloned());
-    let mut out = arg0.clone();
-    out.str_dom.pieces = pieces;
-    Some(out)
 }
 
 #[cfg(test)]

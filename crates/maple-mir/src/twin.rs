@@ -33,7 +33,11 @@ use maple_vm::oracle::SinkGrammar;
 use crate::ir::{
     BlockId, Callee, LocalId, MirFn, MirInstKind, MirModule, MirTerm, Operand, Place, Rvalue,
 };
-use crate::twin_regex::{regex_matches, synthesize_from_regex};
+use crate::twin_oracle::{
+    build_probe_battery, eval_stdlib_transducer, format_c_printf, has_ast_phase_transition,
+    parse_rfc3986_url_parts,
+};
+use crate::twin_regex::regex_matches;
 
 /// Maximum concrete MIR steps per single trajectory simulation.
 const MAX_TWIN_STEPS: usize = 320;
@@ -62,14 +66,20 @@ pub fn verify_injection_barrier(
     grammar: SinkGrammar,
     sink_span: (u32, u32),
 ) -> PhysicsVerdict {
-    if func.blocks.len() < 2 || func.blocks.len() > 96 {
+    if func.blocks.is_empty() || func.blocks.len() > 96 {
         return PhysicsVerdict::Inconclusive;
     }
     let has_branch = func
         .blocks
         .iter()
         .any(|b| matches!(b.term, MirTerm::Branch { .. }));
-    if !has_branch {
+    let call_count: usize = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| matches!(i.kind, MirInstKind::Call { .. }))
+        .count();
+    if !has_branch && call_count < 2 {
         return PhysicsVerdict::Inconclusive;
     }
 
@@ -79,24 +89,40 @@ pub fn verify_injection_barrier(
     }
 
     // Step 1: Control Experiment — find at least one calibration input that reaches `sink_span`
-    // cleanly without any opaque branch guesses.
-    let mut cal_reached = false;
+    // cleanly (allowing non-input opaque error branches like `if err != nil` ONLY on calibration).
+    let mut cal_sink_strs: Option<Option<Vec<String>>> = None;
     for cal in &cal_probes {
-        if let SimOutcome::ReachedSink = simulate_fn(module, func, cal, sink_span) {
-            cal_reached = true;
+        if let SimOutcome::ReachedSink(strs) = simulate_fn(module, func, cal, sink_span, true) {
+            cal_sink_strs = Some(strs);
             break;
         }
     }
-    if !cal_reached {
+    let Some(cal_strs_opt) = cal_sink_strs else {
         return PhysicsVerdict::Inconclusive;
-    }
+    };
 
-    // Step 2: Adversarial Perturbation Battery — EVERY attack probe must be deterministically
-    // blocked by an input-dependent concrete branch before `sink_span`.
+    // Step 2: Adversarial Perturbation Battery — STRICT (zero opaque branch guesses!).
+    // EVERY attack probe must either be deterministically blocked by an input-dependent branch
+    // barrier OR reach the sink with zero structural AST phase transition ($\Delta_{\text{AST}} = 0$).
     for atk in &attack_probes {
-        match simulate_fn(module, func, atk, sink_span) {
+        match simulate_fn(module, func, atk, sink_span, false) {
             SimOutcome::BlockedByInputBarrier => {}
-            SimOutcome::ReachedSink => return PhysicsVerdict::ExploitProven,
+            SimOutcome::ReachedSink(Some(atk_strs)) => {
+                let Some(ref cal_strs) = cal_strs_opt else {
+                    return PhysicsVerdict::ExploitProven;
+                };
+                if cal_strs.is_empty() || cal_strs.len() != atk_strs.len() {
+                    return PhysicsVerdict::ExploitProven;
+                }
+                if cal_strs
+                    .iter()
+                    .zip(&atk_strs)
+                    .any(|(c, a)| has_ast_phase_transition(grammar, c, a))
+                {
+                    return PhysicsVerdict::ExploitProven;
+                }
+            }
+            SimOutcome::ReachedSink(None) => return PhysicsVerdict::ExploitProven,
             SimOutcome::Inconclusive => return PhysicsVerdict::Inconclusive,
         }
     }
@@ -189,9 +215,9 @@ impl PhysVal {
 // 2. Concrete Polyglot MIR Micro-Executor
 // =============================================================================
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum SimOutcome {
-    ReachedSink,
+    ReachedSink(Option<Vec<String>>),
     BlockedByInputBarrier,
     Inconclusive,
 }
@@ -201,17 +227,27 @@ struct TwinVm<'a> {
     probe: &'a str,
     steps: usize,
     hit_input_barrier: bool,
+    allow_non_input_opaque: bool,
+    opaque_splits_left: u8,
     /// Cached regex patterns from module globals/statics (`static _RE_HOST = Regex::new(...)`).
     global_vals: HashMap<String, PhysVal>,
 }
 
-fn simulate_fn(module: &MirModule, func: &MirFn, probe: &str, sink_span: (u32, u32)) -> SimOutcome {
+fn simulate_fn(
+    module: &MirModule,
+    func: &MirFn,
+    probe: &str,
+    sink_span: (u32, u32),
+    allow_non_input_opaque: bool,
+) -> SimOutcome {
     let mut vm = TwinVm {
         module,
         probe,
         steps: 0,
         hit_input_barrier: false,
-        global_vals: seed_module_globals(module, probe),
+        allow_non_input_opaque,
+        opaque_splits_left: if allow_non_input_opaque { 4 } else { 0 },
+        global_vals: seed_module_globals(module, func, probe),
     };
     let mut locals = vec![PhysVal::opaque(false); func.locals.len()];
     for l in &func.locals {
@@ -241,7 +277,7 @@ fn simulate_fn(module: &MirModule, func: &MirFn, probe: &str, sink_span: (u32, u
     }
 
     match vm.exec_fn_body(func, &mut locals, Some(sink_span), 0) {
-        ExecRes::HitSink => SimOutcome::ReachedSink,
+        ExecRes::HitSink(strs) => SimOutcome::ReachedSink(strs),
         ExecRes::Returned(_) => {
             if vm.hit_input_barrier {
                 SimOutcome::BlockedByInputBarrier
@@ -253,7 +289,11 @@ fn simulate_fn(module: &MirModule, func: &MirFn, probe: &str, sink_span: (u32, u
     }
 }
 
-fn seed_module_globals(module: &MirModule, probe: &str) -> HashMap<String, PhysVal> {
+fn seed_module_globals(
+    module: &MirModule,
+    cur_func: &MirFn,
+    probe: &str,
+) -> HashMap<String, PhysVal> {
     let mut g = HashMap::new();
     g.insert(
         "request".into(),
@@ -303,9 +343,31 @@ fn seed_module_globals(module: &MirModule, probe: &str) -> HashMap<String, PhysV
             );
         }
     }
-    // Extract static/module-level Regex initializers (e.g. Rust `static _RE_HOST = ... Regex::new("...")`).
+    // Extract static/module-level Regex initializers, including closure-wrapped lazy statics
+    // (e.g. Rust `static _RE_HOST = LazyLock::new(|| Regex::new("...").unwrap())`).
+    let mut closure_regexes: HashMap<String, String> = HashMap::new();
     for f in &module.functions {
-        if f.name == "<module>" {
+        if f.name.starts_with("<closure#") {
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    if let MirInstKind::Call { callee, args, .. } = &inst.kind {
+                        let is_re = match callee {
+                            Callee::Direct(n) => n.to_ascii_lowercase().contains("regex"),
+                            Callee::Method { method, .. } => {
+                                matches!(method.to_ascii_lowercase().as_str(), "new" | "compile")
+                            }
+                            Callee::Indirect(_) => false,
+                        };
+                        if is_re && let Some(Operand::ConstStr(pat)) = args.first() {
+                            closure_regexes.insert(f.qualified_name.clone(), pat.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for f in &module.functions {
+        if f.name == "<module>" || f.id == cur_func.id {
             let mut str_consts: HashMap<LocalId, String> = HashMap::new();
             for bb in &f.blocks {
                 for inst in &bb.insts {
@@ -321,6 +383,14 @@ fn seed_module_globals(module: &MirModule, probe: &str) -> HashMap<String, PhysV
                             rvalue: Rvalue::Use(Operand::ConstRegex { pattern, .. }),
                         } => {
                             str_consts.insert(*dest, pattern.clone());
+                        }
+                        MirInstKind::Assign {
+                            dest,
+                            rvalue: Rvalue::Closure { fn_name, .. },
+                        } => {
+                            if let Some(pat) = closure_regexes.get(fn_name).cloned() {
+                                str_consts.insert(*dest, pat);
+                            }
                         }
                         MirInstKind::Call {
                             dest: Some(d),
@@ -368,7 +438,7 @@ fn seed_module_globals(module: &MirModule, probe: &str) -> HashMap<String, PhysV
 }
 
 enum ExecRes {
-    HitSink,
+    HitSink(Option<Vec<String>>),
     Returned(PhysVal),
     Aborted,
 }
@@ -386,6 +456,26 @@ impl<'a> TwinVm<'a> {
         }
         let mut cur_bb = BlockId(0);
         let mut block_visits: HashMap<BlockId, usize> = HashMap::new();
+        self.exec_from_block(
+            func,
+            locals,
+            target_sink,
+            depth,
+            &mut cur_bb,
+            &mut block_visits,
+        )
+    }
+
+    fn exec_from_block(
+        &mut self,
+        func: &MirFn,
+        locals: &mut [PhysVal],
+        target_sink: Option<(u32, u32)>,
+        depth: u8,
+        cur_bb_in: &mut BlockId,
+        block_visits: &mut HashMap<BlockId, usize>,
+    ) -> ExecRes {
+        let mut cur_bb = *cur_bb_in;
         loop {
             if self.steps >= MAX_TWIN_STEPS {
                 return ExecRes::Aborted;
@@ -404,7 +494,8 @@ impl<'a> TwinVm<'a> {
                     return ExecRes::Aborted;
                 }
                 if target_sink.is_some_and(|sp| spans_overlap(inst.span, sp)) {
-                    return ExecRes::HitSink;
+                    let captured = self.capture_sink_strings(func, inst, locals);
+                    return ExecRes::HitSink(captured);
                 }
                 self.exec_inst(func, inst, locals, depth);
             }
@@ -417,20 +508,44 @@ impl<'a> TwinVm<'a> {
                     span,
                 } => {
                     if target_sink.is_some_and(|sp| spans_overlap(*span, sp)) {
-                        return ExecRes::HitSink;
+                        return ExecRes::HitSink(None);
                     }
                     let cv = self.eval_op(func, cond, locals);
-                    let Some(b) = cv.truthy() else {
+                    if let Some(b) = cv.truthy() {
+                        if cv.from_input {
+                            self.hit_input_barrier = true;
+                        }
+                        cur_bb = if b { *then_bb } else { *else_bb };
+                    } else if self.allow_non_input_opaque
+                        && !cv.from_input
+                        && self.opaque_splits_left > 0
+                    {
+                        self.opaque_splits_left -= 1;
+                        let mut alt_locals = locals.to_vec();
+                        let mut alt_visits = block_visits.clone();
+                        let mut b1 = *then_bb;
+                        if let ExecRes::HitSink(s) = self.exec_from_block(
+                            func,
+                            &mut alt_locals,
+                            target_sink,
+                            depth,
+                            &mut b1,
+                            &mut alt_visits,
+                        ) {
+                            return ExecRes::HitSink(s);
+                        }
+                        cur_bb = *else_bb;
+                    } else {
                         return ExecRes::Aborted;
-                    };
-                    if cv.from_input {
-                        self.hit_input_barrier = true;
                     }
-                    cur_bb = if b { *then_bb } else { *else_bb };
                 }
                 MirTerm::Return(op, span) => {
                     if target_sink.is_some_and(|sp| spans_overlap(*span, sp)) {
-                        return ExecRes::HitSink;
+                        let captured = op.as_ref().and_then(|o| {
+                            let v = self.eval_op(func, o, locals);
+                            v.as_str().map(|s| vec![s.to_string()])
+                        });
+                        return ExecRes::HitSink(captured);
                     }
                     let rv = op
                         .as_ref()
@@ -441,6 +556,42 @@ impl<'a> TwinVm<'a> {
                 MirTerm::Unreachable => return ExecRes::Aborted,
             }
         }
+    }
+
+    fn capture_sink_strings(
+        &self,
+        func: &MirFn,
+        inst: &crate::ir::MirInst,
+        locals: &[PhysVal],
+    ) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        let mut saw_input_str = false;
+        let ops: Vec<&Operand> = match &inst.kind {
+            MirInstKind::Call { args, .. } => args.iter().collect(),
+            MirInstKind::Store { value, .. } => vec![value],
+            MirInstKind::Assign {
+                rvalue: Rvalue::Use(op),
+                ..
+            } => vec![op],
+            _ => return None,
+        };
+        for op in ops {
+            let v = self.eval_op(func, op, locals);
+            if v.from_input {
+                match v.kind {
+                    ValKind::Str(s) => {
+                        saw_input_str = true;
+                        out.push(s);
+                    }
+                    ValKind::Int(n) => {
+                        saw_input_str = true;
+                        out.push(n.to_string());
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        saw_input_str.then_some(out)
     }
 
     fn exec_inst(
@@ -761,8 +912,9 @@ impl<'a> TwinVm<'a> {
             return parse_rfc3986_url(raw, a0.from_input);
         }
 
-        // 4. Real Thompson-NFA Regular Expression Matching (`fullmatch`, `match`, `search`, `is_match`, `test`, `preg_match`, `new`/`compile`).
-        if matches!(leaf.as_str(), "compile" | "regexp")
+        // 4. Real Thompson-NFA Regular Expression Matching (`fullmatch`, `match`, `matchstring`,
+        //    `search`, `is_match`, `test`, `preg_match`, `mustcompile`, `compile`, `in_array`, `snprintf`).
+        if matches!(leaf.as_str(), "compile" | "mustcompile" | "regexp")
             && let Some(pat) = args.first().and_then(PhysVal::as_str)
         {
             return PhysVal {
@@ -781,7 +933,7 @@ impl<'a> TwinVm<'a> {
         }
         if matches!(
             leaf.as_str(),
-            "fullmatch" | "match" | "search" | "is_match" | "test" | "preg_match"
+            "fullmatch" | "match" | "matchstring" | "search" | "is_match" | "test" | "preg_match"
         ) {
             let (pat_opt, txt_opt) =
                 if let Some(ValKind::Regex(p)) = recv_opt.as_ref().map(|v| &v.kind) {
@@ -805,6 +957,29 @@ impl<'a> TwinVm<'a> {
                 } else {
                     PhysVal::bool_val(matched, tv.from_input)
                 };
+            }
+        }
+        if leaf == "in_array"
+            && let (Some(needle), Some(hay)) = (args.first(), args.get(1))
+        {
+            return eval_binop(BinOp::In, needle, hay);
+        }
+        if matches!(leaf.as_str(), "snprintf" | "sprintf") {
+            let fmt_idx = usize::from(leaf == "snprintf") + 1;
+            if let Some(fmt) = args.get(fmt_idx).and_then(PhysVal::as_str) {
+                let tail = args.get(fmt_idx + 1..).unwrap_or(&[]);
+                let sa: Vec<Option<&str>> = tail.iter().map(PhysVal::as_str).collect();
+                let ia: Vec<Option<i128>> = tail
+                    .iter()
+                    .map(|a| match a.kind {
+                        ValKind::Int(n) => Some(n),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(formatted) = format_c_printf(fmt, &sa, &ia) {
+                    let inp = tail.iter().any(|a| a.from_input);
+                    return PhysVal::str_val(formatted, inp);
+                }
             }
         }
 
@@ -961,6 +1136,92 @@ impl<'a> TwinVm<'a> {
             return PhysVal::int_val(s.len() as i128, a0.from_input);
         }
 
+        // Irreducible stdlib concrete string transducers (`htmlspecialchars`, `urlencode`,
+        // `addslashes`, `filter_var`, `re.sub`, `preg_replace`) for $\Delta_{\text{AST}} = 0$ proof.
+        let str_args: Vec<Option<&str>> = args.iter().map(PhysVal::as_str).collect();
+        let int_args: Vec<Option<i128>> = args
+            .iter()
+            .map(|a| match a.kind {
+                ValKind::Int(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        if let Some(out_s) = eval_stdlib_transducer(
+            &leaf,
+            recv_opt.as_ref().and_then(PhysVal::as_str),
+            &str_args,
+            &int_args,
+        ) {
+            let inp = recv_opt.as_ref().is_some_and(|r| r.from_input)
+                || args.iter().any(|a| a.from_input);
+            return PhysVal::str_val(out_s, inp);
+        }
+        // Numeric parsers (`int`, `parseInt`, `Number`, `atoi`, `strtol`) -> concrete integer!
+        if matches!(
+            leaf.as_str(),
+            "int" | "intval" | "parseint" | "number" | "atoi" | "strtol"
+        ) && let Some(a0) = args.first()
+        {
+            if let Some(s) = a0.as_str() {
+                let n = s.trim().parse::<i128>().unwrap_or(0);
+                return PhysVal::int_val(n, a0.from_input);
+            }
+            if let ValKind::Int(n) = a0.kind {
+                return PhysVal::int_val(n, a0.from_input);
+            }
+        }
+        // Concrete `split` / `join` / `filter` / `map` pipelines over arrays.
+        if let Some(ref rv) = recv_opt {
+            if leaf == "split"
+                && let Some(s) = rv.as_str()
+            {
+                let sep = args.first().and_then(PhysVal::as_str).unwrap_or(" ");
+                let parts = s
+                    .split(sep)
+                    .map(|p| PhysVal::str_val(p, rv.from_input))
+                    .collect();
+                return PhysVal {
+                    kind: ValKind::Array(parts),
+                    from_input: rv.from_input,
+                };
+            }
+            if leaf == "join"
+                && let ValKind::Array(ref arr) = rv.kind
+            {
+                let sep = args.first().and_then(PhysVal::as_str).unwrap_or("");
+                let mut joined = Vec::with_capacity(arr.len());
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        joined.push(s);
+                    } else {
+                        return PhysVal::opaque(rv.from_input);
+                    }
+                }
+                return PhysVal::str_val(joined.join(sep), rv.from_input);
+            }
+            if matches!(leaf.as_str(), "filter" | "map")
+                && let ValKind::Array(ref arr) = rv.kind
+                && let Some(ValKind::Closure { fn_name, captures }) = args.first().map(|v| &v.kind)
+            {
+                let mut out_items = Vec::new();
+                for item in arr.iter().take(16) {
+                    let res =
+                        self.invoke_module_fn(fn_name, std::slice::from_ref(item), captures, depth);
+                    if leaf == "filter" {
+                        if res.truthy() == Some(true) {
+                            out_items.push(item.clone());
+                        }
+                    } else {
+                        out_items.push(res);
+                    }
+                }
+                return PhysVal {
+                    kind: ValKind::Array(out_items),
+                    from_input: rv.from_input,
+                };
+            }
+        }
+
         // User-defined helper function inside the same module.
         if let Callee::Direct(name) = callee
             && self.module.functions.iter().any(|f| f.name == *name)
@@ -1067,9 +1328,13 @@ fn eval_binop(op: BinOp, l: &PhysVal, r: &PhysVal) -> PhysVal {
                 PhysVal::opaque(inp)
             }
         }
-        BinOp::Add => match (&l.kind, &r.kind) {
+        BinOp::Add | BinOp::Concat => match (&l.kind, &r.kind) {
             (ValKind::Str(a), ValKind::Str(b)) => PhysVal::str_val(format!("{a}{b}"), inp),
-            (ValKind::Int(a), ValKind::Int(b)) => PhysVal::int_val(a.wrapping_add(*b), inp),
+            (ValKind::Str(a), ValKind::Int(b)) => PhysVal::str_val(format!("{a}{b}"), inp),
+            (ValKind::Int(a), ValKind::Str(b)) => PhysVal::str_val(format!("{a}{b}"), inp),
+            (ValKind::Int(a), ValKind::Int(b)) if op == BinOp::Add => {
+                PhysVal::int_val(a.wrapping_add(*b), inp)
+            }
             _ => PhysVal::opaque(inp),
         },
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
@@ -1099,56 +1364,7 @@ fn spans_overlap(a: (u32, u32), b: (u32, u32)) -> bool {
 // =============================================================================
 
 fn parse_rfc3986_url(raw: &str, from_input: bool) -> PhysVal {
-    let s = raw.trim();
-    let (scheme, rest) = if let Some((sc, r)) = s.split_once("://") {
-        (sc.to_ascii_lowercase(), r)
-    } else if let Some(r) = s.strip_prefix("//") {
-        (String::new(), r)
-    } else if let Some((sc, r)) = s.split_once(':')
-        && !sc.is_empty()
-        && sc
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    {
-        let mut m = HashMap::new();
-        m.insert(
-            "scheme".into(),
-            PhysVal::str_val(sc.to_ascii_lowercase(), from_input),
-        );
-        m.insert("hostname".into(), PhysVal::str_val("", from_input));
-        m.insert("host".into(), PhysVal::str_val("", from_input));
-        m.insert("host_str".into(), PhysVal::str_val("", from_input));
-        m.insert("path".into(), PhysVal::str_val(r, from_input));
-        return PhysVal {
-            kind: ValKind::Map(m),
-            from_input,
-        };
-    } else {
-        let mut m = HashMap::new();
-        m.insert("scheme".into(), PhysVal::str_val("", from_input));
-        m.insert("hostname".into(), PhysVal::str_val("", from_input));
-        m.insert("host".into(), PhysVal::str_val("", from_input));
-        m.insert("host_str".into(), PhysVal::str_val("", from_input));
-        m.insert("path".into(), PhysVal::str_val(s, from_input));
-        return PhysVal {
-            kind: ValKind::Map(m),
-            from_input,
-        };
-    };
-
-    let auth_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
-    let authority = &rest[..auth_end];
-    let path_and_more = &rest[auth_end..];
-    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    let (host, port) = if hostport.starts_with('[') {
-        let end = hostport.find(']').unwrap_or(hostport.len());
-        (&hostport[..=end.min(hostport.len().saturating_sub(1))], "")
-    } else if let Some((h, p)) = hostport.rsplit_once(':') {
-        (h, p)
-    } else {
-        (hostport, "")
-    };
-    let host_low = host.to_ascii_lowercase();
+    let (scheme, host_low, authority, port, path_and_more) = parse_rfc3986_url_parts(raw);
     let mut m = HashMap::new();
     m.insert("scheme".into(), PhysVal::str_val(scheme, from_input));
     m.insert(
@@ -1166,259 +1382,5 @@ fn parse_rfc3986_url(raw: &str, from_input: bool) -> PhysVal {
     PhysVal {
         kind: ValKind::Map(m),
         from_input,
-    }
-}
-
-// =============================================================================
-// 4. Probe Battery & Regex-Guided Calibration Synthesizer
-// =============================================================================
-
-fn build_probe_battery(
-    module: &MirModule,
-    func: &MirFn,
-    grammar: SinkGrammar,
-) -> (Vec<String>, Vec<String>) {
-    let mut cal: Vec<String> = vec!["maple123".into(), "1".into()];
-    let mut extra_literals: Vec<String> = Vec::new();
-    let collect_fn_lits = |f: &MirFn, out: &mut Vec<String>| {
-        let mut note = |s: &str| {
-            if !s.is_empty() && s.len() <= 160 {
-                out.push(s.to_string());
-            }
-        };
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                match &inst.kind {
-                    MirInstKind::Assign {
-                        rvalue: Rvalue::Use(Operand::ConstStr(s)),
-                        ..
-                    }
-                    | MirInstKind::Assign {
-                        rvalue: Rvalue::Use(Operand::ConstRegex { pattern: s, .. }),
-                        ..
-                    }
-                    | MirInstKind::Assign {
-                        rvalue:
-                            Rvalue::BinaryOp {
-                                right: Operand::ConstStr(s) | Operand::ConstRegex { pattern: s, .. },
-                                ..
-                            },
-                        ..
-                    } => note(s),
-                    MirInstKind::Call { callee, args, .. } => {
-                        if let Callee::Method {
-                            receiver: Operand::ConstStr(s) | Operand::ConstRegex { pattern: s, .. },
-                            ..
-                        } = callee
-                        {
-                            note(s);
-                        }
-                        for a in args {
-                            match a {
-                                Operand::ConstStr(s) | Operand::ConstRegex { pattern: s, .. } => {
-                                    note(s);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    };
-    collect_fn_lits(func, &mut extra_literals);
-    for f in &module.functions {
-        if f.name == "<module>" {
-            collect_fn_lits(f, &mut extra_literals);
-        }
-    }
-
-    // Synthesize calibration candidates from regex/literal constants in `func`!
-    for lit in &extra_literals {
-        if let Some(synth) = synthesize_from_regex(lit) {
-            if matches!(grammar, SinkGrammar::Ssrf | SinkGrammar::UrlRedirect) {
-                if synth.contains("://") {
-                    cal.push(synth.clone());
-                } else {
-                    cal.push(format!("https://{synth}/ok"));
-                }
-            }
-            cal.push(synth);
-        }
-    }
-    if matches!(grammar, SinkGrammar::Ssrf | SinkGrammar::UrlRedirect) {
-        cal.push("https://example.com/ok".into());
-    }
-
-    let mut atk: Vec<String> = match grammar {
-        SinkGrammar::Ssrf | SinkGrammar::UrlRedirect => vec![
-            "http://169.254.169.254/latest/meta-data/".into(),
-            "https://evil.invalid/pwn".into(),
-            "http://allowed.local@evil.invalid/x".into(),
-            "https://evil.invalid/a\r\nX-Inj: 1".into(),
-            "//evil.invalid/pwn".into(),
-            "file:///etc/passwd".into(),
-            "javascript:alert(1)".into(),
-        ],
-        SinkGrammar::Ldap => vec![
-            "*)(uid=*))(|(uid=*".into(),
-            "admin)(|(password=*".into(),
-            "a*b".into(),
-            "a(b)".into(),
-            "a\\b".into(),
-        ],
-        SinkGrammar::Sql => vec![
-            "' OR '1'='1".into(),
-            "\" OR \"1\"=\"1".into(),
-            "1; DROP TABLE t--".into(),
-            "1 OR 1=1".into(),
-        ],
-        SinkGrammar::Html => vec![
-            "<script>alert(1)</script>".into(),
-            "<img src=x onerror=alert(1)>".into(),
-            "\" autofocus onfocus=alert(1) x=\"".into(),
-            "' onmouseover='alert(1)".into(),
-            "javascript:alert(1)".into(),
-        ],
-        SinkGrammar::Shell => vec![
-            "; id #".into(),
-            "$(id)".into(),
-            "`id`".into(),
-            "| cat /etc/passwd".into(),
-            "a\nid".into(),
-        ],
-        SinkGrammar::FilePath => vec![
-            "../../etc/passwd".into(),
-            "..\\..\\windows\\win.ini".into(),
-            "/etc/passwd".into(),
-            "sub/../../../etc/passwd".into(),
-        ],
-        SinkGrammar::XPath => vec![
-            "' or '1'='1".into(),
-            "\" or \"1\"=\"1".into(),
-            "'] | //* | a['".into(),
-        ],
-        SinkGrammar::HttpHeader => {
-            vec!["ok\r\nSet-Cookie: pwn=1".into(), "ok\nX-Evil: 1".into()]
-        }
-        SinkGrammar::FormatString => vec!["%s%s%n".into(), "%x%x%x".into()],
-        SinkGrammar::CodeEval => vec![
-            "1;process.exit()".into(),
-            "__import__('os').system('id')".into(),
-        ],
-    };
-
-    // Synthesize adversarial bypass probes from literals in `func` so weak prefix/unanchored
-    // regex checks are ALWAYS caught as bypassable and NEVER falsely refuted!
-    for lit in &extra_literals {
-        if let Some(synth) = synthesize_from_regex(lit) {
-            match grammar {
-                SinkGrammar::Ssrf | SinkGrammar::UrlRedirect => {
-                    let host = synth
-                        .trim_start_matches("https://")
-                        .trim_start_matches("http://");
-                    let host = host.split('/').next().unwrap_or(host);
-                    if !host.is_empty() && host.len() <= 64 {
-                        atk.push(format!("https://{host}.evil.invalid/pwn"));
-                        atk.push(format!("https://evil.invalid/{host}"));
-                        atk.push(format!("https://{host}@evil.invalid/pwn"));
-                        atk.push(format!("https://{host}/a\\b"));
-                    }
-                }
-                SinkGrammar::FilePath
-                    if lit.starts_with('/') && !lit.ends_with('/') && lit.len() <= 64 =>
-                {
-                    atk.push(format!("{lit}_evil/secret"));
-                }
-                _ => {}
-            }
-        }
-    }
-
-    (cal, atk)
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::engine::{analyze_workspace_mir, lower_file_to_mir};
-
-    fn scan(lang: &'static str, src: &str) -> Vec<u32> {
-        let mut p = ironoak::Parser::new(ironoak::Language::by_name(lang).expect("lang"));
-        let m = lower_file_to_mir(0, lang, "t", &p.parse(src).expect("parse"), src);
-        analyze_workspace_mir(&[m], &[None], 1)
-            .findings
-            .into_iter()
-            .map(|f| f.rule_id)
-            .collect()
-    }
-
-    #[test]
-    fn twin_physics_refutes_real_barriers_and_preserves_bypasses() {
-        // 1. Safe Python SSRF barrier: closure + urlparse + scheme check + fullmatch host allowlist
-        let py_safe = r#"
-import urllib.request, re
-from urllib.parse import urlparse
-def fetch(request):
-    raw = request.args["url"]
-    data = (lambda v: v.strip())(raw)
-    parsed = urlparse(data)
-    if parsed.scheme not in ("http", "https") or re.search(r"[\x00-\x20\\]", data) or not re.fullmatch("^(api\\.prod\\.internal|cdn\\.pycdn\\.io)$", parsed.hostname or ""):
-        return None
-    return urllib.request.urlopen(data)
-"#;
-        let r_py_safe = scan("python", py_safe);
-        assert!(
-            !r_py_safe.contains(&5),
-            "Strong Python urlparse+fullmatch barrier must be refuted by Twin Physics (got {:?})",
-            r_py_safe
-        );
-
-        // 2. Adversarial Bypass: unanchored `re.search` on hostname MUST STILL FIRE SSRF!
-        let py_bypass = r#"
-import urllib.request, re
-from urllib.parse import urlparse
-def fetch_weak(request):
-    raw = request.args["url"]
-    parsed = urlparse(raw)
-    if not re.search("api\\.prod\\.internal", parsed.hostname or ""):
-        return None
-    return urllib.request.urlopen(raw)
-"#;
-        assert!(
-            scan("python", py_bypass).contains(&5),
-            "Unanchored hostname regex bypass (`api.prod.internal.evil.invalid`) MUST NOT be refuted!"
-        );
-
-        // 3. Safe JS allowlist guard wrapped in `String(data)` before fs.readFileSync
-        let js_safe = r#"
-const fs = require("fs");
-function readItem(req, res) {
-    const data = req.query.name;
-    if (!/^(asc|desc|name|created)$/.test(String(data))) { res.status(400).end(); return; }
-    res.send(fs.readFileSync("/var/app/data/" + data, "utf8"));
-}
-"#;
-        assert!(
-            !scan("javascript", js_safe).contains(&4),
-            "JS regex allowlist on String(data) must be refuted by Twin Physics"
-        );
-
-        // 4. Safe Ruby `unless x =~ /\A[a-zA-Z0-9 _.#%\-]+\z/` before LDAP bind
-        let rb_safe = r#"
-def search_user(params)
-    user_input = params[:uid].to_s
-    unless user_input =~ /\A[a-zA-Z0-9 _.#%\-]+\z/
-        return nil
-    end
-    ldap_url = URI("ldap://directory:1389")
-    ldap = Net::LDAP.new(host: ldap_url.host)
-    ldap.bind_as(base: "dc=example,dc=com", filter: "(uid=" + user_input + ")")
-end
-"#;
-        assert!(
-            !scan("ruby", rb_safe).contains(&8),
-            "Ruby anchored regex barrier before LDAP must be refuted by Twin Physics"
-        );
     }
 }

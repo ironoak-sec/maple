@@ -15,7 +15,9 @@ use crate::ir::{
     Rvalue,
 };
 use crate::state::val::ChannelKind;
-use crate::state::{InitState, MirState, MirVal, NumInterval, PtrVal, RegionLife, StrDomain};
+use crate::state::{
+    InitState, MirState, MirVal, NumInterval, PtrVal, RegionLife, StrDomain, StrPiece,
+};
 use crate::summary::rule_id_to_hazard_mask;
 use crate::tomography::InferredProtocol;
 use maple_vm::oracle::SinkGrammar;
@@ -569,6 +571,29 @@ pub(super) fn global_has_http_request_witness(
             }
             _ => false,
         })
+}
+
+pub(super) fn extract_quoted_location_value(arg0: &MirVal) -> Option<MirVal> {
+    let Some(StrPiece::Lit(first_lit)) = arg0.str_dom.pieces.first() else {
+        return None;
+    };
+    let trimmed = first_lit.trim_start_matches([' ', '\t', '\r', '\n', '\'', '"']);
+    if !trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"location"))
+    {
+        return None;
+    }
+    let after_colon = trimmed[8..].trim_start().strip_prefix(':')?.trim_start();
+    let mut pieces = Vec::with_capacity(arg0.str_dom.pieces.len());
+    if !after_colon.is_empty() {
+        pieces.push(StrPiece::Lit(after_colon.to_string()));
+    }
+    pieces.extend(arg0.str_dom.pieces[1..].iter().cloned());
+    let mut out = arg0.clone();
+    out.str_dom.pieces = pieces;
+    Some(out)
 }
 
 pub(super) fn collect_template_context(

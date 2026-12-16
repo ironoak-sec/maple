@@ -739,6 +739,15 @@ impl WorkspaceSummaries {
         if trimmed.is_empty() {
             return None;
         }
+        if trimmed.contains("::")
+            && let Some(m) = modules.iter().find(|m| m.file_id == caller_file_id)
+            && let Some(f) = m.functions.iter().find(|f| f.qualified_name == trimmed)
+        {
+            return Some(SymFnKey {
+                file_id: caller_file_id,
+                fn_id: f.id,
+            });
+        }
 
         let (explicit_qual, short_name) = split_qualified_callee(trimmed);
         let recv_cls = receiver_class_hint
