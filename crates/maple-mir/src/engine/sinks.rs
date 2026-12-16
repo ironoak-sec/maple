@@ -562,6 +562,9 @@ impl<'a> FnAnalyzer<'a> {
         // and verifies strictly through Ironoak's real parsers & differential noninterference oracles!
         if !matched_os_sink && !recv_is_stdout {
             self.check_grammar_boundary_inference(info, &full_low, &leaf_low, call, state);
+            if self.check_tomography_boundary(info, call, state) {
+                return;
+            }
         }
 
         // 6. Reversible decoders restore full charset & injection hazards if input or receiver was tainted.
@@ -1380,6 +1383,13 @@ impl<'a> FnAnalyzer<'a> {
                 ("", "")
             };
             if let Some(witness) = run_differential_oracle(g, p_ref, s_ref, hole_cs, &hole_excl) {
+                if self.inline_depth == 0
+                    && crate::twin::verify_injection_barrier(self.module, self.func, g, span)
+                        == crate::twin::PhysicsVerdict::BarrierRefuted
+                {
+                    self.refuted_count += 1;
+                    return;
+                }
                 self.verified_count += 1;
                 let trace = custom_trace
                     .unwrap_or_else(|| self.build_direct_sink_trace(&trace_val, span, rule_id));

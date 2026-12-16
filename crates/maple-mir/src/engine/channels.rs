@@ -1374,7 +1374,8 @@ mod tests {
             call_stack: vec![key],
             faulted_regions: Default::default(),
         };
-        let mut az = FnAnalyzer::new_inlined(&mods[0], &mods, func, &sums, None, ctx);
+        let topo = crate::tomography::reconstruct_workspace_tomography(&mods);
+        let mut az = FnAnalyzer::new_inlined(&mods[0], &mods, func, &sums, &topo, None, ctx);
         for bb in &func.blocks {
             for inst in &bb.insts {
                 az.exec_inst(inst, &mut state);

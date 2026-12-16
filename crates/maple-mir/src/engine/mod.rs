@@ -42,6 +42,7 @@ use crate::state::{FloatState, InitState, MirState, MirVal, NumInterval, PtrVal,
 use crate::summary::{
     SymFnKey, WorkspaceSummaries, build_workspace_summaries, fn_explicit_params, fn_this_local,
 };
+use crate::tomography::{WorkspaceTomography, reconstruct_workspace_tomography};
 
 use exec::ExecState;
 use helpers::{i64_type, mir_type_hint_str, u64_type};
@@ -108,6 +109,7 @@ pub fn analyze_workspace_mir(
     }
 
     let summaries = build_workspace_summaries(modules);
+    let tomography = reconstruct_workspace_tomography(modules);
     let resolved_edges = summaries.resolved_edges;
 
     let use_parallel = modules.len() >= 16 && max_workers != 1;
@@ -133,6 +135,7 @@ pub fn analyze_workspace_mir(
                 }
                 let end = (start + chunk_size).min(modules.len());
                 let summaries_ref = &summaries;
+                let tomography_ref = &tomography;
                 let handle = std::thread::Builder::new()
                     .name(format!("maple-mir-{wi}"))
                     .stack_size(8 * 1024 * 1024)
@@ -140,7 +143,13 @@ pub fn analyze_workspace_mir(
                         let mut local = Vec::with_capacity(end - start);
                         for idx in start..end {
                             let host = host_contexts.get(idx).and_then(|h| h.as_ref());
-                            local.push(analyze_module(&modules[idx], modules, summaries_ref, host));
+                            local.push(analyze_module(
+                                &modules[idx],
+                                modules,
+                                summaries_ref,
+                                tomography_ref,
+                                host,
+                            ));
                         }
                         local
                     });
@@ -149,7 +158,13 @@ pub fn analyze_workspace_mir(
                     Err(_) => {
                         for idx in start..end {
                             let host = host_contexts.get(idx).and_then(|h| h.as_ref());
-                            slot.push(analyze_module(&modules[idx], modules, summaries_ref, host));
+                            slot.push(analyze_module(
+                                &modules[idx],
+                                modules,
+                                summaries_ref,
+                                tomography_ref,
+                                host,
+                            ));
                         }
                     }
                 }
@@ -168,7 +183,7 @@ pub fn analyze_workspace_mir(
             .enumerate()
             .map(|(idx, module)| {
                 let host = host_contexts.get(idx).and_then(|h| h.as_ref());
-                analyze_module(module, modules, &summaries, host)
+                analyze_module(module, modules, &summaries, &tomography, host)
             })
             .collect()
     };
@@ -266,6 +281,7 @@ fn analyze_module(
     module: &MirModule,
     modules: &[MirModule],
     summaries: &WorkspaceSummaries,
+    tomography: &WorkspaceTomography,
     host_ctx: Option<&HtmlHostContextMap>,
 ) -> ModuleOutcome {
     let mut out = ModuleOutcome {
@@ -283,7 +299,7 @@ fn analyze_module(
             continue;
         }
         out.functions_analyzed += 1;
-        let mut analyzer = FnAnalyzer::new(module, modules, func, summaries, host_ctx);
+        let mut analyzer = FnAnalyzer::new(module, modules, func, summaries, tomography, host_ctx);
         analyzer.run();
         out.verified_count += analyzer.verified_count;
         out.refuted_count += analyzer.refuted_count;
@@ -298,6 +314,7 @@ pub(super) struct FnAnalyzer<'a> {
     pub(super) modules: &'a [MirModule],
     pub(super) func: &'a MirFn,
     pub(super) summaries: &'a WorkspaceSummaries,
+    pub(super) tomography: &'a WorkspaceTomography,
     pub(super) host_ctx: Option<&'a HtmlHostContextMap>,
     pub(super) this_local: Option<LocalId>,
     pub(super) rpo_rank: Vec<usize>,
@@ -318,6 +335,7 @@ impl<'a> FnAnalyzer<'a> {
         modules: &'a [MirModule],
         func: &'a MirFn,
         summaries: &'a WorkspaceSummaries,
+        tomography: &'a WorkspaceTomography,
         host_ctx: Option<&'a HtmlHostContextMap>,
     ) -> Self {
         let root_key = SymFnKey {
@@ -329,6 +347,7 @@ impl<'a> FnAnalyzer<'a> {
             modules,
             func,
             summaries,
+            tomography,
             host_ctx,
             InlineContext {
                 depth: 0,
@@ -345,6 +364,7 @@ impl<'a> FnAnalyzer<'a> {
         modules: &'a [MirModule],
         func: &'a MirFn,
         summaries: &'a WorkspaceSummaries,
+        tomography: &'a WorkspaceTomography,
         host_ctx: Option<&'a HtmlHostContextMap>,
         inline_ctx: InlineContext,
     ) -> Self {
@@ -375,6 +395,7 @@ impl<'a> FnAnalyzer<'a> {
             modules,
             func,
             summaries,
+            tomography,
             host_ctx,
             this_local: fn_this_local(func),
             rpo_rank,

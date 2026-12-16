@@ -385,6 +385,7 @@ impl<'a> FnAnalyzer<'a> {
             self.modules,
             callee_fn,
             self.summaries,
+            self.tomography,
             callee_host,
             InlineContext {
                 depth: self.inline_depth + 1,

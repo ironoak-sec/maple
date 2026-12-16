@@ -136,16 +136,20 @@ impl<'a> FnAnalyzer<'a> {
             } else {
                 MirVal::unknown(MirType::Unknown)
             };
+            let is_predicate_filter = matches!(leaf.as_str(), "filter" | "find");
             let cb_ctx = CallCtx {
-                dest,
+                dest: if is_predicate_filter { None } else { dest },
                 callee: &Callee::Direct(fn_name.clone()),
                 args: &[Operand::ConstNull],
                 arg_names: &[],
-                arg_vals: &[elem_val],
+                arg_vals: std::slice::from_ref(&elem_val),
                 is_new: false,
                 span,
             };
             self.apply_workspace_summary(cb_sum, &cb_ctx, state);
+            if is_predicate_filter && dest.is_some() {
+                self.write_dest(call, elem_val, state);
+            }
             return true;
         }
 

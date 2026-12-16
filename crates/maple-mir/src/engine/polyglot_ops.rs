@@ -16,6 +16,9 @@ use crate::ir::{
 };
 use crate::state::val::ChannelKind;
 use crate::state::{InitState, MirState, MirVal, NumInterval, PtrVal, RegionLife, StrDomain};
+use crate::summary::rule_id_to_hazard_mask;
+use crate::tomography::InferredProtocol;
+use maple_vm::oracle::SinkGrammar;
 
 use super::exec::ExecState;
 use super::exec_ops::build_parsed_numeric_val;
@@ -23,7 +26,9 @@ use super::helpers::{
     extract_template_holes, i64_type, is_sql_select_query, is_stdlib_file_input_open,
     region_holds_sql_select, u64_type,
 };
-use super::{CallCtx, FnAnalyzer, MirTraceStep, RULE_UNCONTROLLED_ALLOC, ResolvedCalleeInfo};
+use super::{
+    CallCtx, FnAnalyzer, MirTraceStep, RULE_UNCONTROLLED_ALLOC, ResolvedCalleeInfo, SinkCheckSpec,
+};
 
 const EXT_LIM: i128 = 10_000_000;
 const BIG_LIM: i128 = 100_000_000;
@@ -464,6 +469,56 @@ impl<'a> FnAnalyzer<'a> {
                 self.put_poly(call, out, state);
             }
             return true;
+        }
+        false
+    }
+
+    /// Applies Security Computed Tomography reconstructions to unresolved external calls.
+    pub(super) fn check_tomography_boundary(
+        &mut self,
+        info: &ResolvedCalleeInfo,
+        call: &CallCtx<'_>,
+        state: &mut ExecState,
+    ) -> bool {
+        let Some((proto, slot)) = self.tomography.lookup_call(
+            self.module,
+            self.func,
+            call.callee,
+            info.recv_expr_lower.as_deref(),
+            &info.method_leaf,
+            call.span,
+        ) else {
+            return false;
+        };
+        let (rule_id, grammar) = match proto {
+            InferredProtocol::HttpClient => (5u32, SinkGrammar::Ssrf),
+            InferredProtocol::HttpResponse => (3u32, SinkGrammar::Html),
+            InferredProtocol::LdapChannel => (8u32, SinkGrammar::Ldap),
+            InferredProtocol::SqlDbChannel => (1u32, SinkGrammar::Sql),
+            InferredProtocol::XPathBoundary => (9u32, SinkGrammar::XPath),
+        };
+        let mk_spec = || SinkCheckSpec {
+            rule_id,
+            hazard_mask: rule_id_to_hazard_mask(rule_id),
+            grammar: Some(grammar),
+            recv_expr_lower: info.recv_expr_lower.as_deref(),
+            span: call.span,
+            custom_trace: None,
+        };
+        if slot == usize::MAX {
+            for av in call.arg_vals {
+                if state.mir.resolve_str_domain(av).source_bits != 0 {
+                    self.verify_and_emit_injection_sink(av, mk_spec(), state);
+                }
+            }
+        } else if let Some(av) = call.arg_vals.get(slot)
+            && state.mir.resolve_str_domain(av).source_bits != 0
+        {
+            self.verify_and_emit_injection_sink(av, mk_spec(), state);
+        }
+        if proto == InferredProtocol::HttpResponse && call.dest.is_some() {
+            let out = MirVal::unknown(MirType::Aggregate).with_channel(ChannelKind::OutputHttp);
+            return self.put_poly(call, out, state);
         }
         false
     }
