@@ -11,6 +11,8 @@
 pub struct IacVmFinding {
     /// Canonical Maple IaC rule ID (`"MAPLE-IAC-001"` .. `"MAPLE-IAC-012"`).
     pub rule_id: &'static str,
+    /// Optional CWE override (e.g. `"CWE-693"` for hardening controls vs `"CWE-287"` for auth).
+    pub cwe: Option<&'static str>,
     /// Exact UTF-8 byte span `(start, end)` of the violating declaration.
     pub span: (u32, u32),
     /// Concrete world-state witness explaining the violated security invariant.
@@ -49,6 +51,7 @@ pub fn evaluate_declarative_world(lang: &str, source: &str) -> Vec<IacVmFinding>
         }
         _ => {}
     }
+    crate::iac_polarity::eval_declarative_polarity_lattice(lang, source, &mut findings);
     dedup_iac_findings(&mut findings);
     findings
 }
@@ -59,13 +62,13 @@ fn dedup_iac_findings(v: &mut Vec<IacVmFinding>) {
 }
 
 #[inline]
-fn line_span(source: &str, byte_offset: usize, line_len: usize) -> (u32, u32) {
+pub(crate) fn line_span(source: &str, byte_offset: usize, line_len: usize) -> (u32, u32) {
     let s = (byte_offset.min(source.len())) as u32;
     let e = ((byte_offset + line_len).min(source.len())) as u32;
     (s, e.max(s))
 }
 
-fn iter_code_lines(source: &str) -> Vec<(usize, &str, &str)> {
+pub(crate) fn iter_code_lines(source: &str) -> Vec<(usize, &str, &str)> {
     let mut out = Vec::new();
     let mut off = 0usize;
     for raw in source.split_inclusive('\n') {
@@ -86,7 +89,7 @@ fn iter_code_lines(source: &str) -> Vec<(usize, &str, &str)> {
 /// into a normalized `(lowercase_unquoted_key, trimmed_raw_value)` pair.
 /// Handles arbitrary whitespace around `:` / `=`, leading YAML `- ` list prefixes, and
 /// strips trailing commas and unquoted inline `#` / `//` comments.
-fn parse_kv(trimmed: &str) -> Option<(String, String)> {
+pub(crate) fn parse_kv(trimmed: &str) -> Option<(String, String)> {
     let s = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim();
     if s.is_empty()
         || s.starts_with('{')
@@ -310,6 +313,7 @@ fn eval_openapi_world(source: &str, out: &mut Vec<IacVmFinding>) {
                     || tlow.contains("[http,"))
             {
                 out.push(IacVmFinding {
+                    cwe: None,
                     rule_id: "MAPLE-IAC-006",
                     span: line_span(source, off, raw.len()),
                     message: "OpenAPI specification permits cleartext `http` transport scheme"
@@ -331,6 +335,7 @@ fn eval_openapi_world(source: &str, out: &mut Vec<IacVmFinding>) {
                     .to_ascii_lowercase();
                 if item == "http" {
                     out.push(IacVmFinding {
+                        cwe: None,
                         rule_id: "MAPLE-IAC-006",
                         span: line_span(source, off, raw.len()),
                         message: "OpenAPI `schemes` accepts cleartext `http` transport".to_string(),
@@ -345,6 +350,7 @@ fn eval_openapi_world(source: &str, out: &mut Vec<IacVmFinding>) {
             && !tlow.contains("http://127.0.0.1")
         {
             out.push(IacVmFinding {
+                cwe: None,
                 rule_id: "MAPLE-IAC-006",
                 span: line_span(source, off, raw.len()),
                 message: "OpenAPI server endpoint uses cleartext `http://` transport".to_string(),
@@ -365,6 +371,7 @@ fn eval_openapi_world(source: &str, out: &mut Vec<IacVmFinding>) {
             .find(|(_, _, t)| parse_kv(t).is_some_and(|(k, _)| k == "paths"))
     {
         out.push(IacVmFinding {
+                cwe: None,
                 rule_id: "MAPLE-IAC-012",
                 span: line_span(source, off, raw.len()),
                 message: "OpenAPI specification exposes paths without any non-empty authentication/security requirement".to_string(),
@@ -420,6 +427,7 @@ fn eval_docker_compose_world(source: &str, out: &mut Vec<IacVmFinding>) {
                             .any(|p| h == *p || h.starts_with(&format!("{p}/")));
                     if is_sensitive {
                         out.push(IacVmFinding {
+                            cwe: None,
                             rule_id: "MAPLE-IAC-002",
                             span: line_span(source, off, raw.len()),
                             message: format!(
@@ -438,6 +446,7 @@ fn eval_docker_compose_world(source: &str, out: &mut Vec<IacVmFinding>) {
             && tlow.contains("host")
         {
             out.push(IacVmFinding {
+                cwe: None,
                 rule_id: "MAPLE-IAC-002",
                 span: line_span(source, off, raw.len()),
                 message: format!("Docker Compose workload shares host namespace (`{trimmed}`)"),
@@ -487,6 +496,7 @@ fn eval_cloudformation_world(source: &str, out: &mut Vec<IacVmFinding>) {
             "AWS::RDS::DBInstance" | "AWS::RDS::DBCluster" => {
                 if block_kv_bool(&body, "storageencrypted") != Some(true) {
                     out.push(IacVmFinding {
+                        cwe: None,
                         rule_id: "MAPLE-IAC-003",
                         span: line_span(source, type_off, type_raw.len()),
                         message: format!(
@@ -496,6 +506,7 @@ fn eval_cloudformation_world(source: &str, out: &mut Vec<IacVmFinding>) {
                 }
                 if block_kv_bool(&body, "publiclyaccessible") == Some(true) {
                     out.push(IacVmFinding {
+                        cwe: None,
                         rule_id: "MAPLE-IAC-004",
                         span: line_span(source, type_off, type_raw.len()),
                         message: format!(
@@ -508,6 +519,7 @@ fn eval_cloudformation_world(source: &str, out: &mut Vec<IacVmFinding>) {
             "AWS::EC2::Volume" | "AWS::EFS::FileSystem" => {
                 if block_kv_bool(&body, "encrypted") != Some(true) {
                     out.push(IacVmFinding {
+                        cwe: None,
                         rule_id: "MAPLE-IAC-003",
                         span: line_span(source, type_off, type_raw.len()),
                         message: format!(
@@ -519,6 +531,7 @@ fn eval_cloudformation_world(source: &str, out: &mut Vec<IacVmFinding>) {
             "AWS::SQS::Queue" | "AWS::SNS::Topic" => {
                 if !block_has_kv_key(&body, "kmsmasterkeyid") {
                     out.push(IacVmFinding {
+                        cwe: None,
                         rule_id: "MAPLE-IAC-003",
                         span: line_span(source, type_off, type_raw.len()),
                         message: format!(
@@ -530,6 +543,7 @@ fn eval_cloudformation_world(source: &str, out: &mut Vec<IacVmFinding>) {
             "AWS::S3::Bucket" => {
                 if !block_has_kv_key(&body, "bucketencryption") {
                     out.push(IacVmFinding {
+                        cwe: None,
                         rule_id: "MAPLE-IAC-003",
                         span: line_span(source, type_off, type_raw.len()),
                         message: "CloudFormation `AWS::S3::Bucket` omits `BucketEncryption`"
@@ -545,6 +559,7 @@ fn eval_cloudformation_world(source: &str, out: &mut Vec<IacVmFinding>) {
                     block_has_kv_key(&body, "redirectconfig") && body_low.contains("https");
                 if is_http && !redirects_https {
                     out.push(IacVmFinding {
+                    cwe: None,
                         rule_id: "MAPLE-IAC-006",
                         span: line_span(source, type_off, type_raw.len()),
                         message: "CloudFormation ALB/ELB listener serves cleartext `HTTP` without HTTPS redirect".to_string(),
@@ -554,6 +569,7 @@ fn eval_cloudformation_world(source: &str, out: &mut Vec<IacVmFinding>) {
             // ECS TaskDefinition host networkMode
             "AWS::ECS::TaskDefinition" if block_kv_str_eq(&body, "networkmode", "host") => {
                 out.push(IacVmFinding {
+                    cwe: None,
                     rule_id: "MAPLE-IAC-002",
                     span: line_span(source, type_off, type_raw.len()),
                     message: "CloudFormation ECS TaskDefinition uses `NetworkMode: host`"
@@ -591,6 +607,7 @@ fn eval_ansible_world(source: &str, out: &mut Vec<IacVmFinding>) {
         let vlow = unquote_low(&val);
         if key == "protocol" && vlow == "http" {
             out.push(IacVmFinding {
+                cwe: None,
                 rule_id: "MAPLE-IAC-006",
                 span: line_span(source, off, raw.len()),
                 message: "Ansible task configures cleartext `HTTP` listener protocol".to_string(),
@@ -600,6 +617,7 @@ fn eval_ansible_world(source: &str, out: &mut Vec<IacVmFinding>) {
             && matches!(vlow.as_str(), "false" | "no")
         {
             out.push(IacVmFinding {
+                cwe: None,
                 rule_id: "MAPLE-IAC-003",
                 span: line_span(source, off, raw.len()),
                 message: format!("Ansible task explicitly disables encryption (`{trimmed}`)"),
@@ -643,6 +661,7 @@ fn eval_hcl_world(source: &str, out: &mut Vec<IacVmFinding>) {
             "aws_db_instance" | "aws_rds_cluster" => {
                 if block_kv_bool(&body_lines, "storage_encrypted") != Some(true) {
                     out.push(IacVmFinding {
+                        cwe: None,
                         rule_id: "MAPLE-IAC-003",
                         span: line_span(source, off, raw.len()),
                         message: format!(
@@ -654,6 +673,7 @@ fn eval_hcl_world(source: &str, out: &mut Vec<IacVmFinding>) {
             "aws_sqs_queue" | "aws_sns_topic" => {
                 if !block_has_kv_key(&body_lines, "kms_master_key_id") {
                     out.push(IacVmFinding {
+                        cwe: None,
                         rule_id: "MAPLE-IAC-003",
                         span: line_span(source, off, raw.len()),
                         message: format!(
@@ -668,6 +688,7 @@ fn eval_hcl_world(source: &str, out: &mut Vec<IacVmFinding>) {
                 let redirects = block_kv_str_eq(&body_lines, "type", "redirect");
                 if is_http && !redirects {
                     out.push(IacVmFinding {
+                        cwe: None,
                         rule_id: "MAPLE-IAC-006",
                         span: line_span(source, off, raw.len()),
                         message: format!(

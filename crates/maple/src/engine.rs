@@ -346,7 +346,7 @@ fn run_pipeline(
                         let (line, _) = byte_to_line_col(&line_offsets, wf.span.0);
                         iac_findings.push(IacFinding {
                             rule_id: meta.id,
-                            cwe: meta.cwe,
+                            cwe: wf.cwe.unwrap_or(meta.cwe),
                             severity: meta.severity,
                             message: wf.message,
                             resource_kind: lang_name.to_string(),

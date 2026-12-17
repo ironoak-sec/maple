@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod iac_polarity;
 pub mod iac_vm;
 pub mod oracle;
 pub mod payload;
