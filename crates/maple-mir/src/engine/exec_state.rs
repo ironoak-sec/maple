@@ -29,8 +29,8 @@ pub(super) struct CallInst<'a> {
 /// address-of aliasing, copy-alias refinement links, relational linear expressions,
 /// negation links, cross-file provenance metadata, and return-sentinel obligations.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct ExecState {
-    pub(super) mir: MirState,
+pub(crate) struct ExecState {
+    pub(crate) mir: MirState,
     /// Maps pointer-cell `RegionId` created by `AddrOf(place)` to the exact target `Place`.
     pub(super) addr_aliases: HashMap<RegionId, Place>,
     /// Tracks value-copy links `Local(dst) == src_place` for propagating branch refinements.

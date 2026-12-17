@@ -561,6 +561,23 @@ impl<'a> FnAnalyzer<'a> {
             }
             return true;
         }
+        if matches!(leaf.as_str(), "size" | "length")
+            && args.is_empty()
+            && let Callee::Method { receiver, .. } = callee
+        {
+            let rv = self.eval_operand(receiver, state, span).0;
+            if rv.channel == crate::state::ChannelKind::None {
+                self.write_dest(call, MirVal::linear_length_of(&rv), state);
+                return true;
+            }
+        } else if leaf == "len"
+            && args.len() == 1
+            && let Some(a0) = arg_vals.first()
+            && a0.channel == crate::state::ChannelKind::None
+        {
+            self.write_dest(call, MirVal::linear_length_of(a0), state);
+            return true;
+        }
 
         // 0h5. Numeric `abs`/`fabs`/`Math.abs`/`Math.Abs` and `sqrt`/`Math.sqrt`/`Math.Sqrt`.
         if matches!(

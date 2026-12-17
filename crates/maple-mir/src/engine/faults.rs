@@ -55,6 +55,10 @@ impl<'a> FnAnalyzer<'a> {
         };
 
         let (bound_val, _) = self.read_place_exec(bound_place, state, span);
+        if (bound_val.ts_must_safe & crate::state::TS_LINEAR_LEN) != 0 {
+            self.refuted_count += 1;
+            return;
+        }
         let is_external = bound_val.num.external || bound_val.str_dom.source_bits != 0;
         if !is_external {
             return;
@@ -601,7 +605,7 @@ impl<'a> FnAnalyzer<'a> {
         );
     }
 
-    pub(super) fn emit_finding(
+    pub(crate) fn emit_finding(
         &mut self,
         rule_id: u32,
         span: (u32, u32),

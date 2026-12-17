@@ -11,7 +11,7 @@ mod builtins_pred;
 mod builtins_val;
 mod calls;
 mod channels;
-mod exec;
+pub(crate) mod exec;
 mod exec_ops;
 mod exec_state;
 mod faults;
@@ -249,7 +249,9 @@ pub(super) const RULE_DIV_BY_ZERO: u32 = 28;
 pub(super) const RULE_MEMORY_LEAK: u32 = 29;
 pub(super) const RULE_INVALID_FREE_OFFSET: u32 = 30;
 pub(super) const RULE_INT_OVERFLOW: u32 = 31;
-pub(super) const RULE_UNINIT_VAR: u32 = 38;
+pub(crate) const RULE_CLEARTEXT_STORAGE: u32 = 35;
+pub(crate) const RULE_CLEARTEXT_TRANSPORT: u32 = 36;
+pub(crate) const RULE_UNINIT_VAR: u32 = 38;
 pub(super) const RULE_RESOURCE_EXHAUSTION: u32 = 39;
 pub(super) const RULE_UNCONTROLLED_ALLOC: u32 = 40;
 
@@ -309,8 +311,8 @@ fn analyze_module(
     out
 }
 
-pub(super) struct FnAnalyzer<'a> {
-    pub(super) module: &'a MirModule,
+pub(crate) struct FnAnalyzer<'a> {
+    pub(crate) module: &'a MirModule,
     pub(super) modules: &'a [MirModule],
     pub(super) func: &'a MirFn,
     pub(super) summaries: &'a WorkspaceSummaries,
@@ -325,7 +327,7 @@ pub(super) struct FnAnalyzer<'a> {
     pub(super) call_stack: Vec<SymFnKey>,
     pub(super) faulted_regions: HashSet<RegionId>,
     pub(super) findings: Vec<MirFinding>,
-    pub(super) verified_count: usize,
+    pub(crate) verified_count: usize,
     pub(super) refuted_count: usize,
 }
 
@@ -615,14 +617,14 @@ pub(super) struct InlineContext {
     pub(super) faulted_regions: HashSet<RegionId>,
 }
 
-pub(super) struct ResolvedCalleeInfo {
-    pub(super) full_callee: String,
-    pub(super) method_leaf: String,
-    pub(super) recv_expr_lower: Option<String>,
-    pub(super) recv_type_lower: Option<String>,
-    pub(super) recv_class_hint: Option<String>,
-    pub(super) recv_raw_class: Option<String>,
-    pub(super) resolve_name: Option<String>,
+pub(crate) struct ResolvedCalleeInfo {
+    pub(crate) full_callee: String,
+    pub(crate) method_leaf: String,
+    pub(crate) recv_expr_lower: Option<String>,
+    pub(crate) recv_type_lower: Option<String>,
+    pub(crate) recv_class_hint: Option<String>,
+    pub(crate) recv_raw_class: Option<String>,
+    pub(crate) resolve_name: Option<String>,
 }
 
 pub(super) struct IndexAccessCtx<'a> {
@@ -642,14 +644,14 @@ pub(super) struct BinOpSpec<'a> {
     pub(super) span: (u32, u32),
 }
 
-pub(super) struct CallCtx<'a> {
-    pub(super) dest: Option<LocalId>,
-    pub(super) callee: &'a Callee,
-    pub(super) args: &'a [Operand],
-    pub(super) arg_names: &'a [Option<String>],
-    pub(super) arg_vals: &'a [MirVal],
-    pub(super) is_new: bool,
-    pub(super) span: (u32, u32),
+pub(crate) struct CallCtx<'a> {
+    pub(crate) dest: Option<LocalId>,
+    pub(crate) callee: &'a Callee,
+    pub(crate) args: &'a [Operand],
+    pub(crate) arg_names: &'a [Option<String>],
+    pub(crate) arg_vals: &'a [MirVal],
+    pub(crate) is_new: bool,
+    pub(crate) span: (u32, u32),
 }
 
 pub(super) struct SinkCheckSpec<'a> {

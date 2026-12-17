@@ -249,6 +249,7 @@ impl<'a> FnAnalyzer<'a> {
             self.emit_obligation_finding(f, state);
         }
         if self.try_exec_output_channel_call(&info, &call_ctx, state) {
+            self.observe_confidentiality_call(&info, &call_ctx, state);
             return;
         }
 
@@ -261,6 +262,7 @@ impl<'a> FnAnalyzer<'a> {
             ) {
                 self.emit_obligation_finding(f, state);
             }
+            self.observe_confidentiality_call(&info, &call_ctx, state);
             return;
         }
 
@@ -274,16 +276,19 @@ impl<'a> FnAnalyzer<'a> {
             ) {
                 self.emit_obligation_finding(f, state);
             }
+            self.observe_confidentiality_call(&info, &call_ctx, state);
             return;
         }
 
         // Step B2: Monotonic InputHttp channel propagation (`req.getParameter`, `r.URL.Query().Get`).
         if self.try_exec_input_channel_call(&info, &call_ctx, state) {
+            self.observe_confidentiality_call(&info, &call_ctx, state);
             return;
         }
 
         // Step C: Declarative Boundary Contracts (Sources, Sanitizers, Typestate, Direct, Sinks).
         self.exec_external_boundary_call(&info, &call_ctx, state);
+        self.observe_confidentiality_call(&info, &call_ctx, state);
         if let Some(f) = state.obligations.observe_call(
             &ob_leaf,
             &call_ctx,

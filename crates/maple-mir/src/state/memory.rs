@@ -143,6 +143,10 @@ pub struct MemoryRegion {
     pub class_name: Option<String>,
     pub alloc_span: (u32, u32),
     pub free_span: Option<(u32, u32)>,
+    /// Denning-Dolev-Yao confidentiality may-bits stored orthogonally from memory elements.
+    pub conf_may: u64,
+    /// Must-safe confidentiality declassification flag (AND-joined across CFG merges).
+    pub conf_decl: bool,
 }
 
 impl MemoryRegion {
@@ -182,6 +186,8 @@ impl MemoryRegion {
             class_name: None,
             alloc_span,
             free_span: None,
+            conf_may: 0,
+            conf_decl: false,
         }
     }
 
@@ -741,6 +747,8 @@ impl MemoryRegion {
             class_name: self.class_name.clone().or_else(|| other.class_name.clone()),
             alloc_span: self.alloc_span,
             free_span: self.free_span.or(other.free_span),
+            conf_may: self.conf_may | other.conf_may,
+            conf_decl: self.conf_decl && other.conf_decl,
         }
     }
 

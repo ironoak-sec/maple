@@ -388,6 +388,7 @@ impl<'a> FnAnalyzer<'a> {
                 state.mir.resolve_str_domain(&lv),
                 state.mir.resolve_str_domain(&rv),
             ]);
+            out.propagate_conf_from(&[&lv, &rv]);
             return out;
         }
 
@@ -544,6 +545,14 @@ impl<'a> FnAnalyzer<'a> {
         out.num = res_num;
         // Universal numeric type theorem: numeric arithmetic clears all string injection hazards!
         out.str_dom = StrDomain::numeric_clean();
+        if (lv.ts_must_safe & crate::state::TS_LINEAR_LEN) != 0
+            && (matches!(op, BinOp::Sub | BinOp::Div | BinOp::Mod | BinOp::BitAnd)
+                && rv.num.is_known
+                && rv.num.lo >= 0
+                || op == BinOp::Add && rv.num.exact_val().is_some_and(|c| c.abs() <= 1024))
+        {
+            out.ts_must_safe |= crate::state::TS_LINEAR_LEN;
+        }
         out
     }
 
@@ -916,6 +925,10 @@ impl<'a> FnAnalyzer<'a> {
 
         let mut out = MirVal::unknown(MirType::Str);
         out.str_dom = format_str_domain(&fmt_dom, &arg_vals, &state.mir);
+        let mut conf_inputs: Vec<&MirVal> = Vec::with_capacity(arg_vals.len() + 1);
+        conf_inputs.push(&fmt_val);
+        conf_inputs.extend(arg_vals.iter());
+        out.propagate_conf_from(&conf_inputs);
         out
     }
 

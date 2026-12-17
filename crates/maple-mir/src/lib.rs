@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod confidentiality;
 pub mod engine;
 pub mod ir;
 pub mod lower;

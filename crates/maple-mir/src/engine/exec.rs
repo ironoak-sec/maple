@@ -13,7 +13,8 @@ use crate::state::{
     StrDomain,
 };
 
-pub(super) use super::exec_state::{CallInst, ExecState, FreeOrigin};
+pub(crate) use super::exec_state::ExecState;
+pub(super) use super::exec_state::{CallInst, FreeOrigin};
 use super::helpers::{
     combine_ptr_idx, i64_type, lookup_numeric_limit_const, lookup_source_expr_flex,
     parse_wide_or_raw_c_string_tagged, tainted_val_from_mask, u64_type, unwrap_value_place,
@@ -335,7 +336,7 @@ impl<'a> FnAnalyzer<'a> {
     // 5. Place Read / Write & Instruction Execution
     // =========================================================================
 
-    pub(super) fn eval_operand(
+    pub(crate) fn eval_operand(
         &self,
         op: &Operand,
         state: &ExecState,
@@ -516,7 +517,7 @@ impl<'a> FnAnalyzer<'a> {
                     let eff_idx = combine_ptr_idx(&ptr.offset_elems, &idx_val.num);
                     let bounds_fault = bounds_fault.or_else(|| reg.check_elem_init(&eff_idx, span));
                     let elem = reg.read_elem(&eff_idx).unwrap_or_else(|| {
-                        if base_val.str_dom.source_bits != 0 {
+                        if base_val.carries_str_or_conf() {
                             base_val.clone()
                         } else {
                             MirVal::unknown(base_val.ty.pointee_type())
@@ -537,7 +538,7 @@ impl<'a> FnAnalyzer<'a> {
                 {
                     return (ch_val, None);
                 }
-                if base_val.str_dom.source_bits != 0 {
+                if base_val.carries_str_or_conf() {
                     return (base_val, None);
                 }
                 (MirVal::unknown(base_val.ty.pointee_type()), None)
@@ -604,15 +605,15 @@ impl<'a> FnAnalyzer<'a> {
                 }
                 if base_val.channel == crate::state::ChannelKind::OutputHttp {
                     return (
-                        MirVal::unknown(MirType::Unknown)
-                            .with_channel(crate::state::ChannelKind::OutputHttp),
+                        MirVal::unknown(MirType::Unknown).with_channel(base_val.channel),
                         None,
                     );
                 }
-                if let Some(ch_val) =
-                    super::channels::propagate_input_channel_access(&base_val, span)
-                {
-                    return (ch_val, None);
+                if let Some(ch) = super::channels::propagate_input_channel_access(&base_val, span) {
+                    return (ch, None);
+                }
+                if matches!(field.as_str(), "length" | "Length" | "Count") {
+                    return (MirVal::linear_length_of(&base_val), None);
                 }
                 if base_val.str_dom.source_bits != 0 {
                     return (base_val, None);
@@ -1132,14 +1133,15 @@ impl<'a> FnAnalyzer<'a> {
 
             Rvalue::StringConcat(ops) => {
                 let mut parts = Vec::with_capacity(ops.len());
+                let mut res = MirVal::unknown(MirType::Str);
                 for op in ops {
                     let (v, fault) = self.eval_operand(op, state, span);
                     if let Some(f) = fault {
                         self.emit_mem_fault(f, span, state);
                     }
                     parts.push(state.mir.resolve_str_domain(&v));
+                    res.propagate_conf_from(&[&res.clone(), &v]);
                 }
-                let mut res = MirVal::unknown(MirType::Str);
                 res.str_dom = StrDomain::concat(&parts);
                 res
             }

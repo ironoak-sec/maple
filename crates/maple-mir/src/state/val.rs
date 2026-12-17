@@ -14,6 +14,26 @@ use super::string::StrDomain;
 pub const TS_CHAR_NARROW: u64 = 1u64 << 54;
 /// Typestate bit marking a pointer/string measured or populated as wide (`wchar_t`, 4-byte) text.
 pub const TS_CHAR_WIDE: u64 = 1u64 << 55;
+/// Must-safe bit (`ts_must_safe`, AND-joined across CFG edges) marking an integer derived from
+/// an already-in-memory buffer/string/collection length (`s.Length`, `s.length()`, `strlen(s)`,
+/// `len(s)`). Iterating up to an already-resident buffer's own length is O(|s|) linear traversal,
+/// not an amplifying CWE-400 integer loop bound.
+pub const TS_LINEAR_LEN: u64 = 1u64 << 56;
+/// Denning confidentiality bit (`typestate`, OR-joined): high-confidentiality secret/credential.
+pub const TS_CONF_SECRET: u64 = 1u64 << 57;
+/// Dolev-Yao confidentiality bit (`typestate`, OR-joined): data read from a cleartext network channel.
+pub const TS_CONF_PLAIN_NET_DATA: u64 = 1u64 << 58;
+/// Dolev-Yao channel bit (`typestate`, OR-joined): unencrypted network socket/connection/stream handle.
+pub const TS_CONF_PLAIN_NET_CHAN: u64 = 1u64 << 59;
+/// Dolev-Yao channel bit (`typestate`, OR-joined): TLS/SSL-encrypted network channel handle.
+pub const TS_CONF_TLS_CHAN: u64 = 1u64 << 60;
+/// Bitmask of confidentiality data provenance bits (secret or cleartext network data).
+pub const TS_CONF_DATA_MASK: u64 = TS_CONF_SECRET | TS_CONF_PLAIN_NET_DATA;
+/// Bitmask of all Denning-Dolev-Yao confidentiality bits in `typestate`.
+pub const TS_CONF_MASK: u64 =
+    TS_CONF_SECRET | TS_CONF_PLAIN_NET_DATA | TS_CONF_PLAIN_NET_CHAN | TS_CONF_TLS_CHAN;
+/// Must-safe bit (`ts_must_safe`, AND-joined): value cryptographically encrypted, decrypted, or hashed.
+pub const TS_CONF_DECLASSIFIED: u64 = 1u64 << 57;
 
 /// Dual-boundary HTTP I/O channel provenance for zero-rule request/response algebra.
 ///
@@ -96,6 +116,56 @@ impl MirVal {
             pred_origin: None,
             zero_means_true: false,
             channel: ChannelKind::None,
+        }
+    }
+
+    /// Returns the non-negative linear length value of an already-in-memory string or collection.
+    pub fn linear_length_of(subj: &MirVal) -> Self {
+        let i64_ty = MirType::Int {
+            bits: 64,
+            signed: true,
+        };
+        let mut v = if let Some(ref lit) = subj.str_dom.exact_lit {
+            Self::from_int(lit.len() as i128, i64_ty)
+        } else {
+            let mut out = Self::unknown(i64_ty.clone());
+            out.num = NumInterval::range(
+                0,
+                i32::MAX as i128,
+                i64_ty,
+                subj.str_dom.source_bits != 0 || subj.num.external,
+            );
+            out.str_dom = StrDomain::numeric_clean();
+            out
+        };
+        v.ts_must_safe |= TS_LINEAR_LEN;
+        v
+    }
+
+    /// Returns `true` if this scalar value carries string taint or confidentiality provenance.
+    #[inline]
+    pub const fn carries_str_or_conf(&self) -> bool {
+        self.str_dom.source_bits != 0
+            || (self.typestate & TS_CONF_DATA_MASK) != 0
+            || (self.ts_must_safe & TS_CONF_DECLASSIFIED) != 0
+    }
+
+    /// Propagates Denning confidentiality data bits from input operands into `self`
+    /// (for string concatenation, formatting, and non-barrier encodings).
+    pub fn propagate_conf_from(&mut self, inputs: &[&MirVal]) {
+        let mut data_bits = 0u64;
+        let mut any_declass = false;
+        for inp in inputs {
+            data_bits |= inp.typestate & TS_CONF_DATA_MASK;
+            if (inp.ts_must_safe & TS_CONF_DECLASSIFIED) != 0 {
+                any_declass = true;
+            }
+        }
+        if data_bits != 0 {
+            self.typestate |= data_bits;
+            self.ts_must_safe &= !TS_CONF_DECLASSIFIED;
+        } else if any_declass {
+            self.ts_must_safe |= TS_CONF_DECLASSIFIED;
         }
     }
 

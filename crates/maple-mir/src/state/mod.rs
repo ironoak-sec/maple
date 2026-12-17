@@ -40,7 +40,11 @@ pub use string::{
     MAX_ALLOWLIST_ENTRIES, MAX_EXCLUDED_SUBSTRINGS, MAX_STR_PIECES, StrDomain, StrPiece,
     is_location_header_prefix, strip_location_header_prefix, strip_regex_delimiters,
 };
-pub use val::{ChannelKind, MirVal};
+pub use val::{
+    ChannelKind, MirVal, TS_CONF_DATA_MASK, TS_CONF_DECLASSIFIED, TS_CONF_MASK,
+    TS_CONF_PLAIN_NET_CHAN, TS_CONF_PLAIN_NET_DATA, TS_CONF_SECRET, TS_CONF_TLS_CHAN,
+    TS_LINEAR_LEN,
+};
 
 /// Sound memory-safety fault detected during place read, write, or deallocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -319,7 +323,7 @@ impl MirState {
             definitely_null: false,
             fn_ref: None,
             typestate: 0,
-            ts_must_safe: 0,
+            ts_must_safe: TS_LINEAR_LEN,
             regex_pat: None,
             pred_origin: None,
             zero_means_true: false,
@@ -771,10 +775,12 @@ impl MirState {
                         .unwrap_or_else(|| MirVal::unknown(base_val.ty.pointee_type()));
                     return (elem, bounds_fault);
                 }
-                if base_val.str_dom.source_bits != 0 {
+                if base_val.carries_str_or_conf() {
                     let mut elem = base_val;
                     elem.str_dom.exact_lit = None;
-                    elem.num.external = true;
+                    if elem.str_dom.source_bits != 0 {
+                        elem.num.external = true;
+                    }
                     return (elem, None);
                 }
                 (MirVal::unknown(base_val.ty.pointee_type()), None)
@@ -898,7 +904,11 @@ impl MirState {
                 }
                 if let Some(rid) = self.alloc_region(AllocKind::Object, 1, None, None, None, span) {
                     self.regions[rid.index()].write_field(field.clone(), val);
-                    let ptr_val = MirVal::from_ptr(PtrVal::new(rid), MirType::Aggregate);
+                    let mut ptr_val = base_val;
+                    ptr_val.init = InitState::Init;
+                    ptr_val.ptr = Some(PtrVal::new(rid));
+                    ptr_val.may_be_null = false;
+                    ptr_val.definitely_null = false;
                     return self.write_place(base, ptr_val, span, module);
                 }
                 None

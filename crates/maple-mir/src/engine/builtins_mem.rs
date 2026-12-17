@@ -474,6 +474,7 @@ impl<'a> FnAnalyzer<'a> {
                 ret.num = len_iv.clone();
                 ret.num.sym = Some(sym_name.clone());
                 ret.str_dom = StrDomain::numeric_clean();
+                ret.ts_must_safe |= crate::state::TS_LINEAR_LEN;
 
                 if let Some(exact) = len_iv.exact_val() {
                     state.linear_exprs.insert(d, LinearExpr::from_const(exact));
