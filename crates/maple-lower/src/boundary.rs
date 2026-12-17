@@ -529,7 +529,7 @@ pub fn lookup_os_exec_sink(
         {
             return Some(os_sink(3, HAZ_XSS, None, false, false));
         }
-        if token_list_contains("sendredirect redirect set_redirect", &leaf) {
+        if token_list_contains("sendredirect redirect set_redirect http_redirect", &leaf) {
             return Some(os_sink(11, HAZ_REDIRECT, Some(0), false, false));
         }
         if (matches!(lang, "php" | "php_only") && leaf == "header")

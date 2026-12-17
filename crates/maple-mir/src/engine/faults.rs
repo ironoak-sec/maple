@@ -60,7 +60,9 @@ impl<'a> FnAnalyzer<'a> {
             return;
         }
         let is_external = bound_val.num.external || bound_val.str_dom.source_bits != 0;
-        if !is_external {
+        let is_excessive_const = bound_val.num.is_known
+            && bound_val.num.lo >= super::exec_ops::EXCESSIVE_CONST_ALLOC_COUNT;
+        if !is_external && !is_excessive_const {
             return;
         }
 

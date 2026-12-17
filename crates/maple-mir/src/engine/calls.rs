@@ -144,6 +144,7 @@ impl<'a> FnAnalyzer<'a> {
             is_new,
             span,
         };
+        self.check_sleep_resource_exhaustion(&info, &call_ctx, state);
 
         // Step A: Resolve internal / cross-file workspace function via bounded context-sensitive
         // MIR CFG inlining, falling back to Tarjan SCC bi-abductive summaries when outside bounds.

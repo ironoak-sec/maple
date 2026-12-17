@@ -405,9 +405,416 @@ fn is_failed_acquisition_on_path(
     })
 }
 
+impl<'a> FnAnalyzer<'a> {
+    /// Checks sleep/delay calls (`Thread.sleep`, `Thread.Sleep`, `time.sleep`, `sleep`, `usleep`)
+    /// for unbounded external or excessive-constant durations (`RULE_RESOURCE_EXHAUSTION = 39`).
+    pub(super) fn check_sleep_resource_exhaustion(
+        &mut self,
+        info: &ResolvedCalleeInfo,
+        call: &CallCtx<'_>,
+        state: &ExecState,
+    ) {
+        use maple_vm::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
+        let leaf = info.method_leaf.to_ascii_lowercase();
+        let recv_ok = match &call.callee {
+            crate::ir::Callee::Direct(_) => {
+                matches!(leaf.as_str(), "sleep" | "usleep" | "nanosleep")
+            }
+            crate::ir::Callee::Method { .. } => {
+                let re = info.recv_expr_lower.as_deref().unwrap_or("");
+                let rt = info.recv_type_lower.as_deref().unwrap_or("");
+                let rc = info
+                    .recv_raw_class
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                (leaf == "sleep"
+                    && (re.ends_with("thread")
+                        || re.ends_with("time")
+                        || rt.contains("thread")
+                        || rc == "thread"))
+                    || (leaf == "delay" && (re.ends_with("task") || rc == "task"))
+            }
+            crate::ir::Callee::Indirect(_) => false,
+        };
+        if !recv_ok {
+            return;
+        }
+        let Some(dur) = call.arg_vals.first() else {
+            return;
+        };
+        if (dur.ts_must_safe & crate::state::TS_LINEAR_LEN) != 0 {
+            return;
+        }
+        let is_external = dur.num.external || dur.str_dom.source_bits != 0;
+        let is_excessive_const =
+            dur.num.is_known && dur.num.lo >= super::exec_ops::EXCESSIVE_CONST_ALLOC_COUNT;
+        if !is_external && !is_excessive_const {
+            return;
+        }
+        if dur.num.is_known && dur.num.hi <= super::MAX_SAFE_LOOP_BOUND {
+            self.refuted_count += 1;
+            return;
+        }
+        let extra = dur
+            .num
+            .sym
+            .as_ref()
+            .map(|s| {
+                vec![SmtAtom::LinearCmp {
+                    lhs: LinearExpr::from_var(SmtVar(s.clone())),
+                    op: CmpOp::Gt,
+                    rhs: super::MAX_SAFE_LOOP_BOUND,
+                }]
+            })
+            .unwrap_or_default();
+        if !state.mir.is_fault_feasible(&extra) {
+            self.refuted_count += 1;
+            return;
+        }
+        self.verified_count += 1;
+        self.emit_finding(
+            super::RULE_RESOURCE_EXHAUSTION,
+            call.span,
+            format!(
+                "Unbounded external or excessive duration passed to `{leaf}` without an upper-bound check."
+            ),
+            format!(
+                "sleep duration [{}, {}] exceeds safe limit {}",
+                dur.num.lo,
+                dur.num.hi,
+                super::MAX_SAFE_LOOP_BOUND
+            ),
+            true,
+            vec![MirTraceStep {
+                file_id: self.module.file_id,
+                span: call.span,
+                label: format!("unbounded sleep duration in `{leaf}`"),
+            }],
+        );
+    }
+
+    /// Loop-Quota Conservation Law: detects unbounded HTTP-request-stream-to-file copy loops
+    /// (`for (;;) { n = httpStream.read(buf); if (n == -1) break; fileOut.write(buf); }`)
+    /// lacking both a dominating `getContentLength` check and an accumulated-byte upper bound.
+    pub(super) fn check_unbounded_stream_copy_loops(&mut self) {
+        if self.inline_depth != 0 || !self.loop_headers.iter().any(|&h| h) {
+            return;
+        }
+        use crate::ir::{Callee, MirInstKind, MirTerm, Rvalue};
+        use std::collections::{HashMap, HashSet, VecDeque};
+
+        let mut http_streams: HashSet<LocalId> = HashSet::new();
+        let mut file_outs: HashSet<LocalId> = HashSet::new();
+        let mut const_ints: HashMap<LocalId, i128> = HashMap::new();
+        let mut cmp_defs: HashMap<LocalId, (BinOp, Operand, Operand)> = HashMap::new();
+
+        for bb in &self.func.blocks {
+            for inst in &bb.insts {
+                match &inst.kind {
+                    MirInstKind::Assign { dest, rvalue } => match rvalue {
+                        Rvalue::Use(Operand::ConstInt(c, _)) => {
+                            const_ints.insert(*dest, *c);
+                        }
+                        Rvalue::Use(Operand::Copy(Place::Local(src))) => {
+                            if http_streams.contains(src) {
+                                http_streams.insert(*dest);
+                            }
+                            if file_outs.contains(src) {
+                                file_outs.insert(*dest);
+                            }
+                            if let Some(&c) = const_ints.get(src) {
+                                const_ints.insert(*dest, c);
+                            }
+                        }
+                        Rvalue::Alloc {
+                            class_name: Some(cls),
+                            ..
+                        } => {
+                            let cl = cls.to_ascii_lowercase();
+                            if matches!(
+                                cl.as_str(),
+                                "fileoutputstream"
+                                    | "filestream"
+                                    | "bufferedoutputstream"
+                                    | "filewriter"
+                            ) {
+                                file_outs.insert(*dest);
+                            }
+                        }
+                        Rvalue::BinaryOp {
+                            op, left, right, ..
+                        } if matches!(
+                            op,
+                            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne
+                        ) =>
+                        {
+                            cmp_defs.insert(*dest, (*op, left.clone(), right.clone()));
+                        }
+                        _ => {}
+                    },
+                    MirInstKind::Store {
+                        place: Place::Local(dest),
+                        value: Operand::Copy(Place::Local(src)),
+                    } => {
+                        if http_streams.contains(src) {
+                            http_streams.insert(*dest);
+                        }
+                        if file_outs.contains(src) {
+                            file_outs.insert(*dest);
+                        }
+                        if let Some(&c) = const_ints.get(src) {
+                            const_ints.insert(*dest, c);
+                        }
+                    }
+                    MirInstKind::Call { dest, callee, .. } => {
+                        let mlow = match callee {
+                            Callee::Direct(n) => n
+                                .rsplit(['.', ':', '/'])
+                                .next()
+                                .unwrap_or(n)
+                                .to_ascii_lowercase(),
+                            Callee::Method { method, .. } => method.to_ascii_lowercase(),
+                            Callee::Indirect(_) => String::new(),
+                        };
+                        if matches!(
+                            mlow.as_str(),
+                            "getcontentlength" | "getcontentlengthlong" | "contentlength"
+                        ) {
+                            return;
+                        }
+                        if matches!(mlow.as_str(), "getinputstream" | "getbody")
+                            && let Some(d) = dest
+                        {
+                            http_streams.insert(*d);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if http_streams.is_empty() || file_outs.is_empty() {
+            return;
+        }
+
+        let n = self.func.blocks.len();
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (i, bb) in self.func.blocks.iter().enumerate() {
+            for s in bb.term.successors() {
+                if s.index() < n {
+                    preds[s.index()].push(i);
+                }
+            }
+        }
+
+        for h in 0..n {
+            if !self.loop_headers[h] {
+                continue;
+            }
+            let mut body: HashSet<usize> = HashSet::new();
+            let mut q: VecDeque<usize> = VecDeque::new();
+            for &p in &preds[h] {
+                if self.rpo_rank[p] >= self.rpo_rank[h] && body.insert(p) {
+                    q.push_back(p);
+                }
+            }
+            if body.is_empty() {
+                continue;
+            }
+            body.insert(h);
+            while let Some(cur) = q.pop_front() {
+                if cur == h {
+                    continue;
+                }
+                for &p in &preds[cur] {
+                    if body.insert(p) {
+                        q.push_back(p);
+                    }
+                }
+            }
+
+            let mut read_span: Option<(u32, u32)> = None;
+            let mut has_file_write = false;
+            let mut has_size_cap_guard = false;
+            let mut read_dests: HashSet<LocalId> = HashSet::new();
+
+            for &bi in &body {
+                let bb = &self.func.blocks[bi];
+                for inst in &bb.insts {
+                    if let MirInstKind::Call {
+                        dest,
+                        callee: Callee::Method { receiver, method },
+                        ..
+                    } = &inst.kind
+                    {
+                        let ml = method.to_ascii_lowercase();
+                        if let Operand::Copy(Place::Local(rloc)) = receiver {
+                            if ml == "read" && http_streams.contains(rloc) {
+                                read_span.get_or_insert(inst.span);
+                                if let Some(d) = dest {
+                                    read_dests.insert(*d);
+                                }
+                            } else if ml == "write" && file_outs.contains(rloc) {
+                                has_file_write = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if read_span.is_none() || !has_file_write {
+                continue;
+            }
+            let op_const = |op: &Operand| -> Option<i128> {
+                match op {
+                    Operand::ConstInt(c, _) => Some(*c),
+                    Operand::Copy(Place::Local(id)) => const_ints.get(id).copied(),
+                    _ => None,
+                }
+            };
+            let is_read_ret = |op: &Operand| -> bool {
+                matches!(op, Operand::Copy(Place::Local(id)) if read_dests.contains(id))
+            };
+            for &bi in &body {
+                if let MirTerm::Branch {
+                    cond: Operand::Copy(Place::Local(cid)),
+                    then_bb,
+                    else_bb,
+                    ..
+                } = &self.func.blocks[bi].term
+                {
+                    let exits_loop =
+                        !body.contains(&then_bb.index()) || !body.contains(&else_bb.index());
+                    if exits_loop
+                        && let Some((op, lhs, rhs)) = cmp_defs.get(cid)
+                        && matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+                        && !is_read_ret(lhs)
+                        && !is_read_ret(rhs)
+                    {
+                        let bound = op_const(rhs).or_else(|| op_const(lhs));
+                        if bound.is_none_or(|c| c > 1) {
+                            has_size_cap_guard = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if !has_size_cap_guard && let Some(span) = read_span {
+                self.verified_count += 1;
+                self.emit_finding(
+                    super::RULE_RESOURCE_EXHAUSTION,
+                    span,
+                    "Unbounded loop copies data from an HTTP request stream to disk without a total-size limit."
+                        .to_string(),
+                    "HTTP input stream read/write loop has no content-length or byte-count cap"
+                        .to_string(),
+                    true,
+                    vec![MirTraceStep {
+                        file_id: self.module.file_id,
+                        span,
+                        label: "unbounded HTTP stream copy loop".to_string(),
+                    }],
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rules(lang: &'static str, src: &str) -> Vec<u32> {
+        let mut p = ironoak::Parser::new(ironoak::Language::by_name(lang).expect("lang"));
+        let tree = p.parse(src).expect("parse");
+        let m = super::super::lower_file_to_mir(0, lang, "sample", &tree, src);
+        let hc = matches!(lang, "php" | "php_only")
+            .then(|| maple_lower::host_context::HtmlHostContextMap::parse_php(src))
+            .flatten();
+        super::super::analyze_workspace_mir(&[m], &[hc], 1)
+            .findings
+            .into_iter()
+            .map(|f| f.rule_id)
+            .collect()
+    }
+
+    #[test]
+    fn sleep_excessive_loop_stream_copy_snprintf_ldap_and_php_redirect_html5() {
+        use super::super::{RULE_REDIRECT, RULE_RESOURCE_EXHAUSTION, RULE_XSS};
+        let sleep_bad = "class C { void f() throws Exception { int c = Integer.parseInt(System.getenv(\"N\")); Thread.sleep(c); } }";
+        let sleep_safe = "class C { void f() throws Exception { int c = Integer.parseInt(System.getenv(\"N\")); if (c > 0 && c <= 2000) { Thread.sleep(c); } } }";
+        let sleep_max =
+            "class C { void f() throws Exception { int c = Integer.MAX_VALUE; Thread.sleep(c); } }";
+        let loop_max =
+            "class C { void f() { int c = Integer.MAX_VALUE; for (int i = 0; i < c; i++) { } } }";
+        assert!(rules("java", sleep_bad).contains(&RULE_RESOURCE_EXHAUSTION));
+        assert!(!rules("java", sleep_safe).contains(&RULE_RESOURCE_EXHAUSTION));
+        assert!(rules("java", sleep_max).contains(&RULE_RESOURCE_EXHAUSTION));
+        assert!(rules("java", loop_max).contains(&RULE_RESOURCE_EXHAUSTION));
+
+        let upload_bad = r#"
+import javax.servlet.http.*;
+import java.io.*;
+class C {
+    void bad(HttpServletRequest req) throws Exception {
+        FileOutputStream fos = new FileOutputStream("out.dat");
+        InputStream ins = req.getInputStream();
+        for (;;) {
+            byte[] buf = new byte[1024];
+            int n = ins.read(buf);
+            if (n == -1) { break; }
+            fos.write(buf);
+        }
+    }
+}
+"#;
+        let upload_safe = r#"
+import javax.servlet.http.*;
+import java.io.*;
+class C {
+    void good(HttpServletRequest req) throws Exception {
+        FileOutputStream fos = new FileOutputStream("out.dat");
+        InputStream ins = req.getInputStream();
+        int total = 0;
+        for (;;) {
+            if (total >= 10485760) { break; }
+            byte[] buf = new byte[1024];
+            int n = ins.read(buf);
+            if (n == -1) { break; }
+            total += n;
+            fos.write(buf);
+        }
+    }
+}
+"#;
+        assert!(rules("java", upload_bad).contains(&RULE_RESOURCE_EXHAUSTION));
+        assert!(!rules("java", upload_safe).contains(&RULE_RESOURCE_EXHAUSTION));
+
+        let c_ldap = r#"
+void f(void *ld) {
+    char *d = getenv("USER_IN");
+    char filter[256];
+    _snprintf(filter, 255, "(cn=%s)", d);
+    ldap_search_ext_sA(ld, "base", 2, filter, 0, 0, 0, 0, 0, 0, 0);
+}
+"#;
+        assert!(rules("c", c_ldap).contains(&8)); // RULE_LDAPI = 8
+
+        let php_redir = "<?php $u = $_GET['u']; http_redirect($u); ?>";
+        assert!(rules("php", php_redir).contains(&RULE_REDIRECT));
+
+        let php_tag_bad = "<<?php echo htmlspecialchars($_GET['t'], ENT_QUOTES); ?>>hi</x>";
+        let php_attr_bad =
+            "<div <?php echo htmlspecialchars($_GET['a'], ENT_QUOTES); ?>=\"1\"></div>";
+        let php_unq_bad =
+            "<div class=<?php echo htmlspecialchars($_GET['c'], ENT_QUOTES); ?>></div>";
+        let php_q_safe =
+            "<div class=\"<?php echo htmlspecialchars($_GET['c'], ENT_QUOTES); ?>\"></div>";
+        assert!(rules("php", php_tag_bad).contains(&RULE_XSS));
+        assert!(rules("php", php_attr_bad).contains(&RULE_XSS));
+        assert!(rules("php", php_unq_bad).contains(&RULE_XSS));
+        assert!(!rules("php", php_q_safe).contains(&RULE_XSS));
+    }
 
     #[test]
     fn resource_family_classification_and_tag_bijection() {

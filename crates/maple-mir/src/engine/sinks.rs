@@ -1343,6 +1343,7 @@ impl<'a> FnAnalyzer<'a> {
                 HtmlHostContext::RawScript
                     | HtmlHostContext::RawStyle
                     | HtmlHostContext::HtmlComment
+                    | HtmlHostContext::TagName
                     | HtmlHostContext::TagOpen { .. }
                     | HtmlHostContext::TagAttr { .. }
             )

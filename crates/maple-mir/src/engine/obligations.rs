@@ -206,8 +206,10 @@ pub(super) fn classify_fallible_c_call(
         "fputs" | "fputws" | "puts" | "putchar" | "putc" | "fputc" | "scanf" | "fscanf"
         | "sscanf" | "wscanf" | "fwscanf" | "swscanf" => Some((NegInt(true), true, None)),
         "fprintf" | "fwprintf" => Some((NegInt(true), true, Some(0))),
-        "snprintf" | "vsnprintf" | "swprintf" | "snwprintf" | "recv" | "recvfrom" | "send"
-        | "sendto" | "read" | "write" | "ftell" => Some((NegInt(false), true, None)),
+        "snprintf" | "_snprintf" | "vsnprintf" | "swprintf" | "snwprintf" | "_snwprintf"
+        | "recv" | "recvfrom" | "send" | "sendto" | "read" | "write" | "ftell" => {
+            Some((NegInt(false), true, None))
+        }
         "remove" | "_wremove" | "rename" | "_wrename" => Some((ZeroOkNonZeroErr(true), true, None)),
         "fseek" | "fgetpos" | "fsetpos" => Some((ZeroOkNonZeroErr(false), true, None)),
         "fclose" | "fflush" | "unlink" | "rmdir" | "chmod" | "chown" | "mkdir" | "chdir"
@@ -253,9 +255,9 @@ pub(super) fn non_null_c_arg_indices(leaf: &str) -> &'static [usize] {
         | "wcscmp" | "wcsncmp" | "memcmp" | "fputs" | "fputws" | "fprintf" | "fwprintf"
         | "rename" | "_wrename" => &[0, 1],
         "strlen" | "wcslen" | "strnlen" | "memset" | "wmemset" | "sprintf" | "snprintf"
-        | "swprintf" | "snwprintf" | "fclose" | "fflush" | "fseek" | "ftell" | "fgetpos"
-        | "fsetpos" | "fscanf" | "fwscanf" | "sscanf" | "swscanf" | "atoi" | "atol" | "atoll"
-        | "atof" | "strtol" | "strtoul" | "strtod" | "remove" | "_wremove" => &[0],
+        | "_snprintf" | "swprintf" | "snwprintf" | "fclose" | "fflush" | "fseek" | "ftell"
+        | "fgetpos" | "fsetpos" | "fscanf" | "fwscanf" | "sscanf" | "swscanf" | "atoi" | "atol"
+        | "atoll" | "atof" | "strtol" | "strtoul" | "strtod" | "remove" | "_wremove" => &[0],
         "fgets" | "fgetws" => &[0, 2],
         "fread" | "fwrite" => &[0, 3],
         _ => &[],
@@ -343,9 +345,12 @@ pub(super) fn is_null_checked(st: &ExecState, place: Option<&Place>, val: &MirVa
 }
 
 fn snprintf_fits(leaf: &str, vals: &[MirVal], mir: &crate::state::MirState) -> bool {
-    let cap = matches!(leaf, "snprintf" | "swprintf" | "snwprintf")
-        .then(|| vals.get(1)?.num.exact_val())
-        .flatten();
+    let cap = matches!(
+        leaf,
+        "snprintf" | "_snprintf" | "swprintf" | "snwprintf" | "_snwprintf"
+    )
+    .then(|| vals.get(1)?.num.exact_val())
+    .flatten();
     let fmt = vals
         .get(2)
         .and_then(|v| mir.resolve_str_domain(v).exact_lit);

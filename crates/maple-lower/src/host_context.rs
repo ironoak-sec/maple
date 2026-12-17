@@ -21,6 +21,8 @@ pub enum HtmlHostContext {
     RawStyle,
     /// HTML comment (`<!-- ... -->`).
     HtmlComment,
+    /// Inside an HTML start tag name (`<<?php ... ?>>`).
+    TagName,
     /// Inside an HTML start tag outside attribute values (`<div <?php ... ?>>`).
     TagOpen { tag: String },
     /// Inside an HTML attribute value (`<a href="<?php ... ?>">`, `<div class=<?php ... ?>>`).
@@ -41,6 +43,7 @@ impl HtmlHostContext {
             Self::RawScript => format!("<script>{inner}</script>"),
             Self::RawStyle => format!("<style>{inner}</style>"),
             Self::HtmlComment => format!("<!-- {inner} -->"),
+            Self::TagName => format!("<{inner}>"),
             Self::TagOpen { tag } => format!("<{tag} {inner}>"),
             Self::TagAttr {
                 tag,
@@ -133,6 +136,7 @@ impl HtmlHostContextMap {
                     LexState::RawScript => HtmlHostContext::RawScript,
                     LexState::RawStyle => HtmlHostContext::RawStyle,
                     LexState::Comment => HtmlHostContext::HtmlComment,
+                    LexState::TagName if cur_tag.is_empty() => HtmlHostContext::TagName,
                     LexState::TagName
                     | LexState::BeforeAttrName
                     | LexState::AttrName
@@ -281,7 +285,10 @@ impl HtmlHostContextMap {
                             }
                             continue;
                         }
-                        if i + 1 < n && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'/')
+                        if i + 1 < n
+                            && (bytes[i + 1].is_ascii_alphabetic()
+                                || bytes[i + 1] == b'/'
+                                || (bytes[i + 1] == b'<' && i + 2 < n && bytes[i + 2] == b'?'))
                         {
                             has_html_markup = true;
                             is_end_tag = bytes[i + 1] == b'/';

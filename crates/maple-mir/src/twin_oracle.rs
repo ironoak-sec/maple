@@ -57,6 +57,9 @@ fn parse_sql_shape(src: &str) -> Option<Vec<String>> {
 }
 
 fn html_phase_transition(cal: &str, atk: &str) -> bool {
+    if maple_vm::oracle::check_noninterference(SinkGrammar::Html, cal, atk).is_some() {
+        return true;
+    }
     let (Some(s_cal), Some(s_atk)) = (parse_html_shape(cal), parse_html_shape(atk)) else {
         return true;
     };

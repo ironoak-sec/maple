@@ -303,6 +303,7 @@ fn analyze_module(
         out.functions_analyzed += 1;
         let mut analyzer = FnAnalyzer::new(module, modules, func, summaries, tomography, host_ctx);
         analyzer.run();
+        analyzer.check_unbounded_stream_copy_loops();
         out.verified_count += analyzer.verified_count;
         out.refuted_count += analyzer.refuted_count;
         out.findings.extend(analyzer.findings);

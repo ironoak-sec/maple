@@ -809,7 +809,7 @@ impl<'a> FnAnalyzer<'a> {
         //    `sprintf`, `snprintf`, `swprintf`, `snwprintf`, `memset`, `wmemset`).
         if matches!(lang, "c" | "cpp")
             && has_tok(
-                "memcpy memmove wmemcpy wmemmove strcpy strncpy strcat strncat wcscpy wcsncpy wcscat wcsncat sprintf snprintf swprintf snwprintf memset wmemset",
+                "memcpy memmove wmemcpy wmemmove strcpy strncpy strcat strncat wcscpy wcsncpy wcscat wcsncat sprintf snprintf _snprintf swprintf snwprintf _snwprintf memset wmemset",
                 &leaf,
             )
         {
@@ -923,7 +923,10 @@ impl<'a> FnAnalyzer<'a> {
         self.check_ptr_underflow(dst_v, leaf, true, span, state);
 
         // Check `sprintf(dst, fmt, ...)` / `snprintf(dst, n, fmt, ...)` / `swprintf` / `snwprintf` format string + capacity.
-        if matches!(leaf, "sprintf" | "snprintf" | "swprintf" | "snwprintf") {
+        if matches!(
+            leaf,
+            "sprintf" | "snprintf" | "_snprintf" | "swprintf" | "snwprintf" | "_snwprintf"
+        ) {
             let fmt_idx = if leaf == "sprintf" { 1 } else { 2 };
             if fmt_idx == 2
                 && let (Some(dst_ptr), Some(cnt_v)) = (&dst_v.ptr, arg_vals.get(1))

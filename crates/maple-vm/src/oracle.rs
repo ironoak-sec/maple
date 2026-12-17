@@ -90,6 +90,10 @@ impl SinkGrammar {
                 ("xss-css-js", "a;background:url(x)};alert(1)//"),
                 ("xss-css-expr", "red;expression(alert(1))"),
                 ("xss-url", "javascript:alert(1)"),
+                ("xss-unquoted-attr", "x onclick=alert(1)"),
+                ("xss-attr-name", "onclick"),
+                ("xss-tag-name", "script"),
+                ("xss-js-call", "alert(1)"),
             ],
             Self::XPath => &[
                 ("xpath-squote", "' or '1'='1"),
@@ -651,22 +655,13 @@ fn parse_html_events(s: &str) -> Vec<HtmlEvent> {
                     attr_name.as_str(),
                     "href" | "src" | "action" | "formaction" | "xlink:href" | "data"
                 );
-                let attr_kind = if is_event {
-                    HtmlAttrKind::EventHandler
-                } else if attr_name == "style" {
-                    HtmlAttrKind::Style
-                } else if is_url {
-                    HtmlAttrKind::Url
-                } else {
-                    HtmlAttrKind::Normal
-                };
-                events.push(HtmlEvent::Attr(attr_kind));
 
                 while i < b.len() && b[i].is_ascii_whitespace() {
                     i += 1;
                 }
                 let mut attr_val = String::new();
-                if i < b.len() && b[i] == b'=' {
+                let has_eq = i < b.len() && b[i] == b'=';
+                if has_eq {
                     i += 1;
                     while i < b.len() && b[i].is_ascii_whitespace() {
                         i += 1;
@@ -690,13 +685,23 @@ fn parse_html_events(s: &str) -> Vec<HtmlEvent> {
                         attr_val.push_str(&s[vstart..i]);
                     }
                 }
+                let attr_kind = if is_event && has_eq {
+                    HtmlAttrKind::EventHandler
+                } else if attr_name == "style" && has_eq {
+                    HtmlAttrKind::Style
+                } else if is_url && has_eq {
+                    HtmlAttrKind::Url
+                } else {
+                    HtmlAttrKind::Normal
+                };
+                events.push(HtmlEvent::Attr(attr_kind));
 
                 // Semantic sub-grammar inspection on attribute values
-                if is_event {
+                if is_event && has_eq {
                     events.push(HtmlEvent::EventHandlerStructure(tokenize_js(&attr_val)));
-                } else if attr_name == "style" {
+                } else if attr_name == "style" && has_eq {
                     events.push(HtmlEvent::StyleStructure(tokenize_css(&attr_val)));
-                } else if is_url && is_dangerous_url_scheme(&attr_val) {
+                } else if is_url && has_eq && is_dangerous_url_scheme(&attr_val) {
                     events.push(HtmlEvent::UrlDangerousScheme);
                 }
             }
@@ -1451,6 +1456,10 @@ mod tests {
         assert!(!ht("<script>alert('", "')</script>", esc));
         assert!(ht("<style>p{a:'", "'}</style>", Cs::after_sql_escape()));
         assert!(!ht("<style>p{a:'", "'}</style>", esc));
+        // WHATWG HTML5 TagName / AttrName / UnquotedAttr / JS-call slots survive htmlspecialchars!
+        assert!(ht("<", ">", esc) && ht("<div ", "=\"1\">", esc) && ht("<div class=", ">", esc));
+        assert!(ht("<script>var x=", ";</script>", esc));
+        assert!(!ht("<div class=\"", "\">", esc) && !ht("<div>", "</div>", esc));
         // ISO/ODBC/JDBC `{call ...}` / `{?= call ...}` stored-procedure SQL grammar.
         assert!(is_odbc_call_escape("{call proc}") && is_odbc_call_escape("{?= call sp(?)}"));
         assert!(!is_odbc_call_escape("{callback: 1}") && !is_odbc_call_escape("{\"call\": 1}"));
