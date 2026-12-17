@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use maple_lower::catalog;
-use maple_vm::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
+use maple_value::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
 
 use crate::ir::{
     AllocKind, BlockId, Callee, LocalId, MirFn, MirInstKind, MirModule, MirTerm, MirType, Operand,

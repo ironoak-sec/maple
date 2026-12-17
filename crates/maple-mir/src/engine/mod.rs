@@ -33,9 +33,9 @@ use std::collections::HashSet;
 
 use ironoak_hir::BinOp;
 use maple_abi::{ALL_INJECTION_HAZ, BIT_CLI_ARG, BIT_HTTP_PARAM};
+use maple_dataflow::oracle::SinkGrammar;
 use maple_lower::catalog;
 use maple_lower::host_context::HtmlHostContextMap;
-use maple_vm::oracle::SinkGrammar;
 
 use crate::ir::{AllocKind, Callee, LocalId, MirFn, MirModule, MirType, Operand};
 use crate::state::{FloatState, InitState, MirState, MirVal, NumInterval, PtrVal, RegionId};

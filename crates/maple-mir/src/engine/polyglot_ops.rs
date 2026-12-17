@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use maple_abi::{ALL_INJECTION_HAZ, BIT_FILE_INPUT, BIT_IPC_NET, MapleCharSet128};
 use maple_lower::catalog;
-use maple_vm::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
+use maple_value::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
 
 use crate::ir::{
     AllocKind, Callee, GlobalId, LocalId, MirFn, MirInstKind, MirModule, MirType, Operand, Place,
@@ -20,7 +20,7 @@ use crate::state::{
 };
 use crate::summary::rule_id_to_hazard_mask;
 use crate::tomography::InferredProtocol;
-use maple_vm::oracle::SinkGrammar;
+use maple_dataflow::oracle::SinkGrammar;
 
 use super::exec::ExecState;
 use super::exec_ops::build_parsed_numeric_val;

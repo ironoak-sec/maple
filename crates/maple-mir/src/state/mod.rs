@@ -12,9 +12,10 @@
 
 pub mod guard;
 pub mod memory;
-pub mod numeric;
-pub mod string;
 pub mod val;
+
+pub use maple_dataflow::string;
+pub use maple_value::numeric;
 
 #[cfg(test)]
 mod tests;
@@ -23,8 +24,8 @@ use std::collections::HashMap;
 
 use ironoak_hir::BinOp;
 use maple_abi::MapleCharSet128;
-use maple_lower::charset::charset_for_literal_allowlist;
-use maple_vm::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
+use maple_dataflow::charset::charset_for_literal_allowlist;
+use maple_value::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
 
 use crate::ir::{AllocKind, MirFn, MirModule, MirType, Operand, Place};
 
@@ -46,39 +47,7 @@ pub use val::{
     TS_LINEAR_LEN,
 };
 
-/// Sound memory-safety fault detected during place read, write, or deallocation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MemFault {
-    NullDeref {
-        span: (u32, u32),
-        desc: String,
-    },
-    UseAfterFree {
-        span: (u32, u32),
-        free_span: Option<(u32, u32)>,
-        desc: String,
-    },
-    DoubleFree {
-        span: (u32, u32),
-        free_span: Option<(u32, u32)>,
-    },
-    InvalidFree {
-        span: (u32, u32),
-        kind: AllocKind,
-    },
-    OobRead {
-        span: (u32, u32),
-        desc: String,
-    },
-    BufferOverflow {
-        span: (u32, u32),
-        desc: String,
-    },
-    UninitializedRead {
-        span: (u32, u32),
-        var_name: String,
-    },
-}
+pub use maple_typestate::lifecycle::MemFault;
 
 /// Complete abstract execution state at a MIR program point.
 #[derive(Clone, Debug, Default, PartialEq)]

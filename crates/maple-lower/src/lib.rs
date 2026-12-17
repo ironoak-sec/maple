@@ -1,11 +1,10 @@
-//! Declarative Security Catalog, Algebraic Regex-to-`CharSet128` Compiler,
+//! Declarative Security Catalog, OS/Language Boundary ABI,
 //! and HTML Host-Document Context Map.
 
 #![forbid(unsafe_code)]
 
 pub mod boundary;
 pub mod catalog;
-pub mod charset;
 pub mod host_context;
 
 pub use catalog::{RuleInfo, SAST_RULES, TemplateSyntax, all_sast_rules, rule_by_id};
@@ -13,8 +12,6 @@ pub use catalog::{RuleInfo, SAST_RULES, TemplateSyntax, all_sast_rules, rule_by_
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-
-    use maple_abi::HAZ_XSS;
 
     use super::*;
 
@@ -56,18 +53,5 @@ mod tests {
             catalog::lookup_os_exec_sink("java", "System.out.println", "println", true).is_none(),
             "stdout receiver must NOT be treated as an HTTP output sink"
         );
-        assert!(
-            charset::lookup_stdlib_encoder("python", "html.escape", "escape")
-                .is_some_and(|s| (s.clear_mask & HAZ_XSS) != 0)
-        );
-        // SQL quote escape MUST NOT clear HAZ_SQLI directly!
-        let sql_esc = charset::lookup_stdlib_encoder(
-            "php",
-            "mysqli_real_escape_string",
-            "mysqli_real_escape_string",
-        )
-        .expect("mysqli_real_escape_string stdlib encoder");
-        assert_eq!(sql_esc.clear_mask, 0);
-        assert_eq!(sql_esc.kind, charset::EncoderKind::SqlQuoteEscape);
     }
 }

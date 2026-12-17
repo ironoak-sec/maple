@@ -5,9 +5,9 @@
 use std::collections::HashMap;
 
 use maple_abi::{ALL_INJECTION_HAZ, BIT_FILE_INPUT, BIT_IPC_NET, HAZ_CMDI, HAZ_DESER};
+use maple_dataflow::oracle::SinkGrammar;
 use maple_lower::catalog;
-use maple_vm::oracle::SinkGrammar;
-use maple_vm::smt::{LinearExpr, SmtVar};
+use maple_value::smt::{LinearExpr, SmtVar};
 
 use crate::ir::{AllocKind, Callee, MirFn, MirType, Operand, Place};
 use crate::state::numeric::resolve_primitive_type_bound;

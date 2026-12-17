@@ -2,9 +2,12 @@
 members = [
     "crates/maple-abi",
     "crates/maple-runtime",
-    "crates/maple-vm",
     "crates/maple-lower",
-    "crates/maple-verify",
+    "crates/maple-ir",
+    "crates/maple-value",
+    "crates/maple-typestate",
+    "crates/maple-dataflow",
+    "crates/maple-posture",
     "crates/maple-mir",
     "crates/maple",
 ]
@@ -22,9 +25,12 @@ ironoak-hir = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "6e8b7
 ironoak-ir = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "6e8b784e59b3abca5ee3b29d2c7ec6dbde1ed28a" }
 maple-abi = { version = "0.2.0", path = "crates/maple-abi" }
 maple-runtime = { version = "0.2.0", path = "crates/maple-runtime" }
-maple-vm = { version = "0.2.0", path = "crates/maple-vm" }
 maple-lower = { version = "0.2.0", path = "crates/maple-lower" }
-maple-verify = { version = "0.2.0", path = "crates/maple-verify" }
+maple-ir = { version = "0.2.0", path = "crates/maple-ir" }
+maple-value = { version = "0.2.0", path = "crates/maple-value" }
+maple-typestate = { version = "0.2.0", path = "crates/maple-typestate" }
+maple-dataflow = { version = "0.2.0", path = "crates/maple-dataflow" }
+maple-posture = { version = "0.2.0", path = "crates/maple-posture" }
 maple-mir = { version = "0.2.0", path = "crates/maple-mir" }
 
 [profile.dev.build-override]

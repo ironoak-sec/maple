@@ -4,11 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Unified polyglot CFG/SSA/Byte-Addressable Memory IR (Maple MIR) and formal symbolic/SMT/differential verifier"
+description = "Unified Maple MIR CFG abstract interpreter orchestrating maple-dataflow, maple-typestate, and maple-value"
 
 [dependencies]
 ironoak.workspace = true
 ironoak-hir.workspace = true
 maple-abi.workspace = true
 maple-lower.workspace = true
-maple-vm.workspace = true
+maple-ir.workspace = true
+maple-value.workspace = true
+maple-typestate.workspace = true
+maple-dataflow.workspace = true

@@ -10,30 +10,11 @@ use super::memory::{InitState, PtrVal};
 use super::numeric::{FloatState, NumInterval, NumericFault, join_mir_type};
 use super::string::StrDomain;
 
-/// Typestate bit marking a pointer/string measured or populated as narrow (`char`, 1-byte) text.
-pub const TS_CHAR_NARROW: u64 = 1u64 << 54;
-/// Typestate bit marking a pointer/string measured or populated as wide (`wchar_t`, 4-byte) text.
-pub const TS_CHAR_WIDE: u64 = 1u64 << 55;
-/// Must-safe bit (`ts_must_safe`, AND-joined across CFG edges) marking an integer derived from
-/// an already-in-memory buffer/string/collection length (`s.Length`, `s.length()`, `strlen(s)`,
-/// `len(s)`). Iterating up to an already-resident buffer's own length is O(|s|) linear traversal,
-/// not an amplifying CWE-400 integer loop bound.
-pub const TS_LINEAR_LEN: u64 = 1u64 << 56;
-/// Denning confidentiality bit (`typestate`, OR-joined): high-confidentiality secret/credential.
-pub const TS_CONF_SECRET: u64 = 1u64 << 57;
-/// Dolev-Yao confidentiality bit (`typestate`, OR-joined): data read from a cleartext network channel.
-pub const TS_CONF_PLAIN_NET_DATA: u64 = 1u64 << 58;
-/// Dolev-Yao channel bit (`typestate`, OR-joined): unencrypted network socket/connection/stream handle.
-pub const TS_CONF_PLAIN_NET_CHAN: u64 = 1u64 << 59;
-/// Dolev-Yao channel bit (`typestate`, OR-joined): TLS/SSL-encrypted network channel handle.
-pub const TS_CONF_TLS_CHAN: u64 = 1u64 << 60;
-/// Bitmask of confidentiality data provenance bits (secret or cleartext network data).
-pub const TS_CONF_DATA_MASK: u64 = TS_CONF_SECRET | TS_CONF_PLAIN_NET_DATA;
-/// Bitmask of all Denning-Dolev-Yao confidentiality bits in `typestate`.
-pub const TS_CONF_MASK: u64 =
-    TS_CONF_SECRET | TS_CONF_PLAIN_NET_DATA | TS_CONF_PLAIN_NET_CHAN | TS_CONF_TLS_CHAN;
-/// Must-safe bit (`ts_must_safe`, AND-joined): value cryptographically encrypted, decrypted, or hashed.
-pub const TS_CONF_DECLASSIFIED: u64 = 1u64 << 57;
+pub use maple_typestate::protocols::{TS_CHAR_NARROW, TS_CHAR_WIDE};
+pub use maple_value::confidentiality::{
+    TS_CONF_DATA_MASK, TS_CONF_DECLASSIFIED, TS_CONF_MASK, TS_CONF_PLAIN_NET_CHAN,
+    TS_CONF_PLAIN_NET_DATA, TS_CONF_SECRET, TS_CONF_TLS_CHAN, TS_LINEAR_LEN,
+};
 
 /// Dual-boundary HTTP I/O channel provenance for zero-rule request/response algebra.
 ///

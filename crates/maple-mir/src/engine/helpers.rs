@@ -3,10 +3,10 @@
 
 use ironoak_hir::BinOp;
 use maple_abi::{ALL_INJECTION_HAZ, ALL_SOURCE_BITS, HAZ_PATH, MapleCharSet128};
+use maple_dataflow::charset::hazards_cleared_by_charset;
+use maple_dataflow::oracle::{NoninterferenceWitness, SinkGrammar, check_noninterference};
 use maple_lower::catalog;
-use maple_lower::charset::hazards_cleared_by_charset;
 use maple_lower::host_context::HtmlHostContext;
-use maple_vm::oracle::{NoninterferenceWitness, SinkGrammar, check_noninterference};
 
 use crate::ir::{AllocKind, Callee, LocalId, MirFn, MirInstKind, MirType, Operand, Place, Rvalue};
 use crate::state::val::ChannelKind;

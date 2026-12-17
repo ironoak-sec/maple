@@ -3,7 +3,7 @@
 
 use ironoak_hir::BinOp;
 use maple_lower::catalog::rule_by_id;
-use maple_vm::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
+use maple_value::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
 
 use crate::ir::{AllocKind, MirInstKind, MirType, Operand, Place};
 use crate::state::{MemFault, MirVal, NumInterval, NumericFault, PredOrigin, RegionId, RegionLife};

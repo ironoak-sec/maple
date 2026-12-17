@@ -4,7 +4,7 @@ use ironoak_hir::BinOp;
 use maple_abi::{
     ALL_INJECTION_HAZ, BIT_HTTP_PARAM, HAZ_CMDI, HAZ_PATH, HAZ_SQLI, HAZ_XSS, TS_MAYBE_NULL,
 };
-use maple_vm::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
+use maple_value::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
 
 use super::*;
 use crate::ir::{AllocKind, LocalId, MirModule, MirType, Operand, Place};

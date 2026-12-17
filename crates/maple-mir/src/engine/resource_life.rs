@@ -7,8 +7,8 @@
 
 use ironoak_hir::BinOp;
 use maple_abi::{ALL_INJECTION_HAZ, BIT_FILE_INPUT, BIT_IPC_NET, HAZ_PATH};
+use maple_dataflow::oracle::SinkGrammar;
 use maple_lower::catalog;
-use maple_vm::oracle::SinkGrammar;
 
 use crate::ir::{AllocKind, LocalId, MirFn, MirModule, MirType, Operand, Place};
 use crate::state::memory::{RES_NONE, RES_PIPE_FILE, RES_POSIX_FD, RES_STDIO_FILE, RES_WIN_HANDLE};
@@ -414,7 +414,7 @@ impl<'a> FnAnalyzer<'a> {
         call: &CallCtx<'_>,
         state: &ExecState,
     ) {
-        use maple_vm::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
+        use maple_value::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
         let leaf = info.method_leaf.to_ascii_lowercase();
         let recv_ok = match &call.callee {
             crate::ir::Callee::Direct(_) => {

@@ -1017,3 +1017,27 @@ function benign(req) {
         r_js_antifp.findings
     );
 }
+
+#[test]
+fn cpp_placement_new_invalid_free_verification() {
+    let pnew_bad = "void f(){char buf[10];char* d=new (buf) char;delete d;}";
+    let pnew_bad2 = "void f(){char buf[16];int* d=new(buf) int(5);delete d;}";
+    let pnew_safe = "void f(){char buf[10];char* d=new (buf) char;*d='A';}";
+    let nothrow_ok = "void f(){int* p=new (std::nothrow) int;if(p!=nullptr){delete p;}}";
+    assert!(has_rule(
+        &analyze_single("cpp", pnew_bad),
+        RULE_INVALID_FREE_OFFSET
+    ));
+    assert!(has_rule(
+        &analyze_single("cpp", pnew_bad2),
+        RULE_INVALID_FREE_OFFSET
+    ));
+    assert!(!has_rule(
+        &analyze_single("cpp", pnew_safe),
+        RULE_INVALID_FREE_OFFSET
+    ));
+    assert!(!has_rule(
+        &analyze_single("cpp", nothrow_ok),
+        RULE_INVALID_FREE_OFFSET
+    ));
+}

@@ -3,8 +3,8 @@
 
 use ironoak_hir::BinOp;
 use maple_abi::{ALL_INJECTION_HAZ, BIT_FILE_INPUT, BIT_IPC_NET};
-use maple_vm::oracle::SinkGrammar;
-use maple_vm::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
+use maple_dataflow::oracle::SinkGrammar;
+use maple_value::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
 
 use crate::ir::{AllocKind, LocalId, MirType, Operand, Place};
 use crate::state::memory::{extract_c_char_code, infer_alloc_target_meta};

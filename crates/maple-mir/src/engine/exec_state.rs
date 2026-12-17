@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use maple_vm::smt::{LinearExpr, SmtAtom, SmtVar};
+use maple_value::smt::{LinearExpr, SmtAtom, SmtVar};
 
 use crate::ir::{BlockId, Callee, LocalId, MirFn, MirModule, Operand, Place};
 use crate::state::{MirState, MirVal, RegionId};

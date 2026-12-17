@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use maple_lower::catalog;
-use maple_vm::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
+use maple_value::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
 
 use crate::ir::{
     AllocKind, BlockId, LocalId, MirInst, MirInstKind, MirTerm, MirType, Operand, Place, Rvalue,

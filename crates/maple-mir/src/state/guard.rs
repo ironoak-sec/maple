@@ -3,10 +3,10 @@
 
 use ironoak_hir::BinOp;
 use maple_abi::{HAZ_PATH, MapleCharSet128, TS_MAYBE_NULL};
-use maple_lower::charset::{
+use maple_dataflow::charset::{
     charset_for_literal_allowlist, compile_anchored_regex_charset_for_lang,
 };
-use maple_vm::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar, is_unsat};
+use maple_value::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar, is_unsat};
 
 use crate::ir::{MirModule, MirType, Operand, Place};
 

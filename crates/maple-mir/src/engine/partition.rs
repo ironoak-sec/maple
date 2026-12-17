@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use ironoak_hir::{BinOp, UnaryOp};
-use maple_vm::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar, is_unsat};
+use maple_value::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar, is_unsat};
 
 use crate::ir::{
     BlockId, GlobalId, LocalId, MirFn, MirInstKind, MirModule, MirTerm, MirType, Operand, Place,

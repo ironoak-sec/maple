@@ -7,13 +7,13 @@ use maple_abi::{
     ALL_INJECTION_HAZ, BIT_FILE_INPUT, HAZ_HEADER, HAZ_PATH, HAZ_REDIRECT, HAZ_TRUSTBOUND, HAZ_XSS,
     MapleCharSet128, TS_COOKIE_NO_SECURE, TS_DESER_SAFE, TS_DESER_UNSAFE, TS_XML_UNSAFE,
 };
-use maple_lower::boundary;
-use maple_lower::catalog::{self, OsExecSink, TS_XML_HARDENED, TypestateAction, rule_by_id};
-use maple_lower::charset::{
+use maple_dataflow::charset::{
     EncoderKind, charset_for_php_html_escape, hazards_cleared_by_charset, lookup_stdlib_encoder,
 };
+use maple_dataflow::oracle::SinkGrammar;
+use maple_lower::boundary;
+use maple_lower::catalog::{self, OsExecSink, TS_XML_HARDENED, TypestateAction, rule_by_id};
 use maple_lower::host_context::HtmlHostContext;
-use maple_vm::oracle::SinkGrammar;
 
 use crate::ir::{AllocKind, Callee, MirType, Operand, Place};
 use crate::state::{MirVal, StrPiece};
@@ -89,7 +89,8 @@ impl<'a> FnAnalyzer<'a> {
         let skeleton = format!("{prefix}__HOLE__{suffix}");
         if let Some((rule_id, grammar)) = infer_embedded_grammar(&prefix, &suffix, &skeleton)
             .or_else(|| {
-                maple_vm::oracle::is_odbc_call_escape(&skeleton).then_some((1, SinkGrammar::Sql))
+                maple_dataflow::oracle::is_odbc_call_escape(&skeleton)
+                    .then_some((1, SinkGrammar::Sql))
             })
         {
             self.verify_and_emit_injection_sink(
@@ -1096,7 +1097,7 @@ impl<'a> FnAnalyzer<'a> {
             && let Some(a0) = call.arg_vals.first()
             && state.mir.resolve_str_domain(a0).source_bits == 0
             && let Some(ref lit) = state.mir.resolve_str_domain(a0).exact_lit
-            && (is_sql_template(lit) || maple_vm::oracle::is_odbc_call_escape(lit))
+            && (is_sql_template(lit) || maple_dataflow::oracle::is_odbc_call_escape(lit))
         {
             return;
         }
@@ -1116,7 +1117,7 @@ impl<'a> FnAnalyzer<'a> {
             let skeleton = format!("{prefix}__HOLE__{suffix}");
             if let Some((rule_id, grammar)) = infer_embedded_grammar(&prefix, &suffix, &skeleton)
                 .or_else(|| {
-                    maple_vm::oracle::is_odbc_call_escape(&skeleton)
+                    maple_dataflow::oracle::is_odbc_call_escape(&skeleton)
                         .then_some((1, SinkGrammar::Sql))
                 })
             {

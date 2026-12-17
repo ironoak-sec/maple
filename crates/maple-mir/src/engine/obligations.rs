@@ -3,28 +3,22 @@
 use std::collections::HashMap;
 
 use ironoak_hir::BinOp;
-use maple_vm::smt::{CmpOp, SmtAtom};
+use maple_value::smt::{CmpOp, SmtAtom};
 
 use crate::ir::{Callee, LocalId, MirFn, MirInstKind, MirModule, MirTerm, Operand, Place, Rvalue};
 use crate::state::{MirVal, PredOrigin, RegionId};
 
 use super::exec::ExecState;
-use super::helpers::flip_cmp;
 use super::{CallCtx, FnAnalyzer, MirTraceStep, RULE_NULL_DEREF};
 
-pub(super) const RULE_WRONG_RETURN_CHECK: u32 = 34;
+pub(super) use maple_typestate::obligations::{
+    RULE_WRONG_RETURN_CHECK, SentinelKind, classify_fallible_c_call, flip_cmp,
+    non_null_c_arg_indices, wrong_sentinel_reason,
+};
 
 /// Verified finding `(rule_id, fault_span, origin_span, msg, witness)` & active obligation `(callee, sentinel, call_span)`.
 pub(super) type ObFinding = (u32, (u32, u32), (u32, u32), String, String);
 pub(super) type ReturnObligation = (String, SentinelKind, (u32, u32));
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) enum SentinelKind {
-    NullPtr,
-    NegInt(bool),
-    ZeroOkNonZeroErr(bool),
-    UnsignedCount(Option<i128>),
-}
 
 /// Per-path lattice of active fallible-return obligations (stored on `ExecState`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -185,82 +179,6 @@ impl ObligationState {
             ))
         };
         chk(l.0, op, r.0, r.1).or_else(|| flip_cmp(op).and_then(|fl| chk(r.0, fl, l.0, l.1)))
-    }
-}
-
-pub(super) fn classify_fallible_c_call(
-    lang: &str,
-    leaf: &str,
-) -> Option<(SentinelKind, bool, Option<usize>)> {
-    use SentinelKind::{NegInt, NullPtr, UnsignedCount, ZeroOkNonZeroErr};
-    if !matches!(lang, "c" | "cpp") {
-        return None;
-    }
-    match leaf {
-        "malloc" | "calloc" | "realloc" | "strdup" | "strndup" | "wcsdup" | "getenv"
-        | "wgetenv" | "_wgetenv" | "strchr" | "strrchr" | "strstr" | "memchr" | "wcschr"
-        | "wcsrchr" | "wcsstr" => Some((NullPtr, false, None)),
-        "fopen" | "_wfopen" | "fdopen" | "freopen" | "tmpfile" | "fgets" | "fgetws" => {
-            Some((NullPtr, true, None))
-        }
-        "fputs" | "fputws" | "puts" | "putchar" | "putc" | "fputc" | "scanf" | "fscanf"
-        | "sscanf" | "wscanf" | "fwscanf" | "swscanf" => Some((NegInt(true), true, None)),
-        "fprintf" | "fwprintf" => Some((NegInt(true), true, Some(0))),
-        "snprintf" | "_snprintf" | "vsnprintf" | "swprintf" | "snwprintf" | "_snwprintf"
-        | "recv" | "recvfrom" | "send" | "sendto" | "read" | "write" | "ftell" => {
-            Some((NegInt(false), true, None))
-        }
-        "remove" | "_wremove" | "rename" | "_wrename" => Some((ZeroOkNonZeroErr(true), true, None)),
-        "fseek" | "fgetpos" | "fsetpos" => Some((ZeroOkNonZeroErr(false), true, None)),
-        "fclose" | "fflush" | "unlink" | "rmdir" | "chmod" | "chown" | "mkdir" | "chdir"
-        | "setuid" | "setgid" | "seteuid" | "setegid" => {
-            Some((ZeroOkNonZeroErr(false), false, None))
-        }
-        "fread" | "fwrite" => Some((UnsignedCount(None), true, None)),
-        _ => None,
-    }
-}
-
-pub(super) fn wrong_sentinel_reason(
-    s: SentinelKind,
-    op: BinOp,
-    rn: bool,
-    rc: Option<i128>,
-) -> Option<&'static str> {
-    use BinOp::{Eq, Ge, Gt, Le, Lt, Ne};
-    use SentinelKind::{NegInt, NullPtr, UnsignedCount, ZeroOkNonZeroErr};
-    match (s, op, rn, rc) {
-        (NullPtr, Lt | Le | Gt | Ge, _, Some(0 | -1)) => Some("pointer checked with ordering op"),
-        (NullPtr, Eq | Ne, _, Some(-1)) => Some("pointer compared to -1/EOF"),
-        (NegInt(_), _, true, _) => Some("integer return compared to NULL"),
-        (NegInt(true), Eq, _, Some(0)) => Some("EOF-returning call checked against == 0"),
-        (ZeroOkNonZeroErr(_), _, true, _) => Some("0-on-success call compared to NULL"),
-        (ZeroOkNonZeroErr(_), Gt | Le, _, Some(0)) => Some("0-on-success checked with > 0 or <= 0"),
-        (ZeroOkNonZeroErr(true), Eq, _, Some(0)) => Some("0-on-success call checked against == 0"),
-        (UnsignedCount(_), _, true, _) => Some("unsigned count compared to NULL"),
-        (UnsignedCount(_), Lt | Ge, _, Some(0)) | (UnsignedCount(_), Eq | Ne | Le, _, Some(-1)) => {
-            Some("unsigned size_t cannot be < 0 or EOF")
-        }
-        (UnsignedCount(Some(n)), Eq, _, Some(0)) if n > 1 => {
-            Some("multi-item fread/fwrite checked only against == 0")
-        }
-        _ => None,
-    }
-}
-
-pub(super) fn non_null_c_arg_indices(leaf: &str) -> &'static [usize] {
-    match leaf {
-        "strcpy" | "strncpy" | "strcat" | "strncat" | "wcscpy" | "wcsncpy" | "wcscat"
-        | "wcsncat" | "memcpy" | "memmove" | "wmemcpy" | "wmemmove" | "strcmp" | "strncmp"
-        | "wcscmp" | "wcsncmp" | "memcmp" | "fputs" | "fputws" | "fprintf" | "fwprintf"
-        | "rename" | "_wrename" => &[0, 1],
-        "strlen" | "wcslen" | "strnlen" | "memset" | "wmemset" | "sprintf" | "snprintf"
-        | "_snprintf" | "swprintf" | "snwprintf" | "fclose" | "fflush" | "fseek" | "ftell"
-        | "fgetpos" | "fsetpos" | "fscanf" | "fwscanf" | "sscanf" | "swscanf" | "atoi" | "atol"
-        | "atoll" | "atof" | "strtol" | "strtoul" | "strtod" | "remove" | "_wremove" => &[0],
-        "fgets" | "fgetws" => &[0, 2],
-        "fread" | "fwrite" => &[0, 3],
-        _ => &[],
     }
 }
 

@@ -1,7 +1,7 @@
 //! String equality, substring/prefix search, POSIX/PCRE/JVM/JS regex
 //! predicate builtins, and string-replacement sanitizers.
 
-use maple_lower::charset::{charset_for_regex_strip_for_lang, charset_for_removed_substring};
+use maple_dataflow::charset::{charset_for_regex_strip_for_lang, charset_for_removed_substring};
 
 use crate::ir::{Callee, MirType, Operand, Place};
 use crate::state::{MirVal, PredOrigin, StrDomain};

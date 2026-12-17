@@ -3,9 +3,9 @@
 
 use ironoak_hir::{BinOp, UnaryOp};
 use maple_abi::ALL_INJECTION_HAZ;
+use maple_dataflow::oracle::SinkGrammar;
 use maple_lower::catalog;
-use maple_vm::oracle::SinkGrammar;
-use maple_vm::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
+use maple_value::smt::{CmpOp, LinearExpr, SmtAtom, SmtVar};
 
 use crate::ir::{AllocKind, LocalId, MirType, Operand, Place};
 use crate::state::numeric::{PrimitiveBound, float_to_i128_sat, resolve_primitive_type_bound};

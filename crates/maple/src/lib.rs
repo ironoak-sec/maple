@@ -95,14 +95,14 @@ impl Severity {
         }
     }
 
-    /// Converts from `maple_verify::Severity`.
-    pub const fn from_iac(sev: maple_verify::Severity) -> Self {
+    /// Converts from `maple_posture::Severity`.
+    pub const fn from_iac(sev: maple_posture::Severity) -> Self {
         match sev {
-            maple_verify::Severity::Critical => Self::Critical,
-            maple_verify::Severity::High => Self::High,
-            maple_verify::Severity::Medium => Self::Medium,
-            maple_verify::Severity::Low => Self::Low,
-            maple_verify::Severity::Info => Self::Info,
+            maple_posture::Severity::Critical => Self::Critical,
+            maple_posture::Severity::High => Self::High,
+            maple_posture::Severity::Medium => Self::Medium,
+            maple_posture::Severity::Low => Self::Low,
+            maple_posture::Severity::Info => Self::Info,
         }
     }
 
@@ -400,7 +400,7 @@ pub fn builtin_rules() -> Vec<RuleMeta> {
         });
     }
 
-    for r in maple_verify::all_iac_rules() {
+    for r in maple_posture::all_iac_rules() {
         let pack = if r.id.starts_with("MAPLE-CDK-") {
             RulePack::AwsCdk
         } else if r.id.starts_with("MAPLE-DOCKER-") {
@@ -419,7 +419,7 @@ pub fn builtin_rules() -> Vec<RuleMeta> {
         });
     }
 
-    for r in maple_verify::all_polyglot_static_rules() {
+    for r in maple_posture::all_polyglot_static_rules() {
         rules.push(RuleMeta {
             id: r.id,
             name: r.title,

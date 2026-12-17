@@ -6,8 +6,8 @@
 //!    assembly SIMD line indexing (`maple_runtime::index_lines`), assembly SIMD
 //!    prefiltering (`maple_runtime::scan_bytes`), unified `maple-mir` lowering
 //!    (`ironoak-hir` -> `MirModule`), unified IaC/CDK evaluation
-//!    (`maple_verify::analyze_iac_file` + `maple_vm::evaluate_declarative_world`),
-//!    polyglot static checks (`maple_verify::analyze_polyglot_static_file`), and
+//!    (`maple_posture::analyze_iac_file` + `maple_posture::evaluate_declarative_world`),
+//!    polyglot static checks (`maple_posture::analyze_polyglot_static_file`), and
 //!    optional `.ioq` rule evaluation (`ironoak-ir`).
 //! 3. Single unified Maple MIR workspace verification (`maple_mir::analyze_workspace_mir`)
 //!    for intra- and inter-procedural taint, CharSet128, interval, memory-safety,
@@ -28,11 +28,11 @@ use maple_lower::host_context::HtmlHostContextMap;
 use maple_lower::rule_by_id;
 use maple_mir::ir::MirModule;
 use maple_mir::{MirFinding, analyze_workspace_mir, lower_file_to_mir};
-use maple_runtime::{index_lines, scan_bytes};
-use maple_verify::{
+use maple_posture::{
     IacFinding, all_iac_rules, all_polyglot_static_rules, analyze_iac_file,
     analyze_polyglot_static_file,
 };
+use maple_runtime::{index_lines, scan_bytes};
 
 use crate::ioq::evaluate_ioq_rules;
 use crate::{
@@ -341,7 +341,7 @@ fn run_pipeline(
                 Vec::new()
             };
             if run_iac && matches!(lang_name, "yaml" | "json" | "hcl") {
-                for wf in maple_vm::evaluate_declarative_world(lang_name, src) {
+                for wf in maple_posture::evaluate_declarative_world(lang_name, src) {
                     if let Some(meta) = all_iac_rules().iter().find(|r| r.id == wf.rule_id) {
                         let (line, _) = byte_to_line_col(&line_offsets, wf.span.0);
                         iac_findings.push(IacFinding {
@@ -366,13 +366,13 @@ fn run_pipeline(
             };
             if run_sast
                 && lang_name == "sql"
-                && let Some(vf) = maple_vm::analyze_raw_sql_payload(src)
+                && let Some(vf) = maple_dataflow::analyze_raw_sql_payload(src)
             {
                 let (line, _) = byte_to_line_col(&line_offsets, vf.span.0);
                 static_findings.push(IacFinding {
                     rule_id: "maple/sqli",
                     cwe: "CWE-89",
-                    severity: maple_verify::Severity::Critical,
+                    severity: maple_posture::Severity::Critical,
                     message: vf.message,
                     resource_kind: "sql".to_string(),
                     resource_name: String::new(),
@@ -383,13 +383,13 @@ fn run_pipeline(
             }
             if run_sast
                 && lang_name == "html"
-                && let Some(vf) = maple_vm::analyze_raw_html_payload(src)
+                && let Some(vf) = maple_dataflow::analyze_raw_html_payload(src)
             {
                 let (line, _) = byte_to_line_col(&line_offsets, vf.span.0);
                 static_findings.push(IacFinding {
                     rule_id: "maple/xss",
                     cwe: "CWE-79",
-                    severity: maple_verify::Severity::High,
+                    severity: maple_posture::Severity::High,
                     message: vf.message,
                     resource_kind: "html".to_string(),
                     resource_name: String::new(),

@@ -2,7 +2,7 @@
 //! character-transducer abstract interpretation, and PHP `filter_var` charset narrowing.
 
 use maple_abi::{ALL_INJECTION_HAZ, BIT_HTTP_PARAM, HAZ_LDAPI, MapleCharSet128 as Cs};
-use maple_lower::charset::unescape_literal_bytes;
+use maple_dataflow::charset::unescape_literal_bytes;
 
 use crate::ir::{AllocKind, Callee, MirType, Operand, Place};
 use crate::state::val::ChannelKind;

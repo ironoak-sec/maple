@@ -13,11 +13,11 @@
 use maple_abi::{
     ALL_INJECTION_HAZ, BIT_HTTP_PARAM, HAZ_HEADER, HAZ_REDIRECT, HAZ_XSS, TS_COOKIE_NO_SECURE,
 };
-use maple_lower::charset::{
+use maple_dataflow::charset::{
     charset_for_php_filter_var, hazards_cleared_by_charset, lookup_stdlib_encoder,
 };
+use maple_dataflow::oracle::SinkGrammar;
 use maple_lower::{boundary, catalog};
-use maple_vm::oracle::SinkGrammar;
 
 use crate::ir::{AllocKind, Callee, MirFn, MirModule, MirType, Operand, Place};
 use crate::state::val::ChannelKind;

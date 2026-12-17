@@ -1,0 +1,12 @@
+[package]
+name = "maple-posture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Primitive 4 (Posture): declarative IaC world-state VM, imperative+declarative property graph, and polyglot static analyzers"
+
+[dependencies]
+ironoak.workspace = true
+ironoak-hir.workspace = true
+maple-abi.workspace = true
