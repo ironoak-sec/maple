@@ -1,10 +1,11 @@
 //! Primitive 1 Grammar & Boundary Oracles invoked by the Proof Kernel.
 //!
 //! Operates strictly on concrete strings `(s_benign, s_attack)` produced by
-//! actual HIR replay inside [`crate::kernel`].
+//! actual HIR replay inside [`crate::kernel`]. ZERO API or keyword lists:
+//! sub-language validity and AST breakout are decided purely by Ironoak's
+//! assembly parsers, algebraic path canonicalization, and RFC 3986 parsing.
 
 use ironoak::{Language, Limits, Parser};
-use maple_core::axioms;
 use maple_core::{OracleProof, ViolationKind};
 
 /// Counts named AST nodes and collects their kinds using Ironoak's pure-assembly parser.
@@ -27,36 +28,48 @@ fn parse_ast_signature(lang: Language<'static>, text: &str) -> Option<(usize, Ve
     Some((total, kinds))
 }
 
-/// Returns true iff `text` looks like a concrete SQL statement (grammar-inferred, zero framework names!).
+/// Returns true iff `text` parses cleanly as a non-trivial SQL statement under Ironoak's SQL grammar.
 pub(crate) fn is_concrete_sql_statement(text: &str) -> bool {
-    let t = text.trim_start();
-    let first_word = t
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    if !axioms::is_iso_sql_leading_keyword(&first_word) {
+    let t = text.trim();
+    if t.len() < 8 || !t.contains(' ') {
         return false;
     }
-    let mut parser =
-        Parser::with_limits(Language::sql(), Limits::for_source_len(text.len().max(64)));
-    let Ok(tree) = parser.parse(text) else {
+    let mut parser = Parser::with_limits(Language::sql(), Limits::for_source_len(t.len().max(64)));
+    let Ok(tree) = parser.parse(t) else {
         return false;
     };
-    !tree.root().has_error()
+    if tree.root().has_error() {
+        return false;
+    }
+    // Require at least 4 named AST nodes so trivial single-token fragments do not match.
+    let mut named = 0usize;
+    let mut stack = vec![tree.root()];
+    while let Some(n) = stack.pop() {
+        if n.is_named() {
+            named += 1;
+            if named >= 4 {
+                return true;
+            }
+        }
+        for c in n.children() {
+            stack.push(c);
+        }
+    }
+    false
 }
 
-/// Returns true iff `text` contains at least one concrete HTML element tag under Ironoak's HTML parser.
+/// Returns true iff `text` parses as HTML markup containing at least one non-trivial element tag.
 pub(crate) fn contains_concrete_html_markup(text: &str) -> bool {
     if !text.contains('<') || !text.contains('>') {
         return false;
     }
-    let Some((_, kinds)) = parse_ast_signature(Language::html(), text) else {
+    let Some((b_count, _)) = parse_ast_signature(Language::html(), "plain") else {
         return false;
     };
-    kinds
-        .iter()
-        .any(|k| axioms::is_ironoak_html_element_kind(k))
+    let Some((t_count, _)) = parse_ast_signature(Language::html(), text) else {
+        return false;
+    };
+    t_count > b_count + 1
 }
 
 /// Verifies a differential P1 pair `(s_benign, s_attack)` against the formal sub-language oracle.
@@ -224,7 +237,6 @@ fn verify_origin_mutation(
     s_benign: &str,
     s_attack: &str,
 ) -> Option<OracleProof> {
-    // Only consider relative paths (starting with `/`) or valid URLs as redirect targets.
     let bt = s_benign.trim();
     if !bt.starts_with('/') && rfc3986_origin(bt).is_none() {
         return None;

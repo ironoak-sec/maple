@@ -239,16 +239,12 @@ pub struct ProofObject {
     /// Enclosing top-level function or method name (empty for top-level script `top_stmts`).
     pub fn_name: String,
     pub class_name: Option<String>,
-    /// Optional nested local function name defined inside `fn_name` (e.g. decorated nested handler).
+    /// Optional nested local function name defined inside `fn_name`.
     pub local_fn: Option<String>,
     /// Concrete entry argument bindings `(param_name, value)` (benign run for P1; primary run for P2/P3).
     pub inputs: Vec<(String, ConcreteVal)>,
     /// Second concrete entry argument bindings (`x_attack`) for P1 differential proofs.
     pub attack_inputs: Option<Vec<(String, ConcreteVal)>>,
-    /// Concrete value returned by mid-body external boundary reads (I/O, env, superglobals, external getters) on the primary/benign run.
-    pub boundary_val: Option<ConcreteVal>,
-    /// Concrete value returned by mid-body external boundary reads on the P1 differential attack run.
-    pub attack_boundary_val: Option<ConcreteVal>,
     /// Optional 0-based allocator call index injected as `NULL` for P2 failure-injection proofs.
     pub fail_alloc_at: Option<usize>,
     /// Concrete C preprocessor branch selections `(block_id, arm_id)`.

@@ -1,16 +1,18 @@
 //! Lean-Style Concrete HIR Proof Kernel (`Hard Gate 1`).
 //!
 //! Independently replays a [`ProofObject`] directly on the real program HIR in
-//! [`CodeGraph`] using ONLY language, ISO/POSIX/W3C stdlib, and sub-language
-//! grammar axioms. Contains **zero** third-party framework names.
+//! [`CodeGraph`] using ONLY core language semantics, ISO C `malloc`/`free`/`exit`,
+//! and Ironoak's sub-language grammar oracles.
+//!
+//! Contains **zero** third-party framework names and **zero** stdlib shims.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use ironoak_hir::{
     AssignOp, BinOp, HirArg, HirExpr, HirFn, HirLiteral, HirStmt, HirTarget, HirTemplatePart,
     UnaryOp, classify_type, parse_c_fixed_array_len,
 };
-use maple_core::axioms::{self, LangLitToken, StdContainerMethod, StdStrMethod};
+use maple_core::axioms::{self, LangLitToken};
 use maple_core::{
     ConcreteVal, LangSpec, OracleMint, OracleProof, PathStep, Primitive, ProofObject,
     VerifiedWitness, ViolationKind, WitnessInput,
@@ -27,34 +29,22 @@ const MAX_EXPR_DEPTH: usize = 96;
 /// Concrete runtime value inside the Proof Kernel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum KVal {
-    /// Concrete signed 32-bit C integer (tracks exact overflow under `LangSpec`).
     SignedI32(i32),
-    /// Concrete arbitrary-precision or 64-bit integer.
     Int(i128),
     Bool(bool),
     Str(String),
     Null,
-    /// Pointer to a concrete [`HeapBlock`] inside `KernelVm::heap`.
     Ptr(usize),
-    /// Address of a mutable variable cell inside `KernelVm::cells` (models C `&var`!).
+    /// Address of a mutable variable cell inside `KernelVm::cells` (models C `&var`).
     StackAddr(usize),
-    /// Sequence/list with concrete elements (enforces `LangSpec::allows_negative_indexing`).
     List(Vec<KVal>),
-    /// Concrete key-value map (`HashMap`, `dict`, JS object, PHP associative array).
     Map(HashMap<String, KVal>),
-    /// Mutable string buffer (`StringBuilder`, `StringBuffer`, `StringIO`).
-    StrBuf(String),
-    /// Concrete class/struct instance with class name and mutable fields.
     Obj {
         class_name: String,
         fields: HashMap<String, KVal>,
     },
-    /// External structured input object (e.g. HTTP request / parsed JSON / superglobal)
-    /// whose field/index/accessor reads concretely yield `inner`.
     Record(Box<KVal>),
-    /// Uninitialized C primitive stack scalar (`int x;`).
     Uninit,
-    /// Unmodeled external value — NEVER guessed past (`if Unknown` halts & rejects proof!).
     Unknown,
 }
 
@@ -89,7 +79,6 @@ impl KVal {
             Self::Int(i) => Some(*i != 0),
             Self::SignedI32(i) => Some(*i != 0),
             Self::Str(s) => Some(!s.is_empty()),
-            Self::StrBuf(s) => Some(!s.is_empty()),
             Self::Null => Some(false),
             Self::Ptr(_) | Self::StackAddr(_) | Self::Obj { .. } => Some(true),
             Self::List(v) => Some(!v.is_empty()),
@@ -101,7 +90,7 @@ impl KVal {
 
     fn as_str(&self) -> Option<&str> {
         match self {
-            Self::Str(s) | Self::StrBuf(s) => Some(s.as_str()),
+            Self::Str(s) => Some(s.as_str()),
             Self::Record(inner) => inner.as_str(),
             _ => None,
         }
@@ -118,7 +107,6 @@ enum HeapState {
 struct HeapBlock {
     capacity: usize,
     state: HeapState,
-    content: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -144,7 +132,7 @@ enum Control {
     Break,
     Continue,
     Return(KVal),
-    Throw(String),
+    Throw,
     Exited,
     Fault(ConcreteFault),
     Halted,
@@ -160,7 +148,6 @@ struct AssignCtx<'a> {
     depth: usize,
 }
 
-/// Variable environment mapping lexical identifier -> mutable cell index in `KernelVm::cells`.
 type Env = HashMap<String, usize>;
 
 struct KernelVm<'a> {
@@ -168,7 +155,6 @@ struct KernelVm<'a> {
     spec: LangSpec,
     fail_alloc_at: Option<usize>,
     alloc_count: usize,
-    boundary_val: Option<KVal>,
     pp_committed: HashMap<u32, u32>,
     heap: Vec<HeapBlock>,
     cells: Vec<KVal>,
@@ -176,27 +162,19 @@ struct KernelVm<'a> {
     expr_depth: usize,
     trace: Vec<PathStep>,
     p1_obs: Vec<P1Observation>,
-    imported_externals: HashMap<usize, HashSet<String>>,
 }
 
 impl<'a> KernelVm<'a> {
-    fn new(
-        graph: &'a CodeGraph,
-        spec: LangSpec,
-        proof: &ProofObject,
-        boundary_cv: Option<&ConcreteVal>,
-    ) -> Self {
+    fn new(graph: &'a CodeGraph, spec: LangSpec, proof: &ProofObject) -> Self {
         let mut pp_committed = HashMap::new();
         for &(bid, arm) in &proof.pp_env {
             pp_committed.insert(bid, arm);
         }
-        let boundary_val = boundary_cv.map(|cv| KVal::from_concrete(cv, spec.has_manual_memory));
         Self {
             graph,
             spec,
             fail_alloc_at: proof.fail_alloc_at,
             alloc_count: 0,
-            boundary_val,
             pp_committed,
             heap: Vec::new(),
             cells: Vec::new(),
@@ -204,7 +182,6 @@ impl<'a> KernelVm<'a> {
             expr_depth: 0,
             trace: Vec::new(),
             p1_obs: Vec::new(),
-            imported_externals: HashMap::new(),
         }
     }
 
@@ -234,37 +211,13 @@ impl<'a> KernelVm<'a> {
         env.get(name).and_then(|&cid| self.cells.get(cid))
     }
 
-    fn alloc_block(&mut self, capacity: usize, content: Option<String>) -> usize {
+    fn alloc_block(&mut self, capacity: usize) -> usize {
         let id = self.heap.len();
         self.heap.push(HeapBlock {
             capacity,
             state: HeapState::Alive,
-            content,
         });
         id
-    }
-
-    fn is_imported_external(&mut self, file_id: usize, name: &str) -> bool {
-        let set = self.imported_externals.entry(file_id).or_insert_with(|| {
-            let mut s = HashSet::new();
-            if let Some(gf) = self.graph.files.get(file_id) {
-                for imp in &gf.hir.imports {
-                    // Only `from <mod> import <sym>` binds an external object symbol (e.g. `request`);
-                    // bare `import <mod>` imports a module namespace, not an input value.
-                    for (orig, alias) in &imp.names {
-                        if orig == &imp.module {
-                            continue;
-                        }
-                        let bound = alias.as_deref().unwrap_or(orig.as_str());
-                        if !bound.is_empty() && self.graph.workspace.definitions(bound).is_empty() {
-                            s.insert(bound.to_string());
-                        }
-                    }
-                }
-            }
-            s
-        });
-        set.contains(name)
     }
 
     fn run_entry(
@@ -293,21 +246,16 @@ impl<'a> KernelVm<'a> {
         });
 
         let mut env = Env::new();
-
-        // Bind file-level constants (`HirFile.consts`) concretely.
         let consts: Vec<(String, HirLiteral)> = gf.hir.consts.clone();
         for (cname, lit) in consts {
-            let v = eval_literal(&lit);
-            self.bind(&mut env, cname, v);
+            self.bind(&mut env, cname, eval_literal(&lit));
         }
 
-        // Bind `this` / `self` / `$this` to a concrete `KVal::Obj` populated with class field initializers.
         if let Some(cls_name) = class_name {
             let obj = self.instantiate_class(file_id, cls_name, 0);
             let self_cid = self.alloc_cell(obj);
             env.insert("this".to_string(), self_cid);
             env.insert("self".to_string(), self_cid);
-            env.insert("$this".to_string(), self_cid);
         }
 
         if let Some(f) = hir_fn {
@@ -319,8 +267,7 @@ impl<'a> KernelVm<'a> {
                 if let Some((_, cv)) = inputs.iter().find(|(n, _)| n == &p.name) {
                     let is_i32 = self.spec.has_manual_memory
                         && classify_type(lang, p.ty.as_deref().unwrap_or("")).is_signed_int32();
-                    let kv = KVal::from_concrete(cv, is_i32);
-                    self.bind(&mut env, p.name.clone(), kv);
+                    self.bind(&mut env, p.name.clone(), KVal::from_concrete(cv, is_i32));
                 } else {
                     self.bind(&mut env, p.name.clone(), KVal::Unknown);
                 }
@@ -411,12 +358,7 @@ impl<'a> KernelVm<'a> {
                 if self.spec.has_manual_memory {
                     let line_txt = self.graph.files[file_id].line_text(line).to_string();
                     if let Some(cap) = parse_c_fixed_array_len(&line_txt, var) {
-                        let init_str = init.as_ref().and_then(|e| {
-                            self.eval_expr(file_id, e, line, env, depth)
-                                .ok()
-                                .and_then(|v| v.as_str().map(ToOwned::to_owned))
-                        });
-                        let bid = self.alloc_block(cap, init_str);
+                        let bid = self.alloc_block(cap);
                         self.bind(env, var.clone(), KVal::Ptr(bid));
                         return Control::Next;
                     }
@@ -488,14 +430,7 @@ impl<'a> KernelVm<'a> {
             }
             HirStmt::Break { .. } => Control::Break,
             HirStmt::Continue { .. } => Control::Continue,
-            HirStmt::Throw { value, .. } => {
-                let msg = value
-                    .as_ref()
-                    .and_then(|e| self.eval_expr(file_id, e, line, env, depth).ok())
-                    .and_then(|v| v.as_str().map(ToOwned::to_owned))
-                    .unwrap_or_else(|| "Exception".to_string());
-                Control::Throw(msg)
-            }
+            HirStmt::Throw { .. } => Control::Throw,
             HirStmt::If {
                 cond,
                 then_body,
@@ -520,35 +455,17 @@ impl<'a> KernelVm<'a> {
                     if matches!(sv, KVal::Unknown) {
                         return Control::Halted;
                     }
-                    let mut matched_idx = None;
-                    for (idx, arm) in arms.iter().enumerate() {
+                    for arm in arms {
                         for pat in &arm.patterns {
                             if let Ok(pv) = self.eval_expr(file_id, pat, line, env, depth)
                                 && vals_equal(&pv, &sv)
                             {
-                                matched_idx = Some(idx);
-                                break;
+                                return match self.exec_stmts(file_id, &arm.body, env, depth) {
+                                    Control::Break => Control::Next,
+                                    other => other,
+                                };
                             }
                         }
-                        if matched_idx.is_some() {
-                            break;
-                        }
-                    }
-                    if let Some(start) = matched_idx {
-                        for arm in &arms[start..] {
-                            match self.exec_stmts(file_id, &arm.body, env, depth) {
-                                Control::Break => return Control::Next,
-                                Control::Next => {
-                                    // C/Java/JS fallthrough only if arm body had no break;
-                                    // stop immediately for single-arm match expressions if non-empty.
-                                    if !arm.body.is_empty() {
-                                        break;
-                                    }
-                                }
-                                other => return other,
-                            }
-                        }
-                        return Control::Next;
                     }
                     match self.exec_stmts(file_id, default, env, depth) {
                         Control::Break => Control::Next,
@@ -630,12 +547,8 @@ impl<'a> KernelVm<'a> {
             } => {
                 let mut res = self.exec_stmts(file_id, body, env, depth);
                 match &res {
-                    Control::Throw(exc) => {
-                        if let Some(handler) = catches.iter().find(|c| {
-                            c.ty.as_deref().is_none_or(|t| {
-                                t.is_empty() || t.contains(exc.as_str()) || t.contains("Exception")
-                            })
-                        }) {
+                    Control::Throw => {
+                        if let Some(handler) = catches.first() {
                             res = self.exec_stmts(file_id, &handler.body, env, depth);
                         }
                     }
@@ -643,10 +556,7 @@ impl<'a> KernelVm<'a> {
                         if f.kind == ViolationKind::DivisionByZero
                             && !self.spec.has_manual_memory =>
                     {
-                        if let Some(handler) = catches
-                            .iter()
-                            .find(|c| c.ty.as_deref().is_none_or(axioms::is_div_zero_exception))
-                        {
+                        if let Some(handler) = catches.first() {
                             res = self.exec_stmts(file_id, &handler.body, env, depth);
                         }
                     }
@@ -684,8 +594,6 @@ impl<'a> KernelVm<'a> {
                     .unwrap_or("")
                     .trim_start();
                 if self.spec.has_manual_memory && span_txt.starts_with('*') {
-                    // C pointer dereference write `*p = val`:
-                    // If `p` holds a `StackAddr(cid)`, concretely mutate the pointed-to cell!
                     if let Some(KVal::StackAddr(target_cid)) = self.read_var(env, var).cloned() {
                         if let Some(cell) = self.cells.get_mut(target_cid) {
                             *cell = rhs;
@@ -716,38 +624,8 @@ impl<'a> KernelVm<'a> {
                 }
             }
             HirTarget::Field { base, field } => {
-                let lang = self.graph.files[file_id].language;
-                // W3C DOM spec: `.innerHTML` / `.outerHTML` HTML injection sink!
-                if axioms::is_w3c_dom_html_prop(field)
-                    && let Some(s) = rhs.as_str()
-                {
-                    self.p1_obs.push(P1Observation {
-                        file: self.graph.files[file_id].path.clone(),
-                        line,
-                        kind: ViolationKind::CrossSiteScripting,
-                        value: s.to_string(),
-                    });
-                    return Control::Next;
-                }
-                // W3C HTML spec: `window.location = url` / `location.href = url` redirect sink (JS/TS only)!
-                let base_ident = match base.as_ref() {
-                    HirExpr::Ident { name, .. } => Some(name.as_str()),
-                    _ => None,
-                };
-                if axioms::is_w3c_redirect_target(lang, base_ident, field)
-                    && let Some(s) = rhs.as_str()
-                {
-                    self.p1_obs.push(P1Observation {
-                        file: self.graph.files[file_id].path.clone(),
-                        line,
-                        kind: ViolationKind::OpenRedirect,
-                        value: s.to_string(),
-                    });
-                    return Control::Next;
-                }
-                // Mutate concrete `KVal::Obj` / `KVal::Map` field in-place on its cell!
-                if let Some(bname) = base_ident
-                    && let Some(&cid) = env.get(bname)
+                if let HirExpr::Ident { name, .. } = base.as_ref()
+                    && let Some(&cid) = env.get(name)
                     && let Some(cell) = self.cells.get_mut(cid)
                 {
                     match cell {
@@ -762,7 +640,6 @@ impl<'a> KernelVm<'a> {
                         _ => {}
                     }
                 }
-                // C `p->field = val`
                 if self.spec.has_manual_memory
                     && let Some(ptr_var) = deref_ident(base)
                 {
@@ -775,7 +652,6 @@ impl<'a> KernelVm<'a> {
                     Ok(v) => v,
                     Err(ctrl) => return ctrl,
                 };
-                // RFC 9110 Section 10.2.2: Setting HTTP `Location` header is a standard redirect sink!
                 if idx_val
                     .as_str()
                     .is_some_and(axioms::is_rfc9110_location_header)
@@ -789,7 +665,6 @@ impl<'a> KernelVm<'a> {
                     });
                     return Control::Next;
                 }
-                // Concrete `Map[k] = v` and `List[i] = v` in-place mutation!
                 if let HirExpr::Ident { name, .. } = base.as_ref()
                     && let Some(&cid) = env.get(name)
                 {
@@ -848,13 +723,6 @@ impl<'a> KernelVm<'a> {
                         LangLitToken::Bool(b) => KVal::Bool(b),
                     });
                 }
-                let lang = self.graph.files[file_id].language;
-                if matches!(lang, "php" | "php_only")
-                    && axioms::is_php_superglobal(name)
-                    && let Some(bv) = &self.boundary_val
-                {
-                    return Ok(KVal::Record(Box::new(bv.clone())));
-                }
                 match self.read_var(env, name).cloned() {
                     Some(KVal::Uninit) => Err(Control::Fault(ConcreteFault {
                         file: self.graph.files[file_id].path.clone(),
@@ -866,14 +734,7 @@ impl<'a> KernelVm<'a> {
                         eval_detail: format!("uninit({name}) -> read({name})@L{line}"),
                     })),
                     Some(v) => Ok(v),
-                    None => {
-                        if let Some(bv) = self.boundary_val.clone()
-                            && self.is_imported_external(file_id, name)
-                        {
-                            return Ok(KVal::Record(Box::new(bv)));
-                        }
-                        Ok(KVal::Unknown)
-                    }
+                    None => Ok(KVal::Unknown),
                 }
             }
             HirExpr::AddressOf { expr: inner, .. } => {
@@ -924,22 +785,6 @@ impl<'a> KernelVm<'a> {
                     KVal::Record(inner) => KVal::Record(inner),
                     KVal::Obj { fields, .. } => fields.get(field).cloned().unwrap_or(KVal::Unknown),
                     KVal::Map(m) => m.get(field).cloned().unwrap_or(KVal::Unknown),
-                    KVal::List(v)
-                        if matches!(
-                            axioms::classify_std_container_method(field),
-                            Some(StdContainerMethod::Length)
-                        ) =>
-                    {
-                        KVal::Int(v.len() as i128)
-                    }
-                    KVal::Str(s)
-                        if matches!(
-                            axioms::classify_std_container_method(field),
-                            Some(StdContainerMethod::Length)
-                        ) =>
-                    {
-                        KVal::Int(s.len() as i128)
-                    }
                     _ => KVal::Unknown,
                 })
             }
@@ -972,23 +817,6 @@ impl<'a> KernelVm<'a> {
                             KVal::Unknown
                         }
                     }
-                    KVal::Str(s) => {
-                        if let Some(i) = idx_val.as_int() {
-                            let chars: Vec<char> = s.chars().collect();
-                            let len = chars.len() as i128;
-                            let resolved = if i < 0 && self.spec.allows_negative_indexing {
-                                len + i
-                            } else {
-                                i
-                            };
-                            chars
-                                .get(resolved as usize)
-                                .map(|ch| KVal::Str(ch.to_string()))
-                                .unwrap_or(KVal::Unknown)
-                        } else {
-                            KVal::Unknown
-                        }
-                    }
                     _ => KVal::Unknown,
                 })
             }
@@ -1011,19 +839,6 @@ impl<'a> KernelVm<'a> {
                     }
                 }
                 Ok(KVal::Map(map))
-            }
-            HirExpr::Call {
-                callee,
-                args,
-                is_new,
-                ..
-            } => {
-                if *is_new {
-                    let ty = callee_qual(callee);
-                    self.eval_new(file_id, &ty, args, line, env, depth)
-                } else {
-                    self.eval_call(file_id, callee, args, line, env, depth)
-                }
             }
             HirExpr::Template { parts, .. } => {
                 let mut out = String::new();
@@ -1135,85 +950,23 @@ impl<'a> KernelVm<'a> {
                 }
                 Ok(v)
             }
+            HirExpr::Call {
+                callee,
+                args,
+                is_new,
+                ..
+            } => {
+                if *is_new {
+                    let leaf = callee_leaf(callee);
+                    if self.graph.resolve_class(file_id, leaf).is_some() {
+                        return Ok(self.instantiate_class(file_id, leaf, depth));
+                    }
+                    return Ok(KVal::Unknown);
+                }
+                self.eval_call(file_id, callee, args, line, env, depth)
+            }
             _ => Ok(KVal::Unknown),
         }
-    }
-
-    fn eval_new(
-        &mut self,
-        file_id: usize,
-        ty: &str,
-        args: &[HirArg],
-        line: u32,
-        env: &mut Env,
-        depth: usize,
-    ) -> Result<KVal, Control> {
-        let leaf = ty
-            .split('<')
-            .next()
-            .unwrap_or(ty)
-            .rsplit(['.', ':', '\\'])
-            .next()
-            .unwrap_or(ty)
-            .trim();
-        let mut arg_vals = Vec::with_capacity(args.len());
-        for a in args {
-            arg_vals.push(self.eval_expr(file_id, &a.value, line, env, depth)?);
-        }
-        if axioms::is_stdlib_map_ctor(leaf) {
-            return Ok(KVal::Map(HashMap::new()));
-        }
-        if axioms::is_stdlib_list_ctor(leaf) {
-            return Ok(KVal::List(Vec::new()));
-        }
-        if axioms::is_stdlib_strbuf_ctor(leaf) {
-            let init = arg_vals
-                .first()
-                .and_then(KVal::as_str)
-                .unwrap_or("")
-                .to_string();
-            return Ok(KVal::StrBuf(init));
-        }
-        let lang = self.graph.files[file_id].language;
-        let file_path = self.graph.files[file_id].path.clone();
-        if axioms::is_stdlib_file_fn(lang, leaf, ty, false) {
-            let path_str = match (
-                arg_vals.first().and_then(KVal::as_str),
-                arg_vals.get(1).and_then(KVal::as_str),
-            ) {
-                (Some(a), Some(b)) => Some(format!("{a}/{b}")),
-                (Some(a), None) => Some(a.to_string()),
-                _ => None,
-            };
-            if let Some(s) = path_str {
-                self.p1_obs.push(P1Observation {
-                    file: file_path,
-                    line,
-                    kind: ViolationKind::PathTraversal,
-                    value: s.clone(),
-                });
-                return Ok(KVal::Str(s));
-            }
-            return Ok(KVal::Unknown);
-        }
-        if axioms::is_stdlib_shell_call(lang, leaf, ty) {
-            let cmd = flatten_cmd_args(&arg_vals);
-            if let Some(s) = cmd {
-                self.p1_obs.push(P1Observation {
-                    file: file_path,
-                    line,
-                    kind: ViolationKind::CommandInjection,
-                    value: s,
-                });
-            }
-            return Ok(KVal::Unknown);
-        }
-        // Repo-defined class instantiation (`new Helper(...)`)!
-        if self.graph.resolve_class(file_id, leaf).is_some() {
-            let obj = self.instantiate_class(file_id, leaf, depth);
-            return Ok(obj);
-        }
-        Ok(KVal::Unknown)
     }
 
     fn eval_binary_vals(
@@ -1285,16 +1038,6 @@ impl<'a> KernelVm<'a> {
                 Ok(KVal::Unknown)
             }
             BinOp::Div | BinOp::Mod => {
-                if op == BinOp::Div
-                    && let (KVal::Str(a), KVal::Str(b)) = (&lv, &rv)
-                {
-                    return Ok(KVal::Str(format!("{a}/{b}")));
-                }
-                if op == BinOp::Mod
-                    && let KVal::Str(fmt) = &lv
-                {
-                    return Ok(KVal::Str(format_percent_concrete(fmt, &rv)));
-                }
                 if let (Some(a), Some(b)) = (lv.as_int(), rv.as_int()) {
                     if b == 0 {
                         if self.spec.has_div_by_zero_trap {
@@ -1354,16 +1097,6 @@ impl<'a> KernelVm<'a> {
                     };
                     return Ok(KVal::Bool(ans));
                 }
-                if let (Some(a), Some(b)) = (lv.as_str(), rv.as_str()) {
-                    let ans = match op {
-                        BinOp::Lt => a < b,
-                        BinOp::Le => a <= b,
-                        BinOp::Gt => a > b,
-                        BinOp::Ge => a >= b,
-                        _ => false,
-                    };
-                    return Ok(KVal::Bool(ans));
-                }
                 Ok(KVal::Unknown)
             }
             _ => Ok(KVal::Unknown),
@@ -1380,11 +1113,8 @@ impl<'a> KernelVm<'a> {
         depth: usize,
     ) -> Result<KVal, Control> {
         let leaf = callee_leaf(callee);
-        let qual = callee_qual(callee);
         let is_method = matches!(callee, HirExpr::Field { .. });
-        let lang = self.graph.files[file_id].language;
 
-        // Evaluate receiver (capturing receiver's cell ID if it's a local variable, for in-place mutation!).
         let recv_cell_id = if let HirExpr::Field { base, .. } = callee
             && let HirExpr::Ident { name, .. } = base.as_ref()
         {
@@ -1402,12 +1132,12 @@ impl<'a> KernelVm<'a> {
             arg_vals.push(self.eval_expr(file_id, &a.value, line, env, depth)?);
         }
 
-        // 0. ISO C / POSIX `noreturn` (`exit`, `abort`, `_exit`) — stops path cleanly!
-        if self.spec.has_manual_memory && axioms::is_c_noreturn(leaf) {
+        // 0. ISO C `exit` (irreducible noreturn)
+        if self.spec.has_manual_memory && axioms::is_c_exit(leaf) {
             return Err(Control::Exited);
         }
 
-        // 1a. REAL REPO FUNCTION CALL (same-file or unambiguous cross-file HIR replay!)
+        // 1a. REAL REPO FUNCTION CALL (same-file or unambiguous cross-file HIR replay)
         if depth < MAX_CALL_DEPTH
             && let HirExpr::Ident { name, .. } = callee
             && let Some((callee_fid, callee_fn)) = self.graph.resolve_fn(file_id, name)
@@ -1430,7 +1160,7 @@ impl<'a> KernelVm<'a> {
             };
         }
 
-        // 1b. REAL REPO METHOD CALL (same-class, `this.m(...)`, `obj.m(...)`, or unambiguous cross-file!)
+        // 1b. REAL REPO METHOD CALL (same-class, `this.m(...)`, `obj.m(...)`, or cross-file)
         if depth < MAX_CALL_DEPTH && is_method {
             let class_hint = match &recv_val {
                 KVal::Obj { class_name, .. } => Some(class_name.as_str()),
@@ -1445,7 +1175,6 @@ impl<'a> KernelVm<'a> {
                 if let Some(rcid) = recv_cell_id {
                     sub_env.insert("this".to_string(), rcid);
                     sub_env.insert("self".to_string(), rcid);
-                    sub_env.insert("$this".to_string(), rcid);
                 } else {
                     let obj = match &recv_val {
                         KVal::Obj { .. } => recv_val.clone(),
@@ -1454,7 +1183,6 @@ impl<'a> KernelVm<'a> {
                     let rcid = self.alloc_cell(obj);
                     sub_env.insert("this".to_string(), rcid);
                     sub_env.insert("self".to_string(), rcid);
-                    sub_env.insert("$this".to_string(), rcid);
                 }
                 let mut arg_iter = arg_vals.iter();
                 for p in &params {
@@ -1478,320 +1206,23 @@ impl<'a> KernelVm<'a> {
             }
         }
 
-        // 2. CONCRETE CONTAINER & STRING BUFFER METHODS (`Map`, `List`, `StringBuilder`)
-        if let Some(cm) = axioms::classify_std_container_method(leaf) {
-            if let Some(rcid) = recv_cell_id {
-                match (cm, self.cells.get_mut(rcid)) {
-                    (StdContainerMethod::MapPut, Some(KVal::Map(m))) => {
-                        if let (Some(k), Some(v)) =
-                            (arg_vals.first().and_then(KVal::as_str), arg_vals.get(1))
-                        {
-                            m.insert(k.to_string(), v.clone());
-                            return Ok(KVal::Null);
-                        }
-                    }
-                    (StdContainerMethod::MapGet, Some(KVal::Map(m))) => {
-                        if let Some(k) = arg_vals.first().and_then(KVal::as_str) {
-                            return Ok(m.get(k).cloned().unwrap_or(KVal::Null));
-                        }
-                    }
-                    (StdContainerMethod::ListAdd, Some(KVal::List(v))) => {
-                        if let Some(item) = arg_vals.first() {
-                            v.push(item.clone());
-                            return Ok(KVal::Bool(true));
-                        }
-                    }
-                    (
-                        StdContainerMethod::MapGet | StdContainerMethod::ListGet,
-                        Some(KVal::List(v)),
-                    ) => {
-                        if let Some(i) = arg_vals.first().and_then(KVal::as_int)
-                            && let Ok(u) = usize::try_from(i)
-                        {
-                            return Ok(v.get(u).cloned().unwrap_or(KVal::Null));
-                        }
-                    }
-                    (StdContainerMethod::ListRemove, Some(KVal::List(v))) => {
-                        if let Some(i) = arg_vals.first().and_then(KVal::as_int)
-                            && let Ok(u) = usize::try_from(i)
-                            && u < v.len()
-                        {
-                            return Ok(v.remove(u));
-                        }
-                    }
-                    (StdContainerMethod::ListRemove, Some(KVal::Map(m))) => {
-                        if let Some(k) = arg_vals.first().and_then(KVal::as_str) {
-                            return Ok(m.remove(k).unwrap_or(KVal::Null));
-                        }
-                    }
-                    (StdContainerMethod::StrBufAppend, Some(KVal::StrBuf(buf))) => {
-                        if let Some(v) = arg_vals.first() {
-                            if let Some(s) = v.as_str() {
-                                buf.push_str(s);
-                            } else if let Some(i) = v.as_int() {
-                                buf.push_str(&i.to_string());
-                            }
-                            return Ok(KVal::StrBuf(buf.clone()));
-                        }
-                    }
-                    (StdContainerMethod::StrBufAppend, Some(KVal::List(v))) => {
-                        if let Some(item) = arg_vals.first() {
-                            v.push(item.clone());
-                            return Ok(KVal::Null);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if cm == StdContainerMethod::ToStr
-                && let Some(s) = recv_val.as_str()
-            {
-                return Ok(KVal::Str(s.to_string()));
-            }
-            if cm == StdContainerMethod::Length {
-                let target = if is_method {
-                    Some(&recv_val)
-                } else {
-                    arg_vals.first()
-                };
-                match target {
-                    Some(KVal::Str(s)) | Some(KVal::StrBuf(s)) => {
-                        return Ok(KVal::Int(s.len() as i128));
-                    }
-                    Some(KVal::List(v)) => return Ok(KVal::Int(v.len() as i128)),
-                    Some(KVal::Map(m)) => return Ok(KVal::Int(m.len() as i128)),
-                    Some(KVal::Ptr(bid)) => {
-                        if let Some(b) = self.heap.get(*bid)
-                            && let Some(ref c) = b.content
-                        {
-                            return Ok(KVal::Int(c.len() as i128));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // Standard collection/buffer constructor called without `new` (Python/JS `dict()`, `list()`)
-        if !is_method {
-            if axioms::is_stdlib_map_ctor(leaf) {
-                return Ok(KVal::Map(HashMap::new()));
-            }
-            if axioms::is_stdlib_list_ctor(leaf) {
-                return Ok(KVal::List(Vec::new()));
-            }
-            if axioms::is_stdlib_strbuf_ctor(leaf) {
-                let init = arg_vals
-                    .first()
-                    .and_then(KVal::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                return Ok(KVal::StrBuf(init));
-            }
-        }
-
-        // 4. MID-BODY EXTERNAL BOUNDARY I/O READS (ISO/POSIX `getenv`, `fgets`, `scanf`, `read`, `recv`)
-        if axioms::is_stdlib_env_or_stdin_read(leaf, &qual)
-            && let Some(bv) = &self.boundary_val
-        {
-            return Ok(bv.clone());
-        }
+        // 2. ISO C irreducible heap allocator/deallocator (`malloc`, `free`)
         if self.spec.has_manual_memory {
-            if axioms::is_c_io_buf_read(leaf) {
-                if let Some(first_arg) = args.first()
-                    && let Some(ptr_var) = deref_ident(&first_arg.value)
-                {
-                    let c = self.check_ptr_deref(file_id, &ptr_var, line, env);
-                    if !matches!(c, Control::Next) {
-                        return Err(c);
-                    }
-                }
-                if let Some(KVal::Ptr(bid)) = arg_vals.first()
-                    && let Some(bv) = self.boundary_val.clone()
-                    && let Some(s) = bv.as_str()
-                    && let Some(block) = self.heap.get_mut(*bid)
-                {
-                    // `gets(buf)` is unbounded -> concrete overflow if `s.len() >= capacity`!
-                    let max_write = arg_vals
-                        .get(1)
-                        .and_then(KVal::as_int)
-                        .and_then(|n| usize::try_from(n).ok());
-                    if max_write.is_none() && s.len() >= block.capacity {
-                        return Err(Control::Fault(ConcreteFault {
-                            file: self.graph.files[file_id].path.clone(),
-                            line,
-                            kind: ViolationKind::BufferOverflow,
-                            summary: format!(
-                                "Concrete HIR replay unbounded input wrote {} bytes into capacity {}",
-                                s.len() + 1,
-                                block.capacity
-                            ),
-                            eval_detail: format!(
-                                "gets(cap={}, len={})",
-                                block.capacity,
-                                s.len() + 1
-                            ),
-                        }));
-                    }
-                    let written = match max_write {
-                        Some(lim) if lim > 0 => {
-                            if lim > block.capacity {
-                                return Err(Control::Fault(ConcreteFault {
-                                    file: self.graph.files[file_id].path.clone(),
-                                    line,
-                                    kind: ViolationKind::BufferOverflow,
-                                    summary: format!(
-                                        "Concrete HIR replay read limit {lim} exceeds buffer capacity {}",
-                                        block.capacity
-                                    ),
-                                    eval_detail: format!(
-                                        "read_cap(cap={}, lim={lim})",
-                                        block.capacity
-                                    ),
-                                }));
-                            }
-                            s.chars().take(lim.saturating_sub(1)).collect()
-                        }
-                        _ => s.to_string(),
-                    };
-                    block.content = Some(written);
-                    return Ok(KVal::Ptr(*bid));
-                }
-                return Ok(KVal::Unknown);
-            }
-            if axioms::is_posix_fd_read(leaf) {
-                if let Some(KVal::Ptr(bid)) = arg_vals.get(1)
-                    && let Some(block) = self.heap.get_mut(*bid)
-                {
-                    if let Some(n) = arg_vals
-                        .get(2)
-                        .and_then(KVal::as_int)
-                        .and_then(|v| usize::try_from(v).ok())
-                        && n > block.capacity
-                    {
-                        return Err(Control::Fault(ConcreteFault {
-                            file: self.graph.files[file_id].path.clone(),
-                            line,
-                            kind: ViolationKind::BufferOverflow,
-                            summary: format!(
-                                "Concrete HIR replay `{leaf}` requested {n} bytes into capacity {}",
-                                block.capacity
-                            ),
-                            eval_detail: format!("{leaf}(cap={}, n={n})", block.capacity),
-                        }));
-                    }
-                    if let Some(bv) = self.boundary_val.clone()
-                        && let Some(s) = bv.as_str()
-                    {
-                        block.content = Some(s.to_string());
-                        return Ok(KVal::Int(s.len() as i128));
-                    }
-                }
-                return Ok(KVal::Unknown);
-            }
-            if axioms::is_c_scanf(leaf) {
-                if let Some(bv) = self.boundary_val.clone() {
-                    let mut filled = 0i128;
-                    for av in &arg_vals {
-                        match av {
-                            KVal::StackAddr(cid) => {
-                                if let Some(cell) = self.cells.get_mut(*cid) {
-                                    *cell = bv.clone();
-                                    filled += 1;
-                                }
-                            }
-                            KVal::Ptr(bid) => {
-                                if let Some(s) = bv.as_str()
-                                    && let Some(block) = self.heap.get_mut(*bid)
-                                {
-                                    if s.len() >= block.capacity {
-                                        return Err(Control::Fault(ConcreteFault {
-                                            file: self.graph.files[file_id].path.clone(),
-                                            line,
-                                            kind: ViolationKind::BufferOverflow,
-                                            summary: format!(
-                                                "Concrete HIR replay `{leaf}` wrote {} bytes into capacity {}",
-                                                s.len() + 1,
-                                                block.capacity
-                                            ),
-                                            eval_detail: format!(
-                                                "{leaf}(cap={}, len={})",
-                                                block.capacity,
-                                                s.len() + 1
-                                            ),
-                                        }));
-                                    }
-                                    block.content = Some(s.to_string());
-                                    filled += 1;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    return Ok(KVal::Int(filled));
-                }
-                return Ok(KVal::Unknown);
-            }
-
-            // 5. ISO C HEAP & FILE LIFECYCLE (`malloc`, `calloc`, `realloc`, `free`, `fopen`, `fclose`, `memcpy`, `strcpy`, `sprintf`)
-            if axioms::is_c_allocator(leaf) {
+            if axioms::is_c_malloc(leaf) {
                 let idx = self.alloc_count;
                 self.alloc_count += 1;
                 if self.fail_alloc_at == Some(idx) {
                     return Ok(KVal::Null);
                 }
-                let cap = if axioms::is_c_calloc(leaf) {
-                    let a = arg_vals
-                        .first()
-                        .and_then(KVal::as_int)
-                        .and_then(|n| usize::try_from(n).ok())
-                        .unwrap_or(1);
-                    let b = arg_vals
-                        .get(1)
-                        .and_then(KVal::as_int)
-                        .and_then(|n| usize::try_from(n).ok())
-                        .unwrap_or(8);
-                    a.saturating_mul(b)
-                } else if axioms::is_c_realloc(leaf) {
-                    if let Some(KVal::Ptr(old_bid)) = arg_vals.first()
-                        && let Some(old_blk) = self.heap.get_mut(*old_bid)
-                    {
-                        old_blk.state = HeapState::Freed(line);
-                    }
-                    arg_vals
-                        .get(1)
-                        .and_then(KVal::as_int)
-                        .and_then(|n| usize::try_from(n).ok())
-                        .unwrap_or(64)
-                } else {
-                    arg_vals
-                        .first()
-                        .and_then(KVal::as_int)
-                        .and_then(|n| usize::try_from(n).ok())
-                        .unwrap_or(64)
-                };
-                let bid = self.alloc_block(cap, None);
+                let cap = arg_vals
+                    .first()
+                    .and_then(KVal::as_int)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(64);
+                let bid = self.alloc_block(cap);
                 return Ok(KVal::Ptr(bid));
             }
-            if axioms::is_c_file_open(leaf) {
-                // Also record P1 path-traversal if argument is a concrete path!
-                if let Some(s) = arg_vals.first().and_then(KVal::as_str) {
-                    self.p1_obs.push(P1Observation {
-                        file: self.graph.files[file_id].path.clone(),
-                        line,
-                        kind: ViolationKind::PathTraversal,
-                        value: s.to_string(),
-                    });
-                }
-                let idx = self.alloc_count;
-                self.alloc_count += 1;
-                if self.fail_alloc_at == Some(idx) {
-                    return Ok(KVal::Null);
-                }
-                let bid = self.alloc_block(1, None);
-                return Ok(KVal::Ptr(bid));
-            }
-            if axioms::is_c_free(leaf) || axioms::is_c_file_close(leaf) {
+            if axioms::is_c_free(leaf) {
                 if let Some(val) = arg_vals.first() {
                     match val {
                         KVal::Null => return Ok(KVal::Null),
@@ -1803,10 +1234,10 @@ impl<'a> KernelVm<'a> {
                                         line,
                                         kind: ViolationKind::DoubleFree,
                                         summary: format!(
-                                            "Concrete HIR replay double-released block #{bid} (released at L{first_line}, again at L{line})"
+                                            "Concrete HIR replay double-freed block #{bid} (freed at L{first_line}, again at L{line})"
                                         ),
                                         eval_detail: format!(
-                                            "{leaf}(blk#{bid})@L{first_line} -> {leaf}(blk#{bid})@L{line}"
+                                            "free(blk#{bid})@L{first_line} -> free(blk#{bid})@L{line}"
                                         ),
                                     }));
                                 }
@@ -1818,299 +1249,10 @@ impl<'a> KernelVm<'a> {
                 }
                 return Ok(KVal::Null);
             }
-            if axioms::is_c_mem_op(leaf) {
-                if let Some(first_arg) = args.first()
-                    && let Some(ptr_var) = deref_ident(&first_arg.value)
-                {
-                    let c = self.check_ptr_deref(file_id, &ptr_var, line, env);
-                    if !matches!(c, Control::Next) {
-                        return Err(c);
-                    }
-                }
-                if axioms::is_c_strcpy(leaf)
-                    && let Some(KVal::Ptr(bid)) = arg_vals.first()
-                {
-                    let src_str = arg_vals.get(1).and_then(|v| self.resolve_c_str(v));
-                    if let (Some(src), Some(block)) = (src_str, self.heap.get_mut(*bid)) {
-                        if src.len() >= block.capacity {
-                            return Err(Control::Fault(ConcreteFault {
-                                file: self.graph.files[file_id].path.clone(),
-                                line,
-                                kind: ViolationKind::BufferOverflow,
-                                summary: format!(
-                                    "Concrete HIR replay {leaf} wrote {} bytes into capacity {}",
-                                    src.len() + 1,
-                                    block.capacity
-                                ),
-                                eval_detail: format!(
-                                    "{leaf}(cap={}, len={})",
-                                    block.capacity,
-                                    src.len() + 1
-                                ),
-                            }));
-                        }
-                        block.content = Some(src);
-                    }
-                } else if axioms::is_c_bounded_mem_op(leaf)
-                    && let (Some(KVal::Ptr(bid)), Some(n)) = (
-                        arg_vals.first(),
-                        arg_vals
-                            .get(2)
-                            .and_then(KVal::as_int)
-                            .and_then(|v| usize::try_from(v).ok()),
-                    )
-                    && let Some(block) = self.heap.get(*bid)
-                    && n > block.capacity
-                {
-                    return Err(Control::Fault(ConcreteFault {
-                        file: self.graph.files[file_id].path.clone(),
-                        line,
-                        kind: ViolationKind::BufferOverflow,
-                        summary: format!(
-                            "Concrete HIR replay {leaf} wrote {n} bytes into capacity {}",
-                            block.capacity
-                        ),
-                        eval_detail: format!("{leaf}(cap={}, n={n})", block.capacity),
-                    }));
-                } else if axioms::is_c_sprintf(leaf)
-                    && let (Some(KVal::Ptr(bid)), Some(fmt)) =
-                        (arg_vals.first(), arg_vals.get(1).and_then(KVal::as_str))
-                {
-                    let rest = KVal::List(arg_vals.iter().skip(2).cloned().collect());
-                    let rendered = format_percent_concrete(fmt, &rest);
-                    if let Some(block) = self.heap.get_mut(*bid) {
-                        if rendered.len() >= block.capacity {
-                            return Err(Control::Fault(ConcreteFault {
-                                file: self.graph.files[file_id].path.clone(),
-                                line,
-                                kind: ViolationKind::BufferOverflow,
-                                summary: format!(
-                                    "Concrete HIR replay sprintf wrote {} bytes into capacity {}",
-                                    rendered.len() + 1,
-                                    block.capacity
-                                ),
-                                eval_detail: format!(
-                                    "sprintf(cap={}, len={})",
-                                    block.capacity,
-                                    rendered.len() + 1
-                                ),
-                            }));
-                        }
-                        block.content = Some(rendered);
-                    }
-                }
-                return Ok(KVal::Null);
-            }
         }
 
-        // 6. LANGUAGE STDLIB COERCIONS & PURE TRANSFORMS (exact real semantics!)
-        if axioms::is_stdlib_int_parse(leaf) {
-            let Some(v) = arg_vals.first() else {
-                return Ok(KVal::Unknown);
-            };
-            if let Some(i) = v.as_int() {
-                return Ok(KVal::Int(i));
-            }
-            if let Some(s) = self.resolve_c_str(v) {
-                return match s.trim().parse::<i128>() {
-                    Ok(parsed) => Ok(KVal::Int(parsed)),
-                    Err(_) => Err(Control::Throw("ValueError".to_string())),
-                };
-            }
-            return Ok(KVal::Unknown);
-        }
-        if axioms::is_stdlib_str_wrapper(leaf) {
-            return Ok(match arg_vals.first() {
-                Some(v) if v.as_str().is_some() => KVal::Str(v.as_str().unwrap_or("").to_string()),
-                Some(KVal::Int(i)) => KVal::Str(i.to_string()),
-                Some(KVal::SignedI32(i)) => KVal::Str(i.to_string()),
-                Some(KVal::Bool(b)) => KVal::Str(b.to_string()),
-                _ => KVal::Unknown,
-            });
-        }
-        if axioms::is_stdlib_url_decode(leaf, &qual) {
-            return Ok(arg_vals
-                .first()
-                .and_then(KVal::as_str)
-                .map_or(KVal::Unknown, |s| KVal::Str(s.to_string())));
-        }
-        if axioms::is_stdlib_sprintf(leaf, &qual) {
-            return Ok(if let Some(fmt) = arg_vals.first().and_then(KVal::as_str) {
-                let rest = KVal::List(arg_vals.iter().skip(1).cloned().collect());
-                KVal::Str(format_percent_concrete(fmt, &rest))
-            } else {
-                KVal::Unknown
-            });
-        }
-        if axioms::is_ecma_json_parse(&qual) {
-            return Ok(match arg_vals.first().and_then(KVal::as_str) {
-                Some(s) => KVal::Record(Box::new(KVal::Str(s.to_string()))),
-                _ => KVal::Unknown,
-            });
-        }
-        if axioms::is_stdlib_html_escape_ext(leaf, &qual) {
-            let Some(s) = arg_vals.first().and_then(KVal::as_str) else {
-                return Ok(KVal::Unknown);
-            };
-            let escaped = s
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&quot;")
-                .replace('\'', "&#x27;");
-            return Ok(KVal::Str(escaped));
-        }
-        if axioms::is_stdlib_shell_quote(&qual) {
-            let Some(s) = arg_vals.first().and_then(KVal::as_str) else {
-                return Ok(KVal::Unknown);
-            };
-            let quoted = format!("'{}'", s.replace('\'', "'\"'\"'"));
-            return Ok(KVal::Str(quoted));
-        }
-        if axioms::is_stdlib_path_basename(leaf, &qual) {
-            let Some(s) = arg_vals.first().and_then(KVal::as_str) else {
-                return Ok(KVal::Unknown);
-            };
-            let base = s.replace('\\', "/");
-            let last = base.rsplit('/').next().unwrap_or("").to_string();
-            return Ok(KVal::Str(last));
-        }
-        if axioms::is_stdlib_path_join(&qual) {
-            let mut parts = Vec::new();
-            for v in &arg_vals {
-                let Some(s) = v.as_str() else {
-                    return Ok(KVal::Unknown);
-                };
-                parts.push(s);
-            }
-            return Ok(KVal::Str(parts.join("/")));
-        }
-        if let Some(s) = recv_val.as_str()
-            && let Some(m) = axioms::classify_std_str_method(leaf)
-        {
-            match m {
-                StdStrMethod::Trim => return Ok(KVal::Str(s.trim().to_string())),
-                StdStrMethod::Lower => return Ok(KVal::Str(s.to_ascii_lowercase())),
-                StdStrMethod::Upper => return Ok(KVal::Str(s.to_ascii_uppercase())),
-                StdStrMethod::StartsWith => {
-                    if let Some(pref) = arg_vals.first().and_then(KVal::as_str) {
-                        return Ok(KVal::Bool(s.starts_with(pref)));
-                    }
-                }
-                StdStrMethod::EndsWith => {
-                    if let Some(suf) = arg_vals.first().and_then(KVal::as_str) {
-                        return Ok(KVal::Bool(s.ends_with(suf)));
-                    }
-                }
-                StdStrMethod::Contains => {
-                    if let Some(sub) = arg_vals.first().and_then(KVal::as_str) {
-                        return Ok(KVal::Bool(s.contains(sub)));
-                    }
-                }
-                StdStrMethod::Concat => {
-                    if let Some(other) = arg_vals.first().and_then(KVal::as_str) {
-                        return Ok(KVal::Str(format!("{s}{other}")));
-                    }
-                }
-                StdStrMethod::Replace => {
-                    if let (Some(from), Some(to)) = (
-                        arg_vals.first().and_then(KVal::as_str),
-                        arg_vals.get(1).and_then(KVal::as_str),
-                    ) {
-                        return Ok(KVal::Str(s.replace(from, to)));
-                    }
-                }
-                StdStrMethod::Substring => {
-                    let chars: Vec<char> = s.chars().collect();
-                    if let Some(start) = arg_vals
-                        .first()
-                        .and_then(KVal::as_int)
-                        .and_then(|v| usize::try_from(v).ok())
-                    {
-                        let end = arg_vals
-                            .get(1)
-                            .and_then(KVal::as_int)
-                            .and_then(|v| usize::try_from(v).ok())
-                            .unwrap_or(chars.len())
-                            .min(chars.len());
-                        if start <= end {
-                            let sub: String = chars[start..end].iter().collect();
-                            return Ok(KVal::Str(sub));
-                        }
-                    }
-                }
-                StdStrMethod::CharAt => {
-                    if let Some(idx) = arg_vals
-                        .first()
-                        .and_then(KVal::as_int)
-                        .and_then(|v| usize::try_from(v).ok())
-                        && let Some(ch) = s.chars().nth(idx)
-                    {
-                        return Ok(KVal::Str(ch.to_string()));
-                    }
-                }
-                StdStrMethod::Format => {
-                    return Ok(KVal::Str(format_brace_concrete(s, args, &arg_vals)));
-                }
-            }
-        }
-
-        // 7. POSIX / OS / W3C EXECUTION SINKS (recorded as concrete P1 observations!)
+        // 3. RFC 9110 `Location` header setter (2-arg call with literal `"Location"` key)
         let file_path = self.graph.files[file_id].path.clone();
-        if axioms::is_stdlib_code_eval(lang, leaf, is_method)
-            && let Some(s) = positional_kval(args, &arg_vals, 0).and_then(|v| self.resolve_c_str(v))
-        {
-            self.p1_obs.push(P1Observation {
-                file: file_path,
-                line,
-                kind: ViolationKind::CodeInjection,
-                value: s,
-            });
-            return Ok(KVal::Unknown);
-        }
-        let is_shell = axioms::is_stdlib_shell_call(lang, leaf, &qual)
-            && (!qual.contains("subprocess") || has_shell_true_kw(args));
-        if is_shell && let Some(s) = flatten_cmd_args_with_heap(self, &arg_vals) {
-            self.p1_obs.push(P1Observation {
-                file: file_path,
-                line,
-                kind: ViolationKind::CommandInjection,
-                value: s,
-            });
-            return Ok(KVal::Unknown);
-        }
-        let is_file_method = axioms::is_stdlib_file_method(leaf) && is_method;
-        let is_file_fn = axioms::is_stdlib_file_fn(lang, leaf, &qual, is_method);
-        if is_file_method || is_file_fn {
-            let p_str = if is_file_method {
-                recv_val.as_str().map(ToOwned::to_owned)
-            } else {
-                positional_kval(args, &arg_vals, 0).and_then(|v| self.resolve_c_str(v))
-            };
-            if let Some(s) = p_str {
-                self.p1_obs.push(P1Observation {
-                    file: file_path,
-                    line,
-                    kind: ViolationKind::PathTraversal,
-                    value: s,
-                });
-            }
-            return Ok(KVal::Unknown);
-        }
-        if (axioms::is_w3c_document_write(&qual)
-            || axioms::is_stdlib_raw_output_sink(lang, leaf, &qual))
-            && let Some(s) = positional_kval(args, &arg_vals, 0).and_then(|v| self.resolve_c_str(v))
-        {
-            self.p1_obs.push(P1Observation {
-                file: file_path,
-                line,
-                kind: ViolationKind::CrossSiteScripting,
-                value: s,
-            });
-            return Ok(KVal::Unknown);
-        }
-
-        // RFC 9110 header setter with literal `"Location"` header key
         if positional_kval(args, &arg_vals, 0)
             .and_then(KVal::as_str)
             .is_some_and(axioms::is_rfc9110_location_header)
@@ -2125,64 +1267,35 @@ impl<'a> KernelVm<'a> {
             return Ok(KVal::Unknown);
         }
 
-        // 8. GRAMMAR-INFERRED EXTERNAL SINKS (ZERO framework names!)
-        // When ANY external/undefined call receives a concrete SQL or HTML string,
-        // verify it purely via Ironoak's real SQL/HTML parsers!
-        let primary_str = positional_kval(args, &arg_vals, 0)
-            .and_then(|v| self.resolve_c_str(v))
-            .or_else(|| {
-                if positional_kval(args, &arg_vals, 0)
-                    .and_then(KVal::as_int)
-                    .is_some()
-                {
-                    positional_kval(args, &arg_vals, 1).and_then(|v| self.resolve_c_str(v))
-                } else {
-                    None
-                }
-            });
-        if let Some(s) = primary_str {
-            let non_html_ct = is_non_html_content_type(args);
-            if is_concrete_sql_statement(&s) {
+        // 4. GRAMMAR-INFERRED EXTERNAL SINKS (ZERO API NAMES!)
+        // Verified strictly by Ironoak's real SQL & HTML parsers on concrete strings.
+        if let Some(s) = positional_kval(args, &arg_vals, 0).and_then(KVal::as_str) {
+            if is_concrete_sql_statement(s) {
                 self.p1_obs.push(P1Observation {
                     file: file_path.clone(),
                     line,
                     kind: ViolationKind::SqlInjection,
-                    value: s.clone(),
+                    value: s.to_string(),
                 });
             }
-            if !non_html_ct && contains_concrete_html_markup(&s) {
+            if contains_concrete_html_markup(s) {
                 self.p1_obs.push(P1Observation {
                     file: file_path,
                     line,
                     kind: ViolationKind::CrossSiteScripting,
-                    value: s,
+                    value: s.to_string(),
                 });
             }
         }
 
-        // 9. EXTERNAL RECORD ACCESSOR (e.g. `req.getParameter("k")`, `request.cookies.get("k")`,
-        // `obj.sym_0("k")` — ZERO method name lists! Runs AFTER stdlib transforms & sinks.)
+        // 5. External record accessor (opaque entry parameter reads like `req.get("k")`)
         if let KVal::Record(inner) = &recv_val
             && args.len() <= 2
-            && axioms::classify_std_str_method(leaf).is_none()
-            && !axioms::is_stdlib_file_method(leaf)
         {
             return Ok(KVal::Record(inner.clone()));
         }
 
         Ok(KVal::Unknown)
-    }
-
-    fn resolve_c_str(&self, val: &KVal) -> Option<String> {
-        if let Some(s) = val.as_str() {
-            return Some(s.to_string());
-        }
-        if let KVal::Ptr(bid) = val
-            && let Some(b) = self.heap.get(*bid)
-        {
-            return b.content.clone();
-        }
-        None
     }
 
     fn check_ptr_deref(&self, file_id: usize, var: &str, line: u32, env: &Env) -> Control {
@@ -2323,13 +1436,9 @@ fn verify_p1_proof(
     spec: LangSpec,
     proof: &ProofObject,
 ) -> Option<VerifiedWitness> {
-    let atk_inputs = proof.attack_inputs.as_deref().unwrap_or(&[]);
-    if proof.attack_inputs.is_none() && proof.attack_boundary_val.is_none() {
-        return None;
-    }
+    let atk_inputs = proof.attack_inputs.as_ref()?;
 
-    // Run A: Concrete HIR replay on `x_benign`
-    let mut vm_benign = KernelVm::new(graph, spec, proof, proof.boundary_val.as_ref());
+    let mut vm_benign = KernelVm::new(graph, spec, proof);
     let _ = vm_benign.run_entry(
         proof.file_id,
         proof.class_name.as_deref(),
@@ -2342,8 +1451,7 @@ fn verify_p1_proof(
         .iter()
         .find(|o| o.line == proof.target_line && o.kind == proof.claimed_violation)?;
 
-    // Run B: Concrete HIR replay on `x_attack`
-    let mut vm_attack = KernelVm::new(graph, spec, proof, proof.attack_boundary_val.as_ref());
+    let mut vm_attack = KernelVm::new(graph, spec, proof);
     let _ = vm_attack.run_entry(
         proof.file_id,
         proof.class_name.as_deref(),
@@ -2363,12 +1471,7 @@ fn verify_p1_proof(
         &a_obs.value,
     )?;
 
-    let (src, benign_txt, atk_txt) = summarize_diff_inputs(
-        &proof.inputs,
-        atk_inputs,
-        proof.boundary_val.as_ref(),
-        proof.attack_boundary_val.as_ref(),
-    );
+    let (src, benign_txt, atk_txt) = summarize_diff_inputs(&proof.inputs, atk_inputs);
     let input = WitnessInput::Differential {
         source: src,
         benign: benign_txt,
@@ -2395,7 +1498,7 @@ fn verify_p2_p3_proof(
     spec: LangSpec,
     proof: &ProofObject,
 ) -> Option<VerifiedWitness> {
-    let mut vm = KernelVm::new(graph, spec, proof, proof.boundary_val.as_ref());
+    let mut vm = KernelVm::new(graph, spec, proof);
     let ctrl = vm.run_entry(
         proof.file_id,
         proof.class_name.as_deref(),
@@ -2433,11 +1536,6 @@ fn verify_p2_p3_proof(
             param: k.clone(),
             value: format_concrete_val(cv),
         }
-    } else if let Some(bv) = &proof.boundary_val {
-        WitnessInput::ConcreteValue {
-            param: "boundary_io".to_string(),
-            value: format_concrete_val(bv),
-        }
     } else {
         WitnessInput::ConcreteValue {
             param: "entry".to_string(),
@@ -2454,8 +1552,6 @@ fn verify_p2_p3_proof(
     Some(OracleMint::new_for_oracle().mint(proof.entry.clone(), path, input, oracle_proof))
 }
 
-// --- Pure Formatting & Language Spec Helpers ---
-
 fn eval_literal(lit: &HirLiteral) -> KVal {
     match lit {
         HirLiteral::Int(i) => KVal::Int(i128::from(*i)),
@@ -2464,44 +1560,6 @@ fn eval_literal(lit: &HirLiteral) -> KVal {
         HirLiteral::Null => KVal::Null,
         _ => KVal::Unknown,
     }
-}
-
-fn flatten_cmd_args(arg_vals: &[KVal]) -> Option<String> {
-    if let Some(s) = arg_vals.first().and_then(KVal::as_str) {
-        return Some(s.to_string());
-    }
-    if let Some(KVal::List(elems)) = arg_vals.first() {
-        let parts: Vec<&str> = elems.iter().filter_map(KVal::as_str).collect();
-        if !parts.is_empty() {
-            return Some(parts.join(" "));
-        }
-    }
-    None
-}
-
-fn flatten_cmd_args_with_heap(vm: &KernelVm<'_>, arg_vals: &[KVal]) -> Option<String> {
-    if let Some(first) = arg_vals.first() {
-        if let Some(s) = vm.resolve_c_str(first) {
-            // If multiple string args (e.g. `exec.Command("sh", "-c", cmd)`), join all string args.
-            if arg_vals.len() > 1 {
-                let mut parts = vec![s];
-                for v in &arg_vals[1..] {
-                    if let Some(p) = vm.resolve_c_str(v) {
-                        parts.push(p);
-                    }
-                }
-                return Some(parts.join(" "));
-            }
-            return Some(s);
-        }
-        if let KVal::List(elems) = first {
-            let parts: Vec<String> = elems.iter().filter_map(|v| vm.resolve_c_str(v)).collect();
-            if !parts.is_empty() {
-                return Some(parts.join(" "));
-            }
-        }
-    }
-    None
 }
 
 fn vals_equal(a: &KVal, b: &KVal) -> bool {
@@ -2523,22 +1581,11 @@ fn vals_equal(a: &KVal, b: &KVal) -> bool {
 fn summarize_diff_inputs(
     benign: &[(String, ConcreteVal)],
     attack: &[(String, ConcreteVal)],
-    b_bound: Option<&ConcreteVal>,
-    a_bound: Option<&ConcreteVal>,
 ) -> (String, String, String) {
     for ((k, bv), (_, av)) in benign.iter().zip(attack.iter()) {
         if bv != av {
             return (k.clone(), format_concrete_val(bv), format_concrete_val(av));
         }
-    }
-    if let (Some(bv), Some(av)) = (b_bound, a_bound)
-        && bv != av
-    {
-        return (
-            "boundary_io".to_string(),
-            format_concrete_val(bv),
-            format_concrete_val(av),
-        );
     }
     (
         "input".to_string(),
@@ -2565,21 +1612,6 @@ fn callee_leaf(expr: &HirExpr) -> &str {
     }
 }
 
-fn callee_qual(expr: &HirExpr) -> String {
-    match expr {
-        HirExpr::Ident { name, .. } => name.clone(),
-        HirExpr::Field { base, field, .. } => {
-            let b = callee_qual(base);
-            if b.is_empty() {
-                field.clone()
-            } else {
-                format!("{b}.{field}")
-            }
-        }
-        _ => String::new(),
-    }
-}
-
 fn deref_ident(expr: &HirExpr) -> Option<String> {
     match expr {
         HirExpr::Ident { name, .. } => Some(name.clone()),
@@ -2594,123 +1626,4 @@ fn positional_kval<'a>(args: &[HirArg], vals: &'a [KVal], idx: usize) -> Option<
         .filter(|(a, _)| a.name.is_none())
         .nth(idx)
         .map(|(_, v)| v)
-}
-
-fn has_shell_true_kw(args: &[HirArg]) -> bool {
-    args.iter().any(|a| {
-        a.name.as_deref().is_some_and(axioms::is_shell_kwarg)
-            && matches!(
-                a.value,
-                HirExpr::Lit {
-                    value: HirLiteral::Bool(true),
-                    ..
-                }
-            )
-    })
-}
-
-fn is_non_html_content_type(args: &[HirArg]) -> bool {
-    args.iter().any(|a| {
-        a.name.as_deref().is_some_and(|kw| {
-            matches!(
-                &a.value,
-                HirExpr::Lit {
-                    value: HirLiteral::Str(s),
-                    ..
-                } if axioms::is_non_html_media_type(kw, s)
-            )
-        })
-    })
-}
-
-fn format_percent_concrete(fmt: &str, rhs: &KVal) -> String {
-    let items: Vec<&KVal> = match rhs {
-        KVal::List(v) => v.iter().collect(),
-        other => vec![other],
-    };
-    let mut out = String::new();
-    let bytes = fmt.as_bytes();
-    let mut i = 0usize;
-    let mut idx = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 1 < bytes.len() {
-            let n = bytes[i + 1];
-            if n == b'%' {
-                out.push('%');
-                i += 2;
-                continue;
-            }
-            if matches!(n, b's' | b'r' | b'd' | b'i' | b'f') {
-                if let Some(v) = items.get(idx) {
-                    match v {
-                        KVal::Str(s) | KVal::StrBuf(s) => out.push_str(s),
-                        KVal::Int(x) => out.push_str(&x.to_string()),
-                        KVal::SignedI32(x) => out.push_str(&x.to_string()),
-                        KVal::Record(inner) => {
-                            if let Some(s) = inner.as_str() {
-                                out.push_str(s);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                idx += 1;
-                i += 2;
-                continue;
-            }
-        }
-        out.push(bytes[i] as char);
-        i += 1;
-    }
-    out
-}
-
-fn format_brace_concrete(fmt: &str, args: &[HirArg], vals: &[KVal]) -> String {
-    let mut out = String::new();
-    let mut chars = fmt.chars().peekable();
-    let mut pos_idx = 0usize;
-    while let Some(ch) = chars.next() {
-        if ch == '{' {
-            if chars.peek() == Some(&'{') {
-                chars.next();
-                out.push('{');
-                continue;
-            }
-            let mut key = String::new();
-            for inner in chars.by_ref() {
-                if inner == '}' {
-                    break;
-                }
-                key.push(inner);
-            }
-            let v = if key.is_empty() {
-                let r = positional_kval(args, vals, pos_idx);
-                pos_idx += 1;
-                r
-            } else if let Ok(i) = key.parse::<usize>() {
-                positional_kval(args, vals, i)
-            } else {
-                args.iter()
-                    .zip(vals.iter())
-                    .find(|(a, _)| a.name.as_deref() == Some(key.as_str()))
-                    .map(|(_, v)| v)
-            };
-            if let Some(val) = v {
-                match val {
-                    KVal::Str(s) | KVal::StrBuf(s) => out.push_str(s),
-                    KVal::Int(x) => out.push_str(&x.to_string()),
-                    KVal::SignedI32(x) => out.push_str(&x.to_string()),
-                    KVal::Record(inner) => {
-                        if let Some(s) = inner.as_str() {
-                            out.push_str(s);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
