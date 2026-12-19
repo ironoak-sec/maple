@@ -18,6 +18,7 @@ use std::collections::HashSet;
 
 use ironoak_hir::{HirExpr, HirFn, HirStmt};
 use ironoak_ir::WorkspaceIr;
+use maple_core::axioms;
 use maple_core::{EntryKind, EntryPoint};
 
 use crate::{GraphConfig, GraphFile, ResolvedEntry, entry_kind_enabled};
@@ -61,7 +62,7 @@ pub fn discover_entries(
                     if !entry_kind_enabled(EntryKind::CEntryPoint, cfg) {
                         continue;
                     }
-                    let is_std_entry = f.name == "main" || f.name == "LLVMFuzzerTestOneInput";
+                    let is_std_entry = axioms::is_std_program_entry(&f.name);
                     let header_line = gf.line_text(gf.line_of(f.span.start)).trim_start();
                     let is_static =
                         header_line.starts_with("static ") || header_line.contains(" static ");
@@ -160,25 +161,7 @@ fn has_external_decorator(f: &HirFn, ws: &WorkspaceIr) -> bool {
         if leaf.is_empty() {
             return false;
         }
-        // Standard language/compiler metadata attributes (not external runtime hooks).
-        if matches!(
-            leaf,
-            "property"
-                | "staticmethod"
-                | "classmethod"
-                | "abstractmethod"
-                | "override"
-                | "inline"
-                | "allow"
-                | "expect"
-                | "cfg"
-                | "derive"
-                | "test"
-                | "deprecated"
-                | "dataclass"
-                | "cached_property"
-                | "lru_cache"
-        ) {
+        if axioms::is_lang_metadata_attr(leaf) {
             return false;
         }
         ws.definitions(leaf).is_empty()
@@ -349,7 +332,7 @@ fn expr_creates_w3c_network_obj(expr: &HirExpr, factories: &HashSet<String>) -> 
                 HirExpr::Field { field, .. } => field.as_str(),
                 _ => "",
             };
-            matches!(leaf, "XMLHttpRequest" | "fetch") || factories.contains(leaf)
+            axioms::is_w3c_network_api(leaf) || factories.contains(leaf)
         }
         _ => false,
     }
@@ -362,7 +345,7 @@ fn expr_reads_w3c_network(expr: &HirExpr, xhr_vars: &HashSet<String>) -> bool {
                 if xhr_vars.contains(name) {
                     return true;
                 }
-                if name == "location" && matches!(field.as_str(), "search" | "hash" | "href") {
+                if axioms::is_w3c_location_source(name, field) {
                     return true;
                 }
             }
@@ -374,7 +357,7 @@ fn expr_reads_w3c_network(expr: &HirExpr, xhr_vars: &HashSet<String>) -> bool {
                 HirExpr::Field { field, .. } => field.as_str(),
                 _ => "",
             };
-            leaf == "fetch"
+            axioms::is_w3c_network_api(leaf)
                 || args
                     .iter()
                     .any(|a| expr_reads_w3c_network(&a.value, xhr_vars))

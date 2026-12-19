@@ -4,6 +4,7 @@
 //! actual HIR replay inside [`crate::kernel`].
 
 use ironoak::{Language, Limits, Parser};
+use maple_core::axioms;
 use maple_core::{OracleProof, ViolationKind};
 
 /// Counts named AST nodes and collects their kinds using Ironoak's pure-assembly parser.
@@ -34,10 +35,7 @@ pub(crate) fn is_concrete_sql_statement(text: &str) -> bool {
         .next()
         .unwrap_or("")
         .to_ascii_uppercase();
-    if !matches!(
-        first_word.as_str(),
-        "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "WITH" | "CREATE" | "DROP" | "ALTER"
-    ) {
+    if !axioms::is_iso_sql_leading_keyword(&first_word) {
         return false;
     }
     let mut parser =
@@ -58,7 +56,7 @@ pub(crate) fn contains_concrete_html_markup(text: &str) -> bool {
     };
     kinds
         .iter()
-        .any(|k| k == "element" || k == "start_tag" || k == "script_element")
+        .any(|k| axioms::is_ironoak_html_element_kind(k))
 }
 
 /// Verifies a differential P1 pair `(s_benign, s_attack)` against the formal sub-language oracle.

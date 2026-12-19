@@ -12,7 +12,10 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use ironoak_hir::{BinOp, HirExpr, HirFn, HirStmt, HirTarget};
+use ironoak_hir::{
+    BinOp, HirExpr, HirFn, HirStmt, HirTarget, classify_type, parse_c_fixed_array_len,
+};
+use maple_core::axioms;
 use maple_core::{
     ConcreteVal, EntryKind, Finding, LangSpec, ProofObject, ScanReport, ViolationKind,
 };
@@ -161,11 +164,13 @@ fn collect_sites(
                 target, ty, init, ..
             } => {
                 if let HirTarget::Ident(var) = target {
-                    if let Some(cap) = parse_c_array_cap(gf.line_text(line), var) {
+                    if let Some(cap) = parse_c_fixed_array_len(gf.line_text(line), var) {
                         out.array_caps.push(cap);
                     }
                     if init.is_none()
-                        && ty.as_deref().is_some_and(is_c_primitive_scalar)
+                        && ty
+                            .as_deref()
+                            .is_some_and(|t| classify_type(gf.language, t).is_primitive_scalar())
                         && !gf.line_text(line).contains('[')
                     {
                         out.has_uninit_decl = true;
@@ -184,9 +189,9 @@ fn collect_sites(
                         }
                     }
                     HirTarget::Field { field, .. } => {
-                        if matches!(field.as_str(), "innerHTML" | "outerHTML") {
+                        if axioms::is_w3c_dom_html_prop(field) {
                             out.inner_html_lines.push(line);
-                        } else if matches!(field.as_str(), "location" | "href") {
+                        } else if axioms::is_w3c_redirect_target(Some("location"), field) {
                             out.redirect_lines.push(line);
                         } else {
                             out.deref_lines.push(line);
@@ -197,7 +202,7 @@ fn collect_sites(
                             value: ironoak_hir::HirLiteral::Str(k),
                             ..
                         } = index.as_ref()
-                            && k.eq_ignore_ascii_case("location")
+                            && axioms::is_rfc9110_location_header(k)
                         {
                             out.redirect_lines.push(line);
                         }
@@ -319,7 +324,7 @@ fn collect_expr_sites(
         }
         HirExpr::AssignExpr { target, value, .. } => {
             if let HirTarget::Field { field, .. } = target
-                && matches!(field.as_str(), "innerHTML" | "outerHTML")
+                && axioms::is_w3c_dom_html_prop(field)
             {
                 out.inner_html_lines.push(line);
             }
@@ -345,30 +350,22 @@ fn collect_expr_sites(
             let leaf = callee_leaf(callee);
             let qual = callee_qual(callee);
 
-            if matches!(leaf, "malloc" | "calloc" | "realloc" | "strdup") {
+            if axioms::is_c_allocator(leaf) {
                 out.alloc_count += 1;
-            } else if leaf == "free" {
+            } else if axioms::is_c_free(leaf) {
                 out.free_lines.push(line);
-            } else if matches!(leaf, "memcpy" | "memset" | "strcpy" | "strncpy") {
+            } else if axioms::is_c_mem_op(leaf) {
                 out.deref_lines.push(line);
-                if leaf == "strcpy" {
+                if axioms::is_c_strcpy(leaf) {
                     out.index_write_lines.push(line);
                 }
-            } else if matches!(leaf, "eval" | "exec") {
+            } else if axioms::is_stdlib_code_eval(leaf) {
                 out.eval_lines.push(line);
-            } else if matches!(qual.as_str(), "os.system" | "os.popen")
-                || (matches!(
-                    leaf,
-                    "run" | "Popen" | "call" | "check_call" | "check_output"
-                ) && qual.contains("subprocess"))
-            {
+            } else if axioms::is_stdlib_shell_call(leaf, &qual) {
                 out.shell_lines.push(line);
-            } else if matches!(
-                leaf,
-                "open" | "Open" | "ReadFile" | "read_text" | "read_bytes" | "read_to_string"
-            ) {
+            } else if axioms::is_stdlib_file_fn(leaf) || axioms::is_stdlib_file_method(leaf) {
                 out.file_lines.push(line);
-            } else if qual == "document.write" {
+            } else if axioms::is_w3c_document_write(&qual) {
                 out.inner_html_lines.push(line);
             } else if depth < 2
                 && let HirExpr::Ident { name, .. } = callee.as_ref()
@@ -384,7 +381,7 @@ fn collect_expr_sites(
                         HirExpr::Lit {
                             value: ironoak_hir::HirLiteral::Str(s),
                             ..
-                        } if s.eq_ignore_ascii_case("location")
+                        } if axioms::is_rfc9110_location_header(s)
                     )
                 }) {
                     out.redirect_lines.push(line);
@@ -599,7 +596,7 @@ fn propose_web_and_script_proofs(
 
 fn propose_c_proofs(
     graph: &CodeGraph,
-    _gf: &GraphFile,
+    gf: &GraphFile,
     resolved: &ResolvedEntry,
     hir_fn: &HirFn,
     spec: LangSpec,
@@ -611,7 +608,7 @@ fn propose_c_proofs(
     let int_params: Vec<String> = hir_fn
         .params
         .iter()
-        .filter(|p| is_explicit_c_signed_int32(p.ty.as_deref().unwrap_or("")))
+        .filter(|p| classify_type(gf.language, p.ty.as_deref().unwrap_or("")).is_signed_int32())
         .map(|p| p.name.clone())
         .collect();
 
@@ -782,35 +779,4 @@ fn callee_qual(expr: &HirExpr) -> String {
         }
         _ => String::new(),
     }
-}
-
-fn is_explicit_c_signed_int32(ty: &str) -> bool {
-    matches!(ty.trim(), "int" | "signed int" | "int32_t")
-}
-
-fn is_c_primitive_scalar(ty: &str) -> bool {
-    matches!(
-        ty.trim(),
-        "int"
-            | "signed int"
-            | "unsigned int"
-            | "long"
-            | "short"
-            | "char"
-            | "float"
-            | "double"
-            | "int32_t"
-            | "int64_t"
-            | "uint32_t"
-            | "uint64_t"
-            | "size_t"
-    )
-}
-
-fn parse_c_array_cap(line_text: &str, var: &str) -> Option<usize> {
-    let needle = format!("{var}[");
-    let pos = line_text.find(&needle)?;
-    let rest = &line_text[pos + needle.len()..];
-    let end = rest.find(']')?;
-    rest[..end].trim().parse::<usize>().ok()
 }

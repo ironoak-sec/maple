@@ -10,3 +10,7 @@ maple-core = { path = "../maple-core" }
 maple-graph = { path = "../maple-graph" }
 maple-oracle = { path = "../maple-oracle" }
 maple-prover = { path = "../maple-prover" }
+
+[dev-dependencies]
+ironoak = { workspace = true }
+ironoak-hir = { workspace = true }

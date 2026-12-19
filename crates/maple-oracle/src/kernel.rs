@@ -8,8 +8,9 @@ use std::collections::HashMap;
 
 use ironoak_hir::{
     AssignOp, BinOp, HirArg, HirExpr, HirFn, HirLiteral, HirStmt, HirTarget, HirTemplatePart,
-    UnaryOp,
+    UnaryOp, classify_type, parse_c_fixed_array_len,
 };
+use maple_core::axioms::{self, LangLitToken, StdStrMethod};
 use maple_core::{
     ConcreteVal, LangSpec, OracleMint, OracleProof, PathStep, Primitive, ProofObject,
     VerifiedWitness, ViolationKind, WitnessInput,
@@ -207,7 +208,7 @@ impl<'a> KernelVm<'a> {
         for p in &hir_fn.params {
             if let Some((_, cv)) = inputs.iter().find(|(n, _)| n == &p.name) {
                 let is_i32 = self.spec.has_manual_memory
-                    && is_explicit_c_signed_int32(p.ty.as_deref().unwrap_or(""));
+                    && classify_type(gf.language, p.ty.as_deref().unwrap_or("")).is_signed_int32();
                 env.insert(p.name.clone(), KVal::from_concrete(cv, is_i32));
             } else {
                 env.insert(p.name.clone(), KVal::Unknown);
@@ -262,17 +263,19 @@ impl<'a> KernelVm<'a> {
                 };
                 if self.spec.has_manual_memory {
                     let line_txt = self.graph.files[file_id].line_text(line).to_string();
-                    if let Some(cap) = parse_c_array_cap(&line_txt, var) {
+                    if let Some(cap) = parse_c_fixed_array_len(&line_txt, var) {
                         let bid = self.alloc_block(cap);
                         env.insert(var.clone(), KVal::Ptr(bid));
                         return Control::Next;
                     }
                 }
+                let lang = self.graph.files[file_id].language;
                 match init {
                     Some(expr) => match self.eval_expr(file_id, expr, line, env, depth) {
                         Ok(mut v) => {
                             if self.spec.has_manual_memory
-                                && is_explicit_c_signed_int32(ty.as_deref().unwrap_or(""))
+                                && classify_type(lang, ty.as_deref().unwrap_or(""))
+                                    .is_signed_int32()
                                 && let KVal::Int(i) = v
                                 && let Ok(i32v) = i32::try_from(i)
                             {
@@ -285,7 +288,9 @@ impl<'a> KernelVm<'a> {
                     },
                     None => {
                         if self.spec.has_manual_memory
-                            && ty.as_deref().is_some_and(is_c_primitive_scalar)
+                            && ty
+                                .as_deref()
+                                .is_some_and(|t| classify_type(lang, t).is_primitive_scalar())
                             && !self.graph.files[file_id].line_text(line).contains('[')
                         {
                             env.insert(var.clone(), KVal::Uninit);
@@ -457,14 +462,10 @@ impl<'a> KernelVm<'a> {
                         if f.kind == ViolationKind::DivisionByZero
                             && !self.spec.has_manual_memory =>
                     {
-                        if let Some(handler) = catches.iter().find(|c| {
-                            c.ty.as_deref().is_none_or(|t| {
-                                t.is_empty()
-                                    || t.contains("ZeroDivisionError")
-                                    || t.contains("ArithmeticError")
-                                    || t.contains("Exception")
-                            })
-                        }) {
+                        if let Some(handler) = catches
+                            .iter()
+                            .find(|c| c.ty.as_deref().is_none_or(axioms::is_div_zero_exception))
+                        {
                             res = self.exec_stmts(file_id, &handler.body, env, depth);
                         }
                     }
@@ -528,7 +529,7 @@ impl<'a> KernelVm<'a> {
             }
             HirTarget::Field { base, field } => {
                 // W3C DOM spec: `.innerHTML` / `.outerHTML` HTML injection sink!
-                if matches!(field.as_str(), "innerHTML" | "outerHTML")
+                if axioms::is_w3c_dom_html_prop(field)
                     && let Some(s) = rhs.as_str()
                 {
                     self.p1_obs.push(P1Observation {
@@ -540,9 +541,11 @@ impl<'a> KernelVm<'a> {
                     return Control::Next;
                 }
                 // W3C HTML spec: `window.location = url` / `location.href = url` redirect sink!
-                if (field == "location"
-                    || (field == "href"
-                        && matches!(base.as_ref(), HirExpr::Ident { name, .. } if name == "location")))
+                let base_ident = match base.as_ref() {
+                    HirExpr::Ident { name, .. } => Some(name.as_str()),
+                    _ => None,
+                };
+                if axioms::is_w3c_redirect_target(base_ident, field)
                     && let Some(s) = rhs.as_str()
                 {
                     self.p1_obs.push(P1Observation {
@@ -569,7 +572,7 @@ impl<'a> KernelVm<'a> {
                 // RFC 9110 Section 10.2.2: Setting HTTP `Location` header is a standard redirect sink!
                 if idx_val
                     .as_str()
-                    .is_some_and(|k| k.eq_ignore_ascii_case("location"))
+                    .is_some_and(axioms::is_rfc9110_location_header)
                     && let Some(url) = rhs.as_str()
                 {
                     self.p1_obs.push(P1Observation {
@@ -606,14 +609,11 @@ impl<'a> KernelVm<'a> {
                 _ => KVal::Unknown,
             }),
             HirExpr::Ident { name, .. } => {
-                if name == "NULL" || name == "nullptr" || name == "None" || name == "nil" {
-                    return Ok(KVal::Null);
-                }
-                if name == "true" || name == "True" {
-                    return Ok(KVal::Bool(true));
-                }
-                if name == "false" || name == "False" {
-                    return Ok(KVal::Bool(false));
+                if let Some(tok) = axioms::parse_lang_literal_ident(name) {
+                    return Ok(match tok {
+                        LangLitToken::Null => KVal::Null,
+                        LangLitToken::Bool(b) => KVal::Bool(b),
+                    });
                 }
                 match env.get(name).cloned() {
                     Some(KVal::Uninit) => Err(Control::Fault(ConcreteFault {
@@ -802,9 +802,10 @@ impl<'a> KernelVm<'a> {
                 expr: inner, ty, ..
             } => {
                 let v = self.eval_expr(file_id, inner, line, env, depth)?;
-                // ISO C type widening: casting `int` to wider/floating/unsigned type leaves i32 domain!
+                // ISO C type widening via ironoak-hir::classify_type!
+                let lang = self.graph.files[file_id].language;
                 if let KVal::SignedI32(i) = v
-                    && !is_explicit_c_signed_int32(ty)
+                    && !classify_type(lang, ty).is_signed_int32()
                 {
                     return Ok(KVal::Int(i128::from(i)));
                 }
@@ -988,31 +989,17 @@ impl<'a> KernelVm<'a> {
             };
         }
 
-        // 2. EXTERNAL RECORD ACCESSOR (e.g. `req.get("k")`, `c.Query("k")`, `obj.sym_0("k")` — ZERO method name lists!)
+        // 2. EXTERNAL RECORD ACCESSOR (e.g. `req.get("k")`, `obj.sym_0("k")` — ZERO method name lists!)
         if let KVal::Record(inner) = &recv_val
             && args.len() <= 2
-            && !matches!(
-                leaf,
-                "startswith"
-                    | "startsWith"
-                    | "endswith"
-                    | "endsWith"
-                    | "strip"
-                    | "trim"
-                    | "lower"
-                    | "toLowerCase"
-                    | "upper"
-                    | "toUpperCase"
-                    | "format"
-            )
+            && axioms::classify_std_str_method(leaf).is_none()
         {
             return Ok(KVal::Record(inner.clone()));
         }
 
-        // 3. ISO / POSIX / W3C / STDLIB AXIOM SET (ZERO third-party frameworks!)
-        // 3a. C stdlib memory axioms (`malloc`, `calloc`, `realloc`, `strdup`, `free`, `memcpy`, `strcpy`)
+        // 3. ISO / POSIX / W3C / STDLIB AXIOM SET (sourced exclusively from maple_core::axioms!)
         if self.spec.has_manual_memory {
-            if matches!(leaf, "malloc" | "calloc" | "realloc" | "strdup") {
+            if axioms::is_c_allocator(leaf) {
                 let idx = self.alloc_count;
                 self.alloc_count += 1;
                 if self.fail_alloc_at == Some(idx) {
@@ -1026,7 +1013,7 @@ impl<'a> KernelVm<'a> {
                 let bid = self.alloc_block(cap);
                 return Ok(KVal::Ptr(bid));
             }
-            if leaf == "free" {
+            if axioms::is_c_free(leaf) {
                 if let Some(val) = arg_vals.first() {
                     match val {
                         KVal::Null => return Ok(KVal::Null), // Legal ISO C no-op!
@@ -1053,7 +1040,7 @@ impl<'a> KernelVm<'a> {
                 }
                 return Ok(KVal::Null);
             }
-            if matches!(leaf, "memcpy" | "memset" | "strcpy" | "strncpy") {
+            if axioms::is_c_mem_op(leaf) {
                 if let Some(first_arg) = args.first()
                     && let Some(ptr_var) = deref_ident(&first_arg.value)
                 {
@@ -1062,7 +1049,7 @@ impl<'a> KernelVm<'a> {
                         return Err(c);
                     }
                 }
-                if leaf == "strcpy"
+                if axioms::is_c_strcpy(leaf)
                     && let (Some(KVal::Ptr(bid)), Some(KVal::Str(src))) =
                         (arg_vals.first(), arg_vals.get(1))
                     && let Some(block) = self.heap.get(*bid)
@@ -1089,10 +1076,7 @@ impl<'a> KernelVm<'a> {
         }
 
         // 3b. Language stdlib coercions & pure transforms (exact real semantics!)
-        if matches!(
-            leaf,
-            "int" | "atoi" | "atol" | "parseInt" | "Atoi" | "ParseInt"
-        ) {
+        if axioms::is_stdlib_int_parse(leaf) {
             let Some(v) = arg_vals.first() else {
                 return Ok(KVal::Unknown);
             };
@@ -1102,14 +1086,12 @@ impl<'a> KernelVm<'a> {
             if let Some(s) = v.as_str() {
                 return match s.trim().parse::<i128>() {
                     Ok(parsed) => Ok(KVal::Int(parsed)),
-                    // Concrete parse failure -> real ValueError exception!
-                    // Automatically refutes SQLi/XSS on `int(user_input)` with ZERO sanitizer rules!
                     Err(_) => Err(Control::Throw("ValueError".to_string())),
                 };
             }
             return Ok(KVal::Unknown);
         }
-        if matches!(leaf, "str" | "String" | "Path" | "PurePosixPath") {
+        if axioms::is_stdlib_str_wrapper(leaf) {
             return Ok(match arg_vals.first() {
                 Some(v) if v.as_str().is_some() => KVal::Str(v.as_str().unwrap_or("").to_string()),
                 Some(KVal::Int(i)) => KVal::Str(i.to_string()),
@@ -1118,13 +1100,13 @@ impl<'a> KernelVm<'a> {
                 _ => KVal::Unknown,
             });
         }
-        if qual == "JSON.parse" {
+        if axioms::is_ecma_json_parse(&qual) {
             return Ok(match arg_vals.first().and_then(KVal::as_str) {
                 Some(s) => KVal::Record(Box::new(KVal::Str(s.to_string()))),
                 _ => KVal::Unknown,
             });
         }
-        if (matches!(qual.as_str(), "html.escape" | "html.EscapeString") || leaf == "escape")
+        if axioms::is_stdlib_html_escape(leaf, &qual)
             && let Some(s) = arg_vals.first().and_then(KVal::as_str)
         {
             let escaped = s
@@ -1135,23 +1117,20 @@ impl<'a> KernelVm<'a> {
                 .replace('\'', "&#x27;");
             return Ok(KVal::Str(escaped));
         }
-        if matches!(qual.as_str(), "shlex.quote" | "pipes.quote")
+        if axioms::is_stdlib_shell_quote(&qual)
             && let Some(s) = arg_vals.first().and_then(KVal::as_str)
         {
             let quoted = format!("'{}'", s.replace('\'', "'\"'\"'"));
             return Ok(KVal::Str(quoted));
         }
-        if (matches!(qual.as_str(), "os.path.basename" | "filepath.Base") || leaf == "basename")
+        if axioms::is_stdlib_path_basename(leaf, &qual)
             && let Some(s) = arg_vals.first().and_then(KVal::as_str)
         {
             let base = s.replace('\\', "/");
             let last = base.rsplit('/').next().unwrap_or("").to_string();
             return Ok(KVal::Str(last));
         }
-        if matches!(
-            qual.as_str(),
-            "os.path.join" | "posixpath.join" | "ntpath.join" | "path.join" | "filepath.Join"
-        ) {
+        if axioms::is_stdlib_path_join(&qual) {
             let mut parts = Vec::new();
             for v in &arg_vals {
                 let Some(s) = v.as_str() else {
@@ -1161,31 +1140,32 @@ impl<'a> KernelVm<'a> {
             }
             return Ok(KVal::Str(parts.join("/")));
         }
-        if let Some(s) = recv_val.as_str() {
-            match leaf {
-                "strip" | "trim" => return Ok(KVal::Str(s.trim().to_string())),
-                "lower" | "toLowerCase" => return Ok(KVal::Str(s.to_ascii_lowercase())),
-                "upper" | "toUpperCase" => return Ok(KVal::Str(s.to_ascii_uppercase())),
-                "startswith" | "startsWith" => {
+        if let Some(s) = recv_val.as_str()
+            && let Some(m) = axioms::classify_std_str_method(leaf)
+        {
+            match m {
+                StdStrMethod::Trim => return Ok(KVal::Str(s.trim().to_string())),
+                StdStrMethod::Lower => return Ok(KVal::Str(s.to_ascii_lowercase())),
+                StdStrMethod::Upper => return Ok(KVal::Str(s.to_ascii_uppercase())),
+                StdStrMethod::StartsWith => {
                     if let Some(pref) = arg_vals.first().and_then(KVal::as_str) {
                         return Ok(KVal::Bool(s.starts_with(pref)));
                     }
                 }
-                "endswith" | "endsWith" => {
+                StdStrMethod::EndsWith => {
                     if let Some(suf) = arg_vals.first().and_then(KVal::as_str) {
                         return Ok(KVal::Bool(s.ends_with(suf)));
                     }
                 }
-                "format" => {
+                StdStrMethod::Format => {
                     return Ok(KVal::Str(format_brace_concrete(s, args, &arg_vals)));
                 }
-                _ => {}
             }
         }
 
         // 3c. POSIX / OS / W3C Execution Sinks (recorded as concrete P1 observations!)
         let file_path = self.graph.files[file_id].path.clone();
-        if matches!(leaf, "eval" | "exec")
+        if axioms::is_stdlib_code_eval(leaf)
             && let Some(s) = positional_kval(args, &arg_vals, 0).and_then(KVal::as_str)
         {
             self.p1_obs.push(P1Observation {
@@ -1196,12 +1176,8 @@ impl<'a> KernelVm<'a> {
             });
             return Ok(KVal::Unknown);
         }
-        let is_shell = matches!(qual.as_str(), "os.system" | "os.popen")
-            || (matches!(
-                leaf,
-                "run" | "Popen" | "call" | "check_call" | "check_output"
-            ) && qual.contains("subprocess")
-                && has_kw_bool(args, "shell", true));
+        let is_shell = axioms::is_stdlib_shell_call(leaf, &qual)
+            && (!qual.contains("subprocess") || has_shell_true_kw(args));
         if is_shell && let Some(s) = positional_kval(args, &arg_vals, 0).and_then(KVal::as_str) {
             self.p1_obs.push(P1Observation {
                 file: file_path,
@@ -1211,9 +1187,9 @@ impl<'a> KernelVm<'a> {
             });
             return Ok(KVal::Unknown);
         }
-        let is_file_method = matches!(leaf, "read_text" | "read_bytes" | "write_text")
-            && matches!(callee, HirExpr::Field { .. });
-        let is_file_fn = matches!(leaf, "open" | "Open" | "ReadFile" | "read_to_string");
+        let is_file_method =
+            axioms::is_stdlib_file_method(leaf) && matches!(callee, HirExpr::Field { .. });
+        let is_file_fn = axioms::is_stdlib_file_fn(leaf);
         if is_file_method || is_file_fn {
             let p_str = if is_file_method {
                 recv_val.as_str()
@@ -1230,22 +1206,22 @@ impl<'a> KernelVm<'a> {
             }
             return Ok(KVal::Unknown);
         }
-        if qual == "document.write"
-            && let Some(KVal::Str(s)) = positional_kval(args, &arg_vals, 0)
+        if axioms::is_w3c_document_write(&qual)
+            && let Some(s) = positional_kval(args, &arg_vals, 0).and_then(KVal::as_str)
         {
             self.p1_obs.push(P1Observation {
                 file: file_path,
                 line,
                 kind: ViolationKind::CrossSiteScripting,
-                value: s.clone(),
+                value: s.to_string(),
             });
             return Ok(KVal::Unknown);
         }
 
-        // RFC 9110 header setter with literal `"Location"` header key (e.g. `headers.set("Location", url)`)
+        // RFC 9110 header setter with literal `"Location"` header key
         if positional_kval(args, &arg_vals, 0)
             .and_then(KVal::as_str)
-            .is_some_and(|k| k.eq_ignore_ascii_case("location"))
+            .is_some_and(axioms::is_rfc9110_location_header)
             && let Some(url) = positional_kval(args, &arg_vals, 1).and_then(KVal::as_str)
         {
             self.p1_obs.push(P1Observation {
@@ -1611,63 +1587,31 @@ fn positional_kval<'a>(args: &[HirArg], vals: &'a [KVal], idx: usize) -> Option<
         .map(|(_, v)| v)
 }
 
-fn has_kw_bool(args: &[HirArg], kw: &str, expected: bool) -> bool {
+fn has_shell_true_kw(args: &[HirArg]) -> bool {
     args.iter().any(|a| {
-        a.name.as_deref() == Some(kw)
+        a.name.as_deref().is_some_and(axioms::is_shell_kwarg)
             && matches!(
                 a.value,
                 HirExpr::Lit {
-                    value: HirLiteral::Bool(b),
+                    value: HirLiteral::Bool(true),
                     ..
-                } if b == expected
+                }
             )
     })
 }
 
 fn is_non_html_content_type(args: &[HirArg]) -> bool {
     args.iter().any(|a| {
-        a.name.as_deref() == Some("content_type")
-            && matches!(
+        a.name.as_deref().is_some_and(|kw| {
+            matches!(
                 &a.value,
                 HirExpr::Lit {
                     value: HirLiteral::Str(s),
                     ..
-                } if !s.to_ascii_lowercase().contains("html")
+                } if axioms::is_non_html_media_type(kw, s)
             )
+        })
     })
-}
-
-fn is_explicit_c_signed_int32(ty: &str) -> bool {
-    let t = ty.trim();
-    matches!(t, "int" | "signed int" | "int32_t")
-}
-
-fn is_c_primitive_scalar(ty: &str) -> bool {
-    let t = ty.trim();
-    matches!(
-        t,
-        "int"
-            | "signed int"
-            | "unsigned int"
-            | "long"
-            | "short"
-            | "char"
-            | "float"
-            | "double"
-            | "int32_t"
-            | "int64_t"
-            | "uint32_t"
-            | "uint64_t"
-            | "size_t"
-    )
-}
-
-fn parse_c_array_cap(line_text: &str, var: &str) -> Option<usize> {
-    let needle = format!("{var}[");
-    let pos = line_text.find(&needle)?;
-    let rest = &line_text[pos + needle.len()..];
-    let end = rest.find(']')?;
-    rest[..end].trim().parse::<usize>().ok()
 }
 
 fn format_percent_concrete(fmt: &str, rhs: &KVal) -> String {

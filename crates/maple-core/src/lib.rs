@@ -12,6 +12,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod axioms;
+
 use std::fmt;
 
 /// The three constructive security primitives solved by Maple v3.
