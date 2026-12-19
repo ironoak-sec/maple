@@ -16,7 +16,7 @@
 use std::collections::HashSet;
 
 use ironoak_hir::{HirExpr, HirFn, HirStmt, HirVisibility};
-use ironoak_ir::{CallTarget, WorkspaceIr};
+use ironoak_ir::{CallTarget, FileId, SymbolKind, WorkspaceIr};
 
 use crate::{
     EntryKind, EntryPoint, GraphConfig, GraphFile, ResolvedEntry, axioms, entry_kind_enabled,
@@ -71,7 +71,11 @@ pub fn discover_entries(
                     let is_static = f.is_static;
                     let vtable_exported = is_static && file_scope_idents.contains(&f.name);
                     let cb_registered = registered_callbacks.contains(&f.name);
-                    if is_std_entry || !is_static || vtable_exported || cb_registered {
+                    if is_std_entry
+                        || vtable_exported
+                        || cb_registered
+                        || (!is_static && !has_internal_caller(ws, gf, f))
+                    {
                         push_entry(gf, None, None, f, EntryKind::CEntryPoint, &mut out);
                     }
                 }
@@ -97,6 +101,7 @@ pub fn discover_entries(
 
         for cls in &gf.hir.classes {
             let cls_registered = registered_callbacks.contains(&cls.name);
+            let is_c_family = matches!(gf.language, "c" | "cpp");
             let cls_inherits_external = axioms::is_class_only_entry_lang(gf.language)
                 && cls.bases.iter().any(|b| {
                     let leaf = b.rsplit(['.', ':', '\\']).next().unwrap_or(b);
@@ -110,15 +115,39 @@ pub fn discover_entries(
                     continue;
                 }
                 let is_private = m.visibility == HirVisibility::Private;
+                let m_registered = registered_callbacks.contains(&m.name);
+                let has_ext_decorator = has_external_decorator(m, ws);
+                let is_external_override =
+                    cls_inherits_external && !is_private && !m.is_constructor;
+                if is_c_family {
+                    if !entry_kind_enabled(EntryKind::CEntryPoint, cfg) {
+                        continue;
+                    }
+                    if is_private || m.is_constructor {
+                        continue;
+                    }
+                    if cls_registered
+                        || m_registered
+                        || has_ext_decorator
+                        || is_external_override
+                        || !has_internal_caller(ws, gf, m)
+                    {
+                        push_entry(
+                            gf,
+                            Some(cls.name.as_str()),
+                            None,
+                            m,
+                            EntryKind::CEntryPoint,
+                            &mut out,
+                        );
+                    }
+                    continue;
+                }
                 let has_non_self_param =
                     m.params.iter().any(|p| !axioms::is_receiver_ident(&p.name));
                 if !has_non_self_param {
                     continue;
                 }
-                let m_registered = registered_callbacks.contains(&m.name);
-                let has_ext_decorator = has_external_decorator(m, ws);
-                let is_external_override =
-                    cls_inherits_external && !is_private && !m.is_constructor;
                 if (cls_registered || m_registered || has_ext_decorator || is_external_override)
                     && entry_kind_enabled(EntryKind::HttpHandler, cfg)
                 {
@@ -136,6 +165,39 @@ pub fn discover_entries(
     }
 
     out
+}
+
+/// Returns true iff `f` has at least one resolved internal caller in `ws`
+/// other than a direct recursive self-call.
+fn has_internal_caller(ws: &WorkspaceIr, gf: &GraphFile, f: &HirFn) -> bool {
+    let fid = FileId(gf.file_id as u32);
+    let Some(file_ir) = ws.file(fid) else {
+        return false;
+    };
+    let matching_sym = file_ir
+        .symbols
+        .iter()
+        .filter(|sym| {
+            matches!(sym.kind, SymbolKind::Function | SymbolKind::Method) && sym.name == f.name
+        })
+        .min_by_key(|sym| {
+            let ds = sym.span.start_byte.abs_diff(f.span.start);
+            let de = sym.span.end_byte.abs_diff(f.span.end);
+            ds.saturating_add(de)
+        });
+    let Some(sym) = matching_sym else {
+        return false;
+    };
+    ws.resolved_callers(fid, sym.id)
+        .into_iter()
+        .any(|(caller_fid, call_id)| {
+            let is_self_call = caller_fid == fid
+                && ws
+                    .file(caller_fid)
+                    .and_then(|cf| cf.call(call_id))
+                    .is_some_and(|call| call.enclosing_symbol == Some(sym.id));
+            !is_self_call
+        })
 }
 
 /// Pure graph query over `WorkspaceIr`: collects every symbol name passed as an

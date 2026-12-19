@@ -9,8 +9,9 @@
 use std::collections::HashMap;
 
 use ironoak_hir::{
-    AssignOp, BinOp, HirArg, HirExpr, HirFn, HirLiteral, HirStmt, HirTarget, HirTemplatePart,
-    UnaryOp, classify_type, parse_c_fixed_array_len,
+    AssignOp, BinOp, HirArg, HirExpr, HirFn, HirLiteral, HirParam, HirParamMode, HirStmt,
+    HirTarget, HirTemplatePart, HirType, HirTypeKind, IntOverflowBehavior, LanguageSemantics,
+    SizeOfOperand, UnaryOp, language_semantics, parse_c_fixed_array_len, parse_type,
 };
 use maple_core::axioms::{self, LangLitToken};
 use maple_core::{CodeGraph, GraphFile, preproc};
@@ -103,9 +104,19 @@ enum HeapState {
     Freed(u32),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockCapacity {
+    /// Untyped byte allocation (e.g. `malloc(bytes)`).
+    Bytes(usize),
+    /// Fixed-length typed array allocation (e.g. `T arr[N]`) with known element count.
+    Elements(usize),
+    /// Allocation with unknown size (e.g. `malloc(unknown_n)`).
+    Unknown,
+}
+
 #[derive(Clone, Debug)]
 struct HeapBlock {
-    capacity: usize,
+    capacity: BlockCapacity,
     state: HeapState,
 }
 
@@ -148,16 +159,28 @@ struct AssignCtx<'a> {
     depth: usize,
 }
 
+struct CallBindCtx<'a> {
+    caller_fid: usize,
+    callee_fid: usize,
+    params: &'a [HirParam],
+    args: &'a [HirArg],
+    skip_receiver: bool,
+    line: u32,
+    depth: usize,
+}
+
 type Env = HashMap<String, usize>;
 
 struct KernelVm<'a> {
     graph: &'a CodeGraph,
     spec: LangSpec,
+    sem: LanguageSemantics,
     fail_alloc_at: Option<usize>,
     alloc_count: usize,
     pp_committed: HashMap<u32, u32>,
     heap: Vec<HeapBlock>,
     cells: Vec<KVal>,
+    cell_types: Vec<Option<HirType>>,
     steps_used: usize,
     expr_depth: usize,
     trace: Vec<PathStep>,
@@ -165,7 +188,7 @@ struct KernelVm<'a> {
 }
 
 impl<'a> KernelVm<'a> {
-    fn new(graph: &'a CodeGraph, spec: LangSpec, proof: &ProofObject) -> Self {
+    fn new(graph: &'a CodeGraph, lang: &str, spec: LangSpec, proof: &ProofObject) -> Self {
         let mut pp_committed = HashMap::new();
         for &(bid, arm) in &proof.pp_env {
             pp_committed.insert(bid, arm);
@@ -173,11 +196,13 @@ impl<'a> KernelVm<'a> {
         Self {
             graph,
             spec,
+            sem: language_semantics(lang),
             fail_alloc_at: proof.fail_alloc_at,
             alloc_count: 0,
             pp_committed,
             heap: Vec::new(),
             cells: Vec::new(),
+            cell_types: Vec::new(),
             steps_used: 0,
             expr_depth: 0,
             trace: Vec::new(),
@@ -193,6 +218,7 @@ impl<'a> KernelVm<'a> {
     fn alloc_cell(&mut self, val: KVal) -> usize {
         let id = self.cells.len();
         self.cells.push(val);
+        self.cell_types.push(None);
         id
     }
 
@@ -207,11 +233,19 @@ impl<'a> KernelVm<'a> {
         }
     }
 
+    fn bind_typed(&mut self, env: &mut Env, name: String, val: KVal, ty: Option<HirType>) -> usize {
+        let cid = self.bind(env, name, val);
+        if ty.is_some() {
+            self.cell_types[cid] = ty;
+        }
+        cid
+    }
+
     fn read_var(&self, env: &Env, name: &str) -> Option<&KVal> {
         env.get(name).and_then(|&cid| self.cells.get(cid))
     }
 
-    fn alloc_block(&mut self, capacity: usize) -> usize {
+    fn alloc_block(&mut self, capacity: BlockCapacity) -> usize {
         let id = self.heap.len();
         self.heap.push(HeapBlock {
             capacity,
@@ -264,13 +298,15 @@ impl<'a> KernelVm<'a> {
                 if axioms::is_receiver_ident(&p.name) {
                     continue;
                 }
-                if let Some((_, cv)) = inputs.iter().find(|(n, _)| n == &p.name) {
+                let parsed_ty = p.parsed_type(lang);
+                let val = if let Some((_, cv)) = inputs.iter().find(|(n, _)| n == &p.name) {
                     let is_i32 = self.spec.has_manual_memory
-                        && classify_type(lang, p.ty.as_deref().unwrap_or("")).is_signed_int32();
-                    self.bind(&mut env, p.name.clone(), KVal::from_concrete(cv, is_i32));
+                        && parsed_ty.as_ref().is_some_and(is_signed_i32_type);
+                    KVal::from_concrete(cv, is_i32)
                 } else {
-                    self.bind(&mut env, p.name.clone(), KVal::Unknown);
-                }
+                    KVal::Unknown
+                };
+                self.bind_typed(&mut env, p.name.clone(), val, parsed_ty);
             }
         }
         self.exec_stmts(file_id, body, &mut env, 0)
@@ -355,42 +391,81 @@ impl<'a> KernelVm<'a> {
                 let HirTarget::Ident(var) = target else {
                     return Control::Next;
                 };
+                let lang = self.graph.files[file_id].language;
+                let mut parsed_ty = ty.as_deref().map(|t| parse_type(lang, t));
                 if self.spec.has_manual_memory {
-                    let line_txt = self.graph.files[file_id].line_text(line).to_string();
-                    if let Some(cap) = parse_c_fixed_array_len(&line_txt, var) {
-                        let bid = self.alloc_block(cap);
-                        self.bind(env, var.clone(), KVal::Ptr(bid));
+                    let fixed_len = parsed_ty
+                        .as_ref()
+                        .and_then(HirType::fixed_array_len)
+                        .or_else(|| {
+                            let line_txt = self.graph.files[file_id].line_text(line);
+                            parse_c_fixed_array_len(line_txt, var)
+                        });
+                    if let Some(len) = fixed_len {
+                        if let Some(ref mut ht) = parsed_ty
+                            && ht.array_dims.is_empty()
+                        {
+                            ht.array_dims.push(Some(len));
+                        }
+                        let bid = self.alloc_block(BlockCapacity::Elements(len));
+                        self.bind_typed(env, var.clone(), KVal::Ptr(bid), parsed_ty);
                         return Control::Next;
                     }
                 }
-                let lang = self.graph.files[file_id].language;
+                if let Some(HirExpr::Cast { ty: cast_ty, .. }) = init
+                    && parsed_ty.as_ref().is_none_or(|t| {
+                        t.kind == HirTypeKind::Named
+                            && t.pointer_depth == 0
+                            && t.array_dims.is_empty()
+                    })
+                {
+                    let ct = parse_type(lang, cast_ty);
+                    if ct.pointer_depth > 0
+                        || !ct.array_dims.is_empty()
+                        || ct.kind != HirTypeKind::Named
+                    {
+                        parsed_ty = Some(ct);
+                    }
+                }
+                if parsed_ty.as_ref().is_some_and(|t| t.is_reference)
+                    && let Some(HirExpr::Ident {
+                        name: target_name, ..
+                    }) = init
+                    && let Some(&target_cid) = env.get(target_name)
+                {
+                    env.insert(var.clone(), target_cid);
+                    return Control::Next;
+                }
                 match init {
-                    Some(expr) => match self.eval_expr(file_id, expr, line, env, depth) {
-                        Ok(mut v) => {
-                            if self.spec.has_manual_memory
-                                && classify_type(lang, ty.as_deref().unwrap_or(""))
-                                    .is_signed_int32()
-                                && let KVal::Int(i) = v
-                                && let Ok(i32v) = i32::try_from(i)
-                            {
-                                v = KVal::SignedI32(i32v);
-                            }
-                            self.bind(env, var.clone(), v);
-                            Control::Next
+                    Some(expr) => {
+                        if !env.contains_key(var) && parsed_ty.is_some() {
+                            self.bind_typed(env, var.clone(), KVal::Unknown, parsed_ty.clone());
                         }
-                        Err(ctrl) => ctrl,
-                    },
+                        match self.eval_expr(file_id, expr, line, env, depth) {
+                            Ok(mut v) => {
+                                if self.spec.has_manual_memory
+                                    && parsed_ty.as_ref().is_some_and(is_signed_i32_type)
+                                    && let KVal::Int(i) = v
+                                    && let Ok(i32v) = i32::try_from(i)
+                                {
+                                    v = KVal::SignedI32(i32v);
+                                }
+                                self.bind_typed(env, var.clone(), v, parsed_ty);
+                                Control::Next
+                            }
+                            Err(ctrl) => ctrl,
+                        }
+                    }
                     None => {
-                        if self.spec.has_manual_memory
-                            && ty
-                                .as_deref()
-                                .is_some_and(|t| classify_type(lang, t).is_primitive_scalar())
+                        let val = if self.spec.has_manual_memory
+                            && parsed_ty.as_ref().is_some_and(HirType::is_primitive_scalar)
                             && !self.graph.files[file_id].line_text(line).contains('[')
                         {
-                            self.bind(env, var.clone(), KVal::Uninit);
+                            KVal::Uninit
                         } else {
-                            self.bind(env, var.clone(), KVal::Unknown);
-                        }
+                            KVal::Unknown
+                        };
+                        self.bind_typed(env, var.clone(), val, parsed_ty);
                         Control::Next
                     }
                 }
@@ -481,6 +556,7 @@ impl<'a> KernelVm<'a> {
                 iter_var,
                 iter_expr,
                 body,
+                is_do_while,
                 ..
             } => {
                 if let Some(init_stmt) = init {
@@ -510,9 +586,12 @@ impl<'a> KernelVm<'a> {
                     }
                     return Control::Next;
                 }
-                for _ in 0..MAX_LOOP_ITERS {
-                    if let Some(c_expr) = cond {
-                        match self.eval_expr(file_id, c_expr, line, env, depth) {
+                for iter in 0..MAX_LOOP_ITERS {
+                    if !(*is_do_while && iter == 0)
+                        && let Some(c_expr) = cond
+                    {
+                        let cond_line = self.graph.files[file_id].line_of(c_expr.span().start);
+                        match self.eval_expr(file_id, c_expr, cond_line, env, depth) {
                             Ok(v) => match v.as_bool() {
                                 Some(true) => {}
                                 Some(false) => return Control::Next,
@@ -571,7 +650,20 @@ impl<'a> KernelVm<'a> {
                 res
             }
             HirStmt::Block { stmts: inner, .. } => self.exec_stmts(file_id, inner, env, depth),
-            _ => Control::Next,
+            HirStmt::Label {
+                stmt: Some(inner), ..
+            } => {
+                let gf = &self.graph.files[file_id];
+                let inner_line = gf.line_of(inner.span().start);
+                let pp = gf.pp_constraints(inner_line);
+                if preproc::pp_conflicts(&self.pp_committed, pp) {
+                    return Control::Next;
+                }
+                preproc::pp_commit(&mut self.pp_committed, pp);
+                self.exec_stmt(file_id, inner, inner_line, env, depth)
+            }
+            HirStmt::Label { stmt: None, .. } | HirStmt::LocalFn(_) => Control::Next,
+            _ => Control::Halted,
         }
     }
 
@@ -866,11 +958,17 @@ impl<'a> KernelVm<'a> {
                 match op {
                     UnaryOp::Neg => match v {
                         KVal::Int(i) => Ok(KVal::Int(-i)),
-                        KVal::SignedI32(i) => {
+                        KVal::SignedI32(i)
+                            if matches!(
+                                self.sem.signed_int_overflow,
+                                IntOverflowBehavior::UndefinedBehavior | IntOverflowBehavior::Trap
+                            ) =>
+                        {
                             i.checked_neg().map(KVal::SignedI32).ok_or_else(|| {
                                 self.overflow_fault(file_id, line, "-", 0, i128::from(i))
                             })
                         }
+                        KVal::SignedI32(i) => Ok(KVal::Int(-i128::from(i))),
                         _ => Ok(KVal::Unknown),
                     },
                     UnaryOp::Not => Ok(v.as_bool().map_or(KVal::Unknown, |b| KVal::Bool(!b))),
@@ -944,11 +1042,63 @@ impl<'a> KernelVm<'a> {
                 let v = self.eval_expr(file_id, inner, line, env, depth)?;
                 let lang = self.graph.files[file_id].language;
                 if let KVal::SignedI32(i) = v
-                    && !classify_type(lang, ty).is_signed_int32()
+                    && !is_signed_i32_type(&parse_type(lang, ty))
                 {
                     return Ok(KVal::Int(i128::from(i)));
                 }
                 Ok(v)
+            }
+            HirExpr::SizeOf {
+                operand,
+                is_alignof,
+                ..
+            } => {
+                let lang = self.graph.files[file_id].language;
+                let resolved_ty = match operand {
+                    SizeOfOperand::Type(ty_str) => {
+                        let trimmed = ty_str.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            let parsed = parse_type(lang, trimmed);
+                            if parsed.kind == HirTypeKind::Named
+                                && parsed.pointer_depth == 0
+                                && parsed.array_dims.is_empty()
+                                && let Some(&cid) = env.get(trimmed)
+                            {
+                                self.cell_types.get(cid).cloned().flatten()
+                            } else {
+                                Some(parsed)
+                            }
+                        }
+                    }
+                    SizeOfOperand::Expr(inner) => self.resolve_expr_type(file_id, env, inner),
+                };
+                let bytes = resolved_ty.as_ref().and_then(|ty| {
+                    if *is_alignof {
+                        type_align_size(ty)
+                    } else {
+                        type_byte_size(ty)
+                    }
+                });
+                match bytes {
+                    Some(n) => Ok(KVal::Int(n as i128)),
+                    None => Ok(KVal::Unknown),
+                }
+            }
+            HirExpr::Delete { expr: inner, .. } => {
+                let val = self.eval_expr(file_id, inner, line, env, depth)?;
+                if self.spec.has_manual_memory {
+                    return self.dealloc_ptr(file_id, line, &val);
+                }
+                Ok(KVal::Null)
+            }
+            HirExpr::Comma { exprs, .. } => {
+                let mut last = KVal::Null;
+                for e in exprs {
+                    last = self.eval_expr(file_id, e, line, env, depth)?;
+                }
+                Ok(last)
             }
             HirExpr::Call {
                 callee,
@@ -960,6 +1110,10 @@ impl<'a> KernelVm<'a> {
                     let leaf = callee_leaf(callee);
                     if self.graph.resolve_class(file_id, leaf).is_some() {
                         return Ok(self.instantiate_class(file_id, leaf, depth));
+                    }
+                    if self.spec.has_manual_memory {
+                        let bid = self.alloc_block(BlockCapacity::Unknown);
+                        return Ok(KVal::Ptr(bid));
                     }
                     return Ok(KVal::Unknown);
                 }
@@ -988,8 +1142,10 @@ impl<'a> KernelVm<'a> {
                 if let (Some(a), Some(b)) = (lv.as_int(), rv.as_str()) {
                     return Ok(KVal::Str(format!("{a}{b}")));
                 }
-                if self.spec.has_signed_int_overflow
-                    && (matches!(lv, KVal::SignedI32(_)) || matches!(rv, KVal::SignedI32(_)))
+                if matches!(
+                    self.sem.signed_int_overflow,
+                    IntOverflowBehavior::UndefinedBehavior | IntOverflowBehavior::Trap
+                ) && (matches!(lv, KVal::SignedI32(_)) || matches!(rv, KVal::SignedI32(_)))
                     && let (Some(a), Some(b)) = (lv.as_int(), rv.as_int())
                 {
                     let sum = a + b;
@@ -1004,8 +1160,10 @@ impl<'a> KernelVm<'a> {
                 Ok(KVal::Unknown)
             }
             BinOp::Sub => {
-                if self.spec.has_signed_int_overflow
-                    && (matches!(lv, KVal::SignedI32(_)) || matches!(rv, KVal::SignedI32(_)))
+                if matches!(
+                    self.sem.signed_int_overflow,
+                    IntOverflowBehavior::UndefinedBehavior | IntOverflowBehavior::Trap
+                ) && (matches!(lv, KVal::SignedI32(_)) || matches!(rv, KVal::SignedI32(_)))
                     && let (Some(a), Some(b)) = (lv.as_int(), rv.as_int())
                 {
                     let diff = a - b;
@@ -1020,8 +1178,10 @@ impl<'a> KernelVm<'a> {
                 Ok(KVal::Unknown)
             }
             BinOp::Mul => {
-                if self.spec.has_signed_int_overflow
-                    && (matches!(lv, KVal::SignedI32(_)) || matches!(rv, KVal::SignedI32(_)))
+                if matches!(
+                    self.sem.signed_int_overflow,
+                    IntOverflowBehavior::UndefinedBehavior | IntOverflowBehavior::Trap
+                ) && (matches!(lv, KVal::SignedI32(_)) || matches!(rv, KVal::SignedI32(_)))
                     && let (Some(a), Some(b)) = (lv.as_int(), rv.as_int())
                 {
                     let prod = a.checked_mul(b);
@@ -1103,6 +1263,102 @@ impl<'a> KernelVm<'a> {
         }
     }
 
+    fn bind_call_params(
+        &mut self,
+        ctx: CallBindCtx<'_>,
+        caller_env: &mut Env,
+        sub_env: &mut Env,
+    ) -> Result<(), Control> {
+        let callee_lang = self.graph.files[ctx.callee_fid].language;
+        let mut pos_params = ctx
+            .params
+            .iter()
+            .filter(|p| !(ctx.skip_receiver && axioms::is_receiver_ident(&p.name)));
+        for a in ctx.args {
+            if let Some(ref kw) = a.name {
+                let v =
+                    self.eval_expr(ctx.caller_fid, &a.value, ctx.line, caller_env, ctx.depth)?;
+                let ty = ctx
+                    .params
+                    .iter()
+                    .find(|p| p.name == *kw)
+                    .and_then(|p| p.parsed_type(callee_lang));
+                self.bind_typed(sub_env, kw.clone(), v, ty);
+                continue;
+            }
+            if let Some(p) = pos_params.next() {
+                let is_alias = matches!(
+                    p.mode,
+                    HirParamMode::ByRef | HirParamMode::ByMutRef | HirParamMode::Out
+                );
+                if is_alias
+                    && let HirExpr::Ident { name, .. } = &a.value
+                    && let Some(&caller_cid) = caller_env.get(name)
+                {
+                    if matches!(p.mode, HirParamMode::ByMutRef | HirParamMode::Out)
+                        && matches!(self.cells[caller_cid], KVal::Uninit)
+                    {
+                        self.cells[caller_cid] = KVal::Unknown;
+                    }
+                    sub_env.insert(p.name.clone(), caller_cid);
+                    if self.cell_types[caller_cid].is_none() {
+                        self.cell_types[caller_cid] = p.parsed_type(callee_lang);
+                    }
+                    continue;
+                }
+                let mut v =
+                    self.eval_expr(ctx.caller_fid, &a.value, ctx.line, caller_env, ctx.depth)?;
+                let param_ty = p.parsed_type(callee_lang).or_else(|| {
+                    if let HirExpr::Ident { name, .. } = &a.value {
+                        caller_env
+                            .get(name)
+                            .and_then(|&cid| self.cell_types.get(cid).cloned().flatten())
+                    } else {
+                        None
+                    }
+                });
+                if self.spec.has_manual_memory
+                    && param_ty.as_ref().is_some_and(is_signed_i32_type)
+                    && let KVal::Int(i) = v
+                    && let Ok(i32v) = i32::try_from(i)
+                {
+                    v = KVal::SignedI32(i32v);
+                }
+                self.bind_typed(sub_env, p.name.clone(), v, param_ty);
+            } else {
+                let _ =
+                    self.eval_expr(ctx.caller_fid, &a.value, ctx.line, caller_env, ctx.depth)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn dealloc_ptr(&mut self, file_id: usize, line: u32, val: &KVal) -> Result<KVal, Control> {
+        match val {
+            KVal::Null => Ok(KVal::Null),
+            KVal::Ptr(bid) => {
+                if let Some(block) = self.heap.get_mut(*bid) {
+                    if let HeapState::Freed(first_line) = block.state {
+                        return Err(Control::Fault(ConcreteFault {
+                            file: self.graph.files[file_id].path.clone(),
+                            line,
+                            kind: ViolationKind::DoubleFree,
+                            summary: format!(
+                                "Concrete HIR replay double-freed block #{bid} (freed at L{first_line}, again at L{line})"
+                            ),
+                            eval_detail: format!(
+                                "free(blk#{bid})@L{first_line} -> free(blk#{bid})@L{line}"
+                            ),
+                        }));
+                    }
+                    block.state = HeapState::Freed(line);
+                }
+                Ok(KVal::Null)
+            }
+            _ => Ok(KVal::Null),
+        }
+    }
+
     fn eval_call(
         &mut self,
         file_id: usize,
@@ -1114,6 +1370,42 @@ impl<'a> KernelVm<'a> {
     ) -> Result<KVal, Control> {
         let leaf = callee_leaf(callee);
         let is_method = matches!(callee, HirExpr::Field { .. });
+
+        // 0. ISO C `exit` (irreducible noreturn)
+        if self.spec.has_manual_memory && axioms::is_c_exit(leaf) && !is_method {
+            for a in args {
+                let _ = self.eval_expr(file_id, &a.value, line, env, depth)?;
+            }
+            return Err(Control::Exited);
+        }
+
+        // 1a. REAL REPO FUNCTION CALL (same-file or unambiguous cross-file HIR replay)
+        if depth < MAX_CALL_DEPTH
+            && let HirExpr::Ident { name, .. } = callee
+            && let Some((callee_fid, callee_fn)) = self.graph.resolve_fn(file_id, name)
+        {
+            let params = callee_fn.params.clone();
+            let body = callee_fn.body.clone();
+            let mut sub_env = Env::new();
+            self.bind_call_params(
+                CallBindCtx {
+                    caller_fid: file_id,
+                    callee_fid,
+                    params: &params,
+                    args,
+                    skip_receiver: false,
+                    line,
+                    depth,
+                },
+                env,
+                &mut sub_env,
+            )?;
+            return match self.exec_stmts(callee_fid, &body, &mut sub_env, depth + 1) {
+                Control::Return(rv) => Ok(rv),
+                Control::Next => Ok(KVal::Null),
+                other => Err(other),
+            };
+        }
 
         let recv_cell_id = if let HirExpr::Field { base, .. } = callee
             && let HirExpr::Ident { name, .. } = base.as_ref()
@@ -1127,38 +1419,6 @@ impl<'a> KernelVm<'a> {
         } else {
             KVal::Unknown
         };
-        let mut arg_vals = Vec::with_capacity(args.len());
-        for a in args {
-            arg_vals.push(self.eval_expr(file_id, &a.value, line, env, depth)?);
-        }
-
-        // 0. ISO C `exit` (irreducible noreturn)
-        if self.spec.has_manual_memory && axioms::is_c_exit(leaf) {
-            return Err(Control::Exited);
-        }
-
-        // 1a. REAL REPO FUNCTION CALL (same-file or unambiguous cross-file HIR replay)
-        if depth < MAX_CALL_DEPTH
-            && let HirExpr::Ident { name, .. } = callee
-            && let Some((callee_fid, callee_fn)) = self.graph.resolve_fn(file_id, name)
-        {
-            let params = callee_fn.params.clone();
-            let body = callee_fn.body.clone();
-            let mut sub_env = Env::new();
-            for (p, v) in params.iter().zip(arg_vals.iter()) {
-                self.bind(&mut sub_env, p.name.clone(), v.clone());
-            }
-            for (a, v) in args.iter().zip(arg_vals.iter()) {
-                if let Some(ref kw) = a.name {
-                    self.bind(&mut sub_env, kw.clone(), v.clone());
-                }
-            }
-            return match self.exec_stmts(callee_fid, &body, &mut sub_env, depth + 1) {
-                Control::Return(rv) => Ok(rv),
-                Control::Next => Ok(KVal::Null),
-                other => Err(other),
-            };
-        }
 
         // 1b. REAL REPO METHOD CALL (same-class, `this.m(...)`, `obj.m(...)`, or cross-file)
         if depth < MAX_CALL_DEPTH && is_method {
@@ -1184,26 +1444,44 @@ impl<'a> KernelVm<'a> {
                     sub_env.insert("this".to_string(), rcid);
                     sub_env.insert("self".to_string(), rcid);
                 }
-                let mut arg_iter = arg_vals.iter();
-                for p in &params {
-                    if axioms::is_receiver_ident(&p.name) {
-                        continue;
-                    }
-                    if let Some(v) = arg_iter.next() {
-                        self.bind(&mut sub_env, p.name.clone(), v.clone());
-                    }
-                }
-                for (a, v) in args.iter().zip(arg_vals.iter()) {
-                    if let Some(ref kw) = a.name {
-                        self.bind(&mut sub_env, kw.clone(), v.clone());
-                    }
-                }
+                self.bind_call_params(
+                    CallBindCtx {
+                        caller_fid: file_id,
+                        callee_fid,
+                        params: &params,
+                        args,
+                        skip_receiver: true,
+                        line,
+                        depth,
+                    },
+                    env,
+                    &mut sub_env,
+                )?;
                 return match self.exec_stmts(callee_fid, &body, &mut sub_env, depth + 1) {
                     Control::Return(rv) => Ok(rv),
                     Control::Next => Ok(KVal::Null),
                     other => Err(other),
                 };
             }
+        }
+
+        let is_c_alloc_or_free =
+            self.spec.has_manual_memory && (axioms::is_c_malloc(leaf) || axioms::is_c_free(leaf));
+        let mut arg_vals = Vec::with_capacity(args.len());
+        for a in args {
+            if self.spec.has_manual_memory
+                && !is_c_alloc_or_free
+                && let HirExpr::Ident { name, .. } = &a.value
+                && let Some(&cid) = env.get(name)
+                && matches!(self.cells.get(cid), Some(KVal::Uninit))
+            {
+                // In C/C++, unknown external calls or preprocessor macros may take
+                // an uninitialized lvalue by name and initialize it without `&`.
+                self.cells[cid] = KVal::Unknown;
+                arg_vals.push(KVal::Unknown);
+                continue;
+            }
+            arg_vals.push(self.eval_expr(file_id, &a.value, line, env, depth)?);
         }
 
         // 2. ISO C irreducible heap allocator/deallocator (`malloc`, `free`)
@@ -1214,38 +1492,20 @@ impl<'a> KernelVm<'a> {
                 if self.fail_alloc_at == Some(idx) {
                     return Ok(KVal::Null);
                 }
-                let cap = arg_vals
+                let capacity = match arg_vals
                     .first()
                     .and_then(KVal::as_int)
                     .and_then(|n| usize::try_from(n).ok())
-                    .unwrap_or(64);
-                let bid = self.alloc_block(cap);
+                {
+                    Some(bytes) => BlockCapacity::Bytes(bytes),
+                    None => BlockCapacity::Unknown,
+                };
+                let bid = self.alloc_block(capacity);
                 return Ok(KVal::Ptr(bid));
             }
             if axioms::is_c_free(leaf) {
                 if let Some(val) = arg_vals.first() {
-                    match val {
-                        KVal::Null => return Ok(KVal::Null),
-                        KVal::Ptr(bid) => {
-                            if let Some(block) = self.heap.get_mut(*bid) {
-                                if let HeapState::Freed(first_line) = block.state {
-                                    return Err(Control::Fault(ConcreteFault {
-                                        file: self.graph.files[file_id].path.clone(),
-                                        line,
-                                        kind: ViolationKind::DoubleFree,
-                                        summary: format!(
-                                            "Concrete HIR replay double-freed block #{bid} (freed at L{first_line}, again at L{line})"
-                                        ),
-                                        eval_detail: format!(
-                                            "free(blk#{bid})@L{first_line} -> free(blk#{bid})@L{line}"
-                                        ),
-                                    }));
-                                }
-                                block.state = HeapState::Freed(line);
-                            }
-                        }
-                        _ => {}
-                    }
+                    return self.dealloc_ptr(file_id, line, val);
                 }
                 return Ok(KVal::Null);
             }
@@ -1333,6 +1593,48 @@ impl<'a> KernelVm<'a> {
         }
     }
 
+    fn resolve_expr_type(&self, file_id: usize, env: &Env, expr: &HirExpr) -> Option<HirType> {
+        match expr {
+            HirExpr::Ident { name, .. } => env
+                .get(name)
+                .and_then(|&cid| self.cell_types.get(cid).cloned().flatten()),
+            HirExpr::Deref { expr: inner, .. } => self
+                .resolve_expr_type(file_id, env, inner)
+                .and_then(|t| deref_type(&t)),
+            HirExpr::Index { base, .. } => self
+                .resolve_expr_type(file_id, env, base)
+                .and_then(|t| deref_type(&t)),
+            HirExpr::Cast { ty, .. } => {
+                let lang = self.graph.files[file_id].language;
+                Some(parse_type(lang, ty))
+            }
+            _ => None,
+        }
+    }
+
+    fn ptr_element_capacity(
+        &self,
+        file_id: usize,
+        env: &Env,
+        base: &HirExpr,
+        bid: usize,
+    ) -> Option<usize> {
+        let block = self.heap.get(bid)?;
+        match block.capacity {
+            BlockCapacity::Elements(len) => Some(len),
+            BlockCapacity::Bytes(byte_cap) => {
+                let base_ty = self.resolve_expr_type(file_id, env, base)?;
+                let elem_ty = deref_type(&base_ty)?;
+                let elem_size = type_byte_size(&elem_ty)?;
+                if elem_size == 0 {
+                    return None;
+                }
+                Some(byte_cap / elem_size)
+            }
+            BlockCapacity::Unknown => None,
+        }
+    }
+
     fn check_index_op(
         &self,
         file_id: usize,
@@ -1354,10 +1656,14 @@ impl<'a> KernelVm<'a> {
         let Some(idx) = idx_val.as_int() else {
             return Control::Next;
         };
-        let cap = match self.read_var(env, &var) {
-            Some(KVal::Ptr(bid)) => self.heap.get(*bid).map(|b| b.capacity),
-            Some(KVal::List(v)) => Some(v.len()),
-            _ => None,
+        let cap = if let HirExpr::Ident { name, .. } = base {
+            match self.read_var(env, name) {
+                Some(KVal::Ptr(bid)) => self.ptr_element_capacity(file_id, env, base, *bid),
+                Some(KVal::List(v)) => Some(v.len()),
+                _ => None,
+            }
+        } else {
+            None
         };
         let Some(capacity) = cap else {
             return Control::Next;
@@ -1438,7 +1744,7 @@ fn verify_p1_proof(
 ) -> Option<VerifiedWitness> {
     let atk_inputs = proof.attack_inputs.as_ref()?;
 
-    let mut vm_benign = KernelVm::new(graph, spec, proof);
+    let mut vm_benign = KernelVm::new(graph, gf.language, spec, proof);
     let _ = vm_benign.run_entry(
         proof.file_id,
         proof.class_name.as_deref(),
@@ -1451,7 +1757,7 @@ fn verify_p1_proof(
         .iter()
         .find(|o| o.line == proof.target_line && o.kind == proof.claimed_violation)?;
 
-    let mut vm_attack = KernelVm::new(graph, spec, proof);
+    let mut vm_attack = KernelVm::new(graph, gf.language, spec, proof);
     let _ = vm_attack.run_entry(
         proof.file_id,
         proof.class_name.as_deref(),
@@ -1498,7 +1804,7 @@ fn verify_p2_p3_proof(
     spec: LangSpec,
     proof: &ProofObject,
 ) -> Option<VerifiedWitness> {
-    let mut vm = KernelVm::new(graph, spec, proof);
+    let mut vm = KernelVm::new(graph, gf.language, spec, proof);
     let ctrl = vm.run_entry(
         proof.file_id,
         proof.class_name.as_deref(),
@@ -1617,6 +1923,41 @@ fn deref_ident(expr: &HirExpr) -> Option<String> {
         HirExpr::Ident { name, .. } => Some(name.clone()),
         HirExpr::Deref { expr: inner, .. } => deref_ident(inner),
         _ => None,
+    }
+}
+
+fn is_signed_i32_type(ty: &HirType) -> bool {
+    ty.is_signed_int() == Some(true) && ty.bit_width() == Some(32)
+}
+
+fn type_byte_size(ty: &HirType) -> Option<usize> {
+    let elem = ty.element_byte_size()?;
+    if ty.array_dims.is_empty() {
+        return Some(elem);
+    }
+    let mut total = elem;
+    for dim in &ty.array_dims {
+        let d = (*dim)?;
+        total = total.checked_mul(d)?;
+    }
+    Some(total)
+}
+
+fn type_align_size(ty: &HirType) -> Option<usize> {
+    ty.element_byte_size().map(|b| b.min(8))
+}
+
+fn deref_type(ty: &HirType) -> Option<HirType> {
+    if !ty.array_dims.is_empty() {
+        let mut next = ty.clone();
+        next.array_dims.remove(0);
+        Some(next)
+    } else if ty.pointer_depth > 0 {
+        let mut next = ty.clone();
+        next.pointer_depth -= 1;
+        Some(next)
+    } else {
+        None
     }
 }
 

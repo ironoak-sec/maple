@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use ironoak_hir::{
-    BinOp, HirExpr, HirFn, HirStmt, HirTarget, classify_type, parse_c_fixed_array_len,
+    BinOp, HirExpr, HirFn, HirStmt, HirTarget, classify_type, parse_c_fixed_array_len, parse_type,
 };
 use maple_core::axioms;
 use maple_core::{CodeGraph, GraphFile, ResolvedEntry};
@@ -167,7 +167,12 @@ fn collect_sites(
                 target, ty, init, ..
             } => {
                 if let HirTarget::Ident(var) = target {
-                    if let Some(cap) = parse_c_fixed_array_len(gf.line_text(line), var) {
+                    if let Some(cap) =
+                        parse_c_fixed_array_len(gf.line_text(line), var).or_else(|| {
+                            ty.as_deref()
+                                .and_then(|t| parse_type(gf.language, t).fixed_array_len())
+                        })
+                    {
                         out.array_caps.push(cap);
                     }
                     if init.is_none()
@@ -301,6 +306,18 @@ fn collect_sites(
             HirStmt::Block { stmts: inner, .. } => {
                 collect_sites(graph, file_id, inner, out, call_depth, ast_depth + 1);
             }
+            HirStmt::Label {
+                stmt: Some(inner), ..
+            } => {
+                collect_sites(
+                    graph,
+                    file_id,
+                    std::slice::from_ref(inner.as_ref()),
+                    out,
+                    call_depth,
+                    ast_depth + 1,
+                );
+            }
             _ => {}
         }
     }
@@ -364,6 +381,17 @@ fn collect_expr_sites(
         HirExpr::AssignExpr { value, .. } => {
             collect_expr_sites(graph, file_id, value, line, out, call_depth, ast_depth + 1);
         }
+        HirExpr::Delete { expr: inner, .. } => {
+            out.free_lines.push(line);
+            collect_expr_sites(graph, file_id, inner, line, out, call_depth, ast_depth + 1);
+        }
+        HirExpr::Comma { exprs, .. } => {
+            for e in exprs {
+                collect_expr_sites(graph, file_id, e, line, out, call_depth, ast_depth + 1);
+            }
+        }
+        // Compile-time `sizeof`/`alignof` does not evaluate or read its operand.
+        HirExpr::SizeOf { .. } => {}
         HirExpr::Ternary {
             cond,
             then_expr,
@@ -651,13 +679,10 @@ fn propose_c_proofs(
         }
     }
 
-    if !sites.array_caps.is_empty() && !int_params.is_empty() {
-        let max_cap = *sites.array_caps.iter().max().unwrap_or(&16) as i128;
-        let oob_inputs: Vec<(String, ConcreteVal)> = int_params
-            .iter()
-            .map(|p| (p.clone(), ConcreteVal::Int(max_cap)))
-            .collect();
-        for &line in dedup_lines(&sites.index_write_lines).iter() {
+    let idx_write_lines = dedup_lines(&sites.index_write_lines);
+    let idx_read_lines = dedup_lines(&sites.index_read_lines);
+    if !idx_write_lines.is_empty() || !idx_read_lines.is_empty() {
+        for &line in &idx_write_lines {
             ctx.submit(
                 graph,
                 ProofObject {
@@ -666,7 +691,7 @@ fn propose_c_proofs(
                     fn_name: resolved.fn_name.clone(),
                     class_name: resolved.class_name.clone(),
                     local_fn: None,
-                    inputs: oob_inputs.clone(),
+                    inputs: default_inputs.clone(),
                     attack_inputs: None,
                     fail_alloc_at: None,
                     pp_env: Vec::new(),
@@ -675,7 +700,7 @@ fn propose_c_proofs(
                 },
             );
         }
-        for &line in dedup_lines(&sites.index_read_lines).iter() {
+        for &line in &idx_read_lines {
             ctx.submit(
                 graph,
                 ProofObject {
@@ -684,7 +709,7 @@ fn propose_c_proofs(
                     fn_name: resolved.fn_name.clone(),
                     class_name: resolved.class_name.clone(),
                     local_fn: None,
-                    inputs: oob_inputs.clone(),
+                    inputs: default_inputs.clone(),
                     attack_inputs: None,
                     fail_alloc_at: None,
                     pp_env: Vec::new(),
@@ -693,15 +718,13 @@ fn propose_c_proofs(
                 },
             );
         }
-    }
-
-    if spec.has_signed_int_overflow && !int_params.is_empty() && !sites.arith_lines.is_empty() {
-        for extreme in [i128::from(i32::MAX), i128::from(i32::MIN)] {
-            let ext_inputs: Vec<(String, ConcreteVal)> = int_params
+        if !sites.array_caps.is_empty() && !int_params.is_empty() {
+            let max_cap = *sites.array_caps.iter().max().unwrap_or(&16) as i128;
+            let oob_inputs: Vec<(String, ConcreteVal)> = int_params
                 .iter()
-                .map(|p| (p.clone(), ConcreteVal::Int(extreme)))
+                .map(|p| (p.clone(), ConcreteVal::Int(max_cap)))
                 .collect();
-            for &line in dedup_lines(&sites.arith_lines).iter() {
+            for &line in &idx_write_lines {
                 ctx.submit(
                     graph,
                     ProofObject {
@@ -710,24 +733,39 @@ fn propose_c_proofs(
                         fn_name: resolved.fn_name.clone(),
                         class_name: resolved.class_name.clone(),
                         local_fn: None,
-                        inputs: ext_inputs.clone(),
+                        inputs: oob_inputs.clone(),
                         attack_inputs: None,
                         fail_alloc_at: None,
                         pp_env: Vec::new(),
                         target_line: line,
-                        claimed_violation: ViolationKind::SignedIntOverflow,
+                        claimed_violation: ViolationKind::BufferOverflow,
+                    },
+                );
+            }
+            for &line in &idx_read_lines {
+                ctx.submit(
+                    graph,
+                    ProofObject {
+                        file_id: resolved.file_id,
+                        entry: resolved.entry.clone(),
+                        fn_name: resolved.fn_name.clone(),
+                        class_name: resolved.class_name.clone(),
+                        local_fn: None,
+                        inputs: oob_inputs.clone(),
+                        attack_inputs: None,
+                        fail_alloc_at: None,
+                        pp_env: Vec::new(),
+                        target_line: line,
+                        claimed_violation: ViolationKind::OutOfBoundsRead,
                     },
                 );
             }
         }
     }
 
-    if spec.has_div_by_zero_trap && !int_params.is_empty() && !sites.div_lines.is_empty() {
-        let zero_inputs: Vec<(String, ConcreteVal)> = int_params
-            .iter()
-            .map(|p| (p.clone(), ConcreteVal::Int(0)))
-            .collect();
-        for &line in dedup_lines(&sites.div_lines).iter() {
+    if spec.has_signed_int_overflow && !sites.arith_lines.is_empty() {
+        let arith_lines = dedup_lines(&sites.arith_lines);
+        for &line in &arith_lines {
             ctx.submit(
                 graph,
                 ProofObject {
@@ -736,12 +774,105 @@ fn propose_c_proofs(
                     fn_name: resolved.fn_name.clone(),
                     class_name: resolved.class_name.clone(),
                     local_fn: None,
-                    inputs: zero_inputs.clone(),
+                    inputs: default_inputs.clone(),
+                    attack_inputs: None,
+                    fail_alloc_at: None,
+                    pp_env: Vec::new(),
+                    target_line: line,
+                    claimed_violation: ViolationKind::SignedIntOverflow,
+                },
+            );
+        }
+        if !int_params.is_empty() {
+            for extreme in [i128::from(i32::MAX), i128::from(i32::MIN)] {
+                let ext_inputs: Vec<(String, ConcreteVal)> = int_params
+                    .iter()
+                    .map(|p| (p.clone(), ConcreteVal::Int(extreme)))
+                    .collect();
+                for &line in &arith_lines {
+                    ctx.submit(
+                        graph,
+                        ProofObject {
+                            file_id: resolved.file_id,
+                            entry: resolved.entry.clone(),
+                            fn_name: resolved.fn_name.clone(),
+                            class_name: resolved.class_name.clone(),
+                            local_fn: None,
+                            inputs: ext_inputs.clone(),
+                            attack_inputs: None,
+                            fail_alloc_at: None,
+                            pp_env: Vec::new(),
+                            target_line: line,
+                            claimed_violation: ViolationKind::SignedIntOverflow,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    if spec.has_div_by_zero_trap && !sites.div_lines.is_empty() {
+        let div_lines = dedup_lines(&sites.div_lines);
+        for &line in &div_lines {
+            ctx.submit(
+                graph,
+                ProofObject {
+                    file_id: resolved.file_id,
+                    entry: resolved.entry.clone(),
+                    fn_name: resolved.fn_name.clone(),
+                    class_name: resolved.class_name.clone(),
+                    local_fn: None,
+                    inputs: default_inputs.clone(),
                     attack_inputs: None,
                     fail_alloc_at: None,
                     pp_env: Vec::new(),
                     target_line: line,
                     claimed_violation: ViolationKind::DivisionByZero,
+                },
+            );
+        }
+        if !int_params.is_empty() {
+            let zero_inputs: Vec<(String, ConcreteVal)> = int_params
+                .iter()
+                .map(|p| (p.clone(), ConcreteVal::Int(0)))
+                .collect();
+            for &line in &div_lines {
+                ctx.submit(
+                    graph,
+                    ProofObject {
+                        file_id: resolved.file_id,
+                        entry: resolved.entry.clone(),
+                        fn_name: resolved.fn_name.clone(),
+                        class_name: resolved.class_name.clone(),
+                        local_fn: None,
+                        inputs: zero_inputs.clone(),
+                        attack_inputs: None,
+                        fail_alloc_at: None,
+                        pp_env: Vec::new(),
+                        target_line: line,
+                        claimed_violation: ViolationKind::DivisionByZero,
+                    },
+                );
+            }
+        }
+    }
+
+    if sites.has_uninit_decl && !sites.read_lines.is_empty() {
+        for &line in dedup_lines(&sites.read_lines).iter() {
+            ctx.submit(
+                graph,
+                ProofObject {
+                    file_id: resolved.file_id,
+                    entry: resolved.entry.clone(),
+                    fn_name: resolved.fn_name.clone(),
+                    class_name: resolved.class_name.clone(),
+                    local_fn: None,
+                    inputs: default_inputs.clone(),
+                    attack_inputs: None,
+                    fail_alloc_at: None,
+                    pp_env: Vec::new(),
+                    target_line: line,
+                    claimed_violation: ViolationKind::UninitRead,
                 },
             );
         }
