@@ -83,5 +83,5 @@ jobs:
         run: cargo test --workspace --profile ci --target ${{ matrix.target }}
       - name: Smoke-test Maple CLI
         run: |
-          cargo run --profile ci --target ${{ matrix.target }} -- version
-          cargo run --profile ci --target ${{ matrix.target }} -- rules
+          cargo run --profile ci --target ${{ matrix.target }} -p maple --bin maple -- --help
+          cargo run --profile ci --target ${{ matrix.target }} -p maple --bin maple -- scan crates/maple/src --format json

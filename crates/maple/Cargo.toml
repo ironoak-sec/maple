@@ -3,19 +3,9 @@ name = "maple"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
-description = "Zero-dependency, assembly-powered polyglot SAST engine built on Ironoak"
+publish = false
 
 [dependencies]
-ironoak.workspace = true
-ironoak-ir.workspace = true
-maple-abi.workspace = true
-maple-runtime.workspace = true
-maple-lower.workspace = true
-maple-ir.workspace = true
-maple-value.workspace = true
-maple-typestate.workspace = true
-maple-dataflow.workspace = true
-maple-posture.workspace = true
-maple-mir.workspace = true
-maple-nn.workspace = true
+maple-core = { path = "../maple-core" }
+maple-graph = { path = "../maple-graph" }
+maple-prover = { path = "../maple-prover" }

@@ -1,190 +1,197 @@
-# Maple Architecture — Two-Stage Pure-Assembly Neuro-Symbolic SAST
+# Maple v3 Architecture — Constructive Witness `(E, pi, x)` SAST
 
-Maple is a **zero-dependency, two-stage polyglot SAST engine** built over [Ironoak](https://github.com/ironoak-sec/ironoak)'s 23-language assembly CST parser. It combines:
-
-- **Stage 1 (100% Deterministic Symbolic Code — Zero ML):** Hand-written assembly CST parsing, unified MIR lowering, 4 core formal primitive engines (`dataflow`, `typestate`, `value`, `posture`), whole-repo invariant mining, and an under-approximating Concrete MIR Witness VM.
-- **Stage 2 (100% Pure-Assembly CPU Neural Runtime — Zero PyTorch/ONNX/C++):** Optional local transformer verification & discovery (`crates/maple-nn`) executing in hand-written **ARMv9 `SME2` / `SME` / `I8MM` / `SDOT` / `NEON`** and **x86_64 `AVX2+FMA` / `SSE2`** assembly — supporting both distilled models (`36.4–79.0 MB` `MAPLENN2 Q4_0`) and zero-gradient **Weight-Space Programmed (WSP)** circuits (`3.3 MiB`).
+This document explains the mathematical model, crate boundaries, formal oracles, and roadmap for **Maple v3**.
 
 ---
 
-## 1. End-to-End Two-Stage Pipeline
+## 1. The Core Inversion: From Over-Approximation to Constructive Proof
 
-Stage 1 performs all deterministic parsing, formal dataflow/typestate/value/posture analysis, and concrete witness proving. Any finding backed by a formal proof (`[Maple-VM witness:]`, `Maple-CEGAR witness`, differential AST proof) or deterministic P1/P2/P4 rule **bypasses Stage 2 untouched**. Stage 2 only judges unproven, over-approximating memory, numeric, and return-check candidates (or optionally runs in discovery mode via `--nn-discover-model`).
+Traditional SAST tries to answer a **universal** question: *"Can I prove this program has NO bugs?"* Because Rice's Theorem makes universal verification undecidable, traditional engines over-approximate (`may-taint`, `may-alias`, `may-overflow`). Whenever real production code uses an idiom the engine did not anticipate, over-approximation emits a **false positive**, trapping engineering teams in an endless whack-a-mole loop of framework-specific rules and suppressions.
+
+Maple v3 inverts the problem — the exact architectural shift that allowed automated theorem provers (e.g., AlphaProof + Lean) to solve competition mathematics:
+
+> **Separate *Search* (finding a candidate proof) from *Verification* (checking the proof in a formal oracle).**
+
+```mermaid
+flowchart TB
+    subgraph ProofBoundary["Compile-Time Enforced Proof Boundary"]
+        direction LR
+        Prover["maple-prover\n(Untrusted Search)\nCannot construct VerifiedWitness"]
+        Oracle["maple-oracle\n(Trusted Formal Kernel O_lang)\nHolds OracleMint capability"]
+        Finding["maple_core::Finding\nRequires VerifiedWitness(E, pi, x)"]
+
+        Prover -->|"Candidate (E, pi, x)"| Oracle
+        Oracle -->|"Pass: mint()"| Finding
+        Oracle -->|"Fail: None"| Refuted["Refuted Candidate\n(Counted, Never Reported)"]
+    end
+```
+
+### Why This Changes the Scaling Law
+
+1. **False positives are bounded by the oracle, not the searcher.** If `maple-prover` explores a wild candidate path or tries an aggressive heuristic, `maple-oracle` refuses to mint a `VerifiedWitness` unless the concrete witness `(E, pi, x)` actually violates `O_lang`.
+2. **Recall scales monotonically.** Upgrading search (deeper interprocedural slicing, SMT constraint solving, or `maple-nn` neural search guidance) can only discover *more* valid witnesses without breaking precision on clean repos like Django.
+3. **Zero whack-a-mole rules.** Instead of listing thousands of framework quirks, every primitive is defined by an objective mathematical specification.
+
+---
+
+## 2. Crate Dependency Graph & Responsibilities
+
+```mermaid
+graph TD
+    Core["maple-core\n(#![forbid(unsafe_code)])\nPrimitive, LangSpec, EntryPoint,\nOracleMint -> VerifiedWitness, Finding"]
+    Ironoak["ironoak + ironoak-hir\n(Assembly CSTs + Pure-Syntax HIR)"]
+    Graph["maple-graph\n(#![forbid(unsafe_code)])\nParallel Parse + Strict Entry Discovery E"]
+    Oracle["maple-oracle\n(#![forbid(unsafe_code)])\nP1 AST/Path/Origin + P2 Typestate + P3 Arith"]
+    Prover["maple-prover\n(#![forbid(unsafe_code)])\nP1/P2/P3 Candidate Synthesizers + Guard Joins"]
+    NN["maple-nn\n(Pure-Assembly ARMv9 SME2 / x86 AVX2)\nFuture Neural Search Policy"]
+    CLI["maple\n(#![forbid(unsafe_code)])\nFacade + CLI + Django/C Witness Suite"]
+
+    Graph --> Core
+    Graph --> Ironoak
+    Oracle --> Core
+    Oracle --> Ironoak
+    Prover --> Core
+    Prover --> Graph
+    Prover --> Oracle
+    Prover --> Ironoak
+    CLI --> Core
+    CLI --> Graph
+    CLI --> Prover
+```
+
+---
+
+## 3. Strict External Entry-Point Discovery (`E` in `maple-graph`)
+
+A bug witness `(E, pi, x)` is only real if an attacker can actually supply `x` at an external trust boundary `E`. Maple v2 produced hundreds of false positives on Django because it treated internal database drivers (`CursorWrapper.execute`) and local developer CLI tools (`manage.py shell` reading `sys.stdin`) as public HTTP endpoints.
+
+`maple-graph` enforces a strict boundary gate before any proving begins:
 
 ```mermaid
 flowchart TD
-    SRC["Source Repository (23 Languages)"] --> PARSE["Ironoak Assembly CST Parser (aarch64.S / x86_64.S)"]
-    PARSE --> HIR["ironoak-hir: Pure-Syntax Universal HIR (Zero Security Logic)"]
-    HIR --> MIR["maple-ir: Polyglot MIR CFG Lowerer (SSA/Locals, C Multi-Word Types, Fn-Ptrs)"]
+    Fn["Function / Method in HIR"] --> Lang{"Target Language"}
+    Lang -->|"C / C++"| CCheck{"main() or non-static\nexported function?"}
+    CCheck -->|"Yes"| CE["EntryKind::CEntryPoint"]
+    CCheck -->|"No (static helper)"| Skip1["Internal Helper (Not an Entry E)"]
 
-    subgraph S1["Stage 1 — 100% Pure Deterministic Code (Zero ML)"]
-        MIR --> PRIM["4 Core Primitive Crates (maple-dataflow, typestate, value, posture)"]
-        MIR --> INV["maple-invariants: Whole-Repo Return-Check, Lock-Dominance & Lifecycle Mining"]
-        PRIM --> ENGINE["maple-mir: Interprocedural Fixed-Point Solver"]
-        INV --> ENGINE
-        ENGINE --> WIT["maple-witness: Concrete MIR Witness VM & Differential Failure-Injection Non-Interference"]
-    end
+    Lang -->|"Python / JS / TS / Go / Java / PHP / Ruby"| CLI{"Subclasses Command /\nBaseCommand?"}
+    CLI -->|"Yes"| CLIGate{"--include-cli enabled?"}
+    CLIGate -->|"No (default)"| Skip2["Skip Local CLI Tool"]
+    CLIGate -->|"Yes"| CLIE["EntryKind::CliEntry"]
 
-    WIT -->|"Refuted (Sound)"| DROP1["Dropped Before Stage 2"]
-    WIT -->|"Proven Witness OR Deterministic P1/P2/P4 Rule"| BYPASS["Stage-2 Bypass Gate (100% Preserved)"]
-    WIT -->|"Unproven Over-Approximating Candidate (Memory / Numeric / Return-Check)"| GATE{"Stage 2 Enabled? (--nn-model)"}
-
-    GATE -->|"No (Stage 1 Only)"| OUT
-    GATE -->|"Yes"| WIN["Focused 29-Line AST Window + '>>> ' Marker + Prompt Deduplication"]
-
-    subgraph S2["Stage 2 — 100% Pure-Assembly CPU Neural Runtime (maple-nn)"]
-        WIN --> LPT["LPT Length-Sorted Lock-Free Work-Stealing Scheduler (AtomicUsize)"]
-        LPT --> ASM["Pure-Assembly Transformer Forward Pass (ARMv9 SME2 F16F32 / SMMLA / SDOT / x86 AVX2+FMA)"]
-        ASM --> THR{"p_vuln >= threshold?"}
-    end
-
-    THR -->|"Yes"| KEEP["Kept + Tagged [Maple-NN: p=...]"]
-    THR -->|"No"| FILTER["Filtered as Static Over-Approximation FP"]
-
-    BYPASS --> OUT["Final Findings (SARIF 2.1.0 / JSON / Terminal + --verbose Telemetry)"]
-    KEEP --> OUT
-    SRC -.->|"Optional --nn-discover-model"| DISC["Stage 2A: 12-Class Pure-Assembly AST Discovery"]
-    DISC -.-> OUT
+    CLI -->|"No"| WebCheck{"Routed in urls / route decorator /\nView HTTP method /\nreads request.{GET,POST,body,...}?"}
+    WebCheck -->|"Yes"| HttpE["EntryKind::HttpHandler"]
+    WebCheck -->|"No (internal method / DB driver)"| Skip3["Internal Function (Not an Entry E)"]
 ```
 
-### Stage 1 vs. Stage 2 Responsibilities
+---
 
-| Aspect | Stage 1 (Deterministic Symbolic) | Stage 2 (Pure-Assembly Neural Judge) |
+## 4. The Three Formal Oracles (`O_lang` in `maple-oracle`)
+
+### Primitive 1: Dataflow + Grammar (`maple-oracle::p1`)
+
+Instead of regex-matching SQL keywords or guessing whether string concatenation is dangerous, Maple v3 substitutes two concrete inputs — a benign value `b` and an attack payload `a` — into the symbolic template `T(•)` reaching a sink and runs **Ironoak's real pure-assembly parsers** on both:
+
+```mermaid
+flowchart LR
+    T["Symbolic Template T(•)\ne.g. SELECT * FROM u WHERE name = '•'"] --> B["Render T(mapleval1)"]
+    T --> A["Render T(' OR 1=1--)"]
+    B --> PB["Ironoak Assembly SQL Parser\n-> AST_benign (N nodes)"]
+    A --> PA["Ironoak Assembly SQL Parser\n-> AST_attack (M nodes)"]
+    PB --> Diff{"Non-Interference Check:\nM > N and AST_attack != AST_benign?"}
+    PA --> Diff
+    Diff -->|"Yes (Grammar Breakout!)"| Mint1["Mint VerifiedWitness (P1)"]
+    Diff -->|"No (Remains Safe Literal)"| Refute1["Refute (0 FPs)"]
+```
+
+| P1 Violation Class | Formal Oracle in `maple-oracle::p1` | Why Safe Code Is Refuted Automatically |
 | :--- | :--- | :--- |
-| **Execution Substrate** | Rust + `maple-runtime` NEON/SSE2 ASM + Ironoak ASM | Rust (`#![forbid(unsafe_code)]` except `ffi*.rs`) + `maple-nn` SME2/SME/I8MM/SDOT/AVX2 ASM |
-| **External Dependencies** | Zero third-party crates | Zero third-party crates (no PyTorch, ONNX, BLAS, or C++) |
-| **Scope** | All 23 languages, all 9 security primitives, all 77 SAST + 38 IaC/CDK/Dockerfile rules | Strictly unproven candidates in `STAGE2_ELIGIBLE_RULES` (memory, numeric, `CWE-252` unchecked-return, `CWE-253` wrong-return-check) |
-| **Guarantee** | Concrete `[Maple-VM witness:]` & deterministic P1/P2/P4 proofs are never overridden | Eliminates static over-approximation FPs at `1.24–3.38 ms/prompt` (or `0.08 ms/prompt` for WSP analytic) |
-| **Opt-in Control** | Always active | Activated via `--nn-model <FILE.maplenn>` (`--nn-threshold <F>`) and/or `--nn-discover-model` |
+| `SqlInjection` (`CWE-89`) | `Ironoak-SQL-AST` (Differential SQL AST) | Parameterized `cursor.execute("... %s", [q])` has no hole in `args[0]`; `int(q)` kills string holes |
+| `CommandInjection` (`CWE-78`) | `Ironoak-Bash-AST` (Differential Bash AST) | `subprocess.run(["ping", host])` has no `shell=True`; `shlex.quote` kills holes |
+| `CrossSiteScripting` (`CWE-79`) | `Ironoak-HTML-AST` (Differential HTML AST) | `html.escape`, `format_html("<b>{}</b>", q)`, and `content_type="application/json"` cannot mutate HTML AST |
+| `CodeInjection` (`CWE-94`) | `Ironoak-CodeEval-AST` (Python/JS AST) | Local `BaseCommand.handle` is excluded from HTTP entries; static strings have no hole |
+| `PathTraversal` (`CWE-22`) | `Algebraic-Path-Confinement` | Lexical canonicalization proves whether `../../../../etc/passwd` escapes the base directory prefix; `os.path.basename` / `safe_join` prevents escape |
+| `OpenRedirect` (`CWE-601`) | `RFC3986-Origin-Oracle` | Parses `(scheme, authority)` per RFC 3986; guards like `url_has_allowed_host_and_scheme` + fallback joins refute safe redirects |
 
----
+### Primitive 2: Typestate / Temporal (`maple-oracle::p2`)
 
-## 2. 13-Crate Zero-Dependency Workspace DAG
-
-`#![forbid(unsafe_code)]` is enforced at crate root on **11 of 13 crates**. Only `crates/maple-runtime/src/lib.rs` and `crates/maple-nn/src/{ffi.rs,ffi_dispatch.rs}` contain audited `extern "C"` assembly FFI bindings.
+Executes a concrete event sequence (`Alloc`, `AllocMaybeNull`, `DeclareUninit`, `Init`, `Free`, `Deref`, `Read`) through a deterministic finite state machine gated by `LangSpec`:
 
 ```mermaid
-flowchart LR
-    ABI["maple-abi (#![no_std])"]
+stateDiagram-v2
+    [*] --> Uninit: DeclareUninit
+    [*] --> Live: Alloc / Init
+    [*] --> Null: AllocMaybeNull (inject NULL)
 
-    ABI --> RT["maple-runtime (ASM: NEON / SSE2)"]
-    ABI --> LOWER["maple-lower (Rule Catalog, Boundaries)"]
-    ABI --> IR["maple-ir (HIR -> MIR CFG Lowerer)"]
-    ABI --> POST["maple-posture (P4: IaC, CDK, Docker, Static Polyglot)"]
+    Uninit --> Live: Init
+    Uninit --> UninitRead_VIOLATION: Read (if has_manual_memory)
 
-    IR --> VAL["maple-value (P3: Intervals & SMT)"]
-    IR --> INV["maple-invariants (Whole-Repo Mining)"]
+    Live --> Freed: Free (if has_manual_memory)
+    Live --> Live: Deref / Read (Safe)
 
-    IR --> WIT["maple-witness (Concrete MIR VM)"]
-    VAL --> WIT
+    Null --> NullDeref_VIOLATION: Deref (if null_deref_is_corruption)
+    Null --> Live: Init / Non-null guard
 
-    LOWER --> TS["maple-typestate (P2: Temporal Protocols)"]
-    IR --> TS
-    VAL --> TS
-
-    LOWER --> DF["maple-dataflow (P1: Interproc Taint & Summaries)"]
-    IR --> DF
-    VAL --> DF
-
-    DF --> MIR["maple-mir (Stage 1 Orchestrator)"]
-    TS --> MIR
-    VAL --> MIR
-    INV --> MIR
-    WIT --> MIR
-
-    NN["maple-nn (Stage 2 ASM: SME2 / SME / I8MM / SDOT / AVX2)"]
-
-    RT --> CLI["maple (CLI, Parallel Orchestrator, SARIF 2.1.0)"]
-    POST --> CLI
-    MIR --> CLI
-    NN --> CLI
+    Freed --> UseAfterFree_VIOLATION: Deref (if has_manual_memory)
+    Freed --> DoubleFree_VIOLATION: Free (if has_manual_memory)
+    Freed --> Live: Realloc / p = NULL
 ```
+
+### Primitive 3: Value / Interval (`maple-oracle::p3`)
+
+Evaluates concrete index, fixed-width arithmetic, and division operations strictly under `LangSpec`:
+
+| Language (`LangSpec`) | Manual Memory (`P2`) | Raw NULL Corruption (`P2`) | Fixed-Width Signed Overflow (`P3`) | Negative Indexing `seq[-1]` (`P3`) | Div-by-Zero Trap (`P3`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| C / C++ | Yes | Yes | Yes (`i32`/`i64`) | **No (OOB!)** | Yes (`SIGFPE`) |
+| Python / Ruby | **No** | **No** | **No (BigInt!)** | **Yes (`len + idx`)** | Yes (`ZeroDivisionError`) |
+| JavaScript / TypeScript | **No** | **No** | **No (IEEE-754)** | No | **No (`Infinity`/`NaN`)** |
+| Java / Kotlin / C# / Go / Rust / Swift | **No** | **No** | Yes | No | Yes |
 
 ---
 
-## 3. Stage 2 Pure-Assembly Runtime (`crates/maple-nn`)
+## 5. Path-Sensitive Post-If Join Semantics (Why Real Django Hits 0 FPs)
 
-`maple-nn` parses self-contained `MAPLENN1` (`Q8_0_F32`, 36 bytes/32 weights) and `MAPLENN2` (`Q4_0_F32`, 20 bytes/32 weights) files containing both the quantized transformer weights and the embedded GPT-2/UniXcoder BPE tokenizer. Every tensor operation executes in hand-written assembly with zero heap allocations inside the forward pass (reusable per-worker `NnScratch`).
+Real production frameworks heavily use **guard-and-repair** patterns rather than early returns — for example, Django's `views/i18n.py::set_language`:
+
+```python
+next_url = request.POST.get("next", request.GET.get("next"))
+if (next_url or request.accepts("text/html")) and not url_has_allowed_host_and_scheme(
+    url=next_url, allowed_hosts={request.get_host()}, require_https=request.is_secure()
+):
+    next_url = request.META.get("HTTP_REFERER")
+    if not url_has_allowed_host_and_scheme(url=next_url, ...):
+        next_url = "/"
+response = HttpResponseRedirect(next_url) if next_url else HttpResponse(status=204)
+```
+
+`maple-prover` models exact path-sensitive post-if joins across both P1 and P3:
 
 ```mermaid
 flowchart TD
-    IN["Prompt Text -> Embedded BPE Tokenizer -> token_ids (seq_len <= 256)"] --> EMB["Embedding Lookup (Q4_0 / Q8_0) + LayerNorm"]
-    EMB --> LOOP["Transformer Layers 0 .. L-2 (Full seq_len)"]
-
-    subgraph DISPATCH["Runtime ISA Dispatch (Zero External Deps)"]
-        CPU{"Host CPU ISA?"}
-        CPU -->|"macOS / Linux ARMv9 FEAT_SME2 + SME_F16F32 (SVL=64B)"| SME2["nn_aarch64_sme2.S: F16F32 FMOPA 32x32 + 4-Vec mova + Non-Streaming NEON4 Softmax/GELU"]
-        CPU -->|"ARMv9 FEAT_SME + SME_F32F32"| SME["nn_aarch64_sme.S: F32F32 FMOPA 32x32 (Zero Mid-K Drain)"]
-        CPU -->|"ARMv8.6 FEAT_I8MM"| SMMLA["nn_aarch64.S: I8MM SMMLA Q4xQ8 / Q8xQ8"]
-        CPU -->|"ARMv8.2 FEAT_DotProd (or seq_len == 1)"| SDOT["nn_aarch64.S: SDOT Q4xQ8 / Q8xQ8"]
-        CPU -->|"ARMv8.0 Baseline"| NEON["nn_aarch64.S: NEON FP32"]
-        CPU -->|"x86_64 AVX2 + FMA (SysV & Win64 COFF)"| AVX2["nn_x86_64.S: vpmaddubsw / vpmaddwd / vfmadd231ps"]
-        CPU -->|"x86_64 Baseline (SysV & Win64 COFF)"| SSE2["nn_x86_64.S: SSE2 FP32"]
-    end
-
-    LOOP --> DISPATCH
-    LOOP --> LAST["Final Layer L-1: Algorithmic [CLS]-Only Pruning"]
-    LAST -->|"Full K, V; Row-0 Only Q, attn_cls_f32, Wo, Fused AddLN, FF1, GELU, FF2, AddLN (Bit-Exact!)"| HEAD["[CLS] Classifier Head (SDOT / MatVec) -> Calibrated p_vuln"]
+    In["next_url = untrusted HTTP param"] --> Cond{"not valid(next_url)?"}
+    Cond -->|"True (Invalid Branch)"| Repair["Reassign / Re-validate -> next_url = '/'"]
+    Cond -->|"False (Valid Branch)"| Valid["valid(next_url) == True"]
+    Repair --> Join["Post-If Join:\nSafe on BOTH branches!"]
+    Valid --> Join
+    Join --> Sink["HttpResponseRedirect(next_url)\n-> Proven Safe (0 FPs)"]
 ```
-
-### Key Hardware & Algorithmic Optimizations (`crates/maple-nn`)
-
-1. **ARMv9 `SME2` + `SME_F16F32` `FMOPA` (`asm/nn_aarch64_sme2.S`):** Dequantizes `Q4_0` (4-bit mantissa) losslessly into FP16 (`K_TILE = 24` blocks = 768 floats resident in 48 KB L1d), accumulates across the entire `K` dimension in FP32 `za0..za3` with **zero mid-K drains**, drains 4 ZA rows per instruction via `mova {z0.s-z3.s}`, and exits streaming mode (`9.2 ns`) for 4-way non-streaming NEON softmax & GELU (`1.56×` faster attention).
-2. **Algorithmic Last-Layer `[CLS]`-Only Pruning (`src/engine.rs`):** Because the RoBERTa classifier head only reads token `0` (`[CLS]`), the final transformer layer prunes rows `1..seq_len-1` of `Q`, attention (`maple_nn_attn_cls_f32`), `Wo`, `FF1`, `GELU`, `FF2`, and both `AddResidual+LayerNorm` passes — cutting `~20%` of 4L FLOPs and `~35%` of 2L FLOPs with `0.0` bit-exact mathematical equivalence.
-3. **Fused `AddResidual + LayerNorm` (`maple_nn_add_layernorm_f32`)** and **`SDOT` fast path for `seq_len == 1`** (empirically `1.6×` faster than `SMMLA` and `4.0×` faster than `F32` for single-row projections).
-4. **LPT Lock-Free Work-Stealing (`crates/maple/src/nn_triage.rs`, `nn_discover.rs`):** Sorts unique prompts by byte-length descending (Longest Processing Time first) and dispatches via a single `AtomicUsize::fetch_add`, eliminating tail stragglers across mixed 60–256 token AST windows.
-5. **Cross-Platform Assembly Parity:** Verified across **14 `clang -c` targets** (`aarch64-{apple-darwin,unknown-linux-gnu,unknown-linux-musl}` × `{base, sme, sme2}` + `x86_64-{apple-darwin,unknown-linux-gnu,unknown-linux-musl,pc-windows-msvc,pc-windows-gnu}`).
-
-### Measured Apple M5 Pro Pure-Assembly Throughput (`--release`)
-
-| Model / Backend | Size | `seq=128` (1 Thread) | `seq=128` (12 Threads) | `seq=256` (1 Thread) | `seq=256` (12 Threads) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| 4L `Q4_0` — Before (`SMMLA_FULL`) | `44.9 MB` | `27.20 ms` | `4.07 ms/slice` *(8t)* | `63.19 ms` | `9.68 ms/slice` *(8t)* |
-| 4L `Q4_0` — `SMMLA_CLS` | `44.9 MB` | `21.19 ms` | `2.69 ms/slice` | `48.86 ms` | `6.99 ms/slice` |
-| 4L `Q4_0` — `SME_FMOPA_F32_CLS` | `44.9 MB` | `10.03 ms` (`2.68×`) | `3.26 ms/slice` | `17.28 ms` (`3.65×`) | `6.06 ms/slice` |
-| **4L `Q4_0` — `SME2_F16F32_CLS` (Default)** | **`44.9 MB`** | **`6.63 ms` (`4.05×`)** | **`2.75 ms/slice`** | **`12.99 ms` (`4.66×`)** | **`4.75 ms/slice`** |
-| **2L `Q4_0` — `Ens22B→2L` (`SME2_F16F32_CLS`)** | **`36.4 MB`** | — | **`1.24–1.30 ms/prompt`** *(CASTLE live)* | — | — |
-| **WSP v2 Analytic (`H=64, L=3`, 0-grad)** | **`3.3 MiB`** | — | **`0.08 ms/prompt`** *(CASTLE live)* | — | — |
 
 ---
 
-## 4. Model Distillation & Weight-Space Programming (`tools/wsp/`)
+## 6. Scaling Recall Without Breaking Precision: Search + `maple-nn`
 
-Maple supports **three** distinct, benchmark-leakage-free paths for producing `.maplenn` weights — all running on the exact same pure-assembly runtime:
+Because `maple-oracle` is a hard mathematical gate, Maple v3 can cleanly integrate deeper proof-search engines on the left side of the oracle boundary:
 
 ```mermaid
 flowchart LR
-    subgraph TRAIN["Path A — Multi-Teacher Offline Distillation (Zero Benchmark Data)"]
-        T14["Qwen/Qwen2.5-Coder-14B (14.13B QLoRA, 0.8861 Val / 0.8748 Test AUC)"]
-        T7["Qwen/Qwen2.5-Coder-7B (7.15B LoRA, 0.8796 Val / 0.8653 Test AUC)"]
-        T14 --> ENS["21.85B Ensemble Soft Logits (0.8901 Val AUC)"]
-        T7 --> ENS
-        ENS -->|"KL + CE + Post-Hoc T* Calibration folded into out_proj"| STU["MAPLENN2 Q4_0 Students: 2L (36.4 MB), 4L (44.9 MB), 12L (79.0 MB)"]
-    end
-
-    subgraph WSP_EDIT["Path B — Zero-Gradient Weight-Space Surgery (tools/wsp/wsp_weight_surgeon.py)"]
-        STU --> BASIN["Basin-Aware Head-Coherence Gate (cos > 0.50) + SLERP / TIES Sign-Consensus Fusion"]
-        BASIN --> SVD["SVD Spectral Denoising + Null-Space Spurious-Bias Projection W'(I - U U^T)"]
-        SVD --> MERGED["WSP-Merged MAPLENN2 Q4_0"]
-    end
-
-    subgraph WSP_PROG["Path C — Zero-Gradient Analytic Circuit Compiler (tools/wsp/wsp_analytic_circuit.py)"]
-        SPEC["Orthogonal Claim / Guard / Sink Subspaces + 2D Sinusoidal Focus-Proximity + 14 GELU Conjunction Gates"] -->|"Direct Weight Synthesis (0 Training Steps)"| ANALYTIC["sast-wsp-analytic-v2.maplenn (3.3 MiB, 0.08 ms/prompt)"]
-    end
-
-    STU --> RT["crates/maple-nn Pure-Assembly Runtime"]
-    MERGED --> RT
-    ANALYTIC --> RT
+    Graph["CodeGraph\n(Whole-Repo Call Graph)"] --> Policy["maple-nn Policy\n(ARMv9 SME2 / AVX2)\nRanks High-Likelihood\n(Entry, Sink) Pairs"]
+    Policy --> Search["Deep Proof Search\n(Interprocedural Slicing +\nSMT / Concrete Fuzzing)"]
+    Search --> Oracle{"maple-oracle\nO_lang(E, pi, x)"}
+    Oracle -->|"Verified"| Witness["VerifiedWitness\n(Guaranteed Real Bug)"]
+    Oracle -->|"Refuted"| Feedback["Refutation Feedback\n(Prune Infeasible Branch)"]
 ```
 
----
-
-## 5. Verification Commands
-
-```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --profile ci
-PYTHONPATH=tools/wsp python3 -m unittest discover -s tools/wsp -p 'test_*.py' -v
-cargo build --release -p maple --bin maple
-```
+- **Phase 1 (Shipped in v3.0):** Intra-file + 1-hop helper P1/P2/P3 constructive witnesses with Ironoak Differential AST oracles, Algebraic Path / RFC 3986 oracles, `LangSpec` P2/P3 oracles, and path-sensitive guard/repair joins (`0` FPs on `django/django/`).
+- **Phase 2 (Next):** Whole-repo cross-file call-graph slicing (views → services → models/repositories), middleware/DI propagation, and SMT/symbolic constraint solving for multi-branch path conditions `pi`.
+- **Phase 3 (AlphaProof Loop):** Wire `crates/maple-nn` (`ARMv9 SME2 FMOPA` / `x86_64 AVX2+FMA`, trained via `tools/wsp/`) strictly as a **search-priority / tactic policy** guiding which cross-file paths `maple-prover` explores first — never emitting unverified ML predictions as findings.

@@ -1,0 +1,12 @@
+[package]
+name = "maple-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Ironoak CST -> HIR code graph, line indexing, and strict external entry-point discovery for Maple v3"
+
+[dependencies]
+ironoak.workspace = true
+ironoak-hir.workspace = true
+maple-core.workspace = true
