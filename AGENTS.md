@@ -89,13 +89,13 @@ Both gates are enforced automatically by `cargo test`. **Weakening, bypassing, o
 | `crates/maple-oracle/` | **Hard Gate 1:** Concrete cell-store HIR Proof Kernel (`kernel.rs`) and Ironoak assembly sub-language / boundary oracles (`p1.rs`) |
 | `crates/maple-prover/` | Untrusted `ProofObject` candidate generator (no `OracleMint`) |
 | `crates/maple/` | Top-level library facade, CLI (`maple scan`), and **Hard Gate 2** test suite (`tests/alpha_equivalence_test.rs`, `tests/django_witness_test.rs`) |
-| `crates/maple-nn/` | Pure-assembly ARMv9 SME2 / x86 AVX2 neural inference kernels (preserved research module; only crate permitted to use `unsafe` for assembly FFI) |
-| `tools/wsp/` | Weight-Space Programming (WSP) Python toolkit & unit tests |
+
+*(Legacy Stage 2 neural engine `crates/maple-nn` and `tools/wsp` are archived on branch `archive/nn-and-wsp`.)*
 
 ### Hard Workspace Invariants
 - **Zero third-party Cargo dependencies:** Depend only on Rust `std` and pinned `ironoak` / `ironoak-hir` / `ironoak-ir` commits.
 - **Upstream compiler/parser fixes belong in Ironoak:** Never duplicate grammar parsing, type classification (`ironoak_hir::classify_type`), or parallel runtime workarounds inside Maple — fix them upstream in `ironoak-sec/ironoak` and pin the commit.
-- **`#![forbid(unsafe_code)]`** in `maple-core`, `maple-graph`, `maple-oracle`, `maple-prover`, and `maple` (only `crates/maple-nn` assembly FFI uses `unsafe`).
+- **`#![forbid(unsafe_code)]`** across every crate in the workspace (`maple-core`, `maple-graph`, `maple-oracle`, `maple-prover`, `maple`).
 - **Zero `#[allow(...)]`** suppressions anywhere in `crates/`.
 - **Zero hardcoded `/Users/` paths** anywhere in the repository.
 - **Never modify benchmark repositories** (e.g. `ironoak-sast-bench`) or Ironoak's frozen `dataset/` baselines.
@@ -108,6 +108,5 @@ Both gates are enforced automatically by `cargo test`. **Weakening, bypassing, o
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --profile ci
-PYTHONPATH=tools/wsp python3 -m unittest discover -s tools/wsp -p 'test_*.py' -v
 cargo build --release -p maple --bin maple
 ```

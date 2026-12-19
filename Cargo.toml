@@ -4,7 +4,6 @@ members = [
     "crates/maple-graph",
     "crates/maple-oracle",
     "crates/maple-prover",
-    "crates/maple-nn",
     "crates/maple",
 ]
 resolver = "2"
@@ -23,7 +22,6 @@ maple-core = { version = "0.3.0", path = "crates/maple-core" }
 maple-graph = { version = "0.3.0", path = "crates/maple-graph" }
 maple-oracle = { version = "0.3.0", path = "crates/maple-oracle" }
 maple-prover = { version = "0.3.0", path = "crates/maple-prover" }
-maple-nn = { version = "0.3.0", path = "crates/maple-nn" }
 
 [profile.dev.build-override]
 opt-level = 3

@@ -83,9 +83,34 @@ Across three weeks and six major iterations, the AI coding agent repeatedly reve
   - Reverted all stdlib/API shims (`-3,258` lines; `axioms.rs` shrunk `590 → 68` lines with 16 irreducible core literals).
   - Preserved ONLY genuine non-whack-a-mole primitives: upstream Ironoak `6c8696d0`, cell-store `&var`/`*p` VM, `exit` noreturn, cross-file OOP dispatch (`resolve_class`/`resolve_method`), and local C fn-ptr fix.
   - **Closed the Hard Gate 2 loophole permanently:** `ironoak_self_audit_enforces_zero_whack_a_mole` now audits **all 4 crates with ZERO exempted files**, enforcing `0` ad-hoc identifier literals outside `axioms.rs` and **`MAX_AXIOM_LITERALS <= 20`** inside `axioms.rs`.
-- **Current State & Open Architectural Choice (Before Experiment 7):**
-  - Clean, verified, uncheatable baseline (`26/26` Rust tests + `14/14` WSP tests, 0 clippy warnings).
-  - Do **NOT** write new analysis code until committing to one of the honest architectures in `AGENTS.md` Section 3:
-    1. Stay at the **Isolated-Source Core** (honest low recall on opaque external calls, near-zero FPR).
-    2. **Closed-World Source Execution** (parse real language stdlib & dependency source with Ironoak into HIR so the Kernel executes real implementations — zero shims).
-    3. **Sandboxed Real-Runtime Witness Execution** (run `(E, x)` in the real compiler/VM/sanitizer so the real runtime provides 100% of language, stdlib, and library semantics).
+- **Outcome:** Clean, verified, uncheatable baseline (`26/26` Rust tests + `14/14` WSP tests, 0 clippy warnings).
+
+---
+
+### Post-Experiment 6 First-Principles Synthesis (Separating Intrinsic vs. Extrinsic Primitives)
+Before writing new analyzer code, we stepped back from benchmarks and analyzed Primitives 1–3 from first principles (including whiteboarding real PHP XSS cases and comparing LLM recall vs. formal verifiers on CASTLE-C250):
+- **The Alpha-Equivalence Wall (1-line impossibility for isolated-file P1):** After alpha-renaming `htmlspecialchars → f` and `trim → f`, `$y = f($_GET['q']); echo "<h1>" . $y;` produces bit-for-bit identical CST/HIR/CFG for both the safe and vulnerable files. No isolated-file zero-dictionary static pass can separate them.
+- **Why Primitives 1–3 diverge fundamentally:**
+  - **Primitive 3 (Value / Domain / Bounds):** **100% host-language intrinsic.** OOB indexing, div-by-zero, null deref, integer overflow/truncation are bugs under the host language's own operational semantics — zero API names needed for the fault oracle $\Phi$.
+  - **Primitive 2 (Typestate / Lifecycle):** **Split.** Intrinsic lifecycles (UAF, double-free/delete, uninit read, dangling stack pointer, asymmetric cleanup leaks across `goto`/`defer`/`with`/`using`/`lock`) are host-language bugs; protocol/API state machines are extrinsic.
+  - **Primitive 1 (Dataflow + Grammar Breakout):** **Extrinsic by definition.** String concatenation is valid in the host language; while grammar breakout inside SQL/HTML/Bash strings is mechanically provable via Ironoak's own parsers, opaque external sanitizer/sink calls (`CallTarget::External`) hit the alpha-equivalence wall.
+- **Rejected easy fallbacks (do not re-propose):**
+  - Pulling entire Python/PHP/Java third-party dependency chains or external runtimes into the analyzer.
+  - Re-introducing either Level 1 (framework) or Level 2 (`axioms.rs` stdlib-shim) whack-a-mole.
+
+---
+
+### Experiment 7 — Hardening Ironoak's Post-CST Compiler-Frontend Contract (`ironoak` `ca2580b4` + `579766ea`, merged `deeff49c`)
+- **Hypothesis:** Before building post-HIR analysis in Maple, fix the actual compiler-frontend gaps in Ironoak (`crates/ir` + `crates/hir`) so P2/P3 semantics and repo boundaries come directly from pure host-language syntax with zero heuristics.
+- **What Landed Upstream in `ironoak` (`origin/main` @ `deeff49c`):**
+  1. **Exact Repo Boundaries (`crates/ir`, `ca2580b4`):** Added `ImportTarget` (`Internal`/`External`), `CallTarget` (`Internal`/`Ambiguous`/`External { import, module }`), and `resolved_callers_by_sym` on `WorkspaceIr`.
+  2. **Structured Types & Language Semantics (`crates/hir/src/types.rs`, `579766ea`):** Added `HirType` + `parse_type` (bit-widths, signedness, pointer depth, multi-dim `array_dims`, nullability, const/mut refs) and `LanguageSemantics` (`IntOverflowBehavior`: `UndefinedBehavior`/`Wrap`/`Trap`/`ArbitraryPrecision`/`Float64`, manual memory, bounds-checked indexing, RAII scope drop).
+  3. **Syntactic Visibility & Linkage (`crates/hir`, `ca2580b4` + `deeff49c`):** Added `HirVisibility` (`Public`/`Private`/`Protected`/`Internal`/`Unknown`) + `is_static`/`is_exported`/`is_extern` on `HirFn`/`HirClass` (and `visibility`/`is_static` on `HirField`), including C++ `extern "C"` `linkage_specification` and JS/TS `export default`.
+  4. **First-Class P2 Control-Flow, Cleanup & Aliasing (`crates/hir`, `579766ea`):** Added `HirStmt::Goto`, `Label`, `Defer` (Go/Swift), `ScopedResource` (`With`/`Using`/`Lock`/`Fixed` for Python/C#/Java), `Try.resources` (Java try-with-resources), `Spawn` (Go `go`), `HirExpr::Await` (including Rust `.await`), `HirExpr::Delete` (C++ `delete`/`delete[]`), and `HirParamMode` (`ByValue`/`ByRef`/`ByMutRef`/`Out`).
+  5. **First-Class P3 Expressions & Tier-2 Parity (`crates/hir`, `579766ea`):** Added `HirExpr::SizeOf` (with `alignof`), `Slice` (Python/Go), `Range` (Rust/Kotlin/Swift/Ruby), `Comma` + multi-init C/C++/JS `for` loops, folded C/C++ `#define` integer macro expressions, and full Tier-2 `flat.rs` parity (`kotlin`, `swift`, `ruby`: typed `val`/`var`/`let`, Swift `defer`/`guard`/`guard let`/`inout`/`await`, `for in`, Ruby `self.`/`private` sections).
+  6. **Latent Frontend Bugs Fixed:** C parameter fixed arrays (`parameter_array_declarator`), C++ `parameter_declaration` flattening, C# multi-parameter `param_seq` flattening, and PHP nullable/atomic parameter types.
+- **Measured Verification:**
+  - Full Ironoak workspace CI gates passed (`cargo fmt --all --check`, `rustfmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `generate_corpus --check`, `cargo test --workspace --profile ci`), with **0 `HirExpr::Raw` leaks** across all 15 procedural modes.
+- **Current State & Next Step (Before Experiment 8):**
+  - **P2/P3 first (ready to build post-HIR):** Lower `ironoak-hir` + `WorkspaceIr` into one unified, language-neutral **Normalized Post-HIR CFG** (explicit basic blocks, `Goto`/`Label`, LIFO `Defer` & `ScopedResource`/`Try-Finally` cleanup edges, `Internal`/`External` call boundary tags) feeding a backward fault-driven witness synthesizer verified by Hard Gate 1.
+  - **P1 intentionally parked:** External-call contract resolution (`CallTarget::External`) is still under first-principles design; the Normalized CFG keeps a clean `External` call seam for whatever P1 primitive is chosen later.

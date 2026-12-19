@@ -1,0 +1,264 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 1160" width="1440" height="1160" role="img" aria-label="Maple Constructive Witness Law and Security Primitives 1-4 Infographic">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#090D16"/>
+      <stop offset="100%" stop-color="#0E1525"/>
+    </linearGradient>
+    <linearGradient id="heroGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#13203A"/>
+      <stop offset="55%" stop-color="#151D33"/>
+      <stop offset="100%" stop-color="#1A1633"/>
+    </linearGradient>
+    <linearGradient id="accentLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="gate2Grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2A1215"/>
+      <stop offset="50%" stop-color="#1F1629"/>
+      <stop offset="100%" stop-color="#12232B"/>
+    </linearGradient>
+    <filter id="softGlow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34D399"/>
+    </marker>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+      .title { font-size: 28px; font-weight: 800; fill: #F8FAFC; letter-spacing: -0.4px; }
+      .eyebrow { font-size: 12px; font-weight: 700; fill: #38BDF8; letter-spacing: 1.8px; }
+      .sub { font-size: 14px; fill: #94A3B8; }
+      .formula { font-size: 24px; font-weight: 700; fill: #F8FAFC; }
+      .cardTitle { font-size: 18px; font-weight: 700; fill: #F8FAFC; }
+      .sectionLabel { font-size: 11px; font-weight: 700; fill: #64748B; letter-spacing: 1.4px; }
+      .labelKey { font-size: 12px; font-weight: 700; fill: #CBD5E1; }
+      .body { font-size: 13px; fill: #CBD5E1; }
+      .muted { font-size: 12px; fill: #94A3B8; }
+      .code { font-size: 12px; fill: #E2E8F0; }
+      .badge { font-size: 11px; font-weight: 700; letter-spacing: 0.7px; }
+      .pipeTitle { font-size: 14px; font-weight: 700; fill: #F8FAFC; }
+      .pipeSub { font-size: 12px; fill: #94A3B8; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1440" height="1160" fill="url(#bgGrad)"/>
+
+  <!-- Subtle background grid -->
+  <g stroke="#1E293B" stroke-opacity="0.28" stroke-width="1">
+    <line x1="0" y1="240" x2="1440" y2="240"/>
+    <line x1="0" y1="740" x2="1440" y2="740"/>
+    <line x1="480" y1="0" x2="480" y2="1160"/>
+    <line x1="960" y1="0" x2="960" y2="1160"/>
+  </g>
+
+  <!-- Header -->
+  <text x="48" y="48" class="sans eyebrow">MAPLE × IRONOAK · FIRST-PRINCIPLES SECURITY ANALYSIS THEORY</text>
+  <text x="48" y="84" class="sans title">The Constructive Witness Law &amp; Primitives 1–4</text>
+  <text x="48" y="108" class="sans sub">One unified execution theorem across Primitives 1–3, separated cleanly at the repository boundary (CallTarget::Internal vs. External).</text>
+  <rect x="48" y="124" width="1344" height="2" rx="1" fill="url(#accentLine)" opacity="0.85"/>
+
+  <!-- Hero Banner: Constructive Witness Law -->
+  <g filter="url(#softGlow)">
+    <rect x="48" y="146" width="1344" height="162" rx="14" fill="url(#heroGrad)" stroke="#334155" stroke-width="1.5"/>
+  </g>
+  <rect x="68" y="164" width="224" height="24" rx="12" fill="#0F2942" stroke="#38BDF8" stroke-width="1"/>
+  <text x="180" y="180" text-anchor="middle" class="sans badge" fill="#38BDF8">UNIFIED THEOREM (P1 – P3)</text>
+
+  <text x="310" y="181" class="sans muted">Never claim a bug unless a concrete execution witness actually triggers a formal invariant violation:</text>
+
+  <!-- Formula Box -->
+  <rect x="68" y="198" width="600" height="50" rx="10" fill="#0A1120" stroke="#475569" stroke-width="1"/>
+  <text x="368" y="231" text-anchor="middle" class="mono formula">∃ (E, π, x) : ⟦P⟧(E, π, x) ⟶ σ ⊨ ¬Φ(σ)</text>
+
+  <!-- E, pi, x Pills -->
+  <rect x="688" y="198" width="218" height="92" rx="10" fill="#0E1729" stroke="#38BDF8" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="704" y="220" class="mono" font-size="14" font-weight="700" fill="#38BDF8">E · Structural Entry</text>
+  <text x="704" y="240" class="sans muted">Public / exported / extern</text>
+  <text x="704" y="257" class="sans muted">symbol with 0 internal callers</text>
+  <text x="704" y="274" class="sans muted">(WorkspaceIr + HirVisibility)</text>
+
+  <rect x="922" y="198" width="218" height="92" rx="10" fill="#0E1729" stroke="#818CF8" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="938" y="220" class="mono" font-size="14" font-weight="700" fill="#818CF8">π · Feasible Path</text>
+  <text x="938" y="240" class="sans muted">Satisfiable CFG route through</text>
+  <text x="938" y="257" class="sans muted">branches, loops, goto, defer,</text>
+  <text x="938" y="274" class="sans muted">try/finally &amp; internal calls</text>
+
+  <rect x="1156" y="198" width="216" height="92" rx="10" fill="#0E1729" stroke="#34D399" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="1172" y="220" class="mono" font-size="14" font-weight="700" fill="#34D399">x · Concrete Input</text>
+  <text x="1172" y="240" class="sans muted">Concrete witness value replayed</text>
+  <text x="1172" y="257" class="sans muted">from scratch in Hard Gate 1</text>
+  <text x="1172" y="274" class="sans muted">to trigger ¬Φ(σ) with 0 FPs</text>
+
+  <text x="68" y="278" class="sans muted">Only the state projection in <tspan class="mono" fill="#E2E8F0">σ</tspan> and the formal oracle <tspan class="mono" fill="#E2E8F0">Φ(σ)</tspan> change across Primitives 1, 2, and 3.</text>
+
+  <!-- Section Heading: The 3 Unified Primitives -->
+  <text x="48" y="340" class="sans sectionLabel">THE THREE EXECUTION PRIMITIVES — ONE LAW, THREE STATE PROJECTIONS</text>
+
+  <!-- CARD 1: PRIMITIVE 3 -->
+  <g filter="url(#softGlow)">
+    <rect x="48" y="354" width="430" height="356" rx="14" fill="#11192B" stroke="#10B981" stroke-opacity="0.65" stroke-width="1.5"/>
+  </g>
+  <rect x="64" y="354" width="398" height="4" rx="2" fill="#10B981"/>
+  <rect x="68" y="376" width="296" height="24" rx="12" fill="#063729" stroke="#10B981" stroke-width="1"/>
+  <text x="216" y="392" text-anchor="middle" class="sans badge" fill="#34D399">100% HOST-LANGUAGE INTRINSIC · CLOSED</text>
+
+  <text x="68" y="428" class="sans cardTitle">Primitive 3 · Value / Domain / Bounds</text>
+  <text x="68" y="448" class="sans muted">Bugs defined purely by host-language arithmetic &amp; memory specs.</text>
+
+  <line x1="68" y1="464" x2="458" y2="464" stroke="#1E293B" stroke-width="1"/>
+
+  <text x="68" y="486" class="sans labelKey" fill="#34D399">STATE PROJECTION (σ)</text>
+  <text x="68" y="505" class="sans body">Bit-widths, signedness, array extents, pointer depth,</text>
+  <text x="68" y="523" class="sans body">nullability (<tspan class="mono" fill="#A7F3D0">HirType</tspan>) + overflow rules (<tspan class="mono" fill="#A7F3D0">LanguageSemantics</tspan>)</text>
+
+  <text x="68" y="553" class="sans labelKey" fill="#34D399">FORMAL INVARIANT Φ(σ) → FAILURE ¬Φ</text>
+  <rect x="68" y="563" width="390" height="72" rx="8" fill="#0A1221" stroke="#1E293B" stroke-width="1"/>
+  <text x="82" y="583" class="mono code">• a[i] with i &lt; 0 or i ≥ len(a)  (OOB read/write)</text>
+  <text x="82" y="603" class="mono code">• x / y or x % y with y == 0     (Div/Mod by 0)</text>
+  <text x="82" y="623" class="mono code">• *p with p == null · int overflow / truncation</text>
+
+  <text x="68" y="660" class="sans labelKey">IRONOAK HIR SUBSTRATE</text>
+  <text x="68" y="679" class="mono muted">HirType, array_dims, SizeOf, Slice, Range, Comma,</text>
+  <text x="68" y="695" class="mono muted">multi-init for, folded #define · Zero API dicts</text>
+
+  <!-- CARD 2: PRIMITIVE 2 -->
+  <g filter="url(#softGlow)">
+    <rect x="505" y="354" width="430" height="356" rx="14" fill="#11192B" stroke="#38BDF8" stroke-opacity="0.65" stroke-width="1.5"/>
+  </g>
+  <rect x="521" y="354" width="398" height="4" rx="2" fill="#38BDF8"/>
+  <rect x="525" y="376" width="256" height="24" rx="12" fill="#0C2942" stroke="#38BDF8" stroke-width="1"/>
+  <text x="653" y="392" text-anchor="middle" class="sans badge" fill="#38BDF8">INTRINSIC HALF CLOSED · SPLIT</text>
+
+  <text x="525" y="428" class="sans cardTitle">Primitive 2 · Typestate / Lifecycle</text>
+  <text x="525" y="448" class="sans muted">Finite-state resource &amp; memory protocols across exit paths.</text>
+
+  <line x1="525" y1="464" x2="915" y2="464" stroke="#1E293B" stroke-width="1"/>
+
+  <text x="525" y="486" class="sans labelKey" fill="#38BDF8">STATE PROJECTION (σ)</text>
+  <text x="525" y="505" class="sans body">Per-resource automaton <tspan class="mono" fill="#BAE6FD">(r ↦ q)</tspan> tracked across branches,</text>
+  <text x="525" y="523" class="sans body">aliasing (<tspan class="mono" fill="#BAE6FD">&amp;var, *p, HirParamMode</tspan>), and scope exits</text>
+
+  <text x="525" y="553" class="sans labelKey" fill="#38BDF8">FORMAL INVARIANT Φ(σ) → FAILURE ¬Φ</text>
+  <rect x="525" y="563" width="390" height="72" rx="8" fill="#0A1221" stroke="#1E293B" stroke-width="1"/>
+  <text x="539" y="583" class="mono code">• δ(Free, Use) = ⊥ (UAF) · δ(Free, Free) = ⊥</text>
+  <text x="539" y="603" class="mono code">• Uninit → Read · Escaping stack pointer (&amp;loc)</text>
+  <text x="539" y="623" class="mono code">• Asymmetric leak (N-1 exits release, 1 skips)</text>
+
+  <text x="525" y="660" class="sans labelKey">IRONOAK HIR SUBSTRATE</text>
+  <text x="525" y="679" class="mono muted">Goto/Label, Defer (LIFO), ScopedResource (with,</text>
+  <text x="525" y="695" class="mono muted">using, lock, fixed), Try.resources, Delete, Await</text>
+
+  <!-- CARD 3: PRIMITIVE 1 -->
+  <g filter="url(#softGlow)">
+    <rect x="962" y="354" width="430" height="356" rx="14" fill="#11192B" stroke="#F59E0B" stroke-opacity="0.65" stroke-width="1.5"/>
+  </g>
+  <rect x="978" y="354" width="398" height="4" rx="2" fill="#F59E0B"/>
+  <rect x="982" y="376" width="316" height="24" rx="12" fill="#3B2406" stroke="#F59E0B" stroke-width="1"/>
+  <text x="1140" y="392" text-anchor="middle" class="sans badge" fill="#FBBF24">GRAMMAR CLOSED · EXTERNAL SEAM OPEN</text>
+
+  <text x="982" y="428" class="sans cardTitle">Primitive 1 · Dataflow + Grammar</text>
+  <text x="982" y="448" class="sans muted">Host code is valid; bug occurs across a guest-language boundary.</text>
+
+  <line x1="982" y1="464" x2="1372" y2="464" stroke="#1E293B" stroke-width="1"/>
+
+  <text x="982" y="486" class="sans labelKey" fill="#FBBF24">STATE PROJECTION (σ)</text>
+  <text x="982" y="505" class="sans body">Concrete string/byte buffer <tspan class="mono" fill="#FDE68A">S(x)</tspan> assembled in host</text>
+  <text x="982" y="523" class="sans body">code and delivered to a guest grammar parser <tspan class="mono" fill="#FDE68A">G</tspan></text>
+
+  <text x="982" y="553" class="sans labelKey" fill="#FBBF24">FORMAL INVARIANT Φ(σ) → FAILURE ¬Φ</text>
+  <rect x="982" y="563" width="390" height="72" rx="8" fill="#0A1221" stroke="#1E293B" stroke-width="1"/>
+  <text x="996" y="583" class="mono code">• Shape(G(S(x_atk))) ≠ Shape(G(S("ok")))</text>
+  <text x="996" y="603" class="mono code">• Ironoak guest parsers: SQL, HTML, Bash</text>
+  <text x="996" y="623" class="mono code">• Algebraic Path confinement · RFC 3986/9110</text>
+
+  <text x="982" y="660" class="sans labelKey">THE ONE OPEN BOUNDARY (ALPHA-EQUIV WALL)</text>
+  <text x="982" y="679" class="mono muted">CallTarget::External: f(x) sanitizer vs. nop</text>
+  <text x="982" y="695" class="mono muted">and g(s) evaluator vs. logger · Seam parked</text>
+
+  <!-- P4 Decoupled Bar -->
+  <rect x="48" y="728" width="1344" height="50" rx="10" fill="#0F172A" stroke="#334155" stroke-width="1" stroke-dasharray="6 4"/>
+  <rect x="66" y="741" width="194" height="24" rx="12" fill="#1E293B" stroke="#64748B" stroke-width="1"/>
+  <text x="163" y="757" text-anchor="middle" class="sans badge" fill="#CBD5E1">DECOUPLED · NOT (E, π, x)</text>
+  <text x="278" y="758" class="sans body"><tspan font-weight="700" fill="#F8FAFC">Primitive 4 · Static Config Posture:</tspan> Declarative IaC/config absence checks (TLS, auth, CSP, Docker/YAML/HCL defaults) are not execution witnesses.</text>
+
+  <!-- Section Heading: Post-HIR Execution & Verification Pipeline -->
+  <text x="48" y="814" class="sans sectionLabel">POST-HIR EXECUTION PIPELINE &amp; TWO MECHANICAL HARD GATES</text>
+
+  <!-- Pipeline Box 1: Ironoak Frontend -->
+  <g filter="url(#softGlow)">
+    <rect x="48" y="828" width="308" height="170" rx="12" fill="#11192B" stroke="#334155" stroke-width="1.5"/>
+  </g>
+  <text x="66" y="852" class="mono" font-size="11" font-weight="700" fill="#38BDF8">STAGE 1 · COMPILER FRONTEND</text>
+  <text x="66" y="874" class="sans pipeTitle">Ironoak CST → HIR + WorkspaceIr</text>
+  <text x="66" y="898" class="sans pipeSub">• Pure assembly parsers (23 modes)</text>
+  <text x="66" y="918" class="sans pipeSub">• ironoak-hir (15 procedural modes,</text>
+  <text x="66" y="934" class="sans pipeSub">  0 Raw leaks, HirType + Semantics)</text>
+  <text x="66" y="954" class="sans pipeSub">• WorkspaceIr: ImportTarget &amp;</text>
+  <text x="66" y="970" class="sans pipeSub">  CallTarget (Internal / External)</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="356" y1="913" x2="388" y2="913" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrowCyan)"/>
+
+  <!-- Pipeline Box 2: Normalized Post-HIR CFG -->
+  <g filter="url(#softGlow)">
+    <rect x="394" y="828" width="308" height="170" rx="12" fill="#11192B" stroke="#818CF8" stroke-opacity="0.7" stroke-width="1.5"/>
+  </g>
+  <text x="412" y="852" class="mono" font-size="11" font-weight="700" fill="#818CF8">STAGE 2 · UNIFIED POST-HIR IR</text>
+  <text x="412" y="874" class="sans pipeTitle">Normalized Post-HIR CFG</text>
+  <text x="412" y="898" class="sans pipeSub">• 100% language-neutral Basic Blocks</text>
+  <text x="412" y="918" class="sans pipeSub">• Explicit Goto/Label &amp; LIFO Defer</text>
+  <text x="412" y="934" class="sans pipeSub">  + ScopedResource / Finally exits</text>
+  <text x="412" y="954" class="sans pipeSub">• Structural Entry E discovery</text>
+  <text x="412" y="970" class="sans pipeSub">• Explicit External Call seam (P1)</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="702" y1="913" x2="734" y2="913" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrowCyan)"/>
+
+  <!-- Pipeline Box 3: Untrusted Backward Prover -->
+  <g filter="url(#softGlow)">
+    <rect x="740" y="828" width="308" height="170" rx="12" fill="#11192B" stroke="#334155" stroke-width="1.5"/>
+  </g>
+  <text x="758" y="852" class="mono" font-size="11" font-weight="700" fill="#A78BFA">STAGE 3 · UNTRUSTED SEARCH</text>
+  <text x="758" y="874" class="sans pipeTitle">maple-prover (No Mint Authority)</text>
+  <text x="758" y="898" class="sans pipeSub">• Backward fault-driven CFG slicing</text>
+  <text x="758" y="918" class="sans pipeSub">• Collects path constraints along π</text>
+  <text x="758" y="934" class="sans pipeSub">  back to structural entry E</text>
+  <text x="758" y="954" class="sans pipeSub">• Proposes ONLY concrete</text>
+  <text x="758" y="970" class="mono" font-size="11.5" fill="#CBD5E1">  ProofObject(E, x, line, Φ)</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="1048" y1="913" x2="1080" y2="913" stroke="#34D399" stroke-width="2" marker-end="url(#arrowEmerald)"/>
+
+  <!-- Pipeline Box 4: Hard Gate 1 -->
+  <g filter="url(#softGlow)">
+    <rect x="1086" y="828" width="306" height="170" rx="12" fill="#0B1F1D" stroke="#10B981" stroke-width="1.8"/>
+  </g>
+  <text x="1104" y="852" class="mono" font-size="11" font-weight="700" fill="#34D399">HARD GATE 1 · PROOF KERNEL</text>
+  <text x="1104" y="874" class="sans pipeTitle">maple-oracle (Concrete HIR VM)</text>
+  <text x="1104" y="898" class="sans pipeSub">• Discards prover beliefs; replays</text>
+  <text x="1104" y="914" class="sans pipeSub">  REAL HIR from scratch on x</text>
+  <text x="1104" y="934" class="sans pipeSub">• Unknown branch/call → <tspan font-weight="700" fill="#F87171">HALT</tspan></text>
+  <text x="1104" y="954" class="sans pipeSub">• Observed ¬Φ(σ) → sealed</text>
+  <text x="1104" y="970" class="mono" font-size="11.5" fill="#34D399">  OracleMint → VerifiedWitness</text>
+
+  <!-- Hard Gate 2 Lock Bar -->
+  <g filter="url(#softGlow)">
+    <rect x="48" y="1022" width="1344" height="96" rx="12" fill="url(#gate2Grad)" stroke="#F43F5E" stroke-opacity="0.7" stroke-width="1.5"/>
+  </g>
+  <rect x="68" y="1038" width="272" height="24" rx="12" fill="#3F1219" stroke="#F43F5E" stroke-width="1"/>
+  <text x="204" y="1054" text-anchor="middle" class="sans badge" fill="#FDA4AF">HARD GATE 2 · ZERO WHACK-A-MOLE</text>
+
+  <text x="356" y="1055" class="sans" font-size="14" font-weight="700" fill="#F8FAFC">Mechanical Anti-Cheating CI Lock (alpha_equivalence_test.rs)</text>
+  <text x="68" y="1082" class="sans body">• <tspan font-weight="700" fill="#FDA4AF">Ironoak AST Self-Audit:</tspan> Audits all 4 analyzer crates with <tspan font-weight="700" fill="#F8FAFC">0 exempted files</tspan>, <tspan font-weight="700" fill="#F8FAFC">0</tspan> ad-hoc identifier matches outside <tspan class="mono" fill="#E2E8F0">axioms.rs</tspan>, and <tspan class="mono" fill="#FDA4AF">MAX_AXIOM_LITERALS ≤ 20</tspan>.</text>
+  <text x="68" y="1102" class="sans body">• <tspan font-weight="700" fill="#FDA4AF">CST Auto-Alpha-Equivalence:</tspan> Scrambles identifiers to <tspan class="mono" fill="#E2E8F0">sym_0..sym_N</tspan> and asserts identical verdicts — blocking both Level 1 (framework) and Level 2 (stdlib-shim) drift.</text>
+
+  <!-- Footer -->
+  <text x="1392" y="1144" text-anchor="end" class="mono" font-size="11" fill="#475569">ironoak-sec/maple · Zero Third-Party Deps · #![forbid(unsafe_code)]</text>
+</svg>

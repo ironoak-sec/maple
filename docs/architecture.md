@@ -29,7 +29,7 @@ flowchart TB
 ### Why This Changes the Scaling Law
 
 1. **False positives are bounded by the oracle, not the searcher.** If `maple-prover` explores a wild candidate path or tries an aggressive heuristic, `maple-oracle` refuses to mint a `VerifiedWitness` unless the concrete witness `(E, pi, x)` actually violates `O_lang`.
-2. **Recall scales monotonically.** Upgrading search (deeper interprocedural slicing, SMT constraint solving, or `maple-nn` neural search guidance) can only discover *more* valid witnesses without breaking precision on clean repos like Django.
+2. **Recall scales monotonically.** Upgrading search (Normalized Post-HIR CFG slicing and backward constraint solving) can only discover *more* valid witnesses without breaking precision on clean repos.
 3. **Zero whack-a-mole rules.** Instead of listing thousands of framework quirks, every primitive is defined by an objective mathematical specification.
 
 ---
@@ -43,8 +43,7 @@ graph TD
     Graph["maple-graph\n(#![forbid(unsafe_code)])\nParallel Parse + Strict Entry Discovery E"]
     Oracle["maple-oracle\n(#![forbid(unsafe_code)])\nP1 AST/Path/Origin + P2 Typestate + P3 Arith"]
     Prover["maple-prover\n(#![forbid(unsafe_code)])\nP1/P2/P3 Candidate Synthesizers + Guard Joins"]
-    NN["maple-nn\n(Pure-Assembly ARMv9 SME2 / x86 AVX2)\nFuture Neural Search Policy"]
-    CLI["maple\n(#![forbid(unsafe_code)])\nFacade + CLI + Django/C Witness Suite"]
+    CLI["maple\n(#![forbid(unsafe_code)])\nFacade + CLI + Hard Gate 2 Suite"]
 
     Graph --> Core
     Graph --> Ironoak
@@ -179,19 +178,19 @@ flowchart TD
 
 ---
 
-## 6. Scaling Recall Without Breaking Precision: Search + `maple-nn`
+## 6. Post-HIR Scaling Path: Normalized CFG & Backward Witness Search
 
-Because `maple-oracle` is a hard mathematical gate, Maple v3 can cleanly integrate deeper proof-search engines on the left side of the oracle boundary:
+Because `maple-oracle` is a hard mathematical gate, Maple scales cleanly on the left side of the oracle boundary without weakening precision:
 
 ```mermaid
 flowchart LR
-    Graph["CodeGraph\n(Whole-Repo Call Graph)"] --> Policy["maple-nn Policy\n(ARMv9 SME2 / AVX2)\nRanks High-Likelihood\n(Entry, Sink) Pairs"]
-    Policy --> Search["Deep Proof Search\n(Interprocedural Slicing +\nSMT / Concrete Fuzzing)"]
-    Search --> Oracle{"maple-oracle\nO_lang(E, pi, x)"}
+    Ironoak["Ironoak HIR + WorkspaceIr\n(Internal / External Call Graph)"] --> CFG["Normalized Post-HIR CFG\n(Goto, Defer, ScopedResource)"]
+    CFG --> Search["Backward Witness Search\n(Fault-Driven Slicing +\nConstraint Solving)"]
+    Search --> Oracle{"Hard Gate 1\nmaple-oracle (E, pi, x)"}
     Oracle -->|"Verified"| Witness["VerifiedWitness\n(Guaranteed Real Bug)"]
     Oracle -->|"Refuted"| Feedback["Refutation Feedback\n(Prune Infeasible Branch)"]
 ```
 
-- **Phase 1 (Shipped in v3.0):** Intra-file + 1-hop helper P1/P2/P3 constructive witnesses with Ironoak Differential AST oracles, Algebraic Path / RFC 3986 oracles, `LangSpec` P2/P3 oracles, and path-sensitive guard/repair joins (`0` FPs on `django/django/`).
-- **Phase 2 (Next):** Whole-repo cross-file call-graph slicing (views → services → models/repositories), middleware/DI propagation, and SMT/symbolic constraint solving for multi-branch path conditions `pi`.
-- **Phase 3 (AlphaProof Loop):** Wire `crates/maple-nn` (`ARMv9 SME2 FMOPA` / `x86_64 AVX2+FMA`, trained via `tools/wsp/`) strictly as a **search-priority / tactic policy** guiding which cross-file paths `maple-prover` explores first — never emitting unverified ML predictions as findings.
+- **Phase 1 (Current Clean Baseline):** Hard Gate 1 (Concrete cell-store HIR Proof Kernel) + Hard Gate 2 (Zero-loophole Ironoak AST self-audit, `MAX_AXIOM_LITERALS <= 20`, CST auto-alpha-equivalence).
+- **Phase 2 (Next — P3 & Intrinsic P2):** Build the language-neutral **Normalized Post-HIR CFG** directly on Ironoak's hardened `ironoak-hir` + `WorkspaceIr` (`ImportTarget`/`CallTarget`/`HirVisibility`), replacing redundant graph-adapter code and driving backward witness search for P3 and intrinsic P2.
+- **Phase 3 (P1 External Boundary):** Plug a principled, zero-whack-a-mole external-contract theory into the `CallTarget::External` seam without adding framework or stdlib API dictionaries. *(Legacy `crates/maple-nn` and `tools/wsp` are archived on branch `archive/nn-and-wsp`.)*
