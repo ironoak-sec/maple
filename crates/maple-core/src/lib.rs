@@ -212,6 +212,44 @@ impl fmt::Display for WitnessInput {
     }
 }
 
+/// Concrete runtime value supplied to the Proof Kernel at an entry point `E`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConcreteVal {
+    Int(i128),
+    Bool(bool),
+    Str(String),
+    Null,
+    /// Structured external input object (e.g. HTTP request, JSON map) whose
+    /// field/key lookups return `inner`.
+    Record(Box<ConcreteVal>),
+}
+
+/// Concrete proof script proposed by an untrusted prover and independently
+/// replayed on the real program HIR by `maple-oracle` (Hard Gate 1).
+///
+/// The prover CANNOT supply pre-digested traces, templates, or arithmetic claims;
+/// it may only specify an entry point `E`, concrete input values `x`, and a
+/// target line where the real HIR execution must trigger `claimed_violation`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProofObject {
+    pub file_id: usize,
+    pub entry: EntryPoint,
+    pub fn_name: String,
+    pub class_name: Option<String>,
+    /// Concrete entry argument bindings `(param_name, value)` (benign run for P1; primary run for P2/P3).
+    pub inputs: Vec<(String, ConcreteVal)>,
+    /// Second concrete entry argument bindings (`x_attack`) for P1 differential proofs.
+    pub attack_inputs: Option<Vec<(String, ConcreteVal)>>,
+    /// Optional 0-based allocator call index injected as `NULL` for P2 failure-injection proofs.
+    pub fail_alloc_at: Option<usize>,
+    /// Concrete C preprocessor branch selections `(block_id, arm_id)`.
+    pub pp_env: Vec<(u32, u32)>,
+    /// 1-based target line where the violation must occur during real HIR replay.
+    pub target_line: u32,
+    /// Violation class claimed at `target_line`.
+    pub claimed_violation: ViolationKind,
+}
+
 /// Canonical violation classes proven by `maple-oracle`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ViolationKind {

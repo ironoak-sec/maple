@@ -3,10 +3,10 @@ name = "maple-graph"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
-description = "Ironoak CST -> HIR code graph, line indexing, and strict external entry-point discovery for Maple v3"
+publish = false
 
 [dependencies]
-ironoak.workspace = true
-ironoak-hir.workspace = true
-maple-core.workspace = true
+ironoak = { workspace = true }
+ironoak-hir = { workspace = true }
+ironoak-ir = { workspace = true }
+maple-core = { path = "../maple-core" }

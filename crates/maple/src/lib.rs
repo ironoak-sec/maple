@@ -9,10 +9,12 @@
 use std::path::Path;
 
 pub use maple_core::{
-    EntryKind, EntryPoint, Finding, LangSpec, OracleProof, PathStep, Primitive, ScanReport,
-    Severity, VerifiedWitness, ViolationKind, WitnessInput, format_json, format_text,
+    ConcreteVal, EntryKind, EntryPoint, Finding, LangSpec, OracleProof, PathStep, Primitive,
+    ProofObject, ScanReport, Severity, VerifiedWitness, ViolationKind, WitnessInput, format_json,
+    format_text,
 };
-pub use maple_graph::{CodeGraph, GraphConfig};
+pub use maple_graph::{CodeGraph, GraphConfig, build_from_memory};
+pub use maple_oracle::verify_proof;
 
 /// Scans a file or repository on disk using Maple v3's constructive witness prover.
 pub fn scan_path(root: &Path, cfg: &GraphConfig) -> Result<ScanReport, String> {

@@ -1,19 +1,21 @@
-//! Ironoak-powered whole-repository code graph and strict entry-point discovery.
+//! Ironoak-powered whole-repository code graph and structural entry discovery.
 //!
-//! Uses Ironoak's pure-assembly CST parsers and `ironoak-hir` to build a clean,
-//! uniform representation of source files, functions, classes, and verified
-//! external entry points `E`.
+//! Combines Ironoak's pure-assembly CST parsers, `ironoak-hir` (executable syntax
+//! tree), and `ironoak-ir` (`WorkspaceIr` symbol/import/call graph) to build a
+//! uniform, framework-agnostic code graph with ZERO framework name lists.
 
 #![forbid(unsafe_code)]
 
 pub mod entries;
+pub mod preproc;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use ironoak::{Language, Limits, ParallelConfig, parse_polyglot_map};
 use ironoak_hir::{HirFile, HirFn, lower_to_hir};
+use ironoak_ir::{FileId, FileIr, WorkspaceIr, lower_tree};
 use maple_core::{EntryKind, EntryPoint};
 
 /// Default directory basenames skipped during recursive repository walks.
@@ -30,7 +32,7 @@ pub const DEFAULT_SKIP_DIRS: &[&str] = &[
     "vendor",
 ];
 
-/// Parsed and HIR-lowered representation of one source file.
+/// Parsed and HIR-lowered representation of one source file (or inline HTML `<script>`).
 #[derive(Clone, Debug)]
 pub struct GraphFile {
     pub file_id: usize,
@@ -38,21 +40,27 @@ pub struct GraphFile {
     pub language: &'static str,
     pub source: String,
     pub line_offsets: Vec<u32>,
+    /// Optional 0-based line delta when extracted from an embedded block (e.g. HTML `<script>`).
+    pub line_base: u32,
+    /// Active C/C++ `#ifdef/#else` constraints per 0-based local line.
+    pub pp_branches: Vec<Vec<preproc::PpConstraint>>,
     pub hir: HirFile,
 }
 
 impl GraphFile {
-    /// Resolves a UTF-8 byte offset to a 1-based line number in O(log L).
+    /// Resolves a UTF-8 byte offset to a 1-based original-file line number in O(log L).
     pub fn line_of(&self, byte_offset: u32) -> u32 {
-        match self.line_offsets.binary_search(&byte_offset) {
+        let local = match self.line_offsets.binary_search(&byte_offset) {
             Ok(idx) => (idx as u32) + 1,
             Err(ins) => ins.max(1) as u32,
-        }
+        };
+        local + self.line_base
     }
 
-    /// Returns the source text of a 1-based line number.
+    /// Returns the source text of a 1-based original-file line number.
     pub fn line_text(&self, line_1based: u32) -> &str {
-        let idx = line_1based.saturating_sub(1) as usize;
+        let local = line_1based.saturating_sub(self.line_base);
+        let idx = local.saturating_sub(1) as usize;
         let Some(&start) = self.line_offsets.get(idx) else {
             return "";
         };
@@ -65,23 +73,73 @@ impl GraphFile {
         let e = (end as usize).min(self.source.len());
         self.source[s..e].trim_end_matches(['\r', '\n'])
     }
+
+    /// Returns the active C `#ifdef/#else` constraints for a 1-based line number.
+    pub fn pp_constraints(&self, line_1based: u32) -> &[preproc::PpConstraint] {
+        let local = line_1based.saturating_sub(self.line_base);
+        let idx = local.saturating_sub(1) as usize;
+        self.pp_branches.get(idx).map(Vec::as_slice).unwrap_or(&[])
+    }
 }
 
-/// A verified entry point paired with its enclosing file and function handle.
+/// A verified structural entry point paired with its enclosing file and function handle.
 #[derive(Clone, Debug)]
 pub struct ResolvedEntry {
     pub file_id: usize,
     pub entry: EntryPoint,
     pub fn_name: String,
     pub class_name: Option<String>,
-    pub http_param: Option<String>,
 }
 
-/// Whole-repository code graph built from Ironoak CSTs and `ironoak-hir`.
+/// Whole-repository code graph combining `ironoak-hir` and `ironoak-ir::WorkspaceIr`.
 #[derive(Clone, Debug)]
 pub struct CodeGraph {
     pub files: Vec<GraphFile>,
+    pub workspace: WorkspaceIr,
     pub entries: Vec<ResolvedEntry>,
+    /// Fast lookup from top-level function name -> `(file_id, fn_index)` for cross-file Kernel replay.
+    fn_index: HashMap<String, Vec<(usize, usize)>>,
+}
+
+impl CodeGraph {
+    /// Looks up a function by name in `prefer_file` first, then across the workspace.
+    pub fn resolve_fn(&self, prefer_file: usize, name: &str) -> Option<(usize, &HirFn)> {
+        if let Some(gf) = self.files.get(prefer_file)
+            && let Some(f) = gf.hir.functions.iter().find(|f| f.name == name)
+        {
+            return Some((prefer_file, f));
+        }
+        let locs = self.fn_index.get(name)?;
+        // Only resolve cross-file when unambiguous (1 definition) to uphold zero-guessing!
+        if locs.len() == 1 {
+            let (fid, fidx) = locs[0];
+            return self
+                .files
+                .get(fid)
+                .and_then(|gf| gf.hir.functions.get(fidx))
+                .map(|f| (fid, f));
+        }
+        None
+    }
+
+    /// Looks up an exact `(file_id, class_name, fn_name)` function handle.
+    pub fn get_fn(
+        &self,
+        file_id: usize,
+        class_name: Option<&str>,
+        fn_name: &str,
+    ) -> Option<&HirFn> {
+        let gf = self.files.get(file_id)?;
+        match class_name {
+            Some(cls) => gf
+                .hir
+                .classes
+                .iter()
+                .find(|c| c.name == cls)
+                .and_then(|c| c.methods.iter().find(|m| m.name == fn_name)),
+            None => gf.hir.functions.iter().find(|f| f.name == fn_name),
+        }
+    }
 }
 
 /// Configuration for building a [`CodeGraph`].
@@ -106,24 +164,11 @@ impl Default for GraphConfig {
 
 /// Detects the Ironoak language name from a file path extension.
 pub fn detect_language(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "py" => Some("python"),
-        "c" | "h" => Some("c"),
-        "cc" | "cpp" | "cxx" | "hpp" | "hh" => Some("cpp"),
-        "js" | "mjs" | "cjs" | "jsx" => Some("javascript"),
-        "ts" | "tsx" => Some("typescript"),
-        "java" => Some("java"),
-        "go" => Some("go"),
-        "rs" => Some("rust"),
-        "rb" => Some("ruby"),
-        "php" => Some("php"),
-        "cs" => Some("csharp"),
-        "kt" | "kts" => Some("kotlin"),
-        "swift" => Some("swift"),
-        "sh" | "bash" => Some("bash"),
-        _ => None,
+    let fname = path.file_name()?.to_str()?.to_ascii_lowercase();
+    if fname.ends_with(".html.in") || fname.ends_with(".htm.in") {
+        return Some("html");
     }
+    Language::name_for_path(path)
 }
 
 /// Builds a [`CodeGraph`] from a file or directory on disk.
@@ -141,21 +186,61 @@ pub fn build_from_memory(
     if inputs.is_empty() {
         return CodeGraph {
             files: Vec::new(),
+            workspace: WorkspaceIr::default(),
             entries: Vec::new(),
+            fn_index: HashMap::new(),
         };
     }
 
-    let mut prepared: Vec<(String, &'static str, String, Language<'static>)> =
+    // Expand HTML files into inline `<script>` JavaScript units preserving exact line numbers.
+    let mut prepared: Vec<(String, &'static str, String, u32, Language<'static>)> =
         Vec::with_capacity(inputs.len());
     for (path, lang_name, src) in inputs {
-        if let Some(lang) = Language::by_name(lang_name) {
-            prepared.push((path, lang_name, src, lang));
+        if lang_name == "html" {
+            for (script_src, line_base) in extract_html_scripts(&src) {
+                if let Some(js_lang) = Language::by_name("javascript") {
+                    prepared.push((path.clone(), "javascript", script_src, line_base, js_lang));
+                }
+            }
+            continue;
         }
+        // Only lower executable programming languages into HIR/IR.
+        if !matches!(
+            lang_name,
+            "python"
+                | "c"
+                | "cpp"
+                | "javascript"
+                | "typescript"
+                | "java"
+                | "go"
+                | "rust"
+                | "ruby"
+                | "php"
+                | "csharp"
+                | "kotlin"
+                | "swift"
+                | "bash"
+        ) {
+            continue;
+        }
+        if let Some(lang) = Language::by_name(lang_name) {
+            prepared.push((path, lang_name, src, 0, lang));
+        }
+    }
+
+    if prepared.is_empty() {
+        return CodeGraph {
+            files: Vec::new(),
+            workspace: WorkspaceIr::default(),
+            entries: Vec::new(),
+            fn_index: HashMap::new(),
+        };
     }
 
     let parse_inputs: Vec<(Language<'static>, &str)> = prepared
         .iter()
-        .map(|(_, _, s, l)| (*l, s.as_str()))
+        .map(|(_, _, s, _, l)| (*l, s.as_str()))
         .collect();
     let max_len = parse_inputs.iter().map(|(_, s)| s.len()).max().unwrap_or(0);
     let pcfg = ParallelConfig {
@@ -164,50 +249,100 @@ pub fn build_from_memory(
         ..ParallelConfig::default()
     };
 
-    let hirs: Vec<HirFile> = parse_polyglot_map(&parse_inputs, pcfg, |idx, tree_res| {
-        let (_, lang_name, ref src, _) = prepared[idx];
-        match tree_res {
-            Ok(tree) => lower_to_hir(lang_name, &tree, src),
-            Err(_) => HirFile::new(lang_name),
-        }
-    });
+    let lowered: Vec<(HirFile, FileIr)> =
+        parse_polyglot_map(&parse_inputs, pcfg, |idx, tree_res| {
+            let (ref path, lang_name, ref src, _, _) = prepared[idx];
+            match tree_res {
+                Ok(tree) => {
+                    let hir = lower_to_hir(lang_name, &tree, src);
+                    let ir = lower_tree(FileId(idx as u32), path.clone(), lang_name, &tree);
+                    (hir, ir)
+                }
+                Err(_) => (
+                    HirFile::new(lang_name),
+                    FileIr {
+                        file: FileId(idx as u32),
+                        path: path.clone(),
+                        language: lang_name,
+                        byte_len: src.len(),
+                        parse_errors: 1,
+                        scopes: Vec::new(),
+                        symbols: Vec::new(),
+                        imports: Vec::new(),
+                        calls: Vec::new(),
+                        bindings: Vec::new(),
+                        strings: Vec::new(),
+                        cfgs: Vec::new(),
+                    },
+                ),
+            }
+        });
 
     let mut files = Vec::with_capacity(prepared.len());
-    for (file_id, ((path, language, source, _), hir)) in prepared.into_iter().zip(hirs).enumerate()
+    let mut ir_files = Vec::with_capacity(prepared.len());
+    let mut fn_index: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+
+    for (file_id, ((path, language, source, line_base, _), (hir, ir))) in
+        prepared.into_iter().zip(lowered).enumerate()
     {
+        for (fidx, f) in hir.functions.iter().enumerate() {
+            if !f.name.is_empty() {
+                fn_index
+                    .entry(f.name.clone())
+                    .or_default()
+                    .push((file_id, fidx));
+            }
+        }
         let line_offsets = compute_line_offsets(&source);
+        let pp_branches = preproc::compute_pp_branches(language, &source);
         files.push(GraphFile {
             file_id,
             path,
             language,
             source,
             line_offsets,
+            line_base,
+            pp_branches,
             hir,
         });
+        ir_files.push(ir);
     }
 
-    let routed_names = entries::collect_routed_handler_names(&files);
-    let mut resolved = Vec::new();
-    for gf in &files {
-        entries::discover_file_entries(gf, &routed_names, cfg, &mut resolved);
-    }
+    let workspace = WorkspaceIr::new(ir_files);
+    let resolved = entries::discover_entries(&files, &workspace, cfg);
 
     CodeGraph {
         files,
+        workspace,
         entries: resolved,
+        fn_index,
     }
 }
 
-/// Iterates every function and class method in a [`HirFile`].
-pub fn all_functions(hir: &HirFile) -> Vec<(Option<&str>, &HirFn)> {
+/// Extracts inline `<script>...</script>` JavaScript bodies from HTML with 0-based starting line offsets.
+fn extract_html_scripts(html: &str) -> Vec<(String, u32)> {
+    let lower = html.to_ascii_lowercase();
     let mut out = Vec::new();
-    for f in &hir.functions {
-        out.push((None, f));
-    }
-    for cls in &hir.classes {
-        for m in &cls.methods {
-            out.push((Some(cls.name.as_str()), m));
+    let mut pos = 0usize;
+    while let Some(rel_open) = lower[pos..].find("<script") {
+        let open_start = pos + rel_open;
+        let Some(rel_gt) = lower[open_start..].find('>') else {
+            break;
+        };
+        let tag_header = &lower[open_start..open_start + rel_gt];
+        let body_start = open_start + rel_gt + 1;
+        let Some(rel_close) = lower[body_start..].find("</script") else {
+            break;
+        };
+        let body_end = body_start + rel_close;
+        if !tag_header.contains("src=") {
+            let body = &html[body_start..body_end];
+            if !body.trim().is_empty() {
+                let line_base = html[..body_start].bytes().filter(|&b| b == b'\n').count() as u32;
+                out.push((body.to_string(), line_base));
+            }
         }
+        pos = body_end + 9;
     }
     out
 }

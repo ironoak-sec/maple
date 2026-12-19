@@ -2,34 +2,22 @@
 
 This document is the authoritative specification for AI coding agents and contributors working on **Maple v3**.
 
-## 1. Core Law: Constructive Witness `(E, pi, x)`
+## 1. Two Non-Negotiable Mechanical Hard Gates
 
-Maple v3 enforces one non-negotiable invariant across **Primitives 1, 2, and 3**:
+1. **Hard Gate 1 — Lean-Style Concrete HIR Proof Kernel (`crates/maple-oracle`):**
+   - `maple_core::Finding` requires a `VerifiedWitness`, minted **exclusively** by `maple_oracle::verify_proof(graph, &proof)`.
+   - `maple-prover` may ONLY propose a concrete [`ProofObject`] `(entry, concrete_inputs, target_line, violation)`. It may NEVER pass pre-digested traces, templates, or arithmetic claims.
+   - `maple-oracle` independently replays the **real program HIR** on concrete inputs using ONLY ISO/POSIX/W3C/SQL/Bash/HTML/RFC axioms, stepping into repo-defined helpers directly and halting immediately on unknown external branches/calls.
+2. **Hard Gate 2 — Alpha-Equivalence & Zero-Framework-Name CI Lock (`crates/maple/tests/alpha_equivalence_test.rs`):**
+   - **Zero third-party framework identifiers** (`django`, `flask`, `gin`, `axum`, `express`, `ZEND_ASSERT`, `HttpResponse`, `url_has_allowed_host_and_scheme`, `BaseCommand`, `CursorWrapper`, `responseText`, etc.) are permitted anywhere in `crates/maple-{core,graph,oracle,prover}/src/`.
+   - **Alpha-Equivalence:** Every test case must produce identical findings when all non-stdlib identifiers are scrambled to `sym_0, sym_1, ...`.
 
-> **Never report a finding unless a machine-checkable constructive witness `(E, pi, x)` — a real external entry point `E`, a feasible path `pi`, and a concrete input `x` — triggers a verified violation in `maple-oracle` (`O_lang`).**
+## 2. Workspace Invariants
 
-### Hard Architectural Rules
-1. **Unrepresentable Unverified Findings:** `maple_core::Finding` requires a `VerifiedWitness`, which can ONLY be minted via `OracleMint` inside `crates/maple-oracle`. Never bypass `maple-oracle` or add heuristic "unverified finding" constructors.
-2. **Zero Whack-a-Mole Rules:** Never patch a false positive or benchmark case by hardcoding repository names, benchmark identifiers, or ad-hoc suppression lists. Fix root semantic causes in:
-   - `maple-graph` (entry-point trust boundaries `E`)
-   - `maple-prover` (path sensitivity, guard/join logic, interprocedural slicing, constraint synthesis)
-   - `maple-oracle` (formal language-spec oracles `O_lang` and `LangSpec`)
-3. **Zero Third-Party Dependencies:** The entire workspace depends only on Rust `std` and `ironoak` / `ironoak-hir` (pinned by exact git commit).
-4. **Memory Safety & Hygiene:**
-   - `#![forbid(unsafe_code)]` in `maple-core`, `maple-graph`, `maple-oracle`, `maple-prover`, and `maple` (only `crates/maple-nn` assembly FFI uses `unsafe`).
-   - **Zero `#[allow(...)]`** suppressions anywhere in `crates/`.
-   - **Zero hardcoded `/Users/` paths** anywhere in the repository.
-5. **Primitive 4 Decoupling:** Keep static posture / configuration-absence rules out of the constructive witness prover; Primitive 4 is a separate policy-check problem, not an existential witness problem.
-
-## 2. Workspace Crates
-
-- `crates/maple-core` — Domain types (`Primitive`, `LangSpec`, `EntryPoint`, `PathStep`, `WitnessInput`, `OracleProof`, sealed `OracleMint` → `VerifiedWitness`, `Finding`, `ScanReport`, `format_text`, `format_json`).
-- `crates/maple-graph` — Parallel Ironoak CST parsing → `ironoak-hir` lowering and strict entry-point discovery `E`.
-- `crates/maple-oracle` — Formal verifiers `O_lang` (P1 Ironoak Differential AST / Algebraic Path / RFC 3986 Origin, P2 `LangSpec` Typestate State Machine, P3 `LangSpec` Arithmetic & Bounds Evaluator).
-- `crates/maple-prover` — Constructive P1/P2/P3 candidate witness synthesizers with path-sensitive guard & post-if join semantics.
-- `crates/maple-nn` — Pure-assembly CPU transformer inference engine (`ARMv9 SME2 FMOPA` / `NEON SMMLA` / `x86_64 AVX2+FMA`), reserved strictly for search-policy guidance (never direct alert emission).
-- `crates/maple` — Public library facade, `maple` CLI, and end-to-end Django + C witness test suite.
-- `tools/wsp` — Zero-gradient Weight-Space Programming (WSP) utilities for `maple-nn`.
+- **Zero third-party Cargo dependencies:** Depend only on Rust `std` and pinned `ironoak` / `ironoak-hir` / `ironoak-ir`.
+- **`#![forbid(unsafe_code)]`** in `maple-core`, `maple-graph`, `maple-oracle`, `maple-prover`, and `maple` (only `crates/maple-nn` assembly FFI uses `unsafe`).
+- **Zero `#[allow(...)]`** suppressions anywhere in `crates/`.
+- **Zero hardcoded `/Users/` paths** anywhere in the repository.
 
 ## 3. Verification Commands
 
@@ -40,5 +28,3 @@ cargo test --workspace --profile ci
 PYTHONPATH=tools/wsp python3 -m unittest discover -s tools/wsp -p 'test_*.py' -v
 cargo build --release -p maple --bin maple
 ```
-
-All commands must pass with zero warnings before committing.

@@ -3,9 +3,10 @@ name = "maple-oracle"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
-description = "Zero-hallucination formal verifiers O_lang for Primitives 1, 2, and 3 (the Lean 4 of Maple v3)"
+publish = false
 
 [dependencies]
-ironoak.workspace = true
-maple-core.workspace = true
+ironoak = { workspace = true }
+ironoak-hir = { workspace = true }
+maple-core = { path = "../maple-core" }
+maple-graph = { path = "../maple-graph" }

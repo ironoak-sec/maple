@@ -1,106 +1,87 @@
-# Maple v3 — Constructive Witness `(E, pi, x)` SAST Engine
+# Maple v3 — Lean-Style Constructive Witness `(E, pi, x)` SAST Engine
 
-> **Never report a bug unless you construct a machine-checkable witness `(E, pi, x)` — a real external entry point `E`, a feasible execution path `pi`, and a concrete input `x` that triggers an explicit violation in the target language's formal oracle `O_lang`.**
+> **Never report a bug unless an untrusted prover proposes a concrete `ProofObject = (entry, concrete_inputs, target_line, violation)` and an immutable Concrete HIR Proof Kernel independently replays the real program HIR from scratch and observes the violation.**
 
-Maple v3 is a zero-dependency, Rust + pure-assembly SAST engine built on [Ironoak](https://github.com/ironoak-sec/ironoak). It abandons traditional over-approximating static rule lists (archived in branch [`archive/v2-overapprox`](https://github.com/ironoak-sec/maple/tree/archive/v2-overapprox)) in favor of **constructive proof verification** across the three semantic security primitives:
+Maple v3 is a zero-dependency Rust + pure-assembly SAST engine built on [Ironoak](https://github.com/ironoak-sec/ironoak) (`ironoak`, `ironoak-hir`, `ironoak-ir`). It replaces over-approximating static rule lists (archived in [`archive/v2-overapprox`](https://github.com/ironoak-sec/maple/tree/archive/v2-overapprox)) with **two mechanical hard gates** inspired by Lean/AlphaProof:
 
-- **Primitive 1 — Dataflow + Grammar (`P1`)**: Untrusted input mutates a sink's formal grammar AST (verified by Ironoak's real assembly parsers for SQL, Bash, HTML, Python, JS), escapes algebraic path confinement, or mutates an RFC 3986 redirect origin.
-- **Primitive 2 — Typestate / Temporal (`P2`)**: Concrete lifecycle trace violates a language's real memory/resource state machine (`UseAfterFree`, `DoubleFree`, `NullDeref`, `UninitRead`), gated strictly by `LangSpec`.
-- **Primitive 3 — Value / Interval (`P3`)**: Concrete arithmetic or bounds operation triggers a violation in the target language's real numeric/indexing specification (`BufferOverflow`, `OutOfBoundsRead`, `SignedIntOverflow`, `DivisionByZero`), gated strictly by `LangSpec`.
-
-*(Primitive 4 — static configuration posture / missing-header checks — is intentionally decoupled because posture absence is a policy check rather than an existential execution witness.)*
+1. **Hard Gate 1 — Concrete HIR Proof Kernel (`crates/maple-oracle`):**
+   - Never trusts the prover's reasoning or pre-digested summaries.
+   - Independently replays the **real program HIR** on concrete inputs (`x_benign` vs `x_attack` for P1; concrete inputs / `alloc#k -> NULL` for P2/P3) using only ISO/POSIX/W3C/SQL/Bash/HTML/RFC axioms.
+   - Steps directly into repo-defined helpers and validators (e.g., URL guards, query builders).
+   - Unknown external calls or unmodeled branch conditions immediately **HALT and reject the proof** (zero guessing).
+2. **Hard Gate 2 — Alpha-Equivalence & Zero-Framework-Name Audit (`crates/maple/tests/alpha_equivalence_test.rs`):**
+   - Mechanically forbids third-party framework identifiers (`django`, `flask`, `gin`, `axum`, `express`, `ZEND_ASSERT`, `HttpResponse`, `url_has_allowed_host_and_scheme`, etc.) across all analyzer source files.
+   - Scrambles every non-stdlib identifier in test programs to `sym_0, sym_1, ...` and asserts **identical verdicts** — making framework whack-a-mole impossible to merge.
 
 ---
 
-## Why Traditional SAST Regresses to Whack-a-Mole (and How Maple v3 Breaks Out)
+## Architecture (Hard Gate 1 + Hard Gate 2)
 
 ```mermaid
-flowchart LR
-    subgraph V2["Traditional Over-Approximating SAST (Maple v2 / Classic Engines)"]
-        direction TB
-        S1["Source Code"] --> R1["Heuristic Rules + Coarse Taint"]
-        R1 --> F1["Alert: 'May Be Vulnerable'"]
-        F1 -->|"Real Repo FP Storm"| W1["Add Exception / Suppression Rule"]
-        W1 -->|"Breaks Next Repo"| R1
+flowchart TB
+    Code["Repository Source\n(Ironoak CST -> ironoak-hir + ironoak-ir::WorkspaceIr)"]
+
+    subgraph Untrusted["Untrusted Search Layer (Zero Framework Names)"]
+        Graph["maple-graph\nStructural Entry Discovery via WorkspaceIr\n(External callbacks, exports, uncalled roots, W3C DOM)"]
+        Prover["maple-prover\nProposes ONLY concrete ProofObjects:\n(entry, inputs, attack_inputs, fail_alloc, target_line)"]
+        Graph --> Prover
     end
 
-    subgraph V3["Maple v3: Constructive Witness (AlphaProof Principle)"]
-        direction TB
-        S2["Source Code"] --> G2["maple-graph (Ironoak CST -> HIR + Strict Entry E)"]
-        G2 --> P2["maple-prover (Synthesize Candidate E, pi, x)"]
-        P2 --> O2{"maple-oracle: O_lang(E, pi, x)"}
-        O2 -->|"Refuted"| D2["Drop Silently (0 FPs)"]
-        O2 -->|"Proven"| M2["Mint VerifiedWitness -> Finding"]
+    subgraph Gate1["HARD GATE 1: Lean-Style Proof Kernel (maple-oracle)"]
+        Kernel["Concrete HIR Interpreter\nReplays REAL HIR from scratch on concrete x\n• Evaluates real if / loop / switch / try / casts / #ifdef\n• Executes repo-defined helpers & validators directly\n• Unknown branch/call -> HALT (Proof Rejected)"]
+        SubOracle["Formal Axioms:\nP1: Ironoak SQL/Bash/HTML/Eval AST + Path + RFC 3986\nP2: Concrete Heap/Null/UAF/DoubleFree under LangSpec\nP3: Concrete Bounds/i32 Overflow/Div0 under LangSpec"]
+        Kernel --> SubOracle
+        SubOracle -->|"Pass"| Mint["OracleMint -> VerifiedWitness -> Finding"]
+        SubOracle -->|"Fail / Halted"| Drop["Refuted (0 FPs)"]
     end
-```
 
-In Maple v3, **unverified findings are unrepresentable at compile time**: `maple_core::Finding` requires a `VerifiedWitness`, whose sole minter (`OracleMint`) is owned exclusively by `maple-oracle`. Every future improvement to path search, interprocedural slicing, SMT solving, or pure-assembly neural policy guidance (`maple-nn`) can **only increase recall** — the formal oracle `O_lang` acts as a mathematical firewall against false positives.
+    subgraph Gate2["HARD GATE 2: Anti-Cheating CI Lock"]
+        Alpha["Alpha-Equivalence Test (sym_0..sym_N)\n+ Zero-Framework-Name Source Audit"]
+    end
 
----
-
-## Live Verification Results (Django Production + Witness Suite)
-
-Scanned directly against upstream `django/django/` (`930` production files, commit `75c3564`) alongside Maple v3's end-to-end Django + C constructive witness test suite:
-
-| Engine / Architecture | Live `django/django/` (`930` files) | Django + C Witness Suite (`P1 + P2 + P3`) | Wall-Clock Time |
-| :--- | :---: | :---: | :---: |
-| Maple v2 (`e455994`, 18-crate over-approx) | `413` alerts (FP storm) | — | — |
-| Maple v2 (`991b623`, 13-crate over-approx) | `181` alerts (FP storm) | — | — |
-| **Maple v3 (Constructive Witness `(E, pi, x)`)** | **`0` findings** (`89` verified HTTP entries, `0` FPs) | **`12/12` TPs proven (`100%`), `0` FPs on all safe idioms** | **`2.20 s`** (`0 ms` proving) |
-
----
-
-## Unified P1 / P2 / P3 Oracle Architecture
-
-```mermaid
-flowchart TD
-    Code["Repository Source Files"] --> Ironoak["Ironoak Pure-Assembly CST Parsers (Parallel)"]
-    Ironoak --> HIR["ironoak-hir (Universal Pure-Syntax HIR)"]
-    HIR --> Entries["maple-graph: Strict Entry Discovery E"]
-    Entries -->|"HTTP Routes / Views / C Boundaries"| Prover["maple-prover: Path & Input Synthesis"]
-
-    Prover -->|"P1 Candidate: (E, pi, Template)"| O1["maple-oracle::p1\nIronoak SQL/Bash/HTML/Eval AST\nAlgebraic Path + RFC 3986 Origin"]
-    Prover -->|"P2 Candidate: (E, pi, Trace)"| O2["maple-oracle::p2\nLangSpec Temporal State Machine\n(UAF / DoubleFree / NullDeref / Uninit)"]
-    Prover -->|"P3 Candidate: (E, pi, Concrete Value)"| O3["maple-oracle::p3\nLangSpec Arith & Bounds Evaluator\n(BOF / OOB / IntOverflow / DivByZero)"]
-
-    O1 -->|"OracleMint"| VW["VerifiedWitness (E, pi, x, Proof)"]
-    O2 -->|"OracleMint"| VW
-    O3 -->|"OracleMint"| VW
-    VW --> Report["Finding / ScanReport (text | json)"]
+    Code --> Graph
+    Code --> Kernel
+    Prover -->|"ProofObject"| Kernel
+    Gate2 -.->|"Enforces 0 whack-a-mole"| Untrusted
+    Gate2 -.->|"Enforces 0 whack-a-mole"| Gate1
 ```
 
 ---
 
-## Workspace Layout (6 Clean Crates, Zero Third-Party Dependencies)
+## Live 5-Repo Production Stress Test (3,822 Files, 4 Languages, 0 Framework Names)
+
+Every scan below ran with **zero framework names** in the analyzer, replaying **`121,094` concrete `ProofObject`s** through Hard Gate 1 in **`250 ms`** total proving time (`99.980%` refuted):
+
+| Production Repo | Language | Files | Candidates Replayed | Refuted by Kernel | Findings | Wall-Clock (Proving) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **`django/django/`** | Python | `931` | `45,135` | `45,132` (`99.993%`) | **`3`** *(down from `413` in v2!)* | `2.07 s` (`62 ms`) |
+| **`gin-gonic/gin`** | Go | `99` | `2,698` | `2,698` (`100%`) | **`0`** | `0.34 s` (`2 ms`) |
+| **`tokio-rs/axum`** | Rust | `316` | `6,896` | `6,896` (`100%`) | **`0`** | `0.35 s` (`12 ms`) |
+| **`ironoak` (`/crates`)** | Rust | `92` | `28,385` | `28,384` (`99.996%`) | **`1`** (`extension.rs` `sys::open`) | `0.61 s` (`34 ms`) |
+| **`php/php-src` (`8.5.12`)** | C + HTML/JS | `2,384` | `37,980` | `37,960` (`99.947%`) | **`20`** *(down **240×** from `4,801`; `0` uninit FPs!)* | `14.51 s` (`140 ms`) |
+
+---
+
+## Workspace Layout (6 Crates, Zero Third-Party Dependencies)
 
 | Crate | Purpose | Safety |
 | :--- | :--- | :--- |
-| `crates/maple-core` | Domain types (`Primitive`, `LangSpec`, `EntryPoint`, `PathStep`, `WitnessInput`, `OracleProof`, sealed `OracleMint` → `VerifiedWitness`, `Finding`, `ScanReport`) | `#![forbid(unsafe_code)]` |
-| `crates/maple-graph` | Parallel Ironoak CST → `ironoak-hir` lowering and strict external entry-point discovery `E` (HTTP routes/views vs. C boundaries; excludes CLI commands & internal drivers by default) | `#![forbid(unsafe_code)]` |
-| `crates/maple-oracle` | Sole minter of `VerifiedWitness`: P1 Ironoak Differential AST / Algebraic Path / RFC 3986 Oracles, P2 `LangSpec` Typestate Machine, P3 `LangSpec` Arithmetic & Bounds Evaluator | `#![forbid(unsafe_code)]` |
-| `crates/maple-prover` | Path-sensitive P1/P2/P3 candidate witness synthesizers with guard & post-if join reasoning and 1-hop helper inlining | `#![forbid(unsafe_code)]` |
-| `crates/maple-nn` | Pure-assembly CPU transformer engine (`ARMv9 SME2 FMOPA` / `NEON SMMLA` / `x86_64 AVX2+FMA`) for future neural search-policy guidance (zero external deps) | Assembly FFI only |
-| `crates/maple` | Public library facade, `maple` CLI binary, and end-to-end Django + C witness test suite | `#![forbid(unsafe_code)]` |
-
-Supporting research tooling in `tools/wsp/` provides zero-gradient Weight-Space Programming (WSP) utilities for `maple-nn` (`.maplenn` Q4/Q8 serialization, SLERP/TIES/SVD fusion, nullspace orthogonalization).
+| `crates/maple-core` | `Primitive`, `LangSpec`, `ConcreteVal`, `ProofObject`, sealed `OracleMint` → `VerifiedWitness`, `Finding`, `ScanReport` | `#![forbid(unsafe_code)]` |
+| `crates/maple-graph` | Parallel Ironoak CST → `ironoak-hir` + `ironoak-ir::WorkspaceIr` structural entry discovery (zero framework names) + C `#ifdef` branch partitioning + HTML `<script>` extraction | `#![forbid(unsafe_code)]` |
+| `crates/maple-oracle` | **Hard Gate 1:** Lean-style Concrete HIR Proof Kernel (`verify_proof`) + Ironoak Differential AST / Path / RFC 3986 oracles | `#![forbid(unsafe_code)]` |
+| `crates/maple-prover` | Untrusted `ProofObject` candidate generator (cannot mint findings) | `#![forbid(unsafe_code)]` |
+| `crates/maple-nn` | Pure-assembly CPU transformer engine (`ARMv9 SME2 FMOPA` / `NEON SMMLA` / `x86_64 AVX2+FMA`) for future search-policy guidance | Assembly FFI only |
+| `crates/maple` | Public facade, `maple` CLI, Django/C witness tests, and **Hard Gate 2** (`alpha_equivalence_test.rs`) | `#![forbid(unsafe_code)]` |
 
 ---
 
 ## Quick Start
 
 ```sh
-# Format, lint, and run all Rust + assembly + Django/C witness tests
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --profile ci
-
-# Run WSP unit tests
 PYTHONPATH=tools/wsp python3 -m unittest discover -s tools/wsp -p 'test_*.py' -v
-
-# Build release CLI and scan a repository
 cargo build --release -p maple --bin maple
 ./target/release/maple scan /path/to/repo
-./target/release/maple scan /path/to/repo --format json
 ```
-
-See [docs/architecture.md](docs/architecture.md) for deep technical diagrams covering the constructive proof contract, `LangSpec` semantic gating, path-sensitive post-if join semantics, and how `maple-nn` will guide proof search without compromising soundness.

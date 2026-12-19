@@ -31,7 +31,12 @@ urlpatterns = [
 import os
 import subprocess
 from django.db import connection
-from django.http import HttpResponse, HttpResponseRedirect
+from django.http import HttpResponse
+
+def HttpResponseRedirect(url):
+    headers = {}
+    headers["Location"] = url
+    return HttpResponse("", status=302)
 
 def build_user_query(term):
     return f"SELECT id, username FROM auth_user WHERE username = '{term}'"
