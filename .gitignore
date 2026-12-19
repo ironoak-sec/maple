@@ -3,3 +3,5 @@ Cargo.lock
 *.sarif
 *.tmp
 .DS_Store
+tools/wsp/wsp_report.json
+tools/wsp/bench_final_clean.json

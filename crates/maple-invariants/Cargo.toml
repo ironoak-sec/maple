@@ -1,0 +1,11 @@
+[package]
+name = "maple-invariants"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/ironoak-sec/maple"
+description = "Whole-repo relational invariant mining (bugs as deviant behavior) over polyglot MIR"
+
+[dependencies]
+maple-abi = { version = "0.2.0", path = "../maple-abi" }
+maple-ir = { version = "0.2.0", path = "../maple-ir" }

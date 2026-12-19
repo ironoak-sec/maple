@@ -15,7 +15,12 @@
 
 pub mod engine;
 pub mod ioq;
+pub mod nn_discover;
+pub mod nn_triage;
 pub mod sarif;
+
+pub use nn_discover::{DEFAULT_DISCOVER_THRESHOLD, NnDiscoverConfig, NnDiscoverStats};
+pub use nn_triage::{NnTriageConfig, NnTriageStats};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -289,6 +294,10 @@ pub struct ScanConfig {
     pub skip_dirs: Vec<String>,
     /// Maximum worker threads (`0` = automatic hardware concurrency).
     pub max_workers: usize,
+    /// Optional pure-assembly `MAPLENN1`/`MAPLENN2` neural triage for unproven findings.
+    pub nn_triage: Option<NnTriageConfig>,
+    /// Optional pure-assembly 12-class neural AST discovery for Stage-1 blind spots.
+    pub nn_discover: Option<NnDiscoverConfig>,
 }
 
 impl Default for ScanConfig {
@@ -302,6 +311,8 @@ impl Default for ScanConfig {
             max_file_bytes: 8 * 1024 * 1024,
             skip_dirs: DEFAULT_SKIP_DIRS.iter().map(|s| (*s).to_string()).collect(),
             max_workers: 0,
+            nn_triage: None,
+            nn_discover: None,
         }
     }
 }
@@ -336,6 +347,8 @@ pub struct ScanStats {
     pub bytes_scanned: usize,
     pub elapsed_ms: u64,
     pub language_counts: BTreeMap<String, usize>,
+    pub nn_triage_stats: Option<NnTriageStats>,
+    pub nn_discover_stats: Option<NnDiscoverStats>,
 }
 
 /// Complete deterministic report returned by [`Scanner`].

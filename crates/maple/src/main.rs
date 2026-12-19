@@ -9,7 +9,10 @@ use std::process::ExitCode;
 use std::str::FromStr;
 
 use maple::sarif::{format_json, format_sarif, format_text, push_json_str};
-use maple::{RulePack, ScanConfig, Scanner, Severity, VERSION, builtin_rules};
+use maple::{
+    DEFAULT_DISCOVER_THRESHOLD, NnDiscoverConfig, NnTriageConfig, RulePack, ScanConfig, Scanner,
+    Severity, VERSION, builtin_rules,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OutputFormat {
@@ -70,6 +73,11 @@ fn run_scan(args: &[String]) -> ExitCode {
     let mut min_severity = Severity::Info;
     let mut fail_on: Option<Severity> = None;
     let mut max_workers: usize = 0;
+    let mut nn_model: Option<PathBuf> = None;
+    let mut nn_threshold: f32 = 0.50;
+    let mut nn_discover_model: Option<PathBuf> = None;
+    let mut nn_discover_threshold: f32 = DEFAULT_DISCOVER_THRESHOLD;
+    let mut verbose = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -188,6 +196,56 @@ fn run_scan(args: &[String]) -> ExitCode {
                 }
                 i += 2;
             }
+            "--nn-model" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --nn-model requires a path to a .maplenn file");
+                    return ExitCode::from(2);
+                };
+                nn_model = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--nn-threshold" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --nn-threshold requires a float in [0.0, 1.0]");
+                    return ExitCode::from(2);
+                };
+                match val.parse::<f32>() {
+                    Ok(t) if t.is_finite() && (0.0..=1.0).contains(&t) => nn_threshold = t,
+                    _ => {
+                        eprintln!("error: invalid --nn-threshold '{val}'; expected [0.0, 1.0]");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "--nn-discover-model" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --nn-discover-model requires a path to a .maplenn file");
+                    return ExitCode::from(2);
+                };
+                nn_discover_model = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--nn-discover-threshold" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --nn-discover-threshold requires a float in [0.0, 1.0]");
+                    return ExitCode::from(2);
+                };
+                match val.parse::<f32>() {
+                    Ok(t) if t.is_finite() && (0.0..=1.0).contains(&t) => nn_discover_threshold = t,
+                    _ => {
+                        eprintln!(
+                            "error: invalid --nn-discover-threshold '{val}'; expected [0.0, 1.0]"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            "-v" | "--verbose" => {
+                verbose = true;
+                i += 1;
+            }
             other if other.starts_with('-') => {
                 eprintln!("error: unknown option '{other}'");
                 return ExitCode::from(2);
@@ -214,6 +272,14 @@ fn run_scan(args: &[String]) -> ExitCode {
         ioq_rules,
         min_severity,
         max_workers,
+        nn_triage: nn_model.map(|model_path| NnTriageConfig {
+            model_path,
+            threshold: nn_threshold,
+        }),
+        nn_discover: nn_discover_model.map(|model_path| NnDiscoverConfig {
+            model_path,
+            threshold: nn_discover_threshold,
+        }),
         ..ScanConfig::default()
     };
 
@@ -225,6 +291,15 @@ fn run_scan(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    if verbose {
+        if let Some(ref ts) = report.stats.nn_triage_stats {
+            eprintln!("{}", ts.format_telemetry());
+        }
+        if let Some(ref ds) = report.stats.nn_discover_stats {
+            eprintln!("{}", ds.format_telemetry());
+        }
+    }
 
     let rendered = match format {
         OutputFormat::Text => format_text(&report),
@@ -383,6 +458,11 @@ OPTIONS:
     --min-severity <LEVEL>          Minimum severity: info | low | medium | high | critical
     --fail-on <LEVEL>               Exit non-zero if any finding is >= LEVEL
     -j, --workers <N>               Maximum worker threads (0 = auto)
+    --nn-model <FILE.maplenn>       Optional pure-assembly MAPLENN1 triage model
+    --nn-threshold <FLOAT>          Minimum NN probability in [0.0, 1.0] (default: 0.50)
+    --nn-discover-model <FILE.maplenn> Optional 12-class MAPLENN2 AST discovery model
+    --nn-discover-threshold <FLOAT> Minimum discovery prob in [0.0, 1.0] (default: 0.80)
+    -v, --verbose                   Print neural triage/discovery telemetry to stderr
     -h, --help                      Show this help message"
     );
 }

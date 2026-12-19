@@ -6,7 +6,11 @@ This document is the authoritative engineering specification for AI coding agent
 
 ## 1. What Maple Is
 
-Maple is a **zero-dependency, hand-written assembly-powered polyglot SAST engine** built on [Ironoak](https://github.com/ironoak-sec/ironoak). It combines Ironoak's 23-language assembly CST parser with Maple's own AArch64 NEON (`aarch64.S`) and x86_64 SSE2 (`x86_64.S`) dataflow, typestate, and INT8 inference runtime.
+Maple is a **zero-dependency, two-stage pure-assembly neuro-symbolic polyglot SAST engine** built on [Ironoak](https://github.com/ironoak-sec/ironoak). It combines:
+- **Stage 1 (Deterministic Symbolic Code — Zero ML):** Ironoak's 23-language assembly CST parser, Maple's `maple-ir` MIR lowerer, the 4 core primitive crates (`maple-dataflow`, `maple-typestate`, `maple-value`, `maple-posture`), `maple-runtime` NEON/SSE2 hot paths, `maple-invariants` whole-repo contract mining, and `maple-witness` concrete MIR execution & differential non-interference proving.
+- **Stage 2 (Pure-Assembly CPU Neural Runtime — `crates/maple-nn`):** Optional local transformer triage & discovery executing in hand-written **ARMv9 `SME2` / `SME` / `I8MM` / `SDOT` / `NEON`** and **x86_64 `AVX2+FMA` / `SSE2`** assembly (`MAPLENN1`/`MAPLENN2`), paired with zero-gradient Weight-Space Programming (`tools/wsp/`).
+
+See [docs/architecture.md](docs/architecture.md) for full stage, crate-DAG, and assembly dispatch diagrams.
 
 ### The 4 Fundamental Bug Classes
 
@@ -24,20 +28,20 @@ Every SAST/IaC vulnerability Maple solves reduces to **4 mathematical primitives
 ## 2. Hard Invariants (NEVER VIOLATE)
 
 1. **Zero Third-Party Dependencies:**
-   - The workspace depends strictly on `ironoak`, `ironoak-ir`, workspace crates (`maple-abi`, `maple-runtime`, `maple-lower`, `maple-verify`), and Rust `std`. Never add external crates to `Cargo.toml`.
-2. **`#![forbid(unsafe_code)]` Outside `maple-runtime`:**
-   - Only `crates/maple-runtime` may invoke `unsafe` (strictly for its 5 audited `extern "C"` assembly FFI functions). All other crates MUST keep `#![forbid(unsafe_code)]`.
-3. **AArch64 & x86_64/Win64 Assembly Parity (`crates/maple-runtime`):**
-   - `aarch64.S` (Mach-O & ELF) and `x86_64.S` (SysV Mach-O/ELF + Win64 COFF thunks) MUST remain strictly behavior-identical with zero heap allocations inside assembly.
+   - All 13 workspace crates depend strictly on `ironoak`, `ironoak-hir`, `ironoak-ir`, workspace crates, and Rust `std`. Never add external crates to `Cargo.toml`.
+2. **`#![forbid(unsafe_code)]` on 11 of 13 Crates:**
+   - Only `crates/maple-runtime/src/lib.rs` and `crates/maple-nn/src/{ffi.rs,ffi_dispatch.rs}` may invoke `unsafe` (strictly for audited `extern "C"` assembly FFI functions). All other crates and all other `maple-nn` modules MUST keep `#![forbid(unsafe_code)]`.
+3. **Cross-Architecture Assembly Parity (`crates/maple-runtime` & `crates/maple-nn`):**
+   - Keep AArch64 (`aarch64.S`, `nn_aarch64.S`, `nn_aarch64_sme.S`, `nn_aarch64_sme2.S`) and x86_64 (`x86_64.S`, `nn_x86_64.S`, SysV + Win64 COFF) strictly behavior-identical with zero heap allocations inside assembly.
    - Maintain exact C-ABI v3 struct sizes/offsets (`offset_of!`/`size_of!` assertions + `docs/abi.md` + `include/`).
-   - Whenever touching `crates/maple-runtime`, verify BOTH native tests AND Rosetta `cargo test -p maple-runtime --target x86_64-apple-darwin --profile ci`.
-4. **Benchmarks Are Strictly Read-Only:**
-   - `/Users/tom/ironoak-sast-bench` is **STRICTLY READ-ONLY**. Never edit corpora, ground truth, or evaluation scripts. Never overfit to benchmark filenames, variable names, or synthetic idioms.
-5. **Warning-Free Builds, Formatting & Rust 1.100+ CI Hygiene:**
+   - Whenever touching assembly, verify native tests AND cross-compile `clang -c` checks across all macOS/Linux/Windows ARM64 & x86_64 targets.
+4. **Benchmarks Are Strictly Read-Only (Zero Leakage):**
+   - `ironoak-sast-bench` is **STRICTLY READ-ONLY**. Never edit corpora, ground truth, or evaluation scripts. Never overfit to benchmark filenames, variable names, or synthetic idioms, and NEVER use benchmark data in any Stage-2 model training, distillation, or WSP step.
+5. **Warning-Free Builds, Clean Size Bounds & Portability:**
    - `cargo fmt --all --check`
-   - `cargo clippy --workspace --profile ci --all-targets -- -D warnings`
+   - `cargo clippy --workspace --all-targets -- -D warnings`
    - `cargo test --workspace --profile ci`
-   - Note: CI runs newer stable Rust (1.100+), which enforces strict `clippy::needless_range_loop`, `clippy::needless_bool`, and manifest lints — avoid `for i in 0..n { a[i] }` single-slice loops and trailing `if cond { return true; } false` guards.
+   - Zero `#[allow(...)]`, zero hardcoded local machine paths (`/Users/...`), and keep every production `.rs` file `<= 1,499` lines.
 
 ---
 
@@ -116,7 +120,7 @@ Maple MUST NEVER degenerate into a whack-a-mole pattern matcher. **The following
     - Never hand-roll byte/substring scanners in `maple-lower` to check `<script>`, `<style>`, `href=`, `on*=`, or HTML/SQL/Bash breakout contexts for ERB, Jinja, Blade, XSLT, or any other template engine.
     - ALL template XSS/injection proofs MUST flow through the single unified Ironoak-backed verifier in `crates/maple-verify/src/secondary.rs` (`verify_template_xss`, `verify_html_sink`, `prove_differential_ast`).
 15. **No Monolith Creep:**
-    - Keep `/Users/tom/asast/crates/hir/src/{roles.rs,universal.rs}` purely structural and cross-language (never add per-language copy-pasted CST walkers), keep `crates/maple-lower/src/compiler.rs` strictly HIR-based and language-agnostic, and keep `crates/maple/src/engine.rs` lean (~1,500–2,500 lines). Never bolt per-library `if` branches onto the compiler.
+    - Keep Ironoak's `crates/hir/src/{roles.rs,universal.rs}` purely structural and cross-language (never add per-language copy-pasted CST walkers), keep `crates/maple-lower/src/` strictly HIR-based and language-agnostic, and keep every production `.rs` file `<= 1,499` lines. Never bolt per-library `if` branches onto the compiler.
 
 ---
 
@@ -124,9 +128,9 @@ Maple MUST NEVER degenerate into a whack-a-mole pattern matcher. **The following
 
 When diagnosing ANY false negative (FN) or false positive (FP), fix it at the **lowest, most general layer** in this exact order:
 
-1. **Syntax / Parse Drop → Fix Ironoak (`/Users/tom/asast/grammars/<lang>/src/lib.rs`)**:
+1. **Syntax / Parse Drop → Fix Ironoak (`grammars/<lang>/src/lib.rs`)**:
    - If a valid language construct fails to parse or produces `(ERROR)` nodes, add the standard ISO/spec grammar production to Ironoak (zero repo-specific hacks, DoS-bounded ABI v4).
-2. **CST Normalization / Unescaping Drop → Fix Pure-Syntax Frontend (`/Users/tom/asast/crates/hir/src/{roles.rs,universal.rs}` or `unescape.rs`)**:
+2. **CST Normalization / Unescaping Drop → Fix Pure-Syntax Frontend (`crates/hir/src/{roles.rs,universal.rs}` or `unescape.rs`)**:
    - If Ironoak parsed the construct cleanly but `HirFile` lost a statement, call, closure, type, or literal unescape, fix that one language's pure-syntax frontend (ZERO security logic!).
 3. **Dataflow / CFG / Guard / Typestate / Linking Loss → Fix Language-Agnostic Compiler (`crates/maple-lower/src/{compiler.rs,linker.rs,charset.rs,catalog.rs}`)**:
    - Fix HIR→Micro-IR lowering once across **all 14 languages**, improve algebraic `charset.rs`, tighten closed-world `linker.rs`, or add a 3–8 line declarative row in `catalog.rs`.
@@ -147,21 +151,29 @@ Every new sanitizer, guard, charset rule, prover rule, lowering rule, or shadowi
 
 ---
 
-## 6. Repository Map & Commands
+## 6. Repository Map & Commands (13 Zero-Dep Crates + WSP Toolkit)
 
-| Crate | Purpose |
+| Path | Purpose |
 | :--- | :--- |
-| `crates/maple-abi` | `#![no_std]`, `#![forbid(unsafe_code)]` C-ABI v3 structs, 64-bit capability/typestate masks, 128-bit `MapleCharSet128`, 21-opcode Micro-IR |
+| `crates/maple-abi` | `#![no_std]`, `#![forbid(unsafe_code)]` C-ABI v3 structs, capability/typestate masks, `MapleCharSet128`, 21-opcode Micro-IR |
 | `crates/maple-runtime` | Hand-written AArch64 NEON & x86_64 SSE2 (+ Win64 COFF) assembly hot paths (`maple_solve_cfg`, `maple_compose_summaries`, `maple_index_lines`, `maple_scan_bytes`, `maple_infer_int8`) |
-| `ironoak-hir` (upstream) | `#![forbid(unsafe_code)]` pure-syntax Unified Polyglot HIR (`Ironoak CST → HirFile`) across 14 languages + exact per-language unescaping — **zero security logic** |
-| `crates/maple-lower` | `#![forbid(unsafe_code)]` single language-agnostic `HirFile → MapleInst` compiler (`compiler.rs`), 100% declarative API catalog (`catalog.rs`), regex-to-`CharSet128` algebra (`charset.rs`), exact closed-world linker (`linker.rs`) |
-| `crates/maple-verify` | `#![forbid(unsafe_code)]` 7-grammar Ironoak Differential AST Prover, unified `verify_template_xss`, Path Containment & URL Origin provers, polyglot static analyzers, unified imperative (CDK v2) + declarative IaC property graph |
-| `crates/maple` | `#![forbid(unsafe_code)]` parallel 8 MiB scanner orchestrator (`engine.rs`), 3-pass assembly solver bridge, `.ioq` bridge, SARIF 2.1.0, CLI |
+| `crates/maple-nn` | 100% pure-assembly CPU transformer runtime (`ARMv9 SME2 F16F32 FMOPA`, `SME`, `I8MM SMMLA`, `SDOT`, `NEON`, `x86_64 AVX2+FMA`, `SSE2`), `MAPLENN1`/`MAPLENN2` loader, embedded BPE tokenizer, `[CLS]`-only final-layer pruning |
+| `crates/maple-ir` | `#![forbid(unsafe_code)]` universal `ironoak-hir → MIR` CFG lowerer |
+| `crates/maple-lower` | `#![forbid(unsafe_code)]` declarative SAST + IaC/CDK/Dockerfile catalog (`catalog.rs`), regex-to-`CharSet128` algebra, boundary specs |
+| `crates/maple-dataflow` | `#![forbid(unsafe_code)]` Primitive 1: inter-procedural taint, summary extraction, 7-grammar Ironoak Differential AST prover, Path/URL origin provers |
+| `crates/maple-typestate` | `#![forbid(unsafe_code)]` Primitive 2: temporal memory/resource/protocol typestate |
+| `crates/maple-value` | `#![forbid(unsafe_code)]` Primitive 3: intervals, linear constraints, string/SMT bounds |
+| `crates/maple-posture` | `#![forbid(unsafe_code)]` Primitive 4: imperative AWS CDK v2 + declarative IaC (HCL/K8s/CFN/ARM/Docker/Ansible) & static polyglot analyzers |
+| `crates/maple-invariants` | `#![forbid(unsafe_code)]` whole-repo return-check, lock-dominance, and lifecycle contract miner |
+| `crates/maple-witness` | `#![forbid(unsafe_code)]` under-approximating Concrete MIR Witness VM + Differential Failure-Injection Non-Interference |
+| `crates/maple-mir` | `#![forbid(unsafe_code)]` unified Stage-1 MIR interprocedural solver orchestrating Primitives 1–4, invariants, and concrete witnesses |
+| `crates/maple` | `#![forbid(unsafe_code)]` parallel repo scanner, Stage-1→Stage-2 LPT work-stealing bridge (`nn_triage.rs`, `nn_discover.rs`), `.ioq` bridge, SARIF 2.1.0, CLI |
+| `tools/wsp/` | Zero-gradient Weight-Space Programming toolkit (analytic SAST transformer compiler + basin-aware SLERP/TIES weight-space surgeon + null-space spurious-bias orthogonalizer) |
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --profile ci --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --profile ci
-cargo test -p maple-runtime --target x86_64-apple-darwin --profile ci
+PYTHONPATH=tools/wsp python3 -m unittest discover -s tools/wsp -p 'test_*.py' -v
 cargo build --release -p maple --bin maple
 ```

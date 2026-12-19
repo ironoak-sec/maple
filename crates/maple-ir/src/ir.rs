@@ -668,6 +668,7 @@ pub struct MirGlobal {
     pub init_const: Option<Operand>,
     pub is_const: bool,
     pub is_static: bool,
+    pub is_static_array: bool,
     pub is_union: bool,
     pub span: (u32, u32),
 }

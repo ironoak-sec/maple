@@ -219,6 +219,8 @@ pub fn analyze_workspace_mir(
         }
     }
 
+    apply_concrete_witness_verification(modules, &mut deduped);
+
     MirAnalysisResult {
         findings: deduped,
         functions_analyzed,
@@ -226,6 +228,29 @@ pub fn analyze_workspace_mir(
         verified_count,
         refuted_count,
     }
+}
+
+fn apply_concrete_witness_verification(modules: &[MirModule], findings: &mut Vec<MirFinding>) {
+    findings.retain_mut(|f| {
+        let cand = maple_witness::CandidateFinding {
+            file_id: f.file_id,
+            rule_id: f.rule_id,
+            span: f.span,
+            message: f.message.clone(),
+        };
+        let outcome = maple_witness::verify_candidate(modules, &cand);
+        match outcome.verdict {
+            maple_witness::WitnessVerdict::Proven { witness } => {
+                if !witness.is_empty() && !f.message.contains("[Maple-VM witness:") {
+                    f.message
+                        .push_str(&format!(" [Maple-VM witness: {witness}]"));
+                }
+                true
+            }
+            maple_witness::WitnessVerdict::Refuted { .. } => false,
+            maple_witness::WitnessVerdict::Inconclusive => true,
+        }
+    });
 }
 
 // =============================================================================

@@ -218,11 +218,11 @@ pub fn format_display_path(target: &Path, file_path: &Path) -> String {
 // Core Pipeline Orchestration
 // -----------------------------------------------------------------------------
 
-struct FileRecord {
-    path: String,
-    lang: &'static str,
-    src: String,
-    line_offsets: Vec<u32>,
+pub(crate) struct FileRecord {
+    pub(crate) path: String,
+    pub(crate) lang: &'static str,
+    pub(crate) src: String,
+    pub(crate) line_offsets: Vec<u32>,
 }
 
 struct ParsedWork {
@@ -547,6 +547,8 @@ fn run_pipeline(
             && a.location.end_line == b.location.end_line
             && a.location.end_col == b.location.end_col
     });
+
+    crate::nn_triage::apply_to_files(&mut findings, &files, config, &mut stats)?;
 
     stats.elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(ScanReport {

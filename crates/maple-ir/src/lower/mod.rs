@@ -399,6 +399,20 @@ struct ModuleCtx<'a> {
     closure_counter: u32,
 }
 
+fn is_c_global_array(raw_ty: &str, decl_slice: &str, name: &str) -> bool {
+    if raw_ty.contains("(*") || name.is_empty() {
+        return false;
+    }
+    if raw_ty.contains('[') && raw_ty.contains(']') {
+        return true;
+    }
+    let lhs = decl_slice.split('=').next().unwrap_or(decl_slice);
+    lhs.find(name).is_some_and(|pos| {
+        lhs[pos + name.len()..].trim_start().starts_with('[')
+            && lhs[pos + name.len()..].contains(']')
+    })
+}
+
 impl<'a> ModuleCtx<'a> {
     fn register_global(
         &mut self,
@@ -421,6 +435,13 @@ impl<'a> ModuleCtx<'a> {
         let ty_str = raw_ty.unwrap_or("");
         let ty = parse_mir_type(self.lang, ty_str);
         let is_union = is_union_type(&self.unions, ty_str);
+        let decl_slice = if span.0 < span.1 && (span.1 as usize) <= self.source.len() {
+            &self.source[span.0 as usize..span.1 as usize]
+        } else {
+            ""
+        };
+        let is_static_array =
+            matches!(self.lang, "c" | "cpp") && is_c_global_array(ty_str, decl_slice, &name);
         if !ty_str.is_empty() {
             self.global_raw_tys.insert(id, ty_str.to_string());
         }
@@ -432,6 +453,7 @@ impl<'a> ModuleCtx<'a> {
             init_const,
             is_const,
             is_static,
+            is_static_array,
             is_union,
             span,
         });

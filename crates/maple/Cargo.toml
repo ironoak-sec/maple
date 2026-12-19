@@ -18,3 +18,4 @@ maple-typestate.workspace = true
 maple-dataflow.workspace = true
 maple-posture.workspace = true
 maple-mir.workspace = true
+maple-nn.workspace = true

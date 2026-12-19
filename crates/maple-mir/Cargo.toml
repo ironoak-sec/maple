@@ -15,3 +15,5 @@ maple-ir.workspace = true
 maple-value.workspace = true
 maple-typestate.workspace = true
 maple-dataflow.workspace = true
+maple-invariants.workspace = true
+maple-witness.workspace = true

@@ -8,7 +8,10 @@ members = [
     "crates/maple-typestate",
     "crates/maple-dataflow",
     "crates/maple-posture",
+    "crates/maple-invariants",
+    "crates/maple-witness",
     "crates/maple-mir",
+    "crates/maple-nn",
     "crates/maple",
 ]
 resolver = "2"
@@ -31,7 +34,10 @@ maple-value = { version = "0.2.0", path = "crates/maple-value" }
 maple-typestate = { version = "0.2.0", path = "crates/maple-typestate" }
 maple-dataflow = { version = "0.2.0", path = "crates/maple-dataflow" }
 maple-posture = { version = "0.2.0", path = "crates/maple-posture" }
+maple-invariants = { version = "0.2.0", path = "crates/maple-invariants" }
+maple-witness = { version = "0.2.0", path = "crates/maple-witness" }
 maple-mir = { version = "0.2.0", path = "crates/maple-mir" }
+maple-nn = { version = "0.2.0", path = "crates/maple-nn" }
 
 [profile.dev.build-override]
 opt-level = 3
