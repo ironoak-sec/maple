@@ -21,6 +21,7 @@ use maple_core::{
 };
 
 use crate::p1::{contains_concrete_html_markup, is_concrete_sql_statement, verify_p1_strings};
+use crate::stepper::{FlatOp, SwitchArmTarget, compile_body};
 
 const MAX_STEPS: usize = 3_000;
 const MAX_CALL_DEPTH: usize = 10;
@@ -140,13 +141,47 @@ struct P1Observation {
 #[derive(Clone, Debug)]
 enum Control {
     Next,
-    Break,
-    Continue,
     Return(KVal),
     Throw,
     Exited,
     Fault(ConcreteFault),
     Halted,
+}
+
+struct LoopFrame {
+    loop_id: usize,
+    start_pc: usize,
+    end_pc: usize,
+    iters: usize,
+    for_in_items: Option<Vec<KVal>>,
+    for_in_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TryPhase {
+    Body,
+    Catch,
+    Finally,
+}
+
+enum PendingExit {
+    Jump(usize),
+    Control(Control),
+}
+
+struct TryFrame {
+    try_id: usize,
+    region_start_pc: usize,
+    catch_pc: Option<usize>,
+    finally_pc: Option<usize>,
+    after_pc: usize,
+    phase: TryPhase,
+    pending: Option<PendingExit>,
+}
+
+enum StepOutcome {
+    Pc(usize),
+    Exit(Control),
 }
 
 struct AssignCtx<'a> {
@@ -258,8 +293,8 @@ impl<'a> KernelVm<'a> {
         &mut self,
         file_id: usize,
         class_name: Option<&str>,
-        hir_fn: Option<&HirFn>,
-        body: &[HirStmt],
+        hir_fn: Option<&'a HirFn>,
+        body: &'a [HirStmt],
         inputs: &[(String, ConcreteVal)],
     ) -> Control {
         let Some(gf) = self.graph.files.get(file_id) else {
@@ -280,9 +315,8 @@ impl<'a> KernelVm<'a> {
         });
 
         let mut env = Env::new();
-        let consts: Vec<(String, HirLiteral)> = gf.hir.consts.clone();
-        for (cname, lit) in consts {
-            self.bind(&mut env, cname, eval_literal(&lit));
+        for (cname, lit) in &gf.hir.consts {
+            self.bind(&mut env, cname.clone(), eval_literal(lit));
         }
 
         if let Some(cls_name) = class_name {
@@ -309,37 +343,24 @@ impl<'a> KernelVm<'a> {
                 self.bind_typed(&mut env, p.name.clone(), val, parsed_ty);
             }
         }
-        self.exec_stmts(file_id, body, &mut env, 0)
+        self.exec_flat_body(file_id, body, &mut env, 0)
     }
 
     fn instantiate_class(&mut self, file_id: usize, cls_name: &str, depth: usize) -> KVal {
         let mut fields = HashMap::new();
-        let field_inits: Vec<(usize, String, Option<HirExpr>, u32)> =
-            if let Some((cfid, cls)) = self.graph.resolve_class(file_id, cls_name) {
-                let cgf = &self.graph.files[cfid];
-                cls.fields
-                    .iter()
-                    .map(|f| {
-                        (
-                            cfid,
-                            f.name.clone(),
-                            f.init.clone(),
-                            cgf.line_of(f.span.start),
-                        )
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
         let mut tmp_env = Env::new();
-        for (cfid, fname, init, line) in field_inits {
-            let v = match init {
-                Some(expr) => self
-                    .eval_expr(cfid, &expr, line, &mut tmp_env, depth)
-                    .unwrap_or(KVal::Unknown),
-                None => KVal::Unknown,
-            };
-            fields.insert(fname, v);
+        if let Some((cfid, cls)) = self.graph.resolve_class(file_id, cls_name) {
+            let cgf = &self.graph.files[cfid];
+            for f in &cls.fields {
+                let line = cgf.line_of(f.span.start);
+                let v = match f.init.as_ref() {
+                    Some(expr) => self
+                        .eval_expr(cfid, expr, line, &mut tmp_env, depth)
+                        .unwrap_or(KVal::Unknown),
+                    None => KVal::Unknown,
+                };
+                fields.insert(f.name.clone(), v);
+            }
         }
         KVal::Obj {
             class_name: cls_name.to_string(),
@@ -347,39 +368,662 @@ impl<'a> KernelVm<'a> {
         }
     }
 
-    fn exec_stmts(
+    fn check_pp(
         &mut self,
         file_id: usize,
-        stmts: &[HirStmt],
+        span: ironoak_hir::Span,
+    ) -> Result<(u32, bool), Control> {
+        let Some(gf) = self.graph.files.get(file_id) else {
+            return Err(Control::Halted);
+        };
+        let line = gf.line_of(span.start);
+        let pp = gf.pp_constraints(line);
+        if preproc::pp_conflicts(&self.pp_committed, pp) {
+            return Ok((line, false));
+        }
+        preproc::pp_commit(&mut self.pp_committed, pp);
+        Ok((line, true))
+    }
+
+    fn exec_flat_body(
+        &mut self,
+        file_id: usize,
+        stmts: &'a [HirStmt],
         env: &mut Env,
         depth: usize,
     ) -> Control {
-        for stmt in stmts {
+        if stmts.is_empty() {
+            return Control::Next;
+        }
+        let flat = compile_body(stmts);
+        let mut pc = 0usize;
+        let mut loop_stack: Vec<LoopFrame> = Vec::new();
+        let mut try_stack: Vec<TryFrame> = Vec::new();
+        let mut defers: Vec<&'a [HirStmt]> = Vec::new();
+        let mut exit_ctrl = Control::Next;
+
+        while pc < flat.ops.len() {
             if !self.tick() {
                 return Control::Halted;
             }
-            let Some(gf) = self.graph.files.get(file_id) else {
-                return Control::Halted;
-            };
-            let line = gf.line_of(stmt.span().start);
-            let pp = gf.pp_constraints(line);
-            if preproc::pp_conflicts(&self.pp_committed, pp) {
-                continue;
-            }
-            preproc::pp_commit(&mut self.pp_committed, pp);
-
-            let ctrl = self.exec_stmt(file_id, stmt, line, env, depth);
-            if !matches!(ctrl, Control::Next) {
-                return ctrl;
+            match &flat.ops[pc] {
+                FlatOp::PpGuard { span, skip_pc } => {
+                    let (_, active) = match self.check_pp(file_id, *span) {
+                        Ok(v) => v,
+                        Err(c) => return c,
+                    };
+                    if active {
+                        pc += 1;
+                    } else {
+                        pc = perform_jump(*skip_pc, &mut loop_stack, &mut try_stack);
+                    }
+                }
+                FlatOp::ExecStmt(stmt) => {
+                    let (line, active) = match self.check_pp(file_id, stmt.span()) {
+                        Ok(v) => v,
+                        Err(c) => return c,
+                    };
+                    if !active {
+                        pc += 1;
+                        continue;
+                    }
+                    let ctrl = self.exec_simple_stmt(file_id, stmt, line, env, depth);
+                    match ctrl {
+                        Control::Next => pc += 1,
+                        other => match dispatch_abrupt(
+                            other,
+                            self.spec.has_manual_memory,
+                            &mut loop_stack,
+                            &mut try_stack,
+                        ) {
+                            StepOutcome::Pc(next_pc) => pc = next_pc,
+                            StepOutcome::Exit(c) => {
+                                exit_ctrl = c;
+                                break;
+                            }
+                        },
+                    }
+                }
+                FlatOp::Jump { target, span } => {
+                    if let Some(sp) = span {
+                        let (_, active) = match self.check_pp(file_id, *sp) {
+                            Ok(v) => v,
+                            Err(c) => return c,
+                        };
+                        if !active {
+                            pc += 1;
+                            continue;
+                        }
+                    }
+                    pc = perform_jump(*target, &mut loop_stack, &mut try_stack);
+                }
+                FlatOp::JumpLabel { label, span } => {
+                    let (_, active) = match self.check_pp(file_id, *span) {
+                        Ok(v) => v,
+                        Err(c) => return c,
+                    };
+                    if !active {
+                        pc += 1;
+                        continue;
+                    }
+                    if let Some(&target_pc) = flat.labels.get(label) {
+                        pc = perform_jump(target_pc, &mut loop_stack, &mut try_stack);
+                    } else {
+                        return Control::Halted;
+                    }
+                }
+                FlatOp::BranchIfFalse {
+                    cond,
+                    false_pc,
+                    skip_pc,
+                    span,
+                } => {
+                    let (line, active) = match self.check_pp(file_id, *span) {
+                        Ok(v) => v,
+                        Err(c) => return c,
+                    };
+                    if !active {
+                        pc = perform_jump(*skip_pc, &mut loop_stack, &mut try_stack);
+                        continue;
+                    }
+                    match self.eval_expr(file_id, cond, line, env, depth) {
+                        Ok(cv) => match cv.as_bool() {
+                            Some(true) => pc += 1,
+                            Some(false) => {
+                                pc = perform_jump(*false_pc, &mut loop_stack, &mut try_stack);
+                            }
+                            // HARD GATE 1: Unknown branch condition HALTS & REJECTS proof!
+                            None => return Control::Halted,
+                        },
+                        Err(ctrl) => match dispatch_abrupt(
+                            ctrl,
+                            self.spec.has_manual_memory,
+                            &mut loop_stack,
+                            &mut try_stack,
+                        ) {
+                            StepOutcome::Pc(next_pc) => pc = next_pc,
+                            StepOutcome::Exit(c) => {
+                                exit_ctrl = c;
+                                break;
+                            }
+                        },
+                    }
+                }
+                FlatOp::SwitchDispatch {
+                    scrutinee,
+                    arms,
+                    default_pc,
+                    end_pc,
+                    span,
+                } => {
+                    let (line, active) = match self.check_pp(file_id, *span) {
+                        Ok(v) => v,
+                        Err(c) => return c,
+                    };
+                    if !active {
+                        pc = perform_jump(*end_pc, &mut loop_stack, &mut try_stack);
+                        continue;
+                    }
+                    let sv = match self.eval_expr(file_id, scrutinee, line, env, depth) {
+                        Ok(v) => v,
+                        Err(ctrl) => match dispatch_abrupt(
+                            ctrl,
+                            self.spec.has_manual_memory,
+                            &mut loop_stack,
+                            &mut try_stack,
+                        ) {
+                            StepOutcome::Pc(next_pc) => {
+                                pc = next_pc;
+                                continue;
+                            }
+                            StepOutcome::Exit(c) => {
+                                exit_ctrl = c;
+                                break;
+                            }
+                        },
+                    };
+                    if matches!(sv, KVal::Unknown) {
+                        return Control::Halted;
+                    }
+                    match self.match_switch_arm(file_id, &sv, arms, line, env, depth) {
+                        Ok(matched_pc) => {
+                            let target_pc = matched_pc.unwrap_or(*default_pc);
+                            pc = perform_jump(target_pc, &mut loop_stack, &mut try_stack);
+                        }
+                        Err(ctrl) => match dispatch_abrupt(
+                            ctrl,
+                            self.spec.has_manual_memory,
+                            &mut loop_stack,
+                            &mut try_stack,
+                        ) {
+                            StepOutcome::Pc(next_pc) => pc = next_pc,
+                            StepOutcome::Exit(c) => {
+                                exit_ctrl = c;
+                                break;
+                            }
+                        },
+                    }
+                }
+                FlatOp::LoopEnter {
+                    loop_id,
+                    start_pc,
+                    end_pc,
+                    pp_span,
+                } => {
+                    if let Some(sp) = pp_span {
+                        let (_, active) = match self.check_pp(file_id, *sp) {
+                            Ok(v) => v,
+                            Err(c) => return c,
+                        };
+                        if !active {
+                            pc = perform_jump(*end_pc, &mut loop_stack, &mut try_stack);
+                            continue;
+                        }
+                    }
+                    if let Some(top) = loop_stack.last()
+                        && top.loop_id == *loop_id
+                    {
+                        loop_stack.pop();
+                    }
+                    loop_stack.push(LoopFrame {
+                        loop_id: *loop_id,
+                        start_pc: *start_pc,
+                        end_pc: *end_pc,
+                        iters: 0,
+                        for_in_items: None,
+                        for_in_idx: 0,
+                    });
+                    pc += 1;
+                }
+                FlatOp::LoopCheck {
+                    loop_id,
+                    cond,
+                    start_pc,
+                    end_pc,
+                } => {
+                    let frame = match loop_stack.last_mut() {
+                        Some(f) if f.loop_id == *loop_id => f,
+                        _ => {
+                            loop_stack.push(LoopFrame {
+                                loop_id: *loop_id,
+                                start_pc: *start_pc,
+                                end_pc: *end_pc,
+                                iters: 0,
+                                for_in_items: None,
+                                for_in_idx: 0,
+                            });
+                            loop_stack.last_mut().expect("pushed loop frame")
+                        }
+                    };
+                    if frame.iters >= MAX_LOOP_ITERS || (cond.is_none() && frame.iters >= 1) {
+                        pc = perform_jump(*end_pc, &mut loop_stack, &mut try_stack);
+                        continue;
+                    }
+                    frame.iters += 1;
+                    if let Some(c_expr) = cond {
+                        let cond_line = self.graph.files[file_id].line_of(c_expr.span().start);
+                        match self.eval_expr(file_id, c_expr, cond_line, env, depth) {
+                            Ok(v) => match v.as_bool() {
+                                Some(true) => pc += 1,
+                                Some(false) => {
+                                    pc = perform_jump(*end_pc, &mut loop_stack, &mut try_stack);
+                                }
+                                None => return Control::Halted,
+                            },
+                            Err(ctrl) => match dispatch_abrupt(
+                                ctrl,
+                                self.spec.has_manual_memory,
+                                &mut loop_stack,
+                                &mut try_stack,
+                            ) {
+                                StepOutcome::Pc(next_pc) => pc = next_pc,
+                                StepOutcome::Exit(c) => {
+                                    exit_ctrl = c;
+                                    break;
+                                }
+                            },
+                        }
+                    } else {
+                        pc += 1;
+                    }
+                }
+                FlatOp::DoWhileCheck {
+                    loop_id,
+                    cond,
+                    body_pc,
+                    end_pc,
+                } => {
+                    let frame = match loop_stack.last_mut() {
+                        Some(f) if f.loop_id == *loop_id => f,
+                        _ => {
+                            loop_stack.push(LoopFrame {
+                                loop_id: *loop_id,
+                                start_pc: *body_pc,
+                                end_pc: *end_pc,
+                                iters: 0,
+                                for_in_items: None,
+                                for_in_idx: 0,
+                            });
+                            loop_stack.last_mut().expect("pushed do-while frame")
+                        }
+                    };
+                    frame.iters += 1;
+                    if frame.iters >= MAX_LOOP_ITERS {
+                        pc = perform_jump(*end_pc, &mut loop_stack, &mut try_stack);
+                        continue;
+                    }
+                    if let Some(c_expr) = cond {
+                        let cond_line = self.graph.files[file_id].line_of(c_expr.span().start);
+                        match self.eval_expr(file_id, c_expr, cond_line, env, depth) {
+                            Ok(v) => match v.as_bool() {
+                                Some(true) => {
+                                    pc = perform_jump(*body_pc, &mut loop_stack, &mut try_stack);
+                                }
+                                Some(false) => {
+                                    pc = perform_jump(*end_pc, &mut loop_stack, &mut try_stack);
+                                }
+                                None => return Control::Halted,
+                            },
+                            Err(ctrl) => match dispatch_abrupt(
+                                ctrl,
+                                self.spec.has_manual_memory,
+                                &mut loop_stack,
+                                &mut try_stack,
+                            ) {
+                                StepOutcome::Pc(next_pc) => pc = next_pc,
+                                StepOutcome::Exit(c) => {
+                                    exit_ctrl = c;
+                                    break;
+                                }
+                            },
+                        }
+                    } else {
+                        pc = perform_jump(*end_pc, &mut loop_stack, &mut try_stack);
+                    }
+                }
+                FlatOp::ForInInit {
+                    loop_id,
+                    iter_expr,
+                    start_pc,
+                    end_pc,
+                    span,
+                    pp_span,
+                } => {
+                    let line = if let Some(sp) = pp_span {
+                        let (l, active) = match self.check_pp(file_id, *sp) {
+                            Ok(v) => v,
+                            Err(c) => return c,
+                        };
+                        if !active {
+                            pc = perform_jump(*end_pc, &mut loop_stack, &mut try_stack);
+                            continue;
+                        }
+                        l
+                    } else {
+                        self.graph.files[file_id].line_of(span.start)
+                    };
+                    let iter_v = match self.eval_expr(file_id, iter_expr, line, env, depth) {
+                        Ok(v) => v,
+                        Err(ctrl) => match dispatch_abrupt(
+                            ctrl,
+                            self.spec.has_manual_memory,
+                            &mut loop_stack,
+                            &mut try_stack,
+                        ) {
+                            StepOutcome::Pc(next_pc) => {
+                                pc = next_pc;
+                                continue;
+                            }
+                            StepOutcome::Exit(c) => {
+                                exit_ctrl = c;
+                                break;
+                            }
+                        },
+                    };
+                    let items: Vec<KVal> = match iter_v {
+                        KVal::List(elems) => elems.into_iter().take(MAX_LOOP_ITERS).collect(),
+                        KVal::Record(inner) => vec![*inner],
+                        _ => {
+                            pc = perform_jump(*end_pc, &mut loop_stack, &mut try_stack);
+                            continue;
+                        }
+                    };
+                    if let Some(top) = loop_stack.last()
+                        && top.loop_id == *loop_id
+                    {
+                        loop_stack.pop();
+                    }
+                    loop_stack.push(LoopFrame {
+                        loop_id: *loop_id,
+                        start_pc: *start_pc,
+                        end_pc: *end_pc,
+                        iters: 0,
+                        for_in_items: Some(items),
+                        for_in_idx: 0,
+                    });
+                    pc += 1;
+                }
+                FlatOp::ForInNext {
+                    loop_id,
+                    var_name,
+                    end_pc,
+                } => {
+                    let next_item = if let Some(frame) = loop_stack.last_mut()
+                        && frame.loop_id == *loop_id
+                        && let Some(items) = frame.for_in_items.as_ref()
+                        && frame.for_in_idx < items.len()
+                    {
+                        let item = items[frame.for_in_idx].clone();
+                        frame.for_in_idx += 1;
+                        Some(item)
+                    } else {
+                        None
+                    };
+                    if let Some(item) = next_item {
+                        if let Some(vname) = var_name {
+                            self.bind(env, (*vname).to_string(), item);
+                        }
+                        pc += 1;
+                    } else {
+                        pc = perform_jump(*end_pc, &mut loop_stack, &mut try_stack);
+                    }
+                }
+                FlatOp::TryEnter {
+                    try_id,
+                    region_start_pc,
+                    catch_pc,
+                    finally_pc,
+                    after_pc,
+                    pp_span,
+                } => {
+                    if let Some(sp) = pp_span {
+                        let (_, active) = match self.check_pp(file_id, *sp) {
+                            Ok(v) => v,
+                            Err(c) => return c,
+                        };
+                        if !active {
+                            pc = perform_jump(*after_pc, &mut loop_stack, &mut try_stack);
+                            continue;
+                        }
+                    }
+                    try_stack.push(TryFrame {
+                        try_id: *try_id,
+                        region_start_pc: *region_start_pc,
+                        catch_pc: *catch_pc,
+                        finally_pc: *finally_pc,
+                        after_pc: *after_pc,
+                        phase: TryPhase::Body,
+                        pending: None,
+                    });
+                    pc += 1;
+                }
+                FlatOp::TryBodyEnd { try_id, after_pc }
+                | FlatOp::TryCatchEnd { try_id, after_pc } => {
+                    if let Some(top) = try_stack.last_mut()
+                        && top.try_id == *try_id
+                    {
+                        if top.phase != TryPhase::Finally
+                            && let Some(fpc) = top.finally_pc
+                        {
+                            top.phase = TryPhase::Finally;
+                            top.pending = None;
+                            pc = fpc;
+                        } else {
+                            try_stack.pop();
+                            pc = perform_jump(*after_pc, &mut loop_stack, &mut try_stack);
+                        }
+                    } else {
+                        pc = perform_jump(*after_pc, &mut loop_stack, &mut try_stack);
+                    }
+                }
+                FlatOp::TryFinallyEnd { try_id } => {
+                    let pending = if let Some(top) = try_stack.last()
+                        && top.try_id == *try_id
+                    {
+                        try_stack.pop().and_then(|f| f.pending)
+                    } else {
+                        None
+                    };
+                    match pending {
+                        None => pc += 1,
+                        Some(PendingExit::Jump(target_pc)) => {
+                            pc = perform_jump(target_pc, &mut loop_stack, &mut try_stack);
+                        }
+                        Some(PendingExit::Control(ctrl)) => match dispatch_abrupt(
+                            ctrl,
+                            self.spec.has_manual_memory,
+                            &mut loop_stack,
+                            &mut try_stack,
+                        ) {
+                            StepOutcome::Pc(next_pc) => pc = next_pc,
+                            StepOutcome::Exit(c) => {
+                                exit_ctrl = c;
+                                break;
+                            }
+                        },
+                    }
+                }
+                FlatOp::PushDefer { body, span } => {
+                    let (_, active) = match self.check_pp(file_id, *span) {
+                        Ok(v) => v,
+                        Err(c) => return c,
+                    };
+                    if active {
+                        defers.push(body);
+                    }
+                    pc += 1;
+                }
+                FlatOp::Return { value, span } => {
+                    let (line, active) = match self.check_pp(file_id, *span) {
+                        Ok(v) => v,
+                        Err(c) => return c,
+                    };
+                    if !active {
+                        pc += 1;
+                        continue;
+                    }
+                    let ctrl = match value {
+                        None => Control::Return(KVal::Null),
+                        Some(expr) => match self.eval_expr(file_id, expr, line, env, depth) {
+                            Ok(v) => Control::Return(v),
+                            Err(c) => c,
+                        },
+                    };
+                    match dispatch_abrupt(
+                        ctrl,
+                        self.spec.has_manual_memory,
+                        &mut loop_stack,
+                        &mut try_stack,
+                    ) {
+                        StepOutcome::Pc(next_pc) => pc = next_pc,
+                        StepOutcome::Exit(c) => {
+                            exit_ctrl = c;
+                            break;
+                        }
+                    }
+                }
+                FlatOp::Throw { span } => {
+                    let (_, active) = match self.check_pp(file_id, *span) {
+                        Ok(v) => v,
+                        Err(c) => return c,
+                    };
+                    if !active {
+                        pc += 1;
+                        continue;
+                    }
+                    match dispatch_abrupt(
+                        Control::Throw,
+                        self.spec.has_manual_memory,
+                        &mut loop_stack,
+                        &mut try_stack,
+                    ) {
+                        StepOutcome::Pc(next_pc) => pc = next_pc,
+                        StepOutcome::Exit(c) => {
+                            exit_ctrl = c;
+                            break;
+                        }
+                    }
+                }
+                FlatOp::Halt { span } => {
+                    if let Some(sp) = span {
+                        let (_, active) = match self.check_pp(file_id, *sp) {
+                            Ok(v) => v,
+                            Err(c) => return c,
+                        };
+                        if !active {
+                            pc += 1;
+                            continue;
+                        }
+                    }
+                    return Control::Halted;
+                }
             }
         }
-        Control::Next
+
+        if matches!(
+            exit_ctrl,
+            Control::Next | Control::Return(_) | Control::Throw
+        ) {
+            while let Some(deferred_body) = defers.pop() {
+                match self.exec_flat_body(file_id, deferred_body, env, depth) {
+                    Control::Next | Control::Return(_) => {}
+                    Control::Throw => {
+                        if !matches!(exit_ctrl, Control::Throw) {
+                            exit_ctrl = Control::Throw;
+                        }
+                    }
+                    other @ (Control::Fault(_) | Control::Halted | Control::Exited) => {
+                        return other;
+                    }
+                }
+            }
+        }
+
+        exit_ctrl
     }
 
-    fn exec_stmt(
+    fn match_switch_arm(
         &mut self,
         file_id: usize,
-        stmt: &HirStmt,
+        sv: &KVal,
+        arms: &[SwitchArmTarget<'a>],
+        line: u32,
+        env: &mut Env,
+        depth: usize,
+    ) -> Result<Option<usize>, Control> {
+        for arm in arms {
+            for pat in arm.patterns {
+                let matched = match pat {
+                    HirExpr::Range {
+                        start,
+                        end,
+                        inclusive,
+                        ..
+                    } => {
+                        if let Some(sv_int) = sv.as_int() {
+                            let lo_ok = match start {
+                                Some(se) => {
+                                    let lv = self.eval_expr(file_id, se, line, env, depth)?;
+                                    lv.as_int().is_some_and(|lo| sv_int >= lo)
+                                }
+                                None => true,
+                            };
+                            let hi_ok = match end {
+                                Some(ee) => {
+                                    let rv = self.eval_expr(file_id, ee, line, env, depth)?;
+                                    rv.as_int().is_some_and(|hi| {
+                                        if *inclusive {
+                                            sv_int <= hi
+                                        } else {
+                                            sv_int < hi
+                                        }
+                                    })
+                                }
+                                None => true,
+                            };
+                            lo_ok && hi_ok
+                        } else {
+                            false
+                        }
+                    }
+                    other => match self.eval_expr(file_id, other, line, env, depth) {
+                        Ok(pv) => vals_equal(&pv, sv),
+                        Err(Control::Halted) => return Err(Control::Halted),
+                        Err(_) => false,
+                    },
+                };
+                if matched {
+                    return Ok(Some(arm.target_pc));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn exec_simple_stmt(
+        &mut self,
+        file_id: usize,
+        stmt: &'a HirStmt,
         line: u32,
         env: &mut Env,
         depth: usize,
@@ -494,180 +1138,11 @@ impl<'a> KernelVm<'a> {
                 Ok(_) => Control::Next,
                 Err(ctrl) => ctrl,
             },
-            HirStmt::Return { value, .. } => {
-                let Some(expr) = value else {
-                    return Control::Return(KVal::Null);
-                };
-                match self.eval_expr(file_id, expr, line, env, depth) {
-                    Ok(v) => Control::Return(v),
-                    Err(ctrl) => ctrl,
-                }
-            }
-            HirStmt::Break { .. } => Control::Break,
-            HirStmt::Continue { .. } => Control::Continue,
-            HirStmt::Throw { .. } => Control::Throw,
-            HirStmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => match self.eval_expr(file_id, cond, line, env, depth) {
-                Ok(cv) => match cv.as_bool() {
-                    Some(true) => self.exec_stmts(file_id, then_body, env, depth),
-                    Some(false) => self.exec_stmts(file_id, else_body, env, depth),
-                    // HARD GATE 1: Unknown branch condition HALTS & REJECTS proof!
-                    None => Control::Halted,
-                },
-                Err(ctrl) => ctrl,
-            },
-            HirStmt::Switch {
-                scrutinee,
-                arms,
-                default,
-                ..
-            } => match self.eval_expr(file_id, scrutinee, line, env, depth) {
-                Ok(sv) => {
-                    if matches!(sv, KVal::Unknown) {
-                        return Control::Halted;
-                    }
-                    for arm in arms {
-                        for pat in &arm.patterns {
-                            if let Ok(pv) = self.eval_expr(file_id, pat, line, env, depth)
-                                && vals_equal(&pv, &sv)
-                            {
-                                return match self.exec_stmts(file_id, &arm.body, env, depth) {
-                                    Control::Break => Control::Next,
-                                    other => other,
-                                };
-                            }
-                        }
-                    }
-                    match self.exec_stmts(file_id, default, env, depth) {
-                        Control::Break => Control::Next,
-                        other => other,
-                    }
-                }
-                Err(ctrl) => ctrl,
-            },
-            HirStmt::Loop {
-                init,
-                cond,
-                update,
-                iter_var,
-                iter_expr,
-                body,
-                is_do_while,
-                ..
-            } => {
-                if let Some(init_stmt) = init {
-                    let init_line = self.graph.files[file_id].line_of(init_stmt.span().start);
-                    let c = self.exec_stmt(file_id, init_stmt, init_line, env, depth);
-                    if !matches!(c, Control::Next) {
-                        return c;
-                    }
-                }
-                if let (Some(HirTarget::Ident(iv)), Some(ie)) = (iter_var, iter_expr) {
-                    let iter_v = match self.eval_expr(file_id, ie, line, env, depth) {
-                        Ok(v) => v,
-                        Err(ctrl) => return ctrl,
-                    };
-                    let items: Vec<KVal> = match iter_v {
-                        KVal::List(elems) => elems.into_iter().take(MAX_LOOP_ITERS).collect(),
-                        KVal::Record(inner) => vec![*inner],
-                        _ => return Control::Next,
-                    };
-                    for item in items {
-                        self.bind(env, iv.clone(), item);
-                        match self.exec_stmts(file_id, body, env, depth) {
-                            Control::Next | Control::Continue => {}
-                            Control::Break => break,
-                            other => return other,
-                        }
-                    }
-                    return Control::Next;
-                }
-                for iter in 0..MAX_LOOP_ITERS {
-                    if !(*is_do_while && iter == 0)
-                        && let Some(c_expr) = cond
-                    {
-                        let cond_line = self.graph.files[file_id].line_of(c_expr.span().start);
-                        match self.eval_expr(file_id, c_expr, cond_line, env, depth) {
-                            Ok(v) => match v.as_bool() {
-                                Some(true) => {}
-                                Some(false) => return Control::Next,
-                                None => return Control::Halted,
-                            },
-                            Err(ctrl) => return ctrl,
-                        }
-                    }
-                    match self.exec_stmts(file_id, body, env, depth) {
-                        Control::Next | Control::Continue => {}
-                        Control::Break => return Control::Next,
-                        other => return other,
-                    }
-                    if let Some(upd) = update {
-                        let upd_line = self.graph.files[file_id].line_of(upd.span().start);
-                        let uc = self.exec_stmt(file_id, upd, upd_line, env, depth);
-                        if !matches!(uc, Control::Next) {
-                            return uc;
-                        }
-                    }
-                    if cond.is_none() {
-                        break;
-                    }
-                }
-                Control::Next
-            }
-            HirStmt::Try {
-                body,
-                catches,
-                finally,
-                ..
-            } => {
-                let mut res = self.exec_stmts(file_id, body, env, depth);
-                match &res {
-                    Control::Throw => {
-                        if let Some(handler) = catches.first() {
-                            res = self.exec_stmts(file_id, &handler.body, env, depth);
-                        }
-                    }
-                    Control::Fault(f)
-                        if f.kind == ViolationKind::DivisionByZero
-                            && !self.spec.has_manual_memory =>
-                    {
-                        if let Some(handler) = catches.first() {
-                            res = self.exec_stmts(file_id, &handler.body, env, depth);
-                        }
-                    }
-                    _ => {}
-                }
-                if !finally.is_empty() {
-                    let fc = self.exec_stmts(file_id, finally, env, depth);
-                    if !matches!(fc, Control::Next) {
-                        return fc;
-                    }
-                }
-                res
-            }
-            HirStmt::Block { stmts: inner, .. } => self.exec_stmts(file_id, inner, env, depth),
-            HirStmt::Label {
-                stmt: Some(inner), ..
-            } => {
-                let gf = &self.graph.files[file_id];
-                let inner_line = gf.line_of(inner.span().start);
-                let pp = gf.pp_constraints(inner_line);
-                if preproc::pp_conflicts(&self.pp_committed, pp) {
-                    return Control::Next;
-                }
-                preproc::pp_commit(&mut self.pp_committed, pp);
-                self.exec_stmt(file_id, inner, inner_line, env, depth)
-            }
-            HirStmt::Label { stmt: None, .. } | HirStmt::LocalFn(_) => Control::Next,
             _ => Control::Halted,
         }
     }
 
-    fn apply_assign(&mut self, ac: AssignCtx<'_>, env: &mut Env) -> Control {
+    fn apply_assign(&mut self, ac: AssignCtx<'a>, env: &mut Env) -> Control {
         let AssignCtx {
             file_id,
             target,
@@ -784,7 +1259,7 @@ impl<'a> KernelVm<'a> {
     fn eval_expr(
         &mut self,
         file_id: usize,
-        expr: &HirExpr,
+        expr: &'a HirExpr,
         line: u32,
         env: &mut Env,
         depth: usize,
@@ -801,7 +1276,7 @@ impl<'a> KernelVm<'a> {
     fn eval_expr_inner(
         &mut self,
         file_id: usize,
-        expr: &HirExpr,
+        expr: &'a HirExpr,
         line: u32,
         env: &mut Env,
         depth: usize,
@@ -1093,6 +1568,158 @@ impl<'a> KernelVm<'a> {
                 }
                 Ok(KVal::Null)
             }
+            HirExpr::Range {
+                start,
+                end,
+                inclusive,
+                ..
+            } => {
+                let lo = match start {
+                    Some(se) => {
+                        let sv = self.eval_expr(file_id, se, line, env, depth)?;
+                        let Some(i) = sv.as_int() else {
+                            return Ok(KVal::Unknown);
+                        };
+                        i
+                    }
+                    None => 0,
+                };
+                let Some(ee) = end else {
+                    return Ok(KVal::Unknown);
+                };
+                let ev = self.eval_expr(file_id, ee, line, env, depth)?;
+                let Some(hi) = ev.as_int() else {
+                    return Ok(KVal::Unknown);
+                };
+                if lo > hi || (!*inclusive && lo >= hi) {
+                    return Ok(KVal::List(Vec::new()));
+                }
+                let mut vals = Vec::new();
+                let mut cur = lo;
+                while vals.len() < MAX_LOOP_ITERS {
+                    if *inclusive {
+                        if cur > hi {
+                            break;
+                        }
+                    } else if cur >= hi {
+                        break;
+                    }
+                    vals.push(KVal::Int(cur));
+                    match cur.checked_add(1) {
+                        Some(next) => cur = next,
+                        None => break,
+                    }
+                }
+                Ok(KVal::List(vals))
+            }
+            HirExpr::Slice {
+                base,
+                start,
+                end,
+                step,
+                ..
+            } => {
+                let bv = self.eval_expr(file_id, base, line, env, depth)?;
+                let step_u = match step {
+                    Some(ste) => {
+                        let v = self.eval_expr(file_id, ste, line, env, depth)?;
+                        if matches!(v, KVal::Null) {
+                            1usize
+                        } else {
+                            let Some(st) = v.as_int() else {
+                                return Ok(KVal::Unknown);
+                            };
+                            if st <= 0 {
+                                return Ok(KVal::Unknown);
+                            }
+                            let Ok(u) = usize::try_from(st) else {
+                                return Ok(KVal::Unknown);
+                            };
+                            u
+                        }
+                    }
+                    None => 1usize,
+                };
+                let resolve_bound = |this: &mut Self,
+                                     bound: Option<&'a HirExpr>,
+                                     len: usize,
+                                     default_val: usize,
+                                     env: &mut Env|
+                 -> Result<Option<usize>, Control> {
+                    let Some(be) = bound else {
+                        return Ok(Some(default_val));
+                    };
+                    let v = this.eval_expr(file_id, be, line, env, depth)?;
+                    if matches!(v, KVal::Null) {
+                        return Ok(Some(default_val));
+                    }
+                    let Some(i) = v.as_int() else {
+                        return Ok(None);
+                    };
+                    let len_i = len as i128;
+                    let resolved = if i < 0 && this.spec.allows_negative_indexing {
+                        len_i + i
+                    } else {
+                        i
+                    };
+                    Ok(Some(resolved.clamp(0, len_i) as usize))
+                };
+                match bv {
+                    KVal::List(elems) => {
+                        let len = elems.len();
+                        let Some(lo) = resolve_bound(self, start.as_deref(), len, 0, env)? else {
+                            return Ok(KVal::Unknown);
+                        };
+                        let Some(hi) = resolve_bound(self, end.as_deref(), len, len, env)? else {
+                            return Ok(KVal::Unknown);
+                        };
+                        if lo >= hi {
+                            return Ok(KVal::List(Vec::new()));
+                        }
+                        let sliced: Vec<KVal> =
+                            elems[lo..hi].iter().step_by(step_u).cloned().collect();
+                        Ok(KVal::List(sliced))
+                    }
+                    KVal::Str(s) => {
+                        let chars: Vec<char> = s.chars().collect();
+                        let len = chars.len();
+                        let Some(lo) = resolve_bound(self, start.as_deref(), len, 0, env)? else {
+                            return Ok(KVal::Unknown);
+                        };
+                        let Some(hi) = resolve_bound(self, end.as_deref(), len, len, env)? else {
+                            return Ok(KVal::Unknown);
+                        };
+                        if lo >= hi {
+                            return Ok(KVal::Str(String::new()));
+                        }
+                        let sliced: String = chars[lo..hi].iter().step_by(step_u).collect();
+                        Ok(KVal::Str(sliced))
+                    }
+                    KVal::Record(inner) => {
+                        if let Some(s) = inner.as_str() {
+                            let chars: Vec<char> = s.chars().collect();
+                            let len = chars.len();
+                            let Some(lo) = resolve_bound(self, start.as_deref(), len, 0, env)?
+                            else {
+                                return Ok(KVal::Unknown);
+                            };
+                            let Some(hi) = resolve_bound(self, end.as_deref(), len, len, env)?
+                            else {
+                                return Ok(KVal::Unknown);
+                            };
+                            if lo >= hi {
+                                return Ok(KVal::Str(String::new()));
+                            }
+                            let sliced: String = chars[lo..hi].iter().step_by(step_u).collect();
+                            Ok(KVal::Str(sliced))
+                        } else {
+                            Ok(KVal::Unknown)
+                        }
+                    }
+                    _ => Ok(KVal::Unknown),
+                }
+            }
+            HirExpr::Await { expr: inner, .. } => self.eval_expr(file_id, inner, line, env, depth),
             HirExpr::Comma { exprs, .. } => {
                 let mut last = KVal::Null;
                 for e in exprs {
@@ -1265,9 +1892,10 @@ impl<'a> KernelVm<'a> {
 
     fn bind_call_params(
         &mut self,
-        ctx: CallBindCtx<'_>,
+        ctx: CallBindCtx<'a>,
         caller_env: &mut Env,
         sub_env: &mut Env,
+        fresh_cells: bool,
     ) -> Result<(), Control> {
         let callee_lang = self.graph.files[ctx.callee_fid].language;
         let mut pos_params = ctx
@@ -1283,7 +1911,13 @@ impl<'a> KernelVm<'a> {
                     .iter()
                     .find(|p| p.name == *kw)
                     .and_then(|p| p.parsed_type(callee_lang));
-                self.bind_typed(sub_env, kw.clone(), v, ty);
+                if fresh_cells {
+                    let cid = self.alloc_cell(v);
+                    self.cell_types[cid] = ty;
+                    sub_env.insert(kw.clone(), cid);
+                } else {
+                    self.bind_typed(sub_env, kw.clone(), v, ty);
+                }
                 continue;
             }
             if let Some(p) = pos_params.next() {
@@ -1324,7 +1958,13 @@ impl<'a> KernelVm<'a> {
                 {
                     v = KVal::SignedI32(i32v);
                 }
-                self.bind_typed(sub_env, p.name.clone(), v, param_ty);
+                if fresh_cells {
+                    let cid = self.alloc_cell(v);
+                    self.cell_types[cid] = param_ty;
+                    sub_env.insert(p.name.clone(), cid);
+                } else {
+                    self.bind_typed(sub_env, p.name.clone(), v, param_ty);
+                }
             } else {
                 let _ =
                     self.eval_expr(ctx.caller_fid, &a.value, ctx.line, caller_env, ctx.depth)?;
@@ -1362,8 +2002,8 @@ impl<'a> KernelVm<'a> {
     fn eval_call(
         &mut self,
         file_id: usize,
-        callee: &HirExpr,
-        args: &[HirArg],
+        callee: &'a HirExpr,
+        args: &'a [HirArg],
         line: u32,
         env: &mut Env,
         depth: usize,
@@ -1379,19 +2019,16 @@ impl<'a> KernelVm<'a> {
             return Err(Control::Exited);
         }
 
-        // 1a. REAL REPO FUNCTION CALL (same-file or unambiguous cross-file HIR replay)
+        // 0b. Direct closure invocation (e.g. Go `defer func() { ... }()`, JS IIFE)
         if depth < MAX_CALL_DEPTH
-            && let HirExpr::Ident { name, .. } = callee
-            && let Some((callee_fid, callee_fn)) = self.graph.resolve_fn(file_id, name)
+            && let HirExpr::Closure { params, body, .. } = callee
         {
-            let params = callee_fn.params.clone();
-            let body = callee_fn.body.clone();
-            let mut sub_env = Env::new();
+            let mut sub_env = env.clone();
             self.bind_call_params(
                 CallBindCtx {
                     caller_fid: file_id,
-                    callee_fid,
-                    params: &params,
+                    callee_fid: file_id,
+                    params: params.as_slice(),
                     args,
                     skip_receiver: false,
                     line,
@@ -1399,8 +2036,41 @@ impl<'a> KernelVm<'a> {
                 },
                 env,
                 &mut sub_env,
+                true,
             )?;
-            return match self.exec_stmts(callee_fid, &body, &mut sub_env, depth + 1) {
+            return match self.exec_flat_body(file_id, body.as_slice(), &mut sub_env, depth + 1) {
+                Control::Return(rv) => Ok(rv),
+                Control::Next => Ok(KVal::Null),
+                other => Err(other),
+            };
+        }
+
+        // 1a. REAL REPO FUNCTION CALL (same-file or unambiguous cross-file HIR replay)
+        if depth < MAX_CALL_DEPTH
+            && let HirExpr::Ident { name, .. } = callee
+            && let Some((callee_fid, callee_fn)) = self.graph.resolve_fn(file_id, name)
+        {
+            let mut sub_env = Env::new();
+            self.bind_call_params(
+                CallBindCtx {
+                    caller_fid: file_id,
+                    callee_fid,
+                    params: callee_fn.params.as_slice(),
+                    args,
+                    skip_receiver: false,
+                    line,
+                    depth,
+                },
+                env,
+                &mut sub_env,
+                false,
+            )?;
+            return match self.exec_flat_body(
+                callee_fid,
+                callee_fn.body.as_slice(),
+                &mut sub_env,
+                depth + 1,
+            ) {
                 Control::Return(rv) => Ok(rv),
                 Control::Next => Ok(KVal::Null),
                 other => Err(other),
@@ -1429,8 +2099,6 @@ impl<'a> KernelVm<'a> {
             if let Some((callee_fid, cls_name, callee_m)) =
                 self.graph.resolve_method(file_id, class_hint, leaf)
             {
-                let params = callee_m.params.clone();
-                let body = callee_m.body.clone();
                 let mut sub_env = Env::new();
                 if let Some(rcid) = recv_cell_id {
                     sub_env.insert("this".to_string(), rcid);
@@ -1448,7 +2116,7 @@ impl<'a> KernelVm<'a> {
                     CallBindCtx {
                         caller_fid: file_id,
                         callee_fid,
-                        params: &params,
+                        params: callee_m.params.as_slice(),
                         args,
                         skip_receiver: true,
                         line,
@@ -1456,8 +2124,14 @@ impl<'a> KernelVm<'a> {
                     },
                     env,
                     &mut sub_env,
+                    false,
                 )?;
-                return match self.exec_stmts(callee_fid, &body, &mut sub_env, depth + 1) {
+                return match self.exec_flat_body(
+                    callee_fid,
+                    callee_m.body.as_slice(),
+                    &mut sub_env,
+                    depth + 1,
+                ) {
                     Control::Return(rv) => Ok(rv),
                     Control::Next => Ok(KVal::Null),
                     other => Err(other),
@@ -1712,6 +2386,64 @@ impl<'a> KernelVm<'a> {
     }
 }
 
+fn perform_jump(
+    target_pc: usize,
+    loop_stack: &mut Vec<LoopFrame>,
+    try_stack: &mut Vec<TryFrame>,
+) -> usize {
+    while let Some(top) = try_stack.last_mut() {
+        if target_pc >= top.region_start_pc && target_pc < top.after_pc {
+            break;
+        }
+        if top.phase != TryPhase::Finally
+            && let Some(fpc) = top.finally_pc
+        {
+            top.phase = TryPhase::Finally;
+            top.pending = Some(PendingExit::Jump(target_pc));
+            loop_stack.retain(|lf| fpc >= lf.start_pc && fpc < lf.end_pc);
+            return fpc;
+        }
+        try_stack.pop();
+    }
+    loop_stack.retain(|lf| target_pc >= lf.start_pc && target_pc < lf.end_pc);
+    target_pc
+}
+
+fn dispatch_abrupt(
+    ctrl: Control,
+    has_manual_memory: bool,
+    loop_stack: &mut Vec<LoopFrame>,
+    try_stack: &mut Vec<TryFrame>,
+) -> StepOutcome {
+    if matches!(ctrl, Control::Halted | Control::Exited) {
+        return StepOutcome::Exit(ctrl);
+    }
+    while let Some(top) = try_stack.last_mut() {
+        let can_catch = top.phase == TryPhase::Body
+            && top.catch_pc.is_some()
+            && match &ctrl {
+                Control::Throw => true,
+                Control::Fault(f) => f.kind == ViolationKind::DivisionByZero && !has_manual_memory,
+                _ => false,
+            };
+        if can_catch && let Some(cpc) = top.catch_pc {
+            top.phase = TryPhase::Catch;
+            loop_stack.retain(|lf| cpc >= lf.start_pc && cpc < lf.end_pc);
+            return StepOutcome::Pc(cpc);
+        }
+        if top.phase != TryPhase::Finally
+            && let Some(fpc) = top.finally_pc
+        {
+            top.phase = TryPhase::Finally;
+            top.pending = Some(PendingExit::Control(ctrl));
+            loop_stack.retain(|lf| fpc >= lf.start_pc && fpc < lf.end_pc);
+            return StepOutcome::Pc(fpc);
+        }
+        try_stack.pop();
+    }
+    StepOutcome::Exit(ctrl)
+}
+
 /// Public entry point of Hard Gate 1 (`maple_oracle::verify_proof`).
 pub(crate) fn verify_proof_object(
     graph: &CodeGraph,
@@ -1734,11 +2466,11 @@ pub(crate) fn verify_proof_object(
     }
 }
 
-fn verify_p1_proof(
-    graph: &CodeGraph,
+fn verify_p1_proof<'a>(
+    graph: &'a CodeGraph,
     gf: &GraphFile,
-    hir_fn: Option<&HirFn>,
-    body: &[HirStmt],
+    hir_fn: Option<&'a HirFn>,
+    body: &'a [HirStmt],
     spec: LangSpec,
     proof: &ProofObject,
 ) -> Option<VerifiedWitness> {
@@ -1796,11 +2528,11 @@ fn verify_p1_proof(
     Some(OracleMint::new_for_oracle().mint(proof.entry.clone(), path, input, oracle_proof))
 }
 
-fn verify_p2_p3_proof(
-    graph: &CodeGraph,
+fn verify_p2_p3_proof<'a>(
+    graph: &'a CodeGraph,
     gf: &GraphFile,
-    hir_fn: Option<&HirFn>,
-    body: &[HirStmt],
+    hir_fn: Option<&'a HirFn>,
+    body: &'a [HirStmt],
     spec: LangSpec,
     proof: &ProofObject,
 ) -> Option<VerifiedWitness> {

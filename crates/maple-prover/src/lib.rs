@@ -2,26 +2,32 @@
 //!
 //! `maple-prover` holds NO [`maple_core::OracleMint`] and performs NO trusted
 //! verification. It inspects each structural entry point `E` in [`CodeGraph`],
-//! synthesizes concrete [`ProofObject`] candidates `(entry, concrete_inputs, target_line)`,
-//! and submits every candidate to Hard Gate 1 ([`maple_oracle::verify_proof`]).
+//! lowers each entry body into a normalized post-HIR CFG ([`cfg::ProverCfg`]),
+//! synthesizes concrete [`ProofObject`] candidates `(entry, concrete_inputs, target_line)`
+//! using bounded backward slicing, and submits every candidate to Hard Gate 1
+//! ([`maple_oracle::verify_proof`]).
 //!
 //! Contains **zero** third-party framework names and **zero** stdlib shims.
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+pub mod cfg;
+
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use ironoak_hir::{
-    BinOp, HirExpr, HirFn, HirStmt, HirTarget, classify_type, parse_c_fixed_array_len, parse_type,
-};
+use ironoak_hir::{HirFn, HirStmt, HirTypeKind};
 use maple_core::axioms;
 use maple_core::{CodeGraph, GraphFile, ResolvedEntry};
 use maple_core::{
     ConcreteVal, EntryKind, Finding, LangSpec, ProofObject, ScanReport, ViolationKind,
 };
 
-const MAX_AST_WALK_DEPTH: usize = 64;
+use crate::cfg::{BlockId, DefRhs, HazardKind, PathHints, ProverCfg};
+
+const MAX_CANDIDATE_INPUTS: usize = 6;
+const MAX_ALT_HINTS: usize = 3;
+const MAX_WEB_GUARD_COMBOS: usize = 2;
 
 struct ProveCtx {
     candidates_checked: usize,
@@ -132,346 +138,14 @@ pub fn prove_workspace(graph: &CodeGraph) -> ScanReport {
     }
 }
 
-#[derive(Default)]
-struct SiteSummary {
-    ext_call_lines: Vec<u32>,
-    redirect_lines: Vec<u32>,
-    div_lines: Vec<u32>,
-    deref_lines: Vec<u32>,
-    free_lines: Vec<u32>,
-    index_write_lines: Vec<u32>,
-    index_read_lines: Vec<u32>,
-    arith_lines: Vec<u32>,
-    alloc_count: usize,
-    array_caps: Vec<usize>,
-    has_uninit_decl: bool,
-    read_lines: Vec<u32>,
-}
-
-fn collect_sites(
-    graph: &CodeGraph,
-    file_id: usize,
-    stmts: &[HirStmt],
-    out: &mut SiteSummary,
-    call_depth: usize,
-    ast_depth: usize,
-) {
-    if ast_depth >= MAX_AST_WALK_DEPTH {
-        return;
-    }
-    let gf = &graph.files[file_id];
-    for stmt in stmts {
-        let line = gf.line_of(stmt.span().start);
-        match stmt {
-            HirStmt::VarDecl {
-                target, ty, init, ..
-            } => {
-                if let HirTarget::Ident(var) = target {
-                    if let Some(cap) =
-                        parse_c_fixed_array_len(gf.line_text(line), var).or_else(|| {
-                            ty.as_deref()
-                                .and_then(|t| parse_type(gf.language, t).fixed_array_len())
-                        })
-                    {
-                        out.array_caps.push(cap);
-                    }
-                    if init.is_none()
-                        && ty
-                            .as_deref()
-                            .is_some_and(|t| classify_type(gf.language, t).is_primitive_scalar())
-                        && !gf.line_text(line).contains('[')
-                    {
-                        out.has_uninit_decl = true;
-                    }
-                }
-                if let Some(expr) = init {
-                    collect_expr_sites(graph, file_id, expr, line, out, call_depth, ast_depth + 1);
-                }
-            }
-            HirStmt::Assign { target, value, .. } => {
-                collect_expr_sites(graph, file_id, value, line, out, call_depth, ast_depth + 1);
-                match target {
-                    HirTarget::Ident(_) => {
-                        if gf.line_text(line).trim_start().starts_with('*') {
-                            out.deref_lines.push(line);
-                        }
-                    }
-                    HirTarget::Field { .. } => {
-                        out.deref_lines.push(line);
-                    }
-                    HirTarget::Index { index, .. } => {
-                        if let HirExpr::Lit {
-                            value: ironoak_hir::HirLiteral::Str(k),
-                            ..
-                        } = index.as_ref()
-                            && axioms::is_rfc9110_location_header(k)
-                        {
-                            out.redirect_lines.push(line);
-                        }
-                        out.index_write_lines.push(line);
-                        out.deref_lines.push(line);
-                        collect_expr_sites(
-                            graph,
-                            file_id,
-                            index,
-                            line,
-                            out,
-                            call_depth,
-                            ast_depth + 1,
-                        );
-                    }
-                    _ => {}
-                }
-            }
-            HirStmt::Expr { expr, .. } => {
-                collect_expr_sites(graph, file_id, expr, line, out, call_depth, ast_depth + 1);
-            }
-            HirStmt::Return { value: Some(e), .. } => {
-                collect_expr_sites(graph, file_id, e, line, out, call_depth, ast_depth + 1);
-            }
-            HirStmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                collect_expr_sites(graph, file_id, cond, line, out, call_depth, ast_depth + 1);
-                collect_sites(graph, file_id, then_body, out, call_depth, ast_depth + 1);
-                collect_sites(graph, file_id, else_body, out, call_depth, ast_depth + 1);
-            }
-            HirStmt::Switch {
-                scrutinee,
-                arms,
-                default,
-                ..
-            } => {
-                collect_expr_sites(
-                    graph,
-                    file_id,
-                    scrutinee,
-                    line,
-                    out,
-                    call_depth,
-                    ast_depth + 1,
-                );
-                for arm in arms {
-                    collect_sites(graph, file_id, &arm.body, out, call_depth, ast_depth + 1);
-                }
-                collect_sites(graph, file_id, default, out, call_depth, ast_depth + 1);
-            }
-            HirStmt::Loop {
-                init,
-                cond,
-                update,
-                body,
-                ..
-            } => {
-                if let Some(i) = init {
-                    collect_sites(
-                        graph,
-                        file_id,
-                        std::slice::from_ref(i.as_ref()),
-                        out,
-                        call_depth,
-                        ast_depth + 1,
-                    );
-                }
-                if let Some(c) = cond {
-                    collect_expr_sites(graph, file_id, c, line, out, call_depth, ast_depth + 1);
-                }
-                if let Some(u) = update {
-                    collect_sites(
-                        graph,
-                        file_id,
-                        std::slice::from_ref(u.as_ref()),
-                        out,
-                        call_depth,
-                        ast_depth + 1,
-                    );
-                }
-                collect_sites(graph, file_id, body, out, call_depth, ast_depth + 1);
-            }
-            HirStmt::Try {
-                body,
-                catches,
-                finally,
-                ..
-            } => {
-                collect_sites(graph, file_id, body, out, call_depth, ast_depth + 1);
-                for c in catches {
-                    collect_sites(graph, file_id, &c.body, out, call_depth, ast_depth + 1);
-                }
-                collect_sites(graph, file_id, finally, out, call_depth, ast_depth + 1);
-            }
-            HirStmt::Block { stmts: inner, .. } => {
-                collect_sites(graph, file_id, inner, out, call_depth, ast_depth + 1);
-            }
-            HirStmt::Label {
-                stmt: Some(inner), ..
-            } => {
-                collect_sites(
-                    graph,
-                    file_id,
-                    std::slice::from_ref(inner.as_ref()),
-                    out,
-                    call_depth,
-                    ast_depth + 1,
-                );
-            }
-            _ => {}
-        }
-    }
-}
-
-fn collect_expr_sites(
-    graph: &CodeGraph,
-    file_id: usize,
-    expr: &HirExpr,
-    line: u32,
-    out: &mut SiteSummary,
-    call_depth: usize,
-    ast_depth: usize,
-) {
-    if ast_depth >= MAX_AST_WALK_DEPTH {
-        return;
-    }
-    match expr {
-        HirExpr::Ident { .. } => {
-            if out.has_uninit_decl {
-                out.read_lines.push(line);
-            }
-        }
-        HirExpr::Deref { expr: inner, .. } => {
-            out.deref_lines.push(line);
-            collect_expr_sites(graph, file_id, inner, line, out, call_depth, ast_depth + 1);
-        }
-        HirExpr::Field { base, .. } => {
-            out.deref_lines.push(line);
-            collect_expr_sites(graph, file_id, base, line, out, call_depth, ast_depth + 1);
-        }
-        HirExpr::Index { base, index, .. } => {
-            out.index_read_lines.push(line);
-            out.deref_lines.push(line);
-            collect_expr_sites(graph, file_id, base, line, out, call_depth, ast_depth + 1);
-            collect_expr_sites(graph, file_id, index, line, out, call_depth, ast_depth + 1);
-        }
-        HirExpr::Binary {
-            op, left, right, ..
-        } => {
-            if matches!(op, BinOp::Div | BinOp::Mod) {
-                out.div_lines.push(line);
-            }
-            if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
-                out.arith_lines.push(line);
-            }
-            collect_expr_sites(graph, file_id, left, line, out, call_depth, ast_depth + 1);
-            collect_expr_sites(graph, file_id, right, line, out, call_depth, ast_depth + 1);
-        }
-        HirExpr::Unary { operand, .. } | HirExpr::Cast { expr: operand, .. } => {
-            collect_expr_sites(
-                graph,
-                file_id,
-                operand,
-                line,
-                out,
-                call_depth,
-                ast_depth + 1,
-            );
-        }
-        HirExpr::AssignExpr { value, .. } => {
-            collect_expr_sites(graph, file_id, value, line, out, call_depth, ast_depth + 1);
-        }
-        HirExpr::Delete { expr: inner, .. } => {
-            out.free_lines.push(line);
-            collect_expr_sites(graph, file_id, inner, line, out, call_depth, ast_depth + 1);
-        }
-        HirExpr::Comma { exprs, .. } => {
-            for e in exprs {
-                collect_expr_sites(graph, file_id, e, line, out, call_depth, ast_depth + 1);
-            }
-        }
-        // Compile-time `sizeof`/`alignof` does not evaluate or read its operand.
-        HirExpr::SizeOf { .. } => {}
-        HirExpr::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-            ..
-        } => {
-            collect_expr_sites(graph, file_id, cond, line, out, call_depth, ast_depth + 1);
-            collect_expr_sites(
-                graph,
-                file_id,
-                then_expr,
-                line,
-                out,
-                call_depth,
-                ast_depth + 1,
-            );
-            collect_expr_sites(
-                graph,
-                file_id,
-                else_expr,
-                line,
-                out,
-                call_depth,
-                ast_depth + 1,
-            );
-        }
-        HirExpr::Call {
-            callee,
-            args,
-            is_new,
-            ..
-        } => {
-            for a in args {
-                collect_expr_sites(
-                    graph,
-                    file_id,
-                    &a.value,
-                    line,
-                    out,
-                    call_depth,
-                    ast_depth + 1,
-                );
-            }
-            if let HirExpr::Field { base, .. } = callee.as_ref() {
-                collect_expr_sites(graph, file_id, base, line, out, call_depth, ast_depth + 1);
-            }
-            let leaf = callee_leaf(callee);
-            let is_method = !*is_new && matches!(callee.as_ref(), HirExpr::Field { .. });
-
-            if axioms::is_c_malloc(leaf) {
-                out.alloc_count += 1;
-            } else if axioms::is_c_free(leaf) {
-                out.free_lines.push(line);
-            } else if call_depth < 2
-                && let HirExpr::Ident { name, .. } = callee.as_ref()
-                && let Some((cfid, cfn)) = graph.resolve_fn(file_id, name)
-            {
-                collect_sites(graph, cfid, &cfn.body, out, call_depth + 1, ast_depth + 1);
-            } else if call_depth < 2
-                && is_method
-                && let Some((cfid, _, cm)) = graph.resolve_method(file_id, None, leaf)
-            {
-                collect_sites(graph, cfid, &cm.body, out, call_depth + 1, ast_depth + 1);
-            } else if !args.is_empty() {
-                out.ext_call_lines.push(line);
-                if args.first().is_some_and(|a| {
-                    matches!(
-                        &a.value,
-                        HirExpr::Lit {
-                            value: ironoak_hir::HirLiteral::Str(s),
-                            ..
-                        } if axioms::is_rfc9110_location_header(s)
-                    )
-                }) {
-                    out.redirect_lines.push(line);
-                }
-            }
-        }
-        _ => {}
-    }
+fn cached_hints<'a>(
+    cfg: &ProverCfg,
+    cache: &'a mut HashMap<BlockId, PathHints>,
+    bb: BlockId,
+) -> &'a PathHints {
+    cache
+        .entry(bb)
+        .or_insert_with(|| cfg.extract_path_hints(bb))
 }
 
 fn propose_web_proofs(
@@ -482,9 +156,6 @@ fn propose_web_proofs(
     spec: LangSpec,
     ctx: &mut ProveCtx,
 ) {
-    let mut sites = SiteSummary::default();
-    collect_sites(graph, resolved.file_id, body, &mut sites, 0, 0);
-
     let params: Vec<String> = hir_fn
         .map(|f| {
             f.params
@@ -498,6 +169,9 @@ fn propose_web_proofs(
         return;
     }
 
+    let cfg = ProverCfg::build(graph, resolved.file_id, body);
+    let mut hints_cache: HashMap<BlockId, PathHints> = HashMap::new();
+
     let make_inputs = |val: &str, as_record: bool| -> Vec<(String, ConcreteVal)> {
         let cv = if as_record {
             ConcreteVal::Record(Box::new(ConcreteVal::Str(val.to_string())))
@@ -507,7 +181,8 @@ fn propose_web_proofs(
         params.iter().map(|p| (p.clone(), cv.clone())).collect()
     };
 
-    for &line in dedup_lines(&sites.ext_call_lines).iter() {
+    for site in cfg.reachable_sites(HazardKind::ExtCall) {
+        let line = site.line;
         for &as_rec in &[true, false] {
             for atk in ["' OR 1=1--", "1 OR 1=1"] {
                 ctx.submit(
@@ -544,9 +219,59 @@ fn propose_web_proofs(
                 },
             );
         }
+
+        let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
+        let guard_combos = build_web_guard_combos(&params, hints);
+        for guard_map in &guard_combos {
+            for &as_rec in &[false, true] {
+                let benign = build_guarded_web_inputs(&params, guard_map, "mapleval1", as_rec);
+                for atk in ["' OR 1=1--", "1 OR 1=1"] {
+                    ctx.submit(
+                        graph,
+                        ProofObject {
+                            file_id: resolved.file_id,
+                            entry: resolved.entry.clone(),
+                            fn_name: resolved.fn_name.clone(),
+                            class_name: resolved.class_name.clone(),
+                            local_fn: resolved.local_fn.clone(),
+                            inputs: benign.clone(),
+                            attack_inputs: Some(build_guarded_web_inputs(
+                                &params, guard_map, atk, as_rec,
+                            )),
+                            fail_alloc_at: None,
+                            pp_env: Vec::new(),
+                            target_line: line,
+                            claimed_violation: ViolationKind::SqlInjection,
+                        },
+                    );
+                }
+                ctx.submit(
+                    graph,
+                    ProofObject {
+                        file_id: resolved.file_id,
+                        entry: resolved.entry.clone(),
+                        fn_name: resolved.fn_name.clone(),
+                        class_name: resolved.class_name.clone(),
+                        local_fn: resolved.local_fn.clone(),
+                        inputs: benign,
+                        attack_inputs: Some(build_guarded_web_inputs(
+                            &params,
+                            guard_map,
+                            "<script>maple_xss()</script>",
+                            as_rec,
+                        )),
+                        fail_alloc_at: None,
+                        pp_env: Vec::new(),
+                        target_line: line,
+                        claimed_violation: ViolationKind::CrossSiteScripting,
+                    },
+                );
+            }
+        }
     }
 
-    for &line in dedup_lines(&sites.redirect_lines).iter() {
+    for site in cfg.reachable_sites(HazardKind::Redirect) {
+        let line = site.line;
         for &as_rec in &[true, false] {
             ctx.submit(
                 graph,
@@ -565,30 +290,349 @@ fn propose_web_proofs(
                 },
             );
         }
+
+        let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
+        let guard_combos = build_web_guard_combos(&params, hints);
+        for guard_map in &guard_combos {
+            for &as_rec in &[false, true] {
+                ctx.submit(
+                    graph,
+                    ProofObject {
+                        file_id: resolved.file_id,
+                        entry: resolved.entry.clone(),
+                        fn_name: resolved.fn_name.clone(),
+                        class_name: resolved.class_name.clone(),
+                        local_fn: resolved.local_fn.clone(),
+                        inputs: build_guarded_web_inputs(&params, guard_map, "/dashboard", as_rec),
+                        attack_inputs: Some(build_guarded_web_inputs(
+                            &params,
+                            guard_map,
+                            "https://evil.example/phish",
+                            as_rec,
+                        )),
+                        fail_alloc_at: None,
+                        pp_env: Vec::new(),
+                        target_line: line,
+                        claimed_violation: ViolationKind::OpenRedirect,
+                    },
+                );
+            }
+        }
     }
 
     if spec.has_div_by_zero_trap {
-        for &line in dedup_lines(&sites.div_lines).iter() {
-            let zero_inputs: Vec<(String, ConcreteVal)> = params
-                .iter()
-                .map(|p| (p.clone(), ConcreteVal::Int(0)))
-                .collect();
-            ctx.submit(
-                graph,
-                ProofObject {
-                    file_id: resolved.file_id,
-                    entry: resolved.entry.clone(),
-                    fn_name: resolved.fn_name.clone(),
-                    class_name: resolved.class_name.clone(),
-                    local_fn: resolved.local_fn.clone(),
-                    inputs: zero_inputs,
-                    attack_inputs: None,
-                    fail_alloc_at: None,
-                    pp_env: Vec::new(),
-                    target_line: line,
-                    claimed_violation: ViolationKind::DivisionByZero,
-                },
-            );
+        let zero_inputs: Vec<(String, ConcreteVal)> = params
+            .iter()
+            .map(|p| (p.clone(), ConcreteVal::Int(0)))
+            .collect();
+        for site in cfg.reachable_sites(HazardKind::Div) {
+            let line = site.line;
+            let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
+            let mut cands = Vec::with_capacity(3);
+            if !hints.is_empty() {
+                for guard_map in build_web_div_guard_combos(&params, hints) {
+                    let inputs: Vec<(String, ConcreteVal)> = params
+                        .iter()
+                        .map(|p| {
+                            let val = guard_map
+                                .get(p.as_str())
+                                .cloned()
+                                .unwrap_or(ConcreteVal::Int(0));
+                            (p.clone(), val)
+                        })
+                        .collect();
+                    push_unique(&mut cands, inputs, 3);
+                }
+            }
+            push_unique(&mut cands, zero_inputs.clone(), 3);
+            for inputs in cands {
+                ctx.submit(
+                    graph,
+                    ProofObject {
+                        file_id: resolved.file_id,
+                        entry: resolved.entry.clone(),
+                        fn_name: resolved.fn_name.clone(),
+                        class_name: resolved.class_name.clone(),
+                        local_fn: resolved.local_fn.clone(),
+                        inputs,
+                        attack_inputs: None,
+                        fail_alloc_at: None,
+                        pp_env: Vec::new(),
+                        target_line: line,
+                        claimed_violation: ViolationKind::DivisionByZero,
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Returns up to [`MAX_WEB_GUARD_COMBOS`] guard-parameter assignments when
+/// `hints` constrains a strict non-empty subset of `params` (leaving at least
+/// one payload parameter free to mutate between benign and attack).
+fn build_web_guard_combos(
+    params: &[String],
+    hints: &PathHints,
+) -> Vec<HashMap<String, ConcreteVal>> {
+    if hints.is_empty() || params.len() < 2 {
+        return Vec::new();
+    }
+    let mut guard_choices: Vec<(&String, Vec<ConcreteVal>)> = Vec::new();
+    let mut payload_count = 0usize;
+    for p in params {
+        let choices = web_param_hint_values(p, hints);
+        if choices.is_empty() {
+            payload_count += 1;
+        } else {
+            guard_choices.push((p, choices));
+        }
+    }
+    if guard_choices.is_empty() || payload_count == 0 {
+        return Vec::new();
+    }
+    expand_guard_combos(&guard_choices)
+}
+
+fn build_web_div_guard_combos(
+    params: &[String],
+    hints: &PathHints,
+) -> Vec<HashMap<String, ConcreteVal>> {
+    let mut guard_choices: Vec<(&String, Vec<ConcreteVal>)> = Vec::new();
+    for p in params {
+        let choices = web_param_hint_values(p, hints);
+        if !choices.is_empty() {
+            guard_choices.push((p, choices));
+        }
+    }
+    if guard_choices.is_empty() {
+        return Vec::new();
+    }
+    expand_guard_combos(&guard_choices)
+}
+
+fn expand_guard_combos(
+    guard_choices: &[(&String, Vec<ConcreteVal>)],
+) -> Vec<HashMap<String, ConcreteVal>> {
+    let mut base = HashMap::with_capacity(guard_choices.len());
+    for (name, vals) in guard_choices {
+        base.insert((*name).clone(), vals[0].clone());
+    }
+    let mut out = vec![base.clone()];
+    'outer: for (name, vals) in guard_choices {
+        for alt in vals.iter().skip(1) {
+            if out.len() >= MAX_WEB_GUARD_COMBOS {
+                break 'outer;
+            }
+            let mut next = base.clone();
+            next.insert((*name).clone(), alt.clone());
+            if !out.contains(&next) {
+                out.push(next);
+            }
+        }
+    }
+    out
+}
+
+fn web_param_hint_values(name: &str, hints: &PathHints) -> Vec<ConcreteVal> {
+    let mut out = Vec::new();
+    if let Some(strs) = hints.str_hints.get(name) {
+        for s in strs.iter().take(MAX_WEB_GUARD_COMBOS) {
+            let cv = ConcreteVal::Str(s.clone());
+            if !out.contains(&cv) {
+                out.push(cv);
+            }
+        }
+    }
+    if let Some(bools) = hints.bool_hints.get(name) {
+        for &b in bools.iter().take(MAX_WEB_GUARD_COMBOS) {
+            let cv = ConcreteVal::Bool(b);
+            if !out.contains(&cv) {
+                out.push(cv);
+            }
+        }
+    }
+    if let Some(ints) = hints.int_hints.get(name) {
+        for &k in ints.iter().take(MAX_WEB_GUARD_COMBOS) {
+            let cv = ConcreteVal::Int(k);
+            if !out.contains(&cv) {
+                out.push(cv);
+            }
+        }
+    }
+    out.truncate(MAX_WEB_GUARD_COMBOS);
+    out
+}
+
+fn build_guarded_web_inputs(
+    params: &[String],
+    guard_map: &HashMap<String, ConcreteVal>,
+    payload_val: &str,
+    as_record: bool,
+) -> Vec<(String, ConcreteVal)> {
+    let payload_cv = if as_record {
+        ConcreteVal::Record(Box::new(ConcreteVal::Str(payload_val.to_string())))
+    } else {
+        ConcreteVal::Str(payload_val.to_string())
+    };
+    params
+        .iter()
+        .map(|p| {
+            let cv = guard_map
+                .get(p)
+                .cloned()
+                .unwrap_or_else(|| payload_cv.clone());
+            (p.clone(), cv)
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CParamKind {
+    Int,
+    Bool,
+    Pointer,
+    Other,
+}
+
+struct CParam {
+    name: String,
+    kind: CParamKind,
+}
+
+fn classify_c_params(gf: &GraphFile, hir_fn: &HirFn) -> Vec<CParam> {
+    hir_fn
+        .params
+        .iter()
+        .filter(|p| !axioms::is_receiver_ident(&p.name))
+        .map(|p| {
+            let kind = match p.parsed_type(gf.language) {
+                Some(ty) if ty.is_pointer() => CParamKind::Pointer,
+                Some(ty) if ty.is_signed_int().is_some() => CParamKind::Int,
+                Some(ty) if ty.kind == HirTypeKind::Bool && !ty.is_array() => CParamKind::Bool,
+                Some(ty) if ty.kind == HirTypeKind::Char && !ty.is_array() => CParamKind::Int,
+                _ => CParamKind::Other,
+            };
+            CParam {
+                name: p.name.clone(),
+                kind,
+            }
+        })
+        .collect()
+}
+
+fn build_base_c_inputs(
+    params: &[CParam],
+    hints: &PathHints,
+    default_int: i128,
+    ptr_null: bool,
+    override_all_ints: Option<i128>,
+) -> Vec<(String, ConcreteVal)> {
+    let mut out = Vec::with_capacity(params.len());
+    for p in params {
+        match p.kind {
+            CParamKind::Int => {
+                let v = if let Some(forced) = override_all_ints {
+                    forced
+                } else if let Some(&h) = hints.int_hints.get(&p.name).and_then(|v| v.first()) {
+                    h
+                } else {
+                    default_int
+                };
+                out.push((p.name.clone(), ConcreteVal::Int(v)));
+            }
+            CParamKind::Bool => {
+                let b = hints
+                    .bool_hints
+                    .get(&p.name)
+                    .and_then(|v| v.first())
+                    .copied()
+                    .unwrap_or(true);
+                out.push((p.name.clone(), ConcreteVal::Bool(b)));
+            }
+            CParamKind::Pointer => {
+                if ptr_null || hints.null_params.contains(&p.name) {
+                    out.push((p.name.clone(), ConcreteVal::Null));
+                }
+            }
+            CParamKind::Other => {
+                if let Some(&h) = hints.int_hints.get(&p.name).and_then(|v| v.first()) {
+                    out.push((p.name.clone(), ConcreteVal::Int(h)));
+                } else if let Some(&b) = hints.bool_hints.get(&p.name).and_then(|v| v.first()) {
+                    out.push((p.name.clone(), ConcreteVal::Bool(b)));
+                } else if let Some(s) = hints.str_hints.get(&p.name).and_then(|v| v.first()) {
+                    out.push((p.name.clone(), ConcreteVal::Str(s.clone())));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn push_unique(
+    out: &mut Vec<Vec<(String, ConcreteVal)>>,
+    cand: Vec<(String, ConcreteVal)>,
+    cap: usize,
+) {
+    if out.len() < cap && !out.contains(&cand) {
+        out.push(cand);
+    }
+}
+
+fn replace_binding(
+    base: &[(String, ConcreteVal)],
+    name: &str,
+    val: ConcreteVal,
+) -> Vec<(String, ConcreteVal)> {
+    let mut next = base.to_vec();
+    if let Some((_, slot)) = next.iter_mut().find(|(k, _)| k == name) {
+        *slot = val;
+    } else {
+        next.push((name.to_string(), val));
+    }
+    next
+}
+
+fn push_alt_hint_candidates(
+    out: &mut Vec<Vec<(String, ConcreteVal)>>,
+    params: &[CParam],
+    hints: &PathHints,
+    base: &[(String, ConcreteVal)],
+    cap: usize,
+) {
+    let mut added = 0usize;
+    for p in params {
+        if added >= MAX_ALT_HINTS || out.len() >= cap {
+            break;
+        }
+        if let Some(ints) = hints.int_hints.get(&p.name)
+            && matches!(p.kind, CParamKind::Int | CParamKind::Other)
+        {
+            for &alt in ints.iter().skip(1) {
+                if added >= MAX_ALT_HINTS || out.len() >= cap {
+                    break;
+                }
+                let cand = replace_binding(base, &p.name, ConcreteVal::Int(alt));
+                let before = out.len();
+                push_unique(out, cand, cap);
+                if out.len() > before {
+                    added += 1;
+                }
+            }
+        }
+        if let Some(bools) = hints.bool_hints.get(&p.name)
+            && matches!(p.kind, CParamKind::Bool | CParamKind::Other)
+        {
+            for &alt in bools.iter().skip(1) {
+                if added >= MAX_ALT_HINTS || out.len() >= cap {
+                    break;
+                }
+                let cand = replace_binding(base, &p.name, ConcreteVal::Bool(alt));
+                let before = out.len();
+                push_unique(out, cand, cap);
+                if out.len() > before {
+                    added += 1;
+                }
+            }
         }
     }
 }
@@ -601,41 +645,26 @@ fn propose_c_proofs(
     spec: LangSpec,
     ctx: &mut ProveCtx,
 ) {
-    let mut sites = SiteSummary::default();
-    collect_sites(graph, resolved.file_id, &hir_fn.body, &mut sites, 0, 0);
+    let cfg = ProverCfg::build(graph, resolved.file_id, &hir_fn.body);
+    let c_params = classify_c_params(gf, hir_fn);
+    let has_int_param = c_params.iter().any(|p| p.kind == CParamKind::Int);
+    let has_ptr_param = c_params.iter().any(|p| p.kind == CParamKind::Pointer);
+    let mut hints_cache: HashMap<BlockId, PathHints> = HashMap::new();
 
-    let int_params: Vec<String> = hir_fn
-        .params
-        .iter()
-        .filter(|p| classify_type(gf.language, p.ty.as_deref().unwrap_or("")).is_signed_int32())
-        .map(|p| p.name.clone())
-        .collect();
-    let default_inputs: Vec<(String, ConcreteVal)> = int_params
-        .iter()
-        .map(|p| (p.clone(), ConcreteVal::Int(1)))
-        .collect();
+    let pp_env_for = |line: u32| -> Vec<(u32, u32)> { gf.pp_constraints(line).to_vec() };
 
-    if !sites.free_lines.is_empty() {
-        for &line in dedup_lines(&sites.deref_lines).iter() {
-            ctx.submit(
-                graph,
-                ProofObject {
-                    file_id: resolved.file_id,
-                    entry: resolved.entry.clone(),
-                    fn_name: resolved.fn_name.clone(),
-                    class_name: resolved.class_name.clone(),
-                    local_fn: None,
-                    inputs: default_inputs.clone(),
-                    attack_inputs: None,
-                    fail_alloc_at: None,
-                    pp_env: Vec::new(),
-                    target_line: line,
-                    claimed_violation: ViolationKind::UseAfterFree,
-                },
-            );
-        }
-        if sites.free_lines.len() >= 2 {
-            for &line in dedup_lines(&sites.free_lines).iter() {
+    let free_sites = cfg.reachable_sites(HazardKind::Free);
+    let deref_sites = cfg.reachable_sites(HazardKind::Deref);
+
+    if !free_sites.is_empty() {
+        for site in &deref_sites {
+            let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
+            let mut cands = Vec::with_capacity(4);
+            let base = build_base_c_inputs(&c_params, hints, 1, false, None);
+            push_unique(&mut cands, base.clone(), 4);
+            push_alt_hint_candidates(&mut cands, &c_params, hints, &base, 4);
+            let pp_env = pp_env_for(site.line);
+            for inputs in cands {
                 ctx.submit(
                     graph,
                     ProofObject {
@@ -644,152 +673,25 @@ fn propose_c_proofs(
                         fn_name: resolved.fn_name.clone(),
                         class_name: resolved.class_name.clone(),
                         local_fn: None,
-                        inputs: default_inputs.clone(),
+                        inputs,
                         attack_inputs: None,
                         fail_alloc_at: None,
-                        pp_env: Vec::new(),
-                        target_line: line,
-                        claimed_violation: ViolationKind::DoubleFree,
+                        pp_env: pp_env.clone(),
+                        target_line: site.line,
+                        claimed_violation: ViolationKind::UseAfterFree,
                     },
                 );
             }
         }
-    }
-
-    if sites.alloc_count > 0 && !sites.deref_lines.is_empty() {
-        for alloc_idx in 0..sites.alloc_count.min(4) {
-            for &line in dedup_lines(&sites.deref_lines).iter() {
-                ctx.submit(
-                    graph,
-                    ProofObject {
-                        file_id: resolved.file_id,
-                        entry: resolved.entry.clone(),
-                        fn_name: resolved.fn_name.clone(),
-                        class_name: resolved.class_name.clone(),
-                        local_fn: None,
-                        inputs: default_inputs.clone(),
-                        attack_inputs: None,
-                        fail_alloc_at: Some(alloc_idx),
-                        pp_env: Vec::new(),
-                        target_line: line,
-                        claimed_violation: ViolationKind::NullDeref,
-                    },
-                );
-            }
-        }
-    }
-
-    let idx_write_lines = dedup_lines(&sites.index_write_lines);
-    let idx_read_lines = dedup_lines(&sites.index_read_lines);
-    if !idx_write_lines.is_empty() || !idx_read_lines.is_empty() {
-        for &line in &idx_write_lines {
-            ctx.submit(
-                graph,
-                ProofObject {
-                    file_id: resolved.file_id,
-                    entry: resolved.entry.clone(),
-                    fn_name: resolved.fn_name.clone(),
-                    class_name: resolved.class_name.clone(),
-                    local_fn: None,
-                    inputs: default_inputs.clone(),
-                    attack_inputs: None,
-                    fail_alloc_at: None,
-                    pp_env: Vec::new(),
-                    target_line: line,
-                    claimed_violation: ViolationKind::BufferOverflow,
-                },
-            );
-        }
-        for &line in &idx_read_lines {
-            ctx.submit(
-                graph,
-                ProofObject {
-                    file_id: resolved.file_id,
-                    entry: resolved.entry.clone(),
-                    fn_name: resolved.fn_name.clone(),
-                    class_name: resolved.class_name.clone(),
-                    local_fn: None,
-                    inputs: default_inputs.clone(),
-                    attack_inputs: None,
-                    fail_alloc_at: None,
-                    pp_env: Vec::new(),
-                    target_line: line,
-                    claimed_violation: ViolationKind::OutOfBoundsRead,
-                },
-            );
-        }
-        if !sites.array_caps.is_empty() && !int_params.is_empty() {
-            let max_cap = *sites.array_caps.iter().max().unwrap_or(&16) as i128;
-            let oob_inputs: Vec<(String, ConcreteVal)> = int_params
-                .iter()
-                .map(|p| (p.clone(), ConcreteVal::Int(max_cap)))
-                .collect();
-            for &line in &idx_write_lines {
-                ctx.submit(
-                    graph,
-                    ProofObject {
-                        file_id: resolved.file_id,
-                        entry: resolved.entry.clone(),
-                        fn_name: resolved.fn_name.clone(),
-                        class_name: resolved.class_name.clone(),
-                        local_fn: None,
-                        inputs: oob_inputs.clone(),
-                        attack_inputs: None,
-                        fail_alloc_at: None,
-                        pp_env: Vec::new(),
-                        target_line: line,
-                        claimed_violation: ViolationKind::BufferOverflow,
-                    },
-                );
-            }
-            for &line in &idx_read_lines {
-                ctx.submit(
-                    graph,
-                    ProofObject {
-                        file_id: resolved.file_id,
-                        entry: resolved.entry.clone(),
-                        fn_name: resolved.fn_name.clone(),
-                        class_name: resolved.class_name.clone(),
-                        local_fn: None,
-                        inputs: oob_inputs.clone(),
-                        attack_inputs: None,
-                        fail_alloc_at: None,
-                        pp_env: Vec::new(),
-                        target_line: line,
-                        claimed_violation: ViolationKind::OutOfBoundsRead,
-                    },
-                );
-            }
-        }
-    }
-
-    if spec.has_signed_int_overflow && !sites.arith_lines.is_empty() {
-        let arith_lines = dedup_lines(&sites.arith_lines);
-        for &line in &arith_lines {
-            ctx.submit(
-                graph,
-                ProofObject {
-                    file_id: resolved.file_id,
-                    entry: resolved.entry.clone(),
-                    fn_name: resolved.fn_name.clone(),
-                    class_name: resolved.class_name.clone(),
-                    local_fn: None,
-                    inputs: default_inputs.clone(),
-                    attack_inputs: None,
-                    fail_alloc_at: None,
-                    pp_env: Vec::new(),
-                    target_line: line,
-                    claimed_violation: ViolationKind::SignedIntOverflow,
-                },
-            );
-        }
-        if !int_params.is_empty() {
-            for extreme in [i128::from(i32::MAX), i128::from(i32::MIN)] {
-                let ext_inputs: Vec<(String, ConcreteVal)> = int_params
-                    .iter()
-                    .map(|p| (p.clone(), ConcreteVal::Int(extreme)))
-                    .collect();
-                for &line in &arith_lines {
+        if free_sites.len() >= 2 {
+            for site in &free_sites {
+                let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
+                let mut cands = Vec::with_capacity(4);
+                let base = build_base_c_inputs(&c_params, hints, 1, false, None);
+                push_unique(&mut cands, base.clone(), 4);
+                push_alt_hint_candidates(&mut cands, &c_params, hints, &base, 4);
+                let pp_env = pp_env_for(site.line);
+                for inputs in cands {
                     ctx.submit(
                         graph,
                         ProofObject {
@@ -798,12 +700,12 @@ fn propose_c_proofs(
                             fn_name: resolved.fn_name.clone(),
                             class_name: resolved.class_name.clone(),
                             local_fn: None,
-                            inputs: ext_inputs.clone(),
+                            inputs,
                             attack_inputs: None,
                             fail_alloc_at: None,
-                            pp_env: Vec::new(),
-                            target_line: line,
-                            claimed_violation: ViolationKind::SignedIntOverflow,
+                            pp_env: pp_env.clone(),
+                            target_line: site.line,
+                            claimed_violation: ViolationKind::DoubleFree,
                         },
                     );
                 }
@@ -811,32 +713,30 @@ fn propose_c_proofs(
         }
     }
 
-    if spec.has_div_by_zero_trap && !sites.div_lines.is_empty() {
-        let div_lines = dedup_lines(&sites.div_lines);
-        for &line in &div_lines {
-            ctx.submit(
-                graph,
-                ProofObject {
-                    file_id: resolved.file_id,
-                    entry: resolved.entry.clone(),
-                    fn_name: resolved.fn_name.clone(),
-                    class_name: resolved.class_name.clone(),
-                    local_fn: None,
-                    inputs: default_inputs.clone(),
-                    attack_inputs: None,
-                    fail_alloc_at: None,
-                    pp_env: Vec::new(),
-                    target_line: line,
-                    claimed_violation: ViolationKind::DivisionByZero,
-                },
-            );
-        }
-        if !int_params.is_empty() {
-            let zero_inputs: Vec<(String, ConcreteVal)> = int_params
-                .iter()
-                .map(|p| (p.clone(), ConcreteVal::Int(0)))
-                .collect();
-            for &line in &div_lines {
+    let has_explicit_null_def = cfg.blocks.iter().enumerate().any(|(i, b)| {
+        cfg.is_reachable(BlockId(i)) && b.defs.iter().any(|(_, rhs)| matches!(rhs, DefRhs::LitNull))
+    });
+
+    if !deref_sites.is_empty() && (has_ptr_param || has_explicit_null_def) {
+        for site in &deref_sites {
+            let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
+            // Only inject `NULL` into pointer parameters when the function itself
+            // explicitly tests that parameter against `NULL` along the backward-sliced
+            // path (e.g. `if (p == NULL) { *p = 1; }`). Never fabricate `NULL` for
+            // `main(argc, argv)` or C API pointers whose callers guarantee non-null.
+            let has_sliced_null_ptr = has_ptr_param
+                && c_params
+                    .iter()
+                    .any(|p| p.kind == CParamKind::Pointer && hints.null_params.contains(&p.name));
+            if !has_sliced_null_ptr && !has_explicit_null_def {
+                continue;
+            }
+            let mut cands = Vec::with_capacity(4);
+            let null_base = build_base_c_inputs(&c_params, hints, 1, false, None);
+            push_unique(&mut cands, null_base.clone(), 4);
+            push_alt_hint_candidates(&mut cands, &c_params, hints, &null_base, 4);
+            let pp_env = pp_env_for(site.line);
+            for inputs in cands {
                 ctx.submit(
                     graph,
                     ProofObject {
@@ -845,11 +745,164 @@ fn propose_c_proofs(
                         fn_name: resolved.fn_name.clone(),
                         class_name: resolved.class_name.clone(),
                         local_fn: None,
-                        inputs: zero_inputs.clone(),
+                        inputs,
                         attack_inputs: None,
                         fail_alloc_at: None,
-                        pp_env: Vec::new(),
-                        target_line: line,
+                        pp_env: pp_env.clone(),
+                        target_line: site.line,
+                        claimed_violation: ViolationKind::NullDeref,
+                    },
+                );
+            }
+        }
+    }
+
+    if cfg.alloc_count > 0 && !deref_sites.is_empty() {
+        for alloc_idx in 0..cfg.alloc_count.min(4) {
+            for site in &deref_sites {
+                let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
+                let mut cands = Vec::with_capacity(3);
+                let base = build_base_c_inputs(&c_params, hints, 1, false, None);
+                push_unique(&mut cands, base.clone(), 3);
+                push_alt_hint_candidates(&mut cands, &c_params, hints, &base, 3);
+                let pp_env = pp_env_for(site.line);
+                for inputs in cands {
+                    ctx.submit(
+                        graph,
+                        ProofObject {
+                            file_id: resolved.file_id,
+                            entry: resolved.entry.clone(),
+                            fn_name: resolved.fn_name.clone(),
+                            class_name: resolved.class_name.clone(),
+                            local_fn: None,
+                            inputs,
+                            attack_inputs: None,
+                            fail_alloc_at: Some(alloc_idx),
+                            pp_env: pp_env.clone(),
+                            target_line: site.line,
+                            claimed_violation: ViolationKind::NullDeref,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    let idx_write_sites = cfg.reachable_sites(HazardKind::IndexWrite);
+    let idx_read_sites = cfg.reachable_sites(HazardKind::IndexRead);
+    if !idx_write_sites.is_empty() || !idx_read_sites.is_empty() {
+        let max_cap = cfg.array_caps.iter().copied().max().map(|c| c as i128);
+        for (sites, violation) in [
+            (&idx_write_sites, ViolationKind::BufferOverflow),
+            (&idx_read_sites, ViolationKind::OutOfBoundsRead),
+        ] {
+            for site in sites {
+                let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
+                let mut cands = Vec::with_capacity(MAX_CANDIDATE_INPUTS);
+                let base = build_base_c_inputs(&c_params, hints, 1, false, None);
+                push_unique(&mut cands, base.clone(), MAX_CANDIDATE_INPUTS);
+                push_alt_hint_candidates(&mut cands, &c_params, hints, &base, MAX_CANDIDATE_INPUTS);
+                if has_int_param && let Some(cap) = max_cap {
+                    let oob_guided = build_base_c_inputs(&c_params, hints, cap, false, None);
+                    push_unique(&mut cands, oob_guided, MAX_CANDIDATE_INPUTS);
+                    let oob_all = build_base_c_inputs(&c_params, hints, cap, false, Some(cap));
+                    push_unique(&mut cands, oob_all, MAX_CANDIDATE_INPUTS);
+                }
+                let pp_env = pp_env_for(site.line);
+                for inputs in cands {
+                    ctx.submit(
+                        graph,
+                        ProofObject {
+                            file_id: resolved.file_id,
+                            entry: resolved.entry.clone(),
+                            fn_name: resolved.fn_name.clone(),
+                            class_name: resolved.class_name.clone(),
+                            local_fn: None,
+                            inputs,
+                            attack_inputs: None,
+                            fail_alloc_at: None,
+                            pp_env: pp_env.clone(),
+                            target_line: site.line,
+                            claimed_violation: violation,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    if spec.has_signed_int_overflow {
+        for site in cfg.reachable_sites(HazardKind::Arith) {
+            let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
+            let mut cands = Vec::with_capacity(MAX_CANDIDATE_INPUTS);
+            let base = build_base_c_inputs(&c_params, hints, 1, false, None);
+            push_unique(&mut cands, base.clone(), MAX_CANDIDATE_INPUTS);
+            if has_int_param {
+                for extreme in [i128::from(i32::MAX), i128::from(i32::MIN)] {
+                    let ext_guided = build_base_c_inputs(&c_params, hints, extreme, false, None);
+                    push_unique(&mut cands, ext_guided, MAX_CANDIDATE_INPUTS);
+                    let ext_all =
+                        build_base_c_inputs(&c_params, hints, extreme, false, Some(extreme));
+                    push_unique(&mut cands, ext_all, MAX_CANDIDATE_INPUTS);
+                }
+            }
+            push_alt_hint_candidates(&mut cands, &c_params, hints, &base, MAX_CANDIDATE_INPUTS);
+            let pp_env = pp_env_for(site.line);
+            for inputs in cands {
+                ctx.submit(
+                    graph,
+                    ProofObject {
+                        file_id: resolved.file_id,
+                        entry: resolved.entry.clone(),
+                        fn_name: resolved.fn_name.clone(),
+                        class_name: resolved.class_name.clone(),
+                        local_fn: None,
+                        inputs,
+                        attack_inputs: None,
+                        fail_alloc_at: None,
+                        pp_env: pp_env.clone(),
+                        target_line: site.line,
+                        claimed_violation: ViolationKind::SignedIntOverflow,
+                    },
+                );
+            }
+        }
+    }
+
+    if spec.has_div_by_zero_trap {
+        for site in cfg.reachable_sites(HazardKind::Div) {
+            let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
+            let mut cands = Vec::with_capacity(MAX_CANDIDATE_INPUTS);
+            let zero_base = build_base_c_inputs(&c_params, hints, 0, false, None);
+            push_unique(&mut cands, zero_base.clone(), MAX_CANDIDATE_INPUTS);
+            push_alt_hint_candidates(
+                &mut cands,
+                &c_params,
+                hints,
+                &zero_base,
+                MAX_CANDIDATE_INPUTS,
+            );
+            if has_int_param {
+                let all_zero = build_base_c_inputs(&c_params, hints, 0, false, Some(0));
+                push_unique(&mut cands, all_zero, MAX_CANDIDATE_INPUTS);
+                let one_base = build_base_c_inputs(&c_params, hints, 1, false, None);
+                push_unique(&mut cands, one_base, MAX_CANDIDATE_INPUTS);
+            }
+            let pp_env = pp_env_for(site.line);
+            for inputs in cands {
+                ctx.submit(
+                    graph,
+                    ProofObject {
+                        file_id: resolved.file_id,
+                        entry: resolved.entry.clone(),
+                        fn_name: resolved.fn_name.clone(),
+                        class_name: resolved.class_name.clone(),
+                        local_fn: None,
+                        inputs,
+                        attack_inputs: None,
+                        fail_alloc_at: None,
+                        pp_env: pp_env.clone(),
+                        target_line: site.line,
                         claimed_violation: ViolationKind::DivisionByZero,
                     },
                 );
@@ -857,39 +910,32 @@ fn propose_c_proofs(
         }
     }
 
-    if sites.has_uninit_decl && !sites.read_lines.is_empty() {
-        for &line in dedup_lines(&sites.read_lines).iter() {
-            ctx.submit(
-                graph,
-                ProofObject {
-                    file_id: resolved.file_id,
-                    entry: resolved.entry.clone(),
-                    fn_name: resolved.fn_name.clone(),
-                    class_name: resolved.class_name.clone(),
-                    local_fn: None,
-                    inputs: default_inputs.clone(),
-                    attack_inputs: None,
-                    fail_alloc_at: None,
-                    pp_env: Vec::new(),
-                    target_line: line,
-                    claimed_violation: ViolationKind::UninitRead,
-                },
-            );
+    if cfg.has_uninit_decl {
+        for site in cfg.reachable_sites(HazardKind::UninitRead) {
+            let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
+            let mut cands = Vec::with_capacity(4);
+            let base = build_base_c_inputs(&c_params, hints, 1, false, None);
+            push_unique(&mut cands, base.clone(), 4);
+            push_alt_hint_candidates(&mut cands, &c_params, hints, &base, 4);
+            let pp_env = pp_env_for(site.line);
+            for inputs in cands {
+                ctx.submit(
+                    graph,
+                    ProofObject {
+                        file_id: resolved.file_id,
+                        entry: resolved.entry.clone(),
+                        fn_name: resolved.fn_name.clone(),
+                        class_name: resolved.class_name.clone(),
+                        local_fn: None,
+                        inputs,
+                        attack_inputs: None,
+                        fail_alloc_at: None,
+                        pp_env: pp_env.clone(),
+                        target_line: site.line,
+                        claimed_violation: ViolationKind::UninitRead,
+                    },
+                );
+            }
         }
-    }
-}
-
-fn dedup_lines(lines: &[u32]) -> Vec<u32> {
-    let mut out = lines.to_vec();
-    out.sort_unstable();
-    out.dedup();
-    out
-}
-
-fn callee_leaf(expr: &HirExpr) -> &str {
-    match expr {
-        HirExpr::Ident { name, .. } => name.as_str(),
-        HirExpr::Field { field, .. } => field.as_str(),
-        _ => "",
     }
 }

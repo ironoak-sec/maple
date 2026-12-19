@@ -18,6 +18,7 @@
 
 mod kernel;
 mod p1;
+mod stepper;
 
 use maple_core::CodeGraph;
 use maple_core::{ProofObject, VerifiedWitness};
