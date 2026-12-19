@@ -13,6 +13,14 @@
 #![forbid(unsafe_code)]
 
 pub mod axioms;
+pub mod entries;
+pub mod preproc;
+pub mod workspace;
+
+pub use workspace::{
+    CodeGraph, DEFAULT_SKIP_DIRS, GraphConfig, GraphFile, ResolvedEntry, build_from_memory,
+    build_from_path, entry_kind_enabled,
+};
 
 use std::fmt;
 

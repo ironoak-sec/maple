@@ -1,7 +1,6 @@
 [workspace]
 members = [
     "crates/maple-core",
-    "crates/maple-graph",
     "crates/maple-oracle",
     "crates/maple-prover",
     "crates/maple",
@@ -15,11 +14,10 @@ license = "MIT"
 repository = "https://github.com/ironoak-sec/maple"
 
 [workspace.dependencies]
-ironoak = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "6c8696d06a9fc4c24c49a43d18285a78984f7d5f" }
-ironoak-hir = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "6c8696d06a9fc4c24c49a43d18285a78984f7d5f" }
-ironoak-ir = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "6c8696d06a9fc4c24c49a43d18285a78984f7d5f" }
+ironoak = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "c55f196ec643b6dab0faf462b091430f54ffab4f" }
+ironoak-hir = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "c55f196ec643b6dab0faf462b091430f54ffab4f" }
+ironoak-ir = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "c55f196ec643b6dab0faf462b091430f54ffab4f" }
 maple-core = { version = "0.3.0", path = "crates/maple-core" }
-maple-graph = { version = "0.3.0", path = "crates/maple-graph" }
 maple-oracle = { version = "0.3.0", path = "crates/maple-oracle" }
 maple-prover = { version = "0.3.0", path = "crates/maple-prover" }
 

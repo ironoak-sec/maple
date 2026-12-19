@@ -72,8 +72,8 @@ Both gates are enforced automatically by `cargo test`. **Weakening, bypassing, o
    - `maple-oracle` throws away prover beliefs and independently replays the **real program HIR** on concrete inputs, stepping directly into repo-defined functions and OOP methods and **halting & rejecting immediately on any `Unknown` branch condition or unmodeled call**.
 
 2. **Hard Gate 2 — Zero-Loophole Ironoak AST Self-Audit & Auto-Alpha-Equivalence (`crates/maple/tests/alpha_equivalence_test.rs`):**
-   - **Zero exempted files.** Ironoak's own Rust parser (`Language::rust()` → `ironoak_hir::lower_to_hir`) audits **all four analyzer crates** (`maple-core`, `maple-graph`, `maple-oracle`, `maple-prover`):
-     - **0** ad-hoc identifier string literals allowed in `match` / `matches!` / `==` / `!=` / `contains` / `starts_with` / `ends_with` / `eq_ignore_ascii_case` anywhere in `maple-graph`, `maple-oracle`, or `maple-prover`.
+   - **Zero exempted files.** Ironoak's own Rust parser (`Language::rust()` → `ironoak_hir::lower_to_hir`) audits **all three library crates** (`maple-core`, `maple-oracle`, `maple-prover`):
+     - **0** ad-hoc identifier string literals allowed in `match` / `matches!` / `==` / `!=` / `contains` / `starts_with` / `ends_with` / `eq_ignore_ascii_case` anywhere in `maple-oracle`, `maple-prover`, or any non-`axioms.rs` file in `maple-core`.
      - **Strict hard ceiling of `<= 20` total identifier literals in `crates/maple-core/src/axioms.rs`** (closing the `axioms.rs` loophole permanently).
    - **NEVER** raise `MAX_AXIOM_LITERALS`, **NEVER** add API/stdlib/framework names to `INFRA_STRINGS`, and **NEVER** exempt any file from the audit.
    - **Ironoak CST Auto-Alpha-Equivalence:** Ironoak's real CST parsers automatically scramble every non-core identifier in multi-file Python & C tests to `sym_0, sym_1, ...` and assert 100% identical findings.
@@ -84,8 +84,7 @@ Both gates are enforced automatically by `cargo test`. **Weakening, bypassing, o
 
 | Path | Role |
 | :--- | :--- |
-| `crates/maple-core/` | Core types (`ConcreteVal`, `ProofObject`, sealed `OracleMint` → `VerifiedWitness`, `Finding`, `ScanReport`), formatters, and tiny irreducible `axioms.rs` (`<= 20` literals) |
-| `crates/maple-graph/` | Ironoak CST + `ironoak-hir` + `ironoak-ir::WorkspaceIr` whole-repo graph, cross-file fn/class/method resolution, C `#ifdef/#else` branch model, purely structural entry discovery |
+| `crates/maple-core/` | Core types (`ConcreteVal`, `ProofObject`, sealed `OracleMint` → `VerifiedWitness`, `Finding`, `ScanReport`), tiny irreducible `axioms.rs` (`<= 20` literals), and thin Ironoak workspace loader (`ironoak-hir` + `ironoak-ir::WorkspaceIr` + structural entry discovery via `HirVisibility` & `CallTarget`) |
 | `crates/maple-oracle/` | **Hard Gate 1:** Concrete cell-store HIR Proof Kernel (`kernel.rs`) and Ironoak assembly sub-language / boundary oracles (`p1.rs`) |
 | `crates/maple-prover/` | Untrusted `ProofObject` candidate generator (no `OracleMint`) |
 | `crates/maple/` | Top-level library facade, CLI (`maple scan`), and **Hard Gate 2** test suite (`tests/alpha_equivalence_test.rs`, `tests/django_witness_test.rs`) |
@@ -95,7 +94,7 @@ Both gates are enforced automatically by `cargo test`. **Weakening, bypassing, o
 ### Hard Workspace Invariants
 - **Zero third-party Cargo dependencies:** Depend only on Rust `std` and pinned `ironoak` / `ironoak-hir` / `ironoak-ir` commits.
 - **Upstream compiler/parser fixes belong in Ironoak:** Never duplicate grammar parsing, type classification (`ironoak_hir::classify_type`), or parallel runtime workarounds inside Maple — fix them upstream in `ironoak-sec/ironoak` and pin the commit.
-- **`#![forbid(unsafe_code)]`** across every crate in the workspace (`maple-core`, `maple-graph`, `maple-oracle`, `maple-prover`, `maple`).
+- **`#![forbid(unsafe_code)]`** across every crate in the workspace (`maple-core`, `maple-oracle`, `maple-prover`, `maple`).
 - **Zero `#[allow(...)]`** suppressions anywhere in `crates/`.
 - **Zero hardcoded `/Users/` paths** anywhere in the repository.
 - **Never modify benchmark repositories** (e.g. `ironoak-sast-bench`) or Ironoak's frozen `dataset/` baselines.

@@ -13,11 +13,11 @@ use ironoak_hir::{
     UnaryOp, classify_type, parse_c_fixed_array_len,
 };
 use maple_core::axioms::{self, LangLitToken};
+use maple_core::{CodeGraph, GraphFile, preproc};
 use maple_core::{
     ConcreteVal, LangSpec, OracleMint, OracleProof, PathStep, Primitive, ProofObject,
     VerifiedWitness, ViolationKind, WitnessInput,
 };
-use maple_graph::{CodeGraph, GraphFile, preproc};
 
 use crate::p1::{contains_concrete_html_markup, is_concrete_sql_statement, verify_p1_strings};
 

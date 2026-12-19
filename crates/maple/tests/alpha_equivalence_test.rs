@@ -3,12 +3,12 @@
 //! ZERO denylists, ZERO exempted files! Uses **Ironoak itself** to mechanically
 //! enforce that Maple CANNOT cheat via framework OR stdlib whack-a-mole:
 //!
-//! 1. `ironoak_self_audit_enforces_zero_whack_a_mole`: Parses **ALL FOUR**
-//!    analyzer crates (`maple-core`, `maple-graph`, `maple-oracle`, `maple-prover`)
+//! 1. `ironoak_self_audit_enforces_zero_whack_a_mole`: Parses **ALL THREE**
+//!    library crates (`maple-core`, `maple-oracle`, `maple-prover`)
 //!    with Ironoak (`Language::rust()` -> `ironoak_hir::lower_to_hir`) and FAILS if:
 //!    - ANY ad-hoc identifier string literal appears in `match`/`matches!`/
-//!      `==`/`!=`/`contains`/`starts_with`/`ends_with` in `maple-graph`,
-//!      `maple-oracle`, or `maple-prover`, OR
+//!      `==`/`!=`/`contains`/`starts_with`/`ends_with` in `maple-oracle`,
+//!      `maple-prover`, or any non-`axioms.rs` file in `maple-core`, OR
 //!    - `maple-core/src/axioms.rs` exceeds the strict **<= 20 literal ceiling**
 //!      (closing the `axioms.rs` loophole permanently!).
 //! 2. `ironoak_auto_alpha_equivalence_p1_p2_p3`: Uses Ironoak's real CST parsers
@@ -50,10 +50,6 @@ const INFRA_STRINGS: &[&str] = &[
     "cpp",
     ".html.in",
     ".htm.in",
-    "static ",
-    " static ",
-    "private ",
-    " private ",
     "ifdef",
     "ifndef",
     "elif",
@@ -80,13 +76,18 @@ fn ironoak_self_audit_enforces_zero_whack_a_mole() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let crates_dir = manifest_dir.parent().expect("crates dir");
 
-    // 1. ZERO ad-hoc identifier string matching in graph, oracle, prover!
+    // 1. ZERO ad-hoc identifier string matching in maple-core (except axioms.rs), oracle, prover!
     let mut violations = Vec::new();
-    for crate_name in ["maple-graph", "maple-oracle", "maple-prover"] {
+    for crate_name in ["maple-core", "maple-oracle", "maple-prover"] {
         let src_dir = crates_dir.join(crate_name).join("src");
         for entry in fs::read_dir(&src_dir).expect("read src dir") {
             let path = entry.expect("dir entry").path();
             if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            if crate_name == "maple-core"
+                && path.file_name().and_then(|n| n.to_str()) == Some("axioms.rs")
+            {
                 continue;
             }
             let found = extract_matched_literals(&path, &allowed);

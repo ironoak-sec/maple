@@ -38,23 +38,20 @@ flowchart TB
 
 ```mermaid
 graph TD
-    Core["maple-core\n(#![forbid(unsafe_code)])\nPrimitive, LangSpec, EntryPoint,\nOracleMint -> VerifiedWitness, Finding"]
-    Ironoak["ironoak + ironoak-hir\n(Assembly CSTs + Pure-Syntax HIR)"]
-    Graph["maple-graph\n(#![forbid(unsafe_code)])\nParallel Parse + Strict Entry Discovery E"]
-    Oracle["maple-oracle\n(#![forbid(unsafe_code)])\nP1 AST/Path/Origin + P2 Typestate + P3 Arith"]
-    Prover["maple-prover\n(#![forbid(unsafe_code)])\nP1/P2/P3 Candidate Synthesizers + Guard Joins"]
+    Ironoak["ironoak + ironoak-hir + ironoak-ir\n(Assembly CSTs + Pure-Syntax HIR + WorkspaceIr)"]
+    Core["maple-core\n(#![forbid(unsafe_code)])\nCore Types, Axioms (<=20), Ironoak Loader & Structural Entry E"]
+    Oracle["maple-oracle\n(#![forbid(unsafe_code)])\nHard Gate 1: Concrete HIR Proof Kernel + P1/P2/P3 Oracles"]
+    Prover["maple-prover\n(#![forbid(unsafe_code)])\nUntrusted ProofObject Search"]
     CLI["maple\n(#![forbid(unsafe_code)])\nFacade + CLI + Hard Gate 2 Suite"]
 
-    Graph --> Core
-    Graph --> Ironoak
+    Core --> Ironoak
     Oracle --> Core
     Oracle --> Ironoak
     Prover --> Core
-    Prover --> Graph
     Prover --> Oracle
     Prover --> Ironoak
     CLI --> Core
-    CLI --> Graph
+    CLI --> Oracle
     CLI --> Prover
 ```
 

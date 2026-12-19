@@ -19,8 +19,8 @@
 mod kernel;
 mod p1;
 
+use maple_core::CodeGraph;
 use maple_core::{ProofObject, VerifiedWitness};
-use maple_graph::CodeGraph;
 
 /// Independently verifies a [`ProofObject`] by concretely executing the real
 /// program HIR in [`CodeGraph`].

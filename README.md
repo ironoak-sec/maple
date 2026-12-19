@@ -80,12 +80,11 @@ flowchart TB
 
 ---
 
-## Workspace Layout (5 Crates, Zero Third-Party Dependencies, 100% Safe Rust)
+## Workspace Layout (4 Crates, Zero Third-Party Dependencies, 100% Safe Rust)
 
 | Crate | Purpose | Safety |
 | :--- | :--- | :--- |
-| `crates/maple-core` | `Primitive`, `ConcreteVal`, `ProofObject`, sealed `OracleMint` → `VerifiedWitness`, `Finding`, `ScanReport`, and minimal `axioms.rs` (`<= 20` literals) | `#![forbid(unsafe_code)]` |
-| `crates/maple-graph` | Thin Ironoak loader (`ironoak-hir` + `ironoak-ir::WorkspaceIr` adapter), structural entry discovery, C `#ifdef` partitioning *(being consolidated onto Ironoak's native `WorkspaceIr` + Normalized Post-HIR CFG)* | `#![forbid(unsafe_code)]` |
+| `crates/maple-core` | `Primitive`, `ConcreteVal`, `ProofObject`, sealed `OracleMint` → `VerifiedWitness`, `Finding`, `ScanReport`, minimal `axioms.rs` (`<= 20` literals), and thin Ironoak workspace loader (`ironoak-hir` + `ironoak-ir::WorkspaceIr` + structural entry discovery via `HirVisibility` & `CallTarget`) | `#![forbid(unsafe_code)]` |
 | `crates/maple-oracle` | **Hard Gate 1:** Lean-style Concrete cell-store HIR Proof Kernel (`verify_proof`) + Ironoak Differential AST / Path / RFC 3986 oracles | `#![forbid(unsafe_code)]` |
 | `crates/maple-prover` | Untrusted `ProofObject` candidate generator (cannot mint findings) | `#![forbid(unsafe_code)]` |
 | `crates/maple` | Public facade, `maple` CLI, Django/C witness tests, and **Hard Gate 2** (`alpha_equivalence_test.rs`) | `#![forbid(unsafe_code)]` |

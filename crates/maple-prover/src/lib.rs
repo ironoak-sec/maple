@@ -16,10 +16,10 @@ use ironoak_hir::{
     BinOp, HirExpr, HirFn, HirStmt, HirTarget, classify_type, parse_c_fixed_array_len,
 };
 use maple_core::axioms;
+use maple_core::{CodeGraph, GraphFile, ResolvedEntry};
 use maple_core::{
     ConcreteVal, EntryKind, Finding, LangSpec, ProofObject, ScanReport, ViolationKind,
 };
-use maple_graph::{CodeGraph, GraphFile, ResolvedEntry};
 
 const MAX_AST_WALK_DEPTH: usize = 64;
 

@@ -4,11 +4,6 @@
 //! tree), and `ironoak-ir` (`WorkspaceIr` symbol/import/call graph) to build a
 //! uniform, framework-agnostic code graph with ZERO framework name lists.
 
-#![forbid(unsafe_code)]
-
-pub mod entries;
-pub mod preproc;
-
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,7 +11,8 @@ use std::path::{Path, PathBuf};
 use ironoak::{Language, Limits, ParallelConfig, parse_polyglot_map};
 use ironoak_hir::{HirClass, HirFile, HirFn, HirStmt, lower_to_hir};
 use ironoak_ir::{FileId, FileIr, WorkspaceIr, lower_tree};
-use maple_core::{EntryKind, EntryPoint};
+
+use crate::{EntryKind, EntryPoint, entries, preproc};
 
 /// Default directory basenames skipped during recursive repository walks.
 pub const DEFAULT_SKIP_DIRS: &[&str] = &[

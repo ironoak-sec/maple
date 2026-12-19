@@ -53,15 +53,6 @@ pub fn is_rfc9110_location_header(key: &str) -> bool {
     key.eq_ignore_ascii_case("location")
 }
 
-/// Standard visibility qualifiers in C/OOP declaration headers.
-pub fn is_c_static_header(header_line: &str) -> bool {
-    header_line.starts_with("static ") || header_line.contains(" static ")
-}
-
-pub fn is_oop_private_header(header_line: &str) -> bool {
-    header_line.starts_with("private ") || header_line.contains(" private ")
-}
-
 /// Languages where executable entries must live inside classes rather than top-level functions.
 pub fn is_class_only_entry_lang(lang: &str) -> bool {
     matches!(lang, "java" | "csharp" | "kotlin" | "swift")

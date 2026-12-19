@@ -8,5 +8,4 @@ publish = false
 [dependencies]
 ironoak-hir = { workspace = true }
 maple-core = { path = "../maple-core" }
-maple-graph = { path = "../maple-graph" }
 maple-oracle = { path = "../maple-oracle" }

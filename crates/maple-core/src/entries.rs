@@ -15,12 +15,12 @@
 
 use std::collections::HashSet;
 
-use ironoak_hir::{HirExpr, HirFn, HirStmt};
-use ironoak_ir::WorkspaceIr;
-use maple_core::axioms;
-use maple_core::{EntryKind, EntryPoint};
+use ironoak_hir::{HirExpr, HirFn, HirStmt, HirVisibility};
+use ironoak_ir::{CallTarget, WorkspaceIr};
 
-use crate::{GraphConfig, GraphFile, ResolvedEntry, entry_kind_enabled};
+use crate::{
+    EntryKind, EntryPoint, GraphConfig, GraphFile, ResolvedEntry, axioms, entry_kind_enabled,
+};
 
 /// Discovers structural external entry points `E` using `WorkspaceIr` + `GraphFile`s.
 pub fn discover_entries(
@@ -68,8 +68,7 @@ pub fn discover_entries(
                         continue;
                     }
                     let is_std_entry = axioms::is_std_program_entry(&f.name);
-                    let header_line = gf.line_text(gf.line_of(f.span.start)).trim_start();
-                    let is_static = axioms::is_c_static_header(header_line);
+                    let is_static = f.is_static;
                     let vtable_exported = is_static && file_scope_idents.contains(&f.name);
                     let cb_registered = registered_callbacks.contains(&f.name);
                     if is_std_entry || !is_static || vtable_exported || cb_registered {
@@ -110,8 +109,7 @@ pub fn discover_entries(
                 if m.name.is_empty() || m.name.starts_with('_') {
                     continue;
                 }
-                let header_line = gf.line_text(gf.line_of(m.span.start)).trim_start();
-                let is_private = axioms::is_oop_private_header(header_line);
+                let is_private = m.visibility == HirVisibility::Private;
                 let has_non_self_param =
                     m.params.iter().any(|p| !axioms::is_receiver_ident(&p.name));
                 if !has_non_self_param {
@@ -141,12 +139,15 @@ pub fn discover_entries(
 }
 
 /// Pure graph query over `WorkspaceIr`: collects every symbol name passed as an
-/// argument into ANY external/imported call (`ws.definitions(callee).is_empty()`).
+/// argument into ANY external/imported call (`CallTarget::External`).
 fn collect_external_callbacks(ws: &WorkspaceIr) -> HashSet<String> {
     let mut out = HashSet::new();
     for file in &ws.files {
         for call in &file.calls {
-            if !ws.definitions(&call.callee_name).is_empty() {
+            if !matches!(
+                ws.call_target(file.file, call.id),
+                CallTarget::External { .. }
+            ) {
                 continue;
             }
             for arg in &call.args {

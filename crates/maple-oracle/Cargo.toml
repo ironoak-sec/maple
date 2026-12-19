@@ -9,4 +9,3 @@ publish = false
 ironoak = { workspace = true }
 ironoak-hir = { workspace = true }
 maple-core = { path = "../maple-core" }
-maple-graph = { path = "../maple-graph" }

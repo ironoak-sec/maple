@@ -7,3 +7,6 @@ repository.workspace = true
 description = "Core types, per-language runtime physics, and type-enforced Constructive Witness (E, pi, x) tokens for Maple v3"
 
 [dependencies]
+ironoak = { workspace = true }
+ironoak-hir = { workspace = true }
+ironoak-ir = { workspace = true }
