@@ -42,6 +42,7 @@ const INFRA_STRINGS: &[&str] = &[
     "rust",
     "ruby",
     "php",
+    "php_only",
     "csharp",
     "kotlin",
     "swift",
@@ -562,8 +563,11 @@ void safe_bounds(int idx) {
         },
         fn_name: "safe_ifdef_free".to_string(),
         class_name: None,
+        local_fn: None,
         inputs: vec![],
         attack_inputs: None,
+        boundary_val: None,
+        attack_boundary_val: None,
         fail_alloc_at: None,
         pp_env: vec![],
         target_line: 10,
@@ -582,8 +586,11 @@ void safe_bounds(int idx) {
         },
         fn_name: "safe_loop_init".to_string(),
         class_name: None,
+        local_fn: None,
         inputs: vec![],
         attack_inputs: None,
+        boundary_val: None,
+        attack_boundary_val: None,
         fail_alloc_at: None,
         pp_env: vec![],
         target_line: 18,
@@ -602,12 +609,180 @@ void safe_bounds(int idx) {
         },
         fn_name: "safe_bounds".to_string(),
         class_name: None,
+        local_fn: None,
         inputs: vec![("idx".to_string(), ConcreteVal::Int(16))],
         attack_inputs: None,
+        boundary_val: None,
+        attack_boundary_val: None,
         fail_alloc_at: None,
         pp_env: vec![],
         target_line: 26,
         claimed_violation: ViolationKind::BufferOverflow,
     };
     assert!(maple::verify_proof(&graph, &forged_bof).is_none());
+}
+
+#[test]
+fn kernel_handles_c_addr_of_swap_noreturn_and_local_fn_ptr_precisely() {
+    let safe_c = r#"
+#include <stdlib.h>
+
+static void swap_ptrs(int **a, int **b) {
+    int *tmp = *a;
+    *a = *b;
+    *b = tmp;
+}
+
+static int *alloc_or_exit(void) {
+    int *p = (int *)malloc(sizeof(int));
+    if (p == NULL) {
+        exit(1);
+    }
+    return p;
+}
+
+static void internal_sink(int idx) {
+    int buf[10];
+    if (idx >= 0) {
+        buf[idx] = 1;
+    }
+}
+
+int main(void) {
+    int *a = alloc_or_exit();
+    int *b = alloc_or_exit();
+    *a = 5;
+    free(a);
+    swap_ptrs(&a, &b);
+    *a = 3;
+    free(a);
+
+    void (*fp)(int) = internal_sink;
+    fp(7);
+    return 0;
+}
+"#;
+    let rep = scan_memory(
+        vec![("safe_castle.c".to_string(), "c", safe_c.to_string())],
+        &GraphConfig::default(),
+    );
+    assert!(
+        rep.findings.is_empty(),
+        "Expected 0 FPs on safe swap(&a,&b) / exit(1) / local fn-ptr, got: {:?}",
+        rep.findings
+            .iter()
+            .map(|f| (f.line, f.rule_id(), f.witness.proof().summary.as_str()))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn proves_nested_zero_param_python_php_script_and_cross_file_java_oop() {
+    // 1. Nested externally decorated zero-param Python handler reading imported external object
+    let py_src = r#"
+from ext_web import req_obj
+
+def register(router):
+    @router.bind("/item")
+    def vuln_handler():
+        p = req_obj.cookies.get("k")
+        with open("/var/data/" + p) as fh:
+            return fh.read()
+
+    @router.bind("/safe")
+    def safe_handler():
+        import os
+        p = os.path.basename(req_obj.cookies.get("k"))
+        with open("/var/data/" + p) as fh:
+            return fh.read()
+"#;
+    let py_rep = scan_memory(
+        vec![("app.py".to_string(), "python", py_src.to_string())],
+        &GraphConfig::default(),
+    );
+    assert_eq!(
+        py_rep.findings.len(),
+        1,
+        "Expected exactly 1 PathTraversal on nested vuln_handler (0 on safe_handler), got: {:?}",
+        py_rep
+            .findings
+            .iter()
+            .map(|f| (f.line, f.rule_id()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(py_rep.findings[0].violation(), ViolationKind::PathTraversal);
+
+    // 2. Top-level PHP script reading $_GET superglobal (vuln echo vs safe htmlspecialchars)
+    let php_vuln = r#"<?php
+$u = $_GET["name"];
+echo "<div>" . $u . "</div>";
+"#;
+    let php_safe = r#"<?php
+$u = htmlspecialchars($_GET["name"]);
+echo "<div>" . $u . "</div>";
+"#;
+    let pv = scan_memory(
+        vec![("vuln.php".to_string(), "php", php_vuln.to_string())],
+        &GraphConfig::default(),
+    );
+    let ps = scan_memory(
+        vec![("safe.php".to_string(), "php", php_safe.to_string())],
+        &GraphConfig::default(),
+    );
+    assert_eq!(
+        pv.findings.len(),
+        1,
+        "Expected 1 PHP XSS, got {:?}",
+        pv.findings.len()
+    );
+    assert_eq!(
+        pv.findings[0].violation(),
+        ViolationKind::CrossSiteScripting
+    );
+    assert!(
+        ps.findings.is_empty(),
+        "Expected 0 FPs on htmlspecialchars PHP"
+    );
+
+    // 3. Cross-file Java OOP class inheriting external base + HashMap concrete dispatch
+    let java_entry = r#"
+public class Endpoint extends ExternalBase {
+    public void handle(ExternalReq req, ExternalResp resp) {
+        String raw = req.getParam("id");
+        HashMap<String, String> map = new HashMap<>();
+        map.put("safe", "const_val");
+        map.put("tainted", raw);
+        String v = map.get("tainted");
+        String s = map.get("safe");
+        DbHelper helper = new DbHelper();
+        helper.runQuery(v);
+        helper.runQuery(s);
+    }
+}
+"#;
+    let java_helper = r#"
+public class DbHelper {
+    public void runQuery(String val) {
+        String sql = "SELECT * FROM users WHERE name = '" + val + "'";
+        extDb.execute(sql);
+    }
+}
+"#;
+    let jrep = scan_memory(
+        vec![
+            ("Endpoint.java".to_string(), "java", java_entry.to_string()),
+            ("DbHelper.java".to_string(), "java", java_helper.to_string()),
+        ],
+        &GraphConfig::default(),
+    );
+    assert!(
+        jrep.findings
+            .iter()
+            .any(|f| f.violation() == ViolationKind::SqlInjection),
+        "Expected cross-file Java HashMap + DbHelper.runQuery SQLi, got {:?}",
+        jrep.findings
+            .iter()
+            .map(|f| (f.file.as_str(), f.line, f.rule_id()))
+            .collect::<Vec<_>>()
+    );
 }

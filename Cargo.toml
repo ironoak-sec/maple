@@ -16,9 +16,9 @@ license = "MIT"
 repository = "https://github.com/ironoak-sec/maple"
 
 [workspace.dependencies]
-ironoak = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "cbfb6a3a73fc546cdfb173e186557db686ab3428" }
-ironoak-hir = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "cbfb6a3a73fc546cdfb173e186557db686ab3428" }
-ironoak-ir = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "cbfb6a3a73fc546cdfb173e186557db686ab3428" }
+ironoak = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "6c8696d06a9fc4c24c49a43d18285a78984f7d5f" }
+ironoak-hir = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "6c8696d06a9fc4c24c49a43d18285a78984f7d5f" }
+ironoak-ir = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "6c8696d06a9fc4c24c49a43d18285a78984f7d5f" }
 maple-core = { version = "0.3.0", path = "crates/maple-core" }
 maple-graph = { version = "0.3.0", path = "crates/maple-graph" }
 maple-oracle = { version = "0.3.0", path = "crates/maple-oracle" }

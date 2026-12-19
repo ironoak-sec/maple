@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ironoak::{Language, Limits, ParallelConfig, parse_polyglot_map};
-use ironoak_hir::{HirFile, HirFn, lower_to_hir};
+use ironoak_hir::{HirClass, HirFile, HirFn, HirStmt, lower_to_hir};
 use ironoak_ir::{FileId, FileIr, WorkspaceIr, lower_tree};
 use maple_core::{EntryKind, EntryPoint};
 
@@ -87,8 +87,11 @@ impl GraphFile {
 pub struct ResolvedEntry {
     pub file_id: usize,
     pub entry: EntryPoint,
+    /// Enclosing function/method name (empty for top-level script `top_stmts`).
     pub fn_name: String,
     pub class_name: Option<String>,
+    /// Optional nested `HirStmt::LocalFn` inside `fn_name`.
+    pub local_fn: Option<String>,
 }
 
 /// Whole-repository code graph combining `ironoak-hir` and `ironoak-ir::WorkspaceIr`.
@@ -99,6 +102,10 @@ pub struct CodeGraph {
     pub entries: Vec<ResolvedEntry>,
     /// Fast lookup from top-level function name -> `(file_id, fn_index)` for cross-file Kernel replay.
     fn_index: HashMap<String, Vec<(usize, usize)>>,
+    /// Fast lookup from class name -> `(file_id, class_index)` for cross-file OOP dispatch.
+    class_index: HashMap<String, Vec<(usize, usize)>>,
+    /// Fast lookup from method name -> `(file_id, class_index, method_index)` for cross-file OOP dispatch.
+    method_index: HashMap<String, Vec<(usize, usize, usize)>>,
 }
 
 impl CodeGraph {
@@ -122,15 +129,73 @@ impl CodeGraph {
         None
     }
 
-    /// Looks up an exact `(file_id, class_name, fn_name)` function handle.
+    /// Looks up a class by name in `prefer_file` first, then unambiguously across the workspace.
+    pub fn resolve_class(&self, prefer_file: usize, name: &str) -> Option<(usize, &HirClass)> {
+        if let Some(gf) = self.files.get(prefer_file)
+            && let Some(c) = gf.hir.classes.iter().find(|c| c.name == name)
+        {
+            return Some((prefer_file, c));
+        }
+        let locs = self.class_index.get(name)?;
+        if locs.len() == 1 {
+            let (fid, cidx) = locs[0];
+            return self
+                .files
+                .get(fid)
+                .and_then(|gf| gf.hir.classes.get(cidx))
+                .map(|c| (fid, c));
+        }
+        None
+    }
+
+    /// Looks up a method by `(class_hint, method_name)` in `prefer_file` first, then unambiguously across the workspace.
+    pub fn resolve_method(
+        &self,
+        prefer_file: usize,
+        class_hint: Option<&str>,
+        method_name: &str,
+    ) -> Option<(usize, String, &HirFn)> {
+        if let Some(cls_name) = class_hint
+            && let Some((fid, cls)) = self.resolve_class(prefer_file, cls_name)
+            && let Some(m) = cls.methods.iter().find(|m| m.name == method_name)
+        {
+            return Some((fid, cls.name.clone(), m));
+        }
+        if let Some(gf) = self.files.get(prefer_file) {
+            let mut found: Option<(usize, String, &HirFn)> = None;
+            for cls in &gf.hir.classes {
+                if let Some(m) = cls.methods.iter().find(|m| m.name == method_name) {
+                    if found.is_some() {
+                        found = None;
+                        break;
+                    }
+                    found = Some((prefer_file, cls.name.clone(), m));
+                }
+            }
+            if found.is_some() {
+                return found;
+            }
+        }
+        let locs = self.method_index.get(method_name)?;
+        if locs.len() == 1 {
+            let (fid, cidx, midx) = locs[0];
+            let cls = self.files.get(fid)?.hir.classes.get(cidx)?;
+            let m = cls.methods.get(midx)?;
+            return Some((fid, cls.name.clone(), m));
+        }
+        None
+    }
+
+    /// Looks up an exact `(file_id, class_name, fn_name, local_fn)` function handle.
     pub fn get_fn(
         &self,
         file_id: usize,
         class_name: Option<&str>,
         fn_name: &str,
+        local_fn: Option<&str>,
     ) -> Option<&HirFn> {
         let gf = self.files.get(file_id)?;
-        match class_name {
+        let outer = match class_name {
             Some(cls) => gf
                 .hir
                 .classes
@@ -138,8 +203,61 @@ impl CodeGraph {
                 .find(|c| c.name == cls)
                 .and_then(|c| c.methods.iter().find(|m| m.name == fn_name)),
             None => gf.hir.functions.iter().find(|f| f.name == fn_name),
+        }?;
+        match local_fn {
+            None => Some(outer),
+            Some(lfn) => find_local_fn(&outer.body, lfn),
         }
     }
+
+    /// Resolves the executable statement body for either a function/method/nested-fn or a top-level script.
+    pub fn get_entry_body(
+        &self,
+        file_id: usize,
+        class_name: Option<&str>,
+        fn_name: &str,
+        local_fn: Option<&str>,
+    ) -> Option<(Option<&HirFn>, &[HirStmt])> {
+        let gf = self.files.get(file_id)?;
+        if fn_name.is_empty() && class_name.is_none() && local_fn.is_none() {
+            return Some((None, gf.hir.top_stmts.as_slice()));
+        }
+        let f = self.get_fn(file_id, class_name, fn_name, local_fn)?;
+        Some((Some(f), f.body.as_slice()))
+    }
+}
+
+fn find_local_fn<'a>(stmts: &'a [HirStmt], name: &str) -> Option<&'a HirFn> {
+    for s in stmts {
+        match s {
+            HirStmt::LocalFn(f) => {
+                if f.name == name {
+                    return Some(f);
+                }
+                if let Some(inner) = find_local_fn(&f.body, name) {
+                    return Some(inner);
+                }
+            }
+            HirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if let Some(f) =
+                    find_local_fn(then_body, name).or_else(|| find_local_fn(else_body, name))
+                {
+                    return Some(f);
+                }
+            }
+            HirStmt::Block { stmts: inner, .. } | HirStmt::Loop { body: inner, .. } => {
+                if let Some(f) = find_local_fn(inner, name) {
+                    return Some(f);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Configuration for building a [`CodeGraph`].
@@ -189,6 +307,8 @@ pub fn build_from_memory(
             workspace: WorkspaceIr::default(),
             entries: Vec::new(),
             fn_index: HashMap::new(),
+            class_index: HashMap::new(),
+            method_index: HashMap::new(),
         };
     }
 
@@ -217,6 +337,7 @@ pub fn build_from_memory(
                 | "rust"
                 | "ruby"
                 | "php"
+                | "php_only"
                 | "csharp"
                 | "kotlin"
                 | "swift"
@@ -235,6 +356,8 @@ pub fn build_from_memory(
             workspace: WorkspaceIr::default(),
             entries: Vec::new(),
             fn_index: HashMap::new(),
+            class_index: HashMap::new(),
+            method_index: HashMap::new(),
         };
     }
 
@@ -281,6 +404,8 @@ pub fn build_from_memory(
     let mut files = Vec::with_capacity(prepared.len());
     let mut ir_files = Vec::with_capacity(prepared.len());
     let mut fn_index: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    let mut class_index: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    let mut method_index: HashMap<String, Vec<(usize, usize, usize)>> = HashMap::new();
 
     for (file_id, ((path, language, source, line_base, _), (hir, ir))) in
         prepared.into_iter().zip(lowered).enumerate()
@@ -291,6 +416,22 @@ pub fn build_from_memory(
                     .entry(f.name.clone())
                     .or_default()
                     .push((file_id, fidx));
+            }
+        }
+        for (cidx, c) in hir.classes.iter().enumerate() {
+            if !c.name.is_empty() {
+                class_index
+                    .entry(c.name.clone())
+                    .or_default()
+                    .push((file_id, cidx));
+            }
+            for (midx, m) in c.methods.iter().enumerate() {
+                if !m.name.is_empty() {
+                    method_index
+                        .entry(m.name.clone())
+                        .or_default()
+                        .push((file_id, cidx, midx));
+                }
             }
         }
         let line_offsets = compute_line_offsets(&source);
@@ -316,6 +457,8 @@ pub fn build_from_memory(
         workspace,
         entries: resolved,
         fn_index,
+        class_index,
+        method_index,
     }
 }
 
