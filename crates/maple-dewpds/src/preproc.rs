@@ -19,6 +19,7 @@ pub enum MacroVal {
     },
     Ident(String),
     Str(String),
+    WideStr(String),
 }
 
 /// File-local `#define` symbol table merged with ISO C limits and in-repo `HeaderTable`.
@@ -132,6 +133,7 @@ impl MacroTable {
                     continue;
                 }
                 let rhs_clean = trim_outer_parens(rhs);
+                let is_wide = rhs_clean.starts_with("L\"");
                 let str_rhs = rhs_clean.strip_prefix('L').unwrap_or(rhs_clean);
                 if let Some((n, is_u, is_64)) = parse_c_int_expr(rhs_clean, &table.defines) {
                     table.defines.insert(
@@ -143,9 +145,14 @@ impl MacroTable {
                         },
                     );
                 } else if str_rhs.starts_with('"') && str_rhs.ends_with('"') && str_rhs.len() >= 2 {
+                    let s = unescape_c_macro_str(&str_rhs[1..str_rhs.len() - 1]);
                     table.defines.insert(
                         name.clone(),
-                        MacroVal::Str(unescape_c_macro_str(&str_rhs[1..str_rhs.len() - 1])),
+                        if is_wide {
+                            MacroVal::WideStr(s)
+                        } else {
+                            MacroVal::Str(s)
+                        },
                     );
                 } else if is_c_ident(rhs_clean) {
                     if let Some(resolved) = table.defines.get(rhs_clean).cloned() {

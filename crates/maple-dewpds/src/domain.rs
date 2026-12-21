@@ -1547,6 +1547,12 @@ pub struct AbstractVal {
     /// Pure copy-alias provenance (`const char *arg = data;`) so dominating regex/allowlist
     /// guards on `data` refine unchanged copies `arg` as well.
     pub str_source_var: Option<String>,
+    /// ISO C11 §6.4.5 wide (`Some(true)`, `L"..."` / `wchar_t*`) vs narrow (`Some(false)`, `"..."` / `char*`) string origin (`CWE-135`).
+    pub is_wide_str: Option<bool>,
+    /// True when a wide/narrow string was cast to the mismatched `char*`/`wchar_t*` type (`CWE-135`).
+    pub wide_narrow_mismatch: bool,
+    /// ISO C11 §6.3.2.1p2: true when a local C/C++ stack array or `malloc`/`alloca` buffer has uninitialized elements (`CWE-457`).
+    pub elements_uninit: bool,
 }
 
 impl Default for AbstractVal {
@@ -1605,6 +1611,9 @@ impl AbstractVal {
             may_be_uninit: false,
             missing_nul_term: false,
             str_source_var: None,
+            is_wide_str: None,
+            wide_narrow_mismatch: false,
+            elements_uninit: false,
         }
     }
 
@@ -1814,6 +1823,17 @@ impl AbstractVal {
             } else {
                 None
             },
+            is_wide_str: if self.is_wide_str == other.is_wide_str {
+                self.is_wide_str
+            } else if self.typestate == Typestate::Null {
+                other.is_wide_str
+            } else if other.typestate == Typestate::Null {
+                self.is_wide_str
+            } else {
+                None
+            },
+            wide_narrow_mismatch: self.wide_narrow_mismatch || other.wide_narrow_mismatch,
+            elements_uninit: self.elements_uninit && other.elements_uninit,
         }
     }
 }

@@ -30,7 +30,7 @@ use maple_core::{AnalysisLayer, GraphFile, HeaderTable, ScanConfig, ViolationKin
 use crate::csmi::{
     FmtSlotKind, apply_brace_template, apply_format_dict, apply_format_template,
     check_html_template_breakout, check_php_html_echo, check_shell_template_breakout,
-    check_sql_template_breakout, parse_format_literal,
+    check_sql_template_breakout, check_unescaped_html_template_lit, parse_format_literal,
 };
 use crate::domain::{
     AbstractVal, AllocOrigin, CharSet, DualAlphabet, DualInterval, Env, GuardWorld, INF, Interval,
@@ -111,6 +111,11 @@ pub fn analyze_graph_file(
     for f in &hir.functions {
         file_fns.insert(f.name.clone(), f);
     }
+    for cls in &hir.classes {
+        for m in &cls.methods {
+            file_fns.entry(m.name.clone()).or_insert(m);
+        }
+    }
 
     let empty_ext = BTreeSet::new();
     let ext_imports = ws
@@ -123,7 +128,15 @@ pub fn analyze_graph_file(
         global_env.vars.insert(k.clone(), v.clone());
     }
     for (k, lit) in &hir.consts {
-        global_env.vars.insert(k.clone(), eval_literal(lit));
+        let mut v = eval_literal(lit);
+        if matches!(gf.language, "c" | "cpp") {
+            match macros.lookup(k) {
+                Some(MacroVal::WideStr(_)) => v.is_wide_str = Some(true),
+                Some(MacroVal::Str(_)) => v.is_wide_str = Some(false),
+                _ => {}
+            }
+        }
+        global_env.vars.insert(k.clone(), v);
     }
     {
         let mut ctx = AnalyzeContext {
@@ -464,6 +477,21 @@ fn run_caller_collector(
             AbstractVal::entry_param(p.parsed_type(hir.language)),
         );
     }
+    if matches!(hir.language, "c" | "cpp")
+        && let Some(fn_src) = fae
+            .gf
+            .source
+            .get(f.span.start as usize..f.span.end as usize)
+    {
+        for line in fn_src.lines() {
+            if let Some((fp_name, target_fn)) = parse_c_fn_ptr_init(line, fae.file_fns) {
+                let mut av = AbstractVal::unknown();
+                av.class_name = Some(target_fn);
+                env.local_vars.insert(fp_name.clone());
+                env.vars.insert(fp_name, av);
+            }
+        }
+    }
     let mut dummy = Vec::new();
     let empty_w = BTreeMap::new();
     let empty_ext = BTreeSet::new();
@@ -511,6 +539,55 @@ fn record_calls_in_stmts(
             }
             HirStmt::Assign { value, .. } => {
                 record_calls_in_expr(value, env, ctx, defined, track_keys, out);
+                exec_stmt(st, env, ctx);
+            }
+            HirStmt::VarDecl {
+                target: HirTarget::Ident(arg_name),
+                ty: Some(callee_ty),
+                init: None,
+                span,
+                ..
+            } if matches!(ctx.language, "c" | "cpp")
+                && ctx
+                    .graph_file
+                    .source
+                    .get(span.start as usize..span.end as usize)
+                    .is_some_and(|raw| {
+                        raw.contains('(') && raw.contains(')') && !raw.contains('=')
+                    }) =>
+            {
+                let callee_n = callee_ty.trim();
+                let target_fn = if defined.contains(callee_n) {
+                    Some(callee_n.to_string())
+                } else {
+                    env.vars
+                        .get(callee_n)
+                        .and_then(|v| v.class_name.as_deref())
+                        .filter(|cn| defined.contains(*cn))
+                        .map(str::to_string)
+                };
+                if let Some(fn_n) = target_fn
+                    && let Some(arg_v) = env.vars.get(arg_name).cloned()
+                {
+                    let vals = vec![arg_v];
+                    let entry = out.args.entry(fn_n.clone()).or_default();
+                    if entry.is_empty() {
+                        *entry = vals;
+                    } else {
+                        for (dst, src) in entry.iter_mut().zip(vals.iter()) {
+                            *dst = dst.join(src);
+                        }
+                    }
+                    let f_entry = out.fields.entry(fn_n).or_default();
+                    for (k, v) in &env.vars {
+                        if track_keys.contains(k) || !env.local_vars.contains(k) {
+                            f_entry
+                                .entry(k.clone())
+                                .and_modify(|prev| *prev = prev.join(v))
+                                .or_insert_with(|| v.clone());
+                        }
+                    }
+                }
                 exec_stmt(st, env, ctx);
             }
             HirStmt::VarDecl {
@@ -695,6 +772,14 @@ fn analyze_function(
         let fn_src = source
             .get(f.span.start as usize..f.span.end as usize)
             .unwrap_or("");
+        for line in fn_src.lines() {
+            if let Some((fp_name, target_fn)) = parse_c_fn_ptr_init(line, fae.file_fns) {
+                let mut av = AbstractVal::unknown();
+                av.class_name = Some(target_fn);
+                env.local_vars.insert(fp_name.clone());
+                env.vars.insert(fp_name, av);
+            }
+        }
         let has_pp = fn_src.contains("#if") || fn_src.contains("#else") || fn_src.contains("#elif");
         env.suppress_uninit = has_pp || stmts_have_allcaps_macro(&f.body, &fae.ws.summaries);
         collect_addr_cond_and_for_assigned(&f.body, &mut env.addr_or_cond_assigned);
@@ -775,6 +860,11 @@ fn analyze_function(
             av.float_const = av.float_const.or(cp.float_const);
             av.missing_nul_term = av.missing_nul_term || cp.missing_nul_term;
             av.may_be_uninit = av.may_be_uninit || cp.may_be_uninit;
+            if av.is_wide_str.is_none() {
+                av.is_wide_str = cp.is_wide_str;
+            }
+            av.wide_narrow_mismatch = av.wide_narrow_mismatch || cp.wide_narrow_mismatch;
+            av.elements_uninit = av.elements_uninit || cp.elements_uninit;
             av.checked_lower_nonneg = av.checked_lower_nonneg || cp.checked_lower_nonneg;
             av.checked_upper = av.checked_upper || cp.checked_upper;
             av.checked_nonzero = av.checked_nonzero || cp.checked_nonzero;
@@ -1555,6 +1645,47 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                     .get(span.start as usize..span.end as usize)
                     .unwrap_or("");
                 if raw.contains('(') && raw.contains(')') {
+                    // C/C++ typedef-vs-call ambiguity on 1-arg function-pointer or in-file call `funcPtr(data);`!
+                    if let Some(ty_s) = ty.as_deref().map(str::trim)
+                        && !raw.contains('[')
+                    {
+                        let target_fn = if ctx.file_fns.contains_key(ty_s) {
+                            Some(ty_s.to_string())
+                        } else {
+                            env.vars
+                                .get(ty_s)
+                                .and_then(|v| v.class_name.clone())
+                                .filter(|cn| ctx.file_fns.contains_key(cn))
+                        };
+                        if let Some(fn_n) = target_fn {
+                            let synth_callee = HirExpr::Ident {
+                                name: fn_n,
+                                span: *span,
+                            };
+                            let synth_args = vec![ironoak_hir::HirArg {
+                                name: None,
+                                value: HirExpr::Ident {
+                                    name: var_name.clone(),
+                                    span: *span,
+                                },
+                                is_spread: false,
+                            }];
+                            let _ = eval_call(
+                                CallParts {
+                                    callee: &synth_callee,
+                                    args: &synth_args,
+                                    is_new: false,
+                                    optional: false,
+                                    is_void_stmt: true,
+                                    span: *span,
+                                },
+                                None,
+                                env,
+                                ctx,
+                            );
+                            return;
+                        }
+                    }
                     let parsed_ty = ty.as_deref().map(|t| {
                         let mut pt = normalize_hir_type(ctx.language, parse_type(ctx.language, t));
                         // Java C-style array declarator (`String names[] = data.split("-");`):
@@ -1587,6 +1718,26 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                         if let Some(lb) = raw.find('[')
                             && let Some(rb_rel) = raw[lb + 1..].find(']')
                         {
+                            let is_prim_elem = existing
+                                .hir_type
+                                .as_ref()
+                                .is_some_and(|t| t.kind.is_primitive_scalar());
+                            if existing.elements_uninit
+                                && is_prim_elem
+                                && !env.addr_or_cond_assigned.contains(var_name)
+                                && !env.written_in_any_branch.contains(var_name)
+                            {
+                                ctx.findings.push(RawFinding {
+                                    layer: AnalysisLayer::CoreDualWpds,
+                                    violation: ViolationKind::UninitRead,
+                                    rule_tag: "uninit_array_elem_read".to_string(),
+                                    span: *span,
+                                    line_override: None,
+                                    message: format!(
+                                        "Layer A CWE-457: reading uninitialized element of buffer `{var_name}`"
+                                    ),
+                                });
+                            }
                             let idx_txt = raw[lb + 1..lb + 1 + rb_rel].trim();
                             let idx_val = env.vars.get(idx_txt).cloned().or_else(|| {
                                 eval_str_const_num(idx_txt, env, ctx.macros)
@@ -1609,6 +1760,19 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                         return;
                     }
                 }
+            }
+            if matches!(ctx.language, "c" | "cpp")
+                && let Some(raw) = ctx
+                    .graph_file
+                    .source
+                    .get(span.start as usize..span.end as usize)
+                && let Some((fp_name, target_fn)) = parse_c_fn_ptr_init(raw, ctx.file_fns)
+            {
+                let mut av = AbstractVal::unknown();
+                av.class_name = Some(target_fn);
+                env.local_vars.insert(fp_name.clone());
+                env.set_var_with_worlds(fp_name, av);
+                return;
             }
             // Go `(T, error)` multi-value declaration: `v, err := f(...)` or `v, _ := f(...)`.
             if ctx.language == "go"
@@ -1706,7 +1870,20 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
             }
             exec_assign(target, *op, value, *span, env, ctx);
         }
-        HirStmt::Expr { expr, .. } => {
+        HirStmt::Expr { expr, span } => {
+            if matches!(ctx.language, "c" | "cpp")
+                && let Some(raw) = ctx
+                    .graph_file
+                    .source
+                    .get(span.start as usize..span.end as usize)
+                && let Some((fp_name, target_fn)) = parse_c_fn_ptr_init(raw, ctx.file_fns)
+            {
+                let mut av = AbstractVal::unknown();
+                av.class_name = Some(target_fn);
+                env.local_vars.insert(fp_name.clone());
+                env.set_var_with_worlds(fp_name, av);
+                return;
+            }
             if let HirExpr::Call {
                 callee,
                 args,
@@ -1898,7 +2075,7 @@ fn exec_go_tuple_bind(
     env: &mut Env,
     ctx: &mut AnalyzeContext<'_>,
 ) {
-    let _ = eval_expr(rhs, env, ctx);
+    let rhs_val = eval_expr(rhs, env, ctx);
     let HirExpr::Call { callee, .. } = rhs else {
         // Comma-ok map/type assertion (`v, ok := m[k]`) — NEVER treat as `(T, error)`!
         for item in items {
@@ -1929,6 +2106,10 @@ fn exec_go_tuple_bind(
         ctx.summaries
             .lookup_in_file(ctx.graph_file.file_id, None, cname)
     });
+    if sum_opt.is_none() && rhs_val.str_val.is_sql_ldap_xpath_raw() {
+        v0.str_val = rhs_val.str_val;
+        v0.is_local_fresh_ext = rhs_val.is_local_fresh_ext;
+    }
     let is_non_error_tuple = sum_opt.is_some_and(|s| s.go_second_return_is_error == Some(false));
     let is_non_ptr_first = sum_opt.is_some_and(|s| s.go_first_return_is_ptr == Some(false));
 
@@ -1987,6 +2168,12 @@ fn make_uninit_decl_val(
                 AllocOrigin::Stack
             };
             v.may_be_non_heap = true;
+            if matches!(ctx.language, "c" | "cpp") && !ctx.in_top_level && !is_static_or_extern {
+                v.elements_uninit = true;
+            }
+            if matches!(ctx.language, "c" | "cpp") && ty.kind == HirTypeKind::Char {
+                v.is_wide_str = Some(is_wide_char_type(ty));
+            }
             v.typestate = Typestate::Live {
                 cap_bytes: Some(DualInterval::exact((len * es) as i128)),
                 cap_elems: Some(DualInterval::exact(len as i128)),
@@ -2090,6 +2277,9 @@ fn apply_decl_type(
                 AllocOrigin::Stack
             };
             v.may_be_non_heap = true;
+            if matches!(ctx.language, "c" | "cpp") && ty.kind == HirTypeKind::Char {
+                v.is_wide_str = Some(is_wide_char_type(ty));
+            }
             v.typestate = Typestate::Live {
                 cap_bytes: Some(DualInterval::exact((len * es) as i128)),
                 cap_elems: Some(DualInterval::exact(len as i128)),
@@ -2293,6 +2483,13 @@ fn bind_target(
             env.set_var_with_worlds(name.clone(), val);
         }
         HirTarget::Field { base, field } => {
+            if matches!(ctx.language, "c" | "cpp")
+                && let HirExpr::Index { base: arr, .. } = base.as_ref()
+                && let HirExpr::Ident { name, .. } = arr.as_ref()
+                && let Some(av) = env.vars.get_mut(name)
+            {
+                av.elements_uninit = false;
+            }
             let base_val = eval_expr(base, env, ctx);
             if ctx.emit_findings {
                 check_pointer_deref(&base_val, base, span, env, ctx);
@@ -2328,6 +2525,12 @@ fn bind_target(
         }
         HirTarget::Index { base, index } => {
             let mut idx_val = eval_expr(index, env, ctx);
+            if matches!(ctx.language, "c" | "cpp")
+                && let HirExpr::Ident { name, .. } = base.as_ref()
+                && let Some(bv) = env.vars.get_mut(name)
+            {
+                bv.elements_uninit = false;
+            }
             let is_nul_val = val.num.as_exact() == Some(0)
                 || val.str_val.as_const() == Some("\0")
                 || val.str_val.as_const() == Some("\\0");
@@ -2340,10 +2543,15 @@ fn bind_target(
                         .is_some_and(|t| t.is_array() && t.kind == HirTypeKind::Char)
                 })
             {
-                if env.c_filled_char_bufs.contains(name) {
-                    // C NUL-termination at read-length index (`buf[recvResult] = '\0'`):
-                    // upper-bounded by the buffer-filling call's capacity argument.
+                if env.c_filled_char_bufs.contains(name)
+                    || matches!(index.as_ref(), HirExpr::Call { .. })
+                {
+                    // C NUL-termination at read/span-length index (`buf[recvResult] = '\0'`, `buf[strcspn(...)] = '\0'`):
+                    // upper-bounded by the buffer capacity and non-negative for length/span calls.
                     idx_val.checked_upper = true;
+                    if matches!(index.as_ref(), HirExpr::Call { .. }) {
+                        idx_val.checked_lower_nonneg = true;
+                    }
                 }
                 if let Some(k) = idx_val.num.as_exact()
                     && k >= 0
@@ -2602,6 +2810,17 @@ fn apply_compound_op(
     ctx: &mut AnalyzeContext<'_>,
 ) -> AbstractVal {
     let mut out = lhs.clone();
+    if matches!(ctx.language, "php" | "php_only")
+        && matches!(
+            op,
+            AssignOp::AddAssign | AssignOp::SubAssign | AssignOp::MulAssign | AssignOp::DivAssign
+        )
+    {
+        out.str_val = out
+            .str_val
+            .narrow_charset(CharSet::DIGIT)
+            .mark_passed_opaque_call();
+    }
     let any_witness = lhs.parse_witness || rhs.parse_witness;
     let l_fc = lhs.feasible_core.or(lhs.num.must);
     let r_fc = rhs.feasible_core.or(rhs.num.must);
@@ -4066,7 +4285,13 @@ fn apply_m1_regex_guard(callee: &HirExpr, args: &[ironoak_hir::HirArg], env: &mu
             if idx == re_idx {
                 continue;
             }
-            if let Some(k) = expr_key(&a.value) {
+            let target_expr = match &a.value {
+                HirExpr::Call {
+                    args: inner_args, ..
+                } if inner_args.len() == 1 => &inner_args[0].value,
+                other => other,
+            };
+            if let Some(k) = expr_key(target_expr) {
                 narrow_var_and_copies(&k, cs, env);
             }
         }
@@ -4899,6 +5124,29 @@ fn eval_expr_inner(
             }
             if ctx.emit_findings {
                 check_index_access(&bv, base, index, &iv, *span, env, ctx);
+                let is_prim_elem = bv
+                    .hir_type
+                    .as_ref()
+                    .is_some_and(|t| t.kind.is_primitive_scalar());
+                if matches!(ctx.language, "c" | "cpp")
+                    && bv.elements_uninit
+                    && is_prim_elem
+                    && !env.in_conditional_branch
+                    && let HirExpr::Ident { name, .. } = base.as_ref()
+                    && !env.addr_or_cond_assigned.contains(name)
+                    && !env.written_in_any_branch.contains(name)
+                {
+                    ctx.findings.push(RawFinding {
+                        layer: AnalysisLayer::CoreDualWpds,
+                        violation: ViolationKind::UninitRead,
+                        rule_tag: "uninit_array_elem_read".to_string(),
+                        span: *span,
+                        line_override: None,
+                        message: format!(
+                            "Layer A CWE-457: reading uninitialized element of buffer `{name}`"
+                        ),
+                    });
+                }
             }
             let mut out = AbstractVal::unknown();
             out.is_local_fresh_ext = bv.is_local_fresh_ext;
@@ -4910,6 +5158,27 @@ fn eval_expr_inner(
                     passed_opaque_call: bv.str_val.passed_opaque_call(),
                     param_idx: None,
                 };
+            } else if ctx.language == "ruby"
+                && bv.str_val.as_const().is_none()
+                && bv.map_entries.is_empty()
+                && bv.list_elems.is_empty()
+                && iv.str_val.as_const().is_some()
+                && match base.as_ref() {
+                    HirExpr::Field { .. } => true,
+                    HirExpr::Ident { name, .. } => {
+                        !env.local_vars.contains(name) && !env.vars.contains_key(name)
+                    }
+                    _ => false,
+                }
+            {
+                out.str_val = StringTemplate::Unknown {
+                    alphabet: DualAlphabet::TOP,
+                    provenance: Provenance::FreshExt,
+                    excluded: BTreeSet::new(),
+                    passed_opaque_call: false,
+                    param_idx: None,
+                };
+                out.is_local_fresh_ext = true;
             }
             out
         }
@@ -4931,6 +5200,11 @@ fn eval_expr_inner(
         }
         HirExpr::AddressOf { expr: inner, .. } => {
             if let HirExpr::Index { base, index, .. } = inner.as_ref() {
+                if let HirExpr::Ident { name, .. } = base.as_ref()
+                    && let Some(v) = env.vars.get_mut(name)
+                {
+                    v.elements_uninit = false;
+                }
                 let bv = eval_expr(base, env, ctx);
                 let iv = eval_expr(index, env, ctx);
                 let mut av = bv.clone();
@@ -4960,6 +5234,9 @@ fn eval_expr_inner(
             let pv = match inner.as_ref() {
                 HirExpr::Ident { name, .. } => {
                     env.invalidate_guard_var(name);
+                    if let Some(v) = env.vars.get_mut(name) {
+                        v.elements_uninit = false;
+                    }
                     if let Some(target_v) = env.vars.get_mut(name) {
                         if matches!(target_v.typestate, Typestate::Uninit | Typestate::Null) {
                             target_v.typestate = Typestate::Unknown;
@@ -5025,10 +5302,22 @@ fn eval_expr_inner(
         } => {
             let parsed = normalize_hir_type(ctx.language, parse_type(ctx.language, ty));
             let mut v = eval_expr_with_type_hint(inner, Some(&parsed), env, ctx);
+            let orig_wide = v.is_wide_str;
             if ctx.emit_findings && env.in_try_depth == 0 {
                 check_numeric_truncation(&v, &parsed, *span, ctx);
             }
             apply_decl_type(ctx, Some(&parsed), Some(ty), Some(inner), &mut v);
+            if matches!(ctx.language, "c" | "cpp")
+                && let Some(w) = orig_wide
+            {
+                v.is_wide_str = Some(w);
+                if parsed.is_pointer()
+                    && parsed.kind == HirTypeKind::Char
+                    && is_wide_char_type(&parsed) != w
+                {
+                    v.wide_narrow_mismatch = true;
+                }
+            }
             if matches!(
                 parsed.kind,
                 HirTypeKind::SignedInt(_)
@@ -5311,7 +5600,7 @@ fn eval_expr_inner(
                     expr_depth: ctx.expr_depth + 1,
                 };
                 exec_stmts(body, &mut inner_env, &mut sub_ctx);
-                if params.is_empty() && !ret_vals.is_empty() {
+                if params.len() <= 1 && !ret_vals.is_empty() {
                     let mut joined = ret_vals[0].clone();
                     for rv in &ret_vals[1..] {
                         joined = joined.join(rv);
@@ -5321,7 +5610,8 @@ fn eval_expr_inner(
             }
             let mut out = AbstractVal::unknown();
             if let Some(cr) = closure_ret {
-                out.map_entries.insert("@c".to_string(), Box::new(cr));
+                let key = if params.is_empty() { "@c" } else { "@c1" };
+                out.map_entries.insert(key.to_string(), Box::new(cr));
             }
             out
         }
@@ -5502,11 +5792,12 @@ fn eval_literal_with_span(
             }
         }
         HirLiteral::Str(s) => {
-            // ISO C11 §6.4.4.4: single-quoted character constants (`' '`, `'a'`, `'\0'`) are integer constants!
+            // ISO C11 §6.4.4.4 & §6.4.5: character constants (`'a'`, `'\0'`, `L'\0'`) and wide vs narrow strings (`L"..."` vs `"..."`).
             let raw = source
                 .get(span.start as usize..span.end as usize)
                 .unwrap_or("");
-            if raw.starts_with('\'') && raw.ends_with('\'') {
+            let char_raw = raw.strip_prefix('L').unwrap_or(raw);
+            if char_raw.starts_with('\'') && char_raw.ends_with('\'') {
                 if s == "\0" || s == "\\0" {
                     a.num = DualInterval::exact(0);
                 } else if s.chars().count() == 1
@@ -5514,9 +5805,14 @@ fn eval_literal_with_span(
                 {
                     a.num = DualInterval::exact(ch as i128);
                 }
+            } else if raw.starts_with("L\"") {
+                a.is_wide_str = Some(true);
+            } else if raw.starts_with('"') {
+                a.is_wide_str = Some(false);
             }
             if ctx_emit {
                 check_pem_private_key_literal(s, span, findings);
+                check_unescaped_html_template_lit(s, span, findings);
             }
         }
         _ => {}
@@ -5583,7 +5879,16 @@ fn eval_ident(name: &str, span: Span, env: &mut Env, ctx: &mut AnalyzeContext<'_
                 a.is_64bit = is_64bit;
                 a
             }
-            MacroVal::Str(s) => AbstractVal::const_str(s),
+            MacroVal::Str(s) => {
+                let mut a = AbstractVal::const_str(s);
+                a.is_wide_str = Some(false);
+                a
+            }
+            MacroVal::WideStr(s) => {
+                let mut a = AbstractVal::const_str(s);
+                a.is_wide_str = Some(true);
+                a
+            }
             MacroVal::Ident(target) => {
                 if let Some(v) = env.vars.get(&target) {
                     v.clone()
@@ -5694,14 +5999,23 @@ fn eval_binary(
         {
             out.num = DualInterval::exact(if a != 0 || b != 0 { 1 } else { 0 });
         }
-        // Preserve `DirectRaw` string provenance across default-fallback operators (`req.query.x || ""`, `x ?? ""`).
-        if lv.str_val.is_direct_raw()
-            && (rv.str_val.as_const().is_some_and(|s| s.is_empty())
-                || rv.typestate == Typestate::Null)
-        {
+        // Preserve `DirectRaw`/`FreshExt` provenance across default-fallback operators (`req.query.x || ""`, `x or {}`, `x ?? ""`).
+        let rhs_is_empty_fallback = rv.str_val.as_const().is_some_and(|s| s.is_empty())
+            || rv.typestate == Typestate::Null
+            || matches!(
+                right,
+                HirExpr::Map { entries, .. } if entries.is_empty()
+            )
+            || matches!(
+                right,
+                HirExpr::List { elements, .. } if elements.is_empty()
+            );
+        if lv.str_val.is_sql_ldap_xpath_raw() && rhs_is_empty_fallback {
             out.str_val = lv.str_val.clone();
-        } else if lv.str_val.is_direct_raw() || rv.str_val.is_direct_raw() {
+            out.is_local_fresh_ext = lv.is_local_fresh_ext;
+        } else if lv.str_val.is_sql_ldap_xpath_raw() || rv.str_val.is_sql_ldap_xpath_raw() {
             out.str_val = lv.str_val.join(&rv.str_val);
+            out.is_local_fresh_ext = lv.is_local_fresh_ext || rv.is_local_fresh_ext;
         }
         return out;
     }
@@ -6067,17 +6381,34 @@ fn eval_call(
             for a in args {
                 if let HirExpr::Ident { name, .. } = &a.value
                     && let Some(v) = env.vars.get_mut(name)
-                    && (matches!(v.typestate, Typestate::Uninit | Typestate::Null)
-                        || v.may_be_uninit)
-                    && (is_macro
-                        || args.len() >= 2
-                        || v.hir_type.as_ref().is_some_and(|t| t.is_array()))
                 {
-                    if matches!(v.typestate, Typestate::Uninit | Typestate::Null) {
-                        v.typestate = Typestate::Unknown;
+                    if is_macro || args.len() >= 2 {
+                        v.elements_uninit = false;
                     }
-                    v.may_be_uninit = false;
+                    if (matches!(v.typestate, Typestate::Uninit | Typestate::Null)
+                        || v.may_be_uninit)
+                        && (is_macro
+                            || args.len() >= 2
+                            || v.hir_type.as_ref().is_some_and(|t| t.is_array()))
+                    {
+                        if matches!(v.typestate, Typestate::Uninit | Typestate::Null) {
+                            v.typestate = Typestate::Unknown;
+                        }
+                        v.may_be_uninit = false;
+                    }
                 }
+            }
+        }
+    }
+
+    // Passing a C/C++ buffer to ANY 2+-arg call (in-repo or external) or via offset (`buf + k`)
+    // may initialize its elements (`memset`/`memcpy`/in-repo helper), so clear `elements_uninit`.
+    if matches!(ctx.language, "c" | "cpp") && args.len() >= 2 {
+        for a in args {
+            if let Some(name) = extract_char_buf_base(&a.value)
+                && let Some(v) = env.vars.get_mut(name)
+            {
+                v.elements_uninit = false;
             }
         }
     }
@@ -6249,6 +6580,16 @@ fn eval_call(
         && !is_c_alloc(fn_name)
         && ctx.emit_findings
     {
+        if !is_void_stmt && arg_vals[0].wide_narrow_mismatch {
+            ctx.findings.push(RawFinding {
+                layer: AnalysisLayer::CoreDualWpds,
+                violation: ViolationKind::BufferOverflow,
+                rule_tag: "cwe135_wide_narrow_mismatch".to_string(),
+                span,
+                line_override: None,
+                message: "Layer A CWE-135: wide/narrow string pointer cast to mismatched char/wchar_t* passed to length/copy operation".to_string(),
+            });
+        }
         if arg_vals[0].missing_nul_term {
             ctx.findings.push(RawFinding {
                 layer: AnalysisLayer::CoreDualWpds,
@@ -6503,7 +6844,7 @@ fn eval_call(
         };
         if ctx.emit_findings {
             for av in &arg_vals {
-                check_call_arg_templates(av, span, ctx);
+                check_call_arg_templates(av, span, true, ctx);
             }
         }
         return out;
@@ -6686,13 +7027,42 @@ fn eval_call(
         }
     }
 
-    // 6b. Local 0-arg closure invocation (`capture := func() string { return ... }; data := capture()`).
+    // 6b. Local 0-arg or 1-arg closure invocation (`capture()` / `transform.call(x)` / `(lambda v: ...)(x)`).
     if recv_expr.is_none()
         && args.is_empty()
         && let Some(cv) = env.vars.get(fn_name)
         && let Some(ret) = cv.map_entries.get("@c")
     {
         return (**ret).clone();
+    }
+    if arg_vals.len() == 1
+        && let Some(rv) = recv_val.as_ref()
+        && let Some(c1) = rv.map_entries.get("@c1")
+        && !c1.str_val.passed_opaque_call()
+    {
+        let mut out = arg_vals[0].clone();
+        out.str_val = out.str_val.narrow_charset(c1.str_val.alphabet().may);
+        return out;
+    }
+    if recv_expr.is_none()
+        && arg_vals.len() == 1
+        && let Some(cv) = env.vars.get(fn_name)
+        && let Some(c1) = cv.map_entries.get("@c1")
+        && !c1.str_val.passed_opaque_call()
+    {
+        let mut out = arg_vals[0].clone();
+        out.str_val = out.str_val.narrow_charset(c1.str_val.alphabet().may);
+        return out;
+    }
+    if recv_expr.is_none() && matches!(callee, HirExpr::Closure { .. }) && arg_vals.len() == 1 {
+        let cv = eval_expr(callee, env, ctx);
+        if let Some(c1) = cv.map_entries.get("@c1")
+            && !c1.str_val.passed_opaque_call()
+        {
+            let mut out = arg_vals[0].clone();
+            out.str_val = out.str_val.narrow_charset(c1.str_val.alphabet().may);
+            return out;
+        }
     }
 
     // 7. Interprocedural Compositional Summary Lookup (with CHA/RTA dispatch & parameter substitution!).
@@ -6894,6 +7264,12 @@ fn eval_call(
                 AllocOrigin::Stack
             };
             out.may_be_non_heap = true;
+            out.elements_uninit = true;
+            if let Some(t) = type_hint
+                && t.kind == HirTypeKind::Char
+            {
+                out.is_wide_str = Some(is_wide_char_type(t));
+            }
             out.typestate = Typestate::Live {
                 cap_bytes: Some(DualInterval::exact(cap_b)),
                 cap_elems: Some(DualInterval::exact(cap_b / es as i128)),
@@ -7146,7 +7522,10 @@ fn eval_call(
                 StringTemplate::Const(re_s.to_string());
         }
         // Constant copy into `char *` / `char[]` buffer (zero function names!):
+        // Strictly require a string literal (`num.as_exact().is_none()`) so `strchr(data, '\r')`
+        // (char literal with integer code) NEVER overwrites `data`'s external string provenance!
         if let HirExpr::Ident { name: dst_name, .. } = &args[0].value
+            && arg_vals[1].num.as_exact().is_none()
             && let Some(lit) = arg_vals[1].str_val.as_const()
             && !lit.contains('%')
             && let Some(v) = env.vars.get_mut(dst_name)
@@ -7194,7 +7573,17 @@ fn eval_call(
     }
 
     // 8. Layer C — M2a Format-String Literal Algebra (ZERO function names!).
-    // Handles both `sprintf(fmt, ...)` (fmt at arg 0) and C `snprintf(dst, sz, fmt, ...)` (fmt at arg 2).
+    // Handles `sprintf(fmt, ...)`, Go `fmt.Fprintf(&buf, fmt, ...)`, and C `snprintf(dst, sz, fmt, ...)`.
+    if ctx.language == "go"
+        && arg_vals.len() >= 3
+        && let HirExpr::AddressOf { expr: inner_b, .. } = &args[0].value
+        && let HirExpr::Ident { name: buf_name, .. } = inner_b.as_ref()
+        && let Some(fmt_str) = arg_vals[1].str_val.as_const()
+        && let Some(tpl) = apply_format_template(fmt_str, &arg_vals[2..])
+    {
+        env.vars.entry(buf_name.clone()).or_default().str_val = tpl;
+        return AbstractVal::unknown();
+    }
     if matches!(ctx.language, "c" | "cpp")
         && arg_vals.len() >= 4
         && let HirExpr::Ident { name: dst_name, .. } = &args[0].value
@@ -7210,7 +7599,6 @@ fn eval_call(
             check_sql_template_breakout(&tpl, span, ctx.findings);
             check_ldap_filter_breakout(&tpl, span, ctx.findings);
             check_xpath_predicate_breakout(&tpl, span, ctx.findings);
-            check_root_anchored_path_traversal(&tpl, span, ctx.findings);
             check_shell_template_breakout(ctx.language, &tpl, false, span, ctx.findings);
         }
         if let Some(v) = env.vars.get_mut(dst_name) {
@@ -7238,8 +7626,18 @@ fn eval_call(
 
     // 9. Layer C — Gated M3 + M4 Guest Grammar, POSIX Shell Vectors, RFC 6265 Cookies & RFC 9110/3986!
     if ctx.emit_findings {
+        // Skip root-anchored path traversal on C/C++ 2-arg path canonicalizers `fn(in_path, out_char_buf)`
+        // (e.g. `realpath(_joined, _resolved)`), which produce a canonical path for downstream checks.
+        let is_c_path_canonicalizer = matches!(ctx.language, "c" | "cpp")
+            && args.len() == 2
+            && matches!(args[1].value, HirExpr::Ident { .. })
+            && arg_vals[1]
+                .hir_type
+                .as_ref()
+                .is_some_and(|t| t.is_array() && t.kind == HirTypeKind::Char)
+            && arg_vals[1].str_val.as_const().is_none();
         for av in &arg_vals {
-            check_call_arg_templates(av, span, ctx);
+            check_call_arg_templates(av, span, !is_c_path_canonicalizer, ctx);
             if let Some(lit) = av.str_val.as_const() {
                 check_rfc6265_set_cookie_literal(lit, span, ctx.findings);
             }
@@ -7299,6 +7697,52 @@ fn eval_call(
     }
 
     // 10. Source-vs-Sanitizer Arity Separation (`FreshExt` vs `PostExt`) + PHP const-array literal tracking.
+    // Pure language-spec string type conversion (`str(x)` in Python, `string(x)` in Go) preserves provenance!
+    if recv_expr.is_none() && arg_vals.len() == 1 && is_string_type_name(fn_name) {
+        return arg_vals[0].clone();
+    }
+
+    // PHP R2 path/command external source (`exec("/tmp/tainted.php", $result, $ret)`, `fopen("/tmp/...", "r")`,
+    // `shell_exec("cat /tmp/tainted.txt")`): strictly external PHP calls with path/cmd arg 0, emitting `FreshExt`
+    // (0 new alerts on WordPress/Symfony!).
+    if matches!(ctx.language, "php" | "php_only")
+        && recv_expr.is_none()
+        && ctx.summaries.lookup(None, fn_name).is_none()
+        && let Some(p0) = arg_vals.first().and_then(|a| a.str_val.as_const())
+        && p0.contains('/')
+        && p0.len() <= 128
+        && !p0.contains("://")
+        && !p0.trim_start().starts_with(['<', '#', '~'])
+        && CharSet::from_anchored_regex_literal(p0).is_none()
+        && regex_deletion_keep_mask(p0).is_none()
+        && !(p0.starts_with('/') && p0.ends_with('/') && p0.len() >= 3)
+    {
+        let is_byref_out = args.len() >= 2
+            && matches!(args[1].value, HirExpr::Ident { .. })
+            && arg_vals[1].str_val.as_const().is_none();
+        let is_cmd_with_path = args.len() == 1 && p0.contains(' ');
+        let is_mode_open = args.len() == 2
+            && arg_vals[1]
+                .str_val
+                .as_const()
+                .is_some_and(|m| !m.is_empty() && m.len() <= 2);
+        if is_byref_out || is_cmd_with_path || is_mode_open {
+            let mut ext_v = AbstractVal::unknown();
+            ext_v.str_val = StringTemplate::Unknown {
+                alphabet: DualAlphabet::TOP,
+                provenance: Provenance::FreshExt,
+                excluded: BTreeSet::new(),
+                passed_opaque_call: false,
+                param_idx: None,
+            };
+            ext_v.is_local_fresh_ext = true;
+            if is_byref_out && let HirExpr::Ident { name: out_var, .. } = &args[1].value {
+                env.set_var_with_worlds(out_var.clone(), ext_v.clone());
+            }
+            return ext_v;
+        }
+    }
+
     let mut out = AbstractVal::unknown();
     if matches!(ctx.language, "php" | "php_only")
         && recv_expr.is_none()
@@ -7308,8 +7752,31 @@ fn eval_call(
         out.list_elems = arg_vals.clone();
     }
 
+    let is_typed_non_string_val = |v: &AbstractVal| -> bool {
+        v.hir_type
+            .as_ref()
+            .is_some_and(|t| !t.is_array() && !is_string_type_name(&t.raw))
+    };
+    let is_non_const_numeric_val = |v: &AbstractVal| -> bool {
+        v.num.as_exact().is_none()
+            && (v.signed_bits.is_some()
+                || v.is_unsigned
+                || v.hir_type.as_ref().is_some_and(|t| {
+                    !t.is_pointer()
+                        && !t.is_array()
+                        && matches!(
+                            t.kind,
+                            HirTypeKind::SignedInt(_)
+                                | HirTypeKind::UnsignedInt(_)
+                                | HirTypeKind::Float(_)
+                                | HirTypeKind::Bool
+                        )
+                }))
+    };
+
     let has_dyn_str_arg = arg_vals.iter().any(|av| {
         av.str_val.as_const().is_none()
+            && !is_typed_non_string_val(av)
             && (av.str_val.provenance().is_external()
                 || av
                     .hir_type
@@ -7318,12 +7785,66 @@ fn eval_call(
     });
     let recv_is_dyn_str = recv_val.as_ref().is_some_and(|rv| {
         rv.str_val.as_const().is_none()
+            && !is_typed_non_string_val(rv)
             && (rv.str_val.provenance().is_external()
                 || rv
                     .hir_type
                     .as_ref()
                     .is_some_and(|t| !t.is_array() && is_string_type_name(&t.raw)))
     });
+    let has_non_const_numeric_arg = arg_vals.iter().any(is_non_const_numeric_val);
+
+    // Pure numeric formatting (`strconv.FormatFloat(_num, 'f', -1, 64)`, `strconv.Itoa(n)`):
+    // transforming a non-constant numeric value with zero dynamic strings yields numeric-safe `LocalDerived`, NEVER `FreshExt`!
+    if has_non_const_numeric_arg && !has_dyn_str_arg && !recv_is_dyn_str {
+        out.str_val = StringTemplate::Unknown {
+            alphabet: DualAlphabet {
+                must: CharSet::EMPTY,
+                may: CharSet::NUMERIC,
+            },
+            provenance: Provenance::LocalDerived,
+            excluded: BTreeSet::new(),
+            passed_opaque_call: false,
+            param_idx: None,
+        };
+        return out;
+    }
+
+    // 0-arg method pass-through (`x.trim()`, `x.to_string()`, `x.to_s`, `x.strip()`, `x.clone()`,
+    // `x.unwrap_or_default()`, `x.collect()`, `builder.String()`) on external strings (ZERO method names!).
+    if !matches!(ctx.language, "c" | "cpp" | "php" | "php_only")
+        && args.is_empty()
+        && let Some(rv) = recv_val.as_ref()
+        && rv.str_val.provenance().is_external()
+        && !rv.str_val.passed_opaque_call()
+    {
+        return rv.clone();
+    }
+
+    // Constant separator join (`' '.join(parts)` / `parts.join(" ")`) & fluent iterator/split
+    // pass-through (`x.split(const_sep).filter(|s| ...).collect().join(" ")`) preserving external provenance!
+    if !matches!(ctx.language, "c" | "cpp" | "php" | "php_only")
+        && args.len() == 1
+        && let Some(rv) = recv_val.as_ref()
+    {
+        if rv.str_val.as_const().is_some_and(|sep| sep.len() <= 2)
+            && arg_vals[0].str_val.provenance().is_external()
+            && !arg_vals[0].str_val.passed_opaque_call()
+        {
+            return arg_vals[0].clone();
+        }
+        if rv.str_val.provenance().is_external()
+            && !rv.str_val.passed_opaque_call()
+            && !is_typed_non_string_val(rv)
+            && (matches!(
+                args[0].value,
+                HirExpr::Closure { .. } | HirExpr::List { .. }
+            ) || (matches!(ctx.language, "rust" | "ruby")
+                && arg_vals[0].str_val.as_const().is_some_and(|s| s.len() <= 4)))
+        {
+            return rv.clone();
+        }
+    }
 
     // Type-Preserving `String -> String[]` split rule (`String[] names = data.split("-")`):
     // an array-returning method on a `FreshExt`/`DirectRaw` string cannot be a scalar quote escaper.
@@ -7442,8 +7963,10 @@ fn eval_call(
         }
     } else if !recv_is_self
         && !matches!(ctx.language, "c" | "cpp")
-        && !arg_vals.iter().any(|a| a.str_val.as_const() == Some(""))
-        && !(matches!(ctx.language, "php" | "php_only") && !out.list_elems.is_empty())
+        && !(args.len() == 1 && arg_vals[0].str_val.as_const() == Some(""))
+        && !(matches!(ctx.language, "php" | "php_only")
+            && (!out.list_elems.is_empty()
+                || arg_vals.iter().any(|a| a.str_val.as_const() == Some(""))))
     {
         // FreshExt: external call taking ZERO dynamic non-constant string arguments
         // (cannot be a sanitizer; allowed strictly in SQL single-quoted / LDAP / XPath oracles).
@@ -7510,7 +8033,12 @@ fn extract_char_buf_base(expr: &HirExpr) -> Option<&str> {
     }
 }
 
-fn check_call_arg_templates(av: &AbstractVal, span: Span, ctx: &mut AnalyzeContext<'_>) {
+fn check_call_arg_templates(
+    av: &AbstractVal,
+    span: Span,
+    check_path: bool,
+    ctx: &mut AnalyzeContext<'_>,
+) {
     check_sql_template_breakout(&av.str_val, span, ctx.findings);
     check_html_template_breakout(
         ctx.language,
@@ -7523,8 +8051,46 @@ fn check_call_arg_templates(av: &AbstractVal, span: Span, ctx: &mut AnalyzeConte
     check_ldap_filter_breakout(&av.str_val, span, ctx.findings);
     check_xpath_predicate_breakout(&av.str_val, span, ctx.findings);
     check_http_header_template(&av.str_val, span, ctx.findings);
-    check_root_anchored_path_traversal(&av.str_val, span, ctx.findings);
+    if check_path {
+        check_root_anchored_path_traversal(&av.str_val, span, ctx.findings);
+    }
     check_rfc3986_query_splitting(&av.str_val, av.is_local_fresh_ext, span, ctx.findings);
+}
+
+fn is_wide_char_type(ty: &HirType) -> bool {
+    ty.kind == HirTypeKind::Char
+        && ty
+            .raw
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|tok| tok.starts_with('w'))
+}
+
+/// Pure ISO C/C++ function-pointer declarator parser (`ret (*fp)(params) = target_fn;`),
+/// ensuring C++ namespace `_44` local function-pointer bindings resolve identically to C.
+fn parse_c_fn_ptr_init(raw: &str, file_fns: &BTreeMap<String, &HirFn>) -> Option<(String, String)> {
+    let (lhs, rhs) = raw.split_once('=')?;
+    let star_pos = lhs.find("(*")?;
+    let rest = &lhs[star_pos + 2..];
+    let close = rest.find(')')?;
+    let fp_name = rest[..close].trim();
+    if fp_name.is_empty()
+        || !fp_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    let target = rhs
+        .trim()
+        .trim_end_matches(';')
+        .trim()
+        .trim_start_matches('&')
+        .trim();
+    if file_fns.contains_key(target) {
+        Some((fp_name.to_string(), target.to_string()))
+    } else {
+        None
+    }
 }
 
 fn parse_bracket_len_from_src(raw: &str, env: &Env, macros: &MacroTable) -> Option<i128> {
@@ -7596,6 +8162,12 @@ fn eval_c_alloc_call(
         _ => {
             let bytes = arg_vals.first().map(|a| a.num).unwrap_or(DualInterval::TOP);
             let es = type_hint.and_then(|t| pointee_byte_size(ctx, t, Some(&t.raw)));
+            out.elements_uninit = true;
+            if let Some(t) = type_hint
+                && t.kind == HirTypeKind::Char
+            {
+                out.is_wide_str = Some(is_wide_char_type(t));
+            }
             let elems = es.and_then(|s| {
                 if s > 0 {
                     Some(DualInterval {

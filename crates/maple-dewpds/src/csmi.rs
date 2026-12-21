@@ -709,6 +709,55 @@ fn starts_with_html_tag(s: &str) -> bool {
     j < b.len() && (b[j] == b'>' || b[j] == b'/' || b[j].is_ascii_whitespace())
 }
 
+/// Pure template-syntax oracle: detects unescaped `{{ expr | safe }}` inside a literal HTML element.
+pub fn check_unescaped_html_template_lit(lit: &str, span: Span, out: &mut Vec<RawFinding>) {
+    if !lit.contains("{{") || !lit.contains("}}") || !has_real_html_open_tag(lit) {
+        return;
+    }
+    let bytes = lit.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'{' && bytes[i + 1] == b'{' {
+            let start = i + 2;
+            let mut j = start;
+            while j + 1 < bytes.len() && !(bytes[j] == b'}' && bytes[j + 1] == b'}') {
+                j += 1;
+            }
+            if j + 1 < bytes.len() {
+                let inner = &bytes[start..j];
+                if let Some(pipe_pos) = inner.iter().rposition(|&b| b == b'|') {
+                    let filt: Vec<u8> = inner[pipe_pos + 1..]
+                        .iter()
+                        .copied()
+                        .filter(|b| !b.is_ascii_whitespace())
+                        .collect();
+                    if filt.len() == 4
+                        && filt[0].eq_ignore_ascii_case(&b's')
+                        && filt[1].eq_ignore_ascii_case(&b'a')
+                        && filt[2].eq_ignore_ascii_case(&b'f')
+                        && filt[3].eq_ignore_ascii_case(&b'e')
+                    {
+                        out.push(RawFinding {
+                            layer: AnalysisLayer::CsmiTier1,
+                            violation: ViolationKind::CrossSiteScripting,
+                            rule_tag: "tier1_html_unescaped_template_filter".to_string(),
+                            span,
+                            line_override: None,
+                            message:
+                                "Tier-1 HTML template: unescaped `|safe` filter inside HTML tag"
+                                    .to_string(),
+                        });
+                        return;
+                    }
+                }
+                i = j + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
 /// Gated M3-HTML: Verified HTML grammar AST breakout (requires real HTML opening tag
 /// `<[a-zA-Z]...` AND either closing tag `</tag>`, tag attribute ` attr=`, or leading HTML tag
 /// `<br>`/`<p>`/`<div>`; excludes regex named groups `(?P<...>)` and `__repr__`/`__str__`).
@@ -742,7 +791,9 @@ pub fn check_html_template_breakout(
                 if seg.is_direct_raw() {
                     has_direct_hole = true;
                     holes.push((idx, alphabet.may));
-                } else if matches!(language, "java" | "csharp") && seg.is_sql_ldap_xpath_raw() {
+                } else if !matches!(language, "c" | "cpp" | "php" | "php_only")
+                    && seg.is_sql_ldap_xpath_raw()
+                {
                     has_fresh_hole = true;
                     holes.push((idx, alphabet.may));
                 }
@@ -761,9 +812,9 @@ pub fn check_html_template_breakout(
             return;
         }
     } else if has_fresh_hole {
-        // Strict FreshExt HTML gate: requires an explicit leading HTML tag (`"<br>..." + data`)
-        // or complete closing tag / attribute markup so plain prose never fires.
-        if !leading_tag {
+        // Strict FreshExt HTML gate: Java/C# require leading HTML tag; dynamic languages
+        // require BOTH leading tag AND closing tag / attribute (`<div>...</div>`) so plain prose never fires.
+        if !leading_tag || (!matches!(language, "java" | "csharp") && !close_or_attr) {
             return;
         }
     } else {

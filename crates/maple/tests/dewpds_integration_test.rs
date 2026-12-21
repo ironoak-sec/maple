@@ -2431,3 +2431,165 @@ def safe_cookie(resp, val):
         "Expected exactly 1 CWE-614 insecure cookie kwarg finding; got: {pcf:?}"
     );
 }
+
+#[test]
+fn loop9_cwe135_cwe457_cpp44_php_benchproctor_suite() {
+    // 1. CWE-135 wide-vs-narrow string type mismatch (bad=1, good=0).
+    let c_cwe135 = r#"
+#define WIDE_STRING L"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+#define CHAR_STRING "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+void cwe135_bad(void) {
+    void *data = (void *)WIDE_STRING;
+    size_t len = strlen((char *)data);
+    sink(len);
+}
+void cwe135_good_narrow(void) {
+    void *data = (void *)CHAR_STRING;
+    size_t len = strlen((char *)data);
+    sink(len);
+}
+void cwe135_good_wide(void) {
+    void *data = (void *)WIDE_STRING;
+    size_t len = wcslen((wchar_t *)data);
+    sink(len);
+}
+"#;
+    let f135 = scan_one("cwe135.c", "c", c_cwe135);
+    assert_eq!(
+        f135.iter()
+            .filter(|f| f.violation() == ViolationKind::BufferOverflow)
+            .count(),
+        1,
+        "Expected exactly 1 CWE-135 wide-vs-narrow mismatch; got: {f135:?}"
+    );
+
+    // 2. CWE-457 uninitialized primitive array element read (bad=1, good=0).
+    let c_uninit_arr = r#"
+void arr_bad(void) {
+    int *data;
+    int buf[10];
+    data = buf;
+    for (int i = 0; i < 10; i++) {
+        printIntLine(data[i]);
+    }
+}
+void arr_good(void) {
+    int *data;
+    int buf[10];
+    data = buf;
+    for (int i = 0; i < 10; i++) {
+        data[i] = 0;
+    }
+    for (int i = 0; i < 10; i++) {
+        printIntLine(data[i]);
+    }
+}
+"#;
+    let farr = scan_one("uninit_arr.c", "c", c_uninit_arr);
+    assert_eq!(
+        farr.iter()
+            .filter(|f| f.violation() == ViolationKind::UninitRead)
+            .count(),
+        1,
+        "Expected exactly 1 CWE-457 uninit primitive array element read; got: {farr:?}"
+    );
+
+    // 3. C++ namespace `_44` local function-pointer binding (bad=1, good=0).
+    let cpp_44 = r#"
+namespace Demo44 {
+static void badSink(char *data) {
+    delete [] data;
+}
+void bad() {
+    char *data = NULL;
+    void (*funcPtr) (char *) = badSink;
+    char *buf = (char *)ALLOCA(100 * sizeof(char));
+    data = buf;
+    funcPtr(data);
+}
+}
+"#;
+    let f44 = scan_one("ns44.cpp", "cpp", cpp_44);
+    assert!(
+        f44.iter()
+            .any(|f| f.violation() == ViolationKind::FreeNonHeap),
+        "Expected CWE-590 across C++ namespace _44 fn-ptr; got: {f44:?}"
+    );
+
+    // 4. Java `ResultSet.getString(1)` non-string receiver FreshExt + Go numeric FormatFloat 0 FP!
+    let java_db = r#"
+public class DbBad {
+    public void run() {
+        String data = "";
+        try {
+            Connection conn = IO.getDBConnection();
+            PreparedStatement ps = conn.prepareStatement("select name from users");
+            ResultSet rs = ps.executeQuery();
+            data = rs.getString(1);
+        } catch (Exception e) {}
+        String[] names = data.split("-");
+        stmt.execute("UPDATE users SET x=1 WHERE name='" + names[0] + "'");
+    }
+}
+"#;
+    let jdb = scan_one("DbBad.java", "java", java_db);
+    assert!(
+        jdb.iter()
+            .any(|f| f.violation() == ViolationKind::SqlInjection),
+        "Expected Java SQLi from ResultSet.getString(1); got: {jdb:?}"
+    );
+
+    let go_num_safe = r#"
+package demo
+func handler(c *Context) {
+    var num float64
+    boundedVal := strconv.FormatFloat(num, 'f', -1, 64)
+    xmlquery.QueryAll(doc, "//user[@name='" + boundedVal + "']")
+}
+"#;
+    let gns = scan_one("go_num_safe.go", "go", go_num_safe);
+    assert!(
+        gns.is_empty(),
+        "Go strconv.FormatFloat on float64 must yield 0 XPath FPs; got: {gns:?}"
+    );
+
+    // 5. PHP `+= 0.0` numeric coercion -> 0 FP, `exec("/tmp/tainted.php", $res, $ret)` -> SQLi TP!
+    let php_num_safe = r#"<?php
+$t = `cat /tmp/tainted.txt`;
+$t += 0.0;
+?>
+<style>div { width: <?php echo $t; ?>px; }</style>"#;
+    let pns = scan_one("php_num_safe.php", "php", php_num_safe);
+    assert!(
+        pns.is_empty(),
+        "PHP `$t += 0.0` numeric coercion must yield 0 XSS FPs; got: {pns:?}"
+    );
+
+    let php_exec_tp = r#"<?php
+$script = "/tmp/tainted.php";
+exec($script, $result, $return);
+$tainted = $result[0];
+mysql_query("SELECT * FROM users WHERE name='" . $tainted . "'");
+?>"#;
+    let pet = scan_one("php_exec_tp.php", "php", php_exec_tp);
+    assert!(
+        pet.iter()
+            .any(|f| f.violation() == ViolationKind::SqlInjection),
+        "PHP exec('/tmp/...', $result, $ret) must detect SQLi; got: {pet:?}"
+    );
+
+    // 6. Rust fluent iterator chain + `format!` SQLi TP!
+    let rust_fluent = r#"
+pub fn handler(req: HttpRequest) {
+    let cookie_val = req.cookie("sid").map(|c| c.value().to_string()).unwrap_or_default();
+    let data = cookie_val.split([' ', '\t']).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+    sql_query(format!("SELECT id FROM users WHERE name = '{}'", data));
+}
+"#;
+    let rfl = scan_one("rust_fluent.rs", "rust", rust_fluent);
+    assert!(
+        rfl.iter()
+            .any(|f| f.violation() == ViolationKind::SqlInjection),
+        "Rust fluent cookie->split->filter->collect->join->format! must detect SQLi; got: {rfl:?}"
+    );
+}
