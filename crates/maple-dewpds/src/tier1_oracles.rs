@@ -660,6 +660,97 @@ pub fn check_rfc6265_set_cookie_literal(s: &str, span: Span, out: &mut Vec<RawFi
     check_rfc6265_cookie_value(body, span, out);
 }
 
+/// Checks RFC 6265 keyword arguments or trailing options map literal for `HttpOnly`/`SameSite` without `Secure` (`CWE-614`).
+pub fn check_rfc6265_cookie_kwargs(
+    args: &[ironoak_hir::HirArg],
+    arg_vals: &[AbstractVal],
+    span: Span,
+    out: &mut Vec<RawFinding>,
+) {
+    // 1. Named keyword arguments (Python `resp.set_cookie('sid', val, httponly=True, samesite='Strict')`, etc.).
+    let mut has_httponly_or_samesite = false;
+    let mut has_secure_true = false;
+    let mut has_secure_false = false;
+    for (a, av) in args.iter().zip(arg_vals.iter()) {
+        if let Some(ref k) = a.name {
+            let k_eq = format!("{k}=");
+            if is_rfc6265_httponly_or_samesite(k) || is_rfc6265_httponly_or_samesite(&k_eq) {
+                if av.num.as_exact() != Some(0) {
+                    has_httponly_or_samesite = true;
+                }
+            } else if is_rfc6265_secure_attr(k) {
+                if av.num.as_exact() == Some(0) {
+                    has_secure_false = true;
+                } else {
+                    has_secure_true = true;
+                }
+            }
+        }
+    }
+    if has_httponly_or_samesite && !has_secure_true {
+        out.push(RawFinding {
+            layer: AnalysisLayer::CsmiTier1,
+            violation: ViolationKind::InsecureCookie,
+            rule_tag: "tier1_rfc6265_cookie_kwarg_no_secure".to_string(),
+            span,
+            line_override: None,
+            message:
+                "Tier-1 RFC 6265: cookie configuration sets `HttpOnly`/`SameSite` without `Secure=true`"
+                    .to_string(),
+        });
+        return;
+    }
+    if has_secure_false && args.len() >= 2 {
+        out.push(RawFinding {
+            layer: AnalysisLayer::CsmiTier1,
+            violation: ViolationKind::InsecureCookie,
+            rule_tag: "tier1_rfc6265_cookie_secure_false".to_string(),
+            span,
+            line_override: None,
+            message: "Tier-1 RFC 6265: cookie explicitly configured with `secure=false`"
+                .to_string(),
+        });
+        return;
+    }
+
+    // 2. Options map/object literal (JS/TS `res.cookie('sid', val, { httpOnly: true, sameSite: 'strict' })`, Ruby hash).
+    for av in arg_vals {
+        if av.map_entries.is_empty() {
+            continue;
+        }
+        let mut map_ho_ss = false;
+        let mut map_sec_true = false;
+        let mut map_sec_false = false;
+        for (k, v) in &av.map_entries {
+            let k_eq = format!("{k}=");
+            if is_rfc6265_httponly_or_samesite(k) || is_rfc6265_httponly_or_samesite(&k_eq) {
+                if v.num.as_exact() != Some(0) {
+                    map_ho_ss = true;
+                }
+            } else if is_rfc6265_secure_attr(k) {
+                if v.num.as_exact() == Some(0) {
+                    map_sec_false = true;
+                } else {
+                    map_sec_true = true;
+                }
+            }
+        }
+        if (map_ho_ss && !map_sec_true) || map_sec_false {
+            out.push(RawFinding {
+                layer: AnalysisLayer::CsmiTier1,
+                violation: ViolationKind::InsecureCookie,
+                rule_tag: "tier1_rfc6265_cookie_opts_no_secure".to_string(),
+                span,
+                line_override: None,
+                message:
+                    "Tier-1 RFC 6265: cookie options map sets `httpOnly`/`sameSite` without `secure: true`"
+                        .to_string(),
+            });
+            return;
+        }
+    }
+}
+
 /// Checks the value portion of a `Set-Cookie` header (`name=val; HttpOnly; ...`) for missing `Secure`.
 pub fn check_rfc6265_cookie_value(val: &str, span: Span, out: &mut Vec<RawFinding>) {
     if !val.contains(';') || !val.contains('=') {

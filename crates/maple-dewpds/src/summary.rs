@@ -63,6 +63,7 @@ impl ParamPrecond {
 /// Compositional function summary `Sigma_f = <P_req, Q_post>`.
 #[derive(Clone, Debug, Default)]
 pub struct FnSummary {
+    pub file_id: usize,
     pub name: String,
     pub class_name: Option<String>,
     pub frees_params: Vec<usize>,
@@ -75,6 +76,12 @@ pub struct FnSummary {
     pub return_const_bool: Option<bool>,
     pub cond_return: Option<CondReturnKind>,
     pub returns_param_idx: Option<usize>,
+    /// Constructor/setter parameter-to-receiver-field map (`param_idx -> field_name`, e.g. `$this->data = $input`).
+    pub ctor_param_to_field: BTreeMap<usize, String>,
+    /// Getter method returning receiver field directly (`return $this->data;`).
+    pub returns_field: Option<String>,
+    /// Receiver fields overwritten by an opaque call inside this method (`$this->data = opaque($this->data)`).
+    pub opaque_mutates_fields: BTreeSet<String>,
     pub output_endo: Option<AlphabetEndomorphism>,
     pub always_terminates: bool,
     /// Go `(T, error)`: true iff function has a reachable `return nil, <non-nil>` path.
@@ -292,6 +299,7 @@ impl StructSchema {
 
 #[derive(Clone, Debug, Default)]
 pub struct SummaryTable {
+    pub by_file: BTreeMap<(usize, Option<String>, String), FnSummary>,
     pub by_qualified: BTreeMap<(Option<String>, String), FnSummary>,
     pub by_name: BTreeMap<String, FnSummary>,
     pub ambiguous_names: BTreeSet<String>,
@@ -300,12 +308,19 @@ pub struct SummaryTable {
 
 impl SummaryTable {
     pub fn insert(&mut self, summary: FnSummary) {
+        self.by_file.insert(
+            (
+                summary.file_id,
+                summary.class_name.clone(),
+                summary.name.clone(),
+            ),
+            summary.clone(),
+        );
         self.by_qualified.insert(
             (summary.class_name.clone(), summary.name.clone()),
             summary.clone(),
         );
         if self.by_name.contains_key(&summary.name) {
-            // Keep first or overwrite cleanly if same class; mark ambiguous only when distinct classes collide.
             let prev_cls = self
                 .by_name
                 .get(&summary.name)
@@ -315,6 +330,35 @@ impl SummaryTable {
             }
         }
         self.by_name.insert(summary.name.clone(), summary);
+    }
+
+    /// File-preferring lookup: resolves same-file helpers (`badSource`/`goodG2BSource`/`badSink`)
+    /// unambiguously even inside 4,000-file benchmark chunks before falling back to workspace lookup!
+    pub fn lookup_in_file(
+        &self,
+        file_id: usize,
+        class_hint: Option<&str>,
+        fn_name: &str,
+    ) -> Option<&FnSummary> {
+        if let Some(cls) = class_hint {
+            if let Some(s) =
+                self.by_file
+                    .get(&(file_id, Some(cls.to_string()), fn_name.to_string()))
+            {
+                return Some(s);
+            }
+            if let Some(short) = cls.rsplit('.').next()
+                && let Some(s) =
+                    self.by_file
+                        .get(&(file_id, Some(short.to_string()), fn_name.to_string()))
+            {
+                return Some(s);
+            }
+        }
+        if let Some(s) = self.by_file.get(&(file_id, None, fn_name.to_string())) {
+            return Some(s);
+        }
+        self.lookup(class_hint, fn_name)
     }
 
     /// Looks up a function/method summary with CHA/RTA base-class traversal.
@@ -667,7 +711,7 @@ fn extract_ctor_receiver_fields(
     let mut out = BTreeMap::new();
     for (k, mut v) in env.vars {
         if let Some((root, _)) = k.split_once('.')
-            && is_receiver_ident(root)
+            && is_receiver_ident(root.trim_start_matches('$'))
         {
             // NEVER propagate `Typestate::Null` or `Typestate::Uninit` from `__init__`/`__construct`
             // into sibling methods (classes routinely initialize `self.x = None` and populate in `setup()`).
@@ -729,6 +773,7 @@ fn summarize_fn(
     let language = gf.language;
     let source = gf.source.as_str();
     let mut sum = FnSummary {
+        file_id: gf.file_id,
         name: f.name.clone(),
         class_name,
         ..FnSummary::default()
@@ -837,6 +882,25 @@ fn summarize_fn(
         expr_depth: 0,
     };
     exec_stmts(&f.body, &mut env, &mut ctx);
+
+    // Record OOP receiver-field summaries (`$this->data = $input`, `return $this->data`,
+    // and `$this->data = opaque($this->data)` for PHP/Java/C#/Python OOP getter/sanitizer tracking).
+    for (k, v) in &env.vars {
+        if let Some((recv, field)) = k.split_once('.')
+            && is_receiver_ident(recv.trim_start_matches('$'))
+        {
+            if let Some(ptag) = v.param_tag {
+                sum.ctor_param_to_field.insert(ptag, field.to_string());
+            }
+            if v.str_val.passed_opaque_call() {
+                sum.opaque_mutates_fields.insert(field.to_string());
+            }
+        }
+    }
+    collect_opaque_receiver_field_mutations(&f.body, &mut sum.opaque_mutates_fields);
+    if let Some(ret_field) = detect_simple_receiver_field_return(&f.body) {
+        sum.returns_field = Some(ret_field);
+    }
 
     // Record C++ reference-parameter out-values (`_43` flow variant: `goodG2BSource(int &data)` / `badSource(int &data)`).
     for &pidx in &sum.mutates_ref_params {
@@ -1734,6 +1798,82 @@ fn narrow_iv_guard(
         }
         _ => None,
     }
+}
+
+fn collect_opaque_receiver_field_mutations(stmts: &[HirStmt], out: &mut BTreeSet<String>) {
+    for st in stmts {
+        match st {
+            HirStmt::Assign {
+                target: HirTarget::Field { base, field },
+                value:
+                    HirExpr::Call {
+                        args,
+                        is_new: false,
+                        ..
+                    },
+                ..
+            } => {
+                if !args.is_empty()
+                    && let HirExpr::Ident { name, .. } = base.as_ref()
+                    && is_receiver_ident(name.trim_start_matches('$'))
+                {
+                    out.insert(field.clone());
+                }
+            }
+            HirStmt::Expr {
+                expr:
+                    HirExpr::AssignExpr {
+                        target: HirTarget::Field { base, field },
+                        value,
+                        ..
+                    },
+                ..
+            } => {
+                if matches!(value.as_ref(), HirExpr::Call { args, is_new: false, .. } if !args.is_empty())
+                    && let HirExpr::Ident { name, .. } = base.as_ref()
+                    && is_receiver_ident(name.trim_start_matches('$'))
+                {
+                    out.insert(field.clone());
+                }
+            }
+            HirStmt::Block { stmts: inner, .. } => {
+                collect_opaque_receiver_field_mutations(inner, out);
+            }
+            HirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_opaque_receiver_field_mutations(then_body, out);
+                collect_opaque_receiver_field_mutations(else_body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn detect_simple_receiver_field_return(stmts: &[HirStmt]) -> Option<String> {
+    for st in stmts {
+        match st {
+            HirStmt::Return {
+                value: Some(HirExpr::Field { base, field, .. }),
+                ..
+            } => {
+                if let HirExpr::Ident { name, .. } = base.as_ref()
+                    && is_receiver_ident(name.trim_start_matches('$'))
+                {
+                    return Some(field.clone());
+                }
+            }
+            HirStmt::Block { stmts: inner, .. } => {
+                if let Some(f) = detect_simple_receiver_field_return(inner) {
+                    return Some(f);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn split_c_field_decl(decl: &str) -> Option<(String, String)> {

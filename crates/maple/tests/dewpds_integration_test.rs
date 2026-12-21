@@ -2247,3 +2247,187 @@ def handler(param):
         "Python `if '\\'' in bar: return` must exclude SINGLE_QUOTE and yield 0 XPath FPs; got: {pof:?}"
     );
 }
+
+#[test]
+fn loop8_interproc_goto_php_benchproctor_suite() {
+    // 1. C/C++ `_18` goto + `_21` static flag + `_44` fn-ptr + `_45` file-static + `CWE-170` missing NUL + `CWE-457` `_12`!
+    let c_goto_tp = r#"
+#define CMD_BIN "/bin/sh"
+#define CMD_FLAG "-c"
+void cmd_goto_bad(void) {
+    char *data;
+    char buf[100] = "ls ";
+    data = buf;
+    goto source;
+source:
+    fgets(data + 3, 96, stdin);
+    goto sink;
+sink:
+    execl(CMD_BIN, CMD_BIN, CMD_FLAG, data, NULL);
+}
+"#;
+    let gtp = scan_one("c_goto_tp.c", "c", c_goto_tp);
+    assert!(
+        gtp.iter()
+            .any(|f| f.violation() == ViolationKind::CommandInjection),
+        "Expected CWE-78 across `_18` goto source->sink; got: {gtp:?}"
+    );
+
+    let c_cwe170 = r#"
+void cwe170_bad(void) {
+    char src[150], dest[100];
+    int i;
+    memset(src, 'A', 149);
+    src[149] = '\0';
+    for (i = 0; i < 99; i++) {
+        dest[i] = src[i];
+    }
+    printLine(dest);
+}
+void cwe170_good(void) {
+    char src[150], dest[100];
+    int i;
+    memset(src, 'A', 149);
+    src[149] = '\0';
+    for (i = 0; i < 99; i++) {
+        dest[i] = src[i];
+    }
+    dest[99] = '\0';
+    printLine(dest);
+}
+"#;
+    let f170 = scan_one("cwe170.c", "c", c_cwe170);
+    assert_eq!(
+        f170.iter()
+            .filter(|f| f.violation() == ViolationKind::OutOfBoundsRead)
+            .count(),
+        1,
+        "Expected exactly 1 CWE-170 missing-NUL finding (bad=1, good=0); got: {f170:?}"
+    );
+
+    let c_cwe457 = r#"
+void cwe457_bad(void) {
+    char *data;
+    if (coin()) {
+        ;
+    } else {
+        data = "ok";
+    }
+    if (coin()) {
+        printLine(data);
+    }
+}
+void cwe457_good(void) {
+    char *data;
+    if (coin()) {
+        ;
+    } else {
+        data = "ok";
+    }
+    if (coin()) {
+        data = "ok";
+        printLine(data);
+    }
+}
+"#;
+    let f457 = scan_one("cwe457.c", "c", c_cwe457);
+    assert_eq!(
+        f457.iter()
+            .filter(|f| f.violation() == ViolationKind::UninitRead)
+            .count(),
+        1,
+        "Expected exactly 1 CWE-457 correlated uninit finding (bad=1, good=0); got: {f457:?}"
+    );
+
+    // 2. PHP `(float)` cast safe in `<style>`, OOP sanitizer/getter (`0` FP), and `$array[] = $_GET` (`1` TP)!
+    let php_oop_safe = r#"<?php
+$t = $_GET['q'];
+class Box {
+    private $v;
+    public function __construct($in) { $this->v = $in; }
+    public function clean() { $this->v = escape_sql($this->v); }
+    public function get() { return $this->v; }
+}
+$b = new Box($t);
+$b->clean();
+$s = $b->get();
+mysql_query("SELECT * FROM users WHERE name='" . $s . "'");
+$num = (float)$t;
+?>
+<style>body { width: <?php echo $num; ?>px; }</style>
+"#;
+    let pos = scan_one("php_oop_safe.php", "php", php_oop_safe);
+    assert!(
+        pos.is_empty(),
+        "PHP OOP sanitizer+getter and (float) cast in <style> must yield 0 FPs; got: {pos:?}"
+    );
+
+    let php_arr_tp = r#"<?php
+$arr = array();
+$arr[] = 'safe';
+$arr[] = $_GET['userData'];
+$arr[] = 'safe';
+$tainted = $arr[1];
+mysql_query("SELECT * FROM users WHERE name='" . $tainted . "'");
+?>"#;
+    let pat = scan_one("php_arr_tp.php", "php", php_arr_tp);
+    assert!(
+        pat.iter()
+            .any(|f| f.violation() == ViolationKind::SqlInjection),
+        "PHP $arr[] push-index tracking must detect SQLi on $arr[1]; got: {pat:?}"
+    );
+
+    // 3. Bash `$(printf "%.6f" ...)` + trailing `|| { exit 1; }` -> 0 FP!
+    let bash_printf = r#"#!/bin/bash
+run_safe() {
+  user_input="$HTTP_AUTHORIZATION"
+  coerced=$(printf "%.6f" "$user_input" 2>/dev/null) || { echo "err" >&2; exit 1; }
+  xmllint --xpath "//user[name='$coerced']" /var/data/users.xml
+}
+"#;
+    let bpf = scan_one("bash_printf.sh", "bash", bash_printf);
+    assert!(
+        bpf.is_empty(),
+        "Bash numeric printf coercion with trailing || exit must yield 0 FPs; got: {bpf:?}"
+    );
+
+    // 4. C POSIX `regcomp` + `regexec` + `snprintf` path -> 0 FP!
+    let c_regex_safe = r#"
+void safe_path(void) {
+    char buf[256];
+    fgets(buf, sizeof(buf), stdin);
+    const char *data = buf;
+    const char *arg = data;
+    regex_t re;
+    if (regcomp(&re, "^(asc|desc|name|created)$", REG_EXTENDED) == 0) {
+        if (regexec(&re, data, 0, NULL, 0) != 0) arg = "asc";
+        regfree(&re);
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "/var/app/data/%s", arg);
+    remove(path);
+}
+"#;
+    let crf = scan_one("c_regex_safe.c", "c", c_regex_safe);
+    assert!(
+        crf.is_empty(),
+        "C POSIX regcomp/regexec anchored regex guard must yield 0 path-traversal FPs; got: {crf:?}"
+    );
+
+    // 5. Python RFC 6265 `set_cookie(..., httponly=True, samesite='Strict')` missing `secure` -> CWE-614 (1 TP, 0 FP with secure=True)!
+    let py_cookie = r#"
+def vuln_cookie(resp, val):
+    resp.set_cookie("session", val, httponly=True, samesite="Strict")
+
+def safe_cookie(resp, val):
+    resp.set_cookie("session", val, secure=True, httponly=True, samesite="Strict")
+"#;
+    let pcf = scan_one("py_cookie.py", "python", py_cookie);
+    assert_eq!(
+        pcf.iter()
+            .filter(|f| f.violation() == ViolationKind::InsecureCookie)
+            .count(),
+        1,
+        "Expected exactly 1 CWE-614 insecure cookie kwarg finding; got: {pcf:?}"
+    );
+}

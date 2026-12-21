@@ -50,7 +50,7 @@ use crate::summary::{CondReturnKind, SummaryTable, WorkspaceSummary};
 use crate::tier1_oracles::{
     check_http_header_key_value, check_http_header_template, check_jca_cipher_transform_literal,
     check_ldap_filter_breakout, check_pem_private_key_literal, check_rfc3986_query_splitting,
-    check_rfc6265_cookie_value, check_rfc6265_set_cookie_literal,
+    check_rfc6265_cookie_kwargs, check_rfc6265_cookie_value, check_rfc6265_set_cookie_literal,
     check_root_anchored_path_traversal, check_xpath_predicate_breakout,
 };
 
@@ -466,7 +466,6 @@ fn run_caller_collector(
     }
     let mut dummy = Vec::new();
     let empty_w = BTreeMap::new();
-    let empty_f = BTreeMap::new();
     let empty_ext = BTreeSet::new();
     let mut ctx = AnalyzeContext {
         language: hir.language,
@@ -482,7 +481,7 @@ fn run_caller_collector(
         in_repr_or_str: false,
         fn_name: &f.name,
         fmt_witnesses: &empty_w,
-        file_fns: &empty_f,
+        file_fns: fae.file_fns,
         external_imports: fae
             .ws
             .file_external_imports
@@ -509,6 +508,28 @@ fn record_calls_in_stmts(
             HirStmt::Expr { expr, .. } => {
                 record_calls_in_expr(expr, env, ctx, defined, track_keys, out);
                 let _ = eval_expr(expr, env, ctx);
+            }
+            HirStmt::Assign { value, .. } => {
+                record_calls_in_expr(value, env, ctx, defined, track_keys, out);
+                exec_stmt(st, env, ctx);
+            }
+            HirStmt::VarDecl {
+                init: Some(value), ..
+            } => {
+                record_calls_in_expr(value, env, ctx, defined, track_keys, out);
+                exec_stmt(st, env, ctx);
+            }
+            HirStmt::Label {
+                stmt: Some(inner), ..
+            } => {
+                record_calls_in_stmts(
+                    std::slice::from_ref(inner.as_ref()),
+                    env,
+                    ctx,
+                    defined,
+                    track_keys,
+                    out,
+                );
             }
             HirStmt::If {
                 cond,
@@ -618,10 +639,11 @@ fn record_calls_in_expr(
                     *dst = dst.join(src);
                 }
             }
-            // Capture tracked global/static/class-field values at the call site (`_21` & `_45`).
+            // Capture tracked global/static/class-field values at the call site (`_21` & `_45`),
+            // including uninitialized file-scope C `static` variables written before the call!
             let f_entry = out.fields.entry(fn_n).or_default();
-            for k in track_keys {
-                if let Some(v) = env.vars.get(k) {
+            for (k, v) in &env.vars {
+                if track_keys.contains(k) || !env.local_vars.contains(k) {
                     f_entry
                         .entry(k.clone())
                         .and_modify(|prev| *prev = prev.join(v))
@@ -738,9 +760,21 @@ fn analyze_function(
             if !matches!(cp.typestate, Typestate::Unknown | Typestate::Uninit) {
                 av.typestate = cp.typestate.clone();
             }
-            if cp.str_val.as_const().is_some() || cp.str_val.is_direct_raw() {
+            if cp.str_val.as_const().is_some() || cp.str_val.is_sql_ldap_xpath_raw() {
                 av.str_val = cp.str_val.clone();
             }
+            if cp.alloc_origin != AllocOrigin::Unknown {
+                av.alloc_origin = cp.alloc_origin;
+            }
+            av.may_be_non_heap = av.may_be_non_heap || cp.may_be_non_heap;
+            av.known_str_len = av.known_str_len.or(cp.known_str_len);
+            av.from_calloc_unchecked = av.from_calloc_unchecked || cp.from_calloc_unchecked;
+            av.is_local_fresh_ext = av.is_local_fresh_ext || cp.is_local_fresh_ext;
+            av.is_heap_alloc = av.is_heap_alloc || cp.is_heap_alloc;
+            av.alloc_id = av.alloc_id.or(cp.alloc_id);
+            av.float_const = av.float_const.or(cp.float_const);
+            av.missing_nul_term = av.missing_nul_term || cp.missing_nul_term;
+            av.may_be_uninit = av.may_be_uninit || cp.may_be_uninit;
             av.checked_lower_nonneg = av.checked_lower_nonneg || cp.checked_lower_nonneg;
             av.checked_upper = av.checked_upper || cp.checked_upper;
             av.checked_nonzero = av.checked_nonzero || cp.checked_nonzero;
@@ -1328,21 +1362,56 @@ fn expr_has_neg_check(expr: &HirExpr) -> bool {
 }
 
 pub fn exec_stmts(stmts: &[HirStmt], env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
+    let has_goto = stmts.iter().any(|s| matches!(s, HirStmt::Goto { .. }));
+    let label_pos: BTreeMap<&str, usize> = if has_goto {
+        stmts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match s {
+                HirStmt::Label { name, .. } => Some((name.as_str(), i)),
+                _ => None,
+            })
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let mut visited_labels: BTreeSet<&str> = BTreeSet::new();
+    let mut jumps = 0usize;
+    let mut arrived_via_goto = false;
+
     let mut idx = 0usize;
     while idx < stmts.len() {
         let st = &stmts[idx];
+        if let HirStmt::Goto { label, .. } = st
+            && env.reachable
+            && jumps < 32
+            && let Some(&target) = label_pos.get(label.as_str())
+            && visited_labels.insert(label.as_str())
+        {
+            idx = target;
+            jumps += 1;
+            arrived_via_goto = true;
+            continue;
+        }
         if matches!(st, HirStmt::Label { .. }) {
+            let from_goto = arrived_via_goto;
+            arrived_via_goto = false;
             env.reachable = true;
-            for v in env.vars.values_mut() {
-                if matches!(
-                    v.typestate,
-                    Typestate::Null | Typestate::Uninit | Typestate::Freed
-                ) {
-                    v.typestate = Typestate::Unknown;
+            if !from_goto {
+                for v in env.vars.values_mut() {
+                    if matches!(
+                        v.typestate,
+                        Typestate::Null | Typestate::Uninit | Typestate::Freed
+                    ) {
+                        v.typestate = Typestate::Unknown;
+                    }
+                    v.may_be_uninit = false;
                 }
+                env.derefed_before_null_check.clear();
+                env.guard_worlds.clear();
             }
-            env.derefed_before_null_check.clear();
-            env.guard_worlds.clear();
+        } else {
+            arrived_via_goto = false;
         }
         if !env.reachable {
             break;
@@ -1593,6 +1662,8 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                 // C++ `_33` reference alias (`T &ref = data;`): bind `ref` directly to `data`.
                 if is_cpp_ref_alias && let HirExpr::Ident { name: src_name, .. } = init_expr {
                     v.ref_alias_of = Some(src_name.clone());
+                } else if let HirExpr::Ident { name: src_name, .. } = init_expr {
+                    v.str_source_var = Some(src_name.clone());
                 }
                 // W2a-strict on declaration init (`int data = atoi(buf);`).
                 if matches!(ctx.language, "c" | "cpp")
@@ -1854,7 +1925,10 @@ fn exec_go_tuple_bind(
     // Go multi-value calls lower `return a, err` as a Comma whose last value is `err` (often `nil`).
     // Never seed the 1st return slot `v0` from the `err` slot's `Typestate::Null`!
     let mut v0 = AbstractVal::unknown();
-    let sum_opt = callee_name.and_then(|cname| ctx.summaries.lookup(None, cname));
+    let sum_opt = callee_name.and_then(|cname| {
+        ctx.summaries
+            .lookup_in_file(ctx.graph_file.file_id, None, cname)
+    });
     let is_non_error_tuple = sum_opt.is_some_and(|s| s.go_second_return_is_error == Some(false));
     let is_non_ptr_first = sum_opt.is_some_and(|s| s.go_first_return_is_ptr == Some(false));
 
@@ -1948,6 +2022,7 @@ fn make_uninit_decl_val(
             && (ty.is_primitive_scalar() || ty.is_pointer())
         {
             v.typestate = Typestate::Uninit;
+            v.may_be_uninit = true;
         }
     }
     v
@@ -2273,9 +2348,13 @@ fn bind_target(
                 if let Some(k) = idx_val.num.as_exact()
                     && k >= 0
                     && let Some(v) = env.vars.get_mut(name)
-                    && v.known_str_len.is_some_and(|prev| k <= prev)
                 {
-                    v.known_str_len = Some(k);
+                    v.missing_nul_term = false;
+                    if v.known_str_len.is_some_and(|prev| k <= prev) {
+                        v.known_str_len = Some(k);
+                    }
+                } else if let Some(v) = env.vars.get_mut(name) {
+                    v.missing_nul_term = false;
                 }
                 env.c_filled_char_bufs.insert(name.clone());
             }
@@ -2312,8 +2391,15 @@ fn bind_target(
             }
         }
         HirTarget::Destructure(items) => {
-            for item in items {
-                bind_target(item, AbstractVal::unknown(), span, env, ctx);
+            for (i, item) in items.iter().enumerate() {
+                let item_val = if let Some(el) = val.list_elems.get(i) {
+                    el.clone()
+                } else if i == 0 && val.str_val.is_sql_ldap_xpath_raw() {
+                    val.clone()
+                } else {
+                    AbstractVal::unknown()
+                };
+                bind_target(item, item_val, span, env, ctx);
             }
         }
         HirTarget::Wildcard => {}
@@ -2335,6 +2421,25 @@ fn exec_assign(
     env: &mut Env,
     ctx: &mut AnalyzeContext<'_>,
 ) {
+    if matches!(ctx.language, "php" | "php_only")
+        && matches!(op, AssignOp::Assign)
+        && let Some(raw) = ctx
+            .graph_file
+            .source
+            .get(span.start as usize..span.end as usize)
+        && let Some((lhs_part, _)) = raw.split_once('=')
+        && let Some(arr_name) = lhs_part.trim().strip_suffix("[]")
+    {
+        let arr_key = arr_name.trim().trim_start_matches('$').to_string();
+        let rhs = eval_expr(value, env, ctx);
+        let entry = env.vars.entry(arr_key).or_default();
+        let next_idx = entry.list_elems.len();
+        entry
+            .map_entries
+            .insert(next_idx.to_string(), Box::new(rhs.clone()));
+        entry.list_elems.push(rhs);
+        return;
+    }
     if matches!(target, HirTarget::Wildcard) && matches!(ctx.language, "c" | "cpp") {
         let rhs = eval_expr(value, env, ctx);
         if let Some(aid) = rhs.alloc_id {
@@ -2779,6 +2884,31 @@ fn exec_if(
         apply_kotlin_braceless_early_exit_guards(stmt_span, cond, env, ctx);
     }
 
+    // C/C++ POSIX `if (regcomp(&_re, "^(asc|desc)$", ...) == 0)`: a valid constant anchored
+    // regex literal always compiles, so record `_re`'s compiled pattern and execute the `then` branch!
+    if matches!(ctx.language, "c" | "cpp")
+        && let HirExpr::Binary {
+            op: BinOp::Eq,
+            left,
+            right,
+            ..
+        } = cond
+        && eval_pure_const_num(right, env, ctx.macros, ctx.language) == Some(0)
+        && let HirExpr::Call { args, .. } = left.as_ref()
+        && args.len() >= 2
+        && let HirExpr::AddressOf { expr: inner_re, .. } = &args[0].value
+        && let HirExpr::Ident { name: re_var, .. } = inner_re.as_ref()
+        && let HirExpr::Lit {
+            value: HirLiteral::Str(re_s),
+            ..
+        } = &args[1].value
+        && CharSet::from_anchored_regex_literal(re_s).is_some()
+    {
+        env.vars.entry(re_var.clone()).or_default().str_val = StringTemplate::Const(re_s.clone());
+        exec_stmts(then_body, env, ctx);
+        return;
+    }
+
     // 1. Layer B Epistemic checks BEFORE narrowing.
     if ctx.emit_findings {
         check_ax2_bitwise_null_guard(cond, ctx.findings);
@@ -3148,7 +3278,10 @@ fn eval_cond_static(cond: &HirExpr, env: &Env, ctx: &mut AnalyzeContext<'_>) -> 
                 HirExpr::Field { field, .. } => field.as_str(),
                 _ => return None,
             };
-            if let Some(sum) = ctx.summaries.lookup(None, fn_name) {
+            if let Some(sum) = ctx
+                .summaries
+                .lookup_in_file(ctx.graph_file.file_id, None, fn_name)
+            {
                 if let Some(b) = sum.return_const_bool {
                     return Some(b);
                 }
@@ -3160,7 +3293,10 @@ fn eval_cond_static(cond: &HirExpr, env: &Env, ctx: &mut AnalyzeContext<'_>) -> 
             }
             // Fallback for same-file class methods whose names may be ambiguous across the workspace (`_08`).
             for cls in &ctx.graph_file.hir.classes {
-                if let Some(sum) = ctx.summaries.lookup(Some(&cls.name), fn_name) {
+                if let Some(sum) =
+                    ctx.summaries
+                        .lookup_in_file(ctx.graph_file.file_id, Some(&cls.name), fn_name)
+                {
                     if let Some(b) = sum.return_const_bool {
                         return Some(b);
                     }
@@ -3376,10 +3512,19 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
             ..
         } => {
             let is_eq = matches!(op, BinOp::Eq | BinOp::Is);
-            let effective_true = match (
-                op,
-                eval_pure_const_num(right, env, ctx.macros, ctx.language),
-            ) {
+            let rhs_num = eval_pure_const_num(right, env, ctx.macros, ctx.language);
+            let posix_zero_match = matches!(ctx.language, "c" | "cpp")
+                && rhs_num == Some(0)
+                && matches!(
+                    left.as_ref(),
+                    HirExpr::Call { args, .. }
+                        if args.len() >= 3 && matches!(args[0].value, HirExpr::AddressOf { .. })
+                )
+                && ((matches!(op, BinOp::Eq) && truth) || (matches!(op, BinOp::Ne) && !truth));
+            if posix_zero_match && let HirExpr::Call { callee, args, .. } = left.as_ref() {
+                let _ = apply_m1_regex_guard(callee, args, env);
+            }
+            let effective_true = match (op, rhs_num) {
                 (BinOp::Eq, Some(1)) | (BinOp::Ne, Some(0)) => truth,
                 (BinOp::Eq, Some(0)) => !truth,
                 _ => false,
@@ -3838,44 +3983,70 @@ fn has_anchored_regex_arg(args: &[ironoak_hir::HirArg], env: &Env) -> bool {
     })
 }
 
-fn apply_m1_regex_guard(callee: &HirExpr, args: &[ironoak_hir::HirArg], env: &mut Env) -> bool {
-    let extract_re = |e: &HirExpr, env: &Env| -> Option<CharSet> {
-        let lit_str = match e {
-            HirExpr::Lit {
-                value: HirLiteral::Str(s),
-                ..
-            } => Some(s.clone()),
-            HirExpr::Lit {
-                value: HirLiteral::Regex { pattern, .. },
-                ..
-            } => Some(pattern.clone()),
-            HirExpr::Ident { name, .. } => env
-                .vars
-                .get(name)
-                .and_then(|v| v.str_val.as_const().map(str::to_string)),
-            _ => None,
-        };
-        lit_str
-            .as_deref()
-            .and_then(CharSet::from_anchored_regex_literal)
+fn extract_anchored_re_charset(e: &HirExpr, env: &Env) -> Option<CharSet> {
+    let lit_str = match e {
+        HirExpr::Lit {
+            value: HirLiteral::Str(s),
+            ..
+        } => Some(s.clone()),
+        HirExpr::Lit {
+            value: HirLiteral::Regex { pattern, .. },
+            ..
+        } => Some(pattern.clone()),
+        HirExpr::Ident { name, .. } => env
+            .vars
+            .get(name)
+            .and_then(|v| v.str_val.as_const().map(str::to_string)),
+        HirExpr::AddressOf { expr: inner, .. } => {
+            return extract_anchored_re_charset(inner, env);
+        }
+        HirExpr::Call { args, .. } if args.len() == 1 => {
+            return extract_anchored_re_charset(&args[0].value, env);
+        }
+        _ => None,
     };
+    lit_str
+        .as_deref()
+        .and_then(CharSet::from_anchored_regex_literal)
+}
 
-    // Method-receiver form: `data.matches("^...$")` OR `re.test(data)` / `re.MatchString(data)`.
+fn narrow_var_and_copies(var_key: &str, cs: CharSet, env: &mut Env) {
+    if let Some(v) = env.vars.get_mut(var_key) {
+        v.str_val = v.str_val.narrow_charset(cs);
+    }
+    let alias_keys: Vec<String> = env
+        .vars
+        .iter()
+        .filter_map(|(k, v)| {
+            if v.str_source_var.as_deref() == Some(var_key) {
+                Some(k.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    for ak in alias_keys {
+        if let Some(v) = env.vars.get_mut(&ak) {
+            v.str_val = v.str_val.narrow_charset(cs);
+        }
+    }
+}
+
+fn apply_m1_regex_guard(callee: &HirExpr, args: &[ironoak_hir::HirArg], env: &mut Env) -> bool {
+    // Method-receiver form: `data.matches("^...$")` OR `re.test(data)` / `regexp.MustCompile("^...$").MatchString(data)`.
     if let HirExpr::Field { base, .. } = callee
         && args.len() == 1
     {
-        if let Some(cs) = extract_re(&args[0].value, env)
+        if let Some(cs) = extract_anchored_re_charset(&args[0].value, env)
             && let Some(k) = expr_key(base)
-            && let Some(v) = env.vars.get_mut(&k)
         {
-            v.str_val = v.str_val.narrow_charset(cs);
+            narrow_var_and_copies(&k, cs, env);
             return true;
         }
-        if let Some(cs) = extract_re(base, env)
+        if let Some(cs) = extract_anchored_re_charset(base, env)
             && let Some(k) = expr_key(&args[0].value)
-            && let Some(v) = env.vars.get_mut(&k)
         {
-            v.str_val = v.str_val.narrow_charset(cs);
+            narrow_var_and_copies(&k, cs, env);
             return true;
         }
     }
@@ -3885,7 +4056,7 @@ fn apply_m1_regex_guard(callee: &HirExpr, args: &[ironoak_hir::HirArg], env: &mu
     }
     let mut regex_cs: Option<(usize, CharSet)> = None;
     for (idx, a) in args.iter().enumerate() {
-        if let Some(cs) = extract_re(&a.value, env) {
+        if let Some(cs) = extract_anchored_re_charset(&a.value, env) {
             regex_cs = Some((idx, cs));
             break;
         }
@@ -3895,10 +4066,8 @@ fn apply_m1_regex_guard(callee: &HirExpr, args: &[ironoak_hir::HirArg], env: &mu
             if idx == re_idx {
                 continue;
             }
-            if let Some(k) = expr_key(&a.value)
-                && let Some(v) = env.vars.get_mut(&k)
-            {
-                v.str_val = v.str_val.narrow_charset(cs);
+            if let Some(k) = expr_key(&a.value) {
+                narrow_var_and_copies(&k, cs, env);
             }
         }
         return true;
@@ -3917,7 +4086,11 @@ fn mark_opaque_predicate_args(
         HirExpr::Field { field, .. } => field.as_str(),
         _ => "",
     };
-    if ctx.summaries.lookup(None, fn_name).is_some() {
+    if ctx
+        .summaries
+        .lookup_in_file(ctx.graph_file.file_id, None, fn_name)
+        .is_some()
+    {
         return;
     }
     for a in args {
@@ -4191,9 +4364,17 @@ fn exec_loop(parts: LoopParts<'_>, env: &mut Env, ctx: &mut AnalyzeContext<'_>) 
             v.checked_upper = body_iv.may.hi < INF;
         }
         exec_stmts(parts.body, &mut body_env, ctx);
-        // R3 `M2` C/C++ byte-copy loop taint transfer (`for (...) dst[i] = src[i];`).
+        // R3 `M2` C/C++ byte-copy loop taint transfer & CWE-170 missing NUL-term detection.
         if matches!(ctx.language, "c" | "cpp") {
             propagate_c_byte_copy_loop(parts.body, &mut body_env);
+            let copy_iters = body_iv
+                .may
+                .hi
+                .saturating_sub(body_iv.may.lo)
+                .saturating_add(1);
+            if copy_iters >= 4 {
+                mark_c_loop_missing_nul_term(parts.body, copy_iters, &mut body_env);
+            }
         }
         let mut post_env = body_env;
         post_env.reachable = true;
@@ -4226,6 +4407,7 @@ fn exec_loop(parts: LoopParts<'_>, env: &mut Env, ctx: &mut AnalyzeContext<'_>) 
             if matches!(v.typestate, Typestate::Null | Typestate::Uninit) {
                 v.typestate = Typestate::Unknown;
             }
+            v.may_be_uninit = false;
             if !v.is_pointer
                 && !matches!(
                     v.typestate,
@@ -4856,7 +5038,14 @@ fn eval_expr_inner(
             ) && !parsed.is_pointer()
                 && !parsed.is_array()
             {
-                v.str_val = v.str_val.narrow_charset(CharSet::NUMERIC);
+                if matches!(ctx.language, "php" | "php_only") {
+                    v.str_val = v
+                        .str_val
+                        .narrow_charset(CharSet::DIGIT)
+                        .mark_passed_opaque_call();
+                } else {
+                    v.str_val = v.str_val.narrow_charset(CharSet::NUMERIC);
+                }
             }
             v
         }
@@ -5075,7 +5264,8 @@ fn eval_expr_inner(
             bv
         }
         HirExpr::Closure { params, body, .. } => {
-            if ctx.emit_findings && !body.is_empty() && ctx.expr_depth < MAX_EXPR_DEPTH / 2 {
+            let mut closure_ret: Option<AbstractVal> = None;
+            if !body.is_empty() && ctx.expr_depth < MAX_EXPR_DEPTH / 2 {
                 let mut inner_env = env.clone();
                 // Captured outer variables initialized to `null` (e.g. `let sub = null; onEvent(() => sub.retry)`)
                 // may be assigned before the callback executes asynchronously.
@@ -5101,6 +5291,7 @@ fn eval_expr_inner(
                         .vars
                         .insert(p.name.clone(), AbstractVal::entry_param(ty));
                 }
+                let mut ret_vals = Vec::new();
                 let mut sub_ctx = AnalyzeContext {
                     language: ctx.language,
                     graph_file: ctx.graph_file,
@@ -5108,8 +5299,8 @@ fn eval_expr_inner(
                     headers: ctx.headers,
                     summaries: ctx.summaries,
                     findings: ctx.findings,
-                    return_vals: None,
-                    emit_findings: true,
+                    return_vals: Some(&mut ret_vals),
+                    emit_findings: ctx.emit_findings,
                     strict_oom: ctx.strict_oom,
                     in_top_level: false,
                     in_repr_or_str: false,
@@ -5120,8 +5311,19 @@ fn eval_expr_inner(
                     expr_depth: ctx.expr_depth + 1,
                 };
                 exec_stmts(body, &mut inner_env, &mut sub_ctx);
+                if params.is_empty() && !ret_vals.is_empty() {
+                    let mut joined = ret_vals[0].clone();
+                    for rv in &ret_vals[1..] {
+                        joined = joined.join(rv);
+                    }
+                    closure_ret = Some(joined);
+                }
             }
-            AbstractVal::unknown()
+            let mut out = AbstractVal::unknown();
+            if let Some(cr) = closure_ret {
+                out.map_entries.insert("@c".to_string(), Box::new(cr));
+            }
+            out
         }
         HirExpr::Raw { text, .. } => {
             if let Some((b, f)) = text.trim().split_once('.')
@@ -5393,7 +5595,12 @@ fn eval_ident(name: &str, span: Span, env: &mut Env, ctx: &mut AnalyzeContext<'_
             }
         };
     }
-    if ctx.summaries.lookup(None, name).is_some() {
+    if ctx.file_fns.contains_key(name)
+        || ctx
+            .summaries
+            .lookup_in_file(ctx.graph_file.file_id, None, name)
+            .is_some()
+    {
         let mut a = AbstractVal::unknown();
         a.class_name = Some(name.to_string());
         return a;
@@ -5847,7 +6054,10 @@ fn eval_call(
         && !is_c_alloc(fn_name)
         && !is_c_free(fn_name)
         && !is_c_noreturn(fn_name)
-        && ctx.summaries.lookup(None, fn_name).is_none()
+        && ctx
+            .summaries
+            .lookup_in_file(ctx.graph_file.file_id, None, fn_name)
+            .is_none()
     {
         let first_is_fmt_lit = args.first().is_some_and(|a| {
             matches!(&a.value, HirExpr::Lit { value: HirLiteral::Str(s), .. } if s.contains('%'))
@@ -5857,12 +6067,16 @@ fn eval_call(
             for a in args {
                 if let HirExpr::Ident { name, .. } = &a.value
                     && let Some(v) = env.vars.get_mut(name)
-                    && matches!(v.typestate, Typestate::Uninit | Typestate::Null)
+                    && (matches!(v.typestate, Typestate::Uninit | Typestate::Null)
+                        || v.may_be_uninit)
                     && (is_macro
                         || args.len() >= 2
                         || v.hir_type.as_ref().is_some_and(|t| t.is_array()))
                 {
-                    v.typestate = Typestate::Unknown;
+                    if matches!(v.typestate, Typestate::Uninit | Typestate::Null) {
+                        v.typestate = Typestate::Unknown;
+                    }
+                    v.may_be_uninit = false;
                 }
             }
         }
@@ -6002,10 +6216,13 @@ fn eval_call(
         );
     }
 
-    // 1c. CWE-416: Guaranteed-`Freed` pointer passed directly as argument to any non-`free`/`realloc` call.
+    // 1c. CWE-416: Guaranteed-`Freed` pointer passed directly as argument to any external non-`free`/`realloc` call.
+    // Same-file helpers are analyzed with caller context (`_21`/`_41`), so passing a freed pointer to a
+    // helper that does not use or free it (`goodB2G1Sink`) will not emit a false positive.
     if matches!(ctx.language, "c" | "cpp")
         && !is_c_free(fn_name)
         && !is_c_alloc(fn_name)
+        && !ctx.file_fns.contains_key(fn_name)
         && ctx.emit_findings
     {
         for (a, av) in args.iter().zip(arg_vals.iter()) {
@@ -6021,6 +6238,44 @@ fn eval_call(
                 });
                 break;
             }
+        }
+    }
+
+    // 1c-2. C/C++ CWE-170 missing NUL-termination overread & CWE-457 mixed-branch uninit read on 1-arg call.
+    if matches!(ctx.language, "c" | "cpp")
+        && recv_expr.is_none()
+        && args.len() == 1
+        && !is_c_free(fn_name)
+        && !is_c_alloc(fn_name)
+        && ctx.emit_findings
+    {
+        if arg_vals[0].missing_nul_term {
+            ctx.findings.push(RawFinding {
+                layer: AnalysisLayer::CoreDualWpds,
+                violation: ViolationKind::OutOfBoundsRead,
+                rule_tag: "cwe170_missing_nul_term".to_string(),
+                span,
+                line_override: None,
+                message: "Layer A CWE-170: fixed char buffer copied without NUL terminator passed to string consumer".to_string(),
+            });
+        }
+        if !env.suppress_uninit
+            && let HirExpr::Ident { name, .. } = &args[0].value
+            && !env.addr_or_cond_assigned.contains(name)
+            && env.written_in_any_branch.contains(name)
+            && arg_vals[0].typestate == Typestate::Uninit
+            && !arg_vals[0].hir_type.as_ref().is_some_and(|t| t.is_array())
+        {
+            ctx.findings.push(RawFinding {
+                layer: AnalysisLayer::CoreDualWpds,
+                violation: ViolationKind::UninitRead,
+                rule_tag: "uninit_read_maybe_branch".to_string(),
+                span,
+                line_override: None,
+                message: format!(
+                    "Layer A CWE-457: variable `{name}` may be uninitialized along a feasible branch"
+                ),
+            });
         }
     }
 
@@ -6152,9 +6407,28 @@ fn eval_call(
     // 4. Constructor (`new Foo(...)` / `new T[N]`).
     if is_new {
         let mut out = AbstractVal::unknown();
-        out.class_name = Some(clean_type_name(fn_name));
+        let cls_clean = clean_type_name(fn_name);
+        out.class_name = Some(cls_clean.clone());
         out.checked_nonnull = true;
         out.wadler_fresh = true;
+        // Propagate constructor argument -> instance field bindings (`$this->f = $param` / `this.f = param`).
+        if let Some(ctor_sum) = ctx.summaries.by_file.iter().find_map(|((fid, c, _), s)| {
+            if *fid == ctx.graph_file.file_id
+                && c.as_deref() == Some(cls_clean.as_str())
+                && !s.ctor_param_to_field.is_empty()
+            {
+                Some(s)
+            } else {
+                None
+            }
+        }) {
+            for (&pidx, fld) in &ctor_sum.ctor_param_to_field {
+                if let Some(av) = arg_vals.get(pidx) {
+                    out.map_entries
+                        .insert(format!("@f:{fld}"), Box::new(av.clone()));
+                }
+            }
+        }
         let is_arr_new = raw_src.contains('[')
             || matches!(callee, HirExpr::Index { .. })
             || type_hint.is_some_and(|t| t.is_array());
@@ -6412,47 +6686,68 @@ fn eval_call(
         }
     }
 
+    // 6b. Local 0-arg closure invocation (`capture := func() string { return ... }; data := capture()`).
+    if recv_expr.is_none()
+        && args.is_empty()
+        && let Some(cv) = env.vars.get(fn_name)
+        && let Some(ret) = cv.map_entries.get("@c")
+    {
+        return (**ret).clone();
+    }
+
     // 7. Interprocedural Compositional Summary Lookup (with CHA/RTA dispatch & parameter substitution!).
     // Respect WorkspaceIr external-import boundaries so stdlib/3rd-party imports (e.g. `from urllib.parse import quote`)
     // are NEVER mistakenly resolved to an unrelated in-repo function with the same basename!
+    let fp_target_name: Option<String> =
+        if recv_expr.is_none() && !ctx.file_fns.contains_key(fn_name) {
+            env.vars
+                .get(fn_name)
+                .and_then(|v| v.class_name.clone())
+                .filter(|cn| ctx.file_fns.contains_key(cn))
+        } else {
+            None
+        };
+    let eff_fn_name = fp_target_name.as_deref().unwrap_or(fn_name);
     let recv_is_external_mod = recv_expr
         .and_then(root_ident_of_expr)
         .is_some_and(|root| ctx.external_imports.contains(root));
     let is_external_call = recv_is_external_mod
         || (recv_expr.is_none()
-            && ctx.external_imports.contains(fn_name)
-            && !ctx.file_fns.contains_key(fn_name));
+            && ctx.external_imports.contains(eff_fn_name)
+            && !ctx.file_fns.contains_key(eff_fn_name));
     let class_hint = recv_val.as_ref().and_then(|rv| rv.class_name.as_deref());
-    // 7a. Path-sensitive same-file helper re-evaluation for `_21` bool-flag field dispatch
-    // AND `_41` void sink helpers passing witnessed/tainted arguments!
-    // Never intercept functions with address-of args (`swap(&a, &b)`) or summary side effects (`frees_params`/`mutates_ref_params`).
+    // 7a. Path-sensitive same-file helper re-evaluation for `_21`/`_41`/`_42`/`_43`/`_44` helpers!
+    // Never intercept functions with address-of args (`swap(&a, &b)`) or pointer-swap/free summaries.
     let has_addr_of_arg = args
         .iter()
         .any(|a| matches!(a.value, HirExpr::AddressOf { .. }));
-    let sum_has_side_effects = ctx.summaries.lookup(class_hint, fn_name).is_some_and(|s| {
-        !s.swaps_deref_params.is_empty()
-            || !s.frees_params.is_empty()
-            || !s.mutates_ref_params.is_empty()
-    });
+    let sum_has_side_effects = ctx
+        .summaries
+        .lookup_in_file(ctx.graph_file.file_id, class_hint, eff_fn_name)
+        .is_some_and(|s| !s.swaps_deref_params.is_empty() || !s.frees_params.is_empty());
     if !is_external_call
         && !has_addr_of_arg
         && !sum_has_side_effects
         && args.len() <= 2
-        && fn_name != ctx.fn_name
+        && eff_fn_name != ctx.fn_name
         && ctx.expr_depth <= 1
         && let Some(inline_ret) =
-            eval_same_file_flag_helper(fn_name, &arg_vals, is_void_stmt, env, ctx)
+            eval_same_file_flag_helper(eff_fn_name, args, &arg_vals, is_void_stmt, env, ctx)
     {
         return inline_ret;
     }
     let summary_opt = if !is_external_call {
         ctx.summaries
-            .lookup(class_hint, fn_name)
+            .lookup_in_file(ctx.graph_file.file_id, class_hint, eff_fn_name)
             .cloned()
             .or_else(|| {
                 // Same-file class method fallback when method name collides across other workspace classes (`_42`).
                 for cls in &ctx.graph_file.hir.classes {
-                    if let Some(s) = ctx.summaries.lookup(Some(&cls.name), fn_name) {
+                    if let Some(s) = ctx.summaries.lookup_in_file(
+                        ctx.graph_file.file_id,
+                        Some(&cls.name),
+                        eff_fn_name,
+                    ) {
                         return Some(s.clone());
                     }
                 }
@@ -6462,6 +6757,28 @@ fn eval_call(
         None
     };
     if let Some(summary) = summary_opt {
+        // OOP receiver-field mutation & getter transfer (`$obj->sanitize(); $obj->getData();` — ZERO method names!).
+        if let Some(HirExpr::Ident { name: obj_name, .. }) = recv_expr {
+            if !summary.opaque_mutates_fields.is_empty()
+                && let Some(obj) = env.vars.get_mut(obj_name)
+            {
+                for fld in &summary.opaque_mutates_fields {
+                    let fv = obj
+                        .map_entries
+                        .entry(format!("@f:{fld}"))
+                        .or_insert_with(|| Box::new(AbstractVal::unknown()));
+                    fv.str_val = fv.str_val.mark_passed_opaque_call();
+                }
+            }
+            if let Some(ref rf) = summary.returns_field
+                && let Some(stored) = env
+                    .vars
+                    .get(obj_name)
+                    .and_then(|o| o.map_entries.get(&format!("@f:{rf}")))
+            {
+                return (**stored).clone();
+            }
+        }
         for &pidx in &summary.frees_params {
             if let Some(a) = args.get(pidx) {
                 handle_free_var(&a.value, FreeKind::SummaryFree, span, env, ctx);
@@ -6716,6 +7033,21 @@ fn eval_call(
                     ),
                 });
             }
+            // CWE-170: 3-arg bounded copy `fn(dest, src, M)` where `src` has >= M non-NUL bytes
+            // and `dest` is an uninitialized `char` array leaves `dest` non-NUL-terminated.
+            if cnt >= 4
+                && src.known_str_len.is_some_and(|sl| sl >= cnt)
+                && let HirExpr::Ident { name: dst_name, .. } = &args[0].value
+                && let Some(dv) = env.vars.get_mut(dst_name)
+                && dv.known_str_len.is_none()
+                && dv
+                    .hir_type
+                    .as_ref()
+                    .is_some_and(|t| t.is_array() && t.kind == HirTypeKind::Char)
+                && dst_cap_e.is_some_and(|ce| cnt <= ce)
+            {
+                dv.missing_nul_term = true;
+            }
         }
         // `M_C2d` + `M_C8_null2`: 2-arg void string copy `fn(dst, src);`.
         if ctx.emit_findings
@@ -6804,6 +7136,15 @@ fn eval_call(
                 }
             )
         });
+        // POSIX C `regcomp(&_re, "^(asc|desc)$", ...)` stores compiled anchored regex on `_re` (ZERO API names!).
+        if let HirExpr::AddressOf { expr: inner_re, .. } = &args[0].value
+            && let HirExpr::Ident { name: re_var, .. } = inner_re.as_ref()
+            && let Some(re_s) = arg_vals[1].str_val.as_const()
+            && CharSet::from_anchored_regex_literal(re_s).is_some()
+        {
+            env.vars.entry(re_var.clone()).or_default().str_val =
+                StringTemplate::Const(re_s.to_string());
+        }
         // Constant copy into `char *` / `char[]` buffer (zero function names!):
         if let HirExpr::Ident { name: dst_name, .. } = &args[0].value
             && let Some(lit) = arg_vals[1].str_val.as_const()
@@ -6869,6 +7210,8 @@ fn eval_call(
             check_sql_template_breakout(&tpl, span, ctx.findings);
             check_ldap_filter_breakout(&tpl, span, ctx.findings);
             check_xpath_predicate_breakout(&tpl, span, ctx.findings);
+            check_root_anchored_path_traversal(&tpl, span, ctx.findings);
+            check_shell_template_breakout(ctx.language, &tpl, false, span, ctx.findings);
         }
         if let Some(v) = env.vars.get_mut(dst_name) {
             v.str_val = tpl;
@@ -6910,6 +7253,7 @@ fn eval_call(
         {
             check_rfc6265_cookie_value(val_s, span, ctx.findings);
         }
+        check_rfc6265_cookie_kwargs(args, &arg_vals, span, ctx.findings);
         if arg_vals.len() >= 3
             && let Some(bin_i) = arg_vals
                 .iter()
@@ -7030,6 +7374,14 @@ fn eval_call(
         out.str_val = rv.str_val.clone();
         out.is_local_fresh_ext = rv.is_local_fresh_ext;
         return out;
+    }
+
+    // Preserve compiled anchored-regex literal across 1-arg compiler calls (`regexp.MustCompile("^...$")`).
+    if arg_vals.len() == 1
+        && let Some(re_s) = arg_vals[0].str_val.as_const()
+        && CharSet::from_anchored_regex_literal(re_s).is_some()
+    {
+        return AbstractVal::const_str(re_s.to_string());
     }
 
     let recv_is_self = recv_expr
@@ -8228,7 +8580,10 @@ fn maybe_apply_w1_try_parse(
     }
     // Must be an external parse call (not an in-repo helper).
     if let HirExpr::Ident { name, .. } = callee.as_ref()
-        && ctx.summaries.lookup(None, name).is_some()
+        && ctx
+            .summaries
+            .lookup_in_file(ctx.graph_file.file_id, None, name)
+            .is_some()
     {
         return;
     }
@@ -8278,25 +8633,31 @@ fn maybe_apply_w2a_strict(
     else {
         return;
     };
-    if args.len() != 1 {
+    if args.is_empty() || args.len() > 3 {
         return;
     }
     let HirExpr::Ident { name: buf_name, .. } = &args[0].value else {
         return;
     };
-    // W2a-strict requires a signed numeric target (NEVER `size_t dataLen = strlen(data)`)
-    // and an actual local `char buf[N]` array (not a `char*` pointer from `W2a-Offset`).
-    if !(target_ty.is_signed_int() == Some(true)
+    let is_unsigned_target = target_ty.is_signed_int() == Some(false);
+    let is_signed_or_float = target_ty.is_signed_int() == Some(true)
         || matches!(target_ty.kind, HirTypeKind::Float(_))
-        || target_ty.kind == HirTypeKind::Char)
-    {
+        || target_ty.kind == HirTypeKind::Char;
+    if !(is_signed_or_float || is_unsigned_target) {
         return;
     }
+    // W2a-strict requires an actual local `char buf[N]` array (not a `char*` pointer from `W2a-Offset`).
+    // For unsigned targets (`size_t`), require either >= 2 args (`strtoul(buf, NULL, 0)`) or no
+    // `known_str_len` (so `size_t dataLen = strlen(dataBuffer)` on a literal-initialized buffer never fires!).
+    let Some(buf_v) = env.vars.get(buf_name) else {
+        return;
+    };
     if !env.c_filled_char_bufs.contains(buf_name)
-        || !env
-            .vars
-            .get(buf_name)
-            .is_some_and(|v| v.hir_type.as_ref().is_some_and(|t| t.is_array()))
+        || !buf_v
+            .hir_type
+            .as_ref()
+            .is_some_and(|t| t.is_array() && t.kind == HirTypeKind::Char)
+        || (is_unsigned_target && args.len() == 1 && buf_v.known_str_len.is_some())
     {
         return;
     }
@@ -8802,13 +9163,15 @@ fn apply_const_array_allowlist_guard(args: &[ironoak_hir::HirArg], env: &mut Env
     narrowed_any
 }
 
-/// Path-sensitive same-file helper evaluation for `_21` bool-flag field dispatch AND `_41` sink helpers.
-/// Strictly bounded to `ctx.expr_depth == 0` (zero nested exponential inlining -> O(1) linear time!).
+/// Path-sensitive same-file helper evaluation for `_21` bool-flag field dispatch, `_41` sink helpers,
+/// `_42` C/C++ source helpers, and `_43` C++ reference out-parameter helpers.
+/// Strictly bounded to `ctx.expr_depth <= 1` with `sub_ctx.expr_depth = MAX_EXPR_DEPTH / 2` (O(1) linear time!).
 fn eval_same_file_flag_helper(
     fn_name: &str,
+    args: &[ironoak_hir::HirArg],
     arg_vals: &[AbstractVal],
     is_void_stmt: bool,
-    env: &Env,
+    env: &mut Env,
     ctx: &mut AnalyzeContext<'_>,
 ) -> Option<AbstractVal> {
     if !matches!(ctx.language, "java" | "csharp" | "c" | "cpp") {
@@ -8829,10 +9192,9 @@ fn eval_same_file_flag_helper(
                 || av.parse_witness
                 || av.may_be_non_heap
                 || av.from_calloc_unchecked
+                || av.known_str_len.is_some()
+                || av.missing_nul_term
         });
-    if flag_bindings.is_empty() && !(is_void_stmt && has_witness_arg) {
-        return None;
-    }
     let target_fn = ctx
         .graph_file
         .hir
@@ -8842,8 +9204,20 @@ fn eval_same_file_flag_helper(
         .chain(ctx.graph_file.hir.functions.iter())
         .find(|m| m.name == fn_name && m.params.len() == arg_vals.len() && m.body.len() <= 24)?;
 
+    let has_ref_param = ctx.language == "cpp"
+        && target_fn
+            .params
+            .iter()
+            .any(|p| p.ty.as_deref().is_some_and(|t| t.contains('&')));
+    let is_c_cpp_source_helper = matches!(ctx.language, "c" | "cpp")
+        && target_fn.body.len() <= 16
+        && ((!is_void_stmt && arg_vals.len() <= 1) || has_ref_param);
+    if flag_bindings.is_empty() && !(is_void_stmt && has_witness_arg) && !is_c_cpp_source_helper {
+        return None;
+    }
+
     // For `_21` flag helpers, require `target_fn`'s source actually references a bound flag;
-    // for `_41` void sink helpers, require a tiny single-arg sink body (`<= 8` stmts).
+    // for `_41` void sink helpers, require a tiny single-arg sink body (`<= 12` stmts).
     let fn_src = ctx
         .graph_file
         .source
@@ -8852,8 +9226,8 @@ fn eval_same_file_flag_helper(
     let uses_flag = flag_bindings
         .iter()
         .any(|(k, _)| fn_src.contains(k.as_str()));
-    let is_small_void_sink = is_void_stmt && has_witness_arg && target_fn.body.len() <= 8;
-    if !uses_flag && !is_small_void_sink {
+    let is_small_void_sink = is_void_stmt && has_witness_arg && target_fn.body.len() <= 12;
+    if !uses_flag && !is_small_void_sink && !is_c_cpp_source_helper {
         return None;
     }
 
@@ -8880,7 +9254,7 @@ fn eval_same_file_flag_helper(
         summaries: ctx.summaries,
         findings: ctx.findings,
         return_vals: Some(&mut return_vals),
-        emit_findings: ctx.emit_findings && is_void_stmt,
+        emit_findings: ctx.emit_findings && is_void_stmt && !has_ref_param,
         strict_oom: ctx.strict_oom,
         in_top_level: false,
         in_repr_or_str: false,
@@ -8891,6 +9265,23 @@ fn eval_same_file_flag_helper(
         expr_depth: MAX_EXPR_DEPTH / 2,
     };
     exec_stmts(&target_fn.body, &mut sub_env, &mut sub_ctx);
+    // C++ `_43` reference out-parameter writeback (`void badSource(T &data)`).
+    if has_ref_param {
+        for (idx, p) in target_fn.params.iter().enumerate() {
+            if p.ty.as_deref().is_some_and(|t| t.contains('&'))
+                && let Some(HirExpr::Ident { name: caller_v, .. }) = args.get(idx).map(|a| &a.value)
+                && let Some(mut out_v) = sub_env.vars.get(&p.name).cloned()
+            {
+                if out_v.hir_type.is_none() {
+                    out_v.hir_type = env
+                        .vars
+                        .get(caller_v)
+                        .and_then(|existing| existing.hir_type.clone());
+                }
+                env.set_var_with_worlds(caller_v.clone(), out_v);
+            }
+        }
+    }
     if return_vals.is_empty() {
         return if is_void_stmt {
             Some(AbstractVal::unknown())
@@ -8944,6 +9335,40 @@ fn regex_deletion_keep_mask(raw: &str) -> Option<CharSet> {
         }
     }
     None
+}
+
+/// C/C++ CWE-170: marks a fixed `char dest[N]` copied for `copy_iters >= 4` bytes from a buffer
+/// `src` with `known_str_len >= copy_iters` as missing a NUL terminator when `dest` had no prior NUL init.
+fn mark_c_loop_missing_nul_term(stmts: &[HirStmt], copy_iters: i128, env: &mut Env) {
+    for st in stmts {
+        match st {
+            HirStmt::Assign {
+                target: HirTarget::Index { base: dst_base, .. },
+                value: HirExpr::Index { base: src_base, .. },
+                ..
+            } => {
+                if let (Some(dst_k), Some(src_k)) = (expr_key(dst_base), expr_key(src_base))
+                    && env
+                        .vars
+                        .get(&src_k)
+                        .and_then(|sv| sv.known_str_len)
+                        .is_some_and(|sl| sl >= copy_iters)
+                    && let Some(dv) = env.vars.get_mut(&dst_k)
+                    && dv.known_str_len.is_none()
+                    && dv
+                        .hir_type
+                        .as_ref()
+                        .is_some_and(|t| t.is_array() && t.kind == HirTypeKind::Char)
+                {
+                    dv.missing_nul_term = true;
+                }
+            }
+            HirStmt::Block { stmts: inner, .. } => {
+                mark_c_loop_missing_nul_term(inner, copy_iters, env);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// R3 `M2`: propagates external string taint across C/C++ byte-copy loops (`dst[i] = src[i]`).

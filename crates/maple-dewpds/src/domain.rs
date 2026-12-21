@@ -1442,8 +1442,10 @@ impl StringTemplate {
                 set.insert(b.clone());
                 Self::ConstSet(set)
             }
-            (Self::Const(a), t @ Self::Template(_)) | (t @ Self::Template(_), Self::Const(a))
-                if a.is_empty() =>
+            (Self::Const(a), t @ Self::Template(segs))
+            | (t @ Self::Template(segs), Self::Const(a))
+                if a.is_empty()
+                    || matches!(segs.first(), Some(TemplateSeg::Lit(prefix)) if prefix == a) =>
             {
                 t.clone()
             }
@@ -1538,6 +1540,13 @@ pub struct AbstractVal {
     pub float_const: Option<f64>,
     /// True when an intervening mutating method (e.g. `remove(0)`) invalidated Wadler container tracking.
     pub wadler_invalidated: bool,
+    /// True when a C/C++ local scalar/pointer was uninitialized on at least one feasible branch (`CWE-457` `_12`).
+    pub may_be_uninit: bool,
+    /// True when a C/C++ `char dest[M]` was filled with `M` non-NUL bytes without NUL-termination (`CWE-126/170`).
+    pub missing_nul_term: bool,
+    /// Pure copy-alias provenance (`const char *arg = data;`) so dominating regex/allowlist
+    /// guards on `data` refine unchanged copies `arg` as well.
+    pub str_source_var: Option<String>,
 }
 
 impl Default for AbstractVal {
@@ -1593,6 +1602,9 @@ impl AbstractVal {
             may_be_non_heap: false,
             float_const: None,
             wadler_invalidated: false,
+            may_be_uninit: false,
+            missing_nul_term: false,
+            str_source_var: None,
         }
     }
 
@@ -1795,6 +1807,13 @@ impl AbstractVal {
                 _ => None,
             },
             wadler_invalidated: self.wadler_invalidated || other.wadler_invalidated,
+            may_be_uninit: self.may_be_uninit || other.may_be_uninit,
+            missing_nul_term: self.missing_nul_term || other.missing_nul_term,
+            str_source_var: if self.str_source_var == other.str_source_var {
+                self.str_source_var.clone()
+            } else {
+                None
+            },
         }
     }
 }

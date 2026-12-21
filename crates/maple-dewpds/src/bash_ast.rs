@@ -389,15 +389,23 @@ fn eval_bash_rhs(
     if r.len() >= 2 && r.starts_with('\'') && r.ends_with('\'') {
         return BashVar::const_str(r[1..r.len() - 1].to_string());
     }
-    // Backtick or `$(...)` command substitution.
-    if (r.starts_with('`') && r.ends_with('`') && r.len() >= 2)
-        || (r.starts_with("$(") && r.ends_with(')') && r.len() >= 3)
+    // Backtick or `$(...)` command substitution (even with trailing `|| { ...; exit 1; }`).
+    if let Some(inner) = r
+        .strip_prefix("$(")
+        .and_then(|rest| rest.find(')').map(|close| rest[..close].trim()))
+        .or_else(|| {
+            r.strip_prefix('`')
+                .and_then(|rest| rest.find('`').map(|close| rest[..close].trim()))
+        })
     {
-        let inner = if r.starts_with('`') {
-            r[1..r.len() - 1].trim()
-        } else {
-            r[2..r.len() - 1].trim()
-        };
+        // Numeric format coercion (`$(printf "%.6f" ...)` / `$(printf "%d" ...)`): produces numeric-safe output!
+        if has_numeric_printf_spec(inner) {
+            return BashVar {
+                const_val: None,
+                tainted: false,
+                charset: CharSet::NUMERIC,
+            };
+        }
         let first_cmd = inner.split_whitespace().next().unwrap_or("");
         if fn_taint_returns.contains(first_cmd) || line_refs_tainted_var(inner, vars) {
             return BashVar::tainted_raw();
@@ -632,6 +640,48 @@ fn extract_arith_expr(line: &str) -> Option<&str> {
     let rest = &line[start + 2..];
     let end = rest.find("))")?;
     Some(&rest[..end])
+}
+
+fn has_numeric_printf_spec(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < b.len() {
+        if b[i] == b'%' {
+            let mut j = i + 1;
+            if j < b.len() && b[j] == b'%' {
+                i += 2;
+                continue;
+            }
+            while j < b.len()
+                && matches!(
+                    b[j],
+                    b'-' | b'+' | b' ' | b'#' | b'0'..=b'9' | b'.' | b'l' | b'h' | b'z'
+                )
+            {
+                j += 1;
+            }
+            if j < b.len()
+                && matches!(
+                    b[j],
+                    b'd' | b'i'
+                        | b'u'
+                        | b'x'
+                        | b'X'
+                        | b'o'
+                        | b'f'
+                        | b'F'
+                        | b'e'
+                        | b'E'
+                        | b'g'
+                        | b'G'
+                )
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn split_bash_tokens(line: &str) -> Vec<&str> {
