@@ -1,0 +1,1072 @@
+//! Layer C — Hardened Call-Site Structural Morphisms (CSMI), ZERO function names!
+//!
+//! - `M1`: Anchored regex literal (`/^...$/`) guard narrows argument variable's `DualAlphabet`.
+//! - `M2a`: Format-string literal (`"%s"` vs `"%d"`/`"%u"`/`"%f"`) + Python `%` tuple/dict.
+//! - `M2b`: Structural brace-template `const_str.m(args...)` (zero `"format"` name, 0 FP on Django `format_html`).
+//! - `M3`: Stateless `GuestGrammarOracle` powered by Ironoak's assembly parsers
+//!   (`Language::sql()`, `Language::html()`, `Language::bash()`).
+
+use std::cell::RefCell;
+
+use ironoak::{Language, Limits, NodeRef, Parser};
+use ironoak_hir::Span;
+use maple_core::{AnalysisLayer, ViolationKind};
+
+use crate::domain::{AbstractVal, CharSet, DualAlphabet, Provenance, StringTemplate, TemplateSeg};
+use crate::epistemic::RawFinding;
+
+thread_local! {
+    static SQL_PARSER: RefCell<Parser<'static>> = RefCell::new(Parser::with_limits(
+        Language::sql(),
+        Limits {
+            nodes: 32_768,
+            tokens: 16_384,
+            stack: 4_096,
+        },
+    ));
+    static HTML_PARSER: RefCell<Parser<'static>> = RefCell::new(Parser::with_limits(
+        Language::html(),
+        Limits {
+            nodes: 32_768,
+            tokens: 16_384,
+            stack: 4_096,
+        },
+    ));
+    pub(crate) static BASH_PARSER: RefCell<Parser<'static>> = RefCell::new(Parser::with_limits(
+        Language::bash(),
+        Limits {
+            nodes: 32_768,
+            tokens: 16_384,
+            stack: 4_096,
+        },
+    ));
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FmtSlotKind {
+    StringLike,
+    Numeric,
+    Char,
+}
+
+/// M2a: Parse a printf/Python-style format string literal into literal segments and `%` slots.
+pub fn parse_format_literal(fmt: &str) -> Option<(Vec<String>, Vec<FmtSlotKind>)> {
+    let bytes = fmt.as_bytes();
+    let mut lits = Vec::new();
+    let mut slots = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'%' {
+                cur.push('%');
+                i += 2;
+                continue;
+            }
+            let start = i;
+            i += 1;
+            while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'$' {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            while i < bytes.len() && matches!(bytes[i], b'h' | b'l' | b'z' | b'j' | b't' | b'L') {
+                i += 1;
+            }
+            if i < bytes.len() {
+                let kind = match bytes[i] {
+                    b's' => Some(FmtSlotKind::StringLike),
+                    b'd' | b'i' | b'u' | b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'x' | b'X'
+                    | b'o' => Some(FmtSlotKind::Numeric),
+                    b'c' => Some(FmtSlotKind::Char),
+                    _ => None,
+                };
+                if let Some(k) = kind {
+                    lits.push(std::mem::take(&mut cur));
+                    slots.push(k);
+                    i += 1;
+                    continue;
+                }
+            }
+            cur.push_str(&fmt[start..i.min(bytes.len())]);
+        } else {
+            let ch = fmt[i..].chars().next()?;
+            cur.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    if slots.is_empty() {
+        return None;
+    }
+    lits.push(cur);
+    Some((lits, slots))
+}
+
+/// M2b: Structural Brace-Template Morphism (100% alpha-invariant, ZERO `"format"` method name!).
+/// Multi-arg free calls `fn("<div>{}</div>", x)` where template is arg 0 are NOT expanded (0 FP on `format_html`).
+pub fn apply_brace_template(
+    tpl: &str,
+    pos_args: &[AbstractVal],
+    kw_args: &[(String, AbstractVal)],
+) -> Option<StringTemplate> {
+    if !tpl.contains('{') || !tpl.contains('}') {
+        return None;
+    }
+    if pos_args.is_empty() && kw_args.is_empty() {
+        return None;
+    }
+    let bytes = tpl.as_bytes();
+    let mut segs: Vec<TemplateSeg> = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0usize;
+    let mut auto_idx = 0usize;
+    let mut expanded_any = false;
+
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                cur.push('{');
+                i += 2;
+                continue;
+            }
+            if let Some(close_rel) = tpl[i + 1..].find('}') {
+                let spec = &tpl[i + 1..i + 1 + close_rel];
+                let key_part = spec.split([':', '!']).next().unwrap_or("").trim();
+                let arg_opt = if key_part.is_empty() {
+                    let a = pos_args.get(auto_idx);
+                    auto_idx += 1;
+                    a
+                } else if let Ok(n) = key_part.parse::<usize>() {
+                    pos_args.get(n)
+                } else {
+                    kw_args.iter().find(|(k, _)| k == key_part).map(|(_, v)| v)
+                };
+                if let Some(arg) = arg_opt {
+                    if !cur.is_empty() {
+                        segs.push(TemplateSeg::Lit(std::mem::take(&mut cur)));
+                    }
+                    let is_num_spec = spec.split_once(':').is_some_and(|(_, fmt)| {
+                        fmt.ends_with(['d', 'i', 'u', 'f', 'F', 'x', 'X', 'o'])
+                    });
+                    if is_num_spec {
+                        if let Some(n) = arg.num.as_exact() {
+                            segs.push(TemplateSeg::Lit(n.to_string()));
+                        } else {
+                            segs.push(TemplateSeg::Hole {
+                                alphabet: arg.str_val.alphabet().narrow(CharSet::NUMERIC),
+                                provenance: arg.str_val.provenance(),
+                                excluded: Default::default(),
+                                from_format_spec: true,
+                                passed_opaque_call: arg.str_val.passed_opaque_call(),
+                                param_idx: arg.param_tag,
+                            });
+                        }
+                    } else {
+                        arg.str_val.push_segs(&mut segs);
+                    }
+                    expanded_any = true;
+                    i = i + 1 + close_rel + 1;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+            cur.push('}');
+            i += 2;
+            continue;
+        }
+        let ch = tpl[i..].chars().next()?;
+        cur.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if !expanded_any {
+        return None;
+    }
+    if !cur.is_empty() {
+        segs.push(TemplateSeg::Lit(cur));
+    }
+    coalesce_template(segs)
+}
+
+/// Python named `%` dict formatting: `"SELECT ... %(key)s" % {'key': val}`.
+pub fn apply_format_dict(
+    fmt: &str,
+    entries: &std::collections::BTreeMap<String, Box<AbstractVal>>,
+) -> Option<StringTemplate> {
+    if !fmt.contains("%(") {
+        return None;
+    }
+    let bytes = fmt.as_bytes();
+    let mut segs: Vec<TemplateSeg> = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0usize;
+    let mut expanded_any = false;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'('
+            && let Some(close_rel) = fmt[i + 2..].find(')')
+        {
+            let key = &fmt[i + 2..i + 2 + close_rel];
+            let after_paren = i + 2 + close_rel + 1;
+            if after_paren < bytes.len() {
+                let spec_ch = bytes[after_paren];
+                if let Some(arg) = entries.get(key)
+                    && matches!(
+                        spec_ch,
+                        b's' | b'r' | b'd' | b'i' | b'u' | b'f' | b'x' | b'X'
+                    )
+                {
+                    if !cur.is_empty() {
+                        segs.push(TemplateSeg::Lit(std::mem::take(&mut cur)));
+                    }
+                    if matches!(spec_ch, b'd' | b'i' | b'u' | b'f' | b'x' | b'X') {
+                        segs.push(TemplateSeg::Hole {
+                            alphabet: arg.str_val.alphabet().narrow(CharSet::NUMERIC),
+                            provenance: arg.str_val.provenance(),
+                            excluded: Default::default(),
+                            from_format_spec: true,
+                            passed_opaque_call: arg.str_val.passed_opaque_call(),
+                            param_idx: arg.param_tag,
+                        });
+                    } else {
+                        arg.str_val.push_segs(&mut segs);
+                    }
+                    expanded_any = true;
+                    i = after_paren + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = fmt[i..].chars().next()?;
+        cur.push(ch);
+        i += ch.len_utf8();
+    }
+    if !expanded_any {
+        return None;
+    }
+    if !cur.is_empty() {
+        segs.push(TemplateSeg::Lit(cur));
+    }
+    coalesce_template(segs)
+}
+
+/// Apply M2a format-string literal algebra to produce a `StringTemplate` from `(fmt, args)`.
+pub fn apply_format_template(fmt: &str, args: &[AbstractVal]) -> Option<StringTemplate> {
+    let (lits, slots) = parse_format_literal(fmt)?;
+    if args.is_empty() {
+        return None;
+    }
+    let mut segs: Vec<TemplateSeg> = Vec::new();
+    for (idx, slot) in slots.iter().enumerate() {
+        if !lits[idx].is_empty() {
+            segs.push(TemplateSeg::Lit(lits[idx].clone()));
+        }
+        let arg = args.get(idx).or_else(|| args.last())?;
+        match slot {
+            FmtSlotKind::Numeric => {
+                if let Some(n) = arg.num.as_exact() {
+                    segs.push(TemplateSeg::Lit(n.to_string()));
+                } else {
+                    segs.push(TemplateSeg::Hole {
+                        alphabet: arg.str_val.alphabet().narrow(CharSet::NUMERIC),
+                        provenance: arg.str_val.provenance(),
+                        excluded: Default::default(),
+                        from_format_spec: true,
+                        passed_opaque_call: arg.str_val.passed_opaque_call(),
+                        param_idx: arg.param_tag,
+                    });
+                }
+            }
+            FmtSlotKind::StringLike | FmtSlotKind::Char => {
+                if let Some(c) = arg.str_val.as_const() {
+                    segs.push(TemplateSeg::Lit(c.to_string()));
+                } else {
+                    match &arg.str_val {
+                        StringTemplate::Template(inner) => {
+                            for s in inner {
+                                let mut s2 = s.clone();
+                                if let TemplateSeg::Hole {
+                                    from_format_spec, ..
+                                } = &mut s2
+                                {
+                                    *from_format_spec = true;
+                                }
+                                segs.push(s2);
+                            }
+                        }
+                        StringTemplate::Unknown {
+                            alphabet,
+                            provenance,
+                            excluded,
+                            passed_opaque_call,
+                            param_idx,
+                        } => {
+                            segs.push(TemplateSeg::Hole {
+                                alphabet: *alphabet,
+                                provenance: *provenance,
+                                excluded: excluded.clone(),
+                                from_format_spec: true,
+                                passed_opaque_call: *passed_opaque_call,
+                                param_idx: *param_idx,
+                            });
+                        }
+                        StringTemplate::Const(c) => segs.push(TemplateSeg::Lit(c.clone())),
+                        StringTemplate::ConstSet(set) => {
+                            if let Some(first) = set.iter().next() {
+                                segs.push(TemplateSeg::Lit(first.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(last) = lits.last()
+        && !last.is_empty()
+    {
+        segs.push(TemplateSeg::Lit(last.clone()));
+    }
+    coalesce_template(segs)
+}
+
+fn coalesce_template(segs: Vec<TemplateSeg>) -> Option<StringTemplate> {
+    let mut merged: Vec<TemplateSeg> = Vec::with_capacity(segs.len());
+    for seg in segs {
+        if let (Some(TemplateSeg::Lit(prev)), TemplateSeg::Lit(next)) = (merged.last_mut(), &seg) {
+            prev.push_str(next);
+        } else {
+            merged.push(seg);
+        }
+    }
+    if merged.len() == 1
+        && let TemplateSeg::Lit(s) = &merged[0]
+    {
+        return Some(StringTemplate::Const(s.clone()));
+    }
+    Some(StringTemplate::Template(merged))
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum QuoteCtx {
+    Unquoted,
+    SingleQuoted,
+    DoubleQuoted,
+}
+
+fn quote_context_before(prefix: &str) -> QuoteCtx {
+    let mut ctx = QuoteCtx::Unquoted;
+    let bytes = prefix.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && ctx != QuoteCtx::Unquoted {
+            i += 2;
+            continue;
+        }
+        match (ctx, b) {
+            (QuoteCtx::Unquoted, b'\'') => ctx = QuoteCtx::SingleQuoted,
+            (QuoteCtx::SingleQuoted, b'\'') => ctx = QuoteCtx::Unquoted,
+            (QuoteCtx::Unquoted, b'"') => ctx = QuoteCtx::DoubleQuoted,
+            (QuoteCtx::DoubleQuoted, b'"') => ctx = QuoteCtx::Unquoted,
+            _ => {}
+        }
+        i += 1;
+    }
+    ctx
+}
+
+fn has_sql_dml_root(root: NodeRef<'_, '_>) -> bool {
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if matches!(
+            n.kind().as_bytes(),
+            b"select_statement"
+                | b"insert_statement"
+                | b"update_statement"
+                | b"delete_statement"
+                | b"replace_statement"
+                | b"with_statement"
+                | b"select"
+                | b"insert"
+                | b"update"
+                | b"delete"
+        ) {
+            return true;
+        }
+        for c in n.children() {
+            stack.push(c);
+        }
+    }
+    false
+}
+
+pub fn looks_like_sql_dml_prefix(s: &str) -> bool {
+    let up = s.trim_start().to_ascii_uppercase();
+    let b = up.as_bytes();
+    b.starts_with(b"SELECT ")
+        || b.starts_with(b"INSERT ")
+        || b.starts_with(b"UPDATE ")
+        || b.starts_with(b"DELETE ")
+        || b.starts_with(b"REPLACE ")
+        || b.starts_with(b"WITH ")
+}
+
+fn count_ast_nodes(root: NodeRef<'_, '_>) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        count += 1;
+        for c in n.children() {
+            stack.push(c);
+        }
+    }
+    count
+}
+
+/// Gated M3-SQL: Verify whether a `StringTemplate` parses cleanly as SQL DML via Ironoak's
+/// assembly SQL parser and admits a verified AST-breaking probe within hole `DualAlphabet`.
+pub fn check_sql_template_breakout(tpl: &StringTemplate, span: Span, out: &mut Vec<RawFinding>) {
+    let StringTemplate::Template(segs) = tpl else {
+        return;
+    };
+    let mut benign = String::new();
+    let mut has_external_hole = false;
+    let mut hole_positions: Vec<(
+        usize,
+        QuoteCtx,
+        DualAlphabet,
+        &std::collections::BTreeSet<String>,
+    )> = Vec::new();
+
+    for (idx, seg) in segs.iter().enumerate() {
+        match seg {
+            TemplateSeg::Lit(s) => benign.push_str(s),
+            TemplateSeg::Hole {
+                alphabet, excluded, ..
+            } => {
+                let qctx = quote_context_before(&benign);
+                if seg.is_direct_raw() {
+                    has_external_hole = true;
+                    hole_positions.push((idx, qctx, *alphabet, excluded));
+                }
+                match qctx {
+                    QuoteCtx::Unquoted => benign.push('1'),
+                    QuoteCtx::SingleQuoted | QuoteCtx::DoubleQuoted => benign.push('x'),
+                }
+            }
+        }
+    }
+
+    if !has_external_hole || hole_positions.is_empty() || !looks_like_sql_dml_prefix(&benign) {
+        return;
+    }
+
+    let mut benign_for_parse = benign.clone();
+    let benign_info = SQL_PARSER.with(|p| {
+        let mut parser = p.borrow_mut();
+        if let Ok(tree) = parser.parse(&benign_for_parse) {
+            let root = tree.root();
+            if !root.has_error() && has_sql_dml_root(root) {
+                return Some((count_ast_nodes(root), false));
+            }
+        }
+        if benign_for_parse.contains("FROM 'x'") {
+            benign_for_parse = benign_for_parse.replace("FROM 'x'", "FROM tbl");
+            if let Ok(tree) = parser.parse(&benign_for_parse) {
+                let root = tree.root();
+                if !root.has_error() && has_sql_dml_root(root) {
+                    return Some((count_ast_nodes(root), true));
+                }
+            }
+        }
+        None
+    });
+    let Some((benign_nodes, quoted_table_slot)) = benign_info else {
+        return;
+    };
+
+    for (hole_idx, qctx, alpha, excluded) in hole_positions {
+        let cs = alpha.may;
+        let probe = match qctx {
+            QuoteCtx::SingleQuoted => {
+                if cs.contains(CharSet::SINGLE_QUOTE)
+                    && cs.contains(CharSet::SPACE)
+                    && !excluded.contains("'")
+                {
+                    if quoted_table_slot {
+                        Some("tbl WHERE '1'='1")
+                    } else {
+                        Some("x' OR '1'='1")
+                    }
+                } else {
+                    None
+                }
+            }
+            QuoteCtx::DoubleQuoted => {
+                if cs.contains(CharSet::DOUBLE_QUOTE)
+                    && cs.contains(CharSet::SPACE)
+                    && !excluded.contains("\"")
+                {
+                    Some("x\" OR \"1\"=\"1")
+                } else {
+                    None
+                }
+            }
+            QuoteCtx::Unquoted => {
+                if cs.contains(CharSet::SPACE) && cs.contains(CharSet::ALPHA) {
+                    Some("1 OR 1=1")
+                } else if cs.contains(CharSet::SEMI) {
+                    Some("1; SELECT 1")
+                } else {
+                    None
+                }
+            }
+        };
+        let Some(probe_str) = probe else {
+            continue;
+        };
+
+        let mut injected = String::new();
+        for (idx, seg) in segs.iter().enumerate() {
+            match seg {
+                TemplateSeg::Lit(s) => injected.push_str(s),
+                TemplateSeg::Hole { .. } => {
+                    if idx == hole_idx {
+                        injected.push_str(probe_str);
+                    } else {
+                        let q = quote_context_before(&injected);
+                        match q {
+                            QuoteCtx::Unquoted => injected.push('1'),
+                            QuoteCtx::SingleQuoted | QuoteCtx::DoubleQuoted => injected.push('x'),
+                        }
+                    }
+                }
+            }
+        }
+        let injected_for_parse = if quoted_table_slot {
+            injected.replace("FROM 'tbl WHERE '1'='1'", "FROM tbl WHERE '1'='1'")
+        } else {
+            injected
+        };
+
+        let breaks_ast = SQL_PARSER.with(|p| {
+            let mut parser = p.borrow_mut();
+            let Ok(tree) = parser.parse(&injected_for_parse) else {
+                return false;
+            };
+            let root = tree.root();
+            !root.has_error() && has_sql_dml_root(root) && count_ast_nodes(root) > benign_nodes + 1
+        });
+
+        if breaks_ast {
+            out.push(RawFinding {
+                layer: AnalysisLayer::CsmiTier1,
+                violation: ViolationKind::SqlInjection,
+                rule_tag: "csmi_m3_sql_breakout".to_string(),
+                span,
+                line_override: None,
+                message: format!(
+                    "CSMI M3 SQL AST breakout verified by Ironoak SQL parser (benign nodes={benign_nodes}, quote_ctx={qctx:?})"
+                ),
+            });
+            return;
+        }
+    }
+}
+
+/// Returns `true` iff `s` contains a genuine HTML opening tag `<[a-zA-Z][a-zA-Z0-9-]*[\s/>]`
+/// (strictly rejects comparison prose like `'< v1.50b7'` or format placeholders `'<%1$s>'`).
+fn has_real_html_open_tag(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i + 2 < b.len() {
+        if b[i] == b'<' && b[i + 1].is_ascii_alphabetic() {
+            let mut j = i + 2;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'-') {
+                j += 1;
+            }
+            if j < b.len() && matches!(b[j], b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/') {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `true` iff `s` contains a real HTML closing tag `</[a-zA-Z][a-zA-Z0-9-]*>`
+/// OR an HTML attribute ` [a-zA-Z][a-zA-Z0-9-]*=` inside an opening tag `<tag ...>`.
+fn has_real_html_close_or_attr(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i + 3 < b.len() {
+        if b[i] == b'<' && b[i + 1] == b'/' && b[i + 2].is_ascii_alphabetic() {
+            let mut j = i + 3;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'-') {
+                j += 1;
+            }
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'>' {
+                return true;
+            }
+        }
+        if b[i] == b'<' && b[i + 1].is_ascii_alphabetic() {
+            let mut j = i + 2;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'-') {
+                j += 1;
+            }
+            while j < b.len() && b[j] != b'>' && b[j] != b'<' {
+                if b[j].is_ascii_whitespace() {
+                    let mut k = j + 1;
+                    while k < b.len() && b[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k < b.len() && b[k].is_ascii_alphabetic() {
+                        let mut m = k + 1;
+                        while m < b.len()
+                            && (b[m].is_ascii_alphanumeric() || b[m] == b'-' || b[m] == b':')
+                        {
+                            m += 1;
+                        }
+                        if m < b.len() && b[m] == b'=' {
+                            return true;
+                        }
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Gated M3-HTML: Verified HTML grammar AST breakout (requires real HTML opening tag
+/// `<[a-zA-Z]...` AND either closing tag `</tag>` or tag attribute ` attr=`,
+/// excludes regex named groups `(?P<...>)` and `__repr__`/`__str__`).
+pub fn check_html_template_breakout(
+    tpl: &StringTemplate,
+    in_repr_or_str: bool,
+    span: Span,
+    out: &mut Vec<RawFinding>,
+) {
+    if in_repr_or_str {
+        return;
+    }
+    let StringTemplate::Template(segs) = tpl else {
+        return;
+    };
+    let mut benign = String::new();
+    let mut has_external_hole = false;
+    let mut holes: Vec<(usize, CharSet)> = Vec::new();
+
+    for (idx, seg) in segs.iter().enumerate() {
+        match seg {
+            TemplateSeg::Lit(s) => {
+                if s.contains("(?P<") {
+                    return;
+                }
+                benign.push_str(s);
+            }
+            TemplateSeg::Hole { alphabet, .. } => {
+                if seg.is_direct_raw() {
+                    has_external_hole = true;
+                    holes.push((idx, alphabet.may));
+                }
+                benign.push_str("BENIGN");
+            }
+        }
+    }
+
+    if !has_external_hole
+        || !has_real_html_open_tag(&benign)
+        || !has_real_html_close_or_attr(&benign)
+    {
+        return;
+    }
+
+    let benign_nodes = HTML_PARSER.with(|p| {
+        let mut parser = p.borrow_mut();
+        let Ok(tree) = parser.parse(&benign) else {
+            return None;
+        };
+        let root = tree.root();
+        if root.has_error() {
+            return None;
+        }
+        Some(count_ast_nodes(root))
+    });
+    let Some(benign_n) = benign_nodes else {
+        return;
+    };
+
+    for (hole_idx, cs) in holes {
+        if !cs.contains(CharSet::LT) || !cs.contains(CharSet::GT) {
+            continue;
+        }
+        let mut injected = String::new();
+        for (idx, seg) in segs.iter().enumerate() {
+            match seg {
+                TemplateSeg::Lit(s) => injected.push_str(s),
+                TemplateSeg::Hole { .. } => {
+                    if idx == hole_idx {
+                        injected.push_str("<script>x</script>");
+                    } else {
+                        injected.push_str("BENIGN");
+                    }
+                }
+            }
+        }
+        let breaks = HTML_PARSER.with(|p| {
+            let mut parser = p.borrow_mut();
+            let Ok(tree) = parser.parse(&injected) else {
+                return false;
+            };
+            let root = tree.root();
+            !root.has_error() && count_ast_nodes(root) > benign_n + 1
+        });
+        if breaks {
+            out.push(RawFinding {
+                layer: AnalysisLayer::CsmiTier1,
+                violation: ViolationKind::CrossSiteScripting,
+                rule_tag: "csmi_m3_html_breakout".to_string(),
+                span,
+                line_override: None,
+                message: "CSMI M3 HTML AST breakout verified by Ironoak HTML parser".to_string(),
+            });
+            return;
+        }
+    }
+}
+
+/// Gated M3-HTML for PHP mixed-mode `echo $x` / `print $x` inside HTML markup.
+pub fn check_php_html_echo(val: &AbstractVal, span: Span, source: &str, out: &mut Vec<RawFinding>) {
+    let prefix = &source[..(span.start as usize).min(source.len())];
+    if !prefix.contains("<?") {
+        return;
+    }
+    let before_php = prefix.split("<?").next().unwrap_or("");
+    if !(before_php.contains('<') && before_php.contains('>')) {
+        return;
+    }
+    if !val.str_val.is_direct_raw() {
+        return;
+    }
+    let cs = val.str_val.charset();
+    let lower_before = before_php.to_ascii_lowercase();
+    let in_script = match (
+        lower_before.rfind("<script"),
+        lower_before.rfind("</script"),
+    ) {
+        (Some(open), Some(close)) => open > close,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let vulnerable = if in_script {
+        cs.intersects(
+            CharSet::SEMI
+                .union(CharSet::PAREN)
+                .union(CharSet::LT)
+                .union(CharSet::SINGLE_QUOTE),
+        )
+    } else {
+        cs.contains(CharSet::LT) && cs.contains(CharSet::GT)
+    };
+    if vulnerable {
+        let sample_html = if in_script {
+            format!("{before_php}alert(1);</script></body></html>")
+        } else {
+            format!("{before_php}<script>x</script></body></html>")
+        };
+        let parses_html = HTML_PARSER.with(|p| {
+            let mut parser = p.borrow_mut();
+            parser.parse(&sample_html).is_ok()
+        });
+        if parses_html {
+            out.push(RawFinding {
+                layer: AnalysisLayer::CsmiTier1,
+                violation: ViolationKind::CrossSiteScripting,
+                rule_tag: "csmi_m3_php_html_echo".to_string(),
+                span,
+                line_override: None,
+                message: format!("CSMI M3 PHP echo into HTML context (in_script={in_script})"),
+            });
+        }
+    }
+}
+
+fn count_bash_commands(root: NodeRef<'_, '_>) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if matches!(n.kind().as_bytes(), b"command" | b"simple_command") {
+            count += 1;
+        }
+        for c in n.children() {
+            stack.push(c);
+        }
+    }
+    count
+}
+
+/// Returns `true` iff any literal segment contains an unquoted POSIX shell control operator
+/// (`;`, `|`, `&&`, `||`, `2>&1`, `$(`).
+fn has_unquoted_shell_control_op(segs: &[TemplateSeg]) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for seg in segs {
+        if let TemplateSeg::Lit(s) = seg {
+            let b = s.as_bytes();
+            let mut i = 0;
+            while i < b.len() {
+                let c = b[i];
+                if escaped {
+                    escaped = false;
+                    i += 1;
+                    continue;
+                }
+                if c == b'\\' && !in_single {
+                    escaped = true;
+                    i += 1;
+                    continue;
+                }
+                if c == b'\'' && !in_double {
+                    in_single = !in_single;
+                    i += 1;
+                    continue;
+                }
+                if c == b'"' && !in_single {
+                    in_double = !in_double;
+                    i += 1;
+                    continue;
+                }
+                if !in_single && !in_double {
+                    if c == b';' || c == b'|' {
+                        return true;
+                    }
+                    if c == b'&' && i + 1 < b.len() && b[i + 1] == b'&' {
+                        return true;
+                    }
+                    if c == b'$' && i + 1 < b.len() && b[i + 1] == b'(' {
+                        return true;
+                    }
+                    if b[i..].starts_with(b"2>&1") {
+                        return true;
+                    }
+                } else if in_double && c == b'$' && i + 1 < b.len() && b[i + 1] == b'(' {
+                    return true;
+                }
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `segs` starts with a literal single lowercase POSIX command token
+/// followed by whitespace + quote or `-flag` (e.g. `"ls '"` or `"ping -c 1 "`), rejecting
+/// prose sentences (`'it aliases "%s"'`) and hole-prefixed strings (`"$protocol 405..."`).
+fn is_php_native_shell_cmd_template(segs: &[TemplateSeg]) -> bool {
+    let Some(TemplateSeg::Lit(first)) = segs.first() else {
+        return false;
+    };
+    let trimmed = first.trim_start();
+    let Some(ws_idx) = trimmed.find(|c: char| c.is_ascii_whitespace()) else {
+        return false;
+    };
+    let cmd = &trimmed[..ws_idx];
+    if cmd.len() < 2
+        || cmd.len() > 16
+        || !cmd.as_bytes()[0].is_ascii_lowercase()
+        || !cmd
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return false;
+    }
+    let rest = trimmed[ws_idx..].trim_start();
+    rest.is_empty()
+        || rest.starts_with('\'')
+        || rest.starts_with('"')
+        || rest.starts_with('-')
+        || rest.starts_with('/')
+}
+
+/// Gated M3-Shell: Verified extra command node via Ironoak's `Language::bash()` parser.
+pub fn check_shell_template_breakout(
+    language: &str,
+    tpl: &StringTemplate,
+    is_explicit_shell_vector: bool,
+    span: Span,
+    out: &mut Vec<RawFinding>,
+) {
+    let StringTemplate::Template(segs) = tpl else {
+        return;
+    };
+    let has_ctrl_op = has_unquoted_shell_control_op(segs);
+    let is_php_cmd =
+        matches!(language, "php" | "php_only") && is_php_native_shell_cmd_template(segs);
+    if !is_explicit_shell_vector && !has_ctrl_op && !is_php_cmd {
+        return;
+    }
+    let mut benign = String::new();
+    let mut has_gated_hole = false;
+    let mut holes: Vec<(usize, QuoteCtx, CharSet)> = Vec::new();
+
+    for (idx, seg) in segs.iter().enumerate() {
+        match seg {
+            TemplateSeg::Lit(s) => {
+                if !is_explicit_shell_vector
+                    && (s.contains('{') || s.contains('}') || s.contains('\n'))
+                {
+                    return;
+                }
+                benign.push_str(s);
+            }
+            TemplateSeg::Hole {
+                alphabet,
+                provenance,
+                passed_opaque_call,
+                ..
+            } => {
+                let gated = !passed_opaque_call
+                    && (is_explicit_shell_vector
+                        || (has_ctrl_op && provenance.is_external())
+                        || (is_php_cmd && *provenance == Provenance::NativeExternal));
+                if gated {
+                    has_gated_hole = true;
+                    let qctx = quote_context_before(&benign);
+                    holes.push((idx, qctx, alphabet.may));
+                }
+                benign.push_str("foo");
+            }
+        }
+    }
+
+    if !has_gated_hole || holes.is_empty() {
+        return;
+    }
+
+    let trimmed = benign.trim_start();
+    if trimmed.is_empty()
+        || looks_like_sql_dml_prefix(trimmed)
+        || trimmed.starts_with('<')
+        || trimmed.starts_with('/')
+        || trimmed.contains("://")
+        || trimmed.starts_with('!')
+    {
+        return;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(first_word) = parts.next() else {
+        return;
+    };
+    if parts.next().is_none()
+        || !first_word
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+    {
+        return;
+    }
+
+    let benign_cmds = BASH_PARSER.with(|p| {
+        let mut parser = p.borrow_mut();
+        let Ok(tree) = parser.parse(trimmed) else {
+            return None;
+        };
+        let root = tree.root();
+        if root.has_error() {
+            return None;
+        }
+        let c = count_bash_commands(root);
+        if c >= 1 { Some(c) } else { None }
+    });
+    let Some(base_cmds) = benign_cmds else {
+        return;
+    };
+
+    for (hole_idx, qctx, cs) in holes {
+        let probe = match qctx {
+            QuoteCtx::SingleQuoted => {
+                if cs.contains(CharSet::SINGLE_QUOTE) && cs.contains(CharSet::SEMI) {
+                    Some("foo'; id; '")
+                } else {
+                    None
+                }
+            }
+            QuoteCtx::DoubleQuoted => {
+                if cs.contains(CharSet::DOUBLE_QUOTE) && cs.contains(CharSet::SEMI) {
+                    Some("foo\"; id; \"")
+                } else if cs.contains(CharSet::BACKTICK) {
+                    Some("`id`")
+                } else {
+                    None
+                }
+            }
+            QuoteCtx::Unquoted => {
+                if cs.contains(CharSet::SEMI) {
+                    Some("foo; id")
+                } else if cs.contains(CharSet::PIPE) {
+                    Some("foo | id")
+                } else {
+                    None
+                }
+            }
+        };
+        let Some(probe_str) = probe else {
+            continue;
+        };
+
+        let mut injected = String::new();
+        for (idx, seg) in segs.iter().enumerate() {
+            match seg {
+                TemplateSeg::Lit(s) => injected.push_str(s),
+                TemplateSeg::Hole { .. } => {
+                    if idx == hole_idx {
+                        injected.push_str(probe_str);
+                    } else {
+                        injected.push_str("foo");
+                    }
+                }
+            }
+        }
+
+        let breaks = BASH_PARSER.with(|p| {
+            let mut parser = p.borrow_mut();
+            let Ok(tree) = parser.parse(injected.trim_start()) else {
+                return false;
+            };
+            let root = tree.root();
+            !root.has_error() && count_bash_commands(root) > base_cmds
+        });
+
+        if breaks {
+            out.push(RawFinding {
+                layer: AnalysisLayer::CsmiTier1,
+                violation: ViolationKind::CommandInjection,
+                rule_tag: "csmi_m3_shell_breakout".to_string(),
+                span,
+                line_override: None,
+                message: format!(
+                    "CSMI M3 Shell AST breakout verified by Ironoak Bash parser (base_cmds={base_cmds}, quote_ctx={qctx:?})"
+                ),
+            });
+            return;
+        }
+    }
+}

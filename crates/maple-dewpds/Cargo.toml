@@ -1,0 +1,13 @@
+[package]
+name = "maple-dewpds"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Dual-Approximation Epistemic WPDS (DE-WPDS), Hardened CSMI, EAP-RP, Compositional Bi-Abduction, and Delta-WPDS PR diff engine for Maple v4"
+
+[dependencies]
+ironoak = { workspace = true }
+ironoak-hir = { workspace = true }
+ironoak-ir = { workspace = true }
+maple-core = { workspace = true }

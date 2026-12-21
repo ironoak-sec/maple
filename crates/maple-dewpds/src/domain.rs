@@ -1,0 +1,1767 @@
+//! Pure Algebraic Abstract Domains for Maple v4 (`DE-WPDS + Hardened CSMI`).
+//!
+//! 1. `DualInterval`: Dual-approximation interval `(must_interval, may_interval)` over `i128`.
+//! 2. `Typestate`: Dual pointer/resource lifecycle (`Uninit`, `Null`, `MaybeNull`, `Live`, `Freed`, `MaybeFreed`, `Unknown`).
+//! 3. `DualAlphabet` (`(C^flat, C^sharp) in u16 x u16`) + `CharSet` + 64-bit `AlphabetEndomorphism` `(M, G)`.
+//! 4. `StringTemplate`: Symbolic concatenation/format template with alphabet-annotated holes & strict `DirectRaw` provenance.
+//! 5. `GuardWorld` (`S_guard`, `K <= 4` correlated guard disjuncts) inside `Env` to preserve correlated branch flags.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use ironoak_hir::HirType;
+
+pub const INF: i128 = 1_000_000_000_000_000_000;
+pub const NEG_INF: i128 = -INF;
+pub const MAX_GUARD_WORLDS: usize = 4;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Interval {
+    pub lo: i128,
+    pub hi: i128,
+}
+
+impl Interval {
+    pub const TOP: Self = Self {
+        lo: NEG_INF,
+        hi: INF,
+    };
+
+    #[inline]
+    pub const fn exact(v: i128) -> Self {
+        let clamped = clamp_inf(v);
+        Self {
+            lo: clamped,
+            hi: clamped,
+        }
+    }
+
+    #[inline]
+    pub const fn range(lo: i128, hi: i128) -> Self {
+        Self {
+            lo: clamp_inf(lo),
+            hi: clamp_inf(hi),
+        }
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.lo > self.hi
+    }
+
+    #[inline]
+    pub const fn is_top(self) -> bool {
+        self.lo <= NEG_INF && self.hi >= INF
+    }
+
+    #[inline]
+    pub const fn as_exact(self) -> Option<i128> {
+        if self.lo == self.hi && !self.is_top() {
+            Some(self.lo)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn join(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        Self {
+            lo: self.lo.min(other.lo),
+            hi: self.hi.max(other.hi),
+        }
+    }
+
+    #[inline]
+    pub fn meet(self, other: Self) -> Self {
+        Self {
+            lo: self.lo.max(other.lo),
+            hi: self.hi.min(other.hi),
+        }
+    }
+
+    pub fn add_iv(self, other: Self) -> Self {
+        if self.is_empty() || other.is_empty() {
+            return Self { lo: 1, hi: 0 };
+        }
+        let lo = if self.lo <= NEG_INF || other.lo <= NEG_INF {
+            NEG_INF
+        } else {
+            clamp_inf(self.lo.saturating_add(other.lo))
+        };
+        let hi = if self.hi >= INF || other.hi >= INF {
+            INF
+        } else {
+            clamp_inf(self.hi.saturating_add(other.hi))
+        };
+        Self { lo, hi }
+    }
+
+    pub fn sub_iv(self, other: Self) -> Self {
+        self.add_iv(other.neg_iv())
+    }
+
+    pub fn neg_iv(self) -> Self {
+        if self.is_empty() {
+            return self;
+        }
+        let lo = if self.hi >= INF {
+            NEG_INF
+        } else {
+            clamp_inf(-self.hi)
+        };
+        let hi = if self.lo <= NEG_INF {
+            INF
+        } else {
+            clamp_inf(-self.lo)
+        };
+        Self { lo, hi }
+    }
+
+    pub fn mul_iv(self, other: Self) -> Self {
+        if self.is_empty() || other.is_empty() {
+            return Self { lo: 1, hi: 0 };
+        }
+        if self.as_exact() == Some(0) || other.as_exact() == Some(0) {
+            return Self::exact(0);
+        }
+        if self.is_top() || other.is_top() {
+            return Self::TOP;
+        }
+        let prods = [
+            sat_mul_inf(self.lo, other.lo),
+            sat_mul_inf(self.lo, other.hi),
+            sat_mul_inf(self.hi, other.lo),
+            sat_mul_inf(self.hi, other.hi),
+        ];
+        let lo = *prods.iter().min().unwrap_or(&NEG_INF);
+        let hi = *prods.iter().max().unwrap_or(&INF);
+        Self { lo, hi }
+    }
+
+    pub fn div_iv(self, other: Self) -> Self {
+        if self.is_empty() || other.is_empty() {
+            return Self { lo: 1, hi: 0 };
+        }
+        if other.lo <= 0 && other.hi >= 0 {
+            return Self::TOP;
+        }
+        if self.is_top() {
+            return Self::TOP;
+        }
+        let quots = [
+            self.lo / other.lo,
+            self.lo / other.hi,
+            self.hi / other.lo,
+            self.hi / other.hi,
+        ];
+        Self::range(
+            *quots.iter().min().unwrap_or(&NEG_INF),
+            *quots.iter().max().unwrap_or(&INF),
+        )
+    }
+
+    pub fn rem_iv(self, other: Self) -> Self {
+        if let (Some(a), Some(b)) = (self.as_exact(), other.as_exact())
+            && b != 0
+        {
+            return Self::exact(a % b);
+        }
+        if other.lo > 0 && other.hi < INF {
+            if self.lo >= 0 {
+                return Self::range(0, other.hi - 1);
+            }
+            return Self::range(-(other.hi - 1), other.hi - 1);
+        }
+        Self::TOP
+    }
+}
+
+#[inline]
+const fn clamp_inf(v: i128) -> i128 {
+    if v < NEG_INF {
+        NEG_INF
+    } else if v > INF {
+        INF
+    } else {
+        v
+    }
+}
+
+fn sat_mul_inf(a: i128, b: i128) -> i128 {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    if a <= NEG_INF || a >= INF || b <= NEG_INF || b >= INF {
+        return if (a < 0) ^ (b < 0) { NEG_INF } else { INF };
+    }
+    clamp_inf(a.saturating_mul(b))
+}
+
+/// Dual-Approximation Interval `(I_under, I_over)`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DualInterval {
+    pub must: Option<Interval>,
+    pub may: Interval,
+}
+
+impl Default for DualInterval {
+    fn default() -> Self {
+        Self::TOP
+    }
+}
+
+impl DualInterval {
+    pub const TOP: Self = Self {
+        must: None,
+        may: Interval::TOP,
+    };
+
+    #[inline]
+    pub const fn exact(v: i128) -> Self {
+        let iv = Interval::exact(v);
+        Self {
+            must: Some(iv),
+            may: iv,
+        }
+    }
+
+    #[inline]
+    pub const fn inductive_range(lo: i128, hi: i128) -> Self {
+        let iv = Interval::range(lo, hi);
+        Self {
+            must: Some(iv),
+            may: iv,
+        }
+    }
+
+    #[inline]
+    pub const fn may_only(lo: i128, hi: i128) -> Self {
+        Self {
+            must: None,
+            may: Interval::range(lo, hi),
+        }
+    }
+
+    #[inline]
+    pub fn as_exact(self) -> Option<i128> {
+        self.may.as_exact()
+    }
+
+    pub fn join(self, other: Self) -> Self {
+        let may = self.may.join(other.may);
+        let must = match (self.must, other.must) {
+            (Some(a), Some(b)) if a == b => Some(a),
+            _ => None,
+        };
+        Self { must, may }
+    }
+
+    pub fn refine_ne(self, c: i128) -> Self {
+        let refine_iv = |iv: Interval| -> Interval {
+            if iv.is_empty() {
+                return iv;
+            }
+            if iv.lo == c && iv.hi == c {
+                Interval { lo: 1, hi: 0 }
+            } else if iv.lo == c {
+                Interval::range(c.saturating_add(1), iv.hi)
+            } else if iv.hi == c {
+                Interval::range(iv.lo, c.saturating_sub(1))
+            } else {
+                iv
+            }
+        };
+        let may = refine_iv(self.may);
+        let must = self.must.and_then(|m| {
+            let r = refine_iv(m);
+            if r.is_empty() { None } else { Some(r) }
+        });
+        Self { must, may }
+    }
+
+    pub fn refine(self, bound: Interval) -> Self {
+        let may = self.may.meet(bound);
+        let must = self.must.and_then(|m| {
+            let r = m.meet(bound);
+            if r.is_empty() { None } else { Some(r) }
+        });
+        Self { must, may }
+    }
+
+    pub fn add_iv(self, other: Self) -> Self {
+        let may = self.may.add_iv(other.may);
+        let must = match (self.must, other.must) {
+            (Some(a), Some(b)) if a.lo > NEG_INF && a.hi < INF && b.lo > NEG_INF && b.hi < INF => {
+                if a.as_exact().is_some() || b.as_exact().is_some() {
+                    Some(a.add_iv(b))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        Self { must, may }
+    }
+
+    pub fn sub_iv(self, other: Self) -> Self {
+        let may = self.may.sub_iv(other.may);
+        let must = match (self.must, other.must) {
+            (Some(a), Some(b)) if a.lo > NEG_INF && a.hi < INF && b.lo > NEG_INF && b.hi < INF => {
+                if a.as_exact().is_some() || b.as_exact().is_some() {
+                    Some(a.sub_iv(b))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        Self { must, may }
+    }
+
+    pub fn neg_iv(self) -> Self {
+        Self {
+            must: self.must.map(Interval::neg_iv),
+            may: self.may.neg_iv(),
+        }
+    }
+
+    pub fn mul_iv(self, other: Self) -> Self {
+        let may = self.may.mul_iv(other.may);
+        let must = match (self.must, other.must) {
+            (Some(a), Some(b)) if a.lo > NEG_INF && a.hi < INF && b.lo > NEG_INF && b.hi < INF => {
+                if a.as_exact().is_some() || b.as_exact().is_some() {
+                    Some(a.mul_iv(b))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        Self { must, may }
+    }
+
+    pub fn div_iv(self, other: Self) -> Self {
+        let may = self.may.div_iv(other.may);
+        let must = match (self.must, other.must) {
+            (Some(a), Some(b))
+                if a.as_exact().is_some() && b.as_exact().is_some() && b.as_exact() != Some(0) =>
+            {
+                Some(a.div_iv(b))
+            }
+            _ => None,
+        };
+        Self { must, may }
+    }
+
+    pub fn rem_iv(self, other: Self) -> Self {
+        let may = self.may.rem_iv(other.may);
+        let must = match (self.must, other.must) {
+            (Some(a), Some(b))
+                if a.as_exact().is_some() && b.as_exact().is_some() && b.as_exact() != Some(0) =>
+            {
+                Some(a.rem_iv(b))
+            }
+            _ => None,
+        };
+        Self { must, may }
+    }
+}
+
+/// Allocation origin for C/C++ CWE-590 (free non-heap) and CWE-762 (mismatched alloc/free).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AllocOrigin {
+    Stack,
+    GlobalOrLit,
+    HeapMalloc,
+    HeapNewScalar,
+    HeapNewArray,
+    Unknown,
+}
+
+impl AllocOrigin {
+    pub fn join(self, other: Self) -> Self {
+        if self == other { self } else { Self::Unknown }
+    }
+}
+
+/// Dual Pointer / Resource Lifecycle Typestate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Typestate {
+    Uninit,
+    Null,
+    MaybeNull {
+        cap_bytes: Option<DualInterval>,
+        cap_elems: Option<DualInterval>,
+        elem_size: Option<usize>,
+        from_malloc: bool,
+    },
+    Live {
+        cap_bytes: Option<DualInterval>,
+        cap_elems: Option<DualInterval>,
+        elem_size: Option<usize>,
+        is_stack: bool,
+        pointee_var: Option<String>,
+        offset_elems: DualInterval,
+    },
+    Freed,
+    MaybeFreed,
+    Unknown,
+}
+
+impl Typestate {
+    /// Raw element capacity upper bound of the underlying allocation (before pointer offset).
+    pub fn raw_cap_elems_upper(&self) -> Option<i128> {
+        match self {
+            Typestate::Live {
+                cap_elems: Some(c), ..
+            }
+            | Typestate::MaybeNull {
+                cap_elems: Some(c), ..
+            } => {
+                if c.may.hi < INF {
+                    Some(c.may.hi.max(0))
+                } else {
+                    None
+                }
+            }
+            Typestate::Live {
+                cap_bytes: Some(cb),
+                elem_size: Some(es),
+                ..
+            }
+            | Typestate::MaybeNull {
+                cap_bytes: Some(cb),
+                elem_size: Some(es),
+                ..
+            } if *es > 0 && cb.may.hi < INF => Some((cb.may.hi / (*es as i128)).max(0)),
+            _ => None,
+        }
+    }
+
+    pub fn cap_elems_upper(&self) -> Option<i128> {
+        let raw = self.raw_cap_elems_upper()?;
+        let off = match self {
+            Typestate::Live { offset_elems, .. } => offset_elems.may.lo.max(0),
+            _ => 0,
+        };
+        Some((raw - off).max(0))
+    }
+
+    pub fn promote_non_null(&self) -> Self {
+        match self {
+            Typestate::MaybeNull {
+                cap_bytes,
+                cap_elems,
+                elem_size,
+                ..
+            } => Typestate::Live {
+                cap_bytes: *cap_bytes,
+                cap_elems: *cap_elems,
+                elem_size: *elem_size,
+                is_stack: false,
+                pointee_var: None,
+                offset_elems: DualInterval::exact(0),
+            },
+            Typestate::Unknown => Typestate::Live {
+                cap_bytes: None,
+                cap_elems: None,
+                elem_size: None,
+                is_stack: false,
+                pointee_var: None,
+                offset_elems: DualInterval::exact(0),
+            },
+            other => other.clone(),
+        }
+    }
+
+    pub fn join(&self, other: &Self) -> Self {
+        if self == other {
+            return self.clone();
+        }
+        match (self, other) {
+            (Typestate::Freed, Typestate::Freed) => Typestate::Freed,
+            (Typestate::Freed, _)
+            | (_, Typestate::Freed)
+            | (Typestate::MaybeFreed, _)
+            | (_, Typestate::MaybeFreed) => Typestate::MaybeFreed,
+            (
+                Typestate::Null,
+                Typestate::Live {
+                    cap_bytes,
+                    cap_elems,
+                    elem_size,
+                    ..
+                },
+            )
+            | (
+                Typestate::Live {
+                    cap_bytes,
+                    cap_elems,
+                    elem_size,
+                    ..
+                },
+                Typestate::Null,
+            ) => Typestate::MaybeNull {
+                cap_bytes: *cap_bytes,
+                cap_elems: *cap_elems,
+                elem_size: *elem_size,
+                from_malloc: false,
+            },
+            (
+                Typestate::Live {
+                    cap_bytes: cb1,
+                    cap_elems: ce1,
+                    elem_size: es1,
+                    is_stack: st1,
+                    pointee_var: pv1,
+                    offset_elems: o1,
+                },
+                Typestate::Live {
+                    cap_bytes: cb2,
+                    cap_elems: ce2,
+                    elem_size: es2,
+                    is_stack: st2,
+                    pointee_var: pv2,
+                    offset_elems: o2,
+                },
+            ) => Typestate::Live {
+                cap_bytes: match (cb1, cb2) {
+                    (Some(a), Some(b)) => Some(a.join(*b)),
+                    _ => None,
+                },
+                cap_elems: match (ce1, ce2) {
+                    (Some(a), Some(b)) => Some(a.join(*b)),
+                    _ => None,
+                },
+                elem_size: if es1 == es2 { *es1 } else { None },
+                is_stack: *st1 && *st2,
+                pointee_var: if pv1 == pv2 { pv1.clone() } else { None },
+                offset_elems: o1.join(*o2),
+            },
+            (
+                Typestate::MaybeNull {
+                    cap_bytes,
+                    cap_elems,
+                    elem_size,
+                    from_malloc,
+                },
+                Typestate::Live { .. },
+            )
+            | (
+                Typestate::Live { .. },
+                Typestate::MaybeNull {
+                    cap_bytes,
+                    cap_elems,
+                    elem_size,
+                    from_malloc,
+                },
+            ) => Typestate::MaybeNull {
+                cap_bytes: *cap_bytes,
+                cap_elems: *cap_elems,
+                elem_size: *elem_size,
+                from_malloc: *from_malloc,
+            },
+            _ => Typestate::Unknown,
+        }
+    }
+}
+
+/// 16-bit metacharacter class bitmask for 32-bit Dual String-Alphabet `(C_flat, C_sharp)`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CharSet(pub u16);
+
+impl CharSet {
+    pub const EMPTY: Self = Self(0);
+    pub const ALPHA: Self = Self(1 << 0);
+    pub const DIGIT: Self = Self(1 << 1);
+    pub const SINGLE_QUOTE: Self = Self(1 << 2);
+    pub const DOUBLE_QUOTE: Self = Self(1 << 3);
+    pub const BACKTICK: Self = Self(1 << 4);
+    pub const LT: Self = Self(1 << 5);
+    pub const GT: Self = Self(1 << 6);
+    pub const AMP_DOLLAR: Self = Self(1 << 7);
+    pub const SEMI: Self = Self(1 << 8);
+    pub const PIPE: Self = Self(1 << 9);
+    pub const NEWLINE: Self = Self(1 << 10);
+    pub const SPACE: Self = Self(1 << 11);
+    pub const PAREN: Self = Self(1 << 12);
+    pub const STAR: Self = Self(1 << 13);
+    pub const SLASH: Self = Self(1 << 14);
+    pub const PUNCT_SAFE: Self = Self(1 << 15);
+
+    pub const ALL: Self = Self(u16::MAX);
+    pub const NUMERIC: Self = Self(Self::DIGIT.0 | Self::PUNCT_SAFE.0);
+    pub const ALNUM: Self = Self(Self::ALPHA.0 | Self::DIGIT.0);
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn intersect(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    #[inline]
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    pub fn from_char(c: char) -> Self {
+        match c {
+            'a'..='z' | 'A'..='Z' => Self::ALPHA,
+            '0'..='9' => Self::DIGIT,
+            '\'' => Self::SINGLE_QUOTE,
+            '"' => Self::DOUBLE_QUOTE,
+            '`' => Self::BACKTICK,
+            '<' => Self::LT,
+            '>' => Self::GT,
+            '&' | '$' => Self::AMP_DOLLAR,
+            ';' => Self::SEMI,
+            '|' => Self::PIPE,
+            '\n' | '\r' => Self::NEWLINE,
+            ' ' | '\t' => Self::SPACE,
+            '(' | ')' => Self::PAREN,
+            '*' => Self::STAR,
+            '/' | '\\' => Self::SLASH,
+            _ => Self::PUNCT_SAFE,
+        }
+    }
+
+    pub fn from_literal(s: &str) -> Self {
+        let mut cs = Self::EMPTY;
+        for c in s.chars() {
+            cs = cs.union(Self::from_char(c));
+        }
+        cs
+    }
+
+    /// M1: Pure regex literal character-set upper bound for anchored regexes `/^...$/` or `^...$`.
+    pub fn from_anchored_regex_literal(raw: &str) -> Option<Self> {
+        let mut pat = raw.trim();
+        if pat.len() >= 4 {
+            let first = pat.as_bytes()[0];
+            if matches!(first, b'/' | b'#' | b'~')
+                && let Some(last_pos) = pat[1..].rfind(first as char)
+            {
+                let flags = &pat[1 + last_pos + 1..];
+                if flags
+                    .chars()
+                    .all(|c| matches!(c, 'i' | 'm' | 's' | 'u' | 'x' | 'g'))
+                {
+                    pat = &pat[1..1 + last_pos];
+                }
+            }
+        }
+        let body = pat
+            .strip_prefix('^')
+            .or_else(|| pat.strip_prefix("\\A"))?
+            .strip_suffix('$')
+            .or_else(|| pat.strip_prefix('^')?.strip_suffix("\\z"))?;
+
+        let mut allowed = Self::EMPTY;
+        let bytes = body.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'.' => return Some(Self::ALL),
+                b'\\' => {
+                    i += 1;
+                    if i >= bytes.len() {
+                        return Some(Self::ALL);
+                    }
+                    match bytes[i] {
+                        b'd' => allowed = allowed.union(Self::DIGIT),
+                        b'w' => allowed = allowed.union(Self::ALNUM).union(Self::PUNCT_SAFE),
+                        b's' => allowed = allowed.union(Self::SPACE).union(Self::NEWLINE),
+                        b'D' | b'W' | b'S' => return Some(Self::ALL),
+                        b'n' | b'r' => allowed = allowed.union(Self::NEWLINE),
+                        b't' => allowed = allowed.union(Self::SPACE),
+                        c => allowed = allowed.union(Self::from_char(c as char)),
+                    }
+                    i += 1;
+                }
+                b'[' => {
+                    i += 1;
+                    let mut negated = false;
+                    if i < bytes.len() && bytes[i] == b'^' {
+                        negated = true;
+                        i += 1;
+                    }
+                    let mut cls = Self::EMPTY;
+                    while i < bytes.len() && bytes[i] != b']' {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            i += 1;
+                            match bytes[i] {
+                                b'd' => cls = cls.union(Self::DIGIT),
+                                b'w' => cls = cls.union(Self::ALNUM).union(Self::PUNCT_SAFE),
+                                b's' => cls = cls.union(Self::SPACE),
+                                c => cls = cls.union(Self::from_char(c as char)),
+                            }
+                            i += 1;
+                        } else if i + 2 < bytes.len()
+                            && bytes[i + 1] == b'-'
+                            && bytes[i + 2] != b']'
+                        {
+                            let start = bytes[i];
+                            let end = bytes[i + 2];
+                            if start <= end {
+                                for c in start..=end {
+                                    cls = cls.union(Self::from_char(c as char));
+                                }
+                            } else {
+                                cls = Self::ALL;
+                            }
+                            i += 3;
+                        } else {
+                            cls = cls.union(Self::from_char(bytes[i] as char));
+                            i += 1;
+                        }
+                    }
+                    if i < bytes.len() && bytes[i] == b']' {
+                        i += 1;
+                    } else {
+                        return Some(Self::ALL);
+                    }
+                    if negated {
+                        allowed = allowed.union(Self::ALL.difference(cls));
+                    } else {
+                        allowed = allowed.union(cls);
+                    }
+                }
+                b'*' | b'+' | b'?' | b'(' | b')' | b'|' | b'^' | b'$' => i += 1,
+                b'{' => {
+                    while i < bytes.len() && bytes[i] != b'}' {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                c => {
+                    allowed = allowed.union(Self::from_char(c as char));
+                    i += 1;
+                }
+            }
+        }
+        Some(allowed)
+    }
+}
+
+/// 32-bit Dual String-Alphabet `(C_flat, C_sharp) in u16 x u16`:
+/// - `must` (`C_flat`): metacharacter classes guaranteed present on all paths.
+/// - `may` (`C_sharp`): metacharacter classes permitted on any path.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DualAlphabet {
+    pub must: CharSet,
+    pub may: CharSet,
+}
+
+impl DualAlphabet {
+    pub const TOP: Self = Self {
+        must: CharSet::EMPTY,
+        may: CharSet::ALL,
+    };
+
+    #[inline]
+    pub fn from_literal(s: &str) -> Self {
+        let cs = CharSet::from_literal(s);
+        Self { must: cs, may: cs }
+    }
+
+    #[inline]
+    pub const fn from_may(may: CharSet) -> Self {
+        Self {
+            must: CharSet::EMPTY,
+            may,
+        }
+    }
+
+    #[inline]
+    pub const fn narrow(self, mask: CharSet) -> Self {
+        Self {
+            must: self.must.intersect(mask),
+            may: self.may.intersect(mask),
+        }
+    }
+
+    #[inline]
+    pub const fn join(self, other: Self) -> Self {
+        Self {
+            must: self.must.intersect(other.must),
+            may: self.may.union(other.may),
+        }
+    }
+
+    #[inline]
+    pub const fn concat(self, other: Self) -> Self {
+        Self {
+            must: self.must.union(other.must),
+            may: self.may.union(other.may),
+        }
+    }
+}
+
+/// 64-bit `(M_flat, G_flat, M_sharp, G_sharp)` Dual-Alphabet Endomorphism for WPDS summaries.
+///
+/// Closed under composition: `apply((M, G), (c_flat, c_sharp)) = ((c_flat & M_f) | G_f, (c_sharp & M_s) | G_s)`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AlphabetEndomorphism {
+    pub mask_must: CharSet,
+    pub gen_must: CharSet,
+    pub mask_may: CharSet,
+    pub gen_may: CharSet,
+}
+
+impl AlphabetEndomorphism {
+    pub const IDENTITY: Self = Self {
+        mask_must: CharSet::ALL,
+        gen_must: CharSet::EMPTY,
+        mask_may: CharSet::ALL,
+        gen_may: CharSet::EMPTY,
+    };
+
+    #[inline]
+    pub const fn filter_upper(allowed: CharSet) -> Self {
+        Self {
+            mask_must: allowed,
+            gen_must: CharSet::EMPTY,
+            mask_may: allowed,
+            gen_may: CharSet::EMPTY,
+        }
+    }
+
+    #[inline]
+    pub const fn apply(self, a: DualAlphabet) -> DualAlphabet {
+        DualAlphabet {
+            must: a.must.intersect(self.mask_must).union(self.gen_must),
+            may: a.may.intersect(self.mask_may).union(self.gen_may),
+        }
+    }
+
+    #[inline]
+    pub const fn compose(self, first: Self) -> Self {
+        Self {
+            mask_must: first.mask_must.intersect(self.mask_must),
+            gen_must: first
+                .gen_must
+                .intersect(self.mask_must)
+                .union(self.gen_must),
+            mask_may: first.mask_may.intersect(self.mask_may),
+            gen_may: first.gen_may.intersect(self.mask_may).union(self.gen_may),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Provenance {
+    Const,
+    NativeExternal,
+    EntryParam,
+    OpaqueExternal,
+    LocalDerived,
+}
+
+impl Provenance {
+    pub fn is_external(self) -> bool {
+        matches!(
+            self,
+            Self::NativeExternal | Self::EntryParam | Self::OpaqueExternal
+        )
+    }
+
+    pub fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::NativeExternal, _) | (_, Self::NativeExternal) => Self::NativeExternal,
+            (Self::EntryParam, _) | (_, Self::EntryParam) => Self::EntryParam,
+            (Self::OpaqueExternal, _) | (_, Self::OpaqueExternal) => Self::OpaqueExternal,
+            (Self::LocalDerived, _) | (_, Self::LocalDerived) => Self::LocalDerived,
+            (Self::Const, Self::Const) => Self::Const,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TemplateSeg {
+    Lit(String),
+    Hole {
+        alphabet: DualAlphabet,
+        provenance: Provenance,
+        excluded: BTreeSet<String>,
+        from_format_spec: bool,
+        passed_opaque_call: bool,
+        param_idx: Option<usize>,
+    },
+}
+
+impl TemplateSeg {
+    /// Strict `DirectRaw` provenance check: external provenance that has NOT passed an opaque call/validator.
+    pub fn is_direct_raw(&self) -> bool {
+        match self {
+            Self::Lit(_) => false,
+            Self::Hole {
+                provenance,
+                passed_opaque_call,
+                ..
+            } => provenance.is_external() && !passed_opaque_call,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StringTemplate {
+    Const(String),
+    ConstSet(BTreeSet<String>),
+    Template(Vec<TemplateSeg>),
+    Unknown {
+        alphabet: DualAlphabet,
+        provenance: Provenance,
+        excluded: BTreeSet<String>,
+        passed_opaque_call: bool,
+        param_idx: Option<usize>,
+    },
+}
+
+impl Default for StringTemplate {
+    fn default() -> Self {
+        Self::Unknown {
+            alphabet: DualAlphabet::TOP,
+            provenance: Provenance::LocalDerived,
+            excluded: BTreeSet::new(),
+            passed_opaque_call: false,
+            param_idx: None,
+        }
+    }
+}
+
+impl StringTemplate {
+    pub fn as_const(&self) -> Option<&str> {
+        match self {
+            Self::Const(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn any_const_matches(&self, pred: impl Fn(&str) -> bool) -> bool {
+        match self {
+            Self::Const(s) => pred(s),
+            Self::ConstSet(set) => set.iter().any(|s| pred(s)),
+            _ => false,
+        }
+    }
+
+    pub fn alphabet(&self) -> DualAlphabet {
+        match self {
+            Self::Const(s) => DualAlphabet::from_literal(s),
+            Self::ConstSet(set) => {
+                let mut iter = set.iter();
+                let Some(first) = iter.next() else {
+                    return DualAlphabet::from_may(CharSet::EMPTY);
+                };
+                let mut acc = DualAlphabet::from_literal(first);
+                for s in iter {
+                    acc = acc.join(DualAlphabet::from_literal(s));
+                }
+                acc
+            }
+            Self::Unknown { alphabet, .. } => *alphabet,
+            Self::Template(segs) => {
+                let mut acc = DualAlphabet {
+                    must: CharSet::EMPTY,
+                    may: CharSet::EMPTY,
+                };
+                for seg in segs {
+                    match seg {
+                        TemplateSeg::Lit(s) => acc = acc.concat(DualAlphabet::from_literal(s)),
+                        TemplateSeg::Hole { alphabet, .. } => acc = acc.concat(*alphabet),
+                    }
+                }
+                acc
+            }
+        }
+    }
+
+    pub fn charset(&self) -> CharSet {
+        self.alphabet().may
+    }
+
+    pub fn provenance(&self) -> Provenance {
+        match self {
+            Self::Const(_) | Self::ConstSet(_) => Provenance::Const,
+            Self::Unknown { provenance, .. } => *provenance,
+            Self::Template(segs) => {
+                let mut p = Provenance::Const;
+                for seg in segs {
+                    if let TemplateSeg::Hole { provenance, .. } = seg {
+                        p = p.join(*provenance);
+                    }
+                }
+                p
+            }
+        }
+    }
+
+    pub fn passed_opaque_call(&self) -> bool {
+        match self {
+            Self::Const(_) | Self::ConstSet(_) => false,
+            Self::Unknown {
+                passed_opaque_call, ..
+            } => *passed_opaque_call,
+            Self::Template(segs) => segs.iter().any(|s| {
+                matches!(
+                    s,
+                    TemplateSeg::Hole {
+                        passed_opaque_call: true,
+                        ..
+                    }
+                )
+            }),
+        }
+    }
+
+    pub fn is_direct_raw(&self) -> bool {
+        self.as_const().is_none() && self.provenance().is_external() && !self.passed_opaque_call()
+    }
+
+    pub fn mark_passed_opaque_call(&self) -> Self {
+        match self {
+            Self::Const(s) => Self::Const(s.clone()),
+            Self::ConstSet(set) => Self::ConstSet(set.clone()),
+            Self::Unknown {
+                alphabet,
+                provenance,
+                excluded,
+                param_idx,
+                ..
+            } => Self::Unknown {
+                alphabet: *alphabet,
+                provenance: *provenance,
+                excluded: excluded.clone(),
+                passed_opaque_call: true,
+                param_idx: *param_idx,
+            },
+            Self::Template(segs) => Self::Template(
+                segs.iter()
+                    .map(|seg| match seg {
+                        TemplateSeg::Lit(s) => TemplateSeg::Lit(s.clone()),
+                        TemplateSeg::Hole {
+                            alphabet,
+                            provenance,
+                            excluded,
+                            from_format_spec,
+                            param_idx,
+                            ..
+                        } => TemplateSeg::Hole {
+                            alphabet: *alphabet,
+                            provenance: *provenance,
+                            excluded: excluded.clone(),
+                            from_format_spec: *from_format_spec,
+                            passed_opaque_call: true,
+                            param_idx: *param_idx,
+                        },
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    pub fn apply_endomorphism(&self, endo: AlphabetEndomorphism) -> Self {
+        match self {
+            Self::Const(s) => Self::Const(s.clone()),
+            Self::ConstSet(set) => Self::ConstSet(set.clone()),
+            Self::Unknown {
+                alphabet,
+                provenance,
+                excluded,
+                passed_opaque_call,
+                param_idx,
+            } => Self::Unknown {
+                alphabet: endo.apply(*alphabet),
+                provenance: *provenance,
+                excluded: excluded.clone(),
+                passed_opaque_call: *passed_opaque_call,
+                param_idx: *param_idx,
+            },
+            Self::Template(segs) => Self::Template(
+                segs.iter()
+                    .map(|seg| match seg {
+                        TemplateSeg::Lit(s) => TemplateSeg::Lit(s.clone()),
+                        TemplateSeg::Hole {
+                            alphabet,
+                            provenance,
+                            excluded,
+                            from_format_spec,
+                            passed_opaque_call,
+                            param_idx,
+                        } => TemplateSeg::Hole {
+                            alphabet: endo.apply(*alphabet),
+                            provenance: *provenance,
+                            excluded: excluded.clone(),
+                            from_format_spec: *from_format_spec,
+                            passed_opaque_call: *passed_opaque_call,
+                            param_idx: *param_idx,
+                        },
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    pub fn narrow_charset(&self, mask: CharSet) -> Self {
+        self.apply_endomorphism(AlphabetEndomorphism::filter_upper(mask))
+    }
+
+    pub fn exclude_substring(&self, sub: &str) -> Self {
+        let single_mask = if sub.chars().count() == 1 {
+            let c = sub.chars().next().unwrap_or(' ');
+            CharSet::ALL.difference(CharSet::from_char(c))
+        } else {
+            CharSet::ALL
+        };
+        match self {
+            Self::Const(s) => Self::Const(s.clone()),
+            Self::ConstSet(set) => Self::ConstSet(set.clone()),
+            Self::Unknown {
+                alphabet,
+                provenance,
+                excluded,
+                passed_opaque_call,
+                param_idx,
+            } => {
+                let mut ex = excluded.clone();
+                ex.insert(sub.to_string());
+                Self::Unknown {
+                    alphabet: alphabet.narrow(single_mask),
+                    provenance: *provenance,
+                    excluded: ex,
+                    passed_opaque_call: *passed_opaque_call,
+                    param_idx: *param_idx,
+                }
+            }
+            Self::Template(segs) => Self::Template(
+                segs.iter()
+                    .map(|seg| match seg {
+                        TemplateSeg::Lit(s) => TemplateSeg::Lit(s.clone()),
+                        TemplateSeg::Hole {
+                            alphabet,
+                            provenance,
+                            excluded,
+                            from_format_spec,
+                            passed_opaque_call,
+                            param_idx,
+                        } => {
+                            let mut ex = excluded.clone();
+                            ex.insert(sub.to_string());
+                            TemplateSeg::Hole {
+                                alphabet: alphabet.narrow(single_mask),
+                                provenance: *provenance,
+                                excluded: ex,
+                                from_format_spec: *from_format_spec,
+                                passed_opaque_call: *passed_opaque_call,
+                                param_idx: *param_idx,
+                            }
+                        }
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Substitutes formal parameter holes in a summarized return template with concrete call-site arguments.
+    pub fn substitute_params(&self, arg_vals: &[AbstractVal]) -> Self {
+        match self {
+            Self::Const(s) => Self::Const(s.clone()),
+            Self::ConstSet(set) => Self::ConstSet(set.clone()),
+            Self::Unknown {
+                param_idx: Some(idx),
+                alphabet,
+                passed_opaque_call,
+                ..
+            } => {
+                if let Some(arg) = arg_vals.get(*idx) {
+                    let mut s = arg.str_val.narrow_charset(alphabet.may);
+                    if *passed_opaque_call {
+                        s = s.mark_passed_opaque_call();
+                    }
+                    s
+                } else {
+                    self.clone()
+                }
+            }
+            Self::Unknown { .. } => self.clone(),
+            Self::Template(segs) => {
+                let mut acc = Self::Const(String::new());
+                for seg in segs {
+                    match seg {
+                        TemplateSeg::Lit(s) => acc = acc.concat(&Self::Const(s.clone())),
+                        TemplateSeg::Hole {
+                            param_idx: Some(idx),
+                            alphabet,
+                            passed_opaque_call,
+                            ..
+                        } => {
+                            if let Some(arg) = arg_vals.get(*idx) {
+                                let mut sub = arg.str_val.narrow_charset(alphabet.may);
+                                if *passed_opaque_call {
+                                    sub = sub.mark_passed_opaque_call();
+                                }
+                                acc = acc.concat(&sub);
+                            } else {
+                                acc = acc.concat(&Self::Template(vec![seg.clone()]));
+                            }
+                        }
+                        TemplateSeg::Hole { .. } => {
+                            acc = acc.concat(&Self::Template(vec![seg.clone()]));
+                        }
+                    }
+                }
+                acc
+            }
+        }
+    }
+
+    pub fn concat(&self, other: &Self) -> Self {
+        if let (Self::Const(a), Self::Const(b)) = (self, other) {
+            return Self::Const(format!("{a}{b}"));
+        }
+        let mut segs = Vec::new();
+        self.push_segs(&mut segs);
+        other.push_segs(&mut segs);
+        let mut merged: Vec<TemplateSeg> = Vec::with_capacity(segs.len());
+        for seg in segs {
+            if let (Some(TemplateSeg::Lit(prev)), TemplateSeg::Lit(next)) =
+                (merged.last_mut(), &seg)
+            {
+                prev.push_str(next);
+            } else {
+                merged.push(seg);
+            }
+        }
+        if merged.len() == 1
+            && let TemplateSeg::Lit(s) = &merged[0]
+        {
+            return Self::Const(s.clone());
+        }
+        Self::Template(merged)
+    }
+
+    pub fn push_segs(&self, out: &mut Vec<TemplateSeg>) {
+        match self {
+            Self::Const(s) => {
+                if !s.is_empty() {
+                    out.push(TemplateSeg::Lit(s.clone()));
+                }
+            }
+            Self::ConstSet(set) => {
+                if let Some(first) = set.iter().next()
+                    && !first.is_empty()
+                {
+                    out.push(TemplateSeg::Lit(first.clone()));
+                }
+            }
+            Self::Template(segs) => out.extend(segs.iter().cloned()),
+            Self::Unknown {
+                alphabet,
+                provenance,
+                excluded,
+                passed_opaque_call,
+                param_idx,
+            } => out.push(TemplateSeg::Hole {
+                alphabet: *alphabet,
+                provenance: *provenance,
+                excluded: excluded.clone(),
+                from_format_spec: false,
+                passed_opaque_call: *passed_opaque_call,
+                param_idx: *param_idx,
+            }),
+        }
+    }
+
+    pub fn join(&self, other: &Self) -> Self {
+        if self == other {
+            return self.clone();
+        }
+        match (self, other) {
+            (Self::Const(a), Self::Const(b)) if a == b => Self::Const(a.clone()),
+            (Self::Const(a), Self::Const(b)) => {
+                let mut set = BTreeSet::new();
+                set.insert(a.clone());
+                set.insert(b.clone());
+                Self::ConstSet(set)
+            }
+            (Self::ConstSet(s), Self::Const(b)) | (Self::Const(b), Self::ConstSet(s))
+                if s.len() < 8 =>
+            {
+                let mut set = s.clone();
+                set.insert(b.clone());
+                Self::ConstSet(set)
+            }
+            (Self::Const(a), t @ Self::Template(_)) | (t @ Self::Template(_), Self::Const(a))
+                if a.is_empty() =>
+            {
+                t.clone()
+            }
+            _ => Self::Unknown {
+                alphabet: self.alphabet().join(other.alphabet()),
+                provenance: self.provenance().join(other.provenance()),
+                excluded: BTreeSet::new(),
+                passed_opaque_call: self.passed_opaque_call() && other.passed_opaque_call(),
+                param_idx: None,
+            },
+        }
+    }
+}
+
+/// Abstract value attached to each variable or expression.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AbstractVal {
+    pub num: DualInterval,
+    pub typestate: Typestate,
+    pub str_val: StringTemplate,
+    pub hir_type: Option<HirType>,
+    pub is_unsigned: bool,
+    pub is_64bit: bool,
+    pub signed_bits: Option<u8>,
+    pub is_pointer: bool,
+    pub is_exact_zero_float: bool,
+    pub maybe_zero_fallthrough: bool,
+    pub neg_witness: bool,
+    pub from_mul_pair: Option<(String, String)>,
+    pub checked_lower_nonneg: bool,
+    pub checked_lower_gt_zero: bool,
+    pub checked_upper: bool,
+    pub checked_upper_lt_zero: bool,
+    pub checked_nonnull: bool,
+    pub checked_zero_inclusive_half_guard: bool,
+    pub checked_nonzero: bool,
+    /// Guarded by an opaque predicate (suppresses explicit nullable deref FP).
+    pub opaque_guarded: bool,
+    /// Go `(T, error)` channel: if `true`, `v` came from a fallible `(v, err)` call and was not reassigned.
+    pub go_err_maybe_nil_ptr: bool,
+    /// Allocation provenance for CWE-761, CWE-590, CWE-762, CWE-401, and distinct-base `p - q` UB.
+    pub alloc_id: Option<u32>,
+    pub alloc_origin: AllocOrigin,
+    pub is_heap_alloc: bool,
+    pub heap_escaped: bool,
+    /// Pure-language keyed container entries.
+    pub map_entries: BTreeMap<String, Box<AbstractVal>>,
+    /// Pure-language list elements (`[]` literal tracking).
+    pub list_elems: Vec<AbstractVal>,
+    /// Structural container write-method name inferred on local objects.
+    pub container_write_method: Option<String>,
+    /// Class/struct/function-pointer target name when known.
+    pub class_name: Option<String>,
+    /// Typed parameter identity tag used purely during summary construction.
+    pub param_tag: Option<usize>,
+    /// Last value written to a C `union` field.
+    pub union_last: Option<Box<AbstractVal>>,
+}
+
+impl Default for AbstractVal {
+    fn default() -> Self {
+        Self::unknown()
+    }
+}
+
+impl AbstractVal {
+    pub fn unknown() -> Self {
+        Self {
+            num: DualInterval::TOP,
+            typestate: Typestate::Unknown,
+            str_val: StringTemplate::default(),
+            hir_type: None,
+            is_unsigned: false,
+            is_64bit: false,
+            signed_bits: None,
+            is_pointer: false,
+            is_exact_zero_float: false,
+            maybe_zero_fallthrough: false,
+            neg_witness: false,
+            from_mul_pair: None,
+            checked_lower_nonneg: false,
+            checked_lower_gt_zero: false,
+            checked_upper: false,
+            checked_upper_lt_zero: false,
+            checked_nonnull: false,
+            checked_zero_inclusive_half_guard: false,
+            checked_nonzero: false,
+            opaque_guarded: false,
+            go_err_maybe_nil_ptr: false,
+            alloc_id: None,
+            alloc_origin: AllocOrigin::Unknown,
+            is_heap_alloc: false,
+            heap_escaped: false,
+            map_entries: BTreeMap::new(),
+            list_elems: Vec::new(),
+            container_write_method: None,
+            class_name: None,
+            param_tag: None,
+            union_last: None,
+        }
+    }
+
+    pub fn exact_int(v: i128) -> Self {
+        let mut a = Self::unknown();
+        a.num = DualInterval::exact(v);
+        a.neg_witness = v < 0;
+        a
+    }
+
+    pub fn const_str(s: String) -> Self {
+        let mut a = Self::unknown();
+        a.str_val = StringTemplate::Const(s.clone());
+        a.alloc_origin = AllocOrigin::GlobalOrLit;
+        a.typestate = Typestate::Live {
+            cap_bytes: Some(DualInterval::exact((s.len() + 1) as i128)),
+            cap_elems: Some(DualInterval::exact((s.len() + 1) as i128)),
+            elem_size: Some(1),
+            is_stack: true,
+            pointee_var: None,
+            offset_elems: DualInterval::exact(0),
+        };
+        a
+    }
+
+    pub fn null_ptr() -> Self {
+        let mut a = Self::unknown();
+        a.num = DualInterval::exact(0);
+        a.typestate = Typestate::Null;
+        a.is_pointer = true;
+        a
+    }
+
+    pub fn entry_param(hir_type: Option<HirType>) -> Self {
+        let mut a = Self::unknown();
+        if let Some(ref ty) = hir_type {
+            a.is_unsigned = ty.is_signed_int() == Some(false);
+            a.is_64bit = ty.bit_width().is_some_and(|w| w >= 64);
+            if ty.is_signed_int() == Some(true) {
+                a.signed_bits = ty.bit_width();
+            } else if ty.kind == ironoak_hir::HirTypeKind::Char
+                && !ty.is_pointer()
+                && !ty.is_array()
+            {
+                a.signed_bits = Some(8);
+            }
+            a.is_pointer = ty.is_pointer();
+            if a.is_unsigned {
+                a.num = DualInterval::may_only(0, INF);
+            }
+            if let Some(len) = ty.fixed_array_len() {
+                a.alloc_origin = AllocOrigin::Stack;
+                a.typestate = Typestate::Live {
+                    cap_bytes: ty
+                        .element_byte_size()
+                        .map(|es| DualInterval::exact((len * es) as i128)),
+                    cap_elems: Some(DualInterval::exact(len as i128)),
+                    elem_size: ty.element_byte_size(),
+                    is_stack: true,
+                    pointee_var: None,
+                    offset_elems: DualInterval::exact(0),
+                };
+            }
+        }
+        a.hir_type = hir_type;
+        a.str_val = StringTemplate::Unknown {
+            alphabet: DualAlphabet::TOP,
+            provenance: Provenance::EntryParam,
+            excluded: BTreeSet::new(),
+            passed_opaque_call: false,
+            param_idx: None,
+        };
+        a
+    }
+
+    pub fn join(&self, other: &Self) -> Self {
+        let mut map_entries = BTreeMap::new();
+        for (k, v1) in &self.map_entries {
+            if let Some(v2) = other.map_entries.get(k) {
+                map_entries.insert(k.clone(), Box::new(v1.join(v2)));
+            } else {
+                map_entries.insert(k.clone(), v1.clone());
+            }
+        }
+        for (k, v2) in &other.map_entries {
+            if !map_entries.contains_key(k) {
+                map_entries.insert(k.clone(), v2.clone());
+            }
+        }
+        let self_zero = self.is_exact_zero_float || self.num.as_exact() == Some(0);
+        let other_zero = other.is_exact_zero_float || other.num.as_exact() == Some(0);
+        Self {
+            num: self.num.join(other.num),
+            typestate: self.typestate.join(&other.typestate),
+            str_val: self.str_val.join(&other.str_val),
+            hir_type: self.hir_type.clone().or_else(|| other.hir_type.clone()),
+            is_unsigned: self.is_unsigned && other.is_unsigned,
+            is_64bit: self.is_64bit || other.is_64bit,
+            signed_bits: self.signed_bits.or(other.signed_bits),
+            is_pointer: self.is_pointer || other.is_pointer,
+            is_exact_zero_float: self.is_exact_zero_float && other.is_exact_zero_float,
+            maybe_zero_fallthrough: self.maybe_zero_fallthrough
+                || other.maybe_zero_fallthrough
+                || (self_zero != other_zero),
+            neg_witness: self.neg_witness || other.neg_witness,
+            from_mul_pair: if self.from_mul_pair == other.from_mul_pair {
+                self.from_mul_pair.clone()
+            } else {
+                None
+            },
+            checked_lower_nonneg: self.checked_lower_nonneg && other.checked_lower_nonneg,
+            checked_lower_gt_zero: self.checked_lower_gt_zero && other.checked_lower_gt_zero,
+            checked_upper: self.checked_upper && other.checked_upper,
+            checked_upper_lt_zero: self.checked_upper_lt_zero && other.checked_upper_lt_zero,
+            checked_nonnull: self.checked_nonnull && other.checked_nonnull,
+            checked_zero_inclusive_half_guard: self.checked_zero_inclusive_half_guard
+                && other.checked_zero_inclusive_half_guard,
+            checked_nonzero: self.checked_nonzero && other.checked_nonzero,
+            opaque_guarded: self.opaque_guarded && other.opaque_guarded,
+            go_err_maybe_nil_ptr: self.go_err_maybe_nil_ptr || other.go_err_maybe_nil_ptr,
+            alloc_id: if self.alloc_id == other.alloc_id {
+                self.alloc_id
+            } else {
+                None
+            },
+            alloc_origin: if self.alloc_origin == other.alloc_origin {
+                self.alloc_origin
+            } else if self.typestate == Typestate::Null {
+                other.alloc_origin
+            } else if other.typestate == Typestate::Null {
+                self.alloc_origin
+            } else {
+                self.alloc_origin.join(other.alloc_origin)
+            },
+            is_heap_alloc: self.is_heap_alloc && other.is_heap_alloc,
+            heap_escaped: self.heap_escaped || other.heap_escaped,
+            map_entries,
+            list_elems: if self.list_elems == other.list_elems {
+                self.list_elems.clone()
+            } else {
+                Vec::new()
+            },
+            container_write_method: self
+                .container_write_method
+                .clone()
+                .or_else(|| other.container_write_method.clone()),
+            class_name: self.class_name.clone().or_else(|| other.class_name.clone()),
+            param_tag: if self.param_tag == other.param_tag {
+                self.param_tag
+            } else {
+                None
+            },
+            union_last: if self.union_last == other.union_last {
+                self.union_last.clone()
+            } else {
+                None
+            },
+        }
+    }
+}
+
+/// One correlated guard disjunct (`S_guard`, `K <= 4`): tracks exact branch assumptions
+/// `(predicate_key -> truth)` alongside the variable store realized under those assumptions.
+#[derive(Clone, Debug, Default)]
+pub struct GuardWorld {
+    pub assumptions: BTreeMap<String, bool>,
+    pub vars: BTreeMap<String, AbstractVal>,
+    pub reachable: bool,
+}
+
+/// Abstract environment at a program point.
+#[derive(Clone, Debug, Default)]
+pub struct Env {
+    pub vars: BTreeMap<String, AbstractVal>,
+    pub reachable: bool,
+    pub derefed_before_null_check: BTreeMap<String, ironoak_hir::Span>,
+    pub mul_overflow_guarded: BTreeSet<(String, String)>,
+    pub has_sibling_neg_check: bool,
+    pub suppress_uninit: bool,
+    pub addr_or_cond_assigned: BTreeSet<String>,
+    /// Variables written inside any branch of an `if`/`switch` in this function (strict C `uninit_read` gate).
+    pub written_in_any_branch: BTreeSet<String>,
+    pub next_alloc_id: u32,
+    pub in_conditional_branch: bool,
+    /// Active C/C++ preprocessor `#ifdef/#else` arm commitments `(block_id -> arm_id)`.
+    pub pp_committed: std::collections::HashMap<u32, u32>,
+    /// Correlated Guard Disjuncts (`S_guard`, capped at `MAX_GUARD_WORLDS = 4`).
+    pub guard_worlds: Vec<GuardWorld>,
+    /// Go `(val_var, err_var)` pairings (`err_var -> val_var`).
+    pub go_err_pairs: BTreeMap<String, String>,
+    /// Go error variables known to be in the `err != nil` branch (for polarity deref check).
+    pub go_err_active_nonnull: BTreeSet<String>,
+    /// Local variables declared via `VarDecl` in the current function (C/C++ CWE-401 leak scope).
+    pub local_vars: BTreeSet<String>,
+    /// Reference parameters (`T&` / `int * &data`) whose assigned allocations escape to caller.
+    pub ref_params: BTreeSet<String>,
+    /// Local/parameter variables whose own declaration has `HirType::is_nullable == true`.
+    pub local_nullable_vars: BTreeSet<String>,
+}
+
+impl Env {
+    pub fn new_reachable() -> Self {
+        Self {
+            vars: BTreeMap::new(),
+            reachable: true,
+            derefed_before_null_check: BTreeMap::new(),
+            mul_overflow_guarded: BTreeSet::new(),
+            has_sibling_neg_check: false,
+            suppress_uninit: false,
+            addr_or_cond_assigned: BTreeSet::new(),
+            written_in_any_branch: BTreeSet::new(),
+            next_alloc_id: 1,
+            in_conditional_branch: false,
+            pp_committed: std::collections::HashMap::new(),
+            guard_worlds: Vec::new(),
+            go_err_pairs: BTreeMap::new(),
+            go_err_active_nonnull: BTreeSet::new(),
+            local_vars: BTreeSet::new(),
+            ref_params: BTreeSet::new(),
+            local_nullable_vars: BTreeSet::new(),
+        }
+    }
+
+    pub fn fresh_alloc_id(&mut self) -> u32 {
+        let id = self.next_alloc_id;
+        self.next_alloc_id = self.next_alloc_id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub fn clear_derefs_for(&mut self, var: &str) {
+        let prefix = format!("{var}.");
+        self.derefed_before_null_check
+            .retain(|k, _| k != var && !k.starts_with(&prefix));
+    }
+
+    /// Invalidates any correlated guard world assumptions that mention a mutated variable `var`.
+    pub fn invalidate_guard_var(&mut self, var: &str) {
+        if self.guard_worlds.is_empty() {
+            return;
+        }
+        for w in &mut self.guard_worlds {
+            w.assumptions
+                .retain(|pred_k, _| !pred_key_mentions(pred_k, var));
+        }
+        self.guard_worlds.retain(|w| !w.assumptions.is_empty());
+    }
+
+    /// Updates a variable in both `self.vars` and every active `guard_world`.
+    pub fn set_var_with_worlds(&mut self, name: String, val: AbstractVal) {
+        self.invalidate_guard_var(&name);
+        for w in &mut self.guard_worlds {
+            w.vars.insert(name.clone(), val.clone());
+        }
+        self.vars.insert(name, val);
+    }
+
+    pub fn join(&self, other: &Self) -> Self {
+        if !self.reachable {
+            return other.clone();
+        }
+        if !other.reachable {
+            return self.clone();
+        }
+        let vars = join_var_maps(&self.vars, &other.vars);
+        let mut derefed = BTreeMap::new();
+        for (k, sp) in &self.derefed_before_null_check {
+            if other.derefed_before_null_check.contains_key(k) {
+                derefed.insert(k.clone(), *sp);
+            }
+        }
+        let guarded: BTreeSet<_> = self
+            .mul_overflow_guarded
+            .intersection(&other.mul_overflow_guarded)
+            .cloned()
+            .collect();
+        let mut pp_committed = std::collections::HashMap::new();
+        for (&bid, &arm) in &self.pp_committed {
+            if other.pp_committed.get(&bid) == Some(&arm) {
+                pp_committed.insert(bid, arm);
+            }
+        }
+        let mut go_err_pairs = BTreeMap::new();
+        for (k, v) in &self.go_err_pairs {
+            if other.go_err_pairs.get(k) == Some(v) {
+                go_err_pairs.insert(k.clone(), v.clone());
+            }
+        }
+        let go_err_active_nonnull: BTreeSet<_> = self
+            .go_err_active_nonnull
+            .intersection(&other.go_err_active_nonnull)
+            .cloned()
+            .collect();
+
+        Self {
+            vars,
+            reachable: true,
+            derefed_before_null_check: derefed,
+            mul_overflow_guarded: guarded,
+            has_sibling_neg_check: self.has_sibling_neg_check || other.has_sibling_neg_check,
+            suppress_uninit: self.suppress_uninit || other.suppress_uninit,
+            addr_or_cond_assigned: self
+                .addr_or_cond_assigned
+                .union(&other.addr_or_cond_assigned)
+                .cloned()
+                .collect(),
+            written_in_any_branch: self
+                .written_in_any_branch
+                .union(&other.written_in_any_branch)
+                .cloned()
+                .collect(),
+            next_alloc_id: self.next_alloc_id.max(other.next_alloc_id),
+            in_conditional_branch: self.in_conditional_branch && other.in_conditional_branch,
+            pp_committed,
+            guard_worlds: Vec::new(),
+            go_err_pairs,
+            go_err_active_nonnull,
+            local_vars: self.local_vars.union(&other.local_vars).cloned().collect(),
+            ref_params: self.ref_params.union(&other.ref_params).cloned().collect(),
+            local_nullable_vars: self
+                .local_nullable_vars
+                .union(&other.local_nullable_vars)
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
+pub fn join_var_maps(
+    a: &BTreeMap<String, AbstractVal>,
+    b: &BTreeMap<String, AbstractVal>,
+) -> BTreeMap<String, AbstractVal> {
+    let mut vars = BTreeMap::new();
+    for (k, v1) in a {
+        if let Some(v2) = b.get(k) {
+            vars.insert(k.clone(), v1.join(v2));
+        } else {
+            vars.insert(k.clone(), v1.clone());
+        }
+    }
+    for (k, v2) in b {
+        if !vars.contains_key(k) {
+            vars.insert(k.clone(), v2.clone());
+        }
+    }
+    vars
+}
+
+fn pred_key_mentions(pred_key: &str, var: &str) -> bool {
+    pred_key
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|tok| tok == var)
+}

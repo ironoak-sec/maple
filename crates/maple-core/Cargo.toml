@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Core types, per-language runtime physics, and type-enforced Constructive Witness (E, pi, x) tokens for Maple v3"
+description = "Core types, irreducible language axioms, C/C++ header table, Ironoak workspace loader, and SARIF 2.1.0 output for Maple v4 (DE-WPDS)"
 
 [dependencies]
 ironoak = { workspace = true }

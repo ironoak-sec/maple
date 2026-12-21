@@ -6,9 +6,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
-maple-core = { path = "../maple-core" }
-maple-oracle = { path = "../maple-oracle" }
-maple-prover = { path = "../maple-prover" }
+maple-core = { workspace = true }
+maple-dewpds = { workspace = true }
 
 [dev-dependencies]
 ironoak = { workspace = true }

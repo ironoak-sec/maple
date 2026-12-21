@@ -1,107 +1,59 @@
-# AGENTS.md — Maple Engineering Specification
+# AGENTS.md — Maple v4 (`DE-WPDS + Δ-WPDS`) Engineering Specification
 
-This document is the authoritative guide for AI coding agents and contributors working on **Maple**. Read every section **and [docs/experiment_log.md](docs/experiment_log.md)** before writing a single line of code.
-
----
-
-## 1. Mission: What Maple Is Trying to Do
-
-Every conventional SAST engine (Semgrep, CodeQL, SonarQube, Snyk, Checkmarx, Bandit, Gosec, etc.) runs on the same architecture: armies of humans maintaining tens of thousands of hand-written pattern, taint, source/sink/sanitizer, and framework/stdlib API dictionaries. Whenever code uses a new framework, custom wrapper, or unmodeled library, the engine either misses the bug (FN) or floods developers with noise (FP).
-
-**Maple exists to build a fundamentally different security analysis primitive on top of [Ironoak](https://github.com/ironoak-sec/ironoak)** — detecting real bugs in Primitives 1–3 from **program structure and real execution semantics**, NOT from an API name dictionary:
-
-> **The Constructive Witness Law:** Never claim a bug across Primitives 1–3 unless a machine-checkable witness $(E, \pi, x)$ — a real external entry point $E$, a feasible execution path $\pi$, and a concrete input $x$ — actually triggers an explicit violation in the target language's formal oracle.
-
-- **Primitive 1 (Dataflow + Grammar):** Untrusted input structurally breaks out of a sub-language grammar (SQL, Bash, HTML, Code Eval) or escapes a formal boundary (algebraic path confinement, RFC 3986 origin).
-- **Primitive 2 (Typestate / Temporal):** Concrete execution violates a resource/memory lifecycle (use-after-free, double-free, null dereference, uninitialized read).
-- **Primitive 3 (Value / Bounds):** Concrete execution violates language-spec arithmetic or memory bounds (buffer overflow, out-of-bounds read, fixed-width signed integer overflow, division by zero).
-- **Primitive 4 (Static Config Posture / Absence):** Intentionally decoupled from $(E, \pi, x)$ because missing-config/posture checks are not existential execution witnesses.
+This document is the authoritative guide for AI coding agents and contributors working on **Maple v4**.
 
 ---
 
-## 2. The Exact Failure Mode to Never Repeat ("Whack-a-Mole Drift")
+## 1. Mission & Architecture: DE-WPDS + Δ-WPDS + Hardened CSMI
 
-AI agents working on SAST benchmarks repeatedly fall into the exact same trap: seeing low recall (e.g., `1%–3%`) or a few benchmark false positives, then optimizing for a short-term benchmark score jump by adding API/function name checks. **We have already fallen into BOTH levels of this trap, proved they fail, and reverted them. Do not repeat either one.**
+Every conventional SAST engine relies on hand-curated framework, library, and stdlib source/sink/sanitizer dictionaries — an endless whack-a-mole treadmill that breaks under custom wrappers and floods real codebases with false positives.
 
-### Level 1 — Framework & Rule Whack-a-Mole *(Archived in `archive/v2-overapprox`)*
-- Adding framework names (`django`, `flask`, `spring`, `express`, `gin`, `laravel`, `rails`, `HttpServletRequest`, `BaseCommand`, `CursorWrapper`, `url_has_allowed_host_and_scheme`, etc.), route method tables, request field lists, or heuristic taint rules.
-- **Why it fails:** Every real codebase uses different wrappers and idioms; rules explode into thousands of FPs on real repos (`4,801` on `php-src`, `413` on `django`) and break completely under identifier renaming.
+**Maple v4** is a **single fast static binary** built directly on [Ironoak](https://github.com/ironoak-sec/ironoak) (zero third-party dependencies, zero external language runtimes, zero in-repo concrete HIR execution, zero upstream stdlib HIR). It replaces both hand-written rule dictionaries and concrete execution with a **Dual-Approximation Epistemic Weighted Pushdown System (`DE-WPDS`)**:
 
-### Level 2 — Stdlib-Shim Whack-a-Mole *(Reverted in `3fca140`)*
-- Banning framework names in the analyzer, carving out an exempted "spec/axioms" file (`axioms.rs`), and then **walking straight through that loophole** to hand-emulate 14 languages' standard libraries inside `kernel.rs` one benchmark miss at a time (`HashMap`, `ArrayList`, `StringBuilder`, `unquote_plus`, `htmlspecialchars`, `shlex.quote`, `os.path.join`, `os.path.basename`, `strip`/`trim`/`substring`/`replace`, `FileInputStream`, `PrintWriter`, `Runtime.exec`, `ProcessBuilder`, `fgets`, `scanf`, `getenv`, `$_GET`, `preg_match`, `String.equals`, etc.).
-- **Why it is STILL whack-a-mole:** There are 50,000+ stdlib methods across 14+ languages. Hand-coding them into Rust as benchmark misses appear is the exact same endless API-dictionary treadmill moved one layer down.
-
-### Hard Behavioral Rule for All Agents
-- **NEVER** optimize for "make the benchmark score go up on the next run" by adding API, framework, library, or stdlib names to Maple.
-- **NEVER** disguise an API list as "language-spec axioms" or "structural heuristics."
-- If a real bug or benchmark case fails because an external function's body is missing, **report that limitation honestly** instead of sneaking a shim into Rust.
+- **Layer A — Dual-Approximation Core (`(I_under, I_over)`) + Whole-Workspace Bi-Abduction & `EAP-RP`:**
+  - Tracks synchronized under-approximate must-reach cores (`I_under`, for ~0%-FPR bug proofs) and over-approximate may-safe invariants (`I_over`, for loop/branch/caller refutation) with $O(1)$ ascending/descending Hoare loop summaries, `S_guard` correlated guard disjuncts (`K <= 4`), in-repo C/C++ `.h` header table (`Gamma_H` with pre-C99 FAM exemption), polyglot `CWE-476`/`129`/`190`/`191`/`369`, C/C++ `CWE-590`/`762`/`761`/`401`/`843a`/`674`/`835`/`617`/`253`, self-witnessed variadic formatters (`CWE-134`), 4-axiom `EAP-RP` Dyck-1 lock/resource pairing (`CWE-667`/`401`), host language type contracts (Go `(T, error)` & explicit `T | null` / `T?` / `Optional[T]`), and pure-ISA x86_64 GAS assembly analysis (`asm_isa.rs`).
+- **Layer B — Epistemic Belief Ghost Lattice (`Ax1a`–`Ax6b`):**
+  - Treats programmer-authored partial/contradictory guards (`if (i >= 0) A[i]`, upper-only signed guard with negative witness, deref-before-null, same-guard sibling asymmetry, zero-entropy/post-overflow checks, `if (v > 0) v * k` & `if (v < 0) v * k` multiplicative half-guards, div-zero half-guards) as epistemic self-witnesses — cracking opaque-IO bugs without stdlib dictionaries.
+- **Layer C — 32-Bit Dual-Alphabet `CSMI` + Stateless Tier-1 Wire Oracles:**
+  - Unifies `M1` (regex DFAs), `M2a` (`%` format literals), `M2b` (structural brace templates `const_str.m(args)` — zero `"format"` name), `M4+` (built-in containers/slices + CHA/RTA), and formal international wire-format oracles: Ironoak assembly `sql` (DML-only `!has_error`), `html` (real closing tag/attr), gated `bash`, RFC 4515 LDAP compound filters, W3C XPath 1.0 predicates, Framed RFC 9110 HTTP CRLF & `Location`, RFC 7468 PEM + ASN.1 `0x30` DER private keys, NIST 3-tuple `*/ECB/*` & `{DES,RC2,RC4}/*/*` cipher literals, and POSIX Dockerfile `RUN` + final `USER root/0`.
+- **PR-Mode `Δ-WPDS` (`maple diff <path> --base <ref>`):**
+  - Differential epistemic witnessing over `git diff base...head` (`Δ-Axioms 1–3`), strictly filtered by whole-repo semantic contract preservation (`P_req(head) <= P_req(base)`) + opaque-predicate introduction gating.
 
 ---
 
-## 3. The Fundamental Mathematical Boundary (And the Only 3 Honest Paths)
+## 2. The Spec-Eligibility Axiom (`E1–E4`) — Permanent Anti-Whack-a-Mole Law
 
-When a source file calls an external function `f(x)` whose implementation is NOT present in the analyzed source (`urllib.parse.unquote_plus`, `HashMap.put`, `html.escape`, `preg_match`, `request.cookies.get`, `fgets`), **there is zero information in that file's AST about what `f` does.**
+Every analyzer component in Maple MUST pass these falsifiable tests:
+1. **`E1` (Bijective Host-Identifier $\alpha$-Invariance):** Renaming all non-keyword host identifiers leaves verdicts identical.
+2. **`E2` (Language- & Vendor-Independent International Standard):** Any Tier-1 recognizer must implement a finite formal grammar/encoding from ISO, IETF RFC, W3C, IEEE/POSIX, or NIST.
+3. **`E3` (Self-Delimiting Syntactic Specificity):** Multi-token grammar trees only — never bare 3-char tokens (`"MD5"`), raw CIDRs (`0.0.0.0/0`), or prose.
+4. **`E4` (Machine-Checkable Structural Violation):** Tier-0 host-semantic contradiction or Tier-1 CST topology mutation / unconditional wire secret.
 
-No pure static trick on isolated files can magically infer the semantics of an unseen opaque function without turning into a dictionary. Therefore, under a strict zero-whack-a-mole discipline, there are **only three honest architectures**:
-
-1. **Isolated-Source Core *(Current Clean Baseline — `3fca140`)*:**
-   - Purely analyzes what is actually visible in the scanned repository: language operators, C memory/pointer cell-store semantics, fixed-array/allocation bounds, arithmetic, control flow, same-file and cross-file repo function/method calls, and Ironoak sub-language grammar checks on concrete strings (SQL/HTML/Bash/Eval) + RFC 9110 `Location` / RFC 3986 origin / algebraic path confinement.
-   - **Honest property:** Near-zero false positives, zero API dictionaries, and permanently bounded recall whenever data passes through opaque external libraries. Do NOT fake higher recall here by adding shims.
-
-2. **Closed-World Source Execution *(Parse Real Stdlib & Dependency Source in Ironoak)*:**
-   - Stop treating language standard libraries (`urllib/parse.py`, `html/__init__.py`, `posixpath.py`, Go `std`, Rust `std`, JDK `src.zip`) and installed packages (`django`, `flask`, `laravel`, etc.) as opaque magic names.
-   - Parse and lower their **actual source code** with Ironoak into HIR (precompiled/cached once) so the Concrete Kernel executes the **real implementation** instead of hand-written shims.
-   - Only irreducible OS/hardware boundaries that have no userland source body (`malloc`/`free`/`exit`/syscalls/sub-language grammars) remain in the core.
-
-3. **Real Sandboxed Runtime Execution *(Concolic / Micro-Execution)*:**
-   - Stop emulating 14 programming languages in Rust altogether.
-   - Use Ironoak + the prover to discover entries $E$ and synthesize concrete witness candidates $x$, then verify $(E, x)$ inside a **sandboxed real language runtime** (`clang` + ASan/UBSan, `python3`, `java`, `php`, `node`, `go`) where the real compiler/VM, real stdlib, and real dependencies execute with **zero emulator drift and zero API shims**.
-   - **Trade-off:** Requires a runnable/buildable environment for the target language rather than raw incomplete snippets.
-
-Before building new capabilities beyond the clean baseline, align explicitly with the user on which of these architectures is being pursued.
+### Hard Prohibitions
+- **NEVER** add framework names (`django`, `flask`, `spring`, `express`, `gin`, `laravel`, `rails`, etc.), stdlib API dictionaries (`unquote_plus`, `htmlspecialchars`, `strcpy`, `fopen`, `printf`, `format`, `HashMap`, etc.), cloud vendor schemas (`aws_*`, K8s), or identifier-name heuristics (`password`, `secret`).
+- **NEVER** weaken Hard Gate 2 (`crates/maple/tests/alpha_equivalence_test.rs`), raise `MAX_AXIOM_LITERALS` above `20`, or smuggle API names into `INFRA_STRINGS`.
 
 ---
 
-## 4. Two Non-Negotiable Mechanical Hard Gates
-
-Both gates are enforced automatically by `cargo test`. **Weakening, bypassing, or carving exceptions into either gate is strictly forbidden.**
-
-1. **Hard Gate 1 — Lean-Style Concrete HIR Proof Kernel (`crates/maple-oracle`):**
-   - `maple_core::Finding` requires a `VerifiedWitness`, which can ONLY be constructed via the sealed `OracleMint` inside `maple_oracle::verify_proof(graph, &proof)`.
-   - `maple-prover` is untrusted: it may ONLY propose a concrete `ProofObject` `(entry, concrete_inputs, target_line, violation)`. It may NEVER pass pre-digested traces, templates, or claims.
-   - `maple-oracle` throws away prover beliefs and independently replays the **real program HIR** on concrete inputs, stepping directly into repo-defined functions and OOP methods and **halting & rejecting immediately on any `Unknown` branch condition or unmodeled call**.
-
-2. **Hard Gate 2 — Zero-Loophole Ironoak AST Self-Audit & Auto-Alpha-Equivalence (`crates/maple/tests/alpha_equivalence_test.rs`):**
-   - **Zero exempted files.** Ironoak's own Rust parser (`Language::rust()` → `ironoak_hir::lower_to_hir`) audits **all three library crates** (`maple-core`, `maple-oracle`, `maple-prover`):
-     - **0** ad-hoc identifier string literals allowed in `match` / `matches!` / `==` / `!=` / `contains` / `starts_with` / `ends_with` / `eq_ignore_ascii_case` anywhere in `maple-oracle`, `maple-prover`, or any non-`axioms.rs` file in `maple-core`.
-     - **Strict hard ceiling of `<= 20` total identifier literals in `crates/maple-core/src/axioms.rs`** (closing the `axioms.rs` loophole permanently).
-   - **NEVER** raise `MAX_AXIOM_LITERALS`, **NEVER** add API/stdlib/framework names to `INFRA_STRINGS`, and **NEVER** exempt any file from the audit.
-   - **Ironoak CST Auto-Alpha-Equivalence:** Ironoak's real CST parsers automatically scramble every non-core identifier in multi-file Python & C tests to `sym_0, sym_1, ...` and assert 100% identical findings.
-
----
-
-## 5. Repository Map & Workspace Invariants
+## 3. Repository Map & Hard Workspace Invariants
 
 | Path | Role |
 | :--- | :--- |
-| `crates/maple-core/` | Core types (`ConcreteVal`, `ProofObject`, sealed `OracleMint` → `VerifiedWitness`, `Finding`, `ScanReport`), tiny irreducible `axioms.rs` (`<= 20` literals), and thin Ironoak workspace loader (`ironoak-hir` + `ironoak-ir::WorkspaceIr` + structural entry discovery via `HirVisibility` & `CallTarget`) |
-| `crates/maple-oracle/` | **Hard Gate 1:** Concrete cell-store HIR Proof Kernel (`kernel.rs`) and Ironoak assembly sub-language / boundary oracles (`p1.rs`) |
-| `crates/maple-prover/` | Untrusted `ProofObject` candidate generator (no `OracleMint`) |
-| `crates/maple/` | Top-level library facade, CLI (`maple scan`), and **Hard Gate 2** test suite (`tests/alpha_equivalence_test.rs`, `tests/django_witness_test.rs`) |
+| `crates/maple-core/` | Core types, sealed `CertificationMint` -> `Finding`, `axioms.rs` (`<= 20` literals), C/C++ preprocessor & `.h` `HeaderTable` (`Gamma_H`), parallel Ironoak workspace loader + chunked streaming, and Text/JSON/SARIF 2.1.0 formatters |
+| `crates/maple-dewpds/` | Complete `DE-WPDS` (`domain`, `summary`, `engine`, `epistemic`, `pure_lang_cwes`, `csmi`, `tier1_oracles`, `asm_isa`) and `Δ-WPDS` (`diff`) engine |
+| `crates/maple/` | Public facade, `maple scan` / `maple diff` CLI, Hard Gate 2 (`tests/alpha_equivalence_test.rs`), and integration test suite (`tests/dewpds_integration_test.rs`) |
 
-*(Legacy Stage 2 neural engine `crates/maple-nn` and `tools/wsp` are archived on branch `archive/nn-and-wsp`.)*
+*(Previous iterations are preserved on archive branches: `archive/v3-concrete-oracle`, `archive/v2-overapprox`, `archive/nn-and-wsp`.)*
 
-### Hard Workspace Invariants
-- **Zero third-party Cargo dependencies:** Depend only on Rust `std` and pinned `ironoak` / `ironoak-hir` / `ironoak-ir` commits.
-- **Upstream compiler/parser fixes belong in Ironoak:** Never duplicate grammar parsing, type classification (`ironoak_hir::classify_type`), or parallel runtime workarounds inside Maple — fix them upstream in `ironoak-sec/ironoak` and pin the commit.
-- **`#![forbid(unsafe_code)]`** across every crate in the workspace (`maple-core`, `maple-oracle`, `maple-prover`, `maple`).
+### Workspace Invariants
+- **Zero third-party Cargo dependencies** (Rust `std` + pinned `ironoak` / `ironoak-hir` / `ironoak-ir` only).
+- **`#![forbid(unsafe_code)]`** across every crate.
 - **Zero `#[allow(...)]`** suppressions anywhere in `crates/`.
-- **Zero hardcoded `/Users/` paths** anywhere in the repository.
-- **Never modify benchmark repositories** (e.g. `ironoak-sast-bench`) or Ironoak's frozen `dataset/` baselines.
+- **Zero hardcoded local filesystem paths** anywhere in the repository.
 
 ---
 
-## 6. Verification Commands
+## 4. Verification Commands
 
 ```sh
 cargo fmt --all --check

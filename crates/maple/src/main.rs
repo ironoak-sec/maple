@@ -1,10 +1,13 @@
+//! Maple v4 CLI (`maple scan` and `maple diff`).
+
 #![forbid(unsafe_code)]
 
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::process;
 
-use maple::{GraphConfig, format_json, format_text, scan_path};
+use maple::{ScanConfig, ScanReport, diff_repo, format_json, format_sarif, format_text, scan_path};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -13,29 +16,42 @@ fn main() {
         return;
     }
 
-    if args[0] != "scan" {
-        eprintln!("error: unknown subcommand `{}`", args[0]);
-        print_usage();
-        process::exit(2);
+    match args[0].as_str() {
+        "scan" => run_scan(&args[1..]),
+        "diff" => run_diff(&args[1..]),
+        other => {
+            eprintln!("error: unknown subcommand `{other}`");
+            print_usage();
+            process::exit(2);
+        }
     }
+}
 
+fn run_scan(args: &[String]) {
     let mut target: Option<PathBuf> = None;
     let mut format = "text".to_string();
-    let mut cfg = GraphConfig::default();
+    let mut output_file: Option<PathBuf> = None;
+    let mut cfg = ScanConfig::default();
 
-    let mut i = 1usize;
+    let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--format" => {
+            "-f" | "--format" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("error: --format requires `text` or `json`");
+                    eprintln!("error: --format requires `text`, `json`, or `sarif`");
                     process::exit(2);
                 }
                 format = args[i].clone();
             }
-            "--include-cli" => cfg.include_cli_entries = true,
-            "--include-tests" => cfg.include_tests = true,
+            "-o" | "--output" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: -o/--output requires a file path");
+                    process::exit(2);
+                }
+                output_file = Some(PathBuf::from(&args[i]));
+            }
             "--workers" => {
                 i += 1;
                 if i >= args.len() {
@@ -46,6 +62,12 @@ fn main() {
                     eprintln!("error: invalid --workers value `{}`", args[i]);
                     process::exit(2);
                 });
+            }
+            "--strict-oom" => cfg.strict_oom = true,
+            "--include-tests" => cfg.include_tests = true,
+            "-h" | "--help" => {
+                print_usage();
+                return;
             }
             flag if flag.starts_with('-') => {
                 eprintln!("error: unknown flag `{flag}`");
@@ -65,17 +87,7 @@ fn main() {
     };
 
     match scan_path(&root, &cfg) {
-        Ok(report) => {
-            let output = match format.as_str() {
-                "json" => format_json(&report),
-                "text" => format_text(&report),
-                other => {
-                    eprintln!("error: unsupported --format `{other}` (use `text` or `json`)");
-                    process::exit(2);
-                }
-            };
-            print!("{output}");
-        }
+        Ok(report) => emit_report(&report, &format, output_file.as_deref()),
         Err(err) => {
             eprintln!("error: {err}");
             process::exit(1);
@@ -83,17 +95,130 @@ fn main() {
     }
 }
 
+fn run_diff(args: &[String]) {
+    let mut target: Option<PathBuf> = None;
+    let mut base_ref: Option<String> = None;
+    let mut head_ref: Option<String> = None;
+    let mut format = "text".to_string();
+    let mut output_file: Option<PathBuf> = None;
+    let mut cfg = ScanConfig::default();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--base" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --base requires a git ref");
+                    process::exit(2);
+                }
+                base_ref = Some(args[i].clone());
+            }
+            "--head" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --head requires a git ref");
+                    process::exit(2);
+                }
+                head_ref = Some(args[i].clone());
+            }
+            "-f" | "--format" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --format requires `text`, `json`, or `sarif`");
+                    process::exit(2);
+                }
+                format = args[i].clone();
+            }
+            "-o" | "--output" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: -o/--output requires a file path");
+                    process::exit(2);
+                }
+                output_file = Some(PathBuf::from(&args[i]));
+            }
+            "--workers" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --workers requires a number");
+                    process::exit(2);
+                }
+                cfg.max_workers = args[i].parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid --workers value `{}`", args[i]);
+                    process::exit(2);
+                });
+            }
+            "--strict-oom" => cfg.strict_oom = true,
+            "--include-tests" => cfg.include_tests = true,
+            "-h" | "--help" => {
+                print_usage();
+                return;
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("error: unknown flag `{flag}`");
+                process::exit(2);
+            }
+            path_arg => {
+                target = Some(PathBuf::from(path_arg));
+            }
+        }
+        i += 1;
+    }
+
+    let Some(root) = target else {
+        eprintln!("error: missing <path> argument");
+        print_usage();
+        process::exit(2);
+    };
+    let Some(base) = base_ref else {
+        eprintln!("error: missing required --base <ref> argument");
+        print_usage();
+        process::exit(2);
+    };
+
+    match diff_repo(&root, &base, head_ref.as_deref(), &cfg) {
+        Ok(report) => emit_report(&report, &format, output_file.as_deref()),
+        Err(err) => {
+            eprintln!("error: {err}");
+            process::exit(1);
+        }
+    }
+}
+
+fn emit_report(report: &ScanReport, format: &str, output_file: Option<&std::path::Path>) {
+    let rendered = match format {
+        "json" => format_json(report),
+        "sarif" => format_sarif(report),
+        "text" => format_text(report),
+        other => {
+            eprintln!("error: unsupported --format `{other}` (use `text`, `json`, or `sarif`)");
+            process::exit(2);
+        }
+    };
+    if let Some(path) = output_file {
+        if let Err(e) = fs::write(path, rendered) {
+            eprintln!("error: failed to write {}: {e}", path.display());
+            process::exit(1);
+        }
+    } else {
+        print!("{rendered}");
+    }
+}
+
 fn print_usage() {
     eprintln!(
-        "Maple v3 — Constructive Witness (E, pi, x) SAST Engine\n\
+        "Maple v4 — DE-WPDS + Delta-WPDS + Hardened CSMI SAST Engine\n\
          \n\
          USAGE:\n\
            maple scan <path> [OPTIONS]\n\
+           maple diff <path> --base <ref> [--head <ref>] [OPTIONS]\n\
          \n\
          OPTIONS:\n\
-           --format <text|json>   Output format (default: text)\n\
-           --include-cli          Include local CLI commands (e.g. BaseCommand.handle)\n\
-           --include-tests        Include test functions\n\
-           --workers <N>          Worker thread count (default: auto)"
+           -f, --format <text|json|sarif>   Output format (default: text)\n\
+           -o, --output <file>              Write report to file instead of stdout\n\
+           --workers <N>                    Worker thread count (default: auto)\n\
+           --strict-oom                     Report unchecked malloc NULL dereferences\n\
+           --include-tests                  Include test files"
     );
 }

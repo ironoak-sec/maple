@@ -1,28 +1,20 @@
-//! Maple — Constructive Witness `(E, pi, x)` SAST Engine on top of Ironoak.
-//!
-//! Public facade wiring [`maple_core`] (Ironoak workspace) -> [`maple_prover`] -> [`maple_oracle`]
-//! so every reported [`maple_core::Finding`] carries a machine-checked
-//! [`maple_core::VerifiedWitness`].
+//! Maple v4 — Dual-Approximation Epistemic WPDS (`DE-WPDS`), Hardened CSMI,
+//! Whole-Workspace Compositional Bi-Abduction, 4-Axiom `EAP-RP`, and `Delta-WPDS` PR Diff Engine.
 
 #![forbid(unsafe_code)]
 
 use std::path::Path;
 
-pub use maple_core::{
-    CodeGraph, ConcreteVal, EntryKind, EntryPoint, Finding, GraphConfig, LangSpec, OracleProof,
-    PathStep, Primitive, ProofObject, ScanReport, Severity, VerifiedWitness, ViolationKind,
-    WitnessInput, build_from_memory, format_json, format_text,
-};
-pub use maple_oracle::verify_proof;
+pub use maple_core::*;
+pub use maple_dewpds::{analyze_graph, analyze_path, diff_memory, diff_repo};
 
-/// Scans a file or repository on disk using Maple's constructive witness prover.
-pub fn scan_path(root: &Path, cfg: &GraphConfig) -> Result<ScanReport, String> {
-    let graph = maple_core::build_from_path(root, cfg)?;
-    Ok(maple_prover::prove_workspace(&graph))
+/// Scans a file or repository on disk using Maple v4 (`DE-WPDS + CSMI + Tier-1`).
+pub fn scan_path(root: &Path, cfg: &ScanConfig) -> Result<ScanReport, String> {
+    analyze_path(root, cfg)
 }
 
-/// Scans in-memory `(path, language, source)` files using Maple's constructive witness prover.
-pub fn scan_memory(inputs: Vec<(String, &'static str, String)>, cfg: &GraphConfig) -> ScanReport {
-    let graph = maple_core::build_from_memory(inputs, cfg);
-    maple_prover::prove_workspace(&graph)
+/// Scans in-memory `(path, language, source)` files using Maple v4 (`DE-WPDS + CSMI + Tier-1`).
+pub fn scan_memory(inputs: Vec<(String, &'static str, String)>, cfg: &ScanConfig) -> ScanReport {
+    let graph = build_from_memory(inputs, cfg);
+    analyze_graph(&graph, cfg)
 }

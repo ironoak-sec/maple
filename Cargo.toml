@@ -1,14 +1,13 @@
 [workspace]
 members = [
     "crates/maple-core",
-    "crates/maple-oracle",
-    "crates/maple-prover",
+    "crates/maple-dewpds",
     "crates/maple",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/ironoak-sec/maple"
@@ -17,9 +16,8 @@ repository = "https://github.com/ironoak-sec/maple"
 ironoak = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "9ed7d6009c1527e040d4fb2abe039165e651362d" }
 ironoak-hir = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "9ed7d6009c1527e040d4fb2abe039165e651362d" }
 ironoak-ir = { git = "https://github.com/ironoak-sec/ironoak.git", rev = "9ed7d6009c1527e040d4fb2abe039165e651362d" }
-maple-core = { version = "0.3.0", path = "crates/maple-core" }
-maple-oracle = { version = "0.3.0", path = "crates/maple-oracle" }
-maple-prover = { version = "0.3.0", path = "crates/maple-prover" }
+maple-core = { version = "0.4.0", path = "crates/maple-core" }
+maple-dewpds = { version = "0.4.0", path = "crates/maple-dewpds" }
 
 [profile.dev.build-override]
 opt-level = 3
@@ -36,6 +34,7 @@ opt-level = 2
 [profile.release]
 lto = true
 codegen-units = 1
+strip = true
 
 [profile.release.build-override]
 opt-level = 3
