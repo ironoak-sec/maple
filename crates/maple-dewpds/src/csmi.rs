@@ -84,6 +84,13 @@ pub fn parse_format_literal(fmt: &str) -> Option<(Vec<String>, Vec<FmtSlotKind>)
             while i < bytes.len() && matches!(bytes[i], b'h' | b'l' | b'z' | b'j' | b't' | b'L') {
                 i += 1;
             }
+            if i + 2 < bytes.len()
+                && bytes[i] == b'I'
+                && bytes[i + 1] == b'6'
+                && bytes[i + 2] == b'4'
+            {
+                i += 3;
+            }
             if i < bytes.len() {
                 let kind = match bytes[i] {
                     b's' => Some(FmtSlotKind::StringLike),
@@ -508,6 +515,14 @@ pub fn check_sql_template_breakout(tpl: &StringTemplate, span: Span, out: &mut V
                     return Some((count_ast_nodes(root), true, None));
                 }
             }
+        } else if benign_for_parse.contains("FROM ' x '") {
+            benign_for_parse = benign_for_parse.replace("FROM ' x '", "FROM tbl");
+            if let Ok(tree) = parser.parse(&benign_for_parse) {
+                let root = tree.root();
+                if !root.has_error() && has_sql_dml_root(root) {
+                    return Some((count_ast_nodes(root), true, None));
+                }
+            }
         }
         // Fallback for non-standard DML carrying a `WHERE` clause (e.g. `INSERT ... VALUES (...) WHERE col='x'`):
         // synthesize `SELECT 1 <where_clause>` and verify the exact same Ironoak SQL AST breakout!
@@ -597,7 +612,9 @@ pub fn check_sql_template_breakout(tpl: &StringTemplate, span: Span, out: &mut V
                 injected
             }
         } else if quoted_table_slot {
-            injected.replace("FROM 'tbl WHERE '1'='1'", "FROM tbl WHERE '1'='1'")
+            injected
+                .replace("FROM 'tbl WHERE '1'='1'", "FROM tbl WHERE '1'='1'")
+                .replace("FROM ' tbl WHERE '1'='1 '", "FROM tbl WHERE '1'='1'")
         } else {
             injected
         };
@@ -951,13 +968,45 @@ pub fn check_php_html_echo(val: &AbstractVal, span: Span, source: &str, out: &mu
         _ => false,
     };
     let vulnerable = if in_script {
-        cs.intersects(
-            CharSet::SEMI
-                .union(CharSet::PAREN)
-                .union(CharSet::LT)
-                .union(CharSet::SINGLE_QUOTE)
-                .union(CharSet::DOUBLE_QUOTE),
-        )
+        // Inside `<script>`, if the echo template places the hole inside a single-quoted JS string
+        // (e.g. `echo "alert('" . $tainted . "')"`), breaking out of `'...'` requires `SINGLE_QUOTE`.
+        let in_single_quoted_js = match &val.str_val {
+            StringTemplate::Template(segs) => {
+                let mut sq = 0usize;
+                let mut dq = 0usize;
+                let mut found_hole = false;
+                for seg in segs {
+                    match seg {
+                        TemplateSeg::Lit(s) => {
+                            for b in s.bytes() {
+                                if b == b'\'' {
+                                    sq += 1;
+                                } else if b == b'"' {
+                                    dq += 1;
+                                }
+                            }
+                        }
+                        TemplateSeg::Hole { .. } => {
+                            found_hole = true;
+                            break;
+                        }
+                    }
+                }
+                found_hole && sq % 2 == 1 && dq.is_multiple_of(2)
+            }
+            _ => false,
+        };
+        if in_single_quoted_js {
+            cs.contains(CharSet::SINGLE_QUOTE)
+        } else {
+            cs.intersects(
+                CharSet::SEMI
+                    .union(CharSet::PAREN)
+                    .union(CharSet::LT)
+                    .union(CharSet::SINGLE_QUOTE)
+                    .union(CharSet::DOUBLE_QUOTE),
+            )
+        }
     } else if in_style {
         cs.intersects(
             CharSet::SEMI

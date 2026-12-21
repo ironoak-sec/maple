@@ -2593,3 +2593,221 @@ pub fn handler(req: HttpRequest) {
         "Rust fluent cookie->split->filter->collect->join->format! must detect SQLi; got: {rfl:?}"
     );
 }
+
+#[test]
+fn loop10_cwe134_cwe401_cwe590_php_go_suite() {
+    // 1. ISO C11 `va_list` CWE-134 (bad = 1, good = 0)
+    let c_va_bad = r#"
+#include <stdarg.h>
+static void badVaSink(char * data, ...) {
+    va_list args;
+    va_start(args, data);
+    vfprintf(stdout, data, args);
+    va_end(args);
+}
+void bad_va(int sock) {
+    char dataBuffer[100] = "";
+    char * data = dataBuffer;
+    size_t dataLen = strlen(data);
+    if (fgets(data + dataLen, (int)(100 - dataLen), stdin) != NULL) {
+        dataLen = strlen(data);
+    }
+    badVaSink(data, data);
+}
+"#;
+    let vab = scan_one("va_bad.c", "c", c_va_bad);
+    assert!(
+        vab.iter()
+            .any(|f| f.violation() == ViolationKind::FormatString),
+        "Expected CWE-134 on ISO C11 va_list vfprintf; got: {vab:?}"
+    );
+    let c_va_good = r#"
+#include <stdarg.h>
+static void goodVaSink(char * data, ...) {
+    va_list args;
+    va_start(args, data);
+    vfprintf(stdout, "%s", args);
+    va_end(args);
+}
+void good_va(int sock) {
+    char dataBuffer[100] = "";
+    char * data = dataBuffer;
+    strcpy(data, "fixed");
+    goodVaSink(data, data);
+}
+"#;
+    let vag = scan_one("va_good.c", "c", c_va_good);
+    assert!(
+        vag.is_empty(),
+        "Safe va_list with literal format must have 0 FPs; got: {vag:?}"
+    );
+
+    // 2. ISO C++ `static` local array CWE-590 + `_33` C++ reference CWE-135
+    let cpp_static = r#"
+namespace ns_static {
+void bad_static() {
+    char * data = NULL;
+    {
+        static char dataBuffer[100];
+        memset(dataBuffer, 'A', 99);
+        dataBuffer[99] = '\0';
+        data = dataBuffer;
+    }
+    delete [] data;
+}
+void good_static() {
+    char * data = new char[100];
+    delete [] data;
+}
+}
+"#;
+    let cs = scan_one("static_del.cpp", "cpp", cpp_static);
+    assert!(
+        cs.iter()
+            .any(|f| f.violation() == ViolationKind::FreeNonHeap),
+        "Expected CWE-590 on C++ static local array delete[]; got: {cs:?}"
+    );
+    assert_eq!(cs.len(), 1, "good_static must have 0 FPs; got: {cs:?}");
+
+    let cpp_135_33 = r#"
+#define WIDE_STR L"AAAAAAAAAAAAAAAAAAAA"
+namespace ns_135 {
+void bad_ref() {
+    void * data;
+    void * &dataRef = data;
+    data = NULL;
+    data = (void *)WIDE_STR;
+    {
+        void * data = dataRef;
+        size_t n = strlen((char *)data);
+    }
+}
+void good_ref() {
+    void * data;
+    void * &dataRef = data;
+    data = NULL;
+    data = (void *)WIDE_STR;
+    {
+        void * data = dataRef;
+        size_t n = wcslen((wchar_t *)data);
+    }
+}
+}
+"#;
+    let c135 = scan_one("cwe135_33.cpp", "cpp", cpp_135_33);
+    assert!(
+        c135.iter()
+            .any(|f| f.violation() == ViolationKind::BufferOverflow),
+        "Expected CWE-135 on C++ ref alias wide-to-char cast; got: {c135:?}"
+    );
+    assert_eq!(c135.len(), 1, "good_ref must have 0 FPs; got: {c135:?}");
+
+    // 3. C `partial_init` CWE-457 + Strict Local Heap Orphan CWE-401 + 64-bit/unsigned CWE-190
+    let c_combo = r#"
+void bad_partial_init(void) {
+    double * data = (double *)ALLOCA(10 * sizeof(double));
+    int i;
+    for (i = 0; i < 5; i++) {
+        data[i] = 1.0;
+    }
+    for (i = 0; i < 10; i++) {
+        printDoubleLine(data[i]);
+    }
+}
+void bad_orphan(void) {
+    int * data = (int *)malloc(100 * sizeof(int));
+    if (data == NULL) { exit(-1); }
+    data[0] = 5;
+    printIntLine(data[0]);
+}
+void good_orphan(void) {
+    int * data = (int *)malloc(100 * sizeof(int));
+    if (data == NULL) { exit(-1); }
+    data[0] = 5;
+    printIntLine(data[0]);
+    free(data);
+}
+void bad_u_and_i64(void) {
+    int64_t x = 0;
+    fscanf(stdin, "%lld", &x);
+    int64_t r1 = x + 1;
+    unsigned int u = UINT_MAX;
+    unsigned int r2 = u + 1;
+}
+"#;
+    let cc = scan_one("loop10_c.c", "c", c_combo);
+    assert!(
+        cc.iter()
+            .any(|f| f.violation() == ViolationKind::UninitRead),
+        "Expected CWE-457 partial_init; got: {cc:?}"
+    );
+    assert!(
+        cc.iter()
+            .any(|f| f.violation() == ViolationKind::MemoryLeak),
+        "Expected CWE-401 strict local heap orphan; got: {cc:?}"
+    );
+    assert!(
+        cc.iter()
+            .filter(|f| f.violation() == ViolationKind::SignedIntOverflow)
+            .count()
+            >= 2,
+        "Expected both int64_t and UINT_MAX CWE-190; got: {cc:?}"
+    );
+
+    // 4. Go FP kills: `&mdBuf`, `if err := validate.Var(data, "s"); err != nil`, and `map[string]bool` allowlist
+    let go_fps = r#"
+package demo
+func safe_go_handlers(c *Context) {
+    raw := c.GetHeader("X-Data")
+    var mdBuf Buffer
+    goldmark.New().Convert([]byte(raw), &mdBuf)
+    processed := mdBuf.String()
+    htmlOut := "<div>" + processed + "</div>"
+    c.Data(200, "text/html", []byte(htmlOut))
+
+    if err := validate.Var(raw, "schema"); err != nil {
+        return
+    }
+    xmlquery.FindOne(doc, "//user[@name='"+raw+"']")
+
+    allowed := map[string]bool{"config.json": true, "index.html": true}
+    if !allowed[raw] {
+        return
+    }
+    os.ReadFile("/var/app/data/" + raw)
+}
+"#;
+    let gf = scan_one("go_fps.go", "go", go_fps);
+    assert!(
+        gf.is_empty(),
+        "Go &mdBuf + err-checked + const-key map allowlist must yield 0 FPs; got: {gf:?}"
+    );
+
+    // 5. PHP RFC 4514/4515 LDAP + spaced SQL `FROM ' $t '` + single-quoted `<script>` preg_replace FP kill
+    let php_cases = r#"<?php
+$t = `cat /tmp/tainted.txt`;
+$q = "SELECT * FROM ' $t '";
+mysql_query($q);
+$dn = "o=My Company, c=US";
+$filter = "(sn=" . $t . "*)";
+ldap_search($ds, $dn, $filter);
+$safe = preg_replace('/\'/', '', $t);
+echo "<script>alert('" . $safe . "');</script>";
+?>"#;
+    let pf = scan_one("loop10_php.php", "php", php_cases);
+    assert!(
+        pf.iter()
+            .any(|f| f.violation() == ViolationKind::SqlInjection),
+        "Expected PHP spaced FROM SQLi; got: {pf:?}"
+    );
+    assert!(
+        pf.iter()
+            .any(|f| f.violation() == ViolationKind::LdapInjection),
+        "Expected PHP RFC 4514/4515 LDAP injection; got: {pf:?}"
+    );
+    assert!(
+        !pf.iter()
+            .any(|f| f.violation() == ViolationKind::CrossSiteScripting),
+        "PHP single-quoted <script> with /'/ stripped must NOT emit XSS; got: {pf:?}"
+    );
+}

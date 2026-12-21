@@ -642,6 +642,94 @@ fn has_rfc3986_query_key_eq_suffix(prefix: &str) -> bool {
     before_q.contains('/') || before_q.contains('?')
 }
 
+/// Pure RFC 4514 Distinguished Name structural recognizer (e.g. `"o=My Company, c=US"`,
+/// `"dc=example, dc=com"`, `"ou=Users, dc=corp, dc=local"` — ZERO hardcoded API names!).
+fn is_rfc4514_dn_literal(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.len() < 7 || trimmed.len() > 256 || !trimmed.contains(',') || !trimmed.contains('=')
+    {
+        return false;
+    }
+    if trimmed.contains(['<', '>', ';', '(', ')', '{', '}', '\n', '\r']) {
+        return false;
+    }
+    let mut rdn_count = 0usize;
+    for part in trimmed.split(',') {
+        let p = part.trim();
+        let Some((attr, val)) = p.split_once('=') else {
+            return false;
+        };
+        let a = attr.trim();
+        let v = val.trim();
+        // RFC 4514 Table 1 short attribute descriptors are 1-3 ASCII letters (`c`, `l`, `o`, `st`, `ou`, `cn`, `dc`, `sn`, `uid`).
+        if a.is_empty()
+            || a.len() > 3
+            || !a.bytes().all(|b| b.is_ascii_alphabetic())
+            || v.is_empty()
+        {
+            return false;
+        }
+        rdn_count += 1;
+    }
+    rdn_count >= 2
+}
+
+/// Pure RFC 4514 + RFC 4515 LDAP Sibling-Argument Oracle (`CWE-90`):
+/// When a call passes a constant RFC 4514 Distinguished Name (base DN) alongside a sibling
+/// filter template (`"name='" + x + "'"` or `"uid=" + x`) with an unfiltered external hole,
+/// certify LDAP injection!
+pub fn check_rfc4514_ldap_sibling_args(
+    arg_vals: &[AbstractVal],
+    span: Span,
+    out: &mut Vec<RawFinding>,
+) {
+    if arg_vals.len() < 2 {
+        return;
+    }
+    let Some(dn_idx) = arg_vals
+        .iter()
+        .position(|av| av.str_val.as_const().is_some_and(is_rfc4514_dn_literal))
+    else {
+        return;
+    };
+    for (idx, av) in arg_vals.iter().enumerate() {
+        if idx == dn_idx {
+            continue;
+        }
+        let StringTemplate::Template(segs) = &av.str_val else {
+            continue;
+        };
+        let mut prefix = String::new();
+        for seg in segs {
+            match seg {
+                TemplateSeg::Lit(s) => prefix.push_str(s),
+                TemplateSeg::Hole { alphabet, .. } => {
+                    let has_eq = prefix.contains('=');
+                    if has_eq
+                        && seg.is_sql_ldap_xpath_raw()
+                        && alphabet.may.intersects(
+                            CharSet::SINGLE_QUOTE
+                                .union(CharSet::PAREN)
+                                .union(CharSet::STAR),
+                        )
+                    {
+                        out.push(RawFinding {
+                            layer: AnalysisLayer::CsmiTier1,
+                            violation: ViolationKind::LdapInjection,
+                            rule_tag: "tier1_rfc4514_ldap_sibling_filter".to_string(),
+                            span,
+                            line_override: None,
+                            message: "Tier-1 RFC 4514/4515: unescaped external input interpolated into LDAP filter paired with base DN".to_string(),
+                        });
+                        return;
+                    }
+                    prefix.push('x');
+                }
+            }
+        }
+    }
+}
+
 /// RFC 6265 `Set-Cookie` Header Literal Oracle (`CWE-614`):
 /// Fires when a `Set-Cookie` header string explicitly sets `HttpOnly` or `SameSite=` while omitting `Secure`.
 pub fn check_rfc6265_set_cookie_literal(s: &str, span: Span, out: &mut Vec<RawFinding>) {

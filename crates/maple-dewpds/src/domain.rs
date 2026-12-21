@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ironoak_hir::HirType;
 
-pub const INF: i128 = 1_000_000_000_000_000_000;
+pub const INF: i128 = 100_000_000_000_000_000_000;
 pub const NEG_INF: i128 = -INF;
 pub const MAX_GUARD_WORLDS: usize = 4;
 
@@ -1553,6 +1553,14 @@ pub struct AbstractVal {
     pub wide_narrow_mismatch: bool,
     /// ISO C11 §6.3.2.1p2: true when a local C/C++ stack array or `malloc`/`alloca` buffer has uninitialized elements (`CWE-457`).
     pub elements_uninit: bool,
+    /// ISO C11 §6.3.2.1p2: initialized element prefix length `K < N` after a partial counted loop (`CWE-457` `partial_init`).
+    pub init_prefix_len: Option<i128>,
+    /// ISO C11 §7.16: true when initialized as a variadic argument list inside a `...` function (`CWE-134`).
+    pub is_va_list: bool,
+    /// Dynamic string argument variable keys passed to an error-returning opaque call (`if err := f(x); err != nil { return }`).
+    pub err_checked_args: Vec<String>,
+    /// True when a local heap allocation was used by a non-escaping external display/copy call (`CWE-401` strict orphan gate).
+    pub used_by_local_sink: bool,
 }
 
 impl Default for AbstractVal {
@@ -1614,6 +1622,10 @@ impl AbstractVal {
             is_wide_str: None,
             wide_narrow_mismatch: false,
             elements_uninit: false,
+            init_prefix_len: None,
+            is_va_list: false,
+            err_checked_args: Vec::new(),
+            used_by_local_sink: false,
         }
     }
 
@@ -1834,6 +1846,17 @@ impl AbstractVal {
             },
             wide_narrow_mismatch: self.wide_narrow_mismatch || other.wide_narrow_mismatch,
             elements_uninit: self.elements_uninit && other.elements_uninit,
+            init_prefix_len: match (self.init_prefix_len, other.init_prefix_len) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                _ => None,
+            },
+            is_va_list: self.is_va_list && other.is_va_list,
+            err_checked_args: if self.err_checked_args == other.err_checked_args {
+                self.err_checked_args.clone()
+            } else {
+                Vec::new()
+            },
+            used_by_local_sink: self.used_by_local_sink || other.used_by_local_sink,
         }
     }
 }
