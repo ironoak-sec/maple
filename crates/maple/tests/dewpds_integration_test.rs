@@ -1805,3 +1805,445 @@ void test_c_l5(int sock) {
     );
     assert_eq!(cl5.len(), 2, "Expected exact 2 findings; got: {cl5:?}");
 }
+
+#[test]
+fn wave_a_loop6_c_cpp_and_java_csharp_laws_suite() {
+    // 1. C `#ifdef _WIN32/#else` POSIX branch + `W2a-Offset` (`CWE-78` execl/system + `CWE-22` path traversal)
+    let c_posix = r#"
+#ifdef _WIN32
+#define CMD_PATH "%WINDIR%\\system32\\cmd.exe"
+#define CMD_ARG1 "/c"
+#define CMD_ARG2 "dir "
+#define BASEPATH "c:\\temp\\"
+#else
+#define CMD_PATH "/bin/sh"
+#define CMD_ARG1 "-c"
+#define CMD_ARG2 "ls "
+#define BASEPATH "/tmp/"
+#endif
+
+void bad_cmd_and_path(int sock) {
+    char cmdBuf[100] = CMD_ARG2;
+    char *cmd = cmdBuf;
+    size_t n = strlen(cmd);
+    int r = recv(sock, (char *)(cmd + n), 100 - n - 1, 0);
+    if (r > 0) {
+        cmd[n + r] = '\0';
+    }
+    execl(CMD_PATH, CMD_PATH, CMD_ARG1, cmd, NULL);
+
+    char pathBuf[FILENAME_MAX] = BASEPATH;
+    char *p = pathBuf;
+    size_t pn = strlen(p);
+    int pr = recv(sock, (char *)(p + pn), FILENAME_MAX - pn - 1, 0);
+    if (pr > 0) {
+        p[pn + pr] = '\0';
+    }
+    fopen(p, "wb+");
+}
+
+void good_cmd_and_path(void) {
+    char cmdBuf[100] = CMD_ARG2;
+    char *cmd = cmdBuf;
+    strcat(cmd, "*.*");
+    execl(CMD_PATH, CMD_PATH, CMD_ARG1, cmd, NULL);
+
+    char pathBuf[FILENAME_MAX] = BASEPATH;
+    char *p = pathBuf;
+    strcat(p, "file.txt");
+    fopen(p, "wb+");
+}
+"#;
+    let pf = scan_one("wave_a_posix.c", "c", c_posix);
+    let pkinds: Vec<ViolationKind> = pf.iter().map(|f| f.violation()).collect();
+    assert!(
+        pkinds.contains(&ViolationKind::CommandInjection),
+        "Missing Wave A POSIX #ifdef + W2a-Offset CWE-78; got: {pf:?}"
+    );
+    assert!(
+        pkinds.contains(&ViolationKind::PathTraversal),
+        "Missing Wave A root-anchored path traversal CWE-22; got: {pf:?}"
+    );
+    assert_eq!(
+        pf.len(),
+        2,
+        "good_cmd_and_path must have 0 FPs (including FILENAME_MAX); got: {pf:?}"
+    );
+
+    // 2. C/C++ `M_C1` negative offset + `M_C2b/c` NUL-filled copy/overread + `M_C6` CWE-761 + `M_C8` calloc CWE-690
+    let c_mem = r#"
+void bad_mem_laws(int sock) {
+    char *buf1 = (char *)ALLOCA(100 * sizeof(char));
+    memset(buf1, 'A', 99);
+    buf1[99] = '\0';
+    char *neg = buf1 - 8;
+    char src[100];
+    memset(src, 'C', 99);
+    src[99] = '\0';
+    memcpy(neg, src, 100 * sizeof(char));
+
+    char *small = (char *)ALLOCA(50 * sizeof(char));
+    memset(small, 'A', 49);
+    small[49] = '\0';
+    char dest[100];
+    memset(dest, 'C', 99);
+    dest[99] = '\0';
+    memcpy(dest, small, strlen(dest) * sizeof(char));
+
+    char *cal = (char *)calloc(20, sizeof(char));
+    strcpy(cal, "hello");
+    free(cal);
+
+    char *heap = (char *)malloc(100);
+    if (heap == NULL) return;
+    strcpy(heap, "abc");
+    for (; *heap != '\0'; heap++) {
+        if (*heap == 'b') break;
+    }
+    free(heap);
+}
+
+void good_mem_laws(void) {
+    char *ok = (char *)ALLOCA(100 * sizeof(char));
+    memset(ok, 'A', 99);
+    ok[99] = '\0';
+    char dest[100];
+    memset(dest, 'C', 99);
+    dest[99] = '\0';
+    memcpy(dest, ok, strlen(dest) * sizeof(char));
+
+    char *cal = (char *)calloc(20, sizeof(char));
+    if (cal != NULL) {
+        strcpy(cal, "hello");
+        free(cal);
+    }
+}
+"#;
+    let mf = scan_one("wave_a_mem.c", "c", c_mem);
+    let mkinds: Vec<ViolationKind> = mf.iter().map(|f| f.violation()).collect();
+    assert!(
+        mkinds.contains(&ViolationKind::BufferOverflow),
+        "Missing M_C1 negative offset BufferOverflow; got: {mf:?}"
+    );
+    assert!(
+        mkinds.contains(&ViolationKind::OutOfBoundsRead),
+        "Missing M_C2b/c CWE-126 OOB read; got: {mf:?}"
+    );
+    assert!(
+        mkinds.contains(&ViolationKind::NullDeref),
+        "Missing M_C8_null2 unchecked calloc NullDeref; got: {mf:?}"
+    );
+    assert!(
+        mkinds.contains(&ViolationKind::FreeNonBasePointer),
+        "Missing M_C6 shifted heap pointer CWE-761; got: {mf:?}"
+    );
+
+    // 3. C++ `M_C3` ISO C++ `[expr.delete]` non-`new` `delete[]` on `ALLOCA`
+    let cpp_del = r#"
+void bad_del() {
+    char *p = (char *)ALLOCA(100 * sizeof(char));
+    delete [] p;
+}
+void good_del() {
+    char *p = new char[100];
+    delete [] p;
+}
+"#;
+    let df = scan_one("wave_a_del.cpp", "cpp", cpp_del);
+    assert_eq!(
+        df.len(),
+        1,
+        "Expected 1 CWE-590 on bad_del and 0 on good_del; got: {df:?}"
+    );
+    assert_eq!(df[0].violation(), ViolationKind::FreeNonHeap);
+
+    // 4. Java `L3` array_size + `L4` /bin/ls + `L5` CWE-182 + `L7` RFC 3986 `?lang=` + `L8` deref-before-null
+    let java_laws = r#"
+public class WaveAJava {
+    public void badAll(String s) {
+        int data = Integer.MIN_VALUE;
+        if (s != null) {
+            try { data = Integer.parseInt(s.trim()); } catch (Exception e) {}
+        }
+        int[] arr = null;
+        if (data >= 0) {
+            arr = new int[data];
+        }
+        arr[0] = 5;
+
+        String env = System.getenv("ADD");
+        String osCmd = "/bin/ls ";
+        Runtime.getRuntime().exec(osCmd + env);
+        writer.println("<br>val = " + env.replaceAll("(<script>)", ""));
+        resp.addHeader("Location", "/author.jsp?lang=" + env);
+
+        String maybe = getUnknown();
+        int n = maybe.length();
+        if (maybe != null) {
+            sink(n);
+        }
+    }
+
+    public void goodAll(String s) {
+        int data = 2;
+        int[] arr = null;
+        if (data > 0) {
+            arr = new int[data];
+        }
+        arr[0] = 5;
+        String safe = "foo";
+        Runtime.getRuntime().exec("/bin/ls " + safe);
+        writer.println("<br>val = " + safe.replaceAll("(<script>)", ""));
+        resp.addHeader("Location", "/author.jsp?lang=" + safe);
+    }
+}
+"#;
+    let jf = scan_one("WaveAJava.java", "java", java_laws);
+    let jkinds: Vec<ViolationKind> = jf.iter().map(|f| f.violation()).collect();
+    assert!(
+        jkinds.contains(&ViolationKind::OutOfBoundsRead),
+        "Missing Java L3 array_size CWE-129; got: {jf:?}"
+    );
+    assert!(
+        jkinds.contains(&ViolationKind::CommandInjection),
+        "Missing Java L4 /bin/ls CWE-78; got: {jf:?}"
+    );
+    assert!(
+        jkinds.contains(&ViolationKind::CrossSiteScripting),
+        "Missing Java L5 CWE-182 XSS; got: {jf:?}"
+    );
+    assert!(
+        jkinds.contains(&ViolationKind::HttpHeaderInjection),
+        "Missing Java L7 RFC 3986 query splitting CWE-113; got: {jf:?}"
+    );
+    assert!(
+        jkinds.contains(&ViolationKind::NullDeref),
+        "Missing Java L8 deref-before-null-check CWE-476; got: {jf:?}"
+    );
+
+    // 5. C# `L1` IEEE-754 `double -> long` + `L6` const-purity `Split("||".ToCharArray())` + single-assign `CommandText =`
+    let cs_laws = r#"
+public class WaveACSharp {
+    public void BadAll() {
+        double d = double.MinValue;
+        string s = Environment.GetEnvironmentVariable("ADD");
+        if (s != null) {
+            try { d = double.Parse(s.Trim()); } catch (Exception e) {}
+        }
+        long truncated = (long)d;
+        sink(truncated);
+
+        string u = Environment.GetEnvironmentVariable("USER");
+        cmd.CommandText = "update users set active=1 where name='" + u + "'";
+    }
+
+    public void GoodAll() {
+        double d = 2.0;
+        long ok = (long)d;
+        sink(ok);
+
+        string data = "foo";
+        string[] tokens = data.Split("||".ToCharArray());
+        string q = "//users/user[name/text()='" + tokens[0] + "']/secret/text()";
+        nav.Evaluate(q);
+    }
+}
+"#;
+    let csf = scan_one("WaveACSharp.cs", "csharp", cs_laws);
+    let cskinds: Vec<ViolationKind> = csf.iter().map(|f| f.violation()).collect();
+    assert!(
+        cskinds.contains(&ViolationKind::NumericTruncation),
+        "Missing C# L1 double->long CWE-197; got: {csf:?}"
+    );
+    assert!(
+        cskinds.contains(&ViolationKind::SqlInjection),
+        "Missing C# L6 single-assign CommandText SQLi; got: {csf:?}"
+    );
+    assert!(
+        !cskinds.contains(&ViolationKind::XPathInjection),
+        "C# L6 const-purity Split(\"||\".ToCharArray()) must have 0 XPath FPs; got: {csf:?}"
+    );
+}
+
+#[test]
+fn wave_b_loop7_php_bash_html_sql_owasp_suite() {
+    // 1. Loop 6 FP kills: variadic C fn-ptr (CWE-134 _44_good), C# UrlEncode("", ...), C# large float CWE-197
+    let c_variadic = r#"
+static void goodVaSink(char * data, ...) {
+    va_list args;
+    va_start(args, data);
+    vfprintf(stdout, "%s", args);
+    va_end(args);
+}
+void test_var(void) {
+    void (*fp)(char *, ...) = goodVaSink;
+    char buf[32] = "fixed";
+    fp(buf);
+}
+"#;
+    let cvf = scan_one("variadic_good.c", "c", c_variadic);
+    assert!(
+        cvf.is_empty(),
+        "Variadic fn-ptr must NOT fire CWE-843a; got: {cvf:?}"
+    );
+
+    let cs_float = r#"
+public class FloatNarrow {
+    public void Bad() {
+        double d = float.MaxValue + 5;
+        byte b = (byte)d;
+        sink(b);
+    }
+    public void Good() {
+        double d = 2.0;
+        byte b = (byte)d;
+        sink(b);
+    }
+}
+"#;
+    let cff = scan_one("FloatNarrow.cs", "csharp", cs_float);
+    assert_eq!(
+        cff.len(),
+        1,
+        "Expected 1 CWE-197 on float.MaxValue + 5; got: {cff:?}"
+    );
+    assert_eq!(cff[0].violation(), ViolationKind::NumericTruncation);
+
+    // 2. R2 PHP M1-Replace (`/'/` deletes only `'`, leaving XSS) + `settype` opaque guard = 0 FP!
+    let php_r2 = r#"<!DOCTYPE html><html><head><script>
+<?php
+$t1 = `cat /tmp/tainted.txt`;
+$t1 = preg_replace("/'/", "", $t1);
+echo $t1;
+
+$t2 = `cat /tmp/tainted.txt`;
+if (settype($t2, "integer"))
+    $t2 = $t2;
+else
+    $t2 = 0;
+echo $t2;
+?>
+</script></head></html>"#;
+    let pr2 = scan_one("php_r2.php", "php", php_r2);
+    assert_eq!(
+        pr2.len(),
+        1,
+        "Expected 1 XSS on preg_replace(\"/\'/\", \"\", $t1) and 0 FP on settype($t2, \"integer\"); got: {pr2:?}"
+    );
+    assert_eq!(pr2[0].violation(), ViolationKind::CrossSiteScripting);
+
+    // 3. R3 Bash AST (`Language::bash()`): SQLi + CMDi + M1 anchored-regex allowlist = 0 FP + Set-Cookie + ECB!
+    let bash_tp = r#"#!/bin/bash
+bench_fn() {
+  user_input="$HTTP_AUTHORIZATION"
+  data="${user_input:-default}"
+  mysql -e "SELECT * FROM users WHERE id = '$data'"
+  eval "echo $data"
+  openssl enc -aes-256-ecb -in a -out b
+  printf "Set-Cookie: sid=abc; HttpOnly; Path=/\r\n"
+}
+"#;
+    let btp = scan_one("bench_tp.sh", "bash", bash_tp);
+    let bkinds: Vec<ViolationKind> = btp.iter().map(|f| f.violation()).collect();
+    assert!(
+        bkinds.contains(&ViolationKind::SqlInjection),
+        "Missing Bash AST CWE-89; got: {btp:?}"
+    );
+    assert!(
+        bkinds.contains(&ViolationKind::CommandInjection),
+        "Missing Bash AST CWE-78; got: {btp:?}"
+    );
+    assert!(
+        bkinds.contains(&ViolationKind::WeakCipherTransform),
+        "Missing Bash AST CWE-327; got: {btp:?}"
+    );
+    assert!(
+        bkinds.contains(&ViolationKind::InsecureCookie),
+        "Missing Bash AST CWE-614; got: {btp:?}"
+    );
+
+    let bash_safe = r#"#!/bin/bash
+bench_safe() {
+  user_input="$HTTP_USER_AGENT"
+  data="${user_input:-default}"
+  _enum_re='^(asc|desc|name|created)$'
+  if [[ ! "$data" =~ $_enum_re ]]; then echo "invalid"; exit 1; fi
+  xmllint --xpath "//user[name='$data']" /var/data/users.xml
+}
+"#;
+    let bsf = scan_one("bench_safe.sh", "bash", bash_safe);
+    assert!(
+        bsf.is_empty(),
+        "Bash M1 anchored enum regex guard must yield 0 FPs; got: {bsf:?}"
+    );
+
+    // 4. R5 Standalone `.html` W3C HTML5/SVG oracle (active URI/SVG = TP, normal `<script>` & benign SVG = 0 FP!)
+    let html_tp =
+        r#"<!DOCTYPE html><html><body><a href="&#x6a;avascript:alert(1)">click</a></body></html>"#;
+    let html_fp = r#"<!DOCTYPE html><html><body><script>console.log("ok");</script><a href="javascript:void(0)" onclick="go()">ok</a></body></html>"#;
+    let htp = scan_one("xss_tp.html", "html", html_tp);
+    let hfp = scan_one("safe_fp.html", "html", html_fp);
+    assert_eq!(
+        htp.len(),
+        1,
+        "Expected 1 W3C HTML active URI finding; got: {htp:?}"
+    );
+    assert_eq!(htp[0].violation(), ViolationKind::CrossSiteScripting);
+    assert!(
+        hfp.is_empty(),
+        "Normal <script>, javascript:void(0), and interactive onclick must yield 0 FPs; got: {hfp:?}"
+    );
+
+    // 5. R5 Standalone `.sql` RFC 3986 `%xx` breakout oracle (`TP` = 1, benign URL/string = 0 FP!)
+    let sql_tp = "SELECT id FROM accounts WHERE username = '1%20AND%20%28select%201%29';";
+    let sql_fp = "SELECT id FROM accounts WHERE path = '%2FSEARCH%3FQ%3DABC%26ORDER%3DASC';";
+    let stp = scan_one("inj_tp.sql", "sql", sql_tp);
+    let sfp = scan_one("safe_fp.sql", "sql", sql_fp);
+    assert_eq!(
+        stp.len(),
+        1,
+        "Expected 1 RFC 3986 SQL breakout; got: {stp:?}"
+    );
+    assert_eq!(stp[0].violation(), ViolationKind::SqlInjection);
+    assert!(
+        sfp.is_empty(),
+        "Benign percent-encoded URL path in SQL literal must yield 0 FPs; got: {sfp:?}"
+    );
+
+    // 6. R5 OWASP: Wadler `remove(0)` invalidation = 0 FP, config fallback arg #2 = 0 FP, Python `'\'' in bar` = 0 FP!
+    let java_owasp = r#"
+public class OwaspSafe {
+    public void safeListAndCipher(HttpServletRequest req) {
+        String param = req.getHeader("H");
+        java.util.List<String> lst = new java.util.ArrayList<String>();
+        lst.add("safe");
+        lst.add(param);
+        lst.add("moresafe");
+        lst.remove(0);
+        String bar = lst.get(1);
+        stmt.executeQuery("SELECT * FROM users WHERE name='" + bar + "'");
+        String alg = props.getProperty("cryptoAlg2", "AES/ECB/PKCS5Padding");
+        sink(alg);
+    }
+}
+"#;
+    let jof = scan_one("OwaspSafe.java", "java", java_owasp);
+    assert!(
+        jof.is_empty(),
+        "Wadler remove(0) invalidation and config fallback arg #2 must yield 0 FPs; got: {jof:?}"
+    );
+
+    let py_owasp = r#"
+def handler(param):
+    bar = param
+    if '\'' in bar:
+        return "bad"
+    query = f"/Employees/Employee[@emplid=\'{bar}\']"
+    elementpath.select(root, query)
+"#;
+    let pof = scan_one("owasp_safe.py", "python", py_owasp);
+    assert!(
+        pof.is_empty(),
+        "Python `if '\\'' in bar: return` must exclude SINGLE_QUOTE and yield 0 XPath FPs; got: {pof:?}"
+    );
+}

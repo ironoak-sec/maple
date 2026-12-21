@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod asm_isa;
+pub mod bash_ast;
 pub mod csmi;
 pub mod diff;
 pub mod domain;
@@ -26,6 +27,7 @@ use maple_core::{
 pub use diff::{diff_memory, diff_repo};
 
 use crate::asm_isa::analyze_asm_doc;
+use crate::bash_ast::analyze_bash_doc;
 use crate::engine::analyze_graph_file;
 use crate::epistemic::RawFinding;
 use crate::summary::{build_workspace_summary, effective_workers, run_parallel};
@@ -63,11 +65,13 @@ pub fn analyze_graph(graph: &CodeGraph, cfg: &ScanConfig) -> ScanReport {
         }
     }
 
-    // Analyze non-HIR raw documents (Dockerfile, PEM private keys, and pure-ISA x86_64 `.S`/`.s`).
+    // Analyze non-HIR raw documents (Dockerfile, PEM private keys, HTML5/SVG, SQL `%xx`, Bash AST, and pure-ISA x86_64 `.S`/`.s`).
     for doc in &graph.raw_docs {
         let mut raws = analyze_raw_doc(doc);
         if doc.language == "asm" {
             raws.extend(analyze_asm_doc(doc));
+        } else if doc.language == "bash" {
+            raws.extend(analyze_bash_doc(doc));
         }
         for rf in raws {
             let line = rf

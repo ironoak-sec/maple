@@ -50,8 +50,12 @@ impl MacroTable {
             }
         }
 
-        // Scan line by line for file-local `#define NAME VALUE`.
+        // Scan line by line for file-local `#define NAME VALUE`, respecting conditional
+        // `#ifdef` / `#ifndef` / `#if` / `#elif` / `#else` / `#endif` blocks.
+        // Pure zero-literal rule: any `#ifdef M` where `M` is not defined in the current
+        // file or header table evaluates to `false`, cleanly selecting the `#else` branch!
         let mut raw_defs: BTreeMap<String, String> = BTreeMap::new();
+        let mut cond_stack: Vec<(bool, bool)> = Vec::new();
         let mut in_block_comment = false;
         for line in source.lines() {
             let cleaned = strip_line_comments(line, &mut in_block_comment);
@@ -60,6 +64,47 @@ impl MacroTable {
                 continue;
             }
             let after_hash = trimmed[1..].trim_start();
+            let parent_active = cond_stack.last().map(|&(_, b)| b).unwrap_or(true);
+            if let Some(rest) = strip_preproc_kw(after_hash, b"ifdef") {
+                let sym = first_c_ident(rest.trim_start());
+                let is_def = !sym.is_empty()
+                    && (raw_defs.contains_key(sym) || table.defines.contains_key(sym));
+                cond_stack.push((parent_active, parent_active && is_def));
+                continue;
+            }
+            if let Some(rest) = strip_preproc_kw(after_hash, b"ifndef") {
+                let sym = first_c_ident(rest.trim_start());
+                let is_def = !sym.is_empty()
+                    && (raw_defs.contains_key(sym) || table.defines.contains_key(sym));
+                cond_stack.push((parent_active, parent_active && !is_def));
+                continue;
+            }
+            if let Some(rest) = strip_if_directive(after_hash) {
+                let expr = rest.trim();
+                let cond_true = expr != "0";
+                cond_stack.push((parent_active, parent_active && cond_true));
+                continue;
+            }
+            if let Some(rest) = strip_preproc_kw(after_hash, b"elif") {
+                if let Some((p, b)) = cond_stack.last_mut() {
+                    let expr = rest.trim();
+                    *b = *p && !*b && expr != "0";
+                }
+                continue;
+            }
+            if is_bare_preproc_kw(after_hash, b"else") {
+                if let Some((p, b)) = cond_stack.last_mut() {
+                    *b = *p && !*b;
+                }
+                continue;
+            }
+            if is_bare_preproc_kw(after_hash, b"endif") {
+                cond_stack.pop();
+                continue;
+            }
+            if !parent_active {
+                continue;
+            }
             let Some(rest) = strip_define_kw(after_hash) else {
                 continue;
             };
@@ -77,16 +122,17 @@ impl MacroTable {
                 continue;
             }
             let rhs = after_name.trim();
-            if rhs.is_empty() {
-                continue;
-            }
             raw_defs.insert(name.to_string(), rhs.to_string());
         }
 
         // Resolve up to 4 hops of macro chaining.
         for _ in 0..4 {
             for (name, rhs) in &raw_defs {
+                if rhs.is_empty() {
+                    continue;
+                }
                 let rhs_clean = trim_outer_parens(rhs);
+                let str_rhs = rhs_clean.strip_prefix('L').unwrap_or(rhs_clean);
                 if let Some((n, is_u, is_64)) = parse_c_int_expr(rhs_clean, &table.defines) {
                     table.defines.insert(
                         name.clone(),
@@ -96,13 +142,10 @@ impl MacroTable {
                             is_64bit: is_64,
                         },
                     );
-                } else if rhs_clean.starts_with('"')
-                    && rhs_clean.ends_with('"')
-                    && rhs_clean.len() >= 2
-                {
+                } else if str_rhs.starts_with('"') && str_rhs.ends_with('"') && str_rhs.len() >= 2 {
                     table.defines.insert(
                         name.clone(),
-                        MacroVal::Str(rhs_clean[1..rhs_clean.len() - 1].to_string()),
+                        MacroVal::Str(unescape_c_macro_str(&str_rhs[1..str_rhs.len() - 1])),
                     );
                 } else if is_c_ident(rhs_clean) {
                     if let Some(resolved) = table.defines.get(rhs_clean).cloned() {
@@ -146,12 +189,65 @@ fn lookup_iso_c_limit(name: &str) -> Option<MacroVal> {
 }
 
 fn strip_define_kw(s: &str) -> Option<&str> {
+    strip_preproc_kw(s, b"define")
+}
+
+fn strip_preproc_kw<'a>(s: &'a str, kw: &[u8]) -> Option<&'a str> {
     let b = s.as_bytes();
-    if b.len() >= 7 && &b[..6] == b"define" && b[6].is_ascii_whitespace() {
-        Some(&s[7..])
+    if b.len() > kw.len() && &b[..kw.len()] == kw && b[kw.len()].is_ascii_whitespace() {
+        Some(&s[kw.len() + 1..])
     } else {
         None
     }
+}
+
+fn strip_if_directive(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    if b.len() >= 3 && b[0] == b'i' && b[1] == b'f' && (b[2].is_ascii_whitespace() || b[2] == b'(')
+    {
+        Some(&s[2..])
+    } else {
+        None
+    }
+}
+
+fn is_bare_preproc_kw(s: &str, kw: &[u8]) -> bool {
+    let b = s.as_bytes();
+    b.len() >= kw.len()
+        && &b[..kw.len()] == kw
+        && (b.len() == kw.len() || b[kw.len()].is_ascii_whitespace())
+}
+
+fn first_c_ident(s: &str) -> &str {
+    let end = s
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(s.len());
+    &s[..end]
+}
+
+fn unescape_c_macro_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('0') => out.push('\0'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn strip_line_comments(line: &str, in_block: &mut bool) -> String {

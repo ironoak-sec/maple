@@ -139,6 +139,42 @@ pub fn parse_polyglot_int_limit(
     }
 }
 
+/// JLS §4.2.3 & ECMA-334 §8.3.7 IEEE-754 floating-point extreme constants `(val, bits)`.
+pub fn parse_polyglot_float_limit(language: &str, base: &str, field: &str) -> Option<(f64, u8)> {
+    match language {
+        "java" => {
+            if field != "MAX_VALUE" {
+                return None;
+            }
+            match base {
+                "Float" => Some((f32::MAX as f64, 32)),
+                "Double" => Some((f64::MAX, 64)),
+                _ => None,
+            }
+        }
+        "csharp" => {
+            let is_max = field == "MaxValue";
+            let is_min = field == "MinValue";
+            if !is_max && !is_min {
+                return None;
+            }
+            match base {
+                "float" | "Single" => Some((
+                    if is_max {
+                        f32::MAX as f64
+                    } else {
+                        f32::MIN as f64
+                    },
+                    32,
+                )),
+                "double" | "Double" => Some((if is_max { f64::MAX } else { f64::MIN }, 64)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Returns the bit width if `raw` is an ECMA-334 §8.3.6 C# unsigned integer primitive (`byte`/`ushort`/`uint`/`ulong`).
 pub fn csharp_unsigned_primitive_bits(raw: &str) -> Option<u8> {
     let base = raw.trim().trim_end_matches('?');
@@ -274,7 +310,7 @@ pub fn is_py_numeric_ctor(name: &str) -> bool {
 pub fn is_php_superglobal(name: &str) -> bool {
     matches!(
         name,
-        "$_GET" | "$_POST" | "$_REQUEST" | "$_COOKIE" | "$_SERVER" | "$_FILES"
+        "$_GET" | "$_POST" | "$_REQUEST" | "$_COOKIE" | "$_SERVER" | "$_FILES" | "$_SESSION"
     )
 }
 
@@ -345,6 +381,180 @@ pub fn is_jca_rsa_alg(upper: &str) -> bool {
 
 pub fn is_nist_broken_cipher_alg(upper: &str) -> bool {
     matches!(upper, "DES" | "DESEDE" | "RC2" | "RC4" | "ARCFOUR")
+}
+
+/// NIST SP 800-131A / RFC 7465 explicit broken cipher mode/flag literals (`-aes-256-ecb`, `DES-ECB`, `MODE_ECB`, `CAST5`).
+pub fn is_nist_broken_cipher_flag_or_mode(raw: &str) -> bool {
+    let t = raw.trim().to_ascii_uppercase();
+    matches!(
+        t.as_str(),
+        "-AES-256-ECB"
+            | "-AES-128-ECB"
+            | "-AES-192-ECB"
+            | "-DES-ECB"
+            | "-DES-CBC"
+            | "-RC4"
+            | "AES-256-ECB"
+            | "AES-128-ECB"
+            | "AES-192-ECB"
+            | "AES-ECB"
+            | "DES-ECB"
+            | "RC4"
+            | "CAST5"
+            | "MODE_ECB"
+    )
+}
+
+/// RFC 6265 HTTP `Set-Cookie` header & attribute tokens.
+pub fn is_rfc6265_set_cookie_key(key: &str) -> bool {
+    key.trim().eq_ignore_ascii_case("set-cookie")
+}
+
+pub fn is_rfc6265_secure_attr(tok: &str) -> bool {
+    tok.trim().eq_ignore_ascii_case("secure")
+}
+
+pub fn is_rfc6265_httponly_or_samesite(tok: &str) -> bool {
+    let lo = tok.trim().to_ascii_lowercase();
+    lo == "httponly" || lo.starts_with("samesite=")
+}
+
+pub fn is_rfc9110_text_html_mime(s: &str) -> bool {
+    s.trim().to_ascii_lowercase().starts_with("text/html")
+}
+
+/// W3C HTML5 / SVG / MathML / CSS / RFC 3986 active-content specification tokens.
+pub fn is_w3c_url_attr(attr_lower: &str) -> bool {
+    matches!(
+        attr_lower,
+        "href" | "xlink:href" | "src" | "action" | "formaction" | "data" | "poster" | "background"
+    )
+}
+
+pub fn is_w3c_active_uri_prefix(norm_lower: &str) -> bool {
+    norm_lower.starts_with("javascript:")
+        || norm_lower.starts_with("vbscript:")
+        || norm_lower.starts_with("livescript:")
+        || norm_lower.starts_with("data:text/html")
+        || norm_lower.starts_with("data:application/xhtml")
+}
+
+pub fn is_w3c_benign_js_uri(norm_lower: &str) -> bool {
+    matches!(
+        norm_lower,
+        "javascript:void(0)" | "javascript:void(0);" | "javascript:;" | "javascript:"
+    )
+}
+
+pub fn is_w3c_data_svg_prefix(norm_lower: &str) -> bool {
+    norm_lower.starts_with("data:image/svg+xml")
+}
+
+pub fn is_w3c_svg_or_math_tag(tag_lower: &str) -> bool {
+    matches!(tag_lower, "svg" | "math")
+}
+
+pub fn is_w3c_foreign_active_child(tag_lower: &str) -> bool {
+    matches!(
+        tag_lower,
+        "script" | "foreignobject" | "animate" | "set" | "handler"
+    )
+}
+
+pub fn is_w3c_dangerous_embed_tag(tag_lower: &str) -> bool {
+    matches!(tag_lower, "embed" | "applet")
+}
+
+pub fn is_w3c_interactive_ui_tag(tag_lower: &str) -> bool {
+    matches!(
+        tag_lower,
+        "a" | "button" | "input" | "form" | "select" | "textarea"
+    )
+}
+
+pub fn is_w3c_srcdoc_attr(attr_lower: &str) -> bool {
+    attr_lower == "srcdoc"
+}
+
+pub fn is_w3c_style_attr(attr_lower: &str) -> bool {
+    attr_lower == "style"
+}
+
+pub fn is_w3c_xml_event_attr(attr_lower: &str) -> bool {
+    matches!(attr_lower, "ev:event" | "ev:handler")
+}
+
+pub fn is_w3c_object_classid_or_param(tag_lower: &str, attr_lower: &str) -> bool {
+    (tag_lower == "object" && attr_lower == "classid")
+        || (tag_lower == "param" && attr_lower == "value")
+}
+
+pub fn is_w3c_script_xmlns(tag_lower: &str, attr_lower: &str) -> bool {
+    tag_lower == "script" && attr_lower == "xmlns"
+}
+
+pub fn has_w3c_css_active_expr(norm_lower: &str) -> bool {
+    norm_lower.contains("expression(")
+        || norm_lower.contains("javascript:")
+        || norm_lower.contains("vbscript:")
+        || norm_lower.contains("behavior:")
+        || norm_lower.contains("-moz-binding:")
+}
+
+/// POSIX Bash & CGI/RFC 3875 environment tokens.
+pub fn is_posix_eval_cmd(cmd: &str) -> bool {
+    cmd == "eval"
+}
+
+pub fn is_posix_case_kw(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("case")?;
+    if rest.starts_with(char::is_whitespace) {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+pub fn is_posix_esac_kw(line: &str) -> bool {
+    line == "esac" || line.starts_with("esac;")
+}
+
+pub fn is_sql_lang(lang: &str) -> bool {
+    lang == "sql"
+}
+
+/// W3C HTML5 named character references relevant to URI/tag obfuscation.
+pub fn decode_w3c_named_entity(ent_lower: &str) -> Option<char> {
+    match ent_lower {
+        "colon" => Some(':'),
+        "tab" => Some('\t'),
+        "newline" => Some('\n'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "amp" => Some('&'),
+        _ => None,
+    }
+}
+
+pub fn is_rfc3875_http_env_var(name: &str) -> bool {
+    name.starts_with("HTTP_") || matches!(name, "QUERY_STRING" | "REQUEST_URI" | "PATH_INFO")
+}
+
+/// ISO/IEC 9075 SQL injection breakout keyword tokens for standalone `.sql` RFC 3986 decoded payloads.
+pub fn is_iso_sql_stmt_kw(upper: &str) -> bool {
+    matches!(
+        upper,
+        "SELECT" | "UNION" | "INSERT" | "UPDATE" | "DELETE" | "DROP" | "ALTER" | "EXEC" | "WAITFOR"
+    )
+}
+
+pub fn is_iso_sql_bool_kw(upper: &str) -> bool {
+    matches!(
+        upper,
+        "AND" | "OR" | "XOR" | "HAVING" | "ORDER" | "GROUP" | "INTO"
+    )
 }
 
 /// Pure x86_64 GAS ISA opcode classification (Intel/AMD64 SDM).

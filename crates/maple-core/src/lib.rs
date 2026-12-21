@@ -53,6 +53,7 @@ pub enum ViolationKind {
     LdapInjection,
     XPathInjection,
     PathInclusion,
+    PathTraversal,
     HttpHeaderInjection,
     OpenRedirect,
     FormatString,
@@ -61,6 +62,7 @@ pub enum ViolationKind {
     WeakCipherTransform,
     DockerfileUnsafeRun,
     DockerfileRootUser,
+    InsecureCookie,
     // Tier-0 Pure Host-Language Memory, Typestate & Bounds (Layers A & B)
     UseAfterFree,
     DoubleFree,
@@ -100,6 +102,7 @@ impl ViolationKind {
             Self::LdapInjection => "maple/ldap-injection",
             Self::XPathInjection => "maple/xpath-injection",
             Self::PathInclusion => "maple/path-inclusion",
+            Self::PathTraversal => "maple/path-traversal",
             Self::HttpHeaderInjection => "maple/crlf-injection",
             Self::OpenRedirect => "maple/open-redirect",
             Self::FormatString => "maple/format-string",
@@ -107,6 +110,7 @@ impl ViolationKind {
             Self::WeakCipherTransform => "maple/weak-cipher-transform",
             Self::DockerfileUnsafeRun => "maple/dockerfile-unsafe-run",
             Self::DockerfileRootUser => "maple/dockerfile-root-user",
+            Self::InsecureCookie => "maple/insecure-cookie",
             Self::UseAfterFree => "maple/use-after-free",
             Self::DoubleFree => "maple/double-free",
             Self::FreeNonBasePointer => "maple/free-non-base-ptr",
@@ -144,6 +148,7 @@ impl ViolationKind {
             Self::LdapInjection => "CWE-90",
             Self::XPathInjection => "CWE-643",
             Self::PathInclusion => "CWE-98",
+            Self::PathTraversal => "CWE-22",
             Self::HttpHeaderInjection => "CWE-113",
             Self::OpenRedirect => "CWE-601",
             Self::FormatString => "CWE-134",
@@ -151,6 +156,7 @@ impl ViolationKind {
             Self::WeakCipherTransform => "CWE-327",
             Self::DockerfileUnsafeRun => "CWE-829",
             Self::DockerfileRootUser => "CWE-250",
+            Self::InsecureCookie => "CWE-614",
             Self::UseAfterFree => "CWE-416",
             Self::DoubleFree => "CWE-415",
             Self::FreeNonBasePointer => "CWE-761",
@@ -196,6 +202,7 @@ impl ViolationKind {
             Self::CrossSiteScripting
             | Self::LdapInjection
             | Self::XPathInjection
+            | Self::PathTraversal
             | Self::HttpHeaderInjection
             | Self::OpenRedirect
             | Self::WeakCipherTransform
@@ -211,6 +218,7 @@ impl ViolationKind {
             | Self::GuardRegression
             | Self::WrapperRegression => Severity::High,
             Self::DockerfileRootUser
+            | Self::InsecureCookie
             | Self::MemoryLeak
             | Self::NumericTruncation
             | Self::UncontrolledLoopBound
@@ -234,6 +242,7 @@ impl ViolationKind {
             Self::LdapInjection => "RFC 4515 LDAP filter syntax breakout",
             Self::XPathInjection => "W3C XPath 1.0 predicate syntax breakout",
             Self::PathInclusion => "Native language file inclusion with untrusted input",
+            Self::PathTraversal => "Root-anchored path prefix concatenated with unvalidated input",
             Self::HttpHeaderInjection => "RFC 9110 HTTP header CRLF framing injection",
             Self::OpenRedirect => "RFC 9110 Location header open redirect",
             Self::FormatString => "Self-witnessed variadic format-string injection",
@@ -241,6 +250,9 @@ impl ViolationKind {
             Self::WeakCipherTransform => "Broken NIST/JCA 3-tuple cipher transform literal",
             Self::DockerfileUnsafeRun => "Unsafe POSIX shell construct in Dockerfile RUN",
             Self::DockerfileRootUser => "Explicit final USER root/0 in Dockerfile",
+            Self::InsecureCookie => {
+                "RFC 6265 Set-Cookie header or cookie configuration omits Secure flag"
+            }
             Self::UseAfterFree => "Dereference or use of freed memory",
             Self::DoubleFree => "Double deallocation of heap memory",
             Self::FreeNonBasePointer => "Deallocation of pointer not at allocation base offset",

@@ -607,7 +607,7 @@ pub fn check_variadic_format_polymorphism(
         return;
     }
     let av = &arg_vals[fidx];
-    if av.str_val.is_direct_raw() && av.num.as_exact().is_none() {
+    if av.str_val.is_sql_ldap_xpath_raw() && av.num.as_exact().is_none() {
         out.push(RawFinding {
             layer: AnalysisLayer::CoreDualWpds,
             violation: ViolationKind::FormatString,
@@ -622,13 +622,21 @@ pub fn check_variadic_format_polymorphism(
 }
 
 /// CWE-843a: In-repo function-pointer call arity or hard ABI-kind mismatch (`void* <-> T*` allowed).
+/// Strictly abstains on C/C++ variadic functions (`...`) whose parameter count is open-ended.
 pub fn check_fn_ptr_type_mismatch(
     target_fn: &HirFn,
     arg_vals: &[AbstractVal],
     language: &str,
+    source: &str,
     span: Span,
     out: &mut Vec<RawFinding>,
 ) {
+    if let Some(fn_src) = source.get(target_fn.span.start as usize..target_fn.span.end as usize) {
+        let header = fn_src.split('{').next().unwrap_or(fn_src);
+        if header.contains("...") {
+            return;
+        }
+    }
     if arg_vals.len() != target_fn.params.len() {
         out.push(RawFinding {
             layer: AnalysisLayer::CoreDualWpds,

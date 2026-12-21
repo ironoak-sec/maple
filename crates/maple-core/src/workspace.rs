@@ -522,7 +522,6 @@ fn is_procedural_hir_lang(lang: &str) -> bool {
             | "csharp"
             | "kotlin"
             | "swift"
-            | "bash"
     )
 }
 

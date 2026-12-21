@@ -696,10 +696,24 @@ fn has_real_html_close_or_attr(s: &str) -> bool {
     false
 }
 
+/// Returns `true` iff `s` begins directly with an HTML opening tag (`<br>`, `<p>`, `<b>`, etc.).
+fn starts_with_html_tag(s: &str) -> bool {
+    let b = s.trim_start().as_bytes();
+    if b.len() < 3 || b[0] != b'<' || !b[1].is_ascii_alphabetic() {
+        return false;
+    }
+    let mut j = 2;
+    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'-') {
+        j += 1;
+    }
+    j < b.len() && (b[j] == b'>' || b[j] == b'/' || b[j].is_ascii_whitespace())
+}
+
 /// Gated M3-HTML: Verified HTML grammar AST breakout (requires real HTML opening tag
-/// `<[a-zA-Z]...` AND either closing tag `</tag>` or tag attribute ` attr=`,
-/// excludes regex named groups `(?P<...>)` and `__repr__`/`__str__`).
+/// `<[a-zA-Z]...` AND either closing tag `</tag>`, tag attribute ` attr=`, or leading HTML tag
+/// `<br>`/`<p>`/`<div>`; excludes regex named groups `(?P<...>)` and `__repr__`/`__str__`).
 pub fn check_html_template_breakout(
+    language: &str,
     tpl: &StringTemplate,
     in_repr_or_str: bool,
     span: Span,
@@ -712,7 +726,8 @@ pub fn check_html_template_breakout(
         return;
     };
     let mut benign = String::new();
-    let mut has_external_hole = false;
+    let mut has_direct_hole = false;
+    let mut has_fresh_hole = false;
     let mut holes: Vec<(usize, CharSet)> = Vec::new();
 
     for (idx, seg) in segs.iter().enumerate() {
@@ -725,7 +740,10 @@ pub fn check_html_template_breakout(
             }
             TemplateSeg::Hole { alphabet, .. } => {
                 if seg.is_direct_raw() {
-                    has_external_hole = true;
+                    has_direct_hole = true;
+                    holes.push((idx, alphabet.may));
+                } else if matches!(language, "java" | "csharp") && seg.is_sql_ldap_xpath_raw() {
+                    has_fresh_hole = true;
                     holes.push((idx, alphabet.may));
                 }
                 benign.push_str("BENIGN");
@@ -733,10 +751,22 @@ pub fn check_html_template_breakout(
         }
     }
 
-    if !has_external_hole
-        || !has_real_html_open_tag(&benign)
-        || !has_real_html_close_or_attr(&benign)
-    {
+    let leading_tag = starts_with_html_tag(&benign);
+    let close_or_attr = has_real_html_close_or_attr(&benign);
+    if !has_real_html_open_tag(&benign) {
+        return;
+    }
+    if has_direct_hole {
+        if !close_or_attr && !leading_tag {
+            return;
+        }
+    } else if has_fresh_hole {
+        // Strict FreshExt HTML gate: requires an explicit leading HTML tag (`"<br>..." + data`)
+        // or complete closing tag / attribute markup so plain prose never fires.
+        if !leading_tag {
+            return;
+        }
+    } else {
         return;
     }
 
@@ -850,18 +880,58 @@ pub fn check_php_html_echo(val: &AbstractVal, span: Span, source: &str, out: &mu
             _ => false,
         },
     };
+    let in_style = match (lower_before.rfind("<style"), lower_before.rfind("</style")) {
+        (Some(open), Some(close)) => open > close,
+        (Some(_), None) => true,
+        _ => match (lower_all.rfind("<style"), lower_all.rfind("</style")) {
+            (Some(open), Some(close)) => open > close,
+            (Some(_), None) => true,
+            _ => false,
+        },
+    };
     let before_php = if html_ctx.contains('<') {
         html_ctx
     } else {
         before_open
+    };
+    let in_open_tag = match (before_php.rfind('<'), before_php.rfind('>')) {
+        (Some(lt), Some(gt)) => lt > gt,
+        (Some(_), None) => true,
+        _ => false,
     };
     let vulnerable = if in_script {
         cs.intersects(
             CharSet::SEMI
                 .union(CharSet::PAREN)
                 .union(CharSet::LT)
-                .union(CharSet::SINGLE_QUOTE),
+                .union(CharSet::SINGLE_QUOTE)
+                .union(CharSet::DOUBLE_QUOTE),
         )
+    } else if in_style {
+        cs.intersects(
+            CharSet::SEMI
+                .union(CharSet::PAREN)
+                .union(CharSet::LT)
+                .union(CharSet::from_char('}')),
+        )
+    } else if in_open_tag {
+        let tag_tail = before_php
+            .rfind('<')
+            .map(|p| &before_php[p..])
+            .unwrap_or("");
+        match quote_context_before(tag_tail) {
+            QuoteCtx::DoubleQuoted => {
+                cs.contains(CharSet::DOUBLE_QUOTE)
+                    || (cs.contains(CharSet::LT) && cs.contains(CharSet::GT))
+            }
+            QuoteCtx::SingleQuoted => {
+                cs.contains(CharSet::SINGLE_QUOTE)
+                    || (cs.contains(CharSet::LT) && cs.contains(CharSet::GT))
+            }
+            QuoteCtx::Unquoted => {
+                cs.intersects(CharSet::SPACE.union(CharSet::GT).union(CharSet::LT))
+            }
+        }
     } else {
         cs.contains(CharSet::LT) && cs.contains(CharSet::GT)
     };
@@ -986,6 +1056,61 @@ fn is_php_native_shell_cmd_template(segs: &[TemplateSeg]) -> bool {
         || rest.starts_with('/')
 }
 
+/// Returns `true` iff `segs` starts with an explicit POSIX binary path command prefix
+/// (e.g. `"/bin/ls "`, `"/usr/bin/cat "`) or explicit shell vector string (`"cmd.exe /c dir "`,
+/// `"/bin/sh -c "`), strictly rejecting root directory prefixes (`"/tmp/"`) and English prose.
+fn is_explicit_cmd_prefix_template(language: &str, segs: &[TemplateSeg]) -> bool {
+    let Some(TemplateSeg::Lit(first)) = segs.first() else {
+        return false;
+    };
+    let trimmed = first.trim_start();
+    if trimmed.contains("://") || trimmed.contains('<') || trimmed.contains('{') {
+        return false;
+    }
+    let Some(ws_idx) = trimmed.find(|c: char| c.is_ascii_whitespace()) else {
+        return false;
+    };
+    let cmd = &trimmed[..ws_idx];
+    // Case A: Absolute POSIX executable path followed by whitespace (e.g. `"/bin/ls "`, `"/usr/bin/env "`).
+    // Never matches root directory prefixes (`"/tmp/"`) because `!cmd.ends_with('/')` and `>= 2` slashes.
+    if cmd.starts_with('/')
+        && !cmd.ends_with('/')
+        && cmd.len() >= 4
+        && cmd.len() <= 32
+        && cmd.matches('/').count() >= 2
+        && cmd.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'/' | b'-' | b'_' | b'.')
+        })
+    {
+        return true;
+    }
+    // Case B: Explicit shell binary + flag inside the prefix literal (e.g. `"cmd.exe /c dir "`, `"/bin/sh -c "`).
+    let mut has_bin = false;
+    let mut has_flag = false;
+    for tok in trimmed.split_whitespace() {
+        let base = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+        if maple_core::axioms::is_shell_vector_bin(base)
+            || maple_core::axioms::is_shell_vector_bin(tok)
+        {
+            has_bin = true;
+        }
+        if maple_core::axioms::is_shell_vector_flag(tok) {
+            has_flag = true;
+        }
+    }
+    if has_bin && has_flag {
+        return true;
+    }
+    // Case C (C/C++ `W2a-Offset` command buffer prefix): exact single 2–4 char lowercase POSIX command
+    // followed by a single trailing space (`"ls "`, `"cat "`, `"dir "`) with nothing else before the hole.
+    matches!(language, "c" | "cpp")
+        && trimmed == first
+        && first.ends_with(' ')
+        && (2..=4).contains(&cmd.len())
+        && cmd.bytes().all(|b| b.is_ascii_lowercase())
+        && trimmed[ws_idx..].trim_start().is_empty()
+}
+
 /// Gated M3-Shell: Verified extra command node via Ironoak's `Language::bash()` parser.
 pub fn check_shell_template_breakout(
     language: &str,
@@ -1000,7 +1125,8 @@ pub fn check_shell_template_breakout(
     let has_ctrl_op = has_unquoted_shell_control_op(segs);
     let is_php_cmd =
         matches!(language, "php" | "php_only") && is_php_native_shell_cmd_template(segs);
-    if !is_explicit_shell_vector && !has_ctrl_op && !is_php_cmd {
+    let is_cmd_prefix = is_explicit_cmd_prefix_template(language, segs);
+    if !is_explicit_shell_vector && !has_ctrl_op && !is_php_cmd && !is_cmd_prefix {
         return;
     }
     let mut benign = String::new();
@@ -1026,6 +1152,7 @@ pub fn check_shell_template_breakout(
                 let gated = !passed_opaque_call
                     && (is_explicit_shell_vector
                         || (has_ctrl_op && provenance.is_external())
+                        || (is_cmd_prefix && provenance.is_sql_ldap_xpath_prov())
                         || (is_php_cmd && *provenance == Provenance::NativeExternal));
                 if gated {
                     has_gated_hole = true;
@@ -1045,7 +1172,7 @@ pub fn check_shell_template_breakout(
     if trimmed.is_empty()
         || looks_like_sql_dml_prefix(trimmed)
         || trimmed.starts_with('<')
-        || trimmed.starts_with('/')
+        || (trimmed.starts_with('/') && !is_cmd_prefix && !is_explicit_shell_vector)
         || trimmed.contains("://")
         || trimmed.starts_with('!')
     {
@@ -1055,11 +1182,17 @@ pub fn check_shell_template_breakout(
     let Some(first_word) = parts.next() else {
         return;
     };
-    if parts.next().is_none()
-        || !first_word
+    let valid_first = if is_cmd_prefix || is_explicit_shell_vector {
+        !first_word.ends_with('/')
+            && first_word.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | '\\' | ':' | '.')
+            })
+    } else {
+        first_word
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
-    {
+    };
+    if parts.next().is_none() || !valid_first {
         return;
     }
 

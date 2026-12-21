@@ -380,6 +380,9 @@ pub enum AllocOrigin {
     HeapMalloc,
     HeapNewScalar,
     HeapNewArray,
+    /// C++ non-`new` pointer-returning call (e.g. `(T*)fn(sz)` such as `alloca`/`ALLOCA`),
+    /// which is illegal to pass to `delete` or `delete[]` under ISO C++ `[expr.delete]`.
+    CppNonNewCall,
     Unknown,
 }
 
@@ -450,6 +453,56 @@ impl Typestate {
             _ => 0,
         };
         Some((raw - off).max(0))
+    }
+
+    /// Remaining byte capacity upper bound of the underlying allocation (accounting for positive offset).
+    pub fn cap_bytes_upper(&self) -> Option<i128> {
+        match self {
+            Typestate::Live {
+                cap_bytes: Some(cb),
+                elem_size,
+                offset_elems,
+                ..
+            } if cb.may.hi < INF => {
+                let es = elem_size.unwrap_or(1).max(1) as i128;
+                let off_b = offset_elems.may.lo.max(0).saturating_mul(es);
+                Some((cb.may.hi - off_b).max(0))
+            }
+            Typestate::MaybeNull {
+                cap_bytes: Some(cb),
+                ..
+            } if cb.may.hi < INF => Some(cb.may.hi.max(0)),
+            Typestate::Live {
+                cap_elems: Some(ce),
+                elem_size: Some(es),
+                offset_elems,
+                ..
+            } if *es > 0 && ce.may.hi < INF => {
+                let rem = (ce.may.hi - offset_elems.may.lo.max(0)).max(0);
+                Some(rem.saturating_mul(*es as i128))
+            }
+            Typestate::MaybeNull {
+                cap_elems: Some(ce),
+                elem_size: Some(es),
+                ..
+            } if *es > 0 && ce.may.hi < INF => Some(ce.may.hi.max(0).saturating_mul(*es as i128)),
+            _ => None,
+        }
+    }
+
+    /// Minimum feasible byte capacity across joined concrete allocations (e.g. `if (c) malloc(10) else malloc(40)`).
+    pub fn min_cap_bytes_feasible(&self) -> Option<i128> {
+        match self {
+            Typestate::Live {
+                cap_bytes: Some(cb),
+                ..
+            }
+            | Typestate::MaybeNull {
+                cap_bytes: Some(cb),
+                ..
+            } if cb.may.lo > 0 && cb.may.hi < INF && cb.may.lo < cb.may.hi => Some(cb.may.lo),
+            _ => None,
+        }
     }
 
     /// Minimum feasible element capacity across joined concrete allocations (e.g. CWE-131 `if (c) malloc(10) else malloc(40)`).
@@ -1105,6 +1158,12 @@ impl StringTemplate {
             && !self.passed_opaque_call()
     }
 
+    pub fn is_sql_ldap_xpath_raw(&self) -> bool {
+        self.as_const().is_none()
+            && self.provenance().is_sql_ldap_xpath_prov()
+            && !self.passed_opaque_call()
+    }
+
     pub fn mark_passed_opaque_call(&self) -> Self {
         match self {
             Self::Const(s) => Self::Const(s.clone()),
@@ -1194,8 +1253,13 @@ impl StringTemplate {
     }
 
     pub fn exclude_substring(&self, sub: &str) -> Self {
-        let single_mask = if sub.chars().count() == 1 {
-            let c = sub.chars().next().unwrap_or(' ');
+        let norm = match sub {
+            "\\'" => "'",
+            "\\\"" => "\"",
+            other => other,
+        };
+        let single_mask = if norm.chars().count() == 1 {
+            let c = norm.chars().next().unwrap_or(' ');
             CharSet::ALL.difference(CharSet::from_char(c))
         } else {
             CharSet::ALL
@@ -1211,7 +1275,7 @@ impl StringTemplate {
                 param_idx,
             } => {
                 let mut ex = excluded.clone();
-                ex.insert(sub.to_string());
+                ex.insert(norm.to_string());
                 Self::Unknown {
                     alphabet: alphabet.narrow(single_mask),
                     provenance: *provenance,
@@ -1233,7 +1297,7 @@ impl StringTemplate {
                             param_idx,
                         } => {
                             let mut ex = excluded.clone();
-                            ex.insert(sub.to_string());
+                            ex.insert(norm.to_string());
                             TemplateSeg::Hole {
                                 alphabet: alphabet.narrow(single_mask),
                                 provenance: *provenance,
@@ -1460,6 +1524,20 @@ pub struct AbstractVal {
     pub param_tag: Option<usize>,
     /// Last value written to a C `union` field.
     pub union_last: Option<Box<AbstractVal>>,
+    /// Known NUL-terminated string length (`M_C2b/c/d/e`: string literal or 3-arg non-zero fill + NUL).
+    pub known_str_len: Option<i128>,
+    /// True if pointer came from a 2-arg `calloc(n, sz)` without dominating NULL check (`M_C8_null2`).
+    pub from_calloc_unchecked: bool,
+    /// True iff value originates from a local `FreshExt` source (NOT an entry param — R4 `L7` gate).
+    pub is_local_fresh_ext: bool,
+    /// True if `new T[sz]` had feasible `sz == 0` under `W1`/`W2` (`L3` `CWE-129` `array_size` boundary).
+    pub min_cap_zero_witness: bool,
+    /// True if at least one feasible branch allocated this pointer from non-heap (`Stack`/`Global`/`CppNonNewCall`).
+    pub may_be_non_heap: bool,
+    /// Exact IEEE-754 floating-point constant (for `CWE-197` large float/double narrowing casts).
+    pub float_const: Option<f64>,
+    /// True when an intervening mutating method (e.g. `remove(0)`) invalidated Wadler container tracking.
+    pub wadler_invalidated: bool,
 }
 
 impl Default for AbstractVal {
@@ -1508,6 +1586,13 @@ impl AbstractVal {
             class_name: None,
             param_tag: None,
             union_last: None,
+            known_str_len: None,
+            from_calloc_unchecked: false,
+            is_local_fresh_ext: false,
+            min_cap_zero_witness: false,
+            may_be_non_heap: false,
+            float_const: None,
+            wadler_invalidated: false,
         }
     }
 
@@ -1520,6 +1605,7 @@ impl AbstractVal {
 
     pub fn const_str(s: String) -> Self {
         let mut a = Self::unknown();
+        a.known_str_len = Some(s.len() as i128);
         a.str_val = StringTemplate::Const(s.clone());
         a.alloc_origin = AllocOrigin::GlobalOrLit;
         a.typestate = Typestate::Live {
@@ -1606,12 +1692,20 @@ impl AbstractVal {
             _ => None,
         };
         let parse_witness = feasible_core.is_some() && (self.parse_witness || other.parse_witness);
+        // Joining a sanitized (`passed_opaque_call = true`) branch with a constant numeric branch
+        // (e.g. PHP `if (settype($t, "integer")) $t = $t; else $t = 0;`) MUST preserve `passed_opaque_call`!
+        let mut joined_str = self.str_val.join(&other.str_val);
+        if (self.str_val.passed_opaque_call() && other.num.as_exact().is_some())
+            || (other.str_val.passed_opaque_call() && self.num.as_exact().is_some())
+        {
+            joined_str = joined_str.mark_passed_opaque_call();
+        }
         Self {
             num: self.num.join(other.num),
             feasible_core,
             parse_witness,
             typestate: self.typestate.join(&other.typestate),
-            str_val: self.str_val.join(&other.str_val),
+            str_val: joined_str,
             hir_type: self.hir_type.clone().or_else(|| other.hir_type.clone()),
             is_unsigned: self.is_unsigned && other.is_unsigned,
             is_64bit: self.is_64bit || other.is_64bit,
@@ -1687,6 +1781,20 @@ impl AbstractVal {
             } else {
                 None
             },
+            known_str_len: if self.known_str_len == other.known_str_len {
+                self.known_str_len
+            } else {
+                None
+            },
+            from_calloc_unchecked: self.from_calloc_unchecked || other.from_calloc_unchecked,
+            is_local_fresh_ext: self.is_local_fresh_ext || other.is_local_fresh_ext,
+            min_cap_zero_witness: self.min_cap_zero_witness || other.min_cap_zero_witness,
+            may_be_non_heap: self.may_be_non_heap || other.may_be_non_heap,
+            float_const: match (self.float_const, other.float_const) {
+                (Some(a), Some(b)) if (a - b).abs() < f64::EPSILON => Some(a),
+                _ => None,
+            },
+            wadler_invalidated: self.wadler_invalidated || other.wadler_invalidated,
         }
     }
 }
@@ -1732,6 +1840,10 @@ pub struct Env {
     pub c_filled_char_bufs: BTreeSet<String>,
     /// Nesting depth inside `HirStmt::Try::body` (R6 Gate #2: abstain on caught W1 hazards).
     pub in_try_depth: usize,
+    /// R5 RFC 9110 `"text/html"` response entry parameter variable name (`owasp_java CWE-79`).
+    pub html_response_var: Option<String>,
+    /// R3 C/C++ buffers guarded by `1arg_call(src) < sizeof(dst)` (discharges fixed-buffer copy overflow).
+    pub copy_len_guarded_vars: BTreeSet<String>,
 }
 
 impl Env {
@@ -1756,6 +1868,8 @@ impl Env {
             local_nullable_vars: BTreeSet::new(),
             c_filled_char_bufs: BTreeSet::new(),
             in_try_depth: 0,
+            html_response_var: None,
+            copy_len_guarded_vars: BTreeSet::new(),
         }
     }
 
@@ -1865,6 +1979,15 @@ impl Env {
                 .cloned()
                 .collect(),
             in_try_depth: self.in_try_depth.min(other.in_try_depth),
+            html_response_var: self
+                .html_response_var
+                .clone()
+                .or_else(|| other.html_response_var.clone()),
+            copy_len_guarded_vars: self
+                .copy_len_guarded_vars
+                .intersection(&other.copy_len_guarded_vars)
+                .cloned()
+                .collect(),
         }
     }
 }
