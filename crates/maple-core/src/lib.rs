@@ -74,6 +74,9 @@ pub enum ViolationKind {
     OutOfBoundsRead,
     PointerSubtractionUb,
     SignedIntOverflow,
+    NumericTruncation,
+    UncontrolledAllocSize,
+    UncontrolledLoopBound,
     DivisionByZero,
     TypeConfusionFnPtr,
     UnconditionalRecursion,
@@ -116,6 +119,9 @@ impl ViolationKind {
             Self::OutOfBoundsRead => "maple/oob-read",
             Self::PointerSubtractionUb => "maple/pointer-subtraction-ub",
             Self::SignedIntOverflow => "maple/int-overflow",
+            Self::NumericTruncation => "maple/numeric-truncation",
+            Self::UncontrolledAllocSize => "maple/uncontrolled-alloc-size",
+            Self::UncontrolledLoopBound => "maple/uncontrolled-loop-bound",
             Self::DivisionByZero => "maple/div-by-zero",
             Self::TypeConfusionFnPtr => "maple/fn-ptr-type-confusion",
             Self::UnconditionalRecursion => "maple/unconditional-recursion",
@@ -157,6 +163,9 @@ impl ViolationKind {
             Self::OutOfBoundsRead => "CWE-125",
             Self::PointerSubtractionUb => "CWE-124",
             Self::SignedIntOverflow => "CWE-190",
+            Self::NumericTruncation => "CWE-197",
+            Self::UncontrolledAllocSize => "CWE-789",
+            Self::UncontrolledLoopBound => "CWE-400",
             Self::DivisionByZero => "CWE-369",
             Self::TypeConfusionFnPtr => "CWE-843",
             Self::UnconditionalRecursion => "CWE-674",
@@ -195,6 +204,7 @@ impl ViolationKind {
             | Self::OutOfBoundsRead
             | Self::PointerSubtractionUb
             | Self::SignedIntOverflow
+            | Self::UncontrolledAllocSize
             | Self::UninitRead
             | Self::TypeConfusionFnPtr
             | Self::ImproperLocking
@@ -202,6 +212,8 @@ impl ViolationKind {
             | Self::WrapperRegression => Severity::High,
             Self::DockerfileRootUser
             | Self::MemoryLeak
+            | Self::NumericTruncation
+            | Self::UncontrolledLoopBound
             | Self::DivisionByZero
             | Self::UnconditionalRecursion
             | Self::InfiniteLoop
@@ -248,6 +260,15 @@ impl ViolationKind {
             Self::PointerSubtractionUb => "Pointer subtraction across distinct allocation bases",
             Self::SignedIntOverflow => {
                 "Signed fixed-width integer overflow or multiplicative half-guard"
+            }
+            Self::NumericTruncation => {
+                "Narrowing primitive integer truncation without dominating range guard"
+            }
+            Self::UncontrolledAllocSize => {
+                "Uncontrolled or negative allocation size without dominating bounds guard"
+            }
+            Self::UncontrolledLoopBound => {
+                "Uncontrolled loop iteration count without dominating upper bound"
             }
             Self::DivisionByZero => "Guaranteed division or modulo by zero",
             Self::TypeConfusionFnPtr => "Function-pointer call ABI or arity mismatch",

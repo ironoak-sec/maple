@@ -11,20 +11,16 @@ use std::cell::RefCell;
 
 use ironoak::{Language, Limits, NodeRef, Parser};
 use ironoak_hir::Span;
-use maple_core::axioms::is_rfc9110_location_header;
+use maple_core::axioms::{
+    is_jca_ecb_mode, is_jca_padding_token, is_jca_rsa_alg, is_nist_broken_cipher_alg,
+    is_posix_chmod_cmd, is_posix_root_user, is_posix_shell_bin, is_rfc9110_location_header,
+    is_world_writable_mode,
+};
 use maple_core::{AnalysisLayer, RawDoc, ViolationKind};
 
 use crate::csmi::BASH_PARSER;
 use crate::domain::{AbstractVal, CharSet, StringTemplate, TemplateSeg};
 use crate::epistemic::RawFinding;
-
-/// NIST SP 800-38A / JCA wire-format grammar tokens & POSIX Dockerfile spec tokens.
-const JCA_PAD_SUFFIX: &[u8] = b"PADDING";
-const JCA_NOPADDING: &[u8] = b"NOPADDING";
-const JCA_MODE_ECB: &[u8] = b"ECB";
-const JCA_ALG_RSA: &[u8] = b"RSA";
-const POSIX_USER_ROOT: &[u8] = b"root";
-const POSIX_CMD_CHMOD: &[u8] = b"chmod";
 
 thread_local! {
     static DOCKERFILE_PARSER: RefCell<Parser<'static>> = RefCell::new(Parser::with_limits(
@@ -164,16 +160,13 @@ pub fn check_jca_cipher_transform_literal(s: &str, span: Span, out: &mut Vec<Raw
         return;
     }
     let pad_up = pad.to_ascii_uppercase();
-    if !(pad_up.as_bytes().ends_with(JCA_PAD_SUFFIX) || pad_up.as_bytes() == JCA_NOPADDING) {
+    if !is_jca_padding_token(&pad_up) {
         return;
     }
     let alg_up = alg.to_ascii_uppercase();
     let mode_up = mode.to_ascii_uppercase();
-    let weak_alg = matches!(
-        alg_up.as_bytes(),
-        b"DES" | b"DESEDE" | b"RC2" | b"RC4" | b"ARCFOUR"
-    );
-    let weak_ecb = mode_up.as_bytes() == JCA_MODE_ECB && alg_up.as_bytes() != JCA_ALG_RSA;
+    let weak_alg = is_nist_broken_cipher_alg(&alg_up);
+    let weak_ecb = is_jca_ecb_mode(&mode_up) && !is_jca_rsa_alg(&alg_up);
     if weak_alg || weak_ecb {
         out.push(RawFinding {
             layer: AnalysisLayer::CsmiTier1,
@@ -201,7 +194,7 @@ pub fn check_ldap_filter_breakout(tpl: &StringTemplate, span: Span, out: &mut Ve
             TemplateSeg::Hole {
                 alphabet, excluded, ..
             } => {
-                if seg.is_direct_raw()
+                if seg.is_sql_ldap_xpath_raw()
                     && alphabet.may.intersects(CharSet::PAREN.union(CharSet::STAR))
                     && !excluded.contains(")")
                     && !excluded.contains("*")
@@ -298,7 +291,7 @@ pub fn check_xpath_predicate_breakout(tpl: &StringTemplate, span: Span, out: &mu
             TemplateSeg::Hole {
                 alphabet, excluded, ..
             } => {
-                if bracket_depth > 0 && seg.is_direct_raw() {
+                if bracket_depth > 0 && seg.is_sql_ldap_xpath_raw() {
                     let cs = alphabet.may;
                     let in_single = count_unescaped(&benign, '\'') % 2 == 1;
                     let in_double = count_unescaped(&benign, '"') % 2 == 1;
@@ -409,7 +402,7 @@ pub fn check_http_header_key_value(
         return;
     }
     let cs = val.str_val.charset();
-    if is_rfc9110_location_header(key) && cs.intersects(CharSet::SLASH.union(CharSet::ALPHA)) {
+    if is_rfc9110_location_header(key) && cs.contains(CharSet::SLASH) {
         out.push(RawFinding {
             layer: AnalysisLayer::CsmiTier1,
             violation: ViolationKind::OpenRedirect,
@@ -444,9 +437,7 @@ pub fn check_http_header_template(tpl: &StringTemplate, span: Span, out: &mut Ve
                         let line_start = trimmed[..colon].rfind('\n').map(|p| p + 1).unwrap_or(0);
                         let hdr_key = trimmed[line_start..colon].trim();
                         if is_rfc9110_location_header(hdr_key)
-                            && alphabet
-                                .may
-                                .intersects(CharSet::SLASH.union(CharSet::ALPHA))
+                            && alphabet.may.contains(CharSet::SLASH)
                         {
                             saw_location_hole = true;
                         }
@@ -588,8 +579,7 @@ fn check_dockerfile_source(source: &str, out: &mut Vec<RawFinding>) {
 
     if let Some((span, user_spec)) = stage_final_user {
         let user_only = user_spec.split(':').next().unwrap_or("").trim();
-        let lower = user_only.to_ascii_lowercase();
-        if lower.as_bytes() == POSIX_USER_ROOT || lower.as_bytes() == b"0" {
+        if is_posix_root_user(user_only) {
             out.push(RawFinding {
                 layer: AnalysisLayer::CsmiTier1,
                 violation: ViolationKind::DockerfileRootUser,
@@ -658,17 +648,15 @@ fn inspect_bash_cst_for_unsafe_run(root: NodeRef<'_, '_>, src: &str) -> Option<&
         if k == b"pipeline" {
             let mut cmds: Vec<Vec<String>> = Vec::new();
             collect_pipeline_command_words(node, src, &mut cmds);
-            let mut saw_fetcher = false;
+            let mut saw_remote_url = false;
             for words in &cmds {
-                if let Some(first) = words.first() {
-                    let base = first.rsplit('/').next().unwrap_or(first).as_bytes();
-                    if matches!(base, b"curl" | b"wget") {
-                        saw_fetcher = true;
-                    } else if saw_fetcher
-                        && matches!(base, b"sh" | b"bash" | b"dash" | b"ash" | b"zsh")
-                    {
+                if words.iter().any(|w| w.contains("://")) {
+                    saw_remote_url = true;
+                } else if saw_remote_url && let Some(first) = words.first() {
+                    let base = first.rsplit('/').next().unwrap_or(first);
+                    if is_posix_shell_bin(base) {
                         return Some(
-                            "remote fetch piped directly into POSIX shell (`curl/wget | sh`)",
+                            "remote URL command output piped directly into POSIX shell (`... https://... | sh`)",
                         );
                     }
                 }
@@ -679,12 +667,9 @@ fn inspect_bash_cst_for_unsafe_run(root: NodeRef<'_, '_>, src: &str) -> Option<&
             if let Some(txt) = src.get(r.start..r.end) {
                 let words: Vec<&str> = txt.split_whitespace().collect();
                 if let Some(&first) = words.first() {
-                    let base = first.rsplit('/').next().unwrap_or(first).as_bytes();
-                    if base == POSIX_CMD_CHMOD
-                        && words.iter().skip(1).any(|w| {
-                            let wb = w.as_bytes();
-                            wb == b"777" || wb == b"0777" || wb == b"a+rwx"
-                        })
+                    let base = first.rsplit('/').next().unwrap_or(first);
+                    if is_posix_chmod_cmd(base)
+                        && words.iter().skip(1).any(|w| is_world_writable_mode(w))
                     {
                         return Some("world-writable permission grant (`chmod 777`)");
                     }

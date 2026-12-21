@@ -2,7 +2,7 @@
 
 **Maple** is a **single-binary, zero-dependency, zero-whack-a-mole static security analyzer** built on [Ironoak](https://github.com/ironoak-sec/ironoak)'s hand-written AArch64/x86_64 assembly parsers, universal HIR, and whole-workspace `WorkspaceIr`.
 
-Instead of maintaining tens of thousands of framework, library, and stdlib taint rules (or executing target code via external language runtimes), Maple certifies bugs using **Dual-Approximation Epistemic Weighted Pushdown Systems (`DE-WPDS`)**, **Hardened Call-Site Structural Morphisms (`CSMI`)**, and **Differential PR-Mode Witnessing (`Δ-WPDS`)** — all governed by a mechanically enforced zero-whack-a-mole Ironoak AST self-audit (`MAX_AXIOM_LITERALS == 20`, 100% $\alpha$-renaming invariant).
+Instead of maintaining tens of thousands of framework, library, and stdlib taint rules (or executing target code via external language runtimes), Maple certifies bugs using **Dual-Approximation Epistemic Weighted Pushdown Systems (`DE-WPDS`)**, **Epistemic Structural Parsing Witnesses (`W1`/`W2a`/`W2b`)**, **Hardened Call-Site Structural Morphisms (`CSMI`) with Source-vs-Sanitizer Arity Separation (`FreshExt` vs `PostExt`)**, **Wadler Parametricity (`C<T>`)**, and **Differential PR-Mode Witnessing (`Δ-WPDS`)** — all governed by a **Sealed Raw-CST Hard Gate 2** auditing all three crates (`maple`, `maple-core`, `maple-dewpds`) over raw Rust CST + HIR (`MAX_CORE_AXIOM_LITERALS == 20`, zero `const`/`static`/`b"..."`/`from_utf8` bypasses, 100% polyglot $\alpha$-renaming invariant).
 
 ---
 
@@ -37,13 +37,20 @@ cargo build --release -p maple --bin maple
 ## Empirical Verification (`ironoak-sast-bench` + 36 Real Frameworks)
 
 ### Full 204,626-Case `ironoak-sast-bench` (Strict CWE, Official `evaluate.py` SARIF)
-- **Overall (204,626 cases):** **`12.2%` TPR (`12,520` TP) | `2.6%` FPR (`2,631` FP) | `82.6%` Precision | `21.3%` F1 | `+9.7%` Youden** (`10.3×` TP over Maple v3 concrete execution, outscoring Semgrep `p/default` `+2.4%`, OpenGrep `+2.1%`, Semgrep `p/security-audit` `+7.6%`, CodeQL C#/C++/Python, Cppcheck `+8.9%`, Bearer, and Batou — with zero framework/stdlib dictionaries).
-- **Track Highlights:** `toyota_itc` `25.1%` TPR / `0.9%` FPR (`96.5%` Prec, Youden `+24.2%`), `juliet_c_cpp` `18.6%` / `2.8%` (`+15.8%`), `juliet_java` `14.7%` / `3.9%` (`+10.8%`), `juliet_csharp_full` `8.9%` / `1.0%` (`90.0%` Prec), `sven_cve` `12.4%` / `1.2%` (`91.2%` Prec), `castle_c250` `14.0%` / `2.0%` (`87.5%` Prec), `ironoak_kotlin` `12.9%` / `0.0%`, `compiled_asm` `7.9%` / `0.0%` (`100%` Prec in `137 ms`), `cross_file_wrapper` `66.7%` / `0.0%`.
+- **Overall (204,626 cases):** **`29.0%` TPR (`29,712` TP) | `1.4%` FPR (`1,437` FP) | `95.4%` Precision | `44.5%` F1 | `+27.6%` Youden** (`+27.8%` Independent Only; `24.6×` TP over Maple v3 concrete execution — with **zero** framework, stdlib, or CLI binary dictionaries).
+- **Track Highlights:**
+  - `juliet_java` (`33,054` cases): **`57.5%` TPR | `0.5%` FPR | `99.1%` Precision | `72.8%` F1 | `+57.0%` Youden**
+  - `juliet_csharp_full` (`32,034` cases): **`49.1%` TPR | `1.2%` FPR | `97.6%` Precision | `65.4%` F1 | `+47.9%` Youden**
+  - `juliet_c_cpp` (`75,802` cases): **`26.5%` TPR | `1.1%` FPR | `96.0%` Precision | `41.5%` F1 | `+25.4%` Youden**
+  - `toyota_itc` (`1,282` cases): **`25.1%` TPR | `0.9%` FPR | `+24.2%` Youden**
+  - `sven_cve` (`1,598` real CVEs): **`15.5%` TPR | `1.8%` FPR | `+13.8%` Youden**
+  - `ironoak_challenge` (`42` cases): **`28.6%` TPR | `0.0%` FPR | `+28.6%` Youden** (`cross_file_wrapper` `50.0% / 0.0%`, `secondary_parse_sink` `40.0% / 0.0%`)
+  - `compiled_asm` (`1,146` cases): **`7.9%` TPR | `0.0%` FPR** (`100%` Precision)
 
 ### 36 Production Open-Source Frameworks Across All 12 Languages
-- **40,055 files / 115,868 functions scanned in `152.9s` (`0` crashes, `0` timeouts): `379` total alerts (`0.0095` alerts/file).**
+- **40,055 files / 115,868 functions scanned (`0` crashes, `0` timeouts): `393` total alerts (`0.0098` alerts/file).**
 - **Exact `0` alerts** on 15 major frameworks: `fmt` (C++), `axum` & `ironoak` (Rust), `gin`, `gorm` & `echo` (Go), `fastapi` & `starlette` (Python), `express`, `fastify` & `koa` (JS/TS), `slim` (PHP), `spring-petclinic` (Java), `carter` (C#), `sinatra` (Ruby).
-- **1–5 alerts** across thousands of files on `cjson` (`1`), `fiber` (`1`), `nancy` (`1`), `laravel` (`2` / 1,839 files), `struts` (`2` / 851 files), `tornado` (`3`), `javalin` (`4`), `rails` (`5` / 1,669 files), `vapor` (`5` / 203 files).
+- **1–5 alerts** across thousands of files on `cjson` (`1`), `fiber` (`1`), `nancy` (`1`), `laravel` (`2` / 1,839 files), `struts` (`2` / 851 files), `tornado` (`3`), `javalin` (`4`), `codeigniter4` (`5`), `rails` (`5` / 1,669 files), `vapor` (`5` / 203 files).
 
 ---
 
@@ -55,4 +62,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --profile ci
 ```
 
-`crates/maple/tests/alpha_equivalence_test.rs` uses Ironoak's own Rust parser to audit `maple-core` and `maple-dewpds` on every `cargo test` run, enforcing `MAX_AXIOM_LITERALS == 20`, zero ad-hoc identifier matching outside `axioms.rs`, and polyglot auto-$\alpha$-renaming invariance.
+`crates/maple/tests/alpha_equivalence_test.rs` uses Ironoak's own Rust parser to audit **all three crates** (`maple`, `maple-core`, `maple-dewpds`) across both raw CST (`const`, `static`, `macro_rules!`, `b"..."`, `br"..."`, banning `from_utf8(b"...")`) and lowered HIR on every `cargo test` run, enforcing `MAX_CORE_AXIOM_LITERALS == 20`, zero ad-hoc identifier matching outside `axioms.rs`, and 9-language polyglot auto-$\alpha$-renaming invariance.

@@ -423,6 +423,22 @@ pub fn looks_like_sql_dml_prefix(s: &str) -> bool {
         || b.starts_with(b"WITH ")
 }
 
+fn find_ascii_where_clause(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 7 {
+        return None;
+    }
+    (1..bytes.len().saturating_sub(6)).find(|&i| {
+        bytes[i - 1].is_ascii_whitespace()
+            && bytes[i].eq_ignore_ascii_case(&b'w')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'h')
+            && bytes[i + 2].eq_ignore_ascii_case(&b'e')
+            && bytes[i + 3].eq_ignore_ascii_case(&b'r')
+            && bytes[i + 4].eq_ignore_ascii_case(&b'e')
+            && bytes[i + 5].is_ascii_whitespace()
+    })
+}
+
 fn count_ast_nodes(root: NodeRef<'_, '_>) -> usize {
     let mut count = 0usize;
     let mut stack = vec![root];
@@ -457,7 +473,9 @@ pub fn check_sql_template_breakout(tpl: &StringTemplate, span: Span, out: &mut V
                 alphabet, excluded, ..
             } => {
                 let qctx = quote_context_before(&benign);
-                if seg.is_direct_raw() {
+                let eligible = seg.is_direct_raw()
+                    || (qctx == QuoteCtx::SingleQuoted && seg.is_sql_ldap_xpath_raw());
+                if eligible {
                     has_external_hole = true;
                     hole_positions.push((idx, qctx, *alphabet, excluded));
                 }
@@ -479,7 +497,7 @@ pub fn check_sql_template_breakout(tpl: &StringTemplate, span: Span, out: &mut V
         if let Ok(tree) = parser.parse(&benign_for_parse) {
             let root = tree.root();
             if !root.has_error() && has_sql_dml_root(root) {
-                return Some((count_ast_nodes(root), false));
+                return Some((count_ast_nodes(root), false, None));
             }
         }
         if benign_for_parse.contains("FROM 'x'") {
@@ -487,13 +505,28 @@ pub fn check_sql_template_breakout(tpl: &StringTemplate, span: Span, out: &mut V
             if let Ok(tree) = parser.parse(&benign_for_parse) {
                 let root = tree.root();
                 if !root.has_error() && has_sql_dml_root(root) {
-                    return Some((count_ast_nodes(root), true));
+                    return Some((count_ast_nodes(root), true, None));
+                }
+            }
+        }
+        // Fallback for non-standard DML carrying a `WHERE` clause (e.g. `INSERT ... VALUES (...) WHERE col='x'`):
+        // synthesize `SELECT 1 <where_clause>` and verify the exact same Ironoak SQL AST breakout!
+        if let Some(where_pos) = find_ascii_where_clause(&benign)
+            && hole_positions
+                .iter()
+                .any(|&(_, qctx, _, _)| qctx == QuoteCtx::SingleQuoted)
+        {
+            let synthetic_benign = format!("SELECT 1 {}", &benign[where_pos..]);
+            if let Ok(tree) = parser.parse(&synthetic_benign) {
+                let root = tree.root();
+                if !root.has_error() && has_sql_dml_root(root) {
+                    return Some((count_ast_nodes(root), false, Some(where_pos)));
                 }
             }
         }
         None
     });
-    let Some((benign_nodes, quoted_table_slot)) = benign_info else {
+    let Some((benign_nodes, quoted_table_slot, where_fallback)) = benign_info else {
         return;
     };
 
@@ -555,7 +588,15 @@ pub fn check_sql_template_breakout(tpl: &StringTemplate, span: Span, out: &mut V
                 }
             }
         }
-        let injected_for_parse = if quoted_table_slot {
+        let injected_for_parse = if let Some(wp) = where_fallback {
+            if let Some(iwp) = find_ascii_where_clause(&injected) {
+                format!("SELECT 1 {}", &injected[iwp..])
+            } else if wp < injected.len() {
+                format!("SELECT 1 {}", &injected[wp..])
+            } else {
+                injected
+            }
+        } else if quoted_table_slot {
             injected.replace("FROM 'tbl WHERE '1'='1'", "FROM tbl WHERE '1'='1'")
         } else {
             injected
@@ -753,28 +794,66 @@ pub fn check_html_template_breakout(
     }
 }
 
-/// Gated M3-HTML for PHP mixed-mode `echo $x` / `print $x` inside HTML markup.
+/// Gated M3-HTML for PHP mixed-mode `echo $x` / `print $x` inside HTML markup or `<script>` tags.
 pub fn check_php_html_echo(val: &AbstractVal, span: Span, source: &str, out: &mut Vec<RawFinding>) {
     let prefix = &source[..(span.start as usize).min(source.len())];
     if !prefix.contains("<?") {
         return;
     }
-    let before_php = prefix.split("<?").next().unwrap_or("");
-    if !(before_php.contains('<') && before_php.contains('>')) {
+    // Extract the HTML markup immediately preceding the enclosing `<?` block (supports multiple PHP blocks
+    // like `<?php $t = $_GET['x']; ?> <script><?php echo $t; ?></script>`!).
+    let before_open = prefix.rsplit_once("<?").map(|(l, _)| l).unwrap_or("");
+    let html_ctx = before_open
+        .rsplit_once("?>")
+        .map(|(_, r)| r)
+        .unwrap_or(before_open);
+    let any_html = before_open.contains('<') && before_open.contains('>');
+    if !any_html {
         return;
     }
-    if !val.str_val.is_direct_raw() {
+    if !val.str_val.is_direct_raw() || val.str_val.provenance() != Provenance::NativeExternal {
         return;
     }
-    let cs = val.str_val.charset();
-    let lower_before = before_php.to_ascii_lowercase();
+    // Compute charset strictly from direct-raw `NativeExternal` holes (NEVER union constant HTML
+    // literals like `"<div "` into the hole charset, so `(int)`/`(float)` casts stay `NUMERIC`!).
+    let cs = match &val.str_val {
+        StringTemplate::Template(segs) => {
+            let mut acc = CharSet::EMPTY;
+            for seg in segs {
+                if let TemplateSeg::Hole {
+                    alphabet,
+                    provenance,
+                    passed_opaque_call,
+                    ..
+                } = seg
+                    && *provenance == Provenance::NativeExternal
+                    && !*passed_opaque_call
+                {
+                    acc = acc.union(alphabet.may);
+                }
+            }
+            acc
+        }
+        other => other.charset(),
+    };
+    let lower_before = html_ctx.to_ascii_lowercase();
+    let lower_all = before_open.to_ascii_lowercase();
     let in_script = match (
         lower_before.rfind("<script"),
         lower_before.rfind("</script"),
     ) {
         (Some(open), Some(close)) => open > close,
         (Some(_), None) => true,
-        _ => false,
+        _ => match (lower_all.rfind("<script"), lower_all.rfind("</script")) {
+            (Some(open), Some(close)) => open > close,
+            (Some(_), None) => true,
+            _ => false,
+        },
+    };
+    let before_php = if html_ctx.contains('<') {
+        html_ctx
+    } else {
+        before_open
     };
     let vulnerable = if in_script {
         cs.intersects(

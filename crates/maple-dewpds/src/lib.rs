@@ -31,8 +31,6 @@ use crate::epistemic::RawFinding;
 use crate::summary::{build_workspace_summary, effective_workers, run_parallel};
 use crate::tier1_oracles::analyze_raw_doc;
 
-const ASM_LANG_KEY: &[u8] = b"asm";
-
 /// Analyzes an already-loaded [`CodeGraph`] in parallel using Maple v4 (`DE-WPDS + CSMI + Tier-1`).
 pub fn analyze_graph(graph: &CodeGraph, cfg: &ScanConfig) -> ScanReport {
     let t0 = Instant::now();
@@ -68,7 +66,7 @@ pub fn analyze_graph(graph: &CodeGraph, cfg: &ScanConfig) -> ScanReport {
     // Analyze non-HIR raw documents (Dockerfile, PEM private keys, and pure-ISA x86_64 `.S`/`.s`).
     for doc in &graph.raw_docs {
         let mut raws = analyze_raw_doc(doc);
-        if doc.language.as_bytes() == ASM_LANG_KEY {
+        if doc.language == "asm" {
             raws.extend(analyze_asm_doc(doc));
         }
         for rf in raws {

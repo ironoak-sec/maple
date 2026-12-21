@@ -1,7 +1,8 @@
 //! Pure-ISA x86_64 GAS Assembly Abstract Interpreter (Dual-Interval + Pointer Typestate).
 //!
 //! Zero external tools, zero framework/stdlib dictionaries, `#![forbid(unsafe_code)]`.
-//! Uses only x86_64 hardware instruction semantics and `maple_core::axioms::{is_c_alloc, is_c_free}`:
+//! Uses only x86_64 hardware instruction semantics (`maple_core::axioms::AsmOp`/`AsmDir`)
+//! and `maple_core::axioms::{is_c_alloc, is_c_free}`:
 //! - Layer A `CWE-415`: Double free (`asm_double_free`)
 //! - Layer A `CWE-416`: Use-after-free dereference / call arg, including 1-hop intra-file `MustFree` summaries (`asm_use_after_free`)
 //! - Layer A `CWE-476`: Guaranteed NULL pointer dereference (`asm_null_deref`)
@@ -11,65 +12,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ironoak_hir::Span;
-use maple_core::axioms::{is_c_alloc, is_c_free};
+use maple_core::axioms::{
+    AsmDir, AsmOp, is_c_alloc, is_c_free, is_gas_rbp, is_gas_rip, is_gas_text_section_line,
+    parse_gas_directive, parse_x86_64_op,
+};
 use maple_core::{AnalysisLayer, RawDoc, ViolationKind};
 
 use crate::epistemic::RawFinding;
-
-// Pure x86_64 GAS ISA mnemonics, directives, and register bank encodings (Intel/AMD64 SDM).
-const DIR_SECTION: &[u8] = b".section";
-const DIR_TEXT: &[u8] = b".text";
-const DIR_LONG: &[u8] = b".long";
-const DIR_QUAD: &[u8] = b".quad";
-const DIR_SHORT: &[u8] = b".short";
-const DIR_BYTE: &[u8] = b".byte";
-const DIR_ZERO: &[u8] = b".zero";
-const DIR_SPACE: &[u8] = b".space";
-const SEC_TEXT_SUB: &[u8] = b"__text";
-const SEC_TEXT_ELF: &[u8] = b".text";
-
-const OP_MOVQ: &[u8] = b"movq";
-const OP_MOVL: &[u8] = b"movl";
-const OP_MOVW: &[u8] = b"movw";
-const OP_MOVB: &[u8] = b"movb";
-const OP_MOVSLQ: &[u8] = b"movslq";
-const OP_MOVZBL: &[u8] = b"movzbl";
-const OP_MOVSBL: &[u8] = b"movsbl";
-const OP_LEAQ: &[u8] = b"leaq";
-const OP_XORL: &[u8] = b"xorl";
-const OP_XORQ: &[u8] = b"xorq";
-const OP_ADDL: &[u8] = b"addl";
-const OP_ADDQ: &[u8] = b"addq";
-const OP_SUBL: &[u8] = b"subl";
-const OP_SUBQ: &[u8] = b"subq";
-const OP_CMPL: &[u8] = b"cmpl";
-const OP_CMPQ: &[u8] = b"cmpq";
-const OP_TESTL: &[u8] = b"testl";
-const OP_TESTQ: &[u8] = b"testq";
-const OP_IDIVL: &[u8] = b"idivl";
-const OP_IDIVQ: &[u8] = b"idivq";
-const OP_DIVL: &[u8] = b"divl";
-const OP_DIVQ: &[u8] = b"divq";
-const OP_CALLQ: &[u8] = b"callq";
-const OP_CALL: &[u8] = b"call";
-const OP_RETQ: &[u8] = b"retq";
-const OP_RET: &[u8] = b"ret";
-const OP_JMP: &[u8] = b"jmp";
-const OP_JE: &[u8] = b"je";
-const OP_JZ: &[u8] = b"jz";
-const OP_JNE: &[u8] = b"jne";
-const OP_JNZ: &[u8] = b"jnz";
-const OP_JG: &[u8] = b"jg";
-const OP_JGE: &[u8] = b"jge";
-const OP_JL: &[u8] = b"jl";
-const OP_JLE: &[u8] = b"jle";
-const OP_JA: &[u8] = b"ja";
-const OP_JAE: &[u8] = b"jae";
-const OP_JB: &[u8] = b"jb";
-const OP_JBE: &[u8] = b"jbe";
-
-const REG_RBP: &[u8] = b"%rbp";
-const REG_RIP: &[u8] = b"%rip";
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Reg {
@@ -331,7 +280,7 @@ impl FrameState {
 #[derive(Clone, Debug)]
 struct AsmInst<'a> {
     line: u32,
-    op: &'a str,
+    op: AsmOp,
     ops: Vec<&'a str>,
 }
 
@@ -410,28 +359,27 @@ fn collect_const_array_sizes(source: &str) -> BTreeMap<String, usize> {
         let Some(dir) = parts.next() else {
             continue;
         };
-        let db = dir.as_bytes();
-        if db == DIR_LONG {
-            cur_bytes += 4;
-        } else if db == DIR_QUAD {
-            cur_bytes += 8;
-        } else if db == DIR_SHORT {
-            cur_bytes += 2;
-        } else if db == DIR_BYTE {
-            cur_bytes += 1;
-        } else if db == DIR_ZERO || db == DIR_SPACE {
-            if let Some(arg) = parts.next()
-                && let Ok(n) = arg.trim_end_matches(',').parse::<usize>()
-            {
-                cur_bytes += n;
+        match parse_gas_directive(dir) {
+            Some(AsmDir::Long) => cur_bytes += 4,
+            Some(AsmDir::Quad) => cur_bytes += 8,
+            Some(AsmDir::Short) => cur_bytes += 2,
+            Some(AsmDir::Byte) => cur_bytes += 1,
+            Some(AsmDir::Zero) => {
+                if let Some(arg) = parts.next()
+                    && let Ok(n) = arg.trim_end_matches(',').parse::<usize>()
+                {
+                    cur_bytes += n;
+                }
             }
-        } else if db.starts_with(b".") && db == DIR_SECTION {
-            if let Some(prev) = cur_label.take()
-                && cur_bytes > 0
-            {
-                out.insert(prev, cur_bytes);
+            Some(AsmDir::Section) => {
+                if let Some(prev) = cur_label.take()
+                    && cur_bytes > 0
+                {
+                    out.insert(prev, cur_bytes);
+                }
+                cur_bytes = 0;
             }
-            cur_bytes = 0;
+            _ => {}
         }
     }
     if let Some(prev) = cur_label
@@ -452,14 +400,13 @@ fn parse_asm_functions(source: &str) -> Vec<AsmFn<'_>> {
         if line.is_empty() {
             continue;
         }
-        let bytes = line.as_bytes();
-        if bytes.starts_with(DIR_SECTION) {
-            in_text = bytes.windows(SEC_TEXT_SUB.len()).any(|w| w == SEC_TEXT_SUB)
-                || bytes.windows(SEC_TEXT_ELF.len()).any(|w| w == SEC_TEXT_ELF);
-            continue;
-        }
-        if bytes == DIR_TEXT {
-            in_text = true;
+        let first_tok = line.split_whitespace().next().unwrap_or("");
+        if let Some(dir) = parse_gas_directive(first_tok) {
+            match dir {
+                AsmDir::Section => in_text = is_gas_text_section_line(line),
+                AsmDir::Text => in_text = true,
+                _ => {}
+            }
             continue;
         }
         if !in_text {
@@ -492,7 +439,7 @@ fn parse_asm_functions(source: &str) -> Vec<AsmFn<'_>> {
             }
             continue;
         }
-        if bytes[0] == b'.' {
+        if line.starts_with('.') {
             continue;
         }
         let Some(cur_fn) = fns.last_mut() else {
@@ -501,7 +448,9 @@ fn parse_asm_functions(source: &str) -> Vec<AsmFn<'_>> {
         let Some(cur_bb) = cur_fn.blocks.last_mut() else {
             continue;
         };
-        if let Some((op, rest)) = split_op_and_operands(line) {
+        if let Some((op_s, rest)) = split_op_and_operands(line)
+            && let Some(op) = parse_x86_64_op(op_s)
+        {
             let ops = split_operands(rest);
             cur_bb.insts.push(AsmInst {
                 line: line_no,
@@ -522,12 +471,10 @@ fn fn_unconditionally_frees_rdi(f: &AsmFn<'_>) -> bool {
     rdi_regs.insert(Reg::Rdi);
 
     for inst in &entry.insts {
-        let op = inst.op.as_bytes();
-        // Stop before any branch to guarantee unconditional execution on entry block.
-        if is_branch_op(op) || op == OP_RETQ || op == OP_RET {
+        if is_branch_op(inst.op) || inst.op == AsmOp::Ret {
             return false;
         }
-        if op == OP_MOVQ && inst.ops.len() == 2 {
+        if inst.op == AsmOp::MovQ && inst.ops.len() == 2 {
             let src = inst.ops[0];
             let dst = inst.ops[1];
             let src_has_rdi = Reg::parse(src).is_some_and(|r| rdi_regs.contains(&r))
@@ -545,7 +492,7 @@ fn fn_unconditionally_frees_rdi(f: &AsmFn<'_>) -> bool {
                     rdi_slots.remove(&off);
                 }
             }
-        } else if (op == OP_CALLQ || op == OP_CALL) && inst.ops.len() == 1 {
+        } else if inst.op == AsmOp::Call && inst.ops.len() == 1 {
             let sym = inst.ops[0].trim().trim_start_matches('_');
             if is_c_free(sym) && rdi_regs.contains(&Reg::Rdi) {
                 return true;
@@ -574,7 +521,6 @@ fn analyze_asm_fn(
     let mut in_states: Vec<Option<FrameState>> = vec![None; n_bb];
     in_states[0] = Some(FrameState::new());
 
-    // Bounded 2-pass forward propagation over basic blocks (handles loops + merges in O(N)).
     for pass in 0..2 {
         let emit = pass == 1;
         for bb_idx in 0..n_bb {
@@ -592,12 +538,11 @@ fn analyze_asm_fn(
                     fell_through = false;
                     break;
                 }
-                let op = inst.op.as_bytes();
-                if op == OP_RETQ || op == OP_RET {
+                if inst.op == AsmOp::Ret {
                     fell_through = false;
                     break;
                 }
-                if op == OP_JMP {
+                if inst.op == AsmOp::Jmp {
                     if let Some(target) = inst.ops.first()
                         && let Some(&t_idx) = lbl_to_idx.get(target.trim())
                     {
@@ -606,12 +551,12 @@ fn analyze_asm_fn(
                     fell_through = false;
                     break;
                 }
-                if is_cond_branch_op(op) {
+                if is_cond_branch_op(inst.op) {
                     let target_idx = inst
                         .ops
                         .first()
                         .and_then(|t| lbl_to_idx.get(t.trim()).copied());
-                    let (taken_st, fall_st) = split_cond_branch(op, &st, bb_idx, f);
+                    let (taken_st, fall_st) = split_cond_branch(inst.op, &st, bb_idx, f);
                     if let Some(t_idx) = target_idx
                         && taken_st.reachable
                     {
@@ -640,7 +585,7 @@ fn merge_in_state(slot: &mut Option<FrameState>, incoming: &FrameState) {
 }
 
 fn split_cond_branch(
-    op: &[u8],
+    op: AsmOp,
     st: &FrameState,
     bb_idx: usize,
     f: &AsmFn<'_>,
@@ -656,35 +601,21 @@ fn split_cond_branch(
         CmpTarget::Reg(r) => st.get_reg(r),
     };
 
-    // Static fold when exact integer/Null value is compared against immediate.
-    let static_taken: Option<bool> = cur_val.int_val.map(|v| {
-        if op == OP_JE || op == OP_JZ {
-            v == cmp.imm
-        } else if op == OP_JNE || op == OP_JNZ {
-            v != cmp.imm
-        } else if op == OP_JG {
-            v > cmp.imm
-        } else if op == OP_JGE {
-            v >= cmp.imm
-        } else if op == OP_JL {
-            v < cmp.imm
-        } else if op == OP_JLE {
-            v <= cmp.imm
-        } else if op == OP_JA {
-            (v as u128) > (cmp.imm as u128)
-        } else if op == OP_JAE {
-            (v as u128) >= (cmp.imm as u128)
-        } else if op == OP_JB {
-            (v as u128) < (cmp.imm as u128)
-        } else if op == OP_JBE {
-            (v as u128) <= (cmp.imm as u128)
-        } else {
-            false
-        }
+    let static_taken: Option<bool> = cur_val.int_val.map(|v| match op {
+        AsmOp::Je => v == cmp.imm,
+        AsmOp::Jne => v != cmp.imm,
+        AsmOp::Jg => v > cmp.imm,
+        AsmOp::Jge => v >= cmp.imm,
+        AsmOp::Jl => v < cmp.imm,
+        AsmOp::Jle => v <= cmp.imm,
+        AsmOp::Ja => (v as u128) > (cmp.imm as u128),
+        AsmOp::Jae => (v as u128) >= (cmp.imm as u128),
+        AsmOp::Jb => (v as u128) < (cmp.imm as u128),
+        AsmOp::Jbe => (v as u128) <= (cmp.imm as u128),
+        _ => false,
     });
 
     if let Some(is_taken) = static_taken {
-        // Don't statically prune a loop back-edge header whose counter increments inside the loop!
         let is_loop_hdr =
             matches!(cmp.target, CmpTarget::Slot(off) if block_has_backedge_inc(bb_idx, off, f));
         if !is_loop_hdr {
@@ -696,19 +627,21 @@ fn split_cond_branch(
         }
     }
 
-    // Refine pointer Null / NonNull on `cmpq $0, slot` / `testq %r, %r`.
-    if cmp.imm == 0 && (op == OP_JE || op == OP_JZ || op == OP_JNE || op == OP_JNZ) {
-        let taken_is_null = op == OP_JE || op == OP_JZ;
+    if cmp.imm == 0 && matches!(op, AsmOp::Je | AsmOp::Jne) {
+        let taken_is_null = op == AsmOp::Je;
         refine_ptr_null(&mut taken, &cmp.target, taken_is_null);
         refine_ptr_null(&mut fall, &cmp.target, !taken_is_null);
     }
 
-    // Counted ascending loop induction bound: `cmpl $K, -off(%rbp); jg/jge L_exit` with `+1` step!
     if let CmpTarget::Slot(off) = cmp.target
-        && (op == OP_JG || op == OP_JGE)
+        && matches!(op, AsmOp::Jg | AsmOp::Jge)
         && block_has_backedge_inc(bb_idx, off, f)
     {
-        let max_in_body = if op == OP_JG { cmp.imm } else { cmp.imm - 1 };
+        let max_in_body = if op == AsmOp::Jg {
+            cmp.imm
+        } else {
+            cmp.imm - 1
+        };
         if max_in_body >= 0 {
             let entry = fall.slots.entry(off).or_default();
             entry.loop_hi = Some(max_in_body);
@@ -725,11 +658,10 @@ fn block_has_backedge_inc(bb_idx: usize, slot_off: i64, f: &AsmFn<'_>) -> bool {
         let mut jumps_back = false;
         let mut writes_slot = false;
         for inst in &bb.insts {
-            let op = inst.op.as_bytes();
-            if op == OP_JMP && inst.ops.first().is_some_and(|t| t.trim() == hdr_lbl) {
+            if inst.op == AsmOp::Jmp && inst.ops.first().is_some_and(|t| t.trim() == hdr_lbl) {
                 jumps_back = true;
             }
-            if op == OP_MOVL
+            if inst.op == AsmOp::MovL
                 && inst.ops.len() == 2
                 && matches!(parse_mem_operand(inst.ops[1]), Some(MemOperand::RbpSlot(o)) if o == slot_off)
             {
@@ -782,233 +714,201 @@ fn exec_asm_inst(
     emit: bool,
     findings: &mut Vec<RawFinding>,
 ) {
-    let op = inst.op.as_bytes();
     let line = inst.line;
+    match inst.op {
+        AsmOp::Call if inst.ops.len() == 1 => {
+            let raw_sym = inst.ops[0].trim();
+            let sym = raw_sym.trim_start_matches('_');
+            let rdi = st.get_reg(Reg::Rdi);
 
-    // 1. Call instructions (`callq _malloc`, `callq _free`, intra-file `MustFree` callees).
-    if (op == OP_CALLQ || op == OP_CALL) && inst.ops.len() == 1 {
-        let raw_sym = inst.ops[0].trim();
-        let sym = raw_sym.trim_start_matches('_');
-        let rdi = st.get_reg(Reg::Rdi);
-
-        if is_c_alloc(sym) {
-            let aid = st.fresh_id();
-            clobber_caller_saved(st);
-            st.regs.insert(
-                Reg::Rax,
-                AsmVal {
-                    ptr: PtrState::MaybeNullHeap(aid),
-                    int_val: None,
-                    loop_hi: None,
-                    from_slot: None,
-                    const_sym: None,
-                },
-            );
-            return;
-        }
-        if is_c_free(sym) || must_free_rdi.contains(raw_sym) {
-            match rdi.ptr {
-                PtrState::Freed(_) => {
-                    if emit {
-                        let is_direct_free = is_c_free(sym);
+            if is_c_alloc(sym) {
+                let aid = st.fresh_id();
+                clobber_caller_saved(st);
+                st.regs.insert(
+                    Reg::Rax,
+                    AsmVal {
+                        ptr: PtrState::MaybeNullHeap(aid),
+                        int_val: None,
+                        loop_hi: None,
+                        from_slot: None,
+                        const_sym: None,
+                    },
+                );
+                return;
+            }
+            if is_c_free(sym) || must_free_rdi.contains(raw_sym) {
+                match rdi.ptr {
+                    PtrState::Freed(_) => {
+                        if emit {
+                            let is_direct_free = is_c_free(sym);
+                            findings.push(RawFinding {
+                                layer: AnalysisLayer::CoreDualWpds,
+                                violation: if is_direct_free {
+                                    ViolationKind::DoubleFree
+                                } else {
+                                    ViolationKind::UseAfterFree
+                                },
+                                rule_tag: if is_direct_free {
+                                    "asm_double_free".to_string()
+                                } else {
+                                    "asm_use_after_free".to_string()
+                                },
+                                span: Span::new(0, 0),
+                                line_override: Some(line),
+                                message: format!(
+                                    "Layer A x86_64 ISA: `{raw_sym}` invoked on already-freed pointer in `%rdi`"
+                                ),
+                            });
+                        }
+                    }
+                    PtrState::LiveHeap(aid) | PtrState::MaybeNullHeap(aid) => {
+                        st.mark_alloc_freed(aid);
+                    }
+                    _ => {}
+                }
+                clobber_caller_saved(st);
+                return;
+            }
+            if emit {
+                for arg_r in [Reg::Rdi, Reg::Rsi, Reg::Rdx] {
+                    if matches!(st.get_reg(arg_r).ptr, PtrState::Freed(_)) {
                         findings.push(RawFinding {
                             layer: AnalysisLayer::CoreDualWpds,
-                            violation: if is_direct_free {
-                                ViolationKind::DoubleFree
-                            } else {
-                                ViolationKind::UseAfterFree
-                            },
-                            rule_tag: if is_direct_free {
-                                "asm_double_free".to_string()
-                            } else {
-                                "asm_use_after_free".to_string()
-                            },
+                            violation: ViolationKind::UseAfterFree,
+                            rule_tag: "asm_use_after_free".to_string(),
                             span: Span::new(0, 0),
                             line_override: Some(line),
                             message: format!(
-                                "Layer A x86_64 ISA: `{raw_sym}` invoked on already-freed pointer in `%rdi`"
+                                "Layer A x86_64 ISA: freed pointer passed to `{raw_sym}`"
                             ),
                         });
+                        break;
                     }
                 }
-                PtrState::LiveHeap(aid) | PtrState::MaybeNullHeap(aid) => {
-                    st.mark_alloc_freed(aid);
-                }
-                _ => {}
+            }
+            for &off in &st.addr_taken_slots {
+                st.slots.insert(off, AsmVal::unknown());
             }
             clobber_caller_saved(st);
-            return;
         }
-        // Any other call: check if a Freed pointer is passed directly in `%rdi`/`%rsi`/`%rdx`.
-        if emit {
-            for arg_r in [Reg::Rdi, Reg::Rsi, Reg::Rdx] {
-                if matches!(st.get_reg(arg_r).ptr, PtrState::Freed(_)) {
-                    findings.push(RawFinding {
-                        layer: AnalysisLayer::CoreDualWpds,
-                        violation: ViolationKind::UseAfterFree,
-                        rule_tag: "asm_use_after_free".to_string(),
-                        span: Span::new(0, 0),
-                        line_override: Some(line),
-                        message: format!("Layer A x86_64 ISA: freed pointer passed to `{raw_sym}`"),
-                    });
-                    break;
+        AsmOp::Div if inst.ops.len() == 1 => {
+            let denom = eval_asm_operand(inst.ops[0], st);
+            if emit && denom.int_val == Some(0) {
+                findings.push(RawFinding {
+                    layer: AnalysisLayer::CoreDualWpds,
+                    violation: ViolationKind::DivisionByZero,
+                    rule_tag: "asm_div_zero".to_string(),
+                    span: Span::new(0, 0),
+                    line_override: Some(line),
+                    message: "Layer A x86_64 ISA: integer division by guaranteed exact zero"
+                        .to_string(),
+                });
+            }
+            st.regs.insert(Reg::Rax, AsmVal::unknown());
+            st.regs.insert(Reg::Rdx, AsmVal::unknown());
+        }
+        AsmOp::LeaQ if inst.ops.len() == 2 => {
+            if let Some(dst_r) = Reg::parse(inst.ops[1]) {
+                let mut av = AsmVal::unknown();
+                if let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(inst.ops[0]) {
+                    av.ptr = PtrState::StackSlot(off);
+                    st.addr_taken_slots.insert(off);
+                } else if let Some(MemOperand::RipSym(sym)) = parse_mem_operand(inst.ops[0]) {
+                    av.const_sym = Some(sym);
+                }
+                st.regs.insert(dst_r, av);
+            }
+        }
+        AsmOp::Xor if inst.ops.len() == 2 => {
+            if let (Some(r1), Some(r2)) = (Reg::parse(inst.ops[0]), Reg::parse(inst.ops[1])) {
+                if r1 == r2 {
+                    st.regs.insert(r2, AsmVal::exact_int(0));
+                } else {
+                    st.regs.insert(r2, AsmVal::unknown());
                 }
             }
         }
-        // Havoc address-taken stack slots (callee could write via `&slot`).
-        for &off in &st.addr_taken_slots {
-            st.slots.insert(off, AsmVal::unknown());
-        }
-        clobber_caller_saved(st);
-        return;
-    }
-
-    // 2. Integer division (`idivl`/`idivq`/`divl`/`divq`).
-    if (op == OP_IDIVL || op == OP_IDIVQ || op == OP_DIVL || op == OP_DIVQ) && inst.ops.len() == 1 {
-        let denom = eval_asm_operand(inst.ops[0], st);
-        if emit && denom.int_val == Some(0) {
-            findings.push(RawFinding {
-                layer: AnalysisLayer::CoreDualWpds,
-                violation: ViolationKind::DivisionByZero,
-                rule_tag: "asm_div_zero".to_string(),
-                span: Span::new(0, 0),
-                line_override: Some(line),
-                message: "Layer A x86_64 ISA: integer division by guaranteed exact zero"
-                    .to_string(),
-            });
-        }
-        st.regs.insert(Reg::Rax, AsmVal::unknown());
-        st.regs.insert(Reg::Rdx, AsmVal::unknown());
-        return;
-    }
-
-    // 3. `leaq` computes address (NOT a memory dereference!).
-    if op == OP_LEAQ && inst.ops.len() == 2 {
-        if let Some(dst_r) = Reg::parse(inst.ops[1]) {
-            let mut av = AsmVal::unknown();
-            if let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(inst.ops[0]) {
-                av.ptr = PtrState::StackSlot(off);
-                st.addr_taken_slots.insert(off);
-            } else if let Some(MemOperand::RipSym(sym)) = parse_mem_operand(inst.ops[0]) {
-                av.const_sym = Some(sym);
-            }
-            st.regs.insert(dst_r, av);
-        }
-        return;
-    }
-
-    // 4. `xorl %reg, %reg` / `xorq %reg, %reg` zeroes register!
-    if (op == OP_XORL || op == OP_XORQ) && inst.ops.len() == 2 {
-        if let (Some(r1), Some(r2)) = (Reg::parse(inst.ops[0]), Reg::parse(inst.ops[1])) {
-            if r1 == r2 {
-                st.regs.insert(r2, AsmVal::exact_int(0));
+        AsmOp::Cmp if inst.ops.len() == 2 => {
+            if let Some(imm) = parse_imm(inst.ops[0]) {
+                if let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(inst.ops[1]) {
+                    st.last_cmp = Some(CmpState {
+                        target: CmpTarget::Slot(off),
+                        imm,
+                    });
+                } else if let Some(r) = Reg::parse(inst.ops[1]) {
+                    st.last_cmp = Some(CmpState {
+                        target: CmpTarget::Reg(r),
+                        imm,
+                    });
+                }
             } else {
-                st.regs.insert(r2, AsmVal::unknown());
+                st.last_cmp = None;
             }
         }
-        return;
-    }
-
-    // 5. Compare / test instructions set `last_cmp`.
-    if (op == OP_CMPL || op == OP_CMPQ) && inst.ops.len() == 2 {
-        if let Some(imm) = parse_imm(inst.ops[0]) {
-            if let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(inst.ops[1]) {
-                st.last_cmp = Some(CmpState {
-                    target: CmpTarget::Slot(off),
-                    imm,
-                });
-            } else if let Some(r) = Reg::parse(inst.ops[1]) {
-                st.last_cmp = Some(CmpState {
-                    target: CmpTarget::Reg(r),
-                    imm,
-                });
-            }
-        } else {
-            st.last_cmp = None;
-        }
-        return;
-    }
-    if (op == OP_TESTL || op == OP_TESTQ) && inst.ops.len() == 2 {
-        if let (Some(r1), Some(r2)) = (Reg::parse(inst.ops[0]), Reg::parse(inst.ops[1]))
-            && r1 == r2
-        {
-            st.last_cmp = Some(CmpState {
-                target: CmpTarget::Reg(r1),
-                imm: 0,
-            });
-        } else {
-            st.last_cmp = None;
-        }
-        return;
-    }
-
-    // 6. Arithmetic (`addl`/`addq`/`subl`/`subq`).
-    if (op == OP_ADDL || op == OP_ADDQ || op == OP_SUBL || op == OP_SUBQ) && inst.ops.len() == 2 {
-        let src_v = eval_asm_operand(inst.ops[0], st);
-        if let Some(dst_r) = Reg::parse(inst.ops[1]) {
-            let cur = st.get_reg(dst_r);
-            let next_int = match (cur.int_val, src_v.int_val) {
-                (Some(a), Some(b)) => Some(if op == OP_ADDL || op == OP_ADDQ {
-                    a.saturating_add(b)
-                } else {
-                    a.saturating_sub(b)
-                }),
-                _ => None,
-            };
-            st.regs.insert(
-                dst_r,
-                AsmVal {
-                    ptr: PtrState::Unknown,
-                    int_val: next_int,
-                    loop_hi: None,
-                    from_slot: None,
-                    const_sym: None,
-                },
-            );
-        }
-        return;
-    }
-
-    // 7. Data movement (`movq`/`movl`/`movw`/`movb`/`movslq`/`movzbl`/`movsbl`).
-    if (op == OP_MOVQ
-        || op == OP_MOVL
-        || op == OP_MOVW
-        || op == OP_MOVB
-        || op == OP_MOVSLQ
-        || op == OP_MOVZBL
-        || op == OP_MOVSBL)
-        && inst.ops.len() == 2
-    {
-        let src = inst.ops[0];
-        let dst = inst.ops[1];
-
-        // Check memory dereferences on BOTH source (read) and destination (write)!
-        if emit {
-            check_mem_deref(src, false, line, st, findings);
-            check_mem_deref(dst, true, line, st, findings);
-        }
-
-        let mut val = eval_asm_operand(src, st);
-        if let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(src) {
-            val.from_slot = Some(off);
-        }
-        if let Some(MemOperand::RipSym(sym)) = parse_mem_operand(src) {
-            val.const_sym = Some(sym);
-        }
-
-        if let Some(dst_r) = Reg::parse(dst) {
-            st.regs.insert(dst_r, val);
-        } else if let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(dst) {
-            // Detect fixed `.const` array initialization copied onto the stack frame (`castle_125-1.S`)!
-            if let Some(ref sym) = val.const_sym
-                && !sym.contains('+')
-                && let Some(&sz) = const_sizes.get(sym)
-                && sz >= 8
+        AsmOp::Test if inst.ops.len() == 2 => {
+            if let (Some(r1), Some(r2)) = (Reg::parse(inst.ops[0]), Reg::parse(inst.ops[1]))
+                && r1 == r2
             {
-                st.stack_arrays.insert(off, sz);
+                st.last_cmp = Some(CmpState {
+                    target: CmpTarget::Reg(r1),
+                    imm: 0,
+                });
+            } else {
+                st.last_cmp = None;
             }
-            st.slots.insert(off, val);
         }
+        AsmOp::Add | AsmOp::Sub if inst.ops.len() == 2 => {
+            let src_v = eval_asm_operand(inst.ops[0], st);
+            if let Some(dst_r) = Reg::parse(inst.ops[1]) {
+                let cur = st.get_reg(dst_r);
+                let next_int = match (cur.int_val, src_v.int_val) {
+                    (Some(a), Some(b)) => Some(if inst.op == AsmOp::Add {
+                        a.saturating_add(b)
+                    } else {
+                        a.saturating_sub(b)
+                    }),
+                    _ => None,
+                };
+                st.regs.insert(
+                    dst_r,
+                    AsmVal {
+                        ptr: PtrState::Unknown,
+                        int_val: next_int,
+                        loop_hi: None,
+                        from_slot: None,
+                        const_sym: None,
+                    },
+                );
+            }
+        }
+        AsmOp::Mov | AsmOp::MovQ | AsmOp::MovL if inst.ops.len() == 2 => {
+            let src = inst.ops[0];
+            let dst = inst.ops[1];
+            if emit {
+                check_mem_deref(src, false, line, st, findings);
+                check_mem_deref(dst, true, line, st, findings);
+            }
+            let mut val = eval_asm_operand(src, st);
+            if let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(src) {
+                val.from_slot = Some(off);
+            }
+            if let Some(MemOperand::RipSym(sym)) = parse_mem_operand(src) {
+                val.const_sym = Some(sym);
+            }
+            if let Some(dst_r) = Reg::parse(dst) {
+                st.regs.insert(dst_r, val);
+            } else if let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(dst) {
+                if let Some(ref sym) = val.const_sym
+                    && !sym.contains('+')
+                    && let Some(&sz) = const_sizes.get(sym)
+                    && sz >= 8
+                {
+                    st.stack_arrays.insert(off, sz);
+                }
+                st.slots.insert(off, val);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1128,10 +1028,10 @@ fn parse_mem_operand(s: &str) -> Option<MemOperand> {
     let inner = t[lp + 1..rp].trim();
     let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
 
-    if parts.len() == 1 && parts[0].as_bytes() == REG_RIP {
+    if parts.len() == 1 && is_gas_rip(parts[0]) {
         return Some(MemOperand::RipSym(disp_s.to_string()));
     }
-    if parts.len() == 1 && parts[0].as_bytes() == REG_RBP {
+    if parts.len() == 1 && is_gas_rbp(parts[0]) {
         let off = if disp_s.is_empty() {
             0
         } else {
@@ -1139,7 +1039,7 @@ fn parse_mem_operand(s: &str) -> Option<MemOperand> {
         };
         return Some(MemOperand::RbpSlot(off));
     }
-    if parts.len() >= 2 && parts[0].as_bytes() == REG_RBP {
+    if parts.len() >= 2 && is_gas_rbp(parts[0]) {
         let base_off = disp_s.parse::<i64>().ok()?;
         let idx_reg = Reg::parse(parts[1])?;
         let scale = parts
@@ -1204,21 +1104,22 @@ fn split_operands(rest: &str) -> Vec<&str> {
     out
 }
 
-fn is_cond_branch_op(op: &[u8]) -> bool {
-    op == OP_JE
-        || op == OP_JZ
-        || op == OP_JNE
-        || op == OP_JNZ
-        || op == OP_JG
-        || op == OP_JGE
-        || op == OP_JL
-        || op == OP_JLE
-        || op == OP_JA
-        || op == OP_JAE
-        || op == OP_JB
-        || op == OP_JBE
+fn is_cond_branch_op(op: AsmOp) -> bool {
+    matches!(
+        op,
+        AsmOp::Je
+            | AsmOp::Jne
+            | AsmOp::Jg
+            | AsmOp::Jge
+            | AsmOp::Jl
+            | AsmOp::Jle
+            | AsmOp::Ja
+            | AsmOp::Jae
+            | AsmOp::Jb
+            | AsmOp::Jbe
+    )
 }
 
-fn is_branch_op(op: &[u8]) -> bool {
-    op == OP_JMP || is_cond_branch_op(op)
+fn is_branch_op(op: AsmOp) -> bool {
+    op == AsmOp::Jmp || is_cond_branch_op(op)
 }

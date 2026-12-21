@@ -1168,3 +1168,640 @@ l___const.main.arr:
         "Missing asm stack array loop OOB; got: {af:?}"
     );
 }
+
+#[test]
+fn phase_b_round9_epistemic_witnesses_and_php_wadler_suite() {
+    // 1. Java W1 (`String -> try/catch -> Primitive`): CWE-190/197/789/400/129/369 + 0 FP on R6 gates & guards!
+    let java_w1 = r#"
+public class W1Suite {
+    public void vulnAll(String s) {
+        int data = Integer.MIN_VALUE;
+        if (s != null) {
+            try { data = Integer.parseInt(s.trim()); } catch (Exception e) {}
+        }
+        int r1 = data + 1;
+        byte b = (byte) data;
+        Object list = new ArrayList(data);
+        int[] arr = {1, 2, 3};
+        int x = arr[data];
+        int d = 100 / data;
+        for (int i = 0; i < data; i++) { sink(i); }
+        sink(r1 + b + x + d);
+    }
+
+    public void safeAll(String s) {
+        int data = 0;
+        if (s != null) {
+            try {
+                data = Integer.parseInt(s.trim());
+                // R6 Gate 2: hazard enclosed inside `try/catch` MUST abstain!
+                int inside = data + 1;
+                sink(inside);
+            } catch (Exception e) {}
+        }
+        // R6 Gate 4: `(char)` narrowing MUST abstain!
+        char ch = (char) data;
+        sink(ch);
+        if (data < Integer.MAX_VALUE) {
+            int ok1 = data + 1;
+            sink(ok1);
+        }
+        if (Math.abs(data) <= 1000) {
+            int okSq = data * data;
+            sink(okSq);
+        }
+        if (Math.abs(data) > 0.000001) {
+            int okDiv = 100 / data;
+            sink(okDiv);
+        }
+        if (data >= 0 && data < 3) {
+            int[] arr = {1, 2, 3};
+            sink(arr[data]);
+            Object okList = new ArrayList(data);
+            for (int i = 0; i < data; i++) { sink(i); }
+            sink(okList);
+        }
+    }
+}
+"#;
+    let jf = scan_one("W1Suite.java", "java", java_w1);
+    let vuln_line_max = 17u32;
+    let vuln_hits: Vec<ViolationKind> = jf
+        .iter()
+        .filter(|f| f.line <= vuln_line_max)
+        .map(|f| f.violation())
+        .collect();
+    let safe_hits: Vec<_> = jf.iter().filter(|f| f.line > vuln_line_max).collect();
+    for expected in [
+        ViolationKind::SignedIntOverflow,
+        ViolationKind::NumericTruncation,
+        ViolationKind::UncontrolledAllocSize,
+        ViolationKind::OutOfBoundsRead,
+        ViolationKind::DivisionByZero,
+        ViolationKind::UncontrolledLoopBound,
+    ] {
+        assert!(
+            vuln_hits.contains(&expected),
+            "Missing W1 {expected:?}; got: {jf:?}"
+        );
+    }
+    assert!(
+        safe_hits.is_empty(),
+        "Expected 0 FPs in safeAll (R6 gates + guards), got: {safe_hits:?}"
+    );
+
+    // 2. C/C++ W2a-strict, W2b-fmt (&num TP vs &struct SAFE vs constant sscanf SAFE), & _33/_43 ref aliasing!
+    let c_w2 = r#"
+struct Pair { int a; int b; };
+void w2_bad_and_safe(void) {
+    int n1 = 0;
+    char buf[16];
+    if (fgets(buf, 16, stdin) != NULL) {
+        n1 = atoi(buf);
+    }
+    int o1 = n1 + 1;
+    consume(o1);
+
+    int n2 = 0;
+    fscanf(stdin, "%d", &n2);
+    int *p = (int *)malloc(n2);
+    consume(p);
+
+    // Safe: &struct rejected by W2b-fmt, and constant-string sscanf rejected!
+    struct Pair pr;
+    fscanf(stdin, "%d", &pr);
+    int n3 = 0;
+    sscanf("42", "%d", &n3);
+    int o3 = n3 + 1;
+    consume(o3);
+}
+"#;
+    let cw2 = scan_one("w2.c", "c", c_w2);
+    let cw2_kinds: Vec<ViolationKind> = cw2.iter().map(|f| f.violation()).collect();
+    assert!(
+        cw2_kinds.contains(&ViolationKind::SignedIntOverflow),
+        "Missing W2a CWE-190; got: {cw2:?}"
+    );
+    assert!(
+        cw2_kinds.contains(&ViolationKind::UncontrolledAllocSize),
+        "Missing W2b CWE-789 malloc; got: {cw2:?}"
+    );
+    assert_eq!(
+        cw2.len(),
+        2,
+        "Expected exact 2 findings (0 FP on &struct and sscanf(\"42\", ...)); got: {cw2:?}"
+    );
+
+    let cpp_flow = r#"
+void refSourceBad(int &data) {
+    fscanf(stdin, "%d", &data);
+}
+void refSourceGood(int &data) {
+    data = 2;
+}
+void bad43(void) {
+    int data = 0;
+    refSourceBad(data);
+    int &alias = data;
+    int r = alias + 1;
+    consume(r);
+}
+void good43(void) {
+    int data = 0;
+    refSourceGood(data);
+    int &alias = data;
+    int r = alias + 1;
+    consume(r);
+}
+"#;
+    let cf43 = scan_one("flow43.cpp", "cpp", cpp_flow);
+    assert_eq!(
+        cf43.len(),
+        1,
+        "Expected exact 1 finding in bad43 (0 FP in good43); got: {cf43:?}"
+    );
+    assert_eq!(cf43[0].violation(), ViolationKind::SignedIntOverflow);
+
+    // 3. PHP double-quoted interpolation, OOP constructor-to-getter (`$this->input['realOne']`),
+    // `<script><?php echo $tainted; ?></script>`, and safe `(int)` / `filter_var` / ternary!
+    let php_oop = r#"<?php
+class Input {
+    private $input;
+    public function __construct() {
+        $this->input = array();
+        $this->input['safe'] = 'ok';
+        $this->input['real'] = $_GET['u'];
+    }
+    public function getReal() { return $this->input['real']; }
+    public function getSafe() { return $this->input['safe']; }
+}
+$obj = new Input();
+$t = $obj->getReal();
+$q = "SELECT * FROM tbl WHERE name = '$t'";
+run_sql($q);
+
+$s = $obj->getSafe();
+$q_ok = "SELECT * FROM tbl WHERE name = '$s'";
+run_sql($q_ok);
+
+$casted = (int)$_GET['n'];
+run_sql("SELECT * FROM tbl WHERE id = '$casted'");
+
+$filtered = filter_var($_GET['x'], 1);
+run_sql("SELECT * FROM tbl WHERE id = '$filtered'");
+?>
+<script><?php echo $t; ?></script>
+"#;
+    let pf = scan_one("oop_php.php", "php", php_oop);
+    let pkinds: Vec<ViolationKind> = pf.iter().map(|f| f.violation()).collect();
+    assert!(
+        pkinds.contains(&ViolationKind::SqlInjection),
+        "Missing PHP OOP + double-quoted SQLi; got: {pf:?}"
+    );
+    assert!(
+        pkinds.contains(&ViolationKind::CrossSiteScripting),
+        "Missing PHP <script> echo XSS; got: {pf:?}"
+    );
+    assert_eq!(
+        pf.len(),
+        2,
+        "Expected exact 2 findings (0 FP on safe key, (int) cast, filter_var); got: {pf:?}"
+    );
+
+    // 4. R6 Wadler Parametricity Law: uncontaminated singleton vs 2-write contamination!
+    let java_wadler = r#"
+public class WadlerTest {
+    public void bad(String user) {
+        Holder h = new Holder();
+        h.insert(user);
+        String v = h.extract();
+        exec("SELECT * FROM t WHERE a = '" + v + "'");
+    }
+    public void contaminated(String user) {
+        Holder h = new Holder();
+        h.insert(user);
+        h.insert("safe");
+        String v = h.extract();
+        exec("SELECT * FROM t WHERE a = '" + v + "'");
+    }
+}
+"#;
+    let wf = scan_one("WadlerTest.java", "java", java_wadler);
+    assert_eq!(
+        wf.len(),
+        1,
+        "Wadler singleton must fire on bad() and abstain on 2-write contaminated(); got: {wf:?}"
+    );
+    assert_eq!(wf[0].violation(), ViolationKind::SqlInjection);
+}
+
+#[test]
+fn loop4_fp_surgery_and_zero_dict_recall_suite() {
+    // 1. C# ECMA-334 §8.3.6 `byte.MaxValue`: guarded `goodB2G` = 0 FP, unguarded `bad` = 1 CWE-190 TP!
+    let cs_byte = r#"
+public class ByteOverflow {
+    public void GoodB2G(string raw) {
+        byte data = 0;
+        try {
+            if (raw != null) { data = byte.Parse(raw.Trim()); }
+        } catch (Exception e) {}
+        if (data < byte.MaxValue) {
+            byte res = (byte)(data + 1);
+            sink(res);
+        }
+    }
+    public void Bad(string raw) {
+        byte data = 0;
+        try {
+            if (raw != null) { data = byte.Parse(raw.Trim()); }
+        } catch (Exception e) {}
+        byte res = (byte)(data + 1);
+        sink(res);
+    }
+}
+"#;
+    let csf = scan_one("ByteOverflow.cs", "csharp", cs_byte);
+    assert_eq!(
+        csf.len(),
+        1,
+        "C# byte.MaxValue guard must discharge GoodB2G and catch Bad; got: {csf:?}"
+    );
+    assert_eq!(csf[0].violation(), ViolationKind::SignedIntOverflow);
+
+    // 2. Intra-class `_08` pure boolean predicates, `_21` bool flags, and `_42` constant-return summaries!
+    let java_08_21_42 = r#"
+public class FlowVariants {
+    private boolean flagBad = false;
+    private boolean flagGood = false;
+
+    private boolean alwaysTrue() { return true; }
+    private boolean alwaysFalse() { return false; }
+
+    private int good42Source() { return 2; }
+
+    private int bad21Source(String s) {
+        int data = 0;
+        if (flagBad) {
+            try { data = Integer.parseInt(s.trim()); } catch (Exception e) {}
+        }
+        return data;
+    }
+
+    private int good21Source(String s) {
+        int data = 0;
+        if (flagGood) {
+            try { data = Integer.parseInt(s.trim()); } catch (Exception e) {}
+        } else {
+            data = 2;
+        }
+        return data;
+    }
+
+    public void good08And42() {
+        if (alwaysFalse()) {
+            int z = 0;
+            sink(10 / z);
+        }
+        int d = good42Source();
+        if (d > 0) {
+            sink(d * 2);
+        }
+        flagGood = false;
+        int d2 = good21Source("x");
+        sink(d2 + 1);
+    }
+
+    public void bad08And21(String s) {
+        if (alwaysTrue()) {
+            flagBad = true;
+            int data = bad21Source(s);
+            int res = data + 1;
+            sink(res);
+        }
+    }
+}
+"#;
+    let jflow = scan_one("FlowVariants.java", "java", java_08_21_42);
+    assert_eq!(
+        jflow.len(),
+        1,
+        "Expected exact 1 finding in bad08And21 (0 FP in good08And42); got: {jflow:?}"
+    );
+    assert_eq!(jflow[0].violation(), ViolationKind::SignedIntOverflow);
+
+    // 3. C `connect_socket` W2a-strict (arg 1 `char buf[N]` inside `do { ... break; } while (0)`),
+    // C `typedef union` `_34` (bad TP + good 0 FP), `CWE-131` `min_alloc_bytes`, and `CWE-457`!
+    let c_loop4 = r#"
+typedef union {
+    char u1;
+    char u2;
+} CharUnion;
+
+void c_connect_socket_bad(int sock) {
+    int data = -1;
+    do {
+        char inputBuffer[16];
+        int r = recv(sock, inputBuffer, 15, 0);
+        if (r <= 0) break;
+        inputBuffer[r] = '\0';
+        data = atoi(inputBuffer);
+    } while (0);
+    int arr[10] = {0};
+    sink(arr[data]);
+}
+
+void c_union34_bad(void) {
+    char data = ' ';
+    CharUnion u;
+    fscanf(stdin, "%c", &data);
+    u.u1 = data;
+    char d2 = u.u2;
+    char res = d2 + 1;
+    sink(res);
+}
+
+void c_union34_good(void) {
+    char data = 7;
+    CharUnion u;
+    u.u1 = data;
+    char d2 = u.u2;
+    char res = d2 + 1;
+    sink(res);
+}
+
+void c_min_alloc_131_bad(int coin) {
+    int *data;
+    if (coin) {
+        data = (int *)malloc(10);
+        if (data == NULL) exit(1);
+    } else {
+        data = (int *)malloc(10 * sizeof(int));
+        if (data == NULL) exit(1);
+    }
+    int i;
+    for (i = 0; i < 10; i++) {
+        data[i] = i;
+    }
+    free(data);
+}
+
+void c_uninit_457_bad(void) {
+    char *data;
+    printLine(data);
+}
+"#;
+    let cf = scan_one("c_loop4.c", "c", c_loop4);
+    let ckinds: Vec<ViolationKind> = cf.iter().map(|f| f.violation()).collect();
+    for expected in [
+        ViolationKind::OutOfBoundsRead,
+        ViolationKind::SignedIntOverflow,
+        ViolationKind::BufferOverflow,
+        ViolationKind::UninitRead,
+    ] {
+        assert!(
+            ckinds.contains(&expected),
+            "Missing C Loop 4 {expected:?}; got: {cf:?}"
+        );
+    }
+    assert_eq!(
+        cf.len(),
+        4,
+        "Expected exact 4 findings (0 FP in c_union34_good); got: {cf:?}"
+    );
+
+    // 4. PHP formal-language regex (`Location:`), const-array allowlist (LDAP), & `filter_var` + `""` join!
+    let php_safe = r#"<!DOCTYPE html><html><body>
+<?php
+$t = `cat /tmp/tainted.txt`;
+$san = filter_var($t, 517);
+if (filter_var($san, 274)) {
+    $out = $san;
+} else {
+    $out = "";
+}
+echo "<div id=\"" . $out . "\">ok</div>";
+
+$re = "/^[a-zA-Z]*$/";
+$t2 = `cat /tmp/tainted.txt`;
+if (preg_match($re, $t2) == 1) {
+    header("Location: '$t2'.php");
+}
+
+$legal = array("safe1", "safe2");
+$t3 = `cat /tmp/tainted.txt`;
+if (in_array($t3, $legal, true)) {
+    $q = "(&(objectClass=user)(cn='" . $t3 . "'))";
+    ldap_search($ds, "o=Org", $q);
+}
+?>
+</body></html>"#;
+    let pf = scan_one("php_safe_l4.php", "php", php_safe);
+    assert!(
+        pf.is_empty(),
+        "Expected 0 FPs on PHP regex/const-array/filter_var-join, got: {pf:?}"
+    );
+
+    // 5. `FreshExt` SQL (`System.getenv` -> `String names[] = data.split("-")`) vs `PostExt` sanitizer!
+    let java_fresh = r#"
+public class FreshExtDemo {
+    public void bad() {
+        String data = System.getenv("ADD");
+        if (data != null) {
+            String names[] = data.split("-");
+            for (int i = 0; i < names.length; i++) {
+                stmt.addBatch("update users set hitcount=hitcount+1 where name='" + names[i] + "'");
+            }
+        }
+    }
+    public void safeSanitized() {
+        String data = System.getenv("ADD");
+        String cleaned = cleanSql(data);
+        stmt.addBatch("update users set hitcount=hitcount+1 where name='" + cleaned + "'");
+    }
+}
+"#;
+    let jfresh = scan_one("FreshExtDemo.java", "java", java_fresh);
+    assert_eq!(
+        jfresh.len(),
+        1,
+        "FreshExt + String[] split must fire on bad() and PostExt cleanSql() must abstain; got: {jfresh:?}"
+    );
+    assert_eq!(jfresh[0].violation(), ViolationKind::SqlInjection);
+
+    // 6. Python `__init__` `self.x = None` + `self.m(None)` off-by-one regression guard -> 0 FPs!
+    let py_self = r#"
+class Server:
+    def __init__(self):
+        self.stream = None
+        self.stdout = None
+    def run(self):
+        self.inner_run(None)
+    def inner_run(self, addr):
+        self.stdout.write("starting")
+        self.stream.set_nodelay(False)
+"#;
+    let pyf = scan_one("server.py", "python", py_self);
+    assert!(
+        pyf.is_empty(),
+        "Python __init__ None fields + self.m(None) must never mark `self` or fields Null; got: {pyf:?}"
+    );
+}
+
+#[test]
+fn loop5_fp_kills_and_recall_unlocks_suite() {
+    // 1. Const receiver (`data = "foo"; String names[] = data.split("-");`) MUST NOT be `FreshExt` -> 0 FP!
+    let java_const_recv = r#"
+public class ConstRecvSafe {
+    public void good() {
+        String data = "foo";
+        String names[] = data.split("-");
+        for (int i = 0; i < names.length; i++) {
+            stmt.addBatch("update users set hitcount=hitcount+1 where name='" + names[i] + "'");
+        }
+    }
+}
+"#;
+    let crf = scan_one("ConstRecvSafe.java", "java", java_const_recv);
+    assert!(
+        crf.is_empty(),
+        "Const receiver split() must produce 0 FPs; got: {crf:?}"
+    );
+
+    // 2. `square` guard `Math.abs(data) <= (long)Math.sqrt(Byte.MAX_VALUE)` + JLS §5.6.2 `1 + Byte.MAX_VALUE` promotion!
+    let java_sq_prom = r#"
+public class SqAndProm {
+    public void goodSquare() {
+        byte data = Byte.MAX_VALUE;
+        if ((data != Integer.MIN_VALUE) && (data != Long.MIN_VALUE)
+            && (Math.abs(data) <= (long)Math.sqrt(Byte.MAX_VALUE))) {
+            byte result = (byte)(data * data);
+            sink(result);
+        }
+    }
+    public void goodRand() {
+        byte data = (byte)((new java.security.SecureRandom()).nextInt(1 + Byte.MAX_VALUE - Byte.MIN_VALUE) + Byte.MIN_VALUE);
+        if (data < 0 && data > (Byte.MIN_VALUE / 2)) {
+            byte res = (byte)(data * 2);
+            sink(res);
+        }
+    }
+    public void badSquare() {
+        byte data = Byte.MAX_VALUE;
+        byte result = (byte)(data * data);
+        sink(result);
+    }
+}
+"#;
+    let jsf = scan_one("SqAndProm.java", "java", java_sq_prom);
+    assert_eq!(
+        jsf.len(),
+        1,
+        "Expected exact 1 finding in badSquare (0 FP in goodSquare and goodRand); got: {jsf:?}"
+    );
+    assert_eq!(jsf[0].violation(), ViolationKind::SignedIntOverflow);
+
+    // 3. C# 64-bit `double -> (int)` CWE-197 narrowing + `if (data > 0) new int[data]` CWE-789 suppression!
+    let cs_l5 = r#"
+public class CsL5 {
+    public void badTrunc(string s) {
+        double data = double.MinValue;
+        try { data = double.Parse(s.Trim()); } catch (Exception e) {}
+        sink((int)data);
+    }
+    public void goodArrSize(string s) {
+        int data = 0;
+        try { data = int.Parse(s.Trim()); } catch (Exception e) {}
+        if (data > 0) {
+            int[] arr = new int[data];
+            arr[0] = 5;
+        }
+    }
+}
+"#;
+    let csl5 = scan_one("CsL5.cs", "csharp", cs_l5);
+    assert_eq!(
+        csl5.len(),
+        1,
+        "Expected exact 1 CWE-197 in badTrunc and 0 FP in goodArrSize; got: {csl5:?}"
+    );
+    assert_eq!(csl5[0].violation(), ViolationKind::NumericTruncation);
+
+    // 4. Java non-standard `INSERT ... VALUES (...) WHERE name='...'` SQL WHERE-clause fallback!
+    let java_where = r#"
+public class WhereFallback {
+    public void bad() {
+        String data = System.getenv("ADD");
+        stmt.executeUpdate("insert into users (status) values ('updated') where name='" + data + "'");
+    }
+    public void good() {
+        String data = "foo";
+        stmt.executeUpdate("insert into users (status) values ('updated') where name='" + data + "'");
+    }
+}
+"#;
+    let jwf = scan_one("WhereFallback.java", "java", java_where);
+    assert_eq!(
+        jwf.len(),
+        1,
+        "SQL WHERE fallback must fire on bad() and give 0 FP on good(); got: {jwf:?}"
+    );
+    assert_eq!(jwf[0].violation(), ViolationKind::SqlInjection);
+
+    // 5. PHP `(float)` cast in `echo "<div " . $t . "= bob />"` + `only_letters` `include($t . '.php')` = 0 FP!
+    let php_l5 = r#"<!DOCTYPE html><html><body>
+<?php
+$t = `cat /tmp/tainted.txt`;
+$t = (float) $t;
+echo "<div " . $t . "= bob />";
+
+$t2 = `cat /tmp/tainted.txt`;
+$re = "/^[a-zA-Z]*$/";
+if (preg_match($re, $t2) == 1) {
+    include($t2 . '.php');
+}
+?>
+</body></html>"#;
+    let pl5 = scan_one("php_l5.php", "php", php_l5);
+    assert!(
+        pl5.is_empty(),
+        "PHP (float) echo and only_letters include(.php) must have 0 FPs; got: {pl5:?}"
+    );
+
+    // 6. C `printIntLine(buffer[data])` (CWE-126/127) + C `_42` `badSource(char data)` + C char literal `' '`!
+    let c_l5 = r#"
+static char badSource42(char data) {
+    fscanf(stdin, "%c", &data);
+    return data;
+}
+void test_c_l5(int sock) {
+    char d = ' ';
+    d = badSource42(d);
+    char res = d + 1;
+    printHexCharLine(res);
+
+    int idx = -1;
+    do {
+        char buf[16];
+        int r = recv(sock, buf, 15, 0);
+        if (r <= 0) break;
+        buf[r] = '\0';
+        idx = atoi(buf);
+    } while (0);
+    int arr[10] = { 0 };
+    if (idx < 10) {
+        printIntLine(arr[idx]);
+    }
+}
+"#;
+    let cl5 = scan_one("c_l5.c", "c", c_l5);
+    let cl5_kinds: Vec<ViolationKind> = cl5.iter().map(|f| f.violation()).collect();
+    assert!(
+        cl5_kinds.contains(&ViolationKind::SignedIntOverflow),
+        "Missing C _42 badSource CWE-190; got: {cl5:?}"
+    );
+    assert!(
+        cl5_kinds.contains(&ViolationKind::OutOfBoundsRead),
+        "Missing C CWE-127 printIntLine(arr[idx]) underread; got: {cl5:?}"
+    );
+    assert_eq!(cl5.len(), 2, "Expected exact 2 findings; got: {cl5:?}");
+}

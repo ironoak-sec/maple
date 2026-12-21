@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ironoak_hir::{BinOp, HirExpr, HirFile, HirFn, HirLiteral, HirStmt, HirType, Span};
-use maple_core::axioms::is_receiver_ident;
+use maple_core::axioms::{is_assert_kw, is_receiver_ident};
 use maple_core::{AnalysisLayer, CodeGraph, ViolationKind};
 
 use crate::csmi::parse_format_literal;
@@ -677,8 +677,6 @@ fn hard_abi_mismatch(expected: &HirType, actual: &HirType) -> bool {
         || (actual.is_pointer() && expected.is_primitive_scalar())
 }
 
-const C_KW_ASSERT: &[u8] = b"assert";
-
 /// CWE-617: Unconditionally reachable `assert(0)` / `assert(false)`.
 pub fn check_unconditional_assert_zero(
     fn_name: &str,
@@ -688,10 +686,7 @@ pub fn check_unconditional_assert_zero(
     span: Span,
     out: &mut Vec<RawFinding>,
 ) {
-    if fn_name.as_bytes() == C_KW_ASSERT
-        && args.len() == 1
-        && !in_conditional_branch
-        && cond_val == Some(false)
+    if is_assert_kw(fn_name) && args.len() == 1 && !in_conditional_branch && cond_val == Some(false)
     {
         out.push(RawFinding {
             layer: AnalysisLayer::CoreDualWpds,

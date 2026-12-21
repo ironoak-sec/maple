@@ -452,6 +452,40 @@ impl Typestate {
         Some((raw - off).max(0))
     }
 
+    /// Minimum feasible element capacity across joined concrete allocations (e.g. CWE-131 `if (c) malloc(10) else malloc(40)`).
+    /// Returns `Some(lo)` ONLY when the allocation has a concrete finite interval `[lo, hi]` with `0 < lo < hi < INF`.
+    pub fn min_cap_elems_feasible(&self) -> Option<i128> {
+        let (lo, hi) = match self {
+            Typestate::Live {
+                cap_elems: Some(c), ..
+            }
+            | Typestate::MaybeNull {
+                cap_elems: Some(c), ..
+            } if c.may.lo > 0 && c.may.hi < INF && c.may.lo < c.may.hi => (c.may.lo, c.may.hi),
+            Typestate::Live {
+                cap_bytes: Some(cb),
+                elem_size: Some(es),
+                ..
+            }
+            | Typestate::MaybeNull {
+                cap_bytes: Some(cb),
+                elem_size: Some(es),
+                ..
+            } if *es > 0 && cb.may.lo > 0 && cb.may.hi < INF => {
+                let lo = cb.may.lo / (*es as i128);
+                let hi = cb.may.hi / (*es as i128);
+                if lo > 0 && lo < hi {
+                    (lo, hi)
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        let _ = hi;
+        Some(lo)
+    }
+
     pub fn promote_non_null(&self) -> Self {
         match self {
             Typestate::MaybeNull {
@@ -874,6 +908,9 @@ pub enum Provenance {
     Const,
     NativeExternal,
     EntryParam,
+    /// Returned by an external call that took ZERO dynamic non-constant string arguments
+    /// (cannot be a string sanitizer; allowed strictly in SQL single-quoted / LDAP / XPath oracles).
+    FreshExt,
     OpaqueExternal,
     LocalDerived,
 }
@@ -882,7 +919,21 @@ impl Provenance {
     pub fn is_external(self) -> bool {
         matches!(
             self,
+            Self::NativeExternal | Self::EntryParam | Self::FreshExt | Self::OpaqueExternal
+        )
+    }
+
+    pub fn is_direct_raw_prov(self) -> bool {
+        matches!(
+            self,
             Self::NativeExternal | Self::EntryParam | Self::OpaqueExternal
+        )
+    }
+
+    pub fn is_sql_ldap_xpath_prov(self) -> bool {
+        matches!(
+            self,
+            Self::NativeExternal | Self::EntryParam | Self::FreshExt | Self::OpaqueExternal
         )
     }
 
@@ -890,6 +941,7 @@ impl Provenance {
         match (self, other) {
             (Self::NativeExternal, _) | (_, Self::NativeExternal) => Self::NativeExternal,
             (Self::EntryParam, _) | (_, Self::EntryParam) => Self::EntryParam,
+            (Self::FreshExt, _) | (_, Self::FreshExt) => Self::FreshExt,
             (Self::OpaqueExternal, _) | (_, Self::OpaqueExternal) => Self::OpaqueExternal,
             (Self::LocalDerived, _) | (_, Self::LocalDerived) => Self::LocalDerived,
             (Self::Const, Self::Const) => Self::Const,
@@ -911,7 +963,7 @@ pub enum TemplateSeg {
 }
 
 impl TemplateSeg {
-    /// Strict `DirectRaw` provenance check: external provenance that has NOT passed an opaque call/validator.
+    /// Strict `DirectRaw` provenance check: external provenance (excluding `FreshExt`) that has NOT passed an opaque call/validator.
     pub fn is_direct_raw(&self) -> bool {
         match self {
             Self::Lit(_) => false,
@@ -919,7 +971,19 @@ impl TemplateSeg {
                 provenance,
                 passed_opaque_call,
                 ..
-            } => provenance.is_external() && !passed_opaque_call,
+            } => provenance.is_direct_raw_prov() && !passed_opaque_call,
+        }
+    }
+
+    /// Strict SQL single-quoted / LDAP / XPath provenance check: allows `DirectRaw` OR arity-certified `FreshExt`.
+    pub fn is_sql_ldap_xpath_raw(&self) -> bool {
+        match self {
+            Self::Lit(_) => false,
+            Self::Hole {
+                provenance,
+                passed_opaque_call,
+                ..
+            } => provenance.is_sql_ldap_xpath_prov() && !passed_opaque_call,
         }
     }
 }
@@ -1036,7 +1100,9 @@ impl StringTemplate {
     }
 
     pub fn is_direct_raw(&self) -> bool {
-        self.as_const().is_none() && self.provenance().is_external() && !self.passed_opaque_call()
+        self.as_const().is_none()
+            && self.provenance().is_direct_raw_prov()
+            && !self.passed_opaque_call()
     }
 
     pub fn mark_passed_opaque_call(&self) -> Self {
@@ -1317,13 +1383,25 @@ impl StringTemplate {
             {
                 t.clone()
             }
-            _ => Self::Unknown {
-                alphabet: self.alphabet().join(other.alphabet()),
-                provenance: self.provenance().join(other.provenance()),
-                excluded: BTreeSet::new(),
-                passed_opaque_call: self.passed_opaque_call() && other.passed_opaque_call(),
-                param_idx: None,
-            },
+            _ => {
+                let self_const = matches!(self, Self::Const(_) | Self::ConstSet(_));
+                let other_const = matches!(other, Self::Const(_) | Self::ConstSet(_));
+                // Joining a sanitized (`passed_opaque_call = true`) branch with a `Const` branch
+                // (e.g. `if (validate($san)) $t = $san; else $t = "";`) MUST preserve `passed_opaque_call = true`!
+                let passed_opaque_call = match (self_const, other_const) {
+                    (false, true) => self.passed_opaque_call(),
+                    (true, false) => other.passed_opaque_call(),
+                    (false, false) => self.passed_opaque_call() && other.passed_opaque_call(),
+                    (true, true) => false,
+                };
+                Self::Unknown {
+                    alphabet: self.alphabet().join(other.alphabet()),
+                    provenance: self.provenance().join(other.provenance()),
+                    excluded: BTreeSet::new(),
+                    passed_opaque_call,
+                    param_idx: None,
+                }
+            }
         }
     }
 }
@@ -1332,6 +1410,11 @@ impl StringTemplate {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AbstractVal {
     pub num: DualInterval,
+    /// Under-approximate adversary-achievable core `I_under` (populated by W1/W2/Range-Span witnesses,
+    /// monotonically unioned at branch joins and intersected at dominating guards!).
+    pub feasible_core: Option<Interval>,
+    /// True when produced by an epistemic parsing witness (`W1`, `W2a-strict`, `W2b-fmt`, or range-span).
+    pub parse_witness: bool,
     pub typestate: Typestate,
     pub str_val: StringTemplate,
     pub hir_type: Option<HirType>,
@@ -1365,6 +1448,12 @@ pub struct AbstractVal {
     pub list_elems: Vec<AbstractVal>,
     /// Structural container write-method name inferred on local objects.
     pub container_write_method: Option<String>,
+    /// Wadler parametricity tracking for fresh non-escaping generic containers `new C<...>()`.
+    pub wadler_fresh: bool,
+    pub wadler_write_count: u8,
+    pub wadler_singleton: Option<Box<AbstractVal>>,
+    /// C++ reference alias (`T &ref = data;`) pointing to an in-scope variable name.
+    pub ref_alias_of: Option<String>,
     /// Class/struct/function-pointer target name when known.
     pub class_name: Option<String>,
     /// Typed parameter identity tag used purely during summary construction.
@@ -1383,6 +1472,8 @@ impl AbstractVal {
     pub fn unknown() -> Self {
         Self {
             num: DualInterval::TOP,
+            feasible_core: None,
+            parse_witness: false,
             typestate: Typestate::Unknown,
             str_val: StringTemplate::default(),
             hir_type: None,
@@ -1410,6 +1501,10 @@ impl AbstractVal {
             map_entries: BTreeMap::new(),
             list_elems: Vec::new(),
             container_write_method: None,
+            wadler_fresh: false,
+            wadler_write_count: 0,
+            wadler_singleton: None,
+            ref_alias_of: None,
             class_name: None,
             param_tag: None,
             union_last: None,
@@ -1504,8 +1599,17 @@ impl AbstractVal {
         }
         let self_zero = self.is_exact_zero_float || self.num.as_exact() == Some(0);
         let other_zero = other.is_exact_zero_float || other.num.as_exact() == Some(0);
+        let feasible_core = match (self.feasible_core, other.feasible_core) {
+            (Some(a), Some(b)) => Some(a.join(b)),
+            (Some(a), None) if self.parse_witness => Some(a),
+            (None, Some(b)) if other.parse_witness => Some(b),
+            _ => None,
+        };
+        let parse_witness = feasible_core.is_some() && (self.parse_witness || other.parse_witness);
         Self {
             num: self.num.join(other.num),
+            feasible_core,
+            parse_witness,
             typestate: self.typestate.join(&other.typestate),
             str_val: self.str_val.join(&other.str_val),
             hir_type: self.hir_type.clone().or_else(|| other.hir_type.clone()),
@@ -1533,10 +1637,11 @@ impl AbstractVal {
             checked_nonzero: self.checked_nonzero && other.checked_nonzero,
             opaque_guarded: self.opaque_guarded && other.opaque_guarded,
             go_err_maybe_nil_ptr: self.go_err_maybe_nil_ptr || other.go_err_maybe_nil_ptr,
-            alloc_id: if self.alloc_id == other.alloc_id {
-                self.alloc_id
-            } else {
-                None
+            alloc_id: match (self.alloc_id, other.alloc_id) {
+                (Some(a), Some(b)) if a == b => Some(a),
+                (Some(a), None) if other.typestate == Typestate::Null => Some(a),
+                (None, Some(a)) if self.typestate == Typestate::Null => Some(a),
+                _ => None,
             },
             alloc_origin: if self.alloc_origin == other.alloc_origin {
                 self.alloc_origin
@@ -1559,6 +1664,18 @@ impl AbstractVal {
                 .container_write_method
                 .clone()
                 .or_else(|| other.container_write_method.clone()),
+            wadler_fresh: self.wadler_fresh && other.wadler_fresh,
+            wadler_write_count: self.wadler_write_count.max(other.wadler_write_count),
+            wadler_singleton: if self.wadler_singleton == other.wadler_singleton {
+                self.wadler_singleton.clone()
+            } else {
+                None
+            },
+            ref_alias_of: if self.ref_alias_of == other.ref_alias_of {
+                self.ref_alias_of.clone()
+            } else {
+                None
+            },
             class_name: self.class_name.clone().or_else(|| other.class_name.clone()),
             param_tag: if self.param_tag == other.param_tag {
                 self.param_tag
@@ -1611,6 +1728,10 @@ pub struct Env {
     pub ref_params: BTreeSet<String>,
     /// Local/parameter variables whose own declaration has `HirType::is_nullable == true`.
     pub local_nullable_vars: BTreeSet<String>,
+    /// Local C/C++ `char buf[N]` buffers filled by an external multi-arg call or NUL-terminated (`W2a-strict`).
+    pub c_filled_char_bufs: BTreeSet<String>,
+    /// Nesting depth inside `HirStmt::Try::body` (R6 Gate #2: abstain on caught W1 hazards).
+    pub in_try_depth: usize,
 }
 
 impl Env {
@@ -1633,6 +1754,8 @@ impl Env {
             local_vars: BTreeSet::new(),
             ref_params: BTreeSet::new(),
             local_nullable_vars: BTreeSet::new(),
+            c_filled_char_bufs: BTreeSet::new(),
+            in_try_depth: 0,
         }
     }
 
@@ -1736,6 +1859,12 @@ impl Env {
                 .union(&other.local_nullable_vars)
                 .cloned()
                 .collect(),
+            c_filled_char_bufs: self
+                .c_filled_char_bufs
+                .union(&other.c_filled_char_bufs)
+                .cloned()
+                .collect(),
+            in_try_depth: self.in_try_depth.min(other.in_try_depth),
         }
     }
 }

@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use maple_core::HeaderTable;
-use maple_core::axioms::parse_c_limit_const;
+use maple_core::axioms::{parse_c_limit_const, parse_c_stdint_limit};
 
 /// Evaluated value of a C/C++ object-like `#define` macro.
 #[derive(Clone, Debug)]
@@ -137,23 +137,7 @@ fn lookup_iso_c_limit(name: &str) -> Option<MacroVal> {
             is_64bit: bits >= 64,
         });
     }
-    let (val, is_unsigned, is_64bit) = match name.as_bytes() {
-        b"INT32_MAX" => (i32::MAX as i128, false, false),
-        b"INT32_MIN" => (i32::MIN as i128, false, false),
-        b"UINT_MAX" | b"UINT32_MAX" => (u32::MAX as i128, true, false),
-        b"INT16_MAX" => (i16::MAX as i128, false, false),
-        b"SHRT_MIN" | b"INT16_MIN" => (i16::MIN as i128, false, false),
-        b"USHRT_MAX" | b"UINT16_MAX" => (u16::MAX as i128, true, false),
-        b"SCHAR_MAX" | b"INT8_MAX" => (i8::MAX as i128, false, false),
-        b"CHAR_MIN" | b"SCHAR_MIN" | b"INT8_MIN" => (i8::MIN as i128, false, false),
-        b"UCHAR_MAX" | b"UINT8_MAX" => (u8::MAX as i128, true, false),
-        b"LLONG_MAX" | b"INT64_MAX" | b"LONG_MAX" => (i64::MAX as i128, false, true),
-        b"LLONG_MIN" | b"INT64_MIN" | b"LONG_MIN" => (i64::MIN as i128, false, true),
-        b"ULONG_MAX" | b"ULLONG_MAX" | b"UINT64_MAX" | b"SIZE_MAX" => {
-            (u64::MAX as i128, true, true)
-        }
-        _ => return None,
-    };
+    let (val, is_unsigned, is_64bit) = parse_c_stdint_limit(name)?;
     Some(MacroVal::Int {
         val,
         is_unsigned,

@@ -8,6 +8,8 @@
 
 use std::collections::HashMap;
 
+use crate::axioms::is_c_struct_kw;
+
 /// Extracted numeric constant bounds across all in-repo header definitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MacroBound {
@@ -211,15 +213,10 @@ fn strip_define_directive(rest: &str) -> Option<&str> {
     }
 }
 
-const C_KW_STRUCT: &[u8] = b"struct";
-
 fn has_struct_keyword(prefix: &str) -> bool {
-    for tok in prefix.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
-        if tok.as_bytes() == C_KW_STRUCT {
-            return true;
-        }
-    }
-    false
+    prefix
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(is_c_struct_kw)
 }
 
 fn find_matching_brace(bytes: &[u8], open: usize) -> Option<usize> {

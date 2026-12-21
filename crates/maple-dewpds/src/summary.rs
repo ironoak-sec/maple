@@ -16,7 +16,10 @@ use ironoak_hir::{
     AssignOp, BinOp, HirClass, HirExpr, HirFn, HirLiteral, HirStmt, HirTarget, HirType, parse_type,
 };
 use ironoak_ir::{FileId, ImportTarget};
-use maple_core::axioms::{is_c_free, is_c_noreturn, is_null_ident};
+use maple_core::axioms::{
+    is_c_free, is_c_noreturn, is_c_struct_kw, is_c_union_kw, is_c_volatile_kw, is_class_ctor_name,
+    is_go_error_ty, is_go_panic_kw, is_null_ident, is_receiver_ident,
+};
 use maple_core::{CodeGraph, GraphFile, HeaderTable};
 
 use crate::domain::{
@@ -30,10 +33,6 @@ use crate::preproc::MacroTable;
 use crate::pure_lang_cwes::{
     LockGraph, build_workspace_lock_graph, collect_format_polymorphism_witnesses,
 };
-
-const C_KW_VOLATILE: &[u8] = b"volatile";
-const GO_KW_PANIC: &[u8] = b"panic";
-const GO_TY_ERROR: &[u8] = b"error";
 
 #[derive(Clone, Debug)]
 pub enum CondReturnKind {
@@ -68,8 +67,12 @@ pub struct FnSummary {
     pub class_name: Option<String>,
     pub frees_params: Vec<usize>,
     pub mutates_ref_params: Vec<usize>,
+    /// Post-state values written to C++ reference parameters (`int &data` — `_43` flow variant).
+    pub ref_out_vals: BTreeMap<usize, AbstractVal>,
     pub swaps_deref_params: Vec<(usize, usize)>,
     pub return_val: Option<AbstractVal>,
+    /// Unconditional constant boolean return for 0-arg pure predicates (`privateReturnsTrue()` / `_08`).
+    pub return_const_bool: Option<bool>,
     pub cond_return: Option<CondReturnKind>,
     pub returns_param_idx: Option<usize>,
     pub output_endo: Option<AlphabetEndomorphism>,
@@ -91,6 +94,8 @@ pub struct StructSchema {
     pub struct_sizes: BTreeMap<String, usize>,
     /// Class inheritance map (`Derived -> [Base...]`) for CHA/RTA dispatch.
     pub class_bases: BTreeMap<String, Vec<String>>,
+    /// ISO C11 §6.7.2.1 `union` / `typedef union` type names for exact member aliasing (`_34`).
+    pub union_types: BTreeSet<String>,
 }
 
 impl StructSchema {
@@ -146,7 +151,10 @@ impl StructSchema {
                     ..
                 },
             ) = (&top_stmts[i], &top_stmts[i + 1])
-                && body_txt.as_bytes().starts_with(b"struct")
+                && body_txt
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(is_c_struct_kw)
                 && let Some(lb) = body_txt.find('{')
                 && let Some(rb) = body_txt.rfind('}')
             {
@@ -201,6 +209,70 @@ impl StructSchema {
         found
     }
 
+    pub fn record_c_union_types(&mut self, language: &str, source: &str) {
+        if !matches!(language, "c" | "cpp") {
+            return;
+        }
+        let bytes = source.as_bytes();
+        let n = bytes.len();
+        let mut i = 0usize;
+        while i < n {
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let tok = &source[start..i];
+                if is_c_union_kw(tok) {
+                    // Skip whitespace and optional union tag name before `{`.
+                    let mut j = i;
+                    while j < n && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let tag_start = j;
+                    while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                        j += 1;
+                    }
+                    let tag_name = &source[tag_start..j];
+                    while j < n && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < n && bytes[j] == b'{' {
+                        if !tag_name.is_empty() {
+                            self.union_types.insert(tag_name.to_string());
+                        }
+                        let mut depth = 1usize;
+                        j += 1;
+                        while j < n && depth > 0 {
+                            match bytes[j] {
+                                b'{' => depth += 1,
+                                b'}' => depth -= 1,
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        // Capture trailing `typedef union { ... } AliasName;`.
+                        while j < n && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        let alias_start = j;
+                        while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                            j += 1;
+                        }
+                        let alias = &source[alias_start..j];
+                        if !alias.is_empty() {
+                            self.union_types.insert(alias.to_string());
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     pub fn merge_from(&mut self, other: &Self) {
         for (cls, flds) in &other.fields {
             self.fields
@@ -214,6 +286,7 @@ impl StructSchema {
         for (cls, bases) in &other.class_bases {
             self.class_bases.insert(cls.clone(), bases.clone());
         }
+        self.union_types.extend(other.union_types.iter().cloned());
     }
 }
 
@@ -366,6 +439,7 @@ pub fn build_workspace_summary(graph: &CodeGraph, workers: usize) -> WorkspaceSu
         let mut structs = StructSchema::default();
         structs.record_classes(gf.language, &gf.hir.classes);
         structs.record_c_typedef_structs(gf.language, &gf.hir.top_stmts);
+        structs.record_c_union_types(gf.language, &gf.source);
         let fmt_witnesses = if matches!(gf.language, "c" | "cpp") {
             collect_format_polymorphism_witnesses(&gf.hir)
         } else {
@@ -397,7 +471,7 @@ pub fn build_workspace_summary(graph: &CodeGraph, workers: usize) -> WorkspaceSu
             {
                 let is_volatile = ty
                     .as_deref()
-                    .is_some_and(|t| t.split_whitespace().any(|w| w.as_bytes() == C_KW_VOLATILE));
+                    .is_some_and(|t| t.split_whitespace().any(is_c_volatile_kw));
                 let has_const = *is_const
                     || ty
                         .as_deref()
@@ -515,6 +589,19 @@ fn summarize_file_fns(
         global_consts,
         external_imports,
     };
+    let mut ctor_fields_by_class: BTreeMap<String, BTreeMap<String, AbstractVal>> = BTreeMap::new();
+    for cls in &gf.hir.classes {
+        if let Some(ctor) = cls
+            .methods
+            .iter()
+            .find(|m| is_class_ctor_name(&cls.name, &m.name))
+        {
+            let fields = extract_ctor_receiver_fields(&sctx, ctor);
+            if !fields.is_empty() {
+                ctor_fields_by_class.insert(cls.name.clone(), fields);
+            }
+        }
+    }
     let mut all_fns: Vec<(Option<String>, &HirFn)> = Vec::new();
     for f in &gf.hir.functions {
         all_fns.push((f.class_name.clone(), f));
@@ -528,7 +615,70 @@ fn summarize_file_fns(
     }
     let mut out = Vec::with_capacity(all_fns.len());
     for (cls_name, f) in all_fns {
-        out.push(summarize_fn(&sctx, cls_name, f));
+        let ctor_fields = cls_name
+            .as_deref()
+            .filter(|cn| !is_class_ctor_name(cn, &f.name))
+            .and_then(|cn| ctor_fields_by_class.get(cn));
+        out.push(summarize_fn(&sctx, cls_name, f, ctor_fields));
+    }
+    out
+}
+
+fn extract_ctor_receiver_fields(
+    sctx: &SummarizeFileCtx<'_>,
+    ctor: &HirFn,
+) -> BTreeMap<String, AbstractVal> {
+    let gf = sctx.gf;
+    let language = gf.language;
+    let mut env = Env::new_reachable();
+    for (k, v) in sctx.global_consts {
+        env.vars.insert(k.clone(), v.clone());
+    }
+    for p in &ctor.params {
+        let ty = p.parsed_type(language);
+        env.vars
+            .insert(p.name.clone(), AbstractVal::entry_param(ty));
+    }
+    let mut dummy_findings = Vec::new();
+    let empty_witnesses = BTreeMap::new();
+    let mut file_fns: BTreeMap<String, &HirFn> = BTreeMap::new();
+    for hf in &gf.hir.functions {
+        file_fns.insert(hf.name.clone(), hf);
+    }
+    let mut ctx = AnalyzeContext {
+        language,
+        graph_file: gf,
+        macros: sctx.macros,
+        headers: sctx.headers,
+        summaries: sctx.existing,
+        findings: &mut dummy_findings,
+        return_vals: None,
+        emit_findings: false,
+        strict_oom: false,
+        in_top_level: false,
+        in_repr_or_str: false,
+        fn_name: &ctor.name,
+        fmt_witnesses: &empty_witnesses,
+        file_fns: &file_fns,
+        external_imports: sctx.external_imports,
+        expr_depth: 0,
+    };
+    exec_stmts(&ctor.body, &mut env, &mut ctx);
+    let mut out = BTreeMap::new();
+    for (k, mut v) in env.vars {
+        if let Some((root, _)) = k.split_once('.')
+            && is_receiver_ident(root)
+        {
+            // NEVER propagate `Typestate::Null` or `Typestate::Uninit` from `__init__`/`__construct`
+            // into sibling methods (classes routinely initialize `self.x = None` and populate in `setup()`).
+            if matches!(
+                v.typestate,
+                crate::domain::Typestate::Null | crate::domain::Typestate::Uninit
+            ) {
+                v.typestate = crate::domain::Typestate::Unknown;
+            }
+            out.insert(k, v);
+        }
     }
     out
 }
@@ -569,7 +719,12 @@ fn collect_local_fns<'a>(stmts: &'a [HirStmt], out: &mut Vec<(Option<String>, &'
     }
 }
 
-fn summarize_fn(sctx: &SummarizeFileCtx<'_>, class_name: Option<String>, f: &HirFn) -> FnSummary {
+fn summarize_fn(
+    sctx: &SummarizeFileCtx<'_>,
+    class_name: Option<String>,
+    f: &HirFn,
+    ctor_fields: Option<&BTreeMap<String, AbstractVal>>,
+) -> FnSummary {
     let gf = sctx.gf;
     let language = gf.language;
     let source = gf.source.as_str();
@@ -638,6 +793,11 @@ fn summarize_fn(sctx: &SummarizeFileCtx<'_>, class_name: Option<String>, f: &Hir
     for (k, v) in sctx.global_consts {
         env.vars.insert(k.clone(), v.clone());
     }
+    if let Some(fields) = ctor_fields {
+        for (k, v) in fields {
+            env.vars.insert(k.clone(), v.clone());
+        }
+    }
     for (idx, p) in f.params.iter().enumerate() {
         let ty = p.parsed_type(language);
         let mut av = AbstractVal::entry_param(ty);
@@ -677,6 +837,18 @@ fn summarize_fn(sctx: &SummarizeFileCtx<'_>, class_name: Option<String>, f: &Hir
         expr_depth: 0,
     };
     exec_stmts(&f.body, &mut env, &mut ctx);
+
+    // Record C++ reference-parameter out-values (`_43` flow variant: `goodG2BSource(int &data)` / `badSource(int &data)`).
+    for &pidx in &sum.mutates_ref_params {
+        if let Some(pname) = param_names.get(pidx)
+            && let Some(val) = env.vars.get(pname)
+        {
+            let mut out_v = val.clone();
+            out_v.param_tag = None;
+            out_v.heap_escaped = true;
+            sum.ref_out_vals.insert(pidx, out_v);
+        }
+    }
 
     if !return_vals.is_empty() {
         let mut joined = return_vals[0].clone();
@@ -720,8 +892,18 @@ fn summarize_fn(sctx: &SummarizeFileCtx<'_>, class_name: Option<String>, f: &Hir
             joined.hir_type = Some(ret_ty);
             joined.checked_nonnull = true;
         }
+        if f.params.is_empty()
+            && !env.reachable
+            && let Some(n) = joined.num.as_exact()
+        {
+            sum.return_const_bool = Some(n != 0);
+        }
         if let Some(idx) = joined.param_tag
             && idx < f.params.len()
+            && !joined.parse_witness
+            && !joined.is_heap_alloc
+            && joined.num.as_exact().is_none()
+            && !joined.str_val.passed_opaque_call()
             && return_vals.iter().all(|rv| rv.param_tag == Some(idx))
         {
             sum.returns_param_idx = Some(idx);
@@ -835,7 +1017,7 @@ fn stmt_list_always_exits(stmts: &[HirStmt], language: &str) -> bool {
             ..
         } = st
             && let HirExpr::Ident { name, .. } = callee.as_ref()
-            && (is_c_noreturn(name) || (language == "go" && name.as_bytes() == GO_KW_PANIC))
+            && (is_c_noreturn(name) || (language == "go" && is_go_panic_kw(name)))
         {
             return true;
         }
@@ -851,7 +1033,7 @@ fn parse_go_tuple_return_ty(return_ty: Option<&str>) -> Option<(bool, bool)> {
     let t0 = p0.split_whitespace().last().unwrap_or("").trim();
     let t1 = p1.split_whitespace().last().unwrap_or("").trim();
     let first_is_ptr = t0.starts_with('*');
-    let second_is_error = t1.as_bytes() == GO_TY_ERROR;
+    let second_is_error = is_go_error_ty(t1);
     Some((first_is_ptr, second_is_error))
 }
 
