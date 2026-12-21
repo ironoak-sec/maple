@@ -15,7 +15,7 @@
 
 use std::collections::HashSet;
 
-use ironoak_hir::{HirExpr, HirFn, HirStmt, HirVisibility};
+use ironoak_hir::{HirExpr, HirFn, HirStmt, HirTarget, HirVisibility};
 use ironoak_ir::{CallTarget, FileId, SymbolKind, WorkspaceIr};
 
 use crate::{
@@ -85,13 +85,11 @@ pub fn discover_entries(
                     }
                     let has_non_self_param =
                         f.params.iter().any(|p| !axioms::is_receiver_ident(&p.name));
-                    if !has_non_self_param {
-                        continue;
-                    }
                     let is_cb = registered_callbacks.contains(&f.name);
                     let has_ext_decorator = has_external_decorator(f, ws);
-                    let is_uncalled_root =
-                        !f.name.starts_with('_') && ws.callers(&f.name).is_empty();
+                    let is_uncalled_root = has_non_self_param
+                        && !f.name.starts_with('_')
+                        && ws.callers(&f.name).is_empty();
                     if is_cb || has_ext_decorator || is_uncalled_root {
                         push_entry(gf, None, None, f, EntryKind::HttpHandler, &mut out);
                     }
@@ -161,6 +159,33 @@ pub fn discover_entries(
                     );
                 }
             }
+        }
+
+        if matches!(
+            gf.language,
+            "php" | "php_only" | "python" | "javascript" | "typescript" | "ruby"
+        ) && !gf.hir.top_stmts.is_empty()
+            && entry_kind_enabled(EntryKind::HttpHandler, cfg)
+            && has_executable_top_stmt(&gf.hir.top_stmts)
+        {
+            let line = gf
+                .hir
+                .top_stmts
+                .first()
+                .map_or(1, |s| gf.line_of(s.span().start));
+            out.push(ResolvedEntry {
+                file_id: gf.file_id,
+                entry: EntryPoint {
+                    file: gf.path.clone(),
+                    function: String::new(),
+                    kind: EntryKind::HttpHandler,
+                    source_expr: "entry".to_string(),
+                    line,
+                },
+                fn_name: String::new(),
+                class_name: None,
+                local_fn: None,
+            });
         }
     }
 
@@ -259,13 +284,6 @@ fn collect_nested_entries(
                 if inner.name.is_empty() {
                     continue;
                 }
-                let has_param = inner
-                    .params
-                    .iter()
-                    .any(|p| !axioms::is_receiver_ident(&p.name));
-                if !has_param {
-                    continue;
-                }
                 let is_cb = nctx.registered_callbacks.contains(&inner.name);
                 let has_ext_dec = has_external_decorator(inner, nctx.ws);
                 if is_cb || has_ext_dec {
@@ -293,6 +311,29 @@ fn collect_nested_entries(
             _ => {}
         }
     }
+}
+
+fn has_executable_top_stmt(stmts: &[HirStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        HirStmt::VarDecl { init: Some(e), .. } => !matches!(e, HirExpr::Lit { .. }),
+        HirStmt::Assign { target, value, .. } => {
+            !matches!(target, HirTarget::Ident(_)) || !matches!(value, HirExpr::Lit { .. })
+        }
+        HirStmt::Expr { expr, .. } => !matches!(expr, HirExpr::Lit { .. }),
+        HirStmt::Return { .. }
+        | HirStmt::Throw { .. }
+        | HirStmt::If { .. }
+        | HirStmt::Switch { .. }
+        | HirStmt::Loop { .. }
+        | HirStmt::Try { .. }
+        | HirStmt::ScopedResource { .. }
+        | HirStmt::Defer { .. } => true,
+        HirStmt::Block { stmts: inner, .. } => has_executable_top_stmt(inner),
+        HirStmt::Label {
+            stmt: Some(inner), ..
+        } => has_executable_top_stmt(std::slice::from_ref(inner.as_ref())),
+        _ => false,
+    })
 }
 
 fn collect_top_stmt_idents(stmts: &[HirStmt]) -> HashSet<String> {

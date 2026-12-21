@@ -27,6 +27,7 @@ const MAX_STEPS: usize = 3_000;
 const MAX_CALL_DEPTH: usize = 10;
 const MAX_LOOP_ITERS: usize = 32;
 const MAX_EXPR_DEPTH: usize = 96;
+const MAX_BLOCK_ELEMENTS: usize = 64;
 
 /// Concrete runtime value inside the Proof Kernel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,6 +120,7 @@ enum BlockCapacity {
 struct HeapBlock {
     capacity: BlockCapacity,
     state: HeapState,
+    elements: HashMap<usize, KVal>,
 }
 
 #[derive(Clone, Debug)]
@@ -285,6 +287,7 @@ impl<'a> KernelVm<'a> {
         self.heap.push(HeapBlock {
             capacity,
             state: HeapState::Alive,
+            elements: HashMap::new(),
         });
         id
     }
@@ -341,6 +344,11 @@ impl<'a> KernelVm<'a> {
                     KVal::Unknown
                 };
                 self.bind_typed(&mut env, p.name.clone(), val, parsed_ty);
+            }
+        }
+        for (name, cv) in inputs {
+            if !env.contains_key(name) {
+                self.bind(&mut env, name.clone(), KVal::from_concrete(cv, false));
             }
         }
         self.exec_flat_body(file_id, body, &mut env, 0)
@@ -1052,6 +1060,17 @@ impl<'a> KernelVm<'a> {
                             ht.array_dims.push(Some(len));
                         }
                         let bid = self.alloc_block(BlockCapacity::Elements(len));
+                        if let Some(HirExpr::List { elements, .. }) = init {
+                            let limit = elements.len().min(len).min(MAX_BLOCK_ELEMENTS);
+                            for (idx, elem_expr) in elements.iter().take(limit).enumerate() {
+                                match self.eval_expr(file_id, elem_expr, line, env, depth) {
+                                    Ok(v) => {
+                                        self.heap[bid].elements.insert(idx, v);
+                                    }
+                                    Err(ctrl) => return ctrl,
+                                }
+                            }
+                        }
                         self.bind_typed(env, var.clone(), KVal::Ptr(bid), parsed_ty);
                         return Control::Next;
                     }
@@ -1160,27 +1179,88 @@ impl<'a> KernelVm<'a> {
                     .get(span.start as usize..(span.end as usize).min(gf.source.len()))
                     .unwrap_or("")
                     .trim_start();
-                if self.spec.has_manual_memory && span_txt.starts_with('*') {
-                    if let Some(KVal::StackAddr(target_cid)) = self.read_var(env, var).cloned() {
-                        if let Some(cell) = self.cells.get_mut(target_cid) {
-                            *cell = rhs;
-                        }
+                if self.spec.has_manual_memory
+                    && span_txt
+                        .trim_start_matches(['(', ' ', '\t'])
+                        .starts_with('*')
+                {
+                    let lhs = span_txt.split('=').next().unwrap_or(span_txt);
+                    let deref_depth = lhs.bytes().filter(|&b| b == b'*').count().max(1);
+                    let Some(mut target_ptr) = self.read_var(env, var).cloned() else {
                         return Control::Next;
+                    };
+                    for _ in 1..deref_depth {
+                        let c = self.check_kval_deref(file_id, &target_ptr, var, line);
+                        if !matches!(c, Control::Next) {
+                            return c;
+                        }
+                        target_ptr = match target_ptr {
+                            KVal::StackAddr(cid) => {
+                                self.cells.get(cid).cloned().unwrap_or(KVal::Unknown)
+                            }
+                            KVal::Ptr(bid) => self
+                                .heap
+                                .get(bid)
+                                .and_then(|b| b.elements.get(&0))
+                                .cloned()
+                                .unwrap_or(KVal::Unknown),
+                            _ => KVal::Unknown,
+                        };
                     }
-                    return self.check_ptr_deref(file_id, var, line, env);
+                    let c = self.check_kval_deref(file_id, &target_ptr, var, line);
+                    if !matches!(c, Control::Next) {
+                        return c;
+                    }
+                    match target_ptr {
+                        KVal::StackAddr(target_cid) => {
+                            let new_val = if op == AssignOp::Assign {
+                                rhs
+                            } else if let Some(bin_op) = assign_to_bin_op(op) {
+                                let cur =
+                                    self.cells.get(target_cid).cloned().unwrap_or(KVal::Unknown);
+                                match self.eval_binary_vals(file_id, bin_op, cur, rhs, line) {
+                                    Ok(nv) => nv,
+                                    Err(ctrl) => return ctrl,
+                                }
+                            } else {
+                                return Control::Next;
+                            };
+                            if let Some(cell) = self.cells.get_mut(target_cid) {
+                                *cell = new_val;
+                            }
+                        }
+                        KVal::Ptr(bid) => {
+                            let new_val = if op == AssignOp::Assign {
+                                rhs
+                            } else if let Some(bin_op) = assign_to_bin_op(op) {
+                                let cur = self
+                                    .heap
+                                    .get(bid)
+                                    .and_then(|b| b.elements.get(&0))
+                                    .cloned()
+                                    .unwrap_or(KVal::Unknown);
+                                match self.eval_binary_vals(file_id, bin_op, cur, rhs, line) {
+                                    Ok(nv) => nv,
+                                    Err(ctrl) => return ctrl,
+                                }
+                            } else {
+                                return Control::Next;
+                            };
+                            if let Some(block) = self.heap.get_mut(bid) {
+                                block.elements.insert(0, new_val);
+                            }
+                        }
+                        _ => {}
+                    }
+                    return Control::Next;
                 }
                 if op == AssignOp::Assign {
                     self.bind(env, var.clone(), rhs);
                     return Control::Next;
                 }
                 let cur = self.read_var(env, var).cloned().unwrap_or(KVal::Unknown);
-                let bin_op = match op {
-                    AssignOp::AddAssign | AssignOp::ConcatAssign => BinOp::Add,
-                    AssignOp::SubAssign => BinOp::Sub,
-                    AssignOp::MulAssign => BinOp::Mul,
-                    AssignOp::DivAssign => BinOp::Div,
-                    AssignOp::ModAssign => BinOp::Mod,
-                    _ => return Control::Next,
+                let Some(bin_op) = assign_to_bin_op(op) else {
+                    return Control::Next;
                 };
                 match self.eval_binary_vals(file_id, bin_op, cur, rhs, line) {
                     Ok(nv) => {
@@ -1207,10 +1287,13 @@ impl<'a> KernelVm<'a> {
                         _ => {}
                     }
                 }
-                if self.spec.has_manual_memory
-                    && let Some(ptr_var) = deref_ident(base)
-                {
-                    return self.check_ptr_deref(file_id, &ptr_var, line, env);
+                if self.spec.has_manual_memory {
+                    let bv = match self.eval_expr(file_id, base, line, env, depth) {
+                        Ok(v) => v,
+                        Err(ctrl) => return ctrl,
+                    };
+                    let label = deref_ident(base).unwrap_or_else(|| "*".to_string());
+                    return self.check_kval_deref(file_id, &bv, &label, line);
                 }
                 Control::Next
             }
@@ -1250,7 +1333,36 @@ impl<'a> KernelVm<'a> {
                         return Control::Next;
                     }
                 }
-                self.check_index_op(file_id, base, &idx_val, true, line, env)
+                let c = self.check_index_op(file_id, base, &idx_val, true, line, env);
+                if !matches!(c, Control::Next) {
+                    return c;
+                }
+                if let Ok(KVal::Ptr(bid)) = self.eval_expr(file_id, base, line, env, depth)
+                    && let Some(i) = idx_val.as_int()
+                    && let Ok(u) = usize::try_from(i)
+                    && u < MAX_BLOCK_ELEMENTS
+                {
+                    let new_val = if op == AssignOp::Assign {
+                        rhs
+                    } else if let Some(bin_op) = assign_to_bin_op(op) {
+                        let cur = self
+                            .heap
+                            .get(bid)
+                            .and_then(|b| b.elements.get(&u))
+                            .cloned()
+                            .unwrap_or(KVal::Unknown);
+                        match self.eval_binary_vals(file_id, bin_op, cur, rhs, line) {
+                            Ok(nv) => nv,
+                            Err(ctrl) => return ctrl,
+                        }
+                    } else {
+                        return Control::Next;
+                    };
+                    if let Some(block) = self.heap.get_mut(bid) {
+                        block.elements.insert(u, new_val);
+                    }
+                }
+                Control::Next
             }
             _ => Control::Next,
         }
@@ -1319,35 +1431,36 @@ impl<'a> KernelVm<'a> {
                 Ok(KVal::Unknown)
             }
             HirExpr::Deref { expr: inner, .. } => {
-                if let HirExpr::Ident { name, .. } = inner.as_ref()
-                    && let Some(KVal::StackAddr(target_cid)) = self.read_var(env, name).cloned()
-                {
-                    return Ok(self.cells.get(target_cid).cloned().unwrap_or(KVal::Unknown));
-                }
-                if self.spec.has_manual_memory
-                    && let Some(ptr_var) = deref_ident(inner)
-                {
-                    let c = self.check_ptr_deref(file_id, &ptr_var, line, env);
+                let iv = self.eval_expr(file_id, inner, line, env, depth)?;
+                if self.spec.has_manual_memory {
+                    let label = deref_ident(inner).unwrap_or_else(|| "*".to_string());
+                    let c = self.check_kval_deref(file_id, &iv, &label, line);
                     if !matches!(c, Control::Next) {
                         return Err(c);
                     }
                 }
-                let iv = self.eval_expr(file_id, inner, line, env, depth)?;
-                if let KVal::StackAddr(target_cid) = iv {
-                    return Ok(self.cells.get(target_cid).cloned().unwrap_or(KVal::Unknown));
+                match iv {
+                    KVal::StackAddr(target_cid) => {
+                        Ok(self.cells.get(target_cid).cloned().unwrap_or(KVal::Unknown))
+                    }
+                    KVal::Ptr(bid) => Ok(self
+                        .heap
+                        .get(bid)
+                        .and_then(|b| b.elements.get(&0))
+                        .cloned()
+                        .unwrap_or(KVal::Unknown)),
+                    _ => Ok(KVal::Unknown),
                 }
-                Ok(KVal::Unknown)
             }
             HirExpr::Field { base, field, .. } => {
-                if self.spec.has_manual_memory
-                    && let Some(ptr_var) = deref_ident(base)
-                {
-                    let c = self.check_ptr_deref(file_id, &ptr_var, line, env);
+                let bv = self.eval_expr(file_id, base, line, env, depth)?;
+                if self.spec.has_manual_memory {
+                    let label = deref_ident(base).unwrap_or_else(|| "*".to_string());
+                    let c = self.check_kval_deref(file_id, &bv, &label, line);
                     if !matches!(c, Control::Next) {
                         return Err(c);
                     }
                 }
-                let bv = self.eval_expr(file_id, base, line, env, depth)?;
                 Ok(match bv {
                     KVal::Record(inner) => KVal::Record(inner),
                     KVal::Obj { fields, .. } => fields.get(field).cloned().unwrap_or(KVal::Unknown),
@@ -1364,6 +1477,19 @@ impl<'a> KernelVm<'a> {
                 let bv = self.eval_expr(file_id, base, line, env, depth)?;
                 Ok(match bv {
                     KVal::Record(inner) => KVal::Record(inner),
+                    KVal::Ptr(bid) => {
+                        if let Some(i) = idx_val.as_int()
+                            && let Ok(u) = usize::try_from(i)
+                        {
+                            self.heap
+                                .get(bid)
+                                .and_then(|b| b.elements.get(&u))
+                                .cloned()
+                                .unwrap_or(KVal::Unknown)
+                        } else {
+                            KVal::Unknown
+                        }
+                    }
                     KVal::Map(m) => idx_val
                         .as_str()
                         .and_then(|k| m.get(k).cloned())
@@ -1470,6 +1596,14 @@ impl<'a> KernelVm<'a> {
                         None => Ok(KVal::Unknown),
                     };
                 }
+                if *op == BinOp::NullCoalesce {
+                    let lv = self.eval_expr(file_id, left, line, env, depth)?;
+                    return match lv {
+                        KVal::Null => self.eval_expr(file_id, right, line, env, depth),
+                        KVal::Unknown => Ok(KVal::Unknown),
+                        other => Ok(other),
+                    };
+                }
                 let lv = self.eval_expr(file_id, left, line, env, depth)?;
                 let rv = self.eval_expr(file_id, right, line, env, depth)?;
                 self.eval_binary_vals(file_id, *op, lv, rv, line)
@@ -1516,10 +1650,29 @@ impl<'a> KernelVm<'a> {
             } => {
                 let v = self.eval_expr(file_id, inner, line, env, depth)?;
                 let lang = self.graph.files[file_id].language;
+                let parsed = parse_type(lang, ty);
                 if let KVal::SignedI32(i) = v
-                    && !is_signed_i32_type(&parse_type(lang, ty))
+                    && !is_signed_i32_type(&parsed)
                 {
                     return Ok(KVal::Int(i128::from(i)));
+                }
+                if parsed.is_primitive_scalar() && v.as_str().is_some() {
+                    return Ok(match parsed.kind {
+                        HirTypeKind::Bool => v.as_bool().map_or(KVal::Unknown, KVal::Bool),
+                        HirTypeKind::SignedInt(_)
+                        | HirTypeKind::UnsignedInt(_)
+                        | HirTypeKind::Float(_) => {
+                            let s = v.as_str().unwrap_or("").trim();
+                            if let Ok(i) = s.parse::<i128>() {
+                                KVal::Int(i)
+                            } else if matches!(lang, "php" | "php_only") {
+                                KVal::Int(0)
+                            } else {
+                                KVal::Unknown
+                            }
+                        }
+                        _ => KVal::Unknown,
+                    });
                 }
                 Ok(v)
             }
@@ -1759,7 +1912,7 @@ impl<'a> KernelVm<'a> {
         line: u32,
     ) -> Result<KVal, Control> {
         match op {
-            BinOp::Add | BinOp::Concat => {
+            BinOp::Concat => {
                 if let (Some(a), Some(b)) = (lv.as_str(), rv.as_str()) {
                     return Ok(KVal::Str(format!("{a}{b}")));
                 }
@@ -1768,6 +1921,38 @@ impl<'a> KernelVm<'a> {
                 }
                 if let (Some(a), Some(b)) = (lv.as_int(), rv.as_str()) {
                     return Ok(KVal::Str(format!("{a}{b}")));
+                }
+                Ok(KVal::Unknown)
+            }
+            BinOp::Add => {
+                let lang = self.graph.files[file_id].language;
+                let is_php = matches!(lang, "php" | "php_only");
+                if !is_php {
+                    if let (Some(a), Some(b)) = (lv.as_str(), rv.as_str()) {
+                        return Ok(KVal::Str(format!("{a}{b}")));
+                    }
+                    if matches!(
+                        lang,
+                        "javascript" | "typescript" | "java" | "csharp" | "kotlin"
+                    ) {
+                        if let (Some(a), Some(b)) = (lv.as_str(), rv.as_int()) {
+                            return Ok(KVal::Str(format!("{a}{b}")));
+                        }
+                        if let (Some(a), Some(b)) = (lv.as_int(), rv.as_str()) {
+                            return Ok(KVal::Str(format!("{a}{b}")));
+                        }
+                    }
+                } else if lv.as_str().is_some() || rv.as_str().is_some() {
+                    let a = lv
+                        .as_int()
+                        .or_else(|| lv.as_str().map(|s| s.trim().parse::<i128>().unwrap_or(0)));
+                    let b = rv
+                        .as_int()
+                        .or_else(|| rv.as_str().map(|s| s.trim().parse::<i128>().unwrap_or(0)));
+                    return Ok(match (a, b) {
+                        (Some(x), Some(y)) => x.checked_add(y).map_or(KVal::Unknown, KVal::Int),
+                        _ => KVal::Unknown,
+                    });
                 }
                 if matches!(
                     self.sem.signed_int_overflow,
@@ -1845,15 +2030,15 @@ impl<'a> KernelVm<'a> {
                 }
                 Ok(KVal::Unknown)
             }
-            BinOp::BitAnd => Ok(match (lv.as_int(), rv.as_int()) {
+            BinOp::BitAnd => Ok(match (self.as_int_or_bool(&lv), self.as_int_or_bool(&rv)) {
                 (Some(a), Some(b)) => KVal::Int(a & b),
                 _ => KVal::Unknown,
             }),
-            BinOp::BitOr => Ok(match (lv.as_int(), rv.as_int()) {
+            BinOp::BitOr => Ok(match (self.as_int_or_bool(&lv), self.as_int_or_bool(&rv)) {
                 (Some(a), Some(b)) => KVal::Int(a | b),
                 _ => KVal::Unknown,
             }),
-            BinOp::BitXor => Ok(match (lv.as_int(), rv.as_int()) {
+            BinOp::BitXor => Ok(match (self.as_int_or_bool(&lv), self.as_int_or_bool(&rv)) {
                 (Some(a), Some(b)) => KVal::Int(a ^ b),
                 _ => KVal::Unknown,
             }),
@@ -1865,13 +2050,50 @@ impl<'a> KernelVm<'a> {
                 (Some(a), Some(b)) if (0..64).contains(&b) => KVal::Int(a >> (b as u32)),
                 _ => KVal::Unknown,
             }),
-            BinOp::Eq => Ok(match (&lv, &rv) {
+            BinOp::Eq | BinOp::Is => Ok(match (&lv, &rv) {
                 (KVal::Unknown, _) | (_, KVal::Unknown) => KVal::Unknown,
                 _ => KVal::Bool(vals_equal(&lv, &rv)),
             }),
-            BinOp::Ne => Ok(match (&lv, &rv) {
+            BinOp::Ne | BinOp::IsNot => Ok(match (&lv, &rv) {
                 (KVal::Unknown, _) | (_, KVal::Unknown) => KVal::Unknown,
                 _ => KVal::Bool(!vals_equal(&lv, &rv)),
+            }),
+            BinOp::In | BinOp::NotIn => {
+                let negate = op == BinOp::NotIn;
+                if let (Some(needle), Some(haystack)) = (lv.as_str(), rv.as_str()) {
+                    let found = haystack.contains(needle);
+                    return Ok(KVal::Bool(if negate { !found } else { found }));
+                }
+                match &rv {
+                    KVal::List(elems) => {
+                        if matches!(lv, KVal::Unknown) {
+                            return Ok(KVal::Unknown);
+                        }
+                        if elems
+                            .iter()
+                            .any(|e| !matches!(e, KVal::Unknown) && vals_equal(&lv, e))
+                        {
+                            return Ok(KVal::Bool(!negate));
+                        }
+                        if elems.iter().any(|e| matches!(e, KVal::Unknown)) {
+                            return Ok(KVal::Unknown);
+                        }
+                        Ok(KVal::Bool(negate))
+                    }
+                    KVal::Map(m) => {
+                        let Some(key) = lv.as_str() else {
+                            return Ok(KVal::Unknown);
+                        };
+                        let found = m.contains_key(key);
+                        Ok(KVal::Bool(if negate { !found } else { found }))
+                    }
+                    _ => Ok(KVal::Unknown),
+                }
+            }
+            BinOp::NullCoalesce => Ok(match lv {
+                KVal::Null => rv,
+                KVal::Unknown => KVal::Unknown,
+                other => other,
             }),
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 if let (Some(a), Some(b)) = (lv.as_int(), rv.as_int()) {
@@ -2232,20 +2454,26 @@ impl<'a> KernelVm<'a> {
         Ok(KVal::Unknown)
     }
 
-    fn check_ptr_deref(&self, file_id: usize, var: &str, line: u32, env: &Env) -> Control {
-        let Some(v) = self.read_var(env, var) else {
-            return Control::Next;
-        };
+    fn as_int_or_bool(&self, v: &KVal) -> Option<i128> {
+        if self.spec.has_manual_memory
+            && let KVal::Bool(b) = v
+        {
+            return Some(i128::from(*b));
+        }
+        v.as_int()
+    }
+
+    fn check_kval_deref(&self, file_id: usize, val: &KVal, label: &str, line: u32) -> Control {
         let path = self.graph.files[file_id].path.clone();
-        match v {
+        match val {
             KVal::Null if self.spec.null_deref_is_corruption => Control::Fault(ConcreteFault {
                 file: path,
                 line,
                 kind: ViolationKind::NullDeref,
                 summary: format!(
-                    "Concrete HIR replay dereferenced NULL pointer `{var}` at line {line}"
+                    "Concrete HIR replay dereferenced NULL pointer `{label}` at line {line}"
                 ),
-                eval_detail: format!("{var}=NULL -> *{var}@L{line}"),
+                eval_detail: format!("{label}=NULL -> *{label}@L{line}"),
             }),
             KVal::Ptr(bid) => {
                 if let Some(block) = self.heap.get(*bid)
@@ -2256,15 +2484,22 @@ impl<'a> KernelVm<'a> {
                         line,
                         kind: ViolationKind::UseAfterFree,
                         summary: format!(
-                            "Concrete HIR replay dereferenced freed `{var}` (freed at L{free_line}, used at L{line})"
+                            "Concrete HIR replay dereferenced freed `{label}` (freed at L{free_line}, used at L{line})"
                         ),
-                        eval_detail: format!("free({var})@L{free_line} -> *{var}@L{line}"),
+                        eval_detail: format!("free({label})@L{free_line} -> *{label}@L{line}"),
                     });
                 }
                 Control::Next
             }
             _ => Control::Next,
         }
+    }
+
+    fn check_ptr_deref(&self, file_id: usize, var: &str, line: u32, env: &Env) -> Control {
+        let Some(v) = self.read_var(env, var) else {
+            return Control::Next;
+        };
+        self.check_kval_deref(file_id, v, var, line)
     }
 
     fn resolve_expr_type(&self, file_id: usize, env: &Env, expr: &HirExpr) -> Option<HirType> {
@@ -2600,8 +2835,24 @@ fn eval_literal(lit: &HirLiteral) -> KVal {
     }
 }
 
+fn assign_to_bin_op(op: AssignOp) -> Option<BinOp> {
+    match op {
+        AssignOp::AddAssign | AssignOp::ConcatAssign => Some(BinOp::Add),
+        AssignOp::SubAssign => Some(BinOp::Sub),
+        AssignOp::MulAssign => Some(BinOp::Mul),
+        AssignOp::DivAssign => Some(BinOp::Div),
+        AssignOp::ModAssign => Some(BinOp::Mod),
+        AssignOp::BitOrAssign => Some(BinOp::BitOr),
+        AssignOp::BitAndAssign => Some(BinOp::BitAnd),
+        AssignOp::NullCoalesceAssign => Some(BinOp::NullCoalesce),
+        AssignOp::Assign => None,
+    }
+}
+
 fn vals_equal(a: &KVal, b: &KVal) -> bool {
     match (a, b) {
+        (KVal::Record(x), y) => vals_equal(x, y),
+        (x, KVal::Record(y)) => vals_equal(x, y),
         (KVal::Int(x), KVal::Int(y)) => x == y,
         (KVal::SignedI32(x), KVal::SignedI32(y)) => x == y,
         (KVal::SignedI32(x), KVal::Int(y)) | (KVal::Int(y), KVal::SignedI32(x)) => {

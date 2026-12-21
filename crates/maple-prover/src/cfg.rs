@@ -10,12 +10,17 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use ironoak_hir::{
-    AssignOp, BinOp, HirExpr, HirLiteral, HirStmt, HirTarget, HirTemplatePart, Span, UnaryOp,
-    classify_type, parse_c_fixed_array_len, parse_type,
+    AssignOp, BinOp, HirArg, HirExpr, HirLiteral, HirStmt, HirTarget, HirTemplatePart, Span,
+    UnaryOp, classify_type, parse_c_fixed_array_len, parse_type,
 };
 use maple_core::CodeGraph;
 use maple_core::axioms::{self, LangLitToken};
 use maple_core::preproc::PpConstraint;
+
+use crate::solver::{
+    self, AffineExpr, ConstraintSet, LinearConstraint, MAX_SOLVED_MODELS, RelOp, SolveResult,
+    SolverGoal,
+};
 
 const MAX_AST_WALK_DEPTH: usize = 64;
 const MAX_CFG_BLOCKS: usize = 4_096;
@@ -23,6 +28,9 @@ const MAX_SLICE_VISITS: usize = 128;
 const MAX_SLICE_PATHS: usize = 8;
 const MAX_HINTS_PER_VAR: usize = 6;
 const MAX_ALIAS_HOPS: usize = 8;
+const MAX_EXT_GLOBALS: usize = 4;
+const MAX_DISJUNCTS: usize = 4;
+const MAX_SITE_GOALS_PER_SITE: usize = 4;
 
 /// Index into [`ProverCfg::blocks`]. `BlockId(0)` is always the function entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -36,6 +44,7 @@ pub enum DefRhs {
     LitStr(String),
     LitBool(bool),
     LitNull,
+    Affine(AffineExpr),
     Other,
 }
 
@@ -138,6 +147,35 @@ impl PathHints {
     }
 }
 
+/// Concrete affine expression metadata attached to a [`HazardSite`] for solver goals.
+#[derive(Clone, Debug)]
+pub enum SiteGoalHint {
+    Index {
+        index: AffineExpr,
+        cap_hint: Option<usize>,
+        def_limit: usize,
+    },
+    Div {
+        denom: AffineExpr,
+        def_limit: usize,
+    },
+    Arith {
+        op: BinOp,
+        lhs: AffineExpr,
+        rhs: AffineExpr,
+        def_limit: usize,
+    },
+}
+
+/// Outcome of bounded path-sensitive constraint solving for a target block or site.
+#[derive(Clone, Debug, Default)]
+pub struct PathSolveOutcome {
+    pub models: Vec<HashMap<String, i128>>,
+    /// True iff every explored path to the target block is provably infeasible (UNSAT)
+    /// without loop back-edge, address-taken, or search-budget uncertainty.
+    pub all_paths_unsat: bool,
+}
+
 /// Normalized post-HIR control-flow graph for a single entry body.
 #[derive(Clone, Debug)]
 pub struct ProverCfg {
@@ -147,20 +185,43 @@ pub struct ProverCfg {
     pub alloc_count: usize,
     pub array_caps: Vec<usize>,
     pub has_uninit_decl: bool,
+    /// True iff any reachable block (or resolved callee at `call_depth < 2`) assigns `NULL`.
+    pub has_null_def: bool,
+    /// Undeclared scripting superglobals / externally-imported objects referenced in entry body.
+    pub external_globals: Vec<String>,
+    /// Fixed-length array capacities indexed by declared variable name.
+    pub var_array_caps: HashMap<String, usize>,
+    /// Target affine goal expressions keyed by [`HazardSite`].
+    pub site_goals: HashMap<HazardSite, Vec<SiteGoalHint>>,
     dist_from_entry: Vec<u32>,
+    loop_blocks: Vec<bool>,
+    addr_taken_vars: HashSet<String>,
+    capped: bool,
 }
 
 impl ProverCfg {
     /// Lowers `stmts` (from `file_id` in `graph`) into a [`ProverCfg`], computing
     /// reachability from entry `BlockId(0)` and pruning dead hazard sites.
     pub fn build(graph: &CodeGraph, file_id: usize, stmts: &[HirStmt]) -> Self {
+        Self::build_with_params(graph, file_id, &[], stmts)
+    }
+
+    /// Lowers `stmts` into a [`ProverCfg`] while also collecting undeclared/external
+    /// global identifiers (excluding `params`) for scripting/web entry points.
+    pub fn build_with_params(
+        graph: &CodeGraph,
+        file_id: usize,
+        params: &[String],
+        stmts: &[HirStmt],
+    ) -> Self {
         let mut b = CfgBuilder::new(graph, file_id);
         let entry = BlockId(0);
         let end = b.lower_stmts(stmts, Some(entry), 0);
         if let Some(end_bb) = end {
             b.terminate(end_bb, Terminator::Return);
         }
-        b.finish()
+        let external_globals = collect_external_globals(graph, file_id, params, stmts);
+        b.finish(external_globals)
     }
 
     /// Returns `true` iff `bb` is reachable from `BlockId(0)`.
@@ -189,18 +250,185 @@ impl ProverCfg {
             return hints;
         }
 
-        let paths = self.collect_backward_paths(target_bb);
+        let (paths, _) = self.collect_backward_paths(target_bb);
         for path in &paths {
             self.extract_hints_along_path(path, &mut hints);
         }
         hints
     }
 
-    fn collect_backward_paths(&self, target_bb: BlockId) -> Vec<Vec<BlockId>> {
+    /// Walks bounded backward paths from `BlockId(0)` to `target_bb`, tracks symbolic
+    /// affine substitutions forward along each path, collects branch/switch linear
+    /// constraints, conjoins optional `goal`, and returns up to [`MAX_SOLVED_MODELS`]
+    /// concrete satisfying models.
+    pub fn solve_target_models(
+        &self,
+        target_bb: BlockId,
+        goal: Option<SolverGoal>,
+    ) -> Vec<HashMap<String, i128>> {
+        self.solve_target(target_bb, goal.as_ref(), None, true)
+            .models
+    }
+
+    /// Path-sensitive constraint solver with UNSAT-pruning tracking for `target_bb`.
+    pub fn solve_target(
+        &self,
+        target_bb: BlockId,
+        goal: Option<&SolverGoal>,
+        def_limit: Option<usize>,
+        clamp_i32: bool,
+    ) -> PathSolveOutcome {
+        if !self.is_reachable(target_bb) {
+            return PathSolveOutcome {
+                models: Vec::new(),
+                all_paths_unsat: true,
+            };
+        }
+
+        let (paths, complete) = self.collect_backward_paths(target_bb);
+        if paths.is_empty() {
+            return PathSolveOutcome::default();
+        }
+
+        let mut models: Vec<HashMap<String, i128>> = Vec::with_capacity(MAX_SOLVED_MODELS);
+        let mut all_paths_provably_unsat = !self.capped && complete;
+
+        for path in &paths {
+            let has_loop = path
+                .iter()
+                .any(|bb| self.loop_blocks.get(bb.0).copied().unwrap_or(false));
+            let (path_disjuncts, sym_env, path_has_addr_taken) =
+                self.collect_path_constraints(path, def_limit);
+            let can_trust_unsat = !has_loop && !path_has_addr_taken;
+
+            let subst_goal = goal.and_then(|g| substitute_goal(g, &sym_env));
+            let mut this_path_all_disjuncts_unsat = can_trust_unsat && !path_disjuncts.is_empty();
+
+            for path_cs in &path_disjuncts {
+                // First check pure path feasibility (without goal) for sound UNSAT pruning.
+                let path_only_unsat = match solver::solve(path_cs) {
+                    SolveResult::Unsat => true,
+                    SolveResult::Sat(_) | SolveResult::Unknown => false,
+                };
+                if path_only_unsat {
+                    continue;
+                }
+                this_path_all_disjuncts_unsat = false;
+
+                // Skip invoking the solver when there are neither path constraints nor a goal.
+                if path_cs.is_empty() && subst_goal.is_none() {
+                    continue;
+                }
+
+                if let SolveResult::Sat(ms) =
+                    solver::solve_with_goal(path_cs, subst_goal.as_ref(), clamp_i32)
+                {
+                    for m in ms {
+                        let filtered = strip_fresh_vars(&m);
+                        if !filtered.is_empty()
+                            && models.len() < MAX_SOLVED_MODELS
+                            && !models.contains(&filtered)
+                        {
+                            models.push(filtered);
+                        }
+                    }
+                }
+            }
+
+            if !this_path_all_disjuncts_unsat {
+                all_paths_provably_unsat = false;
+            }
+            if models.len() >= MAX_SOLVED_MODELS {
+                all_paths_provably_unsat = false;
+                break;
+            }
+        }
+
+        let all_paths_unsat = all_paths_provably_unsat && models.is_empty();
+        PathSolveOutcome {
+            models,
+            all_paths_unsat,
+        }
+    }
+
+    /// Solves path + target hazard constraints for a specific [`HazardSite`].
+    pub fn solve_site(
+        &self,
+        site: HazardSite,
+        fallback_cap: Option<usize>,
+        clamp_i32: bool,
+    ) -> PathSolveOutcome {
+        let Some(goal_hints) = self.site_goals.get(&site) else {
+            return self.solve_target(site.bb, None, None, clamp_i32);
+        };
+        if goal_hints.is_empty() {
+            return self.solve_target(site.bb, None, None, clamp_i32);
+        }
+
+        let mut models: Vec<HashMap<String, i128>> = Vec::with_capacity(MAX_SOLVED_MODELS);
+        let mut all_unsat = true;
+
+        for hint in goal_hints {
+            let (goal, def_limit) = match hint {
+                SiteGoalHint::Index {
+                    index,
+                    cap_hint,
+                    def_limit,
+                } => (
+                    SolverGoal::IndexOob {
+                        index: index.clone(),
+                        cap: cap_hint.or(fallback_cap).map(|c| c as i128),
+                    },
+                    *def_limit,
+                ),
+                SiteGoalHint::Div { denom, def_limit } => (
+                    SolverGoal::DivZero {
+                        denom: denom.clone(),
+                    },
+                    *def_limit,
+                ),
+                SiteGoalHint::Arith {
+                    op,
+                    lhs,
+                    rhs,
+                    def_limit,
+                } => (
+                    SolverGoal::SignedOverflow {
+                        op: *op,
+                        lhs: lhs.clone(),
+                        rhs: rhs.clone(),
+                    },
+                    *def_limit,
+                ),
+            };
+
+            let res = self.solve_target(site.bb, Some(&goal), Some(def_limit), clamp_i32);
+            if !res.all_paths_unsat {
+                all_unsat = false;
+            }
+            for m in res.models {
+                if models.len() < MAX_SOLVED_MODELS && !models.contains(&m) {
+                    models.push(m);
+                }
+            }
+            if models.len() >= MAX_SOLVED_MODELS {
+                break;
+            }
+        }
+
+        let all_paths_unsat = all_unsat && models.is_empty();
+        PathSolveOutcome {
+            models,
+            all_paths_unsat,
+        }
+    }
+
+    fn collect_backward_paths(&self, target_bb: BlockId) -> (Vec<Vec<BlockId>>, bool) {
         let mut paths = Vec::new();
         let mut in_path = vec![false; self.blocks.len()];
         let mut cur_path = Vec::with_capacity(16);
         let mut visits = 0usize;
+        let mut truncated = false;
 
         in_path[target_bb.0] = true;
         cur_path.push(target_bb);
@@ -210,8 +438,9 @@ impl ProverCfg {
             &mut cur_path,
             &mut visits,
             &mut paths,
+            &mut truncated,
         );
-        paths
+        (paths, !truncated)
     }
 
     fn dfs_backward(
@@ -221,8 +450,10 @@ impl ProverCfg {
         cur_path: &mut Vec<BlockId>,
         visits: &mut usize,
         paths: &mut Vec<Vec<BlockId>>,
+        truncated: &mut bool,
     ) {
         if *visits >= MAX_SLICE_VISITS || paths.len() >= MAX_SLICE_PATHS {
+            *truncated = true;
             return;
         }
         *visits += 1;
@@ -246,14 +477,119 @@ impl ProverCfg {
 
         for pred in preds {
             if *visits >= MAX_SLICE_VISITS || paths.len() >= MAX_SLICE_PATHS {
+                *truncated = true;
                 break;
             }
             in_path[pred.0] = true;
             cur_path.push(pred);
-            self.dfs_backward(pred, in_path, cur_path, visits, paths);
+            self.dfs_backward(pred, in_path, cur_path, visits, paths, truncated);
             cur_path.pop();
             in_path[pred.0] = false;
         }
+    }
+
+    fn collect_path_constraints(
+        &self,
+        path: &[BlockId],
+        def_limit: Option<usize>,
+    ) -> (Vec<ConstraintSet>, HashMap<String, AffineExpr>, bool) {
+        let mut sym_env: HashMap<String, AffineExpr> = HashMap::new();
+        let mut fresh_counter = 0usize;
+        let mut disjuncts = vec![ConstraintSet::new()];
+        let mut touches_addr_taken = false;
+
+        for (step_idx, &bb) in path.iter().enumerate() {
+            let is_last = step_idx + 1 == path.len();
+            let defs_slice = if is_last {
+                let lim = def_limit.unwrap_or(self.blocks[bb.0].defs.len());
+                &self.blocks[bb.0].defs[..lim.min(self.blocks[bb.0].defs.len())]
+            } else {
+                &self.blocks[bb.0].defs[..]
+            };
+
+            for (var, rhs) in defs_slice {
+                apply_def_to_sym_env(&mut sym_env, var, rhs, &mut fresh_counter);
+            }
+
+            if is_last {
+                break;
+            }
+            let next_bb = path[step_idx + 1];
+            match &self.blocks[bb.0].term {
+                Terminator::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } => {
+                    if then_bb == else_bb {
+                        continue;
+                    }
+                    let want_true = if next_bb == *then_bb {
+                        true
+                    } else if next_bb == *else_bb {
+                        false
+                    } else {
+                        continue;
+                    };
+                    extract_linear_cond(cond, want_true, &sym_env, &mut disjuncts, 0);
+                }
+                Terminator::Switch {
+                    scrutinee,
+                    arms,
+                    default_bb,
+                } => {
+                    let Some(scrut_aff) =
+                        AffineExpr::from_hir_expr(scrutinee).and_then(|e| e.substitute(&sym_env))
+                    else {
+                        continue;
+                    };
+                    let mut matched_arm = false;
+                    let mut matched_pats: Vec<&HirExpr> = Vec::new();
+                    let mut all_pats: Vec<&HirExpr> = Vec::new();
+                    for (pats, arm_bb) in arms {
+                        for pat in pats {
+                            all_pats.push(pat);
+                            if *arm_bb == next_bb {
+                                matched_arm = true;
+                                matched_pats.push(pat);
+                            }
+                        }
+                    }
+                    if matched_arm {
+                        apply_switch_match(&scrut_aff, &matched_pats, &sym_env, &mut disjuncts);
+                    } else if next_bb == *default_bb {
+                        for pat in all_pats {
+                            if let Some(p_aff) =
+                                AffineExpr::from_hir_expr(pat).and_then(|e| e.substitute(&sym_env))
+                                && let Some(c) =
+                                    LinearConstraint::from_exprs(&scrut_aff, RelOp::Ne, &p_aff)
+                            {
+                                for cs in &mut disjuncts {
+                                    cs.push(c.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                Terminator::Goto(_) | Terminator::Return | Terminator::Throw | Terminator::Exit => {
+                }
+            }
+        }
+
+        if !self.addr_taken_vars.is_empty() {
+            for cs in &disjuncts {
+                if cs
+                    .vars()
+                    .iter()
+                    .any(|v| self.addr_taken_vars.contains(v.as_str()))
+                {
+                    touches_addr_taken = true;
+                    break;
+                }
+            }
+        }
+
+        (disjuncts, sym_env, touches_addr_taken)
     }
 
     fn extract_hints_along_path(&self, path: &[BlockId], hints: &mut PathHints) {
@@ -280,6 +616,7 @@ impl ProverCfg {
                     | DefRhs::LitStr(_)
                     | DefRhs::LitBool(_)
                     | DefRhs::LitNull
+                    | DefRhs::Affine(_)
                     | DefRhs::Other => {
                         alias_env.remove(var);
                     }
@@ -378,6 +715,12 @@ struct CfgBuilder<'a> {
     block_allocs: Vec<usize>,
     block_caps: Vec<Vec<usize>>,
     block_uninit: Vec<bool>,
+    block_has_null_def: Vec<bool>,
+    loop_blocks: Vec<bool>,
+    var_array_caps: HashMap<String, usize>,
+    site_goals: HashMap<HazardSite, Vec<SiteGoalHint>>,
+    addr_taken_vars: HashSet<String>,
+    callee_arg_stack: Vec<HashMap<String, AffineExpr>>,
     sites: Vec<HazardSite>,
     labels: HashMap<String, BlockId>,
     loop_stack: Vec<LoopTarget>,
@@ -395,6 +738,12 @@ impl<'a> CfgBuilder<'a> {
             block_allocs: Vec::with_capacity(16),
             block_caps: Vec::with_capacity(16),
             block_uninit: Vec::with_capacity(16),
+            block_has_null_def: Vec::with_capacity(16),
+            loop_blocks: Vec::with_capacity(16),
+            var_array_caps: HashMap::new(),
+            site_goals: HashMap::new(),
+            addr_taken_vars: HashSet::new(),
+            callee_arg_stack: Vec::new(),
             sites: Vec::new(),
             labels: HashMap::new(),
             loop_stack: Vec::new(),
@@ -421,6 +770,8 @@ impl<'a> CfgBuilder<'a> {
         self.block_allocs.push(0);
         self.block_caps.push(Vec::new());
         self.block_uninit.push(false);
+        self.block_has_null_def.push(false);
+        self.loop_blocks.push(false);
         id
     }
 
@@ -448,6 +799,9 @@ impl<'a> CfgBuilder<'a> {
     }
 
     fn record_def(&mut self, bb: BlockId, var: String, rhs: DefRhs) {
+        if matches!(rhs, DefRhs::LitNull) {
+            self.block_has_null_def[bb.0] = true;
+        }
         if !self.capped {
             self.blocks[bb.0].defs.push((var, rhs));
         }
@@ -455,6 +809,22 @@ impl<'a> CfgBuilder<'a> {
 
     fn push_site(&mut self, bb: BlockId, line: u32, kind: HazardKind) {
         self.sites.push(HazardSite { bb, line, kind });
+    }
+
+    fn push_site_goal(&mut self, bb: BlockId, line: u32, kind: HazardKind, hint: SiteGoalHint) {
+        let site = HazardSite { bb, line, kind };
+        let entry = self.site_goals.entry(site).or_default();
+        if entry.len() < MAX_SITE_GOALS_PER_SITE {
+            entry.push(hint);
+        }
+    }
+
+    fn affine_in_current_scope(&self, expr: &HirExpr) -> Option<AffineExpr> {
+        let raw = AffineExpr::from_hir_expr(expr)?;
+        match self.callee_arg_stack.last() {
+            Some(map) => raw.substitute(map),
+            None => Some(raw),
+        }
     }
 
     fn stmt_pp(&self, stmt: &HirStmt) -> &[PpConstraint] {
@@ -548,6 +918,7 @@ impl<'a> CfgBuilder<'a> {
                         })
                     {
                         self.block_caps[bb.0].push(cap);
+                        self.var_array_caps.insert(var.clone(), cap);
                     }
                     if init.is_none()
                         && ty
@@ -604,11 +975,7 @@ impl<'a> CfgBuilder<'a> {
                     ..
                 } = expr
                 {
-                    let rhs = if *op == AssignOp::Assign {
-                        classify_def_rhs(value)
-                    } else {
-                        DefRhs::Other
-                    };
+                    let rhs = classify_compound_def_rhs(var, *op, value);
                     self.record_def(bb, var.clone(), rhs);
                 }
                 if is_c_exit_expr(expr) {
@@ -811,6 +1178,9 @@ impl<'a> CfgBuilder<'a> {
                 } else {
                     header_bb
                 };
+                self.loop_blocks[header_bb.0] = true;
+                self.loop_blocks[body_bb.0] = true;
+                self.loop_blocks[update_bb.0] = true;
 
                 if let Some(HirTarget::Ident(iv)) = iter_var {
                     self.record_def(body_bb, iv.clone(), DefRhs::Other);
@@ -1048,12 +1418,10 @@ impl<'a> CfgBuilder<'a> {
                 if span_txt.starts_with('*') || gf.line_text(line).trim_start().starts_with('*') {
                     self.push_site(bb, line, HazardKind::Deref);
                 } else if record_defs {
-                    let rhs = if op == AssignOp::Assign {
-                        classify_def_rhs(value)
-                    } else {
-                        DefRhs::Other
-                    };
+                    let rhs = classify_compound_def_rhs(var, op, value);
                     self.record_def(bb, var.clone(), rhs);
+                } else if matches!(classify_def_rhs(value), DefRhs::LitNull) {
+                    self.block_has_null_def[bb.0] = true;
                 }
             }
             HirTarget::Field { base, .. } => {
@@ -1070,6 +1438,21 @@ impl<'a> CfgBuilder<'a> {
                     self.push_site(bb, line, HazardKind::Redirect);
                 }
                 self.push_site(bb, line, HazardKind::IndexWrite);
+                if let Some(idx_aff) = self.affine_in_current_scope(index) {
+                    let cap_hint =
+                        extract_ident(base).and_then(|n| self.var_array_caps.get(n).copied());
+                    let def_limit = self.blocks[bb.0].defs.len();
+                    self.push_site_goal(
+                        bb,
+                        line,
+                        HazardKind::IndexWrite,
+                        SiteGoalHint::Index {
+                            index: idx_aff,
+                            cap_hint,
+                            def_limit,
+                        },
+                    );
+                }
                 self.push_site(bb, line, HazardKind::Deref);
                 self.collect_expr_sites(file_id, base, bb, line, call_depth, ast_depth + 1);
                 self.collect_expr_sites(file_id, index, bb, line, call_depth, ast_depth + 1);
@@ -1106,6 +1489,7 @@ impl<'a> CfgBuilder<'a> {
                             })
                         {
                             self.block_caps[caller_bb.0].push(cap);
+                            self.var_array_caps.insert(var.clone(), cap);
                         }
                         if init.is_none()
                             && ty.as_deref().is_some_and(|t| {
@@ -1118,6 +1502,9 @@ impl<'a> CfgBuilder<'a> {
                         }
                     }
                     if let Some(expr) = init {
+                        if matches!(classify_def_rhs(expr), DefRhs::LitNull) {
+                            self.block_has_null_def[caller_bb.0] = true;
+                        }
                         self.collect_expr_sites(
                             file_id,
                             expr,
@@ -1156,6 +1543,11 @@ impl<'a> CfgBuilder<'a> {
                     });
                 }
                 HirStmt::Expr { expr, .. } => {
+                    if let HirExpr::AssignExpr { value, .. } = expr
+                        && matches!(classify_def_rhs(value), DefRhs::LitNull)
+                    {
+                        self.block_has_null_def[caller_bb.0] = true;
+                    }
                     self.collect_expr_sites(
                         file_id,
                         expr,
@@ -1410,6 +1802,21 @@ impl<'a> CfgBuilder<'a> {
             }
             HirExpr::Index { base, index, .. } => {
                 self.push_site(bb, line, HazardKind::IndexRead);
+                if let Some(idx_aff) = self.affine_in_current_scope(index) {
+                    let cap_hint =
+                        extract_ident(base).and_then(|n| self.var_array_caps.get(n).copied());
+                    let def_limit = self.blocks[bb.0].defs.len();
+                    self.push_site_goal(
+                        bb,
+                        line,
+                        HazardKind::IndexRead,
+                        SiteGoalHint::Index {
+                            index: idx_aff,
+                            cap_hint,
+                            def_limit,
+                        },
+                    );
+                }
                 self.push_site(bb, line, HazardKind::Deref);
                 self.collect_expr_sites(file_id, base, bb, line, call_depth, ast_depth + 1);
                 self.collect_expr_sites(file_id, index, bb, line, call_depth, ast_depth + 1);
@@ -1445,9 +1852,35 @@ impl<'a> CfgBuilder<'a> {
             } => {
                 if matches!(op, BinOp::Div | BinOp::Mod) {
                     self.push_site(bb, line, HazardKind::Div);
+                    if let Some(denom) = self.affine_in_current_scope(right) {
+                        let def_limit = self.blocks[bb.0].defs.len();
+                        self.push_site_goal(
+                            bb,
+                            line,
+                            HazardKind::Div,
+                            SiteGoalHint::Div { denom, def_limit },
+                        );
+                    }
                 }
                 if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
                     self.push_site(bb, line, HazardKind::Arith);
+                    if let (Some(l_aff), Some(r_aff)) = (
+                        self.affine_in_current_scope(left),
+                        self.affine_in_current_scope(right),
+                    ) {
+                        let def_limit = self.blocks[bb.0].defs.len();
+                        self.push_site_goal(
+                            bb,
+                            line,
+                            HazardKind::Arith,
+                            SiteGoalHint::Arith {
+                                op: *op,
+                                lhs: l_aff,
+                                rhs: r_aff,
+                                def_limit,
+                            },
+                        );
+                    }
                 }
                 self.collect_expr_sites(file_id, left, bb, line, call_depth, ast_depth + 1);
                 self.collect_expr_sites(file_id, right, bb, line, call_depth, ast_depth + 1);
@@ -1507,6 +1940,11 @@ impl<'a> CfgBuilder<'a> {
             // Compile-time `sizeof`/`alignof` does not evaluate its operand.
             HirExpr::SizeOf { .. } => {}
             HirExpr::AddressOf { expr: inner, .. } => {
+                if call_depth == 0
+                    && let Some(name) = extract_ident(inner)
+                {
+                    self.addr_taken_vars.insert(name.to_string());
+                }
                 if let HirExpr::Index { index, .. } = inner.as_ref() {
                     self.collect_expr_sites(file_id, index, bb, line, call_depth, ast_depth + 1);
                 }
@@ -1544,12 +1982,18 @@ impl<'a> CfgBuilder<'a> {
                     && let HirExpr::Ident { name, .. } = callee.as_ref()
                     && let Some((cfid, cfn)) = self.graph.resolve_fn(file_id, name)
                 {
+                    let arg_map = self.build_callee_arg_map(&cfn.params, args);
+                    self.callee_arg_stack.push(arg_map);
                     self.collect_callee_stmts(cfid, &cfn.body, bb, call_depth + 1, ast_depth + 1);
+                    self.callee_arg_stack.pop();
                 } else if call_depth < 2
                     && is_method
                     && let Some((cfid, _, cm)) = self.graph.resolve_method(file_id, None, leaf)
                 {
+                    let arg_map = self.build_callee_arg_map(&cm.params, args);
+                    self.callee_arg_stack.push(arg_map);
                     self.collect_callee_stmts(cfid, &cm.body, bb, call_depth + 1, ast_depth + 1);
+                    self.callee_arg_stack.pop();
                 } else if !args.is_empty() {
                     self.push_site(bb, line, HazardKind::ExtCall);
                     if args.first().is_some_and(|a| {
@@ -1569,7 +2013,24 @@ impl<'a> CfgBuilder<'a> {
         }
     }
 
-    fn finish(mut self) -> ProverCfg {
+    fn build_callee_arg_map(
+        &self,
+        params: &[ironoak_hir::HirParam],
+        args: &[HirArg],
+    ) -> HashMap<String, AffineExpr> {
+        let mut map = HashMap::new();
+        let non_recv = params
+            .iter()
+            .filter(|p| !axioms::is_receiver_ident(&p.name));
+        for (p, a) in non_recv.zip(args.iter()) {
+            if let Some(ae) = self.affine_in_current_scope(&a.value) {
+                map.insert(p.name.clone(), ae);
+            }
+        }
+        map
+    }
+
+    fn finish(mut self, external_globals: Vec<String>) -> ProverCfg {
         let n = self.blocks.len();
         let mut edges: Vec<Vec<BlockId>> = vec![Vec::new(); n];
         for (idx, block) in self.blocks.iter().enumerate() {
@@ -1632,11 +2093,13 @@ impl<'a> CfgBuilder<'a> {
         let mut alloc_count = 0usize;
         let mut array_caps = Vec::new();
         let mut has_uninit_decl = false;
+        let mut has_null_def = false;
         for (idx, &is_reach) in reachable.iter().enumerate() {
             if is_reach {
                 alloc_count += self.block_allocs[idx];
                 array_caps.extend_from_slice(&self.block_caps[idx]);
                 has_uninit_decl |= self.block_uninit[idx];
+                has_null_def |= self.block_has_null_def[idx];
             }
         }
 
@@ -1646,6 +2109,9 @@ impl<'a> CfgBuilder<'a> {
             .filter(|s| reachable.get(s.bb.0).copied().unwrap_or(false))
             .collect();
 
+        self.site_goals
+            .retain(|s, _| reachable.get(s.bb.0).copied().unwrap_or(false));
+
         ProverCfg {
             blocks: self.blocks,
             reachable,
@@ -1653,7 +2119,14 @@ impl<'a> CfgBuilder<'a> {
             alloc_count,
             array_caps,
             has_uninit_decl,
+            has_null_def,
+            external_globals,
+            var_array_caps: self.var_array_caps,
+            site_goals: self.site_goals,
             dist_from_entry,
+            loop_blocks: self.loop_blocks,
+            addr_taken_vars: self.addr_taken_vars,
+            capped: self.capped,
         }
     }
 }
@@ -1710,14 +2183,51 @@ fn classify_def_rhs_inner(expr: &HirExpr, depth: usize) -> DefRhs {
             op: UnaryOp::Neg,
             operand,
             ..
-        } => extract_int_lit(operand)
-            .and_then(i128::checked_neg)
-            .map_or(DefRhs::Other, DefRhs::LitInt),
+        } => {
+            if let Some(k) = extract_int_lit(operand).and_then(i128::checked_neg) {
+                DefRhs::LitInt(k)
+            } else if let Some(ae) = AffineExpr::from_hir_expr(expr) {
+                DefRhs::Affine(ae)
+            } else {
+                DefRhs::Other
+            }
+        }
         HirExpr::Unary {
             op: UnaryOp::Plus,
             operand,
             ..
-        } => extract_int_lit(operand).map_or(DefRhs::Other, DefRhs::LitInt),
+        } => {
+            if let Some(k) = extract_int_lit(operand) {
+                DefRhs::LitInt(k)
+            } else if let Some(ae) = AffineExpr::from_hir_expr(expr) {
+                DefRhs::Affine(ae)
+            } else {
+                DefRhs::Other
+            }
+        }
+        HirExpr::Binary { .. } => match AffineExpr::from_hir_expr(expr) {
+            Some(ae) => match ae.is_const() {
+                Some(c) => DefRhs::LitInt(c),
+                None => DefRhs::Affine(ae),
+            },
+            None => DefRhs::Other,
+        },
+        _ => DefRhs::Other,
+    }
+}
+
+fn classify_compound_def_rhs(var: &str, op: AssignOp, value: &HirExpr) -> DefRhs {
+    match op {
+        AssignOp::Assign => classify_def_rhs(value),
+        AssignOp::AddAssign => AffineExpr::from_hir_expr(value)
+            .and_then(|r| AffineExpr::var(var).add(&r))
+            .map_or(DefRhs::Other, DefRhs::Affine),
+        AssignOp::SubAssign => AffineExpr::from_hir_expr(value)
+            .and_then(|r| AffineExpr::var(var).sub(&r))
+            .map_or(DefRhs::Other, DefRhs::Affine),
+        AssignOp::MulAssign => AffineExpr::from_hir_expr(value)
+            .and_then(|r| r.is_const().and_then(|k| AffineExpr::var(var).scale(k)))
+            .map_or(DefRhs::Other, DefRhs::Affine),
         _ => DefRhs::Other,
     }
 }
@@ -2041,5 +2551,750 @@ fn extract_atomic_cmp(
         && matches!(eff_op, BinOp::Eq | BinOp::Is)
     {
         record_str_hint(var_name, s, alias_env, hints);
+    }
+}
+
+fn fresh_var(counter: &mut usize) -> AffineExpr {
+    let id = *counter;
+    *counter += 1;
+    AffineExpr::var(format!("#{id}"))
+}
+
+fn strip_fresh_vars(model: &HashMap<String, i128>) -> HashMap<String, i128> {
+    model
+        .iter()
+        .filter(|(k, _)| !k.starts_with('#'))
+        .map(|(k, &v)| (k.clone(), v))
+        .collect()
+}
+
+fn apply_def_to_sym_env(
+    sym_env: &mut HashMap<String, AffineExpr>,
+    var: &str,
+    rhs: &DefRhs,
+    fresh_counter: &mut usize,
+) {
+    let resolved = match rhs {
+        DefRhs::Copy(src) => sym_env
+            .get(src)
+            .cloned()
+            .unwrap_or_else(|| AffineExpr::var(src.clone())),
+        DefRhs::LitInt(k) => AffineExpr::constant(*k),
+        DefRhs::LitBool(b) => AffineExpr::constant(i128::from(*b)),
+        DefRhs::Affine(ae) => ae
+            .substitute(sym_env)
+            .unwrap_or_else(|| fresh_var(fresh_counter)),
+        DefRhs::LitStr(_) | DefRhs::LitNull | DefRhs::Other => fresh_var(fresh_counter),
+    };
+    sym_env.insert(var.to_string(), resolved);
+}
+
+fn substitute_goal(goal: &SolverGoal, sym_env: &HashMap<String, AffineExpr>) -> Option<SolverGoal> {
+    match goal {
+        SolverGoal::IndexOob { index, cap } => Some(SolverGoal::IndexOob {
+            index: index.substitute(sym_env)?,
+            cap: *cap,
+        }),
+        SolverGoal::DivZero { denom } => Some(SolverGoal::DivZero {
+            denom: denom.substitute(sym_env)?,
+        }),
+        SolverGoal::SignedOverflow { op, lhs, rhs } => Some(SolverGoal::SignedOverflow {
+            op: *op,
+            lhs: lhs.substitute(sym_env)?,
+            rhs: rhs.substitute(sym_env)?,
+        }),
+    }
+}
+
+fn extract_linear_cond(
+    cond: &HirExpr,
+    want_true: bool,
+    sym_env: &HashMap<String, AffineExpr>,
+    disjuncts: &mut Vec<ConstraintSet>,
+    depth: usize,
+) {
+    if depth >= MAX_AST_WALK_DEPTH {
+        return;
+    }
+    match cond {
+        HirExpr::Unary {
+            op: UnaryOp::Not,
+            operand,
+            ..
+        } => {
+            extract_linear_cond(operand, !want_true, sym_env, disjuncts, depth + 1);
+        }
+        HirExpr::Cast { expr: inner, .. } => {
+            extract_linear_cond(inner, want_true, sym_env, disjuncts, depth + 1);
+        }
+        HirExpr::Binary {
+            op: BinOp::And,
+            left,
+            right,
+            ..
+        } => {
+            if want_true {
+                extract_linear_cond(left, true, sym_env, disjuncts, depth + 1);
+                extract_linear_cond(right, true, sym_env, disjuncts, depth + 1);
+            } else {
+                split_disjunct_cond(left, false, right, false, sym_env, disjuncts, depth + 1);
+            }
+        }
+        HirExpr::Binary {
+            op: BinOp::Or,
+            left,
+            right,
+            ..
+        } => {
+            if !want_true {
+                extract_linear_cond(left, false, sym_env, disjuncts, depth + 1);
+                extract_linear_cond(right, false, sym_env, disjuncts, depth + 1);
+            } else {
+                split_disjunct_cond(left, true, right, true, sym_env, disjuncts, depth + 1);
+            }
+        }
+        HirExpr::Binary {
+            op, left, right, ..
+        } => {
+            let Some(raw_rel) = RelOp::from_binop(*op) else {
+                return;
+            };
+            let rel = if want_true { raw_rel } else { raw_rel.negate() };
+            let (Some(l_aff), Some(r_aff)) = (
+                AffineExpr::from_hir_expr(left).and_then(|e| e.substitute(sym_env)),
+                AffineExpr::from_hir_expr(right).and_then(|e| e.substitute(sym_env)),
+            ) else {
+                return;
+            };
+            if let Some(c) = LinearConstraint::from_exprs(&l_aff, rel, &r_aff) {
+                for cs in disjuncts.iter_mut() {
+                    cs.push(c.clone());
+                }
+            }
+        }
+        _ => {
+            if let Some(name) = extract_ident(cond)
+                && let Some(aff) = AffineExpr::var(name).substitute(sym_env)
+            {
+                let rel = if want_true { RelOp::Ne } else { RelOp::Eq };
+                let c = LinearConstraint::new(aff, rel, 0);
+                for cs in disjuncts.iter_mut() {
+                    cs.push(c.clone());
+                }
+            }
+        }
+    }
+}
+
+fn split_disjunct_cond(
+    left: &HirExpr,
+    left_true: bool,
+    right: &HirExpr,
+    right_true: bool,
+    sym_env: &HashMap<String, AffineExpr>,
+    disjuncts: &mut Vec<ConstraintSet>,
+    depth: usize,
+) {
+    if disjuncts.len() * 2 > MAX_DISJUNCTS {
+        // Sound over-approximation when disjunct budget is full: leave unconstrained.
+        return;
+    }
+    let mut left_branch = disjuncts.clone();
+    let mut right_branch = std::mem::take(disjuncts);
+    extract_linear_cond(left, left_true, sym_env, &mut left_branch, depth);
+    extract_linear_cond(right, right_true, sym_env, &mut right_branch, depth);
+    disjuncts.extend(left_branch);
+    disjuncts.extend(right_branch);
+    disjuncts.truncate(MAX_DISJUNCTS);
+}
+
+fn apply_switch_match(
+    scrut_aff: &AffineExpr,
+    matched_pats: &[&HirExpr],
+    sym_env: &HashMap<String, AffineExpr>,
+    disjuncts: &mut Vec<ConstraintSet>,
+) {
+    let mut pat_constraints: Vec<Vec<LinearConstraint>> = Vec::new();
+    for pat in matched_pats {
+        if let HirExpr::Range {
+            start,
+            end,
+            inclusive,
+            ..
+        } = pat
+        {
+            let mut cs_list = Vec::new();
+            if let Some(s) = start
+                && let Some(sa) = AffineExpr::from_hir_expr(s).and_then(|e| e.substitute(sym_env))
+                && let Some(c) = LinearConstraint::from_exprs(scrut_aff, RelOp::Ge, &sa)
+            {
+                cs_list.push(c);
+            }
+            if let Some(e) = end
+                && let Some(ea) = AffineExpr::from_hir_expr(e).and_then(|e| e.substitute(sym_env))
+            {
+                let op = if *inclusive { RelOp::Le } else { RelOp::Lt };
+                if let Some(c) = LinearConstraint::from_exprs(scrut_aff, op, &ea) {
+                    cs_list.push(c);
+                }
+            }
+            if !cs_list.is_empty() {
+                pat_constraints.push(cs_list);
+            }
+        } else if let Some(pa) = AffineExpr::from_hir_expr(pat).and_then(|e| e.substitute(sym_env))
+            && let Some(c) = LinearConstraint::from_exprs(scrut_aff, RelOp::Eq, &pa)
+        {
+            pat_constraints.push(vec![c]);
+        }
+    }
+
+    if pat_constraints.is_empty() {
+        return;
+    }
+    if pat_constraints.len() == 1 {
+        for cs in disjuncts.iter_mut() {
+            for c in &pat_constraints[0] {
+                cs.push(c.clone());
+            }
+        }
+        return;
+    }
+    if disjuncts.len() * pat_constraints.len() <= MAX_DISJUNCTS {
+        let base = std::mem::take(disjuncts);
+        for pcs in &pat_constraints {
+            for b in &base {
+                let mut next = b.clone();
+                for c in pcs {
+                    next.push(c.clone());
+                }
+                disjuncts.push(next);
+            }
+        }
+        disjuncts.truncate(MAX_DISJUNCTS);
+    }
+}
+
+struct ExtGlobalCollector<'a> {
+    graph: &'a CodeGraph,
+    file_id: usize,
+    is_scripting: bool,
+    named_ext_imports: HashSet<String>,
+    all_ext_imports: HashSet<String>,
+    out: Vec<String>,
+}
+
+impl<'a> ExtGlobalCollector<'a> {
+    fn is_eligible(&self, name: &str, defined: &HashSet<String>) -> bool {
+        if name.is_empty()
+            || defined.contains(name)
+            || axioms::is_receiver_ident(name)
+            || axioms::parse_lang_literal_ident(name).is_some()
+            || self.graph.resolve_fn(self.file_id, name).is_some()
+            || self.graph.resolve_class(self.file_id, name).is_some()
+            || !self.graph.workspace.definitions(name).is_empty()
+        {
+            return false;
+        }
+        self.all_ext_imports.contains(name) || self.is_scripting
+    }
+
+    fn record(&mut self, name: &str, defined: &HashSet<String>) {
+        if self.out.len() >= MAX_EXT_GLOBALS {
+            return;
+        }
+        if self.is_eligible(name, defined) && !self.out.iter().any(|s| s == name) {
+            self.out.push(name.to_string());
+        }
+    }
+
+    fn walk_stmts(
+        &mut self,
+        file_id: usize,
+        stmts: &[HirStmt],
+        defined: &mut HashSet<String>,
+        call_depth: usize,
+        ast_depth: usize,
+    ) {
+        if ast_depth >= MAX_AST_WALK_DEPTH || self.out.len() >= MAX_EXT_GLOBALS {
+            return;
+        }
+        for stmt in stmts {
+            if self.out.len() >= MAX_EXT_GLOBALS {
+                break;
+            }
+            match stmt {
+                HirStmt::VarDecl { target, init, .. } => {
+                    if let Some(e) = init {
+                        self.walk_expr(file_id, e, defined, true, call_depth, ast_depth + 1);
+                    }
+                    collect_target_defs(target, defined);
+                }
+                HirStmt::Assign { target, value, .. } => {
+                    self.walk_expr(file_id, value, defined, true, call_depth, ast_depth + 1);
+                    self.walk_assign_target_exprs(file_id, target, defined, call_depth, ast_depth);
+                    if let HirTarget::Ident(v) = target {
+                        defined.insert(v.clone());
+                    }
+                }
+                HirStmt::Expr { expr, .. } => {
+                    self.walk_expr(file_id, expr, defined, false, call_depth, ast_depth + 1);
+                    if let HirExpr::AssignExpr {
+                        target: HirTarget::Ident(v),
+                        ..
+                    } = expr
+                    {
+                        defined.insert(v.clone());
+                    }
+                }
+                HirStmt::Return { value: Some(e), .. }
+                | HirStmt::Throw { value: Some(e), .. }
+                | HirStmt::Spawn { expr: e, .. } => {
+                    self.walk_expr(file_id, e, defined, true, call_depth, ast_depth + 1);
+                }
+                HirStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    self.walk_expr(file_id, cond, defined, true, call_depth, ast_depth + 1);
+                    let mut then_def = defined.clone();
+                    self.walk_stmts(file_id, then_body, &mut then_def, call_depth, ast_depth + 1);
+                    let mut else_def = defined.clone();
+                    self.walk_stmts(file_id, else_body, &mut else_def, call_depth, ast_depth + 1);
+                }
+                HirStmt::Switch {
+                    scrutinee,
+                    arms,
+                    default,
+                    ..
+                } => {
+                    self.walk_expr(file_id, scrutinee, defined, true, call_depth, ast_depth + 1);
+                    for arm in arms {
+                        let mut arm_def = defined.clone();
+                        self.walk_stmts(
+                            file_id,
+                            &arm.body,
+                            &mut arm_def,
+                            call_depth,
+                            ast_depth + 1,
+                        );
+                    }
+                    let mut def_def = defined.clone();
+                    self.walk_stmts(file_id, default, &mut def_def, call_depth, ast_depth + 1);
+                }
+                HirStmt::Loop {
+                    init,
+                    cond,
+                    update,
+                    iter_var,
+                    iter_expr,
+                    body,
+                    ..
+                } => {
+                    let mut loop_def = defined.clone();
+                    if let Some(i) = init {
+                        self.walk_stmts(
+                            file_id,
+                            std::slice::from_ref(i.as_ref()),
+                            &mut loop_def,
+                            call_depth,
+                            ast_depth + 1,
+                        );
+                    }
+                    if let Some(ie) = iter_expr {
+                        self.walk_expr(file_id, ie, &mut loop_def, true, call_depth, ast_depth + 1);
+                    }
+                    if let Some(c) = cond {
+                        self.walk_expr(file_id, c, &mut loop_def, true, call_depth, ast_depth + 1);
+                    }
+                    if let Some(iv) = iter_var {
+                        collect_target_defs(iv, &mut loop_def);
+                    }
+                    self.walk_stmts(file_id, body, &mut loop_def, call_depth, ast_depth + 1);
+                    if let Some(u) = update {
+                        self.walk_stmts(
+                            file_id,
+                            std::slice::from_ref(u.as_ref()),
+                            &mut loop_def,
+                            call_depth,
+                            ast_depth + 1,
+                        );
+                    }
+                }
+                HirStmt::Try {
+                    resources,
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    self.walk_stmts(file_id, resources, defined, call_depth, ast_depth + 1);
+                    self.walk_stmts(file_id, body, defined, call_depth, ast_depth + 1);
+                    for c in catches {
+                        let mut catch_def = defined.clone();
+                        if let Some(var) = &c.var_name {
+                            catch_def.insert(var.clone());
+                        }
+                        self.walk_stmts(
+                            file_id,
+                            &c.body,
+                            &mut catch_def,
+                            call_depth,
+                            ast_depth + 1,
+                        );
+                    }
+                    self.walk_stmts(file_id, finally, defined, call_depth, ast_depth + 1);
+                }
+                HirStmt::ScopedResource {
+                    resources, body, ..
+                } => {
+                    self.walk_stmts(file_id, resources, defined, call_depth, ast_depth + 1);
+                    self.walk_stmts(file_id, body, defined, call_depth, ast_depth + 1);
+                }
+                HirStmt::Defer { body, .. } | HirStmt::Block { stmts: body, .. } => {
+                    self.walk_stmts(file_id, body, defined, call_depth, ast_depth + 1);
+                }
+                HirStmt::Label {
+                    stmt: Some(inner), ..
+                } => {
+                    self.walk_stmts(
+                        file_id,
+                        std::slice::from_ref(inner.as_ref()),
+                        defined,
+                        call_depth,
+                        ast_depth + 1,
+                    );
+                }
+                HirStmt::LocalFn(f) => {
+                    defined.insert(f.name.clone());
+                }
+                HirStmt::Return { value: None, .. }
+                | HirStmt::Throw { value: None, .. }
+                | HirStmt::Label { stmt: None, .. }
+                | HirStmt::Goto { .. }
+                | HirStmt::Break { .. }
+                | HirStmt::Continue { .. } => {}
+            }
+        }
+    }
+
+    fn walk_assign_target_exprs(
+        &mut self,
+        file_id: usize,
+        target: &HirTarget,
+        defined: &mut HashSet<String>,
+        call_depth: usize,
+        ast_depth: usize,
+    ) {
+        match target {
+            HirTarget::Field { base, .. } => {
+                self.walk_expr(file_id, base, defined, true, call_depth, ast_depth + 1);
+            }
+            HirTarget::Index { base, index } => {
+                self.walk_expr(file_id, base, defined, true, call_depth, ast_depth + 1);
+                self.walk_expr(file_id, index, defined, true, call_depth, ast_depth + 1);
+            }
+            HirTarget::Ident(_) | HirTarget::Destructure(_) | HirTarget::Wildcard => {}
+        }
+    }
+
+    fn walk_expr(
+        &mut self,
+        file_id: usize,
+        expr: &HirExpr,
+        defined: &mut HashSet<String>,
+        in_value_pos: bool,
+        call_depth: usize,
+        ast_depth: usize,
+    ) {
+        if ast_depth >= MAX_AST_WALK_DEPTH || self.out.len() >= MAX_EXT_GLOBALS {
+            return;
+        }
+        match expr {
+            HirExpr::Ident { name, .. } => {
+                if in_value_pos && self.named_ext_imports.contains(name) {
+                    self.record(name, defined);
+                }
+            }
+            HirExpr::Index { base, index, .. } => {
+                if let Some(root) = root_chain_ident(base) {
+                    self.record(root, defined);
+                }
+                self.walk_expr(file_id, base, defined, true, call_depth, ast_depth + 1);
+                self.walk_expr(file_id, index, defined, true, call_depth, ast_depth + 1);
+            }
+            HirExpr::Field { base, .. } => {
+                // Non-call field access (e.g. `request.data`, `request.cookies`) always
+                // reads from an external object rather than invoking a utility module function.
+                if in_value_pos && let Some(root) = root_chain_ident(base) {
+                    self.record(root, defined);
+                }
+                self.walk_expr(
+                    file_id,
+                    base,
+                    defined,
+                    in_value_pos,
+                    call_depth,
+                    ast_depth + 1,
+                );
+            }
+            HirExpr::Call {
+                callee,
+                args,
+                is_new,
+                ..
+            } => {
+                for a in args {
+                    self.walk_expr(file_id, &a.value, defined, true, call_depth, ast_depth + 1);
+                }
+                if let HirExpr::Field { base, .. } = callee.as_ref() {
+                    let chained =
+                        matches!(base.as_ref(), HirExpr::Field { .. } | HirExpr::Index { .. });
+                    let lit_args = args.iter().all(|a| is_literal_like(&a.value));
+                    if in_value_pos
+                        && let Some(root) = root_chain_ident(base)
+                        && ((lit_args && (self.named_ext_imports.contains(root) || chained))
+                            || (chained && self.named_ext_imports.contains(root)))
+                    {
+                        self.record(root, defined);
+                    }
+                    // Also inspect sub-expressions inside indexed receivers (e.g. `objs[k].m()`).
+                    if chained {
+                        self.walk_expr(file_id, base, defined, false, call_depth, ast_depth + 1);
+                    }
+                } else if !*is_new
+                    && call_depth < 1
+                    && let HirExpr::Ident { name, .. } = callee.as_ref()
+                    && let Some((cfid, cfn)) = self.graph.resolve_fn(file_id, name)
+                {
+                    let mut callee_def: HashSet<String> =
+                        cfn.params.iter().map(|p| p.name.clone()).collect();
+                    if let Some(cgf) = self.graph.files.get(cfid) {
+                        for (cname, _) in &cgf.hir.consts {
+                            callee_def.insert(cname.clone());
+                        }
+                    }
+                    self.walk_stmts(
+                        cfid,
+                        &cfn.body,
+                        &mut callee_def,
+                        call_depth + 1,
+                        ast_depth + 1,
+                    );
+                }
+            }
+            HirExpr::Binary { left, right, .. } => {
+                self.walk_expr(file_id, left, defined, true, call_depth, ast_depth + 1);
+                self.walk_expr(file_id, right, defined, true, call_depth, ast_depth + 1);
+            }
+            HirExpr::Unary { operand, .. }
+            | HirExpr::Cast { expr: operand, .. }
+            | HirExpr::Deref { expr: operand, .. }
+            | HirExpr::AddressOf { expr: operand, .. }
+            | HirExpr::Await { expr: operand, .. }
+            | HirExpr::Delete { expr: operand, .. } => {
+                self.walk_expr(file_id, operand, defined, true, call_depth, ast_depth + 1);
+            }
+            HirExpr::Slice {
+                base,
+                start,
+                end,
+                step,
+                ..
+            } => {
+                if let Some(root) = root_chain_ident(base) {
+                    self.record(root, defined);
+                }
+                self.walk_expr(file_id, base, defined, true, call_depth, ast_depth + 1);
+                if let Some(s) = start {
+                    self.walk_expr(file_id, s, defined, true, call_depth, ast_depth + 1);
+                }
+                if let Some(e) = end {
+                    self.walk_expr(file_id, e, defined, true, call_depth, ast_depth + 1);
+                }
+                if let Some(st) = step {
+                    self.walk_expr(file_id, st, defined, true, call_depth, ast_depth + 1);
+                }
+            }
+            HirExpr::Range { start, end, .. } => {
+                if let Some(s) = start {
+                    self.walk_expr(file_id, s, defined, true, call_depth, ast_depth + 1);
+                }
+                if let Some(e) = end {
+                    self.walk_expr(file_id, e, defined, true, call_depth, ast_depth + 1);
+                }
+            }
+            HirExpr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.walk_expr(file_id, cond, defined, true, call_depth, ast_depth + 1);
+                self.walk_expr(file_id, then_expr, defined, true, call_depth, ast_depth + 1);
+                self.walk_expr(file_id, else_expr, defined, true, call_depth, ast_depth + 1);
+            }
+            HirExpr::Template { parts, .. } => {
+                for p in parts {
+                    if let HirTemplatePart::Expr(e) = p {
+                        self.walk_expr(file_id, e, defined, true, call_depth, ast_depth + 1);
+                    }
+                }
+            }
+            HirExpr::Comma { exprs, .. }
+            | HirExpr::List {
+                elements: exprs, ..
+            } => {
+                for e in exprs {
+                    self.walk_expr(file_id, e, defined, true, call_depth, ast_depth + 1);
+                }
+            }
+            HirExpr::Map { entries, .. } => {
+                for (k, v) in entries {
+                    if let Some(ke) = k {
+                        self.walk_expr(file_id, ke, defined, true, call_depth, ast_depth + 1);
+                    }
+                    self.walk_expr(file_id, v, defined, true, call_depth, ast_depth + 1);
+                }
+            }
+            HirExpr::AssignExpr { target, value, .. } => {
+                self.walk_expr(file_id, value, defined, true, call_depth, ast_depth + 1);
+                self.walk_assign_target_exprs(file_id, target, defined, call_depth, ast_depth);
+            }
+            HirExpr::Lit { .. }
+            | HirExpr::SizeOf { .. }
+            | HirExpr::Closure { .. }
+            | HirExpr::Raw { .. } => {}
+        }
+    }
+}
+
+fn collect_external_globals(
+    graph: &CodeGraph,
+    file_id: usize,
+    params: &[String],
+    stmts: &[HirStmt],
+) -> Vec<String> {
+    let Some(gf) = graph.files.get(file_id) else {
+        return Vec::new();
+    };
+    if matches!(gf.language, "c" | "cpp") {
+        return Vec::new();
+    }
+
+    let is_scripting = matches!(
+        gf.language,
+        "php" | "php_only" | "python" | "javascript" | "typescript" | "ruby"
+    );
+
+    let mut named_ext_imports: HashSet<String> = HashSet::new();
+    let mut all_ext_imports: HashSet<String> = HashSet::new();
+    let mut internal_import_mods: HashSet<&str> = HashSet::new();
+
+    if let Some(ir_file) = graph.workspace.files.get(file_id) {
+        let ext_ids = graph.workspace.external_imports(ir_file.file);
+        for imp in &ir_file.imports {
+            if ext_ids.contains(&imp.id) {
+                for imported in &imp.names {
+                    let local = imported.alias.as_deref().unwrap_or(imported.name.as_str());
+                    if !imported.is_wildcard && !local.is_empty() {
+                        named_ext_imports.insert(local.to_string());
+                        all_ext_imports.insert(local.to_string());
+                    }
+                }
+                if imp.names.is_empty()
+                    && let Some(head) = imp.module.split(['.', '/', ':']).next()
+                    && !head.is_empty()
+                {
+                    all_ext_imports.insert(head.to_string());
+                }
+            } else {
+                internal_import_mods.insert(imp.module.as_str());
+            }
+        }
+    }
+
+    for imp in &gf.hir.imports {
+        if internal_import_mods.contains(imp.module.as_str()) {
+            continue;
+        }
+        for (orig, alias) in &imp.names {
+            let local = alias.as_deref().unwrap_or(orig.as_str());
+            if !local.is_empty() && local != "*" && graph.workspace.definitions(local).is_empty() {
+                named_ext_imports.insert(local.to_string());
+                all_ext_imports.insert(local.to_string());
+            }
+        }
+        if imp.names.is_empty()
+            && let Some(head) = imp.module.split(['.', '/', ':']).next()
+            && !head.is_empty()
+            && graph.workspace.definitions(head).is_empty()
+        {
+            all_ext_imports.insert(head.to_string());
+        }
+    }
+
+    if !is_scripting && all_ext_imports.is_empty() {
+        return Vec::new();
+    }
+
+    let mut defined: HashSet<String> = params.iter().cloned().collect();
+    for (cname, _) in &gf.hir.consts {
+        defined.insert(cname.clone());
+    }
+
+    let mut collector = ExtGlobalCollector {
+        graph,
+        file_id,
+        is_scripting,
+        named_ext_imports,
+        all_ext_imports,
+        out: Vec::with_capacity(MAX_EXT_GLOBALS),
+    };
+    collector.walk_stmts(file_id, stmts, &mut defined, 0, 0);
+    collector.out
+}
+
+fn collect_target_defs(target: &HirTarget, defined: &mut HashSet<String>) {
+    match target {
+        HirTarget::Ident(v) => {
+            defined.insert(v.clone());
+        }
+        HirTarget::Destructure(items) => {
+            for item in items {
+                collect_target_defs(item, defined);
+            }
+        }
+        HirTarget::Field { .. } | HirTarget::Index { .. } | HirTarget::Wildcard => {}
+    }
+}
+
+fn root_chain_ident(expr: &HirExpr) -> Option<&str> {
+    let mut cur = expr;
+    for _ in 0..MAX_AST_WALK_DEPTH {
+        match cur {
+            HirExpr::Ident { name, .. } => return Some(name.as_str()),
+            HirExpr::Field { base, .. }
+            | HirExpr::Index { base, .. }
+            | HirExpr::Slice { base, .. }
+            | HirExpr::Cast { expr: base, .. } => cur = base,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn is_literal_like(expr: &HirExpr) -> bool {
+    match expr {
+        HirExpr::Lit { .. } => true,
+        HirExpr::Unary {
+            op: UnaryOp::Neg | UnaryOp::Plus,
+            operand,
+            ..
+        }
+        | HirExpr::Cast { expr: operand, .. } => is_literal_like(operand),
+        HirExpr::Ident { name, .. } => axioms::parse_lang_literal_ident(name).is_some(),
+        _ => false,
     }
 }

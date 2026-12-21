@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cfg;
+pub mod solver;
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -23,7 +24,7 @@ use maple_core::{
     ConcreteVal, EntryKind, Finding, LangSpec, ProofObject, ScanReport, ViolationKind,
 };
 
-use crate::cfg::{BlockId, DefRhs, HazardKind, PathHints, ProverCfg};
+use crate::cfg::{BlockId, HazardKind, PathHints, PathSolveOutcome, ProverCfg};
 
 const MAX_CANDIDATE_INPUTS: usize = 6;
 const MAX_ALT_HINTS: usize = 3;
@@ -148,6 +149,17 @@ fn cached_hints<'a>(
         .or_insert_with(|| cfg.extract_path_hints(bb))
 }
 
+fn cached_path_solve<'a>(
+    cfg: &ProverCfg,
+    cache: &'a mut HashMap<BlockId, PathSolveOutcome>,
+    bb: BlockId,
+    clamp_i32: bool,
+) -> &'a PathSolveOutcome {
+    cache
+        .entry(bb)
+        .or_insert_with(|| cfg.solve_target(bb, None, None, clamp_i32))
+}
+
 fn propose_web_proofs(
     graph: &CodeGraph,
     resolved: &ResolvedEntry,
@@ -165,12 +177,20 @@ fn propose_web_proofs(
                 .collect()
         })
         .unwrap_or_default();
-    if params.is_empty() {
+
+    let cfg = ProverCfg::build_with_params(graph, resolved.file_id, &params, body);
+    let mut probe_vars = params;
+    for g in &cfg.external_globals {
+        if !probe_vars.contains(g) {
+            probe_vars.push(g.clone());
+        }
+    }
+    if probe_vars.is_empty() {
         return;
     }
 
-    let cfg = ProverCfg::build(graph, resolved.file_id, body);
     let mut hints_cache: HashMap<BlockId, PathHints> = HashMap::new();
+    let mut path_solve_cache: HashMap<BlockId, PathSolveOutcome> = HashMap::new();
 
     let make_inputs = |val: &str, as_record: bool| -> Vec<(String, ConcreteVal)> {
         let cv = if as_record {
@@ -178,10 +198,14 @@ fn propose_web_proofs(
         } else {
             ConcreteVal::Str(val.to_string())
         };
-        params.iter().map(|p| (p.clone(), cv.clone())).collect()
+        probe_vars.iter().map(|p| (p.clone(), cv.clone())).collect()
     };
 
     for site in cfg.reachable_sites(HazardKind::ExtCall) {
+        let psolve = cached_path_solve(&cfg, &mut path_solve_cache, site.bb, false);
+        if psolve.all_paths_unsat {
+            continue;
+        }
         let line = site.line;
         for &as_rec in &[true, false] {
             for atk in ["' OR 1=1--", "1 OR 1=1"] {
@@ -221,10 +245,11 @@ fn propose_web_proofs(
         }
 
         let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
-        let guard_combos = build_web_guard_combos(&params, hints);
+        let mut guard_combos = build_web_guard_combos(&probe_vars, hints);
+        append_solver_web_guard_combos(&probe_vars, &psolve.models, &mut guard_combos);
         for guard_map in &guard_combos {
             for &as_rec in &[false, true] {
-                let benign = build_guarded_web_inputs(&params, guard_map, "mapleval1", as_rec);
+                let benign = build_guarded_web_inputs(&probe_vars, guard_map, "mapleval1", as_rec);
                 for atk in ["' OR 1=1--", "1 OR 1=1"] {
                     ctx.submit(
                         graph,
@@ -236,7 +261,10 @@ fn propose_web_proofs(
                             local_fn: resolved.local_fn.clone(),
                             inputs: benign.clone(),
                             attack_inputs: Some(build_guarded_web_inputs(
-                                &params, guard_map, atk, as_rec,
+                                &probe_vars,
+                                guard_map,
+                                atk,
+                                as_rec,
                             )),
                             fail_alloc_at: None,
                             pp_env: Vec::new(),
@@ -255,7 +283,7 @@ fn propose_web_proofs(
                         local_fn: resolved.local_fn.clone(),
                         inputs: benign,
                         attack_inputs: Some(build_guarded_web_inputs(
-                            &params,
+                            &probe_vars,
                             guard_map,
                             "<script>maple_xss()</script>",
                             as_rec,
@@ -271,6 +299,10 @@ fn propose_web_proofs(
     }
 
     for site in cfg.reachable_sites(HazardKind::Redirect) {
+        let psolve = cached_path_solve(&cfg, &mut path_solve_cache, site.bb, false);
+        if psolve.all_paths_unsat {
+            continue;
+        }
         let line = site.line;
         for &as_rec in &[true, false] {
             ctx.submit(
@@ -292,7 +324,8 @@ fn propose_web_proofs(
         }
 
         let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
-        let guard_combos = build_web_guard_combos(&params, hints);
+        let mut guard_combos = build_web_guard_combos(&probe_vars, hints);
+        append_solver_web_guard_combos(&probe_vars, &psolve.models, &mut guard_combos);
         for guard_map in &guard_combos {
             for &as_rec in &[false, true] {
                 ctx.submit(
@@ -303,9 +336,14 @@ fn propose_web_proofs(
                         fn_name: resolved.fn_name.clone(),
                         class_name: resolved.class_name.clone(),
                         local_fn: resolved.local_fn.clone(),
-                        inputs: build_guarded_web_inputs(&params, guard_map, "/dashboard", as_rec),
+                        inputs: build_guarded_web_inputs(
+                            &probe_vars,
+                            guard_map,
+                            "/dashboard",
+                            as_rec,
+                        ),
                         attack_inputs: Some(build_guarded_web_inputs(
-                            &params,
+                            &probe_vars,
                             guard_map,
                             "https://evil.example/phish",
                             as_rec,
@@ -321,17 +359,34 @@ fn propose_web_proofs(
     }
 
     if spec.has_div_by_zero_trap {
-        let zero_inputs: Vec<(String, ConcreteVal)> = params
+        let zero_inputs: Vec<(String, ConcreteVal)> = probe_vars
             .iter()
             .map(|p| (p.clone(), ConcreteVal::Int(0)))
             .collect();
         for site in cfg.reachable_sites(HazardKind::Div) {
+            if cached_path_solve(&cfg, &mut path_solve_cache, site.bb, false).all_paths_unsat {
+                continue;
+            }
+            let ssolve = cfg.solve_site(site, None, false);
+            if ssolve.all_paths_unsat {
+                continue;
+            }
             let line = site.line;
             let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
-            let mut cands = Vec::with_capacity(3);
+            let mut cands = Vec::with_capacity(MAX_CANDIDATE_INPUTS);
+            for model in &ssolve.models {
+                let inputs: Vec<(String, ConcreteVal)> = probe_vars
+                    .iter()
+                    .map(|p| {
+                        let v = model.get(p).copied().unwrap_or(0);
+                        (p.clone(), ConcreteVal::Int(v))
+                    })
+                    .collect();
+                push_unique(&mut cands, inputs, MAX_CANDIDATE_INPUTS);
+            }
             if !hints.is_empty() {
-                for guard_map in build_web_div_guard_combos(&params, hints) {
-                    let inputs: Vec<(String, ConcreteVal)> = params
+                for guard_map in build_web_div_guard_combos(&probe_vars, hints) {
+                    let inputs: Vec<(String, ConcreteVal)> = probe_vars
                         .iter()
                         .map(|p| {
                             let val = guard_map
@@ -341,10 +396,10 @@ fn propose_web_proofs(
                             (p.clone(), val)
                         })
                         .collect();
-                    push_unique(&mut cands, inputs, 3);
+                    push_unique(&mut cands, inputs, MAX_CANDIDATE_INPUTS);
                 }
             }
-            push_unique(&mut cands, zero_inputs.clone(), 3);
+            push_unique(&mut cands, zero_inputs.clone(), MAX_CANDIDATE_INPUTS);
             for inputs in cands {
                 ctx.submit(
                     graph,
@@ -363,6 +418,31 @@ fn propose_web_proofs(
                     },
                 );
             }
+        }
+    }
+}
+
+fn append_solver_web_guard_combos(
+    probe_vars: &[String],
+    models: &[HashMap<String, i128>],
+    out: &mut Vec<HashMap<String, ConcreteVal>>,
+) {
+    if probe_vars.len() < 2 || models.is_empty() {
+        return;
+    }
+    let cap = MAX_WEB_GUARD_COMBOS + 1;
+    for model in models {
+        if out.len() >= cap {
+            break;
+        }
+        let mut guard = HashMap::new();
+        for p in probe_vars {
+            if let Some(&v) = model.get(p) {
+                guard.insert(p.clone(), ConcreteVal::Int(v));
+            }
+        }
+        if !guard.is_empty() && guard.len() < probe_vars.len() && !out.contains(&guard) {
+            out.push(guard);
         }
     }
 }
@@ -637,6 +717,76 @@ fn push_alt_hint_candidates(
     }
 }
 
+fn build_solver_c_inputs(
+    params: &[CParam],
+    model: &HashMap<String, i128>,
+    hints: &PathHints,
+    default_int: i128,
+) -> Vec<(String, ConcreteVal)> {
+    let mut out = Vec::with_capacity(params.len());
+    for p in params {
+        match p.kind {
+            CParamKind::Int => {
+                let v = if let Some(&mv) = model.get(&p.name) {
+                    mv
+                } else if let Some(&h) = hints.int_hints.get(&p.name).and_then(|v| v.first()) {
+                    h
+                } else {
+                    default_int
+                };
+                out.push((p.name.clone(), ConcreteVal::Int(v)));
+            }
+            CParamKind::Bool => {
+                let b = if let Some(&mv) = model.get(&p.name) {
+                    mv != 0
+                } else {
+                    hints
+                        .bool_hints
+                        .get(&p.name)
+                        .and_then(|v| v.first())
+                        .copied()
+                        .unwrap_or(true)
+                };
+                out.push((p.name.clone(), ConcreteVal::Bool(b)));
+            }
+            CParamKind::Pointer => {
+                if hints.null_params.contains(&p.name) {
+                    out.push((p.name.clone(), ConcreteVal::Null));
+                }
+            }
+            CParamKind::Other => {
+                if let Some(&mv) = model.get(&p.name) {
+                    out.push((p.name.clone(), ConcreteVal::Int(mv)));
+                } else if let Some(&h) = hints.int_hints.get(&p.name).and_then(|v| v.first()) {
+                    out.push((p.name.clone(), ConcreteVal::Int(h)));
+                } else if let Some(&b) = hints.bool_hints.get(&p.name).and_then(|v| v.first()) {
+                    out.push((p.name.clone(), ConcreteVal::Bool(b)));
+                } else if let Some(s) = hints.str_hints.get(&p.name).and_then(|v| v.first()) {
+                    out.push((p.name.clone(), ConcreteVal::Str(s.clone())));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn push_solver_c_candidates(
+    out: &mut Vec<Vec<(String, ConcreteVal)>>,
+    params: &[CParam],
+    models: &[HashMap<String, i128>],
+    hints: &PathHints,
+    default_int: i128,
+    cap: usize,
+) {
+    for model in models {
+        if out.len() >= cap {
+            break;
+        }
+        let cand = build_solver_c_inputs(params, model, hints, default_int);
+        push_unique(out, cand, cap);
+    }
+}
+
 fn propose_c_proofs(
     graph: &CodeGraph,
     gf: &GraphFile,
@@ -650,6 +800,7 @@ fn propose_c_proofs(
     let has_int_param = c_params.iter().any(|p| p.kind == CParamKind::Int);
     let has_ptr_param = c_params.iter().any(|p| p.kind == CParamKind::Pointer);
     let mut hints_cache: HashMap<BlockId, PathHints> = HashMap::new();
+    let mut path_solve_cache: HashMap<BlockId, PathSolveOutcome> = HashMap::new();
 
     let pp_env_for = |line: u32| -> Vec<(u32, u32)> { gf.pp_constraints(line).to_vec() };
 
@@ -658,11 +809,23 @@ fn propose_c_proofs(
 
     if !free_sites.is_empty() {
         for site in &deref_sites {
+            let psolve = cached_path_solve(&cfg, &mut path_solve_cache, site.bb, true);
+            if psolve.all_paths_unsat {
+                continue;
+            }
             let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
-            let mut cands = Vec::with_capacity(4);
+            let mut cands = Vec::with_capacity(MAX_CANDIDATE_INPUTS);
+            push_solver_c_candidates(
+                &mut cands,
+                &c_params,
+                &psolve.models,
+                hints,
+                1,
+                MAX_CANDIDATE_INPUTS,
+            );
             let base = build_base_c_inputs(&c_params, hints, 1, false, None);
-            push_unique(&mut cands, base.clone(), 4);
-            push_alt_hint_candidates(&mut cands, &c_params, hints, &base, 4);
+            push_unique(&mut cands, base.clone(), MAX_CANDIDATE_INPUTS);
+            push_alt_hint_candidates(&mut cands, &c_params, hints, &base, MAX_CANDIDATE_INPUTS);
             let pp_env = pp_env_for(site.line);
             for inputs in cands {
                 ctx.submit(
@@ -685,11 +848,23 @@ fn propose_c_proofs(
         }
         if free_sites.len() >= 2 {
             for site in &free_sites {
+                let psolve = cached_path_solve(&cfg, &mut path_solve_cache, site.bb, true);
+                if psolve.all_paths_unsat {
+                    continue;
+                }
                 let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
-                let mut cands = Vec::with_capacity(4);
+                let mut cands = Vec::with_capacity(MAX_CANDIDATE_INPUTS);
+                push_solver_c_candidates(
+                    &mut cands,
+                    &c_params,
+                    &psolve.models,
+                    hints,
+                    1,
+                    MAX_CANDIDATE_INPUTS,
+                );
                 let base = build_base_c_inputs(&c_params, hints, 1, false, None);
-                push_unique(&mut cands, base.clone(), 4);
-                push_alt_hint_candidates(&mut cands, &c_params, hints, &base, 4);
+                push_unique(&mut cands, base.clone(), MAX_CANDIDATE_INPUTS);
+                push_alt_hint_candidates(&mut cands, &c_params, hints, &base, MAX_CANDIDATE_INPUTS);
                 let pp_env = pp_env_for(site.line);
                 for inputs in cands {
                     ctx.submit(
@@ -713,12 +888,14 @@ fn propose_c_proofs(
         }
     }
 
-    let has_explicit_null_def = cfg.blocks.iter().enumerate().any(|(i, b)| {
-        cfg.is_reachable(BlockId(i)) && b.defs.iter().any(|(_, rhs)| matches!(rhs, DefRhs::LitNull))
-    });
+    let has_explicit_null_def = cfg.has_null_def;
 
     if !deref_sites.is_empty() && (has_ptr_param || has_explicit_null_def) {
         for site in &deref_sites {
+            let psolve = cached_path_solve(&cfg, &mut path_solve_cache, site.bb, true);
+            if psolve.all_paths_unsat {
+                continue;
+            }
             let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
             // Only inject `NULL` into pointer parameters when the function itself
             // explicitly tests that parameter against `NULL` along the backward-sliced
@@ -731,10 +908,24 @@ fn propose_c_proofs(
             if !has_sliced_null_ptr && !has_explicit_null_def {
                 continue;
             }
-            let mut cands = Vec::with_capacity(4);
+            let mut cands = Vec::with_capacity(MAX_CANDIDATE_INPUTS);
+            push_solver_c_candidates(
+                &mut cands,
+                &c_params,
+                &psolve.models,
+                hints,
+                1,
+                MAX_CANDIDATE_INPUTS,
+            );
             let null_base = build_base_c_inputs(&c_params, hints, 1, false, None);
-            push_unique(&mut cands, null_base.clone(), 4);
-            push_alt_hint_candidates(&mut cands, &c_params, hints, &null_base, 4);
+            push_unique(&mut cands, null_base.clone(), MAX_CANDIDATE_INPUTS);
+            push_alt_hint_candidates(
+                &mut cands,
+                &c_params,
+                hints,
+                &null_base,
+                MAX_CANDIDATE_INPUTS,
+            );
             let pp_env = pp_env_for(site.line);
             for inputs in cands {
                 ctx.submit(
@@ -760,11 +951,16 @@ fn propose_c_proofs(
     if cfg.alloc_count > 0 && !deref_sites.is_empty() {
         for alloc_idx in 0..cfg.alloc_count.min(4) {
             for site in &deref_sites {
+                let psolve = cached_path_solve(&cfg, &mut path_solve_cache, site.bb, true);
+                if psolve.all_paths_unsat {
+                    continue;
+                }
                 let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
-                let mut cands = Vec::with_capacity(3);
+                let mut cands = Vec::with_capacity(4);
+                push_solver_c_candidates(&mut cands, &c_params, &psolve.models, hints, 1, 4);
                 let base = build_base_c_inputs(&c_params, hints, 1, false, None);
-                push_unique(&mut cands, base.clone(), 3);
-                push_alt_hint_candidates(&mut cands, &c_params, hints, &base, 3);
+                push_unique(&mut cands, base.clone(), 4);
+                push_alt_hint_candidates(&mut cands, &c_params, hints, &base, 4);
                 let pp_env = pp_env_for(site.line);
                 for inputs in cands {
                     ctx.submit(
@@ -791,14 +987,30 @@ fn propose_c_proofs(
     let idx_write_sites = cfg.reachable_sites(HazardKind::IndexWrite);
     let idx_read_sites = cfg.reachable_sites(HazardKind::IndexRead);
     if !idx_write_sites.is_empty() || !idx_read_sites.is_empty() {
-        let max_cap = cfg.array_caps.iter().copied().max().map(|c| c as i128);
+        let max_cap_usize = cfg.array_caps.iter().copied().max();
+        let max_cap = max_cap_usize.map(|c| c as i128);
         for (sites, violation) in [
             (&idx_write_sites, ViolationKind::BufferOverflow),
             (&idx_read_sites, ViolationKind::OutOfBoundsRead),
         ] {
             for site in sites {
+                if cached_path_solve(&cfg, &mut path_solve_cache, site.bb, true).all_paths_unsat {
+                    continue;
+                }
+                let ssolve = cfg.solve_site(*site, max_cap_usize, true);
+                if ssolve.all_paths_unsat {
+                    continue;
+                }
                 let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
                 let mut cands = Vec::with_capacity(MAX_CANDIDATE_INPUTS);
+                push_solver_c_candidates(
+                    &mut cands,
+                    &c_params,
+                    &ssolve.models,
+                    hints,
+                    max_cap.unwrap_or(1),
+                    MAX_CANDIDATE_INPUTS,
+                );
                 let base = build_base_c_inputs(&c_params, hints, 1, false, None);
                 push_unique(&mut cands, base.clone(), MAX_CANDIDATE_INPUTS);
                 push_alt_hint_candidates(&mut cands, &c_params, hints, &base, MAX_CANDIDATE_INPUTS);
@@ -833,8 +1045,23 @@ fn propose_c_proofs(
 
     if spec.has_signed_int_overflow {
         for site in cfg.reachable_sites(HazardKind::Arith) {
+            if cached_path_solve(&cfg, &mut path_solve_cache, site.bb, true).all_paths_unsat {
+                continue;
+            }
+            let ssolve = cfg.solve_site(site, None, true);
+            if ssolve.all_paths_unsat {
+                continue;
+            }
             let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
             let mut cands = Vec::with_capacity(MAX_CANDIDATE_INPUTS);
+            push_solver_c_candidates(
+                &mut cands,
+                &c_params,
+                &ssolve.models,
+                hints,
+                1,
+                MAX_CANDIDATE_INPUTS,
+            );
             let base = build_base_c_inputs(&c_params, hints, 1, false, None);
             push_unique(&mut cands, base.clone(), MAX_CANDIDATE_INPUTS);
             if has_int_param {
@@ -871,8 +1098,23 @@ fn propose_c_proofs(
 
     if spec.has_div_by_zero_trap {
         for site in cfg.reachable_sites(HazardKind::Div) {
+            if cached_path_solve(&cfg, &mut path_solve_cache, site.bb, true).all_paths_unsat {
+                continue;
+            }
+            let ssolve = cfg.solve_site(site, None, true);
+            if ssolve.all_paths_unsat {
+                continue;
+            }
             let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
             let mut cands = Vec::with_capacity(MAX_CANDIDATE_INPUTS);
+            push_solver_c_candidates(
+                &mut cands,
+                &c_params,
+                &ssolve.models,
+                hints,
+                0,
+                MAX_CANDIDATE_INPUTS,
+            );
             let zero_base = build_base_c_inputs(&c_params, hints, 0, false, None);
             push_unique(&mut cands, zero_base.clone(), MAX_CANDIDATE_INPUTS);
             push_alt_hint_candidates(
@@ -912,11 +1154,23 @@ fn propose_c_proofs(
 
     if cfg.has_uninit_decl {
         for site in cfg.reachable_sites(HazardKind::UninitRead) {
+            let psolve = cached_path_solve(&cfg, &mut path_solve_cache, site.bb, true);
+            if psolve.all_paths_unsat {
+                continue;
+            }
             let hints = cached_hints(&cfg, &mut hints_cache, site.bb);
-            let mut cands = Vec::with_capacity(4);
+            let mut cands = Vec::with_capacity(MAX_CANDIDATE_INPUTS);
+            push_solver_c_candidates(
+                &mut cands,
+                &c_params,
+                &psolve.models,
+                hints,
+                1,
+                MAX_CANDIDATE_INPUTS,
+            );
             let base = build_base_c_inputs(&c_params, hints, 1, false, None);
-            push_unique(&mut cands, base.clone(), 4);
-            push_alt_hint_candidates(&mut cands, &c_params, hints, &base, 4);
+            push_unique(&mut cands, base.clone(), MAX_CANDIDATE_INPUTS);
+            push_alt_hint_candidates(&mut cands, &c_params, hints, &base, MAX_CANDIDATE_INPUTS);
             let pp_env = pp_env_for(site.line);
             for inputs in cands {
                 ctx.submit(
