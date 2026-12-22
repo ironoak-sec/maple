@@ -874,6 +874,11 @@ fn analyze_function(
             }
             av.may_be_non_heap = av.may_be_non_heap || cp.may_be_non_heap;
             av.known_str_len = av.known_str_len.or(cp.known_str_len);
+            av.max_str_len_feasible = match (av.max_str_len_feasible, cp.max_str_len_feasible) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
             av.from_calloc_unchecked = av.from_calloc_unchecked || cp.from_calloc_unchecked;
             av.is_local_fresh_ext = av.is_local_fresh_ext || cp.is_local_fresh_ext;
             av.is_heap_alloc = av.is_heap_alloc || cp.is_heap_alloc;
@@ -2836,6 +2841,9 @@ fn bind_target(
                     if v.known_str_len.is_some_and(|prev| k <= prev) {
                         v.known_str_len = Some(k);
                     }
+                    if v.max_str_len_feasible.is_some_and(|prev| k <= prev) {
+                        v.max_str_len_feasible = Some(k);
+                    }
                 } else if let Some(v) = env.vars.get_mut(name) {
                     v.missing_nul_term = false;
                 }
@@ -4643,6 +4651,9 @@ fn apply_numeric_refinement(k: &str, op: BinOp, c: i128, env: &mut Env) {
             v.may_hit_type_max = false;
             v.exceeds_f32_max = false;
             v.exceeds_i64_max = false;
+            if v.max_str_len_feasible.is_some_and(|m| m >= c) {
+                v.max_str_len_feasible = None;
+            }
             if c <= 0 {
                 v.checked_upper_lt_zero = true;
                 v.checked_nonzero = true;
@@ -4653,6 +4664,9 @@ fn apply_numeric_refinement(k: &str, op: BinOp, c: i128, env: &mut Env) {
             v.checked_upper = true;
             v.exceeds_f32_max = false;
             v.exceeds_i64_max = false;
+            if v.max_str_len_feasible.is_some_and(|m| m > c) {
+                v.max_str_len_feasible = None;
+            }
             if c < i8::MAX as i128 || (!v.is_unsigned && c == 0) {
                 v.may_hit_type_max = false;
             }
@@ -4855,12 +4869,16 @@ fn mark_opaque_predicate_args(
         return;
     }
     for a in args {
-        let target_expr = match &a.value {
-            HirExpr::Call {
-                args: inner_args, ..
-            } if inner_args.len() == 1 => &inner_args[0].value,
-            other => other,
-        };
+        let mut target_expr = &a.value;
+        loop {
+            match target_expr {
+                HirExpr::AddressOf { expr: inner, .. } => target_expr = inner.as_ref(),
+                HirExpr::Call {
+                    args: inner_args, ..
+                } if inner_args.len() == 1 => target_expr = &inner_args[0].value,
+                _ => break,
+            }
+        }
         if let Some(k) = expr_key(target_expr)
             && let Some(v) = env.vars.get_mut(&k)
         {
@@ -5166,6 +5184,7 @@ fn exec_loop(parts: LoopParts<'_>, env: &mut Env, ctx: &mut AnalyzeContext<'_>) 
         for (buf_k, _cap) in &pre_uninit_bufs {
             if let Some(bv) = body_env.vars.get_mut(buf_k)
                 && !bv.elements_uninit
+                && body_writes_index_with_var(parts.body, buf_k, &ivar)
             {
                 bv.init_prefix_len = Some(body_iv.may.hi.saturating_add(1));
             }
@@ -5365,6 +5384,53 @@ fn extract_induction_step(update: &HirStmt) -> Option<(String, i128)> {
     }
 }
 
+fn body_writes_index_with_var(stmts: &[HirStmt], buf_name: &str, ivar: &str) -> bool {
+    for st in stmts {
+        match st {
+            HirStmt::Assign {
+                target: HirTarget::Index { base, index },
+                ..
+            } => {
+                if matches!(base.as_ref(), HirExpr::Ident { name, .. } if name == buf_name)
+                    && matches!(index.as_ref(), HirExpr::Ident { name, .. } if name == ivar)
+                {
+                    return true;
+                }
+            }
+            HirStmt::Expr {
+                expr:
+                    HirExpr::AssignExpr {
+                        target: HirTarget::Index { base, index },
+                        ..
+                    },
+                ..
+            } => {
+                if matches!(base.as_ref(), HirExpr::Ident { name, .. } if name == buf_name)
+                    && matches!(index.as_ref(), HirExpr::Ident { name, .. } if name == ivar)
+                {
+                    return true;
+                }
+            }
+            HirStmt::Block { stmts: inner, .. }
+                if body_writes_index_with_var(inner, buf_name, ivar) =>
+            {
+                return true;
+            }
+            HirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } if body_writes_index_with_var(then_body, buf_name, ivar)
+                || body_writes_index_with_var(else_body, buf_name, ivar) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn extract_induction_bound(
     cond: &HirExpr,
     ivar: &str,
@@ -5372,6 +5438,37 @@ fn extract_induction_bound(
     macros: &MacroTable,
     language: &str,
 ) -> Option<(BinOp, i128)> {
+    let feasible_bound = |expr: &HirExpr| -> Option<i128> {
+        if !matches!(language, "c" | "cpp") || env.in_conditional_branch {
+            return None;
+        }
+        match expr {
+            HirExpr::Ident { name, .. } => env
+                .vars
+                .get(name)
+                .filter(|v| !v.checked_upper)
+                .and_then(|v| v.max_str_len_feasible),
+            HirExpr::Binary {
+                op: BinOp::Add,
+                left: l,
+                right: r,
+                ..
+            } => {
+                if let (HirExpr::Ident { name, .. }, Some(c)) =
+                    (l.as_ref(), eval_pure_const_num(r, env, macros, language))
+                {
+                    env.vars
+                        .get(name)
+                        .filter(|v| !v.checked_upper)
+                        .and_then(|v| v.max_str_len_feasible)
+                        .map(|m| m.saturating_add(c))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
     if let HirExpr::Binary {
         op: op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Ne),
         left,
@@ -5380,12 +5477,14 @@ fn extract_induction_bound(
     } = cond
     {
         if matches!(left.as_ref(), HirExpr::Ident { name, .. } if name == ivar)
-            && let Some(b) = eval_pure_const_num(right, env, macros, language)
+            && let Some(b) =
+                eval_pure_const_num(right, env, macros, language).or_else(|| feasible_bound(right))
         {
             return Some((*op, b));
         }
         if matches!(right.as_ref(), HirExpr::Ident { name, .. } if name == ivar)
-            && let Some(b) = eval_pure_const_num(left, env, macros, language)
+            && let Some(b) =
+                eval_pure_const_num(left, env, macros, language).or_else(|| feasible_bound(left))
         {
             return Some((flip_cmp(*op), b));
         }
@@ -6988,6 +7087,45 @@ fn eval_binary(
             } else if let (Some((k, t)), Some(n)) = (&lv.sym_sizeof_factor, rv.num.as_exact()) {
                 out.sym_sizeof_factor = Some((k.saturating_mul(n), t.clone()));
             }
+            if let (Some(m), Some(n)) = (lv.max_str_len_feasible, rv.num.as_exact())
+                && n > 0
+            {
+                out.max_str_len_feasible = Some(m.saturating_mul(n));
+            } else if let (Some(n), Some(m)) = (lv.num.as_exact(), rv.max_str_len_feasible)
+                && n > 0
+            {
+                out.max_str_len_feasible = Some(n.saturating_mul(m));
+            }
+            if lv.float_const.is_some() || rv.float_const.is_some() {
+                let lf = lv
+                    .float_const
+                    .or_else(|| lv.num.as_exact().map(|n| n as f64));
+                let rf = rv
+                    .float_const
+                    .or_else(|| rv.num.as_exact().map(|n| n as f64));
+                match (lf, rf) {
+                    (Some(a), Some(b)) => {
+                        let prod = a * b;
+                        out.float_const = Some(prod);
+                        if prod.is_infinite() || prod.abs() > f32::MAX as f64 {
+                            out.exceeds_f32_max = true;
+                        }
+                        if prod.is_infinite() || prod.abs() > i64::MAX as f64 {
+                            out.exceeds_i64_max = true;
+                        }
+                    }
+                    (Some(a), None) if a.is_infinite() || a.abs() >= f32::MAX as f64 => {
+                        out.is_static_ext_float = true;
+                    }
+                    (None, Some(b)) if b.is_infinite() || b.abs() >= f32::MAX as f64 => {
+                        out.is_static_ext_float = true;
+                    }
+                    _ => {}
+                }
+            }
+            if lv.is_static_ext_float || rv.is_static_ext_float {
+                out.is_static_ext_float = true;
+            }
             if any_witness {
                 out.parse_witness = true;
                 out.feasible_core = match (l_fc, r_fc) {
@@ -7060,6 +7198,45 @@ fn eval_binary(
                     _ => false,
                 };
                 out.num = DualInterval::exact(if res { 1 } else { 0 });
+            }
+        }
+        BinOp::Shl | BinOp::Shr => {
+            if let Some(shift) = rv.num.as_exact() {
+                // Only assume 32-bit width when LHS is a known explicit primitive integer type
+                // (never assume opaque typedefs like `curl_off_t` or `off_t` are 32-bit!).
+                let lhs_bits: i128 = if let Some(ref ty) = lv.hir_type {
+                    match ty.kind {
+                        HirTypeKind::SignedInt(b) | HirTypeKind::UnsignedInt(b) if b >= 64 => 64,
+                        HirTypeKind::SignedInt(b) | HirTypeKind::UnsignedInt(b) if b > 0 => 32,
+                        _ => 64,
+                    }
+                } else {
+                    64
+                };
+                if matches!(ctx.language, "c" | "cpp")
+                    && ctx.emit_findings
+                    && (shift < 0 || shift >= lhs_bits)
+                {
+                    ctx.findings.push(RawFinding {
+                        layer: AnalysisLayer::CoreDualWpds,
+                        violation: ViolationKind::SignedIntOverflow,
+                        rule_tag: "c_ub_bit_shift".to_string(),
+                        span,
+                        line_override: None,
+                        message: format!(
+                            "Layer A ISO C99 §6.5.7: bit-shift count {shift} out of range [0, {lhs_bits})"
+                        ),
+                    });
+                } else if let Some(l) = lv.num.as_exact()
+                    && (0..64).contains(&shift)
+                {
+                    let res = if op == BinOp::Shl {
+                        l.wrapping_shl(shift as u32)
+                    } else {
+                        l.wrapping_shr(shift as u32)
+                    };
+                    out.num = DualInterval::exact(res);
+                }
             }
         }
         _ => {}
@@ -7767,6 +7944,13 @@ fn eval_call(
         }
         let new_elem_sz: Option<usize> = if matches!(ctx.language, "c" | "cpp") {
             let parsed_cls = normalize_hir_type(ctx.language, parse_type(ctx.language, fn_name));
+            if is_arr_new
+                && parsed_cls.kind.is_primitive_scalar()
+                && !raw_src.trim_end().ends_with("()")
+                && !raw_src.contains('{')
+            {
+                out.elements_uninit = true;
+            }
             parsed_cls
                 .element_byte_size()
                 .or_else(|| type_hint.and_then(|t| pointee_byte_size(ctx, t, Some(&t.raw))))
@@ -7787,6 +7971,7 @@ fn eval_call(
         if ctx.emit_findings {
             for av in &arg_vals {
                 check_call_arg_templates(av, span, true, ctx);
+                check_list_shell_vector(ctx.language, &av.list_elems, span, ctx.findings);
             }
         }
         return out;
@@ -7944,6 +8129,14 @@ fn eval_call(
                     }
                 }
                 if is_void_stmt && obj.map_entries.is_empty() {
+                    if ctx.emit_findings {
+                        check_list_shell_vector(
+                            ctx.language,
+                            &arg_vals[0].list_elems,
+                            span,
+                            ctx.findings,
+                        );
+                    }
                     if obj.wadler_write_count == 0 {
                         obj.wadler_singleton = Some(Box::new(arg_vals[0].clone()));
                         obj.list_elems.push(arg_vals[0].clone());
@@ -8240,11 +8433,24 @@ fn eval_call(
             && !is_void_stmt
             && args.len() == 1
             && matches!(args[0].value, HirExpr::Ident { .. })
-            && let Some(k) = arg_vals[0].known_str_len
-            && k >= 4
             && !type_hint.is_some_and(|t| t.is_pointer() || t.is_array())
         {
-            return AbstractVal::exact_int(k);
+            if let Some(k) = arg_vals[0].known_str_len
+                && k >= 4
+            {
+                return AbstractVal::exact_int(k);
+            }
+            if let Some(k) = arg_vals[0].max_str_len_feasible
+                && k >= 4
+            {
+                let mut lv = AbstractVal::unknown();
+                lv.num = DualInterval {
+                    may: Interval::range(0, k),
+                    must: None,
+                };
+                lv.max_str_len_feasible = Some(k);
+                return lv;
+            }
         }
         // `M_C2` 3-arg non-zero fill (`fn(buf, non_zero_byte, K)`) records `known_str_len = Some(K)`.
         if args.len() == 3
@@ -8274,6 +8480,7 @@ fn eval_call(
             }
             if let Some(v) = env.vars.get_mut(dst_name) {
                 v.known_str_len = Some(k);
+                v.max_str_len_feasible = Some(k);
             }
         }
         // `M_C2c` / `M_C2e`: 3-arg scaled byte/char copy `fn(dst, src, count)` (ZERO function names!).
@@ -8281,7 +8488,13 @@ fn eval_call(
             && args.len() == 3
             && is_ptr_or_arr_val(&arg_vals[0])
             && is_ptr_or_arr_val(&arg_vals[1])
-            && let Some(cnt) = arg_vals[2].num.as_exact()
+            && let Some(cnt) = arg_vals[2].num.as_exact().or_else(|| {
+                if !env.in_conditional_branch && !arg_vals[2].checked_upper {
+                    arg_vals[2].max_str_len_feasible
+                } else {
+                    None
+                }
+            })
             && cnt > 0
         {
             let dst = &arg_vals[0];
@@ -8523,7 +8736,11 @@ fn eval_call(
                         .to_string(),
                 });
             } else if !src_len_guarded
-                && let Some(k) = src.known_str_len
+                && let Some(k) = src.known_str_len.or(if !env.in_conditional_branch {
+                    src.max_str_len_feasible
+                } else {
+                    None
+                })
                 && let Some(dst_cap) = dst
                     .typestate
                     .cap_elems_upper()
@@ -8695,6 +8912,7 @@ fn eval_call(
             && arg_vals[1].str_val.as_const().is_none();
         for av in &arg_vals {
             check_call_arg_templates(av, span, !is_c_path_canonicalizer, ctx);
+            check_list_shell_vector(ctx.language, &av.list_elems, span, ctx.findings);
             if let Some(lit) = av.str_val.as_const() {
                 check_rfc6265_set_cookie_literal(lit, span, ctx.findings);
             }
@@ -8877,18 +9095,30 @@ fn eval_call(
                 }))
     };
 
-    let has_dyn_str_arg = arg_vals.iter().any(|av| {
-        (av.str_val.as_const().is_none()
-            && !is_typed_non_string_val(av)
-            && (av.str_val.provenance().is_external()
-                || av
-                    .hir_type
-                    .as_ref()
-                    .is_some_and(|t| !t.is_array() && is_string_type_name(&t.raw))))
-            || av
-                .list_elems
-                .iter()
-                .any(|el| el.str_val.provenance().is_external())
+    let has_dyn_str_arg = arg_vals.iter().enumerate().any(|(idx, av)| {
+        let borrowed_val = args.get(idx).and_then(|a| {
+            let inner = match &a.value {
+                HirExpr::AddressOf { expr, .. } => Some(expr.as_ref()),
+                _ => None,
+            };
+            inner.and_then(|e| match e {
+                HirExpr::Ident { name, .. } => env.vars.get(name),
+                _ => None,
+            })
+        });
+        let check_av = |v: &AbstractVal| {
+            (v.str_val.as_const().is_none()
+                && !is_typed_non_string_val(v)
+                && (v.str_val.provenance().is_external()
+                    || v.str_val.passed_opaque_call()
+                    || v.hir_type
+                        .as_ref()
+                        .is_some_and(|t| !t.is_array() && is_string_type_name(&t.raw))))
+                || v.list_elems
+                    .iter()
+                    .any(|el| el.str_val.provenance().is_external())
+        };
+        check_av(av) || borrowed_val.is_some_and(check_av)
     });
     let recv_is_dyn_str = recv_val.as_ref().is_some_and(|rv| {
         rv.str_val.as_const().is_none()
@@ -9101,9 +9331,10 @@ fn eval_call(
         };
         return out;
     }
-    // Go opaque converter writing into `&outBuf` (`goldmark.New().Convert([]byte(data), &mdBuf)`):
-    // mark `outBuf` as `passed_opaque_call` so `mdBuf.String()` returns `PostExt`, NEVER `FreshExt`!
-    if ctx.language == "go" && args.len() >= 2 {
+    // Go/Rust opaque converter writing into `&outBuf` / `&mut outBuf` (`goldmark.Convert(..., &mdBuf)`,
+    // `push_html(&mut md_rendered, parser)`): mark `outBuf` as `passed_opaque_call` so downstream
+    // reads return `PostExt`, NEVER `FreshExt`!
+    if matches!(ctx.language, "go" | "rust") && args.len() >= 2 {
         for a in args {
             if let HirExpr::AddressOf { expr: inner_b, .. } = &a.value
                 && let HirExpr::Ident { name: out_buf, .. } = inner_b.as_ref()
@@ -9406,23 +9637,37 @@ fn seed_cpp_typedef_decls(f_src: &str, env: &mut Env, ctx: &AnalyzeContext<'_>) 
                 continue;
             }
             let mut parsed = normalize_hir_type("cpp", parse_type("cpp", ty_tok));
-            if !parsed.kind.is_primitive_scalar() {
+            let is_named_struct_arr = parsed.kind == HirTypeKind::Named;
+            if !parsed.kind.is_primitive_scalar() && !is_named_struct_arr {
                 continue;
             }
             let len_opt =
                 parse_bracket_len_from_src(&decl_lhs[lb..=lb + 1 + rb_rel], env, ctx.macros)
                     .and_then(|n| usize::try_from(n).ok());
-            let es = parsed.element_byte_size().unwrap_or(4);
+            if is_named_struct_arr && len_opt.is_none() {
+                continue;
+            }
+            let es_opt = if is_named_struct_arr {
+                None
+            } else {
+                Some(parsed.element_byte_size().unwrap_or(4))
+            };
             parsed.array_dims.push(len_opt);
             let mut av = AbstractVal::unknown();
             av.hir_type = Some(parsed);
             av.alloc_origin = AllocOrigin::Stack;
             av.may_be_non_heap = true;
-            av.elements_uninit = !has_init;
+            av.elements_uninit = !is_named_struct_arr && !has_init;
+            if is_named_struct_arr {
+                av.sym_sizeof_type = Some(ty_tok.to_string());
+            }
             av.typestate = Typestate::Live {
-                cap_bytes: len_opt.map(|l| DualInterval::exact((l * es) as i128)),
+                cap_bytes: match (len_opt, es_opt) {
+                    (Some(l), Some(es)) => Some(DualInterval::exact((l * es) as i128)),
+                    _ => None,
+                },
                 cap_elems: len_opt.map(|l| DualInterval::exact(l as i128)),
-                elem_size: Some(es),
+                elem_size: es_opt,
                 is_stack: true,
                 pointee_var: None,
                 offset_elems: DualInterval::exact(0),
@@ -9864,6 +10109,27 @@ fn extract_char_buf_base(expr: &HirExpr) -> Option<&str> {
     }
 }
 
+fn check_list_shell_vector(
+    language: &str,
+    elems: &[AbstractVal],
+    span: Span,
+    findings: &mut Vec<RawFinding>,
+) {
+    if elems.len() >= 3
+        && let Some(bin_i) = elems
+            .iter()
+            .position(|el| el.str_val.any_const_matches(is_shell_vector_bin))
+        && let Some(flag_rel) = elems[bin_i + 1..]
+            .iter()
+            .position(|el| el.str_val.any_const_matches(is_shell_vector_flag))
+    {
+        let cmd_start = bin_i + 1 + flag_rel + 1;
+        for el in elems.iter().skip(cmd_start) {
+            check_shell_template_breakout(language, &el.str_val, true, span, findings);
+        }
+    }
+}
+
 fn check_call_arg_templates(
     av: &AbstractVal,
     span: Span,
@@ -10086,6 +10352,7 @@ fn handle_free_var(
                     FreeKind::CFree | FreeKind::CppDeleteScalar | FreeKind::CppDeleteArray
                 ));
         if ctx.emit_findings
+            && !ctx.in_top_level
             && is_non_heap_free
             && !matches!(v.typestate, Typestate::Freed | Typestate::MaybeFreed)
         {
@@ -10102,7 +10369,10 @@ fn handle_free_var(
             });
         }
         // CWE-762: Mismatched allocation/deallocation routine (`malloc`/`new`/`new[]` vs `free`/`delete`/`delete[]`).
-        if ctx.emit_findings && !matches!(v.typestate, Typestate::Freed | Typestate::MaybeFreed) {
+        if ctx.emit_findings
+            && !ctx.in_top_level
+            && !matches!(v.typestate, Typestate::Freed | Typestate::MaybeFreed)
+        {
             let mismatch = matches!(
                 (free_kind, v.alloc_origin),
                 (

@@ -3772,3 +3772,234 @@ class FloatLarge {
         "Expected exact 2 NumericTruncation findings in Bad() and 0 in Good(); got: {cfl:?}"
     );
 }
+
+#[test]
+fn loop16_precision_and_recall_suite() {
+    // 1. Part A #1: Rust `&` / `&mut` borrow unwrapping in opaque sanitizer & early-return guard.
+    let rust_safe = r#"
+pub fn safe_html_and_path(raw: String) -> String {
+    let mut rendered = String::new();
+    render_into(&mut rendered, raw);
+    let cleaned = sanitize_html(&rendered);
+    if !validator.is_match(&cleaned) {
+        return String::new();
+    }
+    let path = format!("/var/app/data/{}", cleaned);
+    let _ = read_file(path);
+    format!("<div>{}</div>", cleaned)
+}
+"#;
+    let rs_findings = scan_one("safe_rust.rs", "rust", rust_safe);
+    assert!(
+        rs_findings.is_empty(),
+        "Rust `&`/`&mut` opaque sanitizer + early-return guard must produce 0 FPs; got: {rs_findings:?}"
+    );
+
+    // 2. Part A #2: CWE-457 nested `for (h=0;h<1;h++) { for (i=0;i<10;i++) data[i] = ...; }` must not
+    // clobber `init_prefix_len` to outer bound `1`.
+    let c_nested_init = r#"
+void nested_init_good(void) {
+    double *data = (double *)ALLOCA(10 * sizeof(double));
+    for (int h = 0; h < 1; h++) {
+        for (int i = 0; i < 10; i++) {
+            data[i] = (double)i;
+        }
+    }
+    for (int j = 0; j < 1; j++) {
+        for (int i = 0; i < 10; i++) {
+            print_double(data[i]);
+        }
+    }
+}
+"#;
+    let cn_findings = scan_one("nested_init_good.c", "c", c_nested_init);
+    assert!(
+        cn_findings.is_empty(),
+        "Nested full initialization loop must not trigger partial-init CWE-457 FP; got: {cn_findings:?}"
+    );
+
+    // 3. Part B #5: `max_str_len_feasible` across `if/else` joins (`CWE-806` `_09`).
+    let c_806 = r#"
+extern int FLAG_A;
+void bad_806(void) {
+    char *data = (char *)ALLOCA(100 * sizeof(char));
+    if (FLAG_A) {
+        memset(data, 'A', 99);
+        data[99] = '\0';
+    }
+    char dest[50] = "";
+    size_t len = strlen(data);
+    for (size_t i = 0; i < len; i++) {
+        dest[i] = data[i];
+    }
+}
+void good_806(void) {
+    char *data = (char *)ALLOCA(100 * sizeof(char));
+    if (FLAG_A) {
+        memset(data, 'A', 49);
+        data[49] = '\0';
+    }
+    char dest[50] = "";
+    size_t len = strlen(data);
+    for (size_t i = 0; i < len; i++) {
+        dest[i] = data[i];
+    }
+}
+"#;
+    let c806_findings = scan_one("cwe806_join.c", "c", c_806);
+    assert_eq!(
+        c806_findings
+            .iter()
+            .filter(|f| matches!(
+                f.violation(),
+                ViolationKind::BufferOverflow | ViolationKind::OutOfBoundsRead
+            ))
+            .count(),
+        1,
+        "Expected exact 1 CWE-806 overflow in bad_806 and 0 in good_806; got: {c806_findings:?}"
+    );
+
+    // 4. Part B #6: ISO C++ `new T[N]` uninitialized heap array read (`CWE-457`).
+    let cpp_new_uninit = r#"
+void bad_new_arr() {
+    double *data = new double[10];
+    for (int i = 0; i < 10; i++) {
+        print_double(data[i]);
+    }
+    delete [] data;
+}
+void good_new_arr() {
+    double *data = new double[10];
+    for (int i = 0; i < 10; i++) {
+        data[i] = (double)i;
+    }
+    for (int i = 0; i < 10; i++) {
+        print_double(data[i]);
+    }
+    delete [] data;
+}
+"#;
+    let cna_findings = scan_one("new_uninit.cpp", "cpp", cpp_new_uninit);
+    assert_eq!(
+        cna_findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::UninitRead)
+            .count(),
+        1,
+        "Expected exact 1 UninitRead in bad_new_arr and 0 in good_new_arr; got: {cna_findings:?}"
+    );
+
+    // 5. Part B #7: C++ `struct` `_33` reference alias + symbolic `sizeof(T)` (`CWE-122`).
+    let cpp_struct_33 = r#"
+void bad_struct_33() {
+    PairRec *data;
+    PairRec * &dataRef = data;
+    data = (PairRec *)malloc(50 * sizeof(PairRec));
+    if (data == NULL) { exit(-1); }
+    {
+        PairRec *data = dataRef;
+        PairRec source[100];
+        memcpy(data, source, 100 * sizeof(PairRec));
+        free(data);
+    }
+}
+void good_struct_33() {
+    PairRec *data;
+    PairRec * &dataRef = data;
+    data = (PairRec *)malloc(100 * sizeof(PairRec));
+    if (data == NULL) { exit(-1); }
+    {
+        PairRec *data = dataRef;
+        PairRec source[100];
+        memcpy(data, source, 100 * sizeof(PairRec));
+        free(data);
+    }
+}
+"#;
+    let cs33 = scan_one("struct33.cpp", "cpp", cpp_struct_33);
+    assert_eq!(
+        cs33.iter()
+            .filter(|f| f.violation() == ViolationKind::BufferOverflow)
+            .count(),
+        1,
+        "Expected exact 1 BufferOverflow in bad_struct_33 and 0 in good_struct_33; got: {cs33:?}"
+    );
+
+    // 6. Part B #8: C# `CWE-197` `float_random_to_byte`.
+    let cs_frand = r#"
+class FloatRand {
+    public void Bad() {
+        float data = (float)(float.MaxValue * 2.0 * (new Random().NextDouble() - 0.5));
+        IO.WriteLine((byte)data);
+    }
+    public void Good() {
+        float data = 2;
+        IO.WriteLine((byte)data);
+    }
+}
+"#;
+    let cfr = scan_one("FloatRand.cs", "csharp", cs_frand);
+    assert_eq!(
+        cfr.iter()
+            .filter(|f| f.violation() == ViolationKind::NumericTruncation)
+            .count(),
+        1,
+        "Expected exact 1 NumericTruncation in FloatRand.Bad and 0 in Good; got: {cfr:?}"
+    );
+
+    // 7. Part B #9: ISO C99 §6.5.7 Bit-Shift Out-of-Range UB (`CWE-190`).
+    let c_shift = r#"
+int bad_shift(int a) {
+    int r1 = a << 32;
+    int r2 = a >> -1;
+    return r1 + r2;
+}
+int good_shift(int a) {
+    return (a << 10) + (a >> 4);
+}
+"#;
+    let csh = scan_one("bit_shift_ub.c", "c", c_shift);
+    assert_eq!(
+        csh.iter()
+            .filter(|f| f.violation() == ViolationKind::SignedIntOverflow)
+            .count(),
+        2,
+        "Expected exact 2 ISO C99 bit-shift UB findings in bad_shift and 0 in good_shift; got: {csh:?}"
+    );
+
+    // 8. Part B #10: Java `List` branch-join + `sh -c` / `cmd.exe /c` shell command vector (`CWE-78`).
+    let java_list_cmdi = r#"
+class ListCmd {
+    public void bad(Req req) {
+        String param = req.getHeader("k");
+        List<String> argList = new ArrayList<String>();
+        if (System.getProperty("os.name").indexOf("Windows") != -1) {
+            argList.add("cmd.exe");
+            argList.add("/c");
+        } else {
+            argList.add("sh");
+            argList.add("-c");
+        }
+        argList.add("echo " + param);
+        Runner r = new Runner();
+        r.command(argList);
+    }
+    public void good() {
+        List<String> argList = new ArrayList<String>();
+        argList.add("sh");
+        argList.add("-c");
+        argList.add("echo hello");
+        Runner r = new Runner();
+        r.command(argList);
+    }
+}
+"#;
+    let jlc = scan_one("ListCmd.java", "java", java_list_cmdi);
+    assert_eq!(
+        jlc.iter()
+            .filter(|f| f.violation() == ViolationKind::CommandInjection)
+            .count(),
+        1,
+        "Expected exact 1 CommandInjection in ListCmd.bad and 0 in ListCmd.good; got: {jlc:?}"
+    );
+}

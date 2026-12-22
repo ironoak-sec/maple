@@ -1528,6 +1528,8 @@ pub struct AbstractVal {
     pub union_last: Option<Box<AbstractVal>>,
     /// Known NUL-terminated string length (`M_C2b/c/d/e`: string literal or 3-arg non-zero fill + NUL).
     pub known_str_len: Option<i128>,
+    /// Maximum feasible NUL-terminated string length preserved across `if/else` joins (`CWE-806`).
+    pub max_str_len_feasible: Option<i128>,
     /// True if pointer came from a 2-arg `calloc(n, sz)` without dominating NULL check (`M_C8_null2`).
     pub from_calloc_unchecked: bool,
     /// True iff value originates from a local `FreshExt` source (NOT an entry param — R4 `L7` gate).
@@ -1630,6 +1632,7 @@ impl AbstractVal {
             param_tag: None,
             union_last: None,
             known_str_len: None,
+            max_str_len_feasible: None,
             from_calloc_unchecked: false,
             is_local_fresh_ext: false,
             min_cap_zero_witness: false,
@@ -1669,6 +1672,7 @@ impl AbstractVal {
     pub fn const_str(s: String) -> Self {
         let mut a = Self::unknown();
         a.known_str_len = Some(s.len() as i128);
+        a.max_str_len_feasible = Some(s.len() as i128);
         a.str_val = StringTemplate::Const(s.clone());
         a.alloc_origin = AllocOrigin::GlobalOrLit;
         a.typestate = Typestate::Live {
@@ -1839,6 +1843,15 @@ impl AbstractVal {
             map_entries,
             list_elems: if self.list_elems == other.list_elems {
                 self.list_elems.clone()
+            } else if self.list_elems.len() == other.list_elems.len()
+                && !self.list_elems.is_empty()
+                && self.list_elems.len() <= 16
+            {
+                self.list_elems
+                    .iter()
+                    .zip(other.list_elems.iter())
+                    .map(|(a, b)| a.join(b))
+                    .collect()
             } else {
                 Vec::new()
             },
@@ -1873,6 +1886,11 @@ impl AbstractVal {
                 self.known_str_len
             } else {
                 None
+            },
+            max_str_len_feasible: match (self.max_str_len_feasible, other.max_str_len_feasible) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
             },
             from_calloc_unchecked: self.from_calloc_unchecked || other.from_calloc_unchecked,
             is_local_fresh_ext: self.is_local_fresh_ext || other.is_local_fresh_ext,

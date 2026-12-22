@@ -37,22 +37,22 @@ cargo build --release -p maple --bin maple
 ## Empirical Verification (`ironoak-sast-bench` + 36 Real Frameworks)
 
 ### Full 204,626-Case `ironoak-sast-bench` (Strict CWE, Official `evaluate.py` SARIF)
-- **Overall (204,626 cases, `4m52s`):** **`53.9%` TPR (`55,151` TP) | `0.4%` FPR (`373` FP) | `99.3%` Precision | `69.9%` F1 | `+53.5%` Youden** (`+53.9%` Independent Only, `99.4%` Precision; `45.6×` TP over Maple v3 concrete execution — with **zero** framework, stdlib, or CLI binary dictionaries).
+- **Overall (204,626 cases, `4m56s`):** **`54.5%` TPR (`55,730` TP) | `0.3%` FPR (`324` FP) | `99.4%` Precision | `70.4%` F1 | `+54.2%` Youden** (`+54.5%` Independent Only, `99.5%` Precision, `70.7%` F1; `46.1×` TP over Maple v3 concrete execution — with **zero** framework, stdlib, or CLI binary dictionaries).
 - **Track Highlights:**
   - `libinjection_sql` (`800` cases): **`89.0%` TPR | `1.5%` FPR | `98.3%` Precision | `+87.5%` Youden**
   - `juliet_java` (`33,054` cases): **`75.2%` TPR | `0.0%` FPR (`0` FP) | `100.0%` Precision | `85.8%` F1 | `+75.2%` Youden**
-  - `juliet_c_cpp` (`75,802` cases): **`70.3%` TPR | `0.1%` FPR (`24` FP) | `99.9%` Precision | `82.5%` F1 | `+70.2%` Youden**
-  - `juliet_csharp_full` (`32,034` cases): **`68.2%` TPR | `0.0%` FPR (`5` FP) | `100.0%` Precision | `81.1%` F1 | `+68.2%` Youden**
+  - `juliet_c_cpp` (`75,802` cases): **`71.5%` TPR | `0.0%` FPR (`3` FP) | `99.99%` Precision | `83.4%` F1 | `+71.5%` Youden**
+  - `juliet_csharp_full` (`32,034` cases): **`68.7%` TPR | `0.0%` FPR (`5` FP) | `99.95%` Precision | `81.5%` F1 | `+68.7%` Youden**
   - `dompurify_html` (`1,218` cases): **`51.9%` TPR | `0.5%` FPR | `99.1%` Precision | `+51.4%` Youden**
   - `ironoak_challenge` (`42` cases): **`38.1%` TPR | `0.0%` FPR | `+38.1%` Youden** (`cross_file_wrapper` `66.7% / 0.0%`, `polyglot_infra_cli` `66.7% / 0.0%`)
   - `juliet_csharp` (`1,326` cases): **`33.6%` TPR | `0.0%` FPR | `100.0%` Precision | `+33.6%` Youden**
-  - `juliet_php_only` (`1,400` cases): **`27.4%` TPR | `0.4%` FPR | `98.5%` Precision | `+27.0%` Youden** (`juliet_php_full`: `19.4%` TPR / `0.2%` FPR / `+19.2%` Youden)
-  - `toyota_itc` (`1,282` cases): **`30.7%` TPR | `+23.1%` Youden** | `ironoak_kotlin` (`140` cases): **`21.4%` TPR | `0.0%` FPR | `+21.4%` Youden**
-  - `sven_cve` (`1,598` real CVEs): **`19.9%` TPR | `+16.0%` Youden** | `batou_cve`: **`14.9%` TPR | `+12.8%` Youden** | `owasp_java`: **`14.2%` TPR | `2.9%` FPR | `+11.3%` Youden** | `benchproctor`: **`12.0%` TPR | `+10.0%` Youden**
+  - `juliet_php_only` (`1,400` cases): **`27.4%` TPR | `0.4%` FPR (`3` FP) | `98.5%` Precision | `+27.0%` Youden** (`juliet_php_full`: `19.4%` TPR / `0.2%` FPR / `+19.2%` Youden)
+  - `toyota_itc` (`1,282` cases): **`32.3%` TPR | `+24.6%` Youden** | `ironoak_kotlin` (`140` cases): **`18.6%` TPR | `0.0%` FPR | `+18.6%` Youden**
+  - `sven_cve` (`1,598` real CVEs): **`19.9%` TPR | `+16.0%` Youden** | `batou_cve`: **`14.9%` TPR | `+12.8%` Youden** | `owasp_python`: **`12.4%` TPR | `0.4%` FPR | `+12.0%` Youden** | `owasp_java`: **`14.4%` TPR | `2.7%` FPR | `+11.7%` Youden** | `benchproctor`: **`11.9%` TPR | `1.6%` FPR | `+10.2%` Youden**
 
 ### 36 Production Open-Source Frameworks Across All 12 Languages
-- **40,055 files / 115,868 functions scanned in `2m04s` (`0` crashes, `0` timeouts): `434` total alerts (`0.0108` alerts/file).**
-- **Exact `0` alerts** on 15 major frameworks: `fmt` (C++), `axum` & `ironoak` (Rust), `gin`, `gorm` & `echo` (Go), `fastapi` & `starlette` (Python), `express`, `fastify` & `koa` (JS/TS), `slim` (PHP), `spring-petclinic` (Java), `carter` (C#), `sinatra` (Ruby).
+- **40,055 files / 115,868 functions scanned in `2m04s` (`0` crashes, `0` timeouts): `436` total alerts (`0.0109` alerts/file).**
+- **Exact `0` alerts** on 14 major frameworks: `axum` & `ironoak` (Rust), `gin`, `gorm` & `echo` (Go), `fastapi` & `starlette` (Python), `express`, `fastify` & `koa` (JS/TS), `slim` (PHP), `spring-petclinic` (Java), `carter` (C#), `sinatra` (Ruby).
 - **1–8 alerts** across thousands of files on `cjson` (`1`), `fiber` (`1`), `nancy` (`1`), `struts` (`2` / 851 files), `tornado` (`3`), `laravel` (`4` / 1,839 files), `codeigniter4` (`5`), `rails` (`5` / 1,669 files), `vapor` (`5`), `javalin` (`7`), `libevent` (`8`).
 
 ---

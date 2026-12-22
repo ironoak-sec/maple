@@ -1350,7 +1350,7 @@ pub fn check_shell_template_breakout(
                 ..
             } => {
                 let gated = !passed_opaque_call
-                    && (is_explicit_shell_vector
+                    && ((is_explicit_shell_vector && provenance.is_external())
                         || (has_ctrl_op && provenance.is_external())
                         || (is_cmd_prefix && provenance.is_sql_ldap_xpath_prov())
                         || (is_php_cmd && *provenance == Provenance::NativeExternal));
