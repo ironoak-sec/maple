@@ -14,16 +14,47 @@ use std::collections::{BTreeMap, BTreeSet};
 use ironoak_hir::Span;
 use maple_core::axioms::{
     AsmDir, AsmOp, is_c_alloc, is_c_free, is_c_noreturn, is_gas_rbp, is_gas_rip,
-    is_gas_text_section_line, parse_gas_directive, parse_x86_64_op,
+    is_gas_text_section_line, is_shell_vector_bin, is_shell_vector_flag, parse_gas_directive,
+    parse_x86_64_op,
 };
 use maple_core::{AnalysisLayer, RawDoc, ViolationKind};
 
 use crate::csmi::{
-    FmtSlotKind, apply_format_template, check_sql_template_breakout, parse_format_literal,
+    FmtSlotKind, apply_format_template, check_shell_template_breakout, check_sql_template_breakout,
+    parse_format_literal,
 };
 use crate::domain::{AbstractVal, CharSet, DualAlphabet, Provenance, StringTemplate};
 use crate::epistemic::RawFinding;
-use crate::tier1_oracles::{check_ldap_filter_breakout, check_xpath_predicate_breakout};
+use crate::tier1_oracles::{
+    check_ldap_filter_breakout, check_rfc4514_ldap_dn_breakout, check_root_anchored_path_traversal,
+    check_xpath_predicate_breakout,
+};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum AsmExtraOp {
+    Imul32,
+    Imul64,
+    Shl32,
+    Shl64,
+    MovB,
+    Cmov,
+}
+
+fn parse_asm_extra_op(op: &str) -> Option<AsmExtraOp> {
+    match op.as_bytes() {
+        [b'i', b'm', b'u', b'l', b'l'] => Some(AsmExtraOp::Imul32),
+        [b'i', b'm', b'u', b'l', b'q'] => Some(AsmExtraOp::Imul64),
+        [b's', b'h', b'l', b'l'] => Some(AsmExtraOp::Shl32),
+        [b's', b'h', b'l', b'q'] => Some(AsmExtraOp::Shl64),
+        [b'm', b'o', b'v', b'b'] => Some(AsmExtraOp::MovB),
+        [b'c', b'm', b'o', b'v', ..] => Some(AsmExtraOp::Cmov),
+        _ => None,
+    }
+}
+
+fn is_al_reg_tok(tok: &str) -> bool {
+    matches!(tok.trim().as_bytes(), [b'%', b'a', b'l'])
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Reg {
@@ -195,6 +226,24 @@ struct AsmVal {
     loop_dup_free_aid: Option<u32>,
     /// True iff value is an unmodified copy of entry argument `%edi`/`%rdi` (detects `f(n--)` self-recursion).
     is_orig_param0: bool,
+    /// True iff value is a `.cstring` literal OR refined by an allowlist equality check against `.cstring` literals.
+    is_const_allowlisted: bool,
+    /// True iff value originated from an external non-alloc, non-variadic call return (`%eax`/`%rax`).
+    from_ext_int: bool,
+    /// Dominating upper bound `<= K` proven on this integer value (`K >= 0`).
+    upper_bounded_le: Option<i128>,
+    /// True iff 32-bit `addl $C` (`C >= 1`) ran on an unguarded external integer before allocation.
+    unbounded_32bit_arith: bool,
+    /// When a 1-arg external call takes stack buffer `off` (e.g. `strlen(buf)`), tags `%rax` with `Some(off)`.
+    len_of_slot: Option<i64>,
+    /// When a 2-arg external call compares slot `off` against a `.cstring` literal, tags `%rax` with `Some(off)`.
+    cmp_const_slot: Option<i64>,
+    /// True iff value returned from an intra-file boolean predicate function (`{0, 1}` or `{0, -1}`).
+    from_validator_call: bool,
+    /// True iff the validator returns `0` on success / `-1` on failure (checked via `>= 0` or `== 0`).
+    validator_zero_is_ok: bool,
+    /// True iff a descending loop `cmpl $0, slot; jl` reaches exact `0` inside the loop body.
+    loop_reaches_zero: bool,
 }
 
 impl Default for AsmVal {
@@ -214,6 +263,15 @@ impl AsmVal {
             heap_offset_nonzero: false,
             loop_dup_free_aid: None,
             is_orig_param0: false,
+            is_const_allowlisted: false,
+            from_ext_int: false,
+            upper_bounded_le: None,
+            unbounded_32bit_arith: false,
+            len_of_slot: None,
+            cmp_const_slot: None,
+            from_validator_call: false,
+            validator_zero_is_ok: false,
+            loop_reaches_zero: false,
         }
     }
 
@@ -231,6 +289,15 @@ impl AsmVal {
             heap_offset_nonzero: false,
             loop_dup_free_aid: None,
             is_orig_param0: false,
+            is_const_allowlisted: false,
+            from_ext_int: false,
+            upper_bounded_le: if v >= 0 { Some(v) } else { None },
+            unbounded_32bit_arith: false,
+            len_of_slot: None,
+            cmp_const_slot: None,
+            from_validator_call: false,
+            validator_zero_is_ok: false,
+            loop_reaches_zero: false,
         }
     }
 
@@ -264,6 +331,27 @@ impl AsmVal {
                 None
             },
             is_orig_param0: self.is_orig_param0 && other.is_orig_param0,
+            is_const_allowlisted: (self.is_const_allowlisted || self.const_sym.is_some())
+                && (other.is_const_allowlisted || other.const_sym.is_some()),
+            from_ext_int: self.from_ext_int || other.from_ext_int,
+            upper_bounded_le: match (self.upper_bounded_le, other.upper_bounded_le) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                _ => None,
+            },
+            unbounded_32bit_arith: self.unbounded_32bit_arith || other.unbounded_32bit_arith,
+            len_of_slot: if self.len_of_slot == other.len_of_slot {
+                self.len_of_slot
+            } else {
+                None
+            },
+            cmp_const_slot: if self.cmp_const_slot == other.cmp_const_slot {
+                self.cmp_const_slot
+            } else {
+                None
+            },
+            from_validator_call: self.from_validator_call && other.from_validator_call,
+            validator_zero_is_ok: self.validator_zero_is_ok && other.validator_zero_is_ok,
+            loop_reaches_zero: self.loop_reaches_zero || other.loop_reaches_zero,
         }
     }
 }
@@ -293,6 +381,16 @@ struct FrameState {
     regex_mask: CharSet,
     /// Allocation byte size for `LiveHeap(aid)` / `MaybeNullHeap(aid)` when allocated with a constant size.
     alloc_sizes: BTreeMap<u32, i128>,
+    /// True iff `movb $0, %al` explicitly configured a SysV AMD64 variadic call with 0 vector regs.
+    al_explicit_zero: bool,
+    /// True iff a dominating intra-file predicate validator function returned non-zero on this path.
+    has_validator_guard: bool,
+    /// Dominating upper bound proven on `strlen(stack_slot)` (`<= K`).
+    slot_len_bounded_le: BTreeMap<i64, i128>,
+    /// Known write capacity (e.g. `512` from `snprintf`/`fgets`/loop) of a stack buffer at `off(%rbp)`.
+    stack_buf_written_cap: BTreeMap<i64, i128>,
+    /// Stack slots whose buffer contents are allowlisted constants.
+    allowlisted_buf_slots: BTreeSet<i64>,
     last_cmp: Option<CmpState>,
     next_alloc_id: u32,
 }
@@ -308,6 +406,11 @@ impl FrameState {
             stack_arrays: BTreeMap::new(),
             regex_mask: CharSet::ALL,
             alloc_sizes: BTreeMap::new(),
+            al_explicit_zero: false,
+            has_validator_guard: false,
+            slot_len_bounded_le: BTreeMap::new(),
+            stack_buf_written_cap: BTreeMap::new(),
+            allowlisted_buf_slots: BTreeSet::new(),
             last_cmp: None,
             next_alloc_id: 1,
         }
@@ -387,6 +490,19 @@ impl FrameState {
         for (&k, &sz) in &other.alloc_sizes {
             alloc_sizes.entry(k).or_insert(sz);
         }
+        let mut slot_len_bounded_le = BTreeMap::new();
+        for (&k, &b1) in &self.slot_len_bounded_le {
+            if let Some(&b2) = other.slot_len_bounded_le.get(&k) {
+                slot_len_bounded_le.insert(k, b1.max(b2));
+            }
+        }
+        let mut stack_buf_written_cap = self.stack_buf_written_cap.clone();
+        for (&k, &cap) in &other.stack_buf_written_cap {
+            stack_buf_written_cap
+                .entry(k)
+                .and_modify(|e| *e = (*e).max(cap))
+                .or_insert(cap);
+        }
         Self {
             reachable: true,
             regs,
@@ -400,6 +516,15 @@ impl FrameState {
             stack_arrays,
             regex_mask: self.regex_mask.union(other.regex_mask),
             alloc_sizes,
+            al_explicit_zero: self.al_explicit_zero && other.al_explicit_zero,
+            has_validator_guard: self.has_validator_guard && other.has_validator_guard,
+            slot_len_bounded_le,
+            stack_buf_written_cap,
+            allowlisted_buf_slots: self
+                .allowlisted_buf_slots
+                .intersection(&other.allowlisted_buf_slots)
+                .copied()
+                .collect(),
             last_cmp: None,
             next_alloc_id: self.next_alloc_id.max(other.next_alloc_id),
         }
@@ -410,6 +535,7 @@ impl FrameState {
 struct AsmInst<'a> {
     line: u32,
     op: Option<AsmOp>,
+    extra_op: Option<AsmExtraOp>,
     ops: Vec<&'a str>,
 }
 
@@ -446,31 +572,34 @@ pub fn analyze_asm_doc(doc: &RawDoc) -> Vec<RawFinding> {
         return Vec::new();
     }
 
-    // Phase 1: 1-hop intra-file `MustFree`, `SwapPtrs`, and defined-function symbol set.
+    // Phase 1: 1-hop intra-file `MustFree`, `SwapPtrs`, `BoolValidator` (`{0,1}` or `{0,-1}`), and defined-function symbol set.
     let mut defined_fns: BTreeSet<String> = BTreeSet::new();
     let mut must_free_rdi: BTreeSet<String> = BTreeSet::new();
     let mut swap_rdi_rsi: BTreeSet<String> = BTreeSet::new();
+    let mut bool_validators: BTreeMap<String, bool> = BTreeMap::new();
     for f in &fns {
         defined_fns.insert(f.name.clone());
         if fn_unconditionally_frees_rdi(f) {
             must_free_rdi.insert(f.name.clone());
         } else if fn_swaps_rdi_rsi(f) {
             swap_rdi_rsi.insert(f.name.clone());
+        } else if let Some(zero_is_ok) = fn_is_bool_validator(f) {
+            bool_validators.insert(f.name.clone(), zero_is_ok);
         }
     }
 
     // Phase 2: Analyze each function over its basic-block CFG.
+    let summaries = AsmModuleSummaries {
+        defined_fns: &defined_fns,
+        must_free_rdi: &must_free_rdi,
+        swap_rdi_rsi: &swap_rdi_rsi,
+        bool_validators: &bool_validators,
+        const_sizes: &const_sizes,
+        const_strings: &const_strings,
+    };
     let mut findings = Vec::new();
     for f in &fns {
-        analyze_asm_fn(
-            f,
-            &defined_fns,
-            &must_free_rdi,
-            &swap_rdi_rsi,
-            &const_sizes,
-            &const_strings,
-            &mut findings,
-        );
+        analyze_asm_fn(f, &summaries, &mut findings);
     }
     findings
 }
@@ -644,10 +773,12 @@ fn parse_asm_functions(source: &str) -> Vec<AsmFn<'_>> {
         };
         if let Some((op_s, rest)) = split_op_and_operands(line) {
             let op = parse_x86_64_op(op_s);
+            let extra_op = parse_asm_extra_op(op_s);
             let ops = split_operands(rest);
             cur_bb.insts.push(AsmInst {
                 line: line_no,
                 op,
+                extra_op,
                 ops,
             });
         }
@@ -779,6 +910,53 @@ fn fn_swaps_rdi_rsi(f: &AsmFn<'_>) -> bool {
     wrote_rsi_to_rdi && wrote_rdi_to_rsi
 }
 
+/// Returns `Some(zero_is_ok)` iff `f` is a pure boolean/status validator predicate:
+/// - `Some(false)`: returns `{0, 1}` (non-zero is valid)
+/// - `Some(true)`: returns `{0, -1}` (`>= 0` / `== 0` is valid)
+fn fn_is_bool_validator(f: &AsmFn<'_>) -> Option<bool> {
+    if f.blocks.len() < 2 {
+        return None;
+    }
+    let mut saw_zero = false;
+    let mut saw_one = false;
+    let mut saw_neg_one = false;
+    let mut saw_other_const = false;
+    let mut saw_cond = false;
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let Some(op) = inst.op {
+                if is_cond_branch_op(op) {
+                    saw_cond = true;
+                }
+                if op == AsmOp::MovL
+                    && inst.ops.len() == 2
+                    && matches!(
+                        parse_mem_operand(inst.ops[1]),
+                        Some(MemOperand::RbpSlot(-4))
+                    )
+                    && let Some(imm) = parse_imm(inst.ops[0])
+                {
+                    match imm {
+                        0 => saw_zero = true,
+                        1 => saw_one = true,
+                        -1 => saw_neg_one = true,
+                        _ => saw_other_const = true,
+                    }
+                }
+            }
+        }
+    }
+    if saw_cond && saw_zero && !saw_other_const {
+        if saw_one && !saw_neg_one {
+            return Some(false);
+        }
+        if saw_neg_one && !saw_one {
+            return Some(true);
+        }
+    }
+    None
+}
+
 #[derive(Default)]
 struct FnAsmMeta {
     written_slots: BTreeSet<i64>,
@@ -787,6 +965,7 @@ struct FnAsmMeta {
     addr_taken_slots: BTreeSet<i64>,
     freed_allocs: BTreeSet<u32>,
     escaped_allocs: BTreeSet<u32>,
+    non_ret_escaped_allocs: BTreeSet<u32>,
     returned_allocs: BTreeSet<u32>,
     alloc_lines: BTreeMap<u32, u32>,
     reported_leaks: BTreeSet<u32>,
@@ -991,13 +1170,18 @@ fn check_asm_infinite_loops(
     }
 }
 
+struct AsmModuleSummaries<'a> {
+    defined_fns: &'a BTreeSet<String>,
+    must_free_rdi: &'a BTreeSet<String>,
+    swap_rdi_rsi: &'a BTreeSet<String>,
+    bool_validators: &'a BTreeMap<String, bool>,
+    const_sizes: &'a BTreeMap<String, usize>,
+    const_strings: &'a BTreeMap<String, String>,
+}
+
 fn analyze_asm_fn(
     f: &AsmFn<'_>,
-    defined_fns: &BTreeSet<String>,
-    must_free_rdi: &BTreeSet<String>,
-    swap_rdi_rsi: &BTreeSet<String>,
-    const_sizes: &BTreeMap<String, usize>,
-    const_strings: &BTreeMap<String, String>,
+    summaries: &AsmModuleSummaries<'_>,
     findings: &mut Vec<RawFinding>,
 ) {
     let n_bb = f.blocks.len();
@@ -1113,6 +1297,11 @@ fn analyze_asm_fn(
                     if let Some(target) = inst.ops.first()
                         && let Some(&t_idx) = lbl_to_idx.get(target.trim())
                     {
+                        if emit {
+                            check_asm_early_null_ret_leak(
+                                f, t_idx, &st, &mut meta, inst.line, findings,
+                            );
+                        }
                         merge_in_state(&mut in_states[t_idx], &st);
                     }
                     fell_through = false;
@@ -1153,11 +1342,12 @@ fn analyze_asm_fn(
                 let mut ictx = AsmInstCtx {
                     fn_name: &f.name,
                     bb_idx,
-                    defined_fns,
-                    must_free_rdi,
-                    swap_rdi_rsi,
-                    const_sizes,
-                    const_strings,
+                    defined_fns: summaries.defined_fns,
+                    must_free_rdi: summaries.must_free_rdi,
+                    swap_rdi_rsi: summaries.swap_rdi_rsi,
+                    bool_validators: summaries.bool_validators,
+                    const_sizes: summaries.const_sizes,
+                    const_strings: summaries.const_strings,
                     meta: &mut meta,
                     emit,
                 };
@@ -1170,6 +1360,63 @@ fn analyze_asm_fn(
     }
 
     check_asm_infinite_loops(f, &lbl_to_idx, &in_states, findings);
+}
+
+fn check_asm_early_null_ret_leak(
+    f: &AsmFn<'_>,
+    target_idx: usize,
+    st: &FrameState,
+    meta: &mut FnAsmMeta,
+    jmp_line: u32,
+    findings: &mut Vec<RawFinding>,
+) {
+    let Some(tbb) = f.blocks.get(target_idx) else {
+        return;
+    };
+    // Pure epilogue block that simply loads a return slot into `%rax` and executes `retq`:
+    if !tbb.insts.iter().any(|i| i.op == Some(AsmOp::Ret))
+        || tbb.insts.iter().any(|i| i.op == Some(AsmOp::Call))
+    {
+        return;
+    }
+    let ret_slot_off = tbb.insts.iter().find_map(|i| {
+        if i.op == Some(AsmOp::MovQ)
+            && i.ops.len() == 2
+            && Reg::parse(i.ops[1]) == Some(Reg::Rax)
+            && let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(i.ops[0])
+        {
+            Some(off)
+        } else {
+            None
+        }
+    });
+    let Some(ret_off) = ret_slot_off else {
+        return;
+    };
+    if st.get_slot(ret_off).ptr != PtrState::Null {
+        return;
+    }
+    for (&off, v) in &st.slots {
+        if off == ret_off {
+            continue;
+        }
+        if let PtrState::LiveHeap(aid) = v.ptr
+            && !meta.non_ret_escaped_allocs.contains(&aid)
+            && !meta.freed_allocs.contains(&aid)
+            && meta.reported_leaks.insert(aid)
+        {
+            let line = meta.alloc_lines.get(&aid).copied().unwrap_or(jmp_line);
+            findings.push(RawFinding {
+                layer: AnalysisLayer::CoreDualWpds,
+                violation: ViolationKind::MemoryLeak,
+                rule_tag: "asm_heap_leak_early_null_ret".to_string(),
+                span: Span::new(0, 0),
+                line_override: Some(line),
+                message: "Layer A x86_64 ISA: live heap allocation leaks on early NULL return path"
+                    .to_string(),
+            });
+        }
+    }
 }
 
 fn check_asm_leaks_on_ret(
@@ -1261,8 +1508,7 @@ fn split_cond_branch(
     });
 
     if let Some(is_taken) = static_taken {
-        let is_loop_hdr =
-            matches!(cmp.target, CmpTarget::Slot(off) if block_has_backedge_inc(bb_idx, off, f));
+        let is_loop_hdr = matches!(cmp.target, CmpTarget::Slot(off) if block_has_backedge_inc(bb_idx, off, f) || block_has_backedge_dec(bb_idx, off, f));
         if !is_loop_hdr {
             if is_taken {
                 fall.reachable = false;
@@ -1279,6 +1525,62 @@ fn split_cond_branch(
         let taken_is_null = op == AsmOp::Je;
         refine_ptr_null(&mut taken, &cmp.target, taken_is_null);
         refine_ptr_null(&mut fall, &cmp.target, !taken_is_null);
+        // Allowlist equality check: `strcmp(slot, const_lit) == 0` refines `slot` (and aliases of it) to allowlisted!
+        if let Some(cmp_slot) = cur_val.cmp_const_slot {
+            let eq_st = if taken_is_null { &mut taken } else { &mut fall };
+            eq_st.allowlisted_buf_slots.insert(cmp_slot);
+            if let Some(v) = eq_st.slots.get_mut(&cmp_slot) {
+                v.is_const_allowlisted = true;
+            }
+            for v in eq_st.slots.values_mut().chain(eq_st.regs.values_mut()) {
+                if v.from_slot == Some(cmp_slot) || v.ptr == PtrState::StackSlot(cmp_slot) {
+                    v.is_const_allowlisted = true;
+                }
+            }
+        }
+        // Intra-file boolean predicate validator check:
+        if cur_val.from_validator_call {
+            if cur_val.validator_zero_is_ok {
+                let ok_st = if taken_is_null { &mut taken } else { &mut fall };
+                ok_st.has_validator_guard = true;
+            } else {
+                let ok_st = if taken_is_null { &mut fall } else { &mut taken };
+                ok_st.has_validator_guard = true;
+            }
+        }
+    }
+    if cmp.imm == 0
+        && cur_val.from_validator_call
+        && cur_val.validator_zero_is_ok
+        && matches!(op, AsmOp::Jge | AsmOp::Jl)
+    {
+        let ok_st = if op == AsmOp::Jge {
+            &mut taken
+        } else {
+            &mut fall
+        };
+        ok_st.has_validator_guard = true;
+    }
+
+    // Refine dominating integer upper bounds (`<= K` / `< K`) and buffer-length bounds (`strlen(slot) < K`)!
+    if cmp.imm >= 0 {
+        let (taken_ub, fall_ub): (Option<i128>, Option<i128>) = match op {
+            AsmOp::Jl | AsmOp::Jb => (Some(cmp.imm.saturating_sub(1)), None),
+            AsmOp::Jle | AsmOp::Jbe => (Some(cmp.imm), None),
+            AsmOp::Jg | AsmOp::Ja => (None, Some(cmp.imm)),
+            AsmOp::Jge | AsmOp::Jae => (None, Some(cmp.imm.saturating_sub(1))),
+            _ => (None, None),
+        };
+        if let Some(ub) = taken_ub
+            && ub >= 0
+        {
+            apply_upper_bound(&mut taken, &cmp.target, &cur_val, ub);
+        }
+        if let Some(ub) = fall_ub
+            && ub >= 0
+        {
+            apply_upper_bound(&mut fall, &cmp.target, &cur_val, ub);
+        }
     }
 
     if let CmpTarget::Slot(off) = cmp.target
@@ -1297,7 +1599,78 @@ fn split_cond_branch(
         }
     }
 
+    // Descending loop `for (i = N; i >= 0; i--)` (`cmpl $0, slot; jl exit`) reaches exact `0` in body!
+    if let CmpTarget::Slot(off) = cmp.target
+        && op == AsmOp::Jl
+        && cmp.imm == 0
+        && cur_val.int_val.is_none_or(|v| v >= 0)
+        && block_has_backedge_dec(bb_idx, off, f)
+    {
+        let entry = fall.slots.entry(off).or_default();
+        entry.loop_reaches_zero = true;
+        entry.int_val = None;
+    }
+
     (taken, fall)
+}
+
+fn apply_upper_bound(st: &mut FrameState, target: &CmpTarget, cur_val: &AsmVal, ub: i128) {
+    let slot_opt = match *target {
+        CmpTarget::Slot(off) => Some(off),
+        CmpTarget::Reg(_) => cur_val.from_slot,
+    };
+    if let CmpTarget::Reg(r) = *target {
+        let v = st.regs.entry(r).or_default();
+        v.upper_bounded_le = Some(v.upper_bounded_le.map_or(ub, |prev| prev.min(ub)));
+    }
+    if let Some(off) = slot_opt {
+        let v = st.slots.entry(off).or_default();
+        v.upper_bounded_le = Some(v.upper_bounded_le.map_or(ub, |prev| prev.min(ub)));
+    }
+    if let Some(len_slot) = cur_val.len_of_slot {
+        st.slot_len_bounded_le
+            .entry(len_slot)
+            .and_modify(|prev| *prev = (*prev).min(ub))
+            .or_insert(ub);
+    }
+}
+
+fn block_has_backedge_dec(bb_idx: usize, slot_off: i64, f: &AsmFn<'_>) -> bool {
+    let hdr_lbl = f.blocks[bb_idx].label.as_str();
+    for bb in &f.blocks[bb_idx..] {
+        let mut jumps_back = false;
+        let mut decs_slot = false;
+        let mut saw_neg_delta = false;
+        for inst in &bb.insts {
+            if inst.op == Some(AsmOp::Jmp) && inst.ops.first().is_some_and(|t| t.trim() == hdr_lbl)
+            {
+                jumps_back = true;
+            }
+            if inst.op == Some(AsmOp::Add)
+                && inst.ops.len() == 2
+                && parse_imm(inst.ops[0]).is_some_and(|v| v < 0)
+            {
+                saw_neg_delta = true;
+            }
+            if inst.op == Some(AsmOp::Sub)
+                && inst.ops.len() == 2
+                && parse_imm(inst.ops[0]).is_some_and(|v| v > 0)
+            {
+                saw_neg_delta = true;
+            }
+            if inst.op == Some(AsmOp::MovL)
+                && inst.ops.len() == 2
+                && saw_neg_delta
+                && matches!(parse_mem_operand(inst.ops[1]), Some(MemOperand::RbpSlot(o)) if o == slot_off)
+            {
+                decs_slot = true;
+            }
+        }
+        if jumps_back && decs_slot {
+            return true;
+        }
+    }
+    false
 }
 
 fn block_has_backedge_inc(bb_idx: usize, slot_off: i64, f: &AsmFn<'_>) -> bool {
@@ -1310,7 +1683,7 @@ fn block_has_backedge_inc(bb_idx: usize, slot_off: i64, f: &AsmFn<'_>) -> bool {
             {
                 jumps_back = true;
             }
-            if inst.op == Some(AsmOp::MovL)
+            if matches!(inst.op, Some(AsmOp::MovL | AsmOp::MovQ))
                 && inst.ops.len() == 2
                 && matches!(parse_mem_operand(inst.ops[1]), Some(MemOperand::RbpSlot(o)) if o == slot_off)
             {
@@ -1361,6 +1734,7 @@ struct AsmInstCtx<'a> {
     defined_fns: &'a BTreeSet<String>,
     must_free_rdi: &'a BTreeSet<String>,
     swap_rdi_rsi: &'a BTreeSet<String>,
+    bool_validators: &'a BTreeMap<String, bool>,
     const_sizes: &'a BTreeMap<String, usize>,
     const_strings: &'a BTreeMap<String, String>,
     meta: &'a mut FnAsmMeta,
@@ -1374,6 +1748,84 @@ fn exec_asm_inst(
 ) {
     let line = inst.line;
     let emit = ictx.emit;
+    if let Some(extra) = inst.extra_op
+        && extra != AsmExtraOp::MovB
+    {
+        match extra {
+            AsmExtraOp::Imul32 if inst.ops.len() == 3 => {
+                if let Some(imm) = parse_imm(inst.ops[0])
+                    && imm.abs() >= 2
+                {
+                    let src_v = eval_asm_operand(inst.ops[1], st);
+                    if emit
+                        && src_v.from_ext_int
+                        && src_v.int_val.is_none()
+                        && src_v.upper_bounded_le.is_none()
+                    {
+                        findings.push(RawFinding {
+                            layer: AnalysisLayer::CoreDualWpds,
+                            violation: ViolationKind::SignedIntOverflow,
+                            rule_tag: "asm_signed_int_overflow_imul32".to_string(),
+                            span: Span::new(0, 0),
+                            line_override: Some(line),
+                            message: format!(
+                                "Layer A x86_64 ISA: 32-bit `imull ${imm}` on unguarded external integer overflows i32 range"
+                            ),
+                        });
+                    }
+                    if let Some(dr) = Reg::parse(inst.ops[2]) {
+                        let next_v = if let Some(sv) = src_v.int_val {
+                            AsmVal::exact_int(sv.saturating_mul(imm))
+                        } else {
+                            AsmVal::unknown()
+                        };
+                        st.regs.insert(dr, next_v);
+                    }
+                    return;
+                }
+            }
+            AsmExtraOp::Shl32 if inst.ops.len() == 2 => {
+                if let Some(shift) = parse_imm(inst.ops[0])
+                    && (1..32).contains(&shift)
+                    && let Some(dr) = Reg::parse(inst.ops[1])
+                {
+                    let cur = st.get_reg(dr);
+                    if emit
+                        && cur.from_ext_int
+                        && cur.int_val.is_none()
+                        && cur.upper_bounded_le.is_none()
+                    {
+                        findings.push(RawFinding {
+                            layer: AnalysisLayer::CoreDualWpds,
+                            violation: ViolationKind::SignedIntOverflow,
+                            rule_tag: "asm_signed_int_overflow_shl32".to_string(),
+                            span: Span::new(0, 0),
+                            line_override: Some(line),
+                            message: format!(
+                                "Layer A x86_64 ISA: 32-bit `shll ${shift}` on unguarded external integer overflows i32 range"
+                            ),
+                        });
+                    }
+                    let next_v = if let Some(sv) = cur.int_val {
+                        AsmVal::exact_int(sv.saturating_mul(1i128 << shift))
+                    } else {
+                        AsmVal::unknown()
+                    };
+                    st.regs.insert(dr, next_v);
+                    return;
+                }
+            }
+            AsmExtraOp::Cmov if inst.ops.len() == 2 => {
+                if let Some(dr) = Reg::parse(inst.ops[1]) {
+                    let src_v = eval_asm_operand(inst.ops[0], st);
+                    let cur_v = st.get_reg(dr);
+                    st.regs.insert(dr, cur_v.join(&src_v));
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
     let Some(op) = inst.op else {
         // Unrecognized x86_64 instruction (e.g. `andq`, `shlq`, `imull`, `movss`):
         // conservatively clobber AT&T destination operand so stale `from_slot`/`int_val` never leak!
@@ -1396,6 +1848,18 @@ fn exec_asm_inst(
             if is_c_alloc(sym) {
                 let aid = st.fresh_id();
                 let alloc_sz = rdi.int_val;
+                if emit && rdi.unbounded_32bit_arith {
+                    findings.push(RawFinding {
+                        layer: AnalysisLayer::CoreDualWpds,
+                        violation: ViolationKind::SignedIntOverflow,
+                        rule_tag: "asm_signed_int_overflow_alloc".to_string(),
+                        span: Span::new(0, 0),
+                        line_override: Some(line),
+                        message: format!(
+                            "Layer A x86_64 ISA: 32-bit arithmetic on unguarded external integer overflows before `{raw_sym}`"
+                        ),
+                    });
+                }
                 ictx.meta.alloc_lines.insert(aid, line);
                 clobber_caller_saved(st);
                 if let Some(sz) = alloc_sz
@@ -1403,19 +1867,9 @@ fn exec_asm_inst(
                 {
                     st.alloc_sizes.insert(aid, sz);
                 }
-                st.regs.insert(
-                    Reg::Rax,
-                    AsmVal {
-                        ptr: PtrState::MaybeNullHeap(aid),
-                        int_val: None,
-                        loop_hi: None,
-                        from_slot: None,
-                        const_sym: None,
-                        heap_offset_nonzero: false,
-                        loop_dup_free_aid: None,
-                        is_orig_param0: false,
-                    },
-                );
+                let mut av = AsmVal::unknown();
+                av.ptr = PtrState::MaybeNullHeap(aid);
+                st.regs.insert(Reg::Rax, av);
                 return;
             }
             if emit
@@ -1534,8 +1988,11 @@ fn exec_asm_inst(
 
             // SysV AMD64 variadic format calls (`%al == 0`):
             // - FORTIFY `sprintf(dst, 0, obj_sz, fmt_in_%rcx, src_in_%r8)` -> unbounded `%s` into fixed <= 64B buffer
-            // - FORTIFY `snprintf(dst, sz, 0, obj_sz, fmt_in_%r8, arg_in_%r9)` -> CSMI M2a+M3 SQL/LDAP/XPath oracles!
-            if emit && st.get_reg(Reg::Rax).int_val == Some(0) {
+            // - FORTIFY `snprintf(dst, sz, 0, obj_sz, fmt_in_%r8, arg_in_%r9)` -> CSMI M2a+M3 SQL/Shell/LDAP/XPath oracles!
+            // - Non-literal format string (`CWE-134`) in 1-arg variadic (`%rdi`) or FORTIFY `snprintf` (`%r8`)!
+            // - Explicit POSIX shell vector (`is_shell_vector_bin` in `%rdi`, `is_shell_vector_flag` in `%rdx`, dynamic `%rcx`)!
+            let was_al_zero = st.al_explicit_zero;
+            if st.get_reg(Reg::Rax).int_val == Some(0) {
                 let rcx_fmt = st
                     .get_reg(Reg::Rcx)
                     .const_sym
@@ -1544,72 +2001,271 @@ fn exec_asm_inst(
                     .get_reg(Reg::R8)
                     .const_sym
                     .and_then(|s| ictx.const_strings.get(&s));
-                if st.get_reg(Reg::Rsi).int_val == Some(0)
-                    && let Some(fmt_str) = rcx_fmt
-                    && let Some((_, slots)) = parse_format_literal(fmt_str)
-                    && slots.contains(&FmtSlotKind::StringLike)
+                // Track FORTIFY `snprintf(dst_stack, sz, 0, obj_sz, fmt, arg)` buffer write capacity & allowlist propagation.
+                if st.get_reg(Reg::Rdx).int_val == Some(0)
+                    && let PtrState::StackSlot(dst_off) = rdi.ptr
+                    && let Some(sz) = st.get_reg(Reg::Rsi).int_val
+                    && sz > 0
                 {
-                    let dst_small_stack = st
-                        .get_reg(Reg::Rdx)
-                        .int_val
-                        .is_some_and(|n| (1..=64).contains(&n));
-                    let dst_small_heap = rdi
-                        .ptr
-                        .alloc_id()
-                        .and_then(|aid| st.alloc_sizes.get(&aid).copied())
-                        .is_some_and(|n| (1..=64).contains(&n));
-                    if dst_small_stack || dst_small_heap {
+                    st.stack_buf_written_cap
+                        .entry(dst_off)
+                        .and_modify(|e| *e = (*e).max(sz))
+                        .or_insert(sz);
+                    let r9v = st.get_reg(Reg::R9);
+                    let r9_allow = r9v.const_sym.is_some()
+                        || r9v.is_const_allowlisted
+                        || matches!(r9v.ptr, PtrState::StackSlot(so) if st.allowlisted_buf_slots.contains(&so));
+                    if r9_allow && r8_fmt.is_some() {
+                        st.allowlisted_buf_slots.insert(dst_off);
+                    } else {
+                        st.allowlisted_buf_slots.remove(&dst_off);
+                    }
+                }
+                if emit {
+                    // Explicit POSIX shell vector (`execl("/bin/sh", "sh", "-c", cmd, NULL)`):
+                    if let Some(ref bin_sym) = rdi.const_sym
+                        && let Some(bin_lit) = ictx.const_strings.get(bin_sym)
+                        && is_shell_vector_bin(bin_lit)
+                        && let Some(ref flag_sym) = st.get_reg(Reg::Rdx).const_sym
+                        && let Some(flag_lit) = ictx.const_strings.get(flag_sym)
+                        && is_shell_vector_flag(flag_lit)
+                    {
+                        let rcx_v = st.get_reg(Reg::Rcx);
+                        let rcx_allow = rcx_v.const_sym.is_some()
+                            || rcx_v.is_const_allowlisted
+                            || matches!(rcx_v.ptr, PtrState::StackSlot(so) if st.allowlisted_buf_slots.contains(&so));
+                        let regex_safe = !st.regex_mask.intersects(
+                            CharSet::SEMI
+                                .union(CharSet::PIPE)
+                                .union(CharSet::AMP_DOLLAR)
+                                .union(CharSet::BACKTICK),
+                        );
+                        if !rcx_allow && !regex_safe {
+                            findings.push(RawFinding {
+                                layer: AnalysisLayer::CsmiTier1,
+                                violation: ViolationKind::CommandInjection,
+                                rule_tag: "asm_shell_vector".to_string(),
+                                span: Span::new(0, 0),
+                                line_override: Some(line),
+                                message: format!(
+                                    "Layer C x86_64 ISA: unvalidated dynamic command passed to POSIX shell vector `{bin_lit} {flag_lit}` via `{raw_sym}`"
+                                ),
+                            });
+                        }
+                    }
+
+                    if st.get_reg(Reg::Rsi).int_val == Some(0)
+                        && let Some(fmt_str) = rcx_fmt
+                        && let Some((_, slots)) = parse_format_literal(fmt_str)
+                        && slots.contains(&FmtSlotKind::StringLike)
+                    {
+                        let dst_small_stack = st
+                            .get_reg(Reg::Rdx)
+                            .int_val
+                            .is_some_and(|n| (1..=64).contains(&n));
+                        let dst_small_heap = rdi
+                            .ptr
+                            .alloc_id()
+                            .and_then(|aid| st.alloc_sizes.get(&aid).copied())
+                            .is_some_and(|n| (1..=64).contains(&n));
+                        if dst_small_stack || dst_small_heap {
+                            findings.push(RawFinding {
+                                layer: AnalysisLayer::CoreDualWpds,
+                                violation: ViolationKind::BufferOverflow,
+                                rule_tag: "asm_unbounded_sprintf_s".to_string(),
+                                span: Span::new(0, 0),
+                                line_override: Some(line),
+                                message: format!(
+                                    "Layer A x86_64 ISA: unbounded `%s` format copy via `{raw_sym}` into fixed-size buffer"
+                                ),
+                            });
+                        }
+                    }
+                    let (csmi_fmt, csmi_arg_reg) = if st.get_reg(Reg::Rdx).int_val == Some(0) {
+                        if r8_fmt.is_some() {
+                            (r8_fmt, Reg::R9)
+                        } else {
+                            (rcx_fmt, Reg::R8)
+                        }
+                    } else if rcx_fmt.is_some() {
+                        (rcx_fmt, Reg::R8)
+                    } else {
+                        (r8_fmt, Reg::R9)
+                    };
+                    let csmi_arg_val = st.get_reg(csmi_arg_reg);
+                    let arg_is_const_lit = csmi_arg_val
+                        .const_sym
+                        .as_ref()
+                        .and_then(|s| ictx.const_strings.get(s));
+                    let arg_is_allowlisted = csmi_arg_val.is_const_allowlisted
+                        || matches!(csmi_arg_val.ptr, PtrState::StackSlot(so) if st.allowlisted_buf_slots.contains(&so));
+                    if let Some(fmt_str) = csmi_fmt
+                        && arg_is_const_lit.is_none()
+                        && !arg_is_allowlisted
+                        && let Some((_, slots)) = parse_format_literal(fmt_str)
+                        && slots.contains(&FmtSlotKind::StringLike)
+                    {
+                        let mut hole_arg = AbstractVal::unknown();
+                        hole_arg.str_val = StringTemplate::Unknown {
+                            alphabet: DualAlphabet::from_may(st.regex_mask),
+                            provenance: Provenance::FreshExt,
+                            excluded: BTreeSet::new(),
+                            passed_opaque_call: false,
+                            param_idx: None,
+                        };
+                        let args_vec = vec![hole_arg; slots.len()];
+                        if let Some(tpl) = apply_format_template(fmt_str, &args_vec) {
+                            let mut csmi_out = Vec::new();
+                            check_sql_template_breakout(&tpl, Span::new(0, 0), &mut csmi_out);
+                            if !st.has_validator_guard {
+                                check_shell_template_breakout(
+                                    "c",
+                                    &tpl,
+                                    false,
+                                    Span::new(0, 0),
+                                    &mut csmi_out,
+                                );
+                            }
+                            check_ldap_filter_breakout(&tpl, Span::new(0, 0), &mut csmi_out);
+                            check_rfc4514_ldap_dn_breakout(&tpl, Span::new(0, 0), &mut csmi_out);
+                            check_xpath_predicate_breakout(&tpl, Span::new(0, 0), &mut csmi_out);
+                            if !st.has_validator_guard
+                                && let Some(prefix_before_pct) = fmt_str.split('%').next()
+                                && !ictx
+                                    .const_strings
+                                    .values()
+                                    .any(|cs| cs == prefix_before_pct)
+                            {
+                                check_root_anchored_path_traversal(
+                                    &tpl,
+                                    Span::new(0, 0),
+                                    &mut csmi_out,
+                                );
+                            }
+                            for mut f in csmi_out {
+                                f.line_override = Some(line);
+                                findings.push(f);
+                            }
+                        }
+                    }
+
+                    // CWE-134: Non-literal format string in explicit SysV AMD64 variadic call (`movb $0, %al`).
+                    if was_al_zero && !ictx.defined_fns.contains(raw_sym) && !st.has_validator_guard
+                    {
+                        let is_1arg_non_lit = rdi.const_sym.is_none()
+                            && !rdi.is_const_allowlisted
+                            && !st.regs.contains_key(&Reg::Rsi)
+                            && !st.regs.contains_key(&Reg::Rdx)
+                            && !st.regs.contains_key(&Reg::Rcx);
+                        let is_fortify_snprintf_non_lit = st.get_reg(Reg::Rdx).int_val == Some(0)
+                            && st.get_reg(Reg::Rsi).int_val.is_some_and(|n| n > 0)
+                            && st.get_reg(Reg::Rsi).int_val == st.get_reg(Reg::Rcx).int_val
+                            && st.regs.contains_key(&Reg::R8)
+                            && r8_fmt.is_none()
+                            && !st.get_reg(Reg::R8).is_const_allowlisted
+                            && !st.regs.contains_key(&Reg::R9);
+                        if is_1arg_non_lit || is_fortify_snprintf_non_lit {
+                            findings.push(RawFinding {
+                                layer: AnalysisLayer::CsmiTier1,
+                                violation: ViolationKind::FormatString,
+                                rule_tag: "asm_non_literal_format".to_string(),
+                                span: Span::new(0, 0),
+                                line_override: Some(line),
+                                message: format!(
+                                    "Layer C x86_64 ISA: non-literal format argument passed to variadic `{raw_sym}` (`%al == 0`)"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Pure-ISA FORTIFY buffer copy OOB (`CWE-121`/`CWE-122`):
+            // - 4-arg `(dst, src, n, obj_sz)` where `n` is an unguarded external length (`!al_explicit_zero`).
+            // - 3-arg `(dst, src, obj_sz)` where `src` is an unguarded larger buffer / external string (`!al_explicit_zero`).
+            if emit && !was_al_zero && !ictx.defined_fns.contains(raw_sym) {
+                let rsi_v = st.get_reg(Reg::Rsi);
+                let rdx_v = st.get_reg(Reg::Rdx);
+                let has_rcx = st.regs.contains_key(&Reg::Rcx);
+                let rcx_v = st.get_reg(Reg::Rcx);
+                if has_rcx && !st.regs.contains_key(&Reg::R8) {
+                    let dst_cap = if let Some(obj_sz) = rcx_v.int_val {
+                        if (1..=64).contains(&obj_sz) && matches!(rdi.ptr, PtrState::StackSlot(_)) {
+                            Some(obj_sz)
+                        } else if obj_sz == -1 {
+                            rdi.ptr
+                                .alloc_id()
+                                .and_then(|aid| st.alloc_sizes.get(&aid).copied())
+                                .filter(|&n| (1..=64).contains(&n))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(cap) = dst_cap
+                        && rdx_v.from_ext_int
+                        && rdx_v.int_val.is_none()
+                        && rdx_v.upper_bounded_le.is_none_or(|ub| ub > cap)
+                    {
                         findings.push(RawFinding {
                             layer: AnalysisLayer::CoreDualWpds,
                             violation: ViolationKind::BufferOverflow,
-                            rule_tag: "asm_unbounded_sprintf_s".to_string(),
+                            rule_tag: "asm_fortify_copy_len_oob".to_string(),
                             span: Span::new(0, 0),
                             line_override: Some(line),
                             message: format!(
-                                "Layer A x86_64 ISA: unbounded `%s` format copy via `{raw_sym}` into fixed-size buffer"
+                                "Layer A x86_64 ISA: unguarded dynamic length copy into {cap}-byte buffer via `{raw_sym}`"
                             ),
                         });
                     }
-                }
-                let (csmi_fmt, csmi_arg_reg) = if st.get_reg(Reg::Rdx).int_val == Some(0) {
-                    if r8_fmt.is_some() {
-                        (r8_fmt, Reg::R9)
-                    } else {
-                        (rcx_fmt, Reg::R8)
-                    }
-                } else if rcx_fmt.is_some() {
-                    (rcx_fmt, Reg::R8)
-                } else {
-                    (r8_fmt, Reg::R9)
-                };
-                let arg_is_const_lit = st
-                    .get_reg(csmi_arg_reg)
-                    .const_sym
-                    .as_ref()
-                    .and_then(|s| ictx.const_strings.get(s));
-                if let Some(fmt_str) = csmi_fmt
-                    && arg_is_const_lit.is_none()
-                    && let Some((_, slots)) = parse_format_literal(fmt_str)
-                    && slots.contains(&FmtSlotKind::StringLike)
+                } else if !has_rcx
+                    && st.regs.contains_key(&Reg::Rsi)
+                    && st.regs.contains_key(&Reg::Rdx)
                 {
-                    let mut hole_arg = AbstractVal::unknown();
-                    hole_arg.str_val = StringTemplate::Unknown {
-                        alphabet: DualAlphabet::from_may(st.regex_mask),
-                        provenance: Provenance::FreshExt,
-                        excluded: BTreeSet::new(),
-                        passed_opaque_call: false,
-                        param_idx: None,
-                    };
-                    let args_vec = vec![hole_arg; slots.len()];
-                    if let Some(tpl) = apply_format_template(fmt_str, &args_vec) {
-                        let mut csmi_out = Vec::new();
-                        check_sql_template_breakout(&tpl, Span::new(0, 0), &mut csmi_out);
-                        check_ldap_filter_breakout(&tpl, Span::new(0, 0), &mut csmi_out);
-                        check_xpath_predicate_breakout(&tpl, Span::new(0, 0), &mut csmi_out);
-                        for mut f in csmi_out {
-                            f.line_override = Some(line);
-                            findings.push(f);
+                    let dst_cap = if let Some(obj_sz) = rdx_v.int_val {
+                        if (1..=64).contains(&obj_sz) && matches!(rdi.ptr, PtrState::StackSlot(_)) {
+                            Some(obj_sz)
+                        } else if obj_sz == -1 {
+                            rdi.ptr
+                                .alloc_id()
+                                .and_then(|aid| st.alloc_sizes.get(&aid).copied())
+                                .filter(|&n| (1..=64).contains(&n))
+                        } else {
+                            None
                         }
+                    } else {
+                        None
+                    };
+                    let src_slot = match rsi_v.ptr {
+                        PtrState::StackSlot(off) => Some(off),
+                        _ => rsi_v.from_slot,
+                    };
+                    let src_len_guarded = src_slot
+                        .and_then(|off| st.slot_len_bounded_le.get(&off).copied())
+                        .zip(dst_cap)
+                        .is_some_and(|(ub, cap)| ub <= cap);
+                    let src_is_oversized_or_ext = src_slot
+                        .and_then(|off| st.stack_buf_written_cap.get(&off).copied())
+                        .zip(dst_cap)
+                        .is_some_and(|(wcap, cap)| wcap > cap)
+                        || rsi_v.from_ext_int;
+                    let src_is_const = rsi_v.const_sym.is_some() || rsi_v.is_const_allowlisted;
+                    if let Some(cap) = dst_cap
+                        && !src_is_const
+                        && !src_len_guarded
+                        && src_is_oversized_or_ext
+                    {
+                        findings.push(RawFinding {
+                            layer: AnalysisLayer::CoreDualWpds,
+                            violation: ViolationKind::BufferOverflow,
+                            rule_tag: "asm_fortify_strcpy_oob".to_string(),
+                            span: Span::new(0, 0),
+                            line_override: Some(line),
+                            message: format!(
+                                "Layer A x86_64 ISA: unbounded string copy into {cap}-byte buffer via `{raw_sym}`"
+                            ),
+                        });
                     }
                 }
             }
@@ -1623,6 +2279,7 @@ fn exec_asm_inst(
                 for arg_r in [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9] {
                     if let Some(aid) = st.get_reg(arg_r).ptr.alloc_id() {
                         ictx.meta.escaped_allocs.insert(aid);
+                        ictx.meta.non_ret_escaped_allocs.insert(aid);
                     }
                 }
             }
@@ -1643,24 +2300,101 @@ fn exec_asm_inst(
                     }
                 }
             }
+            let rsi_for_ret = st.get_reg(Reg::Rsi);
+            let has_rsi = st.regs.contains_key(&Reg::Rsi);
+            let has_rdx = st.regs.contains_key(&Reg::Rdx);
+            let has_rdi = st.regs.contains_key(&Reg::Rdi);
+            let is_1arg_ext_on_buf = !ictx.defined_fns.contains(raw_sym)
+                && !was_al_zero
+                && has_rdi
+                && !has_rsi
+                && !has_rdx;
+            let len_slot_opt = if is_1arg_ext_on_buf {
+                match rdi.ptr {
+                    PtrState::StackSlot(off) => Some(off),
+                    _ => rdi.from_slot,
+                }
+            } else {
+                None
+            };
+            let rdi_slot = rdi.from_slot.or(match rdi.ptr {
+                PtrState::StackSlot(o) => Some(o),
+                _ => None,
+            });
+            let rsi_slot = rsi_for_ret.from_slot.or(match rsi_for_ret.ptr {
+                PtrState::StackSlot(o) => Some(o),
+                _ => None,
+            });
+            let cmp_const_slot_opt = if !ictx.defined_fns.contains(raw_sym)
+                && has_rdi
+                && has_rsi
+                && !has_rdx
+                && rsi_for_ret.const_sym.is_some()
+            {
+                rdi_slot
+            } else if !ictx.defined_fns.contains(raw_sym)
+                && has_rdi
+                && has_rsi
+                && !has_rdx
+                && rdi.const_sym.is_some()
+            {
+                rsi_slot
+            } else {
+                None
+            };
+            let validator_info = ictx.bool_validators.get(raw_sym).copied();
+            let is_1arg_intra_passthrough = ictx.defined_fns.contains(raw_sym)
+                && validator_info.is_none()
+                && has_rdi
+                && !has_rsi
+                && !has_rdx
+                && rdi.const_sym.is_none()
+                && !rdi.is_const_allowlisted;
+            let is_ext_int_ret = (!ictx.defined_fns.contains(raw_sym)
+                && !was_al_zero
+                && !is_sysv_variadic_fmt
+                && !is_fortify_copy
+                && has_rdi)
+                || is_1arg_intra_passthrough;
+            // Track stack buffer fill capacity for 3-arg stream reads (`fgets(buf, sz, stream)`).
+            if let PtrState::StackSlot(dst_off) = rdi.ptr
+                && let Some(sz) = rsi_for_ret.int_val
+                && sz > 16
+                && has_rdx
+                && !was_al_zero
+            {
+                st.stack_buf_written_cap
+                    .entry(dst_off)
+                    .and_modify(|e| *e = (*e).max(sz))
+                    .or_insert(sz);
+            }
             let ext_multi_arg = !ictx.defined_fns.contains(raw_sym)
                 && !is_sysv_variadic_fmt
                 && !is_fortify_copy
-                && st.regs.contains_key(&Reg::Rdi)
-                && st.regs.contains_key(&Reg::Rsi);
+                && has_rdi
+                && has_rsi;
             for &off in &st.addr_taken_slots {
                 st.slots.insert(off, AsmVal::unknown());
             }
             clobber_caller_saved(st);
+            let mut ret_v = AsmVal::unknown();
             if ext_multi_arg {
-                let mut ret_v = AsmVal::unknown();
                 ret_v.ptr = PtrState::MaybeNullExt;
-                st.regs.insert(Reg::Rax, ret_v);
             }
+            if is_ext_int_ret {
+                ret_v.from_ext_int = true;
+            }
+            ret_v.len_of_slot = len_slot_opt;
+            ret_v.cmp_const_slot = cmp_const_slot_opt;
+            if let Some(zero_is_ok) = validator_info {
+                ret_v.from_validator_call = true;
+                ret_v.validator_zero_is_ok = zero_is_ok;
+            }
+            st.regs.insert(Reg::Rax, ret_v);
         }
         AsmOp::Div if inst.ops.len() == 1 => {
             let denom = eval_asm_operand(inst.ops[0], st);
-            if emit && denom.int_val == Some(0) {
+            if emit && (denom.int_val == Some(0) || denom.loop_reaches_zero) {
                 findings.push(RawFinding {
                     layer: AnalysisLayer::CoreDualWpds,
                     violation: ViolationKind::DivisionByZero,
@@ -1682,12 +2416,19 @@ fn exec_asm_inst(
                     st.addr_taken_slots.insert(off);
                 } else if let Some(MemOperand::RipSym(sym)) = parse_mem_operand(inst.ops[0]) {
                     av.const_sym = Some(sym);
+                    av.is_const_allowlisted = true;
+                }
+                if dst_r == Reg::Rax {
+                    st.al_explicit_zero = false;
                 }
                 st.regs.insert(dst_r, av);
             }
         }
         AsmOp::Xor if inst.ops.len() == 2 => {
             if let (Some(r1), Some(r2)) = (Reg::parse(inst.ops[0]), Reg::parse(inst.ops[1])) {
+                if r2 == Reg::Rax {
+                    st.al_explicit_zero = false;
+                }
                 if r1 == r2 {
                     st.regs.insert(r2, AsmVal::exact_int(0));
                 } else {
@@ -1761,19 +2502,32 @@ fn exec_asm_inst(
                     } else {
                         (PtrState::Unknown, false)
                     };
-                st.regs.insert(
-                    dst_r,
-                    AsmVal {
-                        ptr: next_ptr,
-                        int_val: next_int,
-                        loop_hi: None,
-                        from_slot: None,
-                        const_sym: None,
-                        heap_offset_nonzero: next_off_nz,
-                        loop_dup_free_aid: None,
-                        is_orig_param0: false,
-                    },
-                );
+                let next_unbounded_32 = op == AsmOp::Add
+                    && Reg::is_32bit_tok(inst.ops[1])
+                    && src_v.int_val.is_some_and(|v| v >= 1)
+                    && cur.from_ext_int
+                    && cur.int_val.is_none()
+                    && cur.upper_bounded_le.is_none();
+                let next_from_ext = cur.from_ext_int && next_int.is_none();
+                let next_ub = if op == AsmOp::Add {
+                    cur.upper_bounded_le
+                        .zip(src_v.int_val)
+                        .filter(|&(_, b)| b >= 0)
+                        .map(|(a, b)| a.saturating_add(b))
+                } else {
+                    cur.upper_bounded_le
+                };
+                if dst_r == Reg::Rax {
+                    st.al_explicit_zero = false;
+                }
+                let mut av = AsmVal::unknown();
+                av.ptr = next_ptr;
+                av.int_val = next_int;
+                av.heap_offset_nonzero = next_off_nz;
+                av.from_ext_int = next_from_ext;
+                av.upper_bounded_le = next_ub;
+                av.unbounded_32bit_arith = cur.unbounded_32bit_arith || next_unbounded_32;
+                st.regs.insert(dst_r, av);
             }
         }
         AsmOp::Mov | AsmOp::MovQ | AsmOp::MovL if inst.ops.len() == 2 => {
@@ -1789,8 +2543,14 @@ fn exec_asm_inst(
             }
             if let Some(MemOperand::RipSym(sym)) = parse_mem_operand(src) {
                 val.const_sym = Some(sym);
+                val.is_const_allowlisted = true;
             }
             if let Some(dst_r) = Reg::parse(dst) {
+                if dst_r == Reg::Rax {
+                    st.al_explicit_zero = inst.extra_op == Some(AsmExtraOp::MovB)
+                        && is_al_reg_tok(dst)
+                        && val.int_val == Some(0);
+                }
                 st.regs.insert(dst_r, val);
             } else if let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(dst) {
                 if let Some(ref sym) = val.const_sym
@@ -1829,12 +2589,17 @@ fn exec_asm_inst(
                 }
                 st.slots.insert(off, val);
                 st.maybe_uninit_slots.remove(&off);
+            } else if let Some(MemOperand::RbpIndexed { base_off, .. }) = parse_mem_operand(dst)
+                && base_off < 0
+            {
+                st.stack_buf_written_cap.entry(base_off).or_insert(512);
             } else if matches!(
                 parse_mem_operand(dst),
                 Some(MemOperand::RegDeref(_) | MemOperand::RipSym(_))
             ) && let Some(aid) = val.ptr.alloc_id()
             {
                 ictx.meta.escaped_allocs.insert(aid);
+                ictx.meta.non_ret_escaped_allocs.insert(aid);
             }
         }
         _ => {}
@@ -1984,6 +2749,39 @@ fn check_mem_deref(
                         ),
                     });
                 }
+            } else if base_off < 0 {
+                // Pure x86_64 stack-frame geometry: a negative `%rbp`-relative array cannot legally
+                // reach or cross `0(%rbp)` (saved frame pointer & return address)!
+                let iv = st.get_reg(idx_reg);
+                let frame_oob_idx = if let Some(hi) = iv.loop_hi
+                    && hi >= 0
+                    && (base_off as i128).saturating_add(hi.saturating_mul(scale)) >= 0
+                {
+                    Some(hi)
+                } else if let Some(exact) = iv.int_val
+                    && exact >= 0
+                    && (base_off as i128).saturating_add(exact.saturating_mul(scale)) >= 0
+                {
+                    Some(exact)
+                } else {
+                    None
+                };
+                if let Some(bad_idx) = frame_oob_idx {
+                    findings.push(RawFinding {
+                        layer: AnalysisLayer::CoreDualWpds,
+                        violation: if is_write {
+                            ViolationKind::BufferOverflow
+                        } else {
+                            ViolationKind::OutOfBoundsRead
+                        },
+                        rule_tag: "asm_stack_frame_oob".to_string(),
+                        span: Span::new(0, 0),
+                        line_override: Some(line),
+                        message: format!(
+                            "Layer A x86_64 ISA: indexed stack access {base_off}(%rbp,idx,{scale}) at index {bad_idx} crosses 0(%rbp) frame boundary"
+                        ),
+                    });
+                }
             }
         }
         _ => {}
@@ -2046,6 +2844,7 @@ fn eval_asm_operand(operand: &str, st: &FrameState) -> AsmVal {
 
 fn clobber_caller_saved(st: &mut FrameState) {
     st.regs.retain(|r, _| !r.is_caller_saved());
+    st.al_explicit_zero = false;
     st.last_cmp = None;
 }
 

@@ -529,12 +529,13 @@ pub fn check_sql_template_breakout(tpl: &StringTemplate, span: Span, out: &mut V
                 }
             }
         }
-        // Fallback for non-standard DML carrying a `WHERE` clause (e.g. `INSERT ... VALUES (...) WHERE col='x'`):
+        // Fallback for non-standard DML carrying a `WHERE` clause (e.g. `INSERT ... VALUES (...) WHERE col='x'`,
+        // or MS-Access `SELECT Trim(a) & ' ' ... FROM T WHERE col=1`):
         // synthesize `SELECT 1 <where_clause>` and verify the exact same Ironoak SQL AST breakout!
         if let Some(where_pos) = find_ascii_where_clause(&benign)
             && hole_positions
                 .iter()
-                .any(|&(_, qctx, _, _)| qctx == QuoteCtx::SingleQuoted)
+                .any(|&(_, qctx, _, _)| matches!(qctx, QuoteCtx::SingleQuoted | QuoteCtx::Unquoted))
         {
             let synthetic_benign = format!("SELECT 1 {}", &benign[where_pos..]);
             if let Ok(tree) = parser.parse(&synthetic_benign) {

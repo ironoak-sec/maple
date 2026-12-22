@@ -5896,3 +5896,498 @@ func goodNil(cond bool, name string) string {
         "Expected exact 1 Go CWE-476 NullDeref in badNil and 0 in goodNil; got: {g4:?}"
     );
 }
+
+#[test]
+fn loop25_precision_and_recall_suite() {
+    // Part 1a: Pure-ISA x86_64 Assembly — CWE-78 shell template via ___snprintf_chk (vuln=1) vs strcmp allowlist (safe=0).
+    let asm_cmdi_bad = r#"
+    .section __TEXT,__cstring,cstring_literals
+L_.str.key:
+    .asciz "APP_INPUT"
+L_.str.cmd:
+    .asciz "ls -la %s"
+L_.str.sh:
+    .asciz "/bin/sh"
+L_.str.c:
+    .asciz "-c"
+    .text
+_bad_cmd:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $560, %rsp
+    leaq L_.str.key(%rip), %rdi
+    callq _getenv
+    movq %rax, %r8
+    leaq -528(%rbp), %rdi
+    movl $0, %esi
+    movq $512, %rdx
+    leaq L_.str.cmd(%rip), %rcx
+    movb $0, %al
+    callq ___snprintf_chk
+    leaq L_.str.sh(%rip), %rdi
+    leaq L_.str.sh(%rip), %rsi
+    leaq L_.str.c(%rip), %rdx
+    leaq -528(%rbp), %rcx
+    xorl %r8d, %r8d
+    movb $0, %al
+    callq _execl
+    addq $560, %rsp
+    popq %rbp
+    retq
+"#;
+    let a1_bad = scan_one("asm_cmdi_bad.S", "asm", asm_cmdi_bad);
+    assert!(
+        a1_bad
+            .iter()
+            .any(|f| f.violation() == ViolationKind::CommandInjection),
+        "Expected x86_64 pure-ISA CWE-78 via ___snprintf_chk + execl; got: {a1_bad:?}"
+    );
+
+    let asm_cmdi_safe = r#"
+    .section __TEXT,__cstring,cstring_literals
+L_.str.key:
+    .asciz "APP_INPUT"
+L_.str.ok:
+    .asciz "alpha"
+L_.str.cmd:
+    .asciz "ls -la %s"
+    .text
+_safe_cmd:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $560, %rsp
+    leaq L_.str.key(%rip), %rdi
+    callq _getenv
+    movq %rax, -16(%rbp)
+    movq -16(%rbp), %rdi
+    leaq L_.str.ok(%rip), %rsi
+    callq _strcmp
+    cmpl $0, %eax
+    jne LBB0_ret
+    movq -16(%rbp), %r8
+    leaq -528(%rbp), %rdi
+    movl $0, %esi
+    movq $512, %rdx
+    leaq L_.str.cmd(%rip), %rcx
+    movb $0, %al
+    callq ___snprintf_chk
+LBB0_ret:
+    addq $560, %rsp
+    popq %rbp
+    retq
+"#;
+    let a1_safe = scan_one("asm_cmdi_safe.S", "asm", asm_cmdi_safe);
+    assert!(
+        a1_safe.is_empty(),
+        "Expected 0 FP on strcmp-allowlisted x86_64 shell template; got: {a1_safe:?}"
+    );
+
+    // Part 1b: Pure-ISA x86_64 Assembly — CWE-190 imull/shll overflow (vuln=1) vs cmpq upper-bound guard (safe=0).
+    let asm_i190_bad = r#"
+    .section __TEXT,__cstring,cstring_literals
+L_.str.key:
+    .asciz "COUNT"
+    .text
+_bad_mul:
+    pushq %rbp
+    movq %rsp, %rbp
+    leaq L_.str.key(%rip), %rdi
+    callq _getenv
+    movq %rax, %rdi
+    callq _atoi
+    imull $64, %eax, %eax
+    movslq %eax, %rdi
+    callq _malloc
+    movq %rax, %rdi
+    callq _free
+    popq %rbp
+    retq
+"#;
+    let a1b_bad = scan_one("asm_i190_bad.S", "asm", asm_i190_bad);
+    assert!(
+        a1b_bad
+            .iter()
+            .any(|f| f.violation() == ViolationKind::SignedIntOverflow),
+        "Expected x86_64 pure-ISA CWE-190 on unguarded imull -> malloc; got: {a1b_bad:?}"
+    );
+
+    let asm_i190_safe = r#"
+    .section __TEXT,__cstring,cstring_literals
+L_.str.key:
+    .asciz "COUNT"
+    .text
+_safe_mul:
+    pushq %rbp
+    movq %rsp, %rbp
+    leaq L_.str.key(%rip), %rdi
+    callq _getenv
+    movq %rax, %rdi
+    callq _atoi
+    cmpl $65536, %eax
+    jg LBB1_ret
+    imull $64, %eax, %eax
+    movslq %eax, %rdi
+    callq _malloc
+    movq %rax, %rdi
+    callq _free
+LBB1_ret:
+    popq %rbp
+    retq
+"#;
+    let a1b_safe = scan_one("asm_i190_safe.S", "asm", asm_i190_safe);
+    assert!(
+        a1b_safe.is_empty(),
+        "Expected 0 FP on upper-bounded x86_64 imull -> malloc; got: {a1b_safe:?}"
+    );
+
+    // Part 1c: Pure-ISA x86_64 Assembly — CWE-134 non-literal format string (vuln=1) vs cmov constant format (safe=0).
+    let asm_fmt_bad = r#"
+    .section __TEXT,__cstring,cstring_literals
+L_.str.key:
+    .asciz "FMT"
+    .text
+_bad_fmt:
+    pushq %rbp
+    movq %rsp, %rbp
+    leaq L_.str.key(%rip), %rdi
+    callq _getenv
+    movq %rax, %rdi
+    movb $0, %al
+    callq _printf
+    popq %rbp
+    retq
+"#;
+    let a1c_bad = scan_one("asm_fmt_bad.S", "asm", asm_fmt_bad);
+    assert!(
+        a1c_bad
+            .iter()
+            .any(|f| f.violation() == ViolationKind::FormatString),
+        "Expected x86_64 pure-ISA CWE-134 on non-literal printf format; got: {a1c_bad:?}"
+    );
+
+    let asm_fmt_safe = r#"
+    .section __TEXT,__cstring,cstring_literals
+L_.str.a:
+    .asciz "ok\n"
+L_.str.b:
+    .asciz "err\n"
+    .text
+_safe_fmt:
+    pushq %rbp
+    movq %rsp, %rbp
+    leaq L_.str.a(%rip), %rax
+    leaq L_.str.b(%rip), %rcx
+    cmpl $0, %edi
+    cmovneq %rcx, %rax
+    movq %rax, %rdi
+    movb $0, %al
+    callq _printf
+    popq %rbp
+    retq
+"#;
+    let a1c_safe = scan_one("asm_fmt_safe.S", "asm", asm_fmt_safe);
+    assert!(
+        a1c_safe.is_empty(),
+        "Expected 0 FP on cmov-selected constant printf format; got: {a1c_safe:?}"
+    );
+
+    // Part 1d: Pure-ISA x86_64 Assembly — CWE-401 early-return-NULL leak after _malloc.
+    let asm_leak = r#"
+    .text
+_bad_leak:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $32, %rsp
+    movl %edi, -12(%rbp)
+    movl $64, %edi
+    callq _malloc
+    movq %rax, -24(%rbp)
+    cmpq $0, -24(%rbp)
+    je LBB2_null
+    cmpl $0, -12(%rbp)
+    jle LBB2_err
+    movq -24(%rbp), %rax
+    movq %rax, -8(%rbp)
+    jmp LBB2_done
+LBB2_null:
+    movq $0, -8(%rbp)
+    jmp LBB2_done
+LBB2_err:
+    movq $0, -8(%rbp)
+    jmp LBB2_done
+LBB2_done:
+    movq -8(%rbp), %rax
+    addq $32, %rsp
+    popq %rbp
+    retq
+"#;
+    let a1d = scan_one("asm_leak.S", "asm", asm_leak);
+    assert!(
+        a1d.iter()
+            .any(|f| f.violation() == ViolationKind::MemoryLeak),
+        "Expected x86_64 pure-ISA CWE-401 early-return-NULL leak; got: {a1d:?}"
+    );
+
+    // Part 2a: Java `assert false;` (`CWE-617`: unconditional=1, true/conditional=0).
+    let java_assert = r#"
+class AssertCheck {
+    void bad() {
+        assert false;
+    }
+    void goodTrue() {
+        assert true;
+    }
+    void goodConditional(boolean flag) {
+        if (flag) {
+            assert false;
+        }
+    }
+}
+"#;
+    let j2a = scan_one("AssertCheck.java", "java", java_assert);
+    assert_eq!(
+        j2a.iter()
+            .filter(|f| f.violation() == ViolationKind::ReachableAssert)
+            .count(),
+        1,
+        "Expected exact 1 Java CWE-617 ReachableAssert in bad() and 0 in good methods; got: {j2a:?}"
+    );
+
+    // Part 2b: Java `getCookies()[0].getValue()` FreshExt propagation into HTTP header (`CWE-113`: vuln=1, encoded=0).
+    let java_cookie_hdr = r#"
+class CookieHdr {
+    void bad(HttpServletRequest request, HttpServletResponse response) {
+        Cookie[] cookieSources = request.getCookies();
+        String data = cookieSources[0].getValue();
+        response.addHeader("Location", "/author.jsp?lang=" + data);
+    }
+    void good(HttpServletRequest request, HttpServletResponse response) throws Exception {
+        Cookie[] cookieSources = request.getCookies();
+        String data = URLEncoder.encode(cookieSources[0].getValue(), "UTF-8");
+        response.addHeader("Location", "/author.jsp?lang=" + data);
+    }
+}
+"#;
+    let j2b = scan_one("CookieHdr.java", "java", java_cookie_hdr);
+    assert_eq!(
+        j2b.iter()
+            .filter(|f| f.violation() == ViolationKind::HttpHeaderInjection)
+            .count(),
+        1,
+        "Expected exact 1 Java CWE-113 in CookieHdr.bad and 0 in CookieHdr.good; got: {j2b:?}"
+    );
+
+    // Part 2c: C `CWE-416` `&data[0]` after `free(data)` (vuln=1, safe=0).
+    let c_uaf_idx = r#"
+#include <stdlib.h>
+typedef struct { int a; int b; } twoInts;
+void printStructLine(twoInts *s);
+void bad_uaf_idx(void) {
+    twoInts *data = (twoInts *)malloc(10 * sizeof(twoInts));
+    if (!data) return;
+    free(data);
+    printStructLine(&data[0]);
+}
+void good_uaf_idx(void) {
+    twoInts *data = (twoInts *)malloc(10 * sizeof(twoInts));
+    if (!data) return;
+    printStructLine(&data[0]);
+    free(data);
+}
+"#;
+    let c2c = scan_one("c_uaf_idx.c", "c", c_uaf_idx);
+    assert_eq!(
+        c2c.iter()
+            .filter(|f| f.violation() == ViolationKind::UseAfterFree)
+            .count(),
+        1,
+        "Expected exact 1 C CWE-416 on &data[0] in bad_uaf_idx and 0 in good_uaf_idx; got: {c2c:?}"
+    );
+
+    // Part 2d: C `CWE-843` widening scalar pointer cast `*((int*)data)` on `&charBuffer` (vuln=1, same-width=0).
+    let c_type_conf = r#"
+int bad_cast(void) {
+    char c = 'a';
+    void *data = &c;
+    return *((int *)data);
+}
+int good_cast(void) {
+    int i = 8;
+    void *data = &i;
+    return *((int *)data);
+}
+"#;
+    let c2d = scan_one("c_type_conf.c", "c", c_type_conf);
+    assert_eq!(
+        c2d.iter()
+            .filter(|f| f.violation() == ViolationKind::TypeConfusionFnPtr)
+            .count(),
+        1,
+        "Expected exact 1 C CWE-843 widening cast in bad_cast and 0 in good_cast; got: {c2d:?}"
+    );
+
+    // Part 3a: PHP canonicalize-then-prefix-check guard (`CWE-22` 0 FP) vs unguarded path traversal (vuln=1) + SQL unquoted WHERE.
+    let php_path_and_sql = r#"<?php
+function safe_realpath($data) {
+    $resolved = realpath('/var/app/data/' . $data);
+    if ($resolved === false || strpos($resolved, '/var/app/data/') !== 0) {
+        return "";
+    }
+    return file_get_contents($resolved);
+}
+function bad_path($data) {
+    return file_get_contents('/var/app/data/' . $data);
+}
+function bad_sql_unquoted($conn) {
+    $tainted = `cat /tmp/tainted.txt`;
+    $query = "SELECT Trim(a) & ' ' FROM T WHERE a.id=" . $tainted;
+    return mysql_query($conn, $query);
+}
+"#;
+    let p3a = scan_one("php_path_and_sql.php", "php", php_path_and_sql);
+    assert_eq!(
+        p3a.iter()
+            .filter(|f| f.violation() == ViolationKind::PathTraversal)
+            .count(),
+        1,
+        "Expected exact 1 PHP CWE-22 in bad_path and 0 in safe_realpath; got: {p3a:?}"
+    );
+    assert!(
+        p3a.iter()
+            .any(|f| f.violation() == ViolationKind::SqlInjection),
+        "Expected PHP SQLi on MS-Access '&' + unquoted WHERE tail; got: {p3a:?}"
+    );
+
+    // Part 3b: Bash CWE-190 `(( bytes = count * 4096 ))` (vuln=1) vs upper-bound guard (0 FP) vs division/RANDOM (0 FP),
+    // plus `make_reader` command-substitution SQLi (vuln=1).
+    let bash_bad_i190 = r#"#!/usr/bin/env bash
+record_count="${1:-1}"
+if [[ ! "$record_count" =~ ^[0-9]{1,18}$ ]]; then
+    exit 1
+fi
+(( buffer_bytes = record_count * 4096 ))
+echo "$buffer_bytes"
+"#;
+    let b3b_bad = scan_one("bash_bad_i190.sh", "bash", bash_bad_i190);
+    assert!(
+        b3b_bad
+            .iter()
+            .any(|f| f.violation() == ViolationKind::SignedIntOverflow),
+        "Expected Bash CWE-190 on unguarded (( buffer_bytes = record_count * 4096 )); got: {b3b_bad:?}"
+    );
+
+    let bash_safe_i190 = r#"#!/usr/bin/env bash
+record_count="${1:-1}"
+if [[ ! "$record_count" =~ ^[0-9]{1,18}$ ]]; then
+    exit 1
+fi
+if (( record_count > 1048576 )); then
+    exit 1
+fi
+(( buffer_bytes = record_count * 4096 ))
+idx=$(( RANDOM * 10 / 32768 + 1 ))
+echo "$buffer_bytes $idx"
+"#;
+    let b3b_safe = scan_one("bash_safe_i190.sh", "bash", bash_safe_i190);
+    assert!(
+        b3b_safe.is_empty(),
+        "Expected 0 FP on upper-bounded Bash arithmetic and RANDOM/division; got: {b3b_safe:?}"
+    );
+
+    let bash_fn_sqli = r#"#!/usr/bin/env bash
+user_input="${1:-}"
+_captured="$user_input"
+make_reader() {
+    printf "%s" "$_captured"
+}
+data="$(make_reader)"
+mysql -e "SELECT * FROM users WHERE name = '$data'"
+"#;
+    let b3b_sql = scan_one("bash_fn_sqli.sh", "bash", bash_fn_sqli);
+    assert!(
+        b3b_sql
+            .iter()
+            .any(|f| f.violation() == ViolationKind::SqlInjection),
+        "Expected Bash SQLi through local function command substitution; got: {b3b_sql:?}"
+    );
+
+    // Part 3c: Python tuple unpacking `partition('\x00')` + `req.POST.get` + `FormData(payload=...)` (vuln=1)
+    // vs `not in` constant-set allowlist path traversal (0 FP).
+    let py_cases = r#"
+class FormData:
+    def __init__(self, payload):
+        self.payload = payload
+
+def bad_py(req, cursor):
+    raw = req.POST.get('field', '')
+    data, _sep, _rest = str(raw).partition('\x00')
+    holder = FormData(payload=data)
+    cursor.execute("SELECT * FROM users WHERE name = '%s'" % holder.payload)
+
+def safe_py_path(req):
+    data = req.POST.get('file', '')
+    allowed = {'a.json', 'b.html'}
+    if data not in allowed:
+        return ''
+    return open('/var/app/data/' + data).read()
+"#;
+    let py3c = scan_one("py_cases.py", "python", py_cases);
+    assert!(
+        py3c.iter()
+            .any(|f| f.violation() == ViolationKind::SqlInjection),
+        "Expected Python SQLi through req.POST.get + partition + FormData kwarg; got: {py3c:?}"
+    );
+    assert!(
+        !py3c
+            .iter()
+            .any(|f| f.violation() == ViolationKind::PathTraversal),
+        "Expected 0 PathTraversal FP on Python `not in` constant-set allowlist; got: {py3c:?}"
+    );
+
+    // Part 3d: Ruby `String#%` interpolation (vuln=1).
+    let rb_mod = r#"
+def bad_rb(params, db)
+  user_input = params["name"]
+  q = "SELECT * FROM users WHERE name = '%s'" % user_input
+  db.execute(q)
+end
+"#;
+    let rb3d = scan_one("rb_mod.rb", "ruby", rb_mod);
+    assert!(
+        rb3d.iter()
+            .any(|f| f.violation() == ViolationKind::SqlInjection),
+        "Expected Ruby SQLi via String#% formatting; got: {rb3d:?}"
+    );
+
+    // Part 3e: C `checked_upper` preserved across `(size_t)count * 64` (0 FP) + Rust `ammonia::clean(&data)` (0 FP).
+    let c_mul_safe = r#"
+#include <stdlib.h>
+void safe_alloc(const char *data) {
+    const size_t rec_size = 64;
+    long count = strtol(data, NULL, 10);
+    if (count <= 0 || count > 65536) return;
+    size_t bytes = (size_t)count * rec_size;
+    char *buf = malloc(bytes);
+    if (buf) free(buf);
+}
+"#;
+    let c3e = scan_one("c_mul_safe.c", "c", c_mul_safe);
+    assert!(
+        c3e.is_empty(),
+        "Expected 0 FP on upper-bounded C (size_t)count * 64 -> malloc; got: {c3e:?}"
+    );
+
+    let rs_clean_safe = r#"
+fn safe_html(header_value: String) -> String {
+    let mut data = String::new();
+    let _ = header_value;
+    let processed = ammonia::clean(&data);
+    format!("<div>{}</div>", processed)
+}
+"#;
+    let rs3e = scan_one("rs_clean_safe.rs", "rust", rs_clean_safe);
+    assert!(
+        rs3e.is_empty(),
+        "Expected 0 XSS FP on Rust immutable local borrow ammonia::clean(&data); got: {rs3e:?}"
+    );
+}

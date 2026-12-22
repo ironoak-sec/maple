@@ -13,17 +13,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use ironoak::{Language, Limits, Parser};
 use ironoak_hir::Span;
 use maple_core::axioms::{
-    is_nist_broken_cipher_flag_or_mode, is_posix_case_kw, is_posix_esac_kw, is_posix_eval_cmd,
-    is_rfc3875_http_env_var, is_shell_vector_bin, is_shell_vector_flag,
+    is_c_noreturn, is_iso_sql_stmt_kw, is_kotlin_early_exit_kw, is_nist_broken_cipher_flag_or_mode,
+    is_posix_case_kw, is_posix_esac_kw, is_posix_eval_cmd, is_rfc3875_http_env_var,
+    is_shell_vector_bin, is_shell_vector_flag,
 };
 use maple_core::{AnalysisLayer, RawDoc, ViolationKind};
 
 use crate::csmi::{check_shell_template_breakout, check_sql_template_breakout};
-use crate::domain::{CharSet, DualAlphabet, Provenance, StringTemplate, TemplateSeg};
+use crate::domain::{AbstractVal, CharSet, DualAlphabet, Provenance, StringTemplate, TemplateSeg};
 use crate::epistemic::RawFinding;
 use crate::tier1_oracles::{
-    check_ldap_filter_breakout, check_rfc6265_set_cookie_literal,
-    check_root_anchored_path_traversal, check_xpath_predicate_breakout,
+    check_ldap_filter_breakout, check_rfc4514_ldap_dn_breakout, check_rfc4514_ldap_sibling_args,
+    check_rfc6265_set_cookie_literal, check_root_anchored_path_traversal,
+    check_xpath_predicate_breakout,
 };
 
 thread_local! {
@@ -35,6 +37,8 @@ struct BashVar {
     const_val: Option<String>,
     tainted: bool,
     charset: CharSet,
+    /// True iff value originated from external input without a numeric upper-bound comparison (`-gt`/`-lt`/`>`/`<`).
+    ext_unbounded_int: bool,
 }
 
 impl BashVar {
@@ -43,6 +47,7 @@ impl BashVar {
             charset: CharSet::from_literal(&s),
             const_val: Some(s),
             tainted: false,
+            ext_unbounded_int: false,
         }
     }
 
@@ -51,6 +56,7 @@ impl BashVar {
             const_val: None,
             tainted: true,
             charset: CharSet::ALL,
+            ext_unbounded_int: true,
         }
     }
 }
@@ -78,6 +84,7 @@ pub fn analyze_bash_doc(doc: &RawDoc) -> Vec<RawFinding> {
     let mut findings = Vec::new();
     let mut vars: BTreeMap<String, BashVar> = BTreeMap::new();
     let mut fn_taint_returns: BTreeSet<String> = BTreeSet::new();
+    let mut in_fn_def: Option<String> = None;
     let mut in_case_var: Option<(String, CharSet)> = None;
     let mut offset = 0usize;
 
@@ -94,6 +101,18 @@ pub fn analyze_bash_doc(doc: &RawDoc) -> Vec<RawFinding> {
         );
 
         // 1. Track simple function definitions returning tainted variable (`make_reader() { ... $_captured ... }`).
+        if let Some(ref fname) = in_fn_def {
+            if line == "}" {
+                in_fn_def = None;
+                continue;
+            }
+            if line_refs_tainted_var(line, &vars) {
+                fn_taint_returns.insert(fname.clone());
+            }
+            if line.ends_with('}') {
+                in_fn_def = None;
+            }
+        }
         if let Some(paren_pos) = line.find("()")
             && line[paren_pos + 2..].trim_start().starts_with('{')
         {
@@ -102,6 +121,9 @@ pub fn analyze_bash_doc(doc: &RawDoc) -> Vec<RawFinding> {
                 let body_part = &line[paren_pos + 2..];
                 if line_refs_tainted_var(body_part, &vars) {
                     fn_taint_returns.insert(fname.to_string());
+                }
+                if !body_part.contains('}') {
+                    in_fn_def = Some(fname.to_string());
                 }
                 continue;
             }
@@ -130,13 +152,29 @@ pub fn analyze_bash_doc(doc: &RawDoc) -> Vec<RawFinding> {
                             .union(CharSet::SLASH),
                     ) {
                         bv.tainted = false;
+                        bv.ext_unbounded_int = false;
                     }
                 }
                 in_case_var = None;
                 continue;
             }
-            if let Some((pat, _)) = line.split_once(')') {
+            if let Some((pat, arm_body)) = line.split_once(')') {
                 let p = pat.trim();
+                let arm_clean = arm_body.trim().trim_end_matches(";;").trim();
+                if let Some((alhs, arhs)) = split_bash_assignment(arm_clean) {
+                    let abv = eval_bash_rhs(arhs, &vars, &fn_taint_returns);
+                    if let Some(prev) = vars.get(alhs) {
+                        let merged = BashVar {
+                            const_val: None,
+                            tainted: prev.tainted || abv.tainted,
+                            charset: prev.charset.union(abv.charset),
+                            ext_unbounded_int: prev.ext_unbounded_int || abv.ext_unbounded_int,
+                        };
+                        vars.insert(alhs.to_string(), merged);
+                    } else {
+                        vars.insert(alhs.to_string(), abv);
+                    }
+                }
                 if p != "*" {
                     for alt in p.split('|') {
                         let cleaned = alt.trim().trim_matches(['"', '\'']);
@@ -146,6 +184,14 @@ pub fn analyze_bash_doc(doc: &RawDoc) -> Vec<RawFinding> {
                     }
                 }
             }
+            continue;
+        }
+
+        // 2b. Bash `printf -v var "%s" "$src"`, `mapfile -t arr < <(... $src ...)`,
+        // `read -ra arr <<< "$src"`, and `for tok in "${arr[@]}"; do dst="$tok"; done`.
+        if let Some((dst_v, bv)) = try_exec_bash_builtin_bind(line, &vars) {
+            vars.insert(dst_v, bv);
+            continue;
         }
 
         // 3. `M1` Bash anchored regex guard: `if [[ ! "$data" =~ $re ]]; then ... exit/return`.
@@ -154,17 +200,62 @@ pub fn analyze_bash_doc(doc: &RawDoc) -> Vec<RawFinding> {
             continue;
         }
 
-        // 4. Variable assignment: `name=rhs` (not `==`, `!=`, `<=`, `>=`).
-        if let Some((lhs, rhs)) = split_bash_assignment(line) {
+        // 3b. Numeric upper-bound guard: `if [ "$x" -gt N ]` / `if (( x > N ))` clears `ext_unbounded_int`.
+        let next_line = doc.source[offset..]
+            .lines()
+            .map(|l| strip_bash_comment(l).trim())
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        if is_bash_numeric_bound_guard(line, next_line) {
+            apply_bash_numeric_bound_guard(line, &mut vars);
+            continue;
+        }
+
+        // 3c. Inline conditional assignment: `if [ -n "$x" ]; then data="$x"; else data=""; fi`.
+        if let Some((lhs, rhs)) = extract_inline_if_then_assign(line) {
             let bv = eval_bash_rhs(rhs, &vars, &fn_taint_returns);
             vars.insert(lhs.to_string(), bv);
             continue;
         }
 
-        // 5. Unchecked arithmetic `(( x = $data * K ))` -> `CWE-190`.
+        // 4. Variable assignment: `name=rhs` (including `local -i x=qty*1299` and `alloc=$((req + 1))`).
+        if let Some((lhs, rhs)) = split_bash_assignment(line) {
+            let rhs_t = rhs.trim();
+            let is_int_attr_arith = line.starts_with("local -i ")
+                && !rhs_t.contains("${")
+                && !rhs_t.contains('/')
+                && rhs_t.contains('*')
+                && has_mul_ge_2(rhs_t)
+                && arith_refs_regex_int(rhs_t, &vars);
+            let is_dollar_arith_overflow = rhs_t
+                .strip_prefix("$((")
+                .and_then(|s| s.strip_suffix("))"))
+                .is_some_and(|inner| {
+                    !inner.contains("${")
+                        && !inner.contains('/')
+                        && ((inner.contains('*') && has_mul_ge_2(inner)) || inner.contains("+ 1"))
+                        && arith_refs_regex_int(inner, &vars)
+                });
+            if is_int_attr_arith || is_dollar_arith_overflow {
+                findings.push(RawFinding {
+                    layer: AnalysisLayer::Epistemic,
+                    violation: ViolationKind::SignedIntOverflow,
+                    rule_tag: "bash_unchecked_arith_mul".to_string(),
+                    span: sp,
+                    line_override: None,
+                    message: "Bash AST CWE-190: unvalidated external integer arithmetic without upper-bound guard".to_string(),
+                });
+            }
+            let bv = eval_bash_rhs(rhs, &vars, &fn_taint_returns);
+            vars.insert(lhs.to_string(), bv);
+            continue;
+        }
+
+        // 5. Unchecked arithmetic `(( x = $data * K ))` / `(( x = data * K ))` -> `CWE-190`.
         if let Some(inner) = extract_arith_expr(line)
+            && !inner.contains('/')
             && inner.contains('*')
-            && line_refs_tainted_var(inner, &vars)
+            && (line_refs_tainted_var(inner, &vars) || arith_refs_regex_int(inner, &vars))
         {
             let has_big_mul = inner
                 .split(|c: char| !c.is_ascii_digit())
@@ -242,12 +333,15 @@ fn check_bash_command_line(
         return;
     }
 
-    // D. Explicit shell vector `sh -c "...$data..."` / `bash -c "...$data..."`.
-    if is_shell_vector_bin(cmd)
-        && let Some(c_pos) = tokens
+    // D. Explicit shell vector `sh -c "...$data..."` / `timeout 10 sh -c "...$data..."`.
+    if let Some(bin_pos) = tokens
+        .iter()
+        .position(|t| is_shell_vector_bin(t.trim_matches(['"', '\''])))
+        && let Some(c_rel) = tokens[bin_pos + 1..]
             .iter()
             .position(|t| is_shell_vector_flag(t.trim_matches(['"', '\''])))
     {
+        let c_pos = bin_pos + 1 + c_rel;
         for arg in tokens.iter().skip(c_pos + 1) {
             if let Some(tpl) = build_bash_template(arg, vars) {
                 check_shell_template_breakout("bash", &tpl, true, sp, out);
@@ -274,15 +368,23 @@ fn check_bash_command_line(
     }
 
     // F. Guest-grammar SQL / XPath / LDAP / Root-Anchored Path templates on every token.
+    let mut tok_vals: Vec<AbstractVal> = Vec::with_capacity(tokens.len());
     for tok in tokens.iter().skip(1) {
-        let Some(tpl) = build_bash_template(tok, vars) else {
-            continue;
-        };
-        check_sql_template_breakout(&tpl, sp, out);
-        check_xpath_predicate_breakout(&tpl, sp, out);
-        check_ldap_filter_breakout(&tpl, sp, out);
-        check_root_anchored_path_traversal(&tpl, sp, out);
+        if let Some(tpl) = build_bash_template(tok, vars) {
+            check_sql_template_breakout(&tpl, sp, out);
+            check_xpath_predicate_breakout(&tpl, sp, out);
+            check_ldap_filter_breakout(&tpl, sp, out);
+            check_rfc4514_ldap_dn_breakout(&tpl, sp, out);
+            check_root_anchored_path_traversal(&tpl, sp, out);
+            let mut av = AbstractVal::unknown();
+            av.str_val = tpl;
+            tok_vals.push(av);
+        } else {
+            let clean = tok.trim().trim_matches(['"', '\'']);
+            tok_vals.push(AbstractVal::const_str(clean.to_string()));
+        }
     }
+    check_rfc4514_ldap_sibling_args(&tok_vals, sp, out);
 }
 
 fn tok_has_tainted_shell_chars(tok: &str, vars: &BTreeMap<String, BashVar>) -> bool {
@@ -389,31 +491,54 @@ fn eval_bash_rhs(
     if r.len() >= 2 && r.starts_with('\'') && r.ends_with('\'') {
         return BashVar::const_str(r[1..r.len() - 1].to_string());
     }
-    // Backtick or `$(...)` command substitution (even with trailing `|| { ...; exit 1; }`).
-    if let Some(inner) = r
+    // Backtick or `$(...)` command substitution (including double-quoted `"$(...)"` and trailing `|| { ...; exit 1; }`).
+    let r_unq = r
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(r)
+        .trim();
+    if let Some(inner) = r_unq
         .strip_prefix("$(")
-        .and_then(|rest| rest.find(')').map(|close| rest[..close].trim()))
+        .and_then(|rest| rest.rfind(')').map(|close| rest[..close].trim()))
         .or_else(|| {
-            r.strip_prefix('`')
-                .and_then(|rest| rest.find('`').map(|close| rest[..close].trim()))
+            r_unq
+                .strip_prefix('`')
+                .and_then(|rest| rest.rfind('`').map(|close| rest[..close].trim()))
         })
     {
         // Numeric format coercion (`$(printf "%.6f" ...)` / `$(printf "%d" ...)`): produces numeric-safe output!
         if has_numeric_printf_spec(inner) {
+            let ref_unbounded = extract_all_dollar_vars(inner)
+                .iter()
+                .any(|vn| vars.get(vn).is_some_and(|v| v.ext_unbounded_int));
             return BashVar {
                 const_val: None,
                 tainted: false,
                 charset: CharSet::NUMERIC,
+                ext_unbounded_int: ref_unbounded && !inner.contains("%."),
             };
         }
         let first_cmd = inner.split_whitespace().next().unwrap_or("");
-        if fn_taint_returns.contains(first_cmd) || line_refs_tainted_var(inner, vars) {
+        let has_abs_file_arg = inner
+            .split_whitespace()
+            .skip(1)
+            .any(|t| t.starts_with('/') && t.matches('/').count() >= 2);
+        let has_sql_stmt = inner
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|w| is_iso_sql_stmt_kw(&w.to_ascii_uppercase()));
+        let no_var_ext_stdout = extract_all_dollar_vars(inner).is_empty()
+            && (inner.contains('|') || inner.contains("://") || has_abs_file_arg || has_sql_stmt);
+        if fn_taint_returns.contains(first_cmd)
+            || line_refs_tainted_var(inner, vars)
+            || no_var_ext_stdout
+        {
             return BashVar::tainted_raw();
         }
         return BashVar {
             const_val: None,
             tainted: false,
             charset: CharSet::ALL,
+            ext_unbounded_int: false,
         };
     }
     let unq = r
@@ -425,16 +550,21 @@ fn eval_bash_rhs(
     }
     let refs = extract_all_dollar_vars(unq);
     let mut is_tainted = false;
+    let mut is_unbounded_int = false;
     let mut cs = CharSet::EMPTY;
     for vn in &refs {
         if is_rfc3875_http_env_var(vn) || vn == "1" || vn == "@" || vn == "*" {
             is_tainted = true;
+            is_unbounded_int = true;
             cs = CharSet::ALL;
-        } else if let Some(v) = vars.get(vn)
-            && v.tainted
-        {
-            is_tainted = true;
-            cs = cs.union(v.charset);
+        } else if let Some(v) = vars.get(vn) {
+            if v.tainted {
+                is_tainted = true;
+                cs = cs.union(v.charset);
+            }
+            if v.ext_unbounded_int {
+                is_unbounded_int = true;
+            }
         }
     }
     if is_tainted {
@@ -442,12 +572,14 @@ fn eval_bash_rhs(
             const_val: None,
             tainted: true,
             charset: cs,
+            ext_unbounded_int: is_unbounded_int,
         }
     } else {
         BashVar {
             const_val: None,
             tainted: false,
             charset: CharSet::ALL,
+            ext_unbounded_int: is_unbounded_int,
         }
     }
 }
@@ -512,6 +644,129 @@ fn parse_bash_anchored_enum_regex(pat: &str) -> Option<CharSet> {
         cs = cs.union(CharSet::from_literal(alt));
     }
     Some(cs)
+}
+
+fn try_exec_bash_builtin_bind(
+    line: &str,
+    vars: &BTreeMap<String, BashVar>,
+) -> Option<(String, BashVar)> {
+    // 1. `printf -v <var> "%s" <val>`
+    if let Some((_, after_v)) = line.split_once(" -v ") {
+        let mut parts = after_v.split_whitespace();
+        let target = parts.next().unwrap_or("");
+        if is_bash_ident(target) && !has_numeric_printf_spec(after_v) {
+            let ref_tainted = line_refs_tainted_var(after_v, vars);
+            let ref_unbounded = extract_all_dollar_vars(after_v)
+                .iter()
+                .any(|vn| vars.get(vn).is_some_and(|v| v.ext_unbounded_int));
+            if ref_tainted || ref_unbounded {
+                return Some((
+                    target.to_string(),
+                    BashVar {
+                        const_val: None,
+                        tainted: ref_tainted,
+                        charset: CharSet::ALL,
+                        ext_unbounded_int: ref_unbounded,
+                    },
+                ));
+            }
+        }
+    }
+    // 2. `mapfile -t <arr> < <(... $src ...)`
+    if let Some((lhs_part, rhs_part)) = line.split_once("< <(") {
+        let target = lhs_part.split_whitespace().last().unwrap_or("");
+        if is_bash_ident(target) {
+            let ref_tainted = line_refs_tainted_var(rhs_part, vars);
+            let ref_unbounded = extract_all_dollar_vars(rhs_part)
+                .iter()
+                .any(|vn| vars.get(vn).is_some_and(|v| v.ext_unbounded_int));
+            if ref_tainted || ref_unbounded {
+                return Some((
+                    target.to_string(),
+                    BashVar {
+                        const_val: None,
+                        tainted: ref_tainted,
+                        charset: CharSet::ALL,
+                        ext_unbounded_int: ref_unbounded,
+                    },
+                ));
+            }
+        }
+    }
+    // 3. `... read -ra <arr> <<< "$src"`
+    if let Some((lhs_part, rhs_part)) = line.split_once("<<<") {
+        let target = lhs_part.split_whitespace().last().unwrap_or("");
+        if is_bash_ident(target) && line_refs_tainted_var(rhs_part, vars) {
+            return Some((target.to_string(), BashVar::tainted_raw()));
+        }
+    }
+    // 4. `for <iter> in "${arr[@]}"; do <dst>="$<iter>"; done`
+    if let Some((_, after_in)) = line.split_once(" in ")
+        && let Some((src_part, body_part)) = after_in.split_once("; do ")
+        && line_refs_tainted_var(src_part, vars)
+    {
+        let stmt_part = body_part.split(';').next().unwrap_or(body_part).trim();
+        if let Some((dst, _)) = split_bash_assignment(stmt_part) {
+            return Some((dst.to_string(), BashVar::tainted_raw()));
+        }
+    }
+    None
+}
+
+fn is_bash_numeric_bound_guard(line: &str, next_line: &str) -> bool {
+    let has_cmp = line.contains(" -gt ")
+        || line.contains(" -ge ")
+        || line.contains(" -lt ")
+        || line.contains(" -le ")
+        || (line.contains("((")
+            && (line.contains('>') || line.contains('<'))
+            && !line.contains(" = "));
+    let has_exit_in = |s: &str| {
+        s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|tok| is_c_noreturn(tok) || is_kotlin_early_exit_kw(tok))
+    };
+    has_cmp && (has_exit_in(line) || has_exit_in(next_line))
+}
+
+fn apply_bash_numeric_bound_guard(line: &str, vars: &mut BTreeMap<String, BashVar>) {
+    for vn in extract_all_dollar_vars(line) {
+        if let Some(v) = vars.get_mut(&vn) {
+            v.ext_unbounded_int = false;
+        }
+    }
+    if let Some(inner) = extract_arith_expr(line) {
+        for tok in inner.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if let Some(v) = vars.get_mut(tok) {
+                v.ext_unbounded_int = false;
+            }
+        }
+    }
+}
+
+fn extract_inline_if_then_assign(line: &str) -> Option<(&str, &str)> {
+    let (_, after_then) = line.split_once("; then ")?;
+    let assign_part = after_then.split(';').next().unwrap_or(after_then).trim();
+    split_bash_assignment(assign_part)
+}
+
+fn has_mul_ge_2(s: &str) -> bool {
+    s.split(|c: char| !c.is_ascii_digit())
+        .filter_map(|t| t.parse::<i128>().ok())
+        .any(|n| n >= 2)
+}
+
+fn arith_refs_regex_int(inner: &str, vars: &BTreeMap<String, BashVar>) -> bool {
+    let rhs = inner.split_once('=').map_or(inner, |(_, r)| r);
+    for tok in rhs.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if !tok.is_empty()
+            && vars
+                .get(tok)
+                .is_some_and(|v| v.ext_unbounded_int && !v.tainted)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn line_refs_tainted_var(s: &str, vars: &BTreeMap<String, BashVar>) -> bool {
@@ -584,7 +839,8 @@ fn parse_dollar_ref(s: &str, start: usize) -> (Option<String>, usize) {
 
 fn split_bash_assignment(line: &str) -> Option<(&str, &str)> {
     let s = line
-        .strip_prefix("local ")
+        .strip_prefix("local -i ")
+        .or_else(|| line.strip_prefix("local "))
         .or_else(|| line.strip_prefix("export "))
         .or_else(|| line.strip_prefix("readonly "))
         .unwrap_or(line)

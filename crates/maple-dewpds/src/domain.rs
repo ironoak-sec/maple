@@ -1598,6 +1598,8 @@ pub struct AbstractVal {
     pub go_zero_nil_ptr: bool,
     /// Source string variable name parsed inside a `try` block (`int? parsedNum = int.Parse(data);`) so `if (parsedNum != null)` narrows `data` to `CharSet::NUMERIC`.
     pub parsed_from_var: Option<String>,
+    /// ISO C §6.5(7) bit width of a single stack scalar whose address was taken (`&charBuffer` -> `Some(8)`, `&shortBuffer` -> `Some(16)`).
+    pub pointee_scalar_bits: Option<u8>,
 }
 
 impl Default for AbstractVal {
@@ -1682,6 +1684,7 @@ impl AbstractVal {
             passed_raw_to_call: false,
             go_zero_nil_ptr: false,
             parsed_from_var: None,
+            pointee_scalar_bits: None,
         }
     }
 
@@ -2047,6 +2050,15 @@ impl AbstractVal {
             } else {
                 None
             },
+            pointee_scalar_bits: if self.pointee_scalar_bits == other.pointee_scalar_bits {
+                self.pointee_scalar_bits
+            } else if matches!(self.typestate, Typestate::Null | Typestate::Uninit) {
+                other.pointee_scalar_bits
+            } else if matches!(other.typestate, Typestate::Null | Typestate::Uninit) {
+                self.pointee_scalar_bits
+            } else {
+                None
+            },
         }
     }
 }
@@ -2104,6 +2116,8 @@ pub struct Env {
     pub fn_has_dealloc: bool,
     /// Accumulated variable store reaching `break` statements inside the innermost enclosing loop.
     pub break_exit_vars: Option<BTreeMap<String, AbstractVal>>,
+    /// Pure syntactic canonicalize-then-prefix-check suppression for the current statement only.
+    pub suppress_path_traversal_once: bool,
 }
 
 impl Env {
@@ -2134,6 +2148,7 @@ impl Env {
             copy_len_guarded_vars: BTreeSet::new(),
             fn_has_dealloc: false,
             break_exit_vars: None,
+            suppress_path_traversal_once: false,
         }
     }
 
@@ -2274,6 +2289,7 @@ impl Env {
                 .collect(),
             fn_has_dealloc: self.fn_has_dealloc || other.fn_has_dealloc,
             break_exit_vars: merged_break,
+            suppress_path_traversal_once: false,
         }
     }
 }

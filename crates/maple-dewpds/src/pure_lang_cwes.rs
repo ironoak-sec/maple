@@ -694,7 +694,10 @@ pub fn check_unconditional_assert_zero(
     span: Span,
     out: &mut Vec<RawFinding>,
 ) {
-    if is_assert_kw(fn_name) && args.len() == 1 && !in_conditional_branch && cond_val == Some(false)
+    if is_assert_kw(fn_name)
+        && (args.len() == 1 || args.len() == 2)
+        && !in_conditional_branch
+        && cond_val == Some(false)
     {
         out.push(RawFinding {
             layer: AnalysisLayer::CoreDualWpds,
