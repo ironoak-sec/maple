@@ -4426,3 +4426,223 @@ void good_brace_init(const char *s) {
         "C++11 brace-initialized struct must produce 0 FPs; got: {cbi:?}"
     );
 }
+
+#[test]
+fn loop19_precision_and_recall_suite() {
+    // 1. Ephemeral 0-arg `(new T()).m()` numeric generator in Java/C# and 0-arg ALL-CAPS macro `F()` in C.
+    let java_rng = r#"
+public class RngDemo {
+    public void badDiv() {
+        int data = (new SecureRandom()).nextInt();
+        int r = 100 / data;
+    }
+    public void goodDiv() {
+        int data = (new SecureRandom()).nextInt();
+        if (data != 0) {
+            int r = 100 / data;
+        }
+    }
+    public void badAdd() {
+        int data = (new SecureRandom()).nextInt();
+        int r = data + 1;
+    }
+    public void goodAdd() {
+        int data = (new SecureRandom()).nextInt();
+        if (data < Integer.MAX_VALUE) {
+            int r = data + 1;
+        }
+    }
+}
+"#;
+    let jr = scan_one("RngDemo.java", "java", java_rng);
+    assert_eq!(
+        jr.iter()
+            .filter(|f| f.violation() == ViolationKind::DivisionByZero)
+            .count(),
+        1,
+        "Expected exact 1 DivisionByZero (badDiv) and 0 in goodDiv; got: {jr:?}"
+    );
+    assert_eq!(
+        jr.iter()
+            .filter(|f| f.violation() == ViolationKind::SignedIntOverflow)
+            .count(),
+        1,
+        "Expected exact 1 SignedIntOverflow (badAdd) and 0 in goodAdd; got: {jr:?}"
+    );
+
+    let c_macro_rng = r#"
+void bad_char_dec(void) {
+    char data = (char)RAND32();
+    data--;
+}
+void good_char_dec(void) {
+    char data = (char)RAND32();
+    if (data > CHAR_MIN) {
+        data--;
+    }
+}
+void bad_trunc(void) {
+    int data = RAND32();
+    char c = (char)data;
+    print_c(c);
+}
+"#;
+    let cmr = scan_one("c_macro_rng.c", "c", c_macro_rng);
+    assert_eq!(
+        cmr.iter()
+            .filter(|f| f.violation() == ViolationKind::SignedIntOverflow)
+            .count(),
+        1,
+        "Expected exact 1 SignedIntOverflow (bad_char_dec) and 0 in good_char_dec; got: {cmr:?}"
+    );
+    assert_eq!(
+        cmr.iter()
+            .filter(|f| f.violation() == ViolationKind::NumericTruncation)
+            .count(),
+        1,
+        "Expected exact 1 NumericTruncation (bad_trunc); got: {cmr:?}"
+    );
+
+    // 2. ISO C++ placement `new(buffer) T` on stack buffer -> `delete data` (`CWE-590`) vs heap `new T` (`0` FP).
+    let cpp_placement = r#"
+void bad_wchar_pnew() {
+    wchar_t * data = NULL;
+    {
+        char buffer[sizeof(wchar_t)];
+        wchar_t * dataBuffer = new(buffer) wchar_t;
+        data = dataBuffer;
+    }
+    delete data;
+}
+void good_wchar_new() {
+    wchar_t * data = NULL;
+    {
+        wchar_t * dataBuffer = new wchar_t;
+        data = dataBuffer;
+    }
+    delete data;
+}
+void bad_struct_pnew() {
+    twoIntsStruct * data = NULL;
+    {
+        char buffer[sizeof(twoIntsStruct)];
+        twoIntsStruct * dataBuffer = new(buffer) twoIntsStruct;
+        data = dataBuffer;
+    }
+    delete data;
+}
+"#;
+    let cp = scan_one("placement_new.cpp", "cpp", cpp_placement);
+    assert_eq!(
+        cp.iter()
+            .filter(|f| f.violation() == ViolationKind::FreeNonHeap)
+            .count(),
+        2,
+        "Expected exact 2 FreeNonHeap (wchar_t + struct placement-new) and 0 on heap new; got: {cp:?}"
+    );
+
+    // 3. C/C++ `partial_init` struct/class arrays (`for (i = 0; i < 10/2; i++) data[i].f = i;` then read `0..10`).
+    let cpp_partial_struct = r#"
+void bad_partial() {
+    TwoIntsClass * data;
+    data = new TwoIntsClass[10];
+    for (int i = 0; i < (10 / 2); i++) {
+        data[i].intOne = i;
+    }
+    for (int i = 0; i < 10; i++) {
+        printIntLine(data[i].intOne);
+    }
+    delete[] data;
+}
+void good_full() {
+    TwoIntsClass * data;
+    data = new TwoIntsClass[10];
+    for (int i = 0; i < (10 / 2); i++) {
+        data[i].intOne = i;
+    }
+    for (int i = (10 / 2); i < 10; i++) {
+        data[i].intOne = i;
+    }
+    for (int i = 0; i < 10; i++) {
+        printIntLine(data[i].intOne);
+    }
+    delete[] data;
+}
+"#;
+    let cps = scan_one("partial_struct.cpp", "cpp", cpp_partial_struct);
+    assert_eq!(
+        cps.iter()
+            .filter(|f| f.violation() == ViolationKind::UninitRead)
+            .count(),
+        1,
+        "Expected exact 1 UninitRead in bad_partial and 0 in good_full; got: {cps:?}"
+    );
+
+    // 4. C `CWE-617` reachable `assert(data > C)` on unguarded `parse_witness` vs constant `good`.
+    let c_assert = r#"
+#define ASSERT_VAL 5
+void bad_assert(int sock) {
+    int data = -1;
+    char buf[32];
+    recv(sock, buf, 31, 0);
+    data = atoi(buf);
+    assert(data > ASSERT_VAL);
+}
+void good_assert(void) {
+    int data = ASSERT_VAL + 1;
+    assert(data > ASSERT_VAL);
+}
+"#;
+    let ca = scan_one("assert_witness.c", "c", c_assert);
+    assert_eq!(
+        ca.iter()
+            .filter(|f| f.violation() == ViolationKind::ReachableAssert)
+            .count(),
+        1,
+        "Expected exact 1 ReachableAssert (bad_assert) and 0 in good_assert; got: {ca:?}"
+    );
+
+    // 5. C `CWE-134` depth-2 variadic `va_list` wrapper (`bad -> badSink(data) -> badVaSink(data, data)`).
+    let c_va_41 = r#"
+static void badVaSink(char * data, ...) {
+    va_list args;
+    va_start(args, data);
+    vfprintf(stdout, data, args);
+    va_end(args);
+}
+static void badSink(char * data) {
+    badVaSink(data, data);
+}
+static void goodVaSink(char * data, ...) {
+    va_list args;
+    va_start(args, data);
+    vfprintf(stdout, "%s", args);
+    va_end(args);
+}
+static void goodSink(char * data) {
+    goodVaSink(data, data);
+}
+void bad_va_41(int sock) {
+    char dataBuffer[100] = "";
+    char * data = dataBuffer;
+    size_t len = strlen(data);
+    recv(sock, (char *)(data + len), 99 - len, 0);
+    badSink(data);
+}
+void good_va_41(int sock) {
+    char dataBuffer[100] = "";
+    char * data = dataBuffer;
+    size_t len = strlen(data);
+    recv(sock, (char *)(data + len), 99 - len, 0);
+    goodSink(data);
+}
+"#;
+    let cva = scan_one("va_41.c", "c", c_va_41);
+    assert_eq!(
+        cva.iter()
+            .filter(|f| f.violation() == ViolationKind::FormatString)
+            .count(),
+        1,
+        "Expected exact 1 FormatString (bad_va_41) and 0 in good_va_41; got: {cva:?}"
+    );
+}

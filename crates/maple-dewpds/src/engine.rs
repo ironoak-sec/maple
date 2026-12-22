@@ -530,6 +530,7 @@ fn run_caller_collector(
         }
         if hir.language == "cpp" {
             seed_cpp_typedef_decls(f_src, &mut env, &ctx);
+            seed_cpp_stack_placement_new_decls(f_src, &mut env);
             seed_cpp_ref_aliases(f_src, &mut env);
         }
     }
@@ -989,6 +990,7 @@ fn analyze_function(
         }
         if language == "cpp" {
             seed_cpp_typedef_decls(f_src, &mut env, &ctx);
+            seed_cpp_stack_placement_new_decls(f_src, &mut env);
             seed_cpp_ref_aliases(f_src, &mut env);
         }
     }
@@ -1979,6 +1981,9 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                 if try_exec_cpp_unresolved_ptr_copy_stmt(raw, env) {
                     return;
                 }
+                if try_exec_cpp_placement_new_decl(raw, env) {
+                    return;
+                }
                 if ctx.emit_findings && raw.contains('(') && raw.contains(')') {
                     check_cpp_unresolved_decl_wide_cast(raw, *span, env, ctx);
                 }
@@ -2454,6 +2459,23 @@ fn make_uninit_decl_val(
             v.typestate = Typestate::Live {
                 cap_bytes: Some(DualInterval::exact((len * es) as i128)),
                 cap_elems: Some(DualInterval::exact(len as i128)),
+                elem_size: Some(es),
+                is_stack: !ctx.in_top_level && !is_static_or_extern,
+                pointee_var: None,
+                offset_elems: DualInterval::exact(0),
+            };
+            return v;
+        } else if ty.is_array() && matches!(ctx.language, "c" | "cpp") {
+            let es = ty.element_byte_size().unwrap_or(1);
+            v.alloc_origin = if ctx.in_top_level || is_static_or_extern {
+                AllocOrigin::GlobalOrLit
+            } else {
+                AllocOrigin::Stack
+            };
+            v.may_be_non_heap = true;
+            v.typestate = Typestate::Live {
+                cap_bytes: None,
+                cap_elems: None,
                 elem_size: Some(es),
                 is_stack: !ctx.in_top_level && !is_static_or_extern,
                 pointee_var: None,
@@ -5418,32 +5440,44 @@ fn extract_induction_step(update: &HirStmt) -> Option<(String, i128)> {
     }
 }
 
+fn target_writes_index_with_var(target: &HirTarget, buf_name: &str, ivar: &str) -> bool {
+    match target {
+        HirTarget::Index { base, index } => {
+            matches!(base.as_ref(), HirExpr::Ident { name, .. } if name == buf_name)
+                && matches!(index.as_ref(), HirExpr::Ident { name, .. } if name == ivar)
+        }
+        HirTarget::Field { base, .. } => {
+            let mut cur = base.as_ref();
+            while let HirExpr::Field { base: inner, .. } = cur {
+                cur = inner.as_ref();
+            }
+            if let HirExpr::Index {
+                base: arr, index, ..
+            } = cur
+            {
+                matches!(arr.as_ref(), HirExpr::Ident { name, .. } if name == buf_name)
+                    && matches!(index.as_ref(), HirExpr::Ident { name, .. } if name == ivar)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 fn body_writes_index_with_var(stmts: &[HirStmt], buf_name: &str, ivar: &str) -> bool {
     for st in stmts {
         match st {
-            HirStmt::Assign {
-                target: HirTarget::Index { base, index },
-                ..
-            } => {
-                if matches!(base.as_ref(), HirExpr::Ident { name, .. } if name == buf_name)
-                    && matches!(index.as_ref(), HirExpr::Ident { name, .. } if name == ivar)
-                {
-                    return true;
-                }
+            HirStmt::Assign { target, .. }
+                if target_writes_index_with_var(target, buf_name, ivar) =>
+            {
+                return true;
             }
             HirStmt::Expr {
-                expr:
-                    HirExpr::AssignExpr {
-                        target: HirTarget::Index { base, index },
-                        ..
-                    },
+                expr: HirExpr::AssignExpr { target, .. },
                 ..
-            } => {
-                if matches!(base.as_ref(), HirExpr::Ident { name, .. } if name == buf_name)
-                    && matches!(index.as_ref(), HirExpr::Ident { name, .. } if name == ivar)
-                {
-                    return true;
-                }
+            } if target_writes_index_with_var(target, buf_name, ivar) => {
+                return true;
             }
             HirStmt::Block { stmts: inner, .. }
                 if body_writes_index_with_var(inner, buf_name, ivar) =>
@@ -5731,29 +5765,58 @@ fn eval_expr_inner(
                                 "Layer A CWE-457: reading field `{field}` of uninitialized struct `{name}`"
                             ),
                         });
-                    } else if let HirExpr::Index { base: arr_base, .. } = base.as_ref()
+                    } else if let HirExpr::Index {
+                        base: arr_base,
+                        index: arr_idx,
+                        ..
+                    } = base.as_ref()
                         && let HirExpr::Ident { name, .. } = arr_base.as_ref()
                         && let Some(arr_v) = env.vars.get(name)
-                        && arr_v.elements_uninit
-                        && (arr_v
-                            .hir_type
-                            .as_ref()
-                            .is_some_and(|t| t.kind == HirTypeKind::Named)
-                            || arr_v.sym_sizeof_type.is_some())
                         && !env.addr_or_cond_assigned.contains(name)
                         && !env.written_in_any_branch.contains(name)
-                        && !env.index_written_in_fn.contains(name)
                     {
-                        ctx.findings.push(RawFinding {
-                            layer: AnalysisLayer::CoreDualWpds,
-                            violation: ViolationKind::UninitRead,
-                            rule_tag: "uninit_struct_array_elem_read".to_string(),
-                            span: *span,
-                            line_override: None,
-                            message: format!(
-                                "Layer A CWE-457: reading field `{field}` of uninitialized struct array `{name}`"
-                            ),
-                        });
+                        if arr_v.elements_uninit
+                            && (arr_v
+                                .hir_type
+                                .as_ref()
+                                .is_some_and(|t| t.kind == HirTypeKind::Named)
+                                || arr_v.sym_sizeof_type.is_some())
+                            && !env.index_written_in_fn.contains(name)
+                        {
+                            ctx.findings.push(RawFinding {
+                                layer: AnalysisLayer::CoreDualWpds,
+                                violation: ViolationKind::UninitRead,
+                                rule_tag: "uninit_struct_array_elem_read".to_string(),
+                                span: *span,
+                                line_override: None,
+                                message: format!(
+                                    "Layer A CWE-457: reading field `{field}` of uninitialized struct array `{name}`"
+                                ),
+                            });
+                        } else if let Some(init_k) = arr_v.init_prefix_len {
+                            let idx_hi = match arr_idx.as_ref() {
+                                HirExpr::Ident { name: idx_n, .. } => {
+                                    env.vars.get(idx_n).map(|iv| iv.num.may.hi)
+                                }
+                                HirExpr::Lit {
+                                    value: HirLiteral::Int(k),
+                                    ..
+                                } => Some(*k as i128),
+                                _ => eval_pure_const_num(arr_idx, env, ctx.macros, ctx.language),
+                            };
+                            if idx_hi.is_some_and(|hi| hi >= init_k) {
+                                ctx.findings.push(RawFinding {
+                                    layer: AnalysisLayer::CoreDualWpds,
+                                    violation: ViolationKind::UninitRead,
+                                    rule_tag: "uninit_array_partial_init_read".to_string(),
+                                    span: *span,
+                                    line_override: None,
+                                    message: format!(
+                                        "Layer A CWE-457: reading field `{field}` beyond initialized prefix {init_k} of struct array `{name}`"
+                                    ),
+                                });
+                            }
+                        }
                     }
                 }
                 check_pointer_deref(&bv, base, *span, env, ctx);
@@ -7612,7 +7675,7 @@ fn eval_call(
         }
     }
 
-    // 1b. CWE-617: Unconditionally reachable `assert(0)` / `assert(false)`.
+    // 1b. CWE-617: Unconditionally reachable `assert(0)` / `assert(false)` and unguarded `parse_witness` assertions.
     if matches!(ctx.language, "c" | "cpp")
         && recv_expr.is_none()
         && is_assert_kw(fn_name)
@@ -7629,6 +7692,58 @@ fn eval_call(
             span,
             ctx.findings,
         );
+        if cond_b.is_none()
+            && !env.in_conditional_branch
+            && args.len() == 1
+            && let HirExpr::Binary {
+                op: op @ (BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le | BinOp::Eq | BinOp::Ne),
+                left,
+                right,
+                ..
+            } = &args[0].value
+        {
+            let witness_cmp = if let HirExpr::Ident { name, .. } = left.as_ref()
+                && let Some(v) = env.vars.get(name)
+                && v.parse_witness
+                && let Some(fc) = v.feasible_core
+                && let Some(c) = eval_pure_const_num(right, env, ctx.macros, ctx.language)
+            {
+                Some((*op, fc, c, v.checked_nonzero))
+            } else if let HirExpr::Ident { name, .. } = right.as_ref()
+                && let Some(v) = env.vars.get(name)
+                && v.parse_witness
+                && let Some(fc) = v.feasible_core
+                && let Some(c) = eval_pure_const_num(left, env, ctx.macros, ctx.language)
+            {
+                Some((flip_cmp(*op), fc, c, v.checked_nonzero))
+            } else {
+                None
+            };
+            if let Some((eff_op, fc, c, checked_nz)) = witness_cmp {
+                let violable = match eff_op {
+                    BinOp::Gt => fc.lo <= c,
+                    BinOp::Ge => fc.lo < c,
+                    BinOp::Lt => fc.hi >= c,
+                    BinOp::Le => fc.hi > c,
+                    BinOp::Eq => fc.lo < c || fc.hi > c,
+                    BinOp::Ne => fc.lo <= c && fc.hi >= c && !(c == 0 && checked_nz),
+                    _ => false,
+                };
+                if violable {
+                    ctx.findings.push(RawFinding {
+                        layer: AnalysisLayer::Epistemic,
+                        violation: ViolationKind::ReachableAssert,
+                        rule_tag: "reachable_assert_witness".to_string(),
+                        span,
+                        line_override: None,
+                        message: format!(
+                            "Epistemic CWE-617: assertion on unguarded parsed integer [{}, {}] is reachable",
+                            fc.lo, fc.hi
+                        ),
+                    });
+                }
+            }
+        }
     }
 
     // 1c. CWE-416: Guaranteed-`Freed` pointer passed directly as argument to any external non-`free`/`realloc` call.
@@ -8064,16 +8179,24 @@ fn eval_call(
         } else {
             None
         };
+        let is_stack_placement_new =
+            matches!(ctx.language, "c" | "cpp") && is_cpp_stack_placement_new_src(raw_src, env);
         if matches!(ctx.language, "c" | "cpp") {
             out.is_pointer = true;
-            out.is_heap_alloc = true;
-            out.live_heap_on_feasible_path = true;
-            out.alloc_id = Some(env.fresh_alloc_id());
-            out.alloc_origin = if is_arr_new {
-                AllocOrigin::HeapNewArray
+            if is_stack_placement_new {
+                out.is_heap_alloc = false;
+                out.alloc_origin = AllocOrigin::Stack;
+                out.may_be_non_heap = true;
             } else {
-                AllocOrigin::HeapNewScalar
-            };
+                out.is_heap_alloc = true;
+                out.live_heap_on_feasible_path = true;
+                out.alloc_id = Some(env.fresh_alloc_id());
+                out.alloc_origin = if is_arr_new {
+                    AllocOrigin::HeapNewArray
+                } else {
+                    AllocOrigin::HeapNewScalar
+                };
+            }
         }
         let new_elem_sz: Option<usize> = if matches!(ctx.language, "c" | "cpp") {
             let parsed_cls =
@@ -8104,7 +8227,7 @@ fn eval_call(
             },
             cap_elems: arr_len_opt.map(DualInterval::exact),
             elem_size: new_elem_sz,
-            is_stack: false,
+            is_stack: is_stack_placement_new,
             pointee_var: None,
             offset_elems: DualInterval::exact(0),
         };
@@ -8375,7 +8498,7 @@ fn eval_call(
         && !sum_has_side_effects
         && args.len() <= 2
         && eff_fn_name != ctx.fn_name
-        && ctx.expr_depth <= 1
+        && ctx.expr_depth <= 2
         && let Some(inline_ret) =
             eval_same_file_flag_helper(eff_fn_name, args, &arg_vals, is_void_stmt, env, ctx)
     {
@@ -9660,6 +9783,27 @@ fn eval_call(
                 && is_all_caps_c_macro(fn_name)))
     {
         out.neg_witness = true;
+        if let Some(ty) = type_hint
+            && let Some((t_min, t_max, bits)) = primitive_type_bounds(ty, ctx.language)
+        {
+            out.parse_witness = true;
+            out.feasible_core = Some(Interval::range(t_min, t_max));
+            out.neg_witness = t_min < 0;
+            out.maybe_zero_fallthrough = t_min <= 0 && t_max >= 0;
+            out.checked_lower_nonneg = false;
+            out.checked_upper = false;
+            out.checked_nonzero = false;
+            if ty.is_signed_int() == Some(true)
+                || matches!(ty.kind, HirTypeKind::Float(_))
+                || (matches!(ctx.language, "c" | "cpp") && ty.kind == HirTypeKind::Char)
+            {
+                out.signed_bits = Some(bits);
+                out.is_64bit = bits >= 64;
+            } else if ty.is_signed_int() == Some(false) {
+                out.is_unsigned = true;
+                out.is_64bit = bits >= 64;
+            }
+        }
     }
     out
 }
@@ -9715,6 +9859,7 @@ fn bind_cpp_unresolved_non_new_ptr_decl(raw: &str, language: &str, env: &mut Env
             AllocOrigin::Stack
         };
         av.may_be_non_heap = true;
+        av.elements_uninit = true;
         if let Some((_, ref t_name)) = sym_factor {
             av.sym_sizeof_type = Some(t_name.clone());
         }
@@ -9968,6 +10113,173 @@ fn try_exec_cpp_ref_alias_stmt(raw: &str, env: &mut Env) -> bool {
     let entry = env.vars.entry(ref_name.to_string()).or_default();
     entry.ref_alias_of = Some(target_name.to_string());
     true
+}
+
+/// Detects ISO C++ §5.3.4 placement-new expression `new(buf) Type` backed by a local stack/non-heap
+/// buffer (pure syntax: `<kw>(<buf_ident>) <Type>`, zero keyword string literals).
+fn is_cpp_stack_placement_new_src(raw_expr: &str, env: &Env) -> bool {
+    let trimmed = raw_expr.trim().trim_end_matches(';').trim();
+    let after_kw = trimmed
+        .trim_start_matches(|c: char| c.is_ascii_alphabetic())
+        .trim_start();
+    if after_kw.len() == trimmed.len() || !after_kw.starts_with('(') {
+        return false;
+    }
+    let Some(rp) = after_kw.find(')') else {
+        return false;
+    };
+    let buf_tok = after_kw[1..rp].trim();
+    let tail = after_kw[rp + 1..].trim();
+    if buf_tok.is_empty() || tail.is_empty() {
+        return false;
+    }
+    let first_tail_tok = tail
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or("");
+    if first_tail_tok.is_empty() {
+        return false;
+    }
+    env.vars
+        .get(buf_tok)
+        .is_some_and(|bv| bv.alloc_origin == AllocOrigin::Stack || bv.may_be_non_heap)
+}
+
+/// Handles C++ typedef pointer declarations initialized by stack placement-new
+/// (`twoIntsStruct * dataBuffer = new(buffer) twoIntsStruct;`) lowered with `init: None`.
+fn try_exec_cpp_placement_new_decl(raw: &str, env: &mut Env) -> bool {
+    let trimmed = strip_c_line_comment(raw);
+    if trimmed.contains('\n') || !trimmed.contains('*') || !trimmed.contains('=') {
+        return false;
+    }
+    let Some((lhs, rhs)) = trimmed.split_once('=') else {
+        return false;
+    };
+    if lhs.contains('&') || lhs.contains('(') || !is_cpp_stack_placement_new_src(rhs, env) {
+        return false;
+    }
+    let var_name = lhs
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+        .trim_start_matches('*');
+    if var_name.is_empty()
+        || !var_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return false;
+    }
+    let mut av = AbstractVal::unknown();
+    av.is_pointer = true;
+    av.is_heap_alloc = false;
+    av.alloc_origin = AllocOrigin::Stack;
+    av.may_be_non_heap = true;
+    av.typestate = Typestate::Live {
+        cap_bytes: None,
+        cap_elems: None,
+        elem_size: None,
+        is_stack: true,
+        pointee_var: None,
+        offset_elems: DualInterval::exact(0),
+    };
+    env.local_vars.insert(var_name.to_string());
+    env.set_var_with_worlds(var_name.to_string(), av);
+    true
+}
+
+/// Pre-seeds C++ stack-backed placement-new pointer declarations (`twoIntsStruct * p = new(buffer) twoIntsStruct;`)
+/// that parse as `unresolved_pointer_declaration` for typedef/user types. Pure syntax, zero string literals.
+fn seed_cpp_stack_placement_new_decls(f_src: &str, env: &mut Env) {
+    let mut stack_bufs: BTreeSet<String> = BTreeSet::new();
+    for line in f_src.lines() {
+        let trimmed = strip_c_line_comment(line);
+        if trimmed.contains('(') && !trimmed.contains('[') {
+            continue;
+        }
+        if let Some(lb) = trimmed.find('[')
+            && trimmed.ends_with(';')
+            && !trimmed.contains('=')
+        {
+            let before_lb = trimmed[..lb].trim();
+            let mut toks = before_lb.split_whitespace();
+            let Some(first) = toks.next() else {
+                continue;
+            };
+            if is_c_static_or_extern_kw(first) {
+                continue;
+            }
+            if let Some(arr_name) = before_lb.split_whitespace().last()
+                && !arr_name.is_empty()
+                && arr_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                stack_bufs.insert(arr_name.to_string());
+            }
+        }
+    }
+    if stack_bufs.is_empty() {
+        return;
+    }
+    for line in f_src.lines() {
+        let trimmed = strip_c_line_comment(line);
+        if !trimmed.contains('*') || !trimmed.contains('=') || trimmed.contains('&') {
+            continue;
+        }
+        let Some((lhs, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if lhs.contains('(') {
+            continue;
+        }
+        let r = rhs.trim().trim_end_matches(';').trim();
+        let after_kw = r
+            .trim_start_matches(|c: char| c.is_ascii_alphabetic())
+            .trim_start();
+        if after_kw.len() == r.len() || !after_kw.starts_with('(') {
+            continue;
+        }
+        let Some(rp) = after_kw.find(')') else {
+            continue;
+        };
+        let buf_tok = after_kw[1..rp].trim();
+        let tail = after_kw[rp + 1..].trim();
+        let first_tail_tok = tail
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("");
+        if buf_tok.is_empty() || first_tail_tok.is_empty() || !stack_bufs.contains(buf_tok) {
+            continue;
+        }
+        let var_name = lhs
+            .split_whitespace()
+            .last()
+            .unwrap_or("")
+            .trim_start_matches('*');
+        if var_name.is_empty()
+            || !var_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            continue;
+        }
+        let mut av = AbstractVal::unknown();
+        av.is_pointer = true;
+        av.is_heap_alloc = false;
+        av.alloc_origin = AllocOrigin::Stack;
+        av.may_be_non_heap = true;
+        av.typestate = Typestate::Live {
+            cap_bytes: None,
+            cap_elems: None,
+            elem_size: None,
+            is_stack: true,
+            pointee_var: None,
+            offset_elems: DualInterval::exact(0),
+        };
+        env.local_vars.insert(var_name.to_string());
+        env.set_var_with_worlds(var_name.to_string(), av);
+    }
 }
 
 /// Handles a single C++ `unresolved_pointer_declaration` copy (`T * var = rhs_ident;`)
@@ -12377,7 +12689,8 @@ fn eval_same_file_flag_helper(
             }
         }
     }
-    let has_witness_arg = arg_vals.len() == 1
+    let has_witness_arg = !arg_vals.is_empty()
+        && (arg_vals.len() == 1 || (arg_vals.len() == 2 && matches!(ctx.language, "c" | "cpp")))
         && arg_vals.iter().any(|av| {
             av.str_val.is_sql_ldap_xpath_raw()
                 || av.parse_witness
@@ -12394,7 +12707,22 @@ fn eval_same_file_flag_helper(
         .iter()
         .flat_map(|c| c.methods.iter())
         .chain(ctx.graph_file.hir.functions.iter())
-        .find(|m| m.name == fn_name && m.params.len() == arg_vals.len() && m.body.len() <= 24)?;
+        .find(|m| {
+            if m.name != fn_name || m.body.len() > 24 {
+                return false;
+            }
+            let is_c_variadic = matches!(ctx.language, "c" | "cpp")
+                && m.params.len() <= arg_vals.len()
+                && ctx
+                    .graph_file
+                    .source
+                    .get(m.span.start as usize..m.span.end as usize)
+                    .is_some_and(|s| s.split('{').next().unwrap_or(s).contains("..."));
+            if ctx.expr_depth >= 2 {
+                return is_c_variadic;
+            }
+            m.params.len() == arg_vals.len() || is_c_variadic
+        })?;
 
     let has_ref_param = ctx.language == "cpp"
         && target_fn.params.iter().any(|p| {
@@ -12458,7 +12786,11 @@ fn eval_same_file_flag_helper(
         fmt_witnesses: ctx.fmt_witnesses,
         file_fns: ctx.file_fns,
         external_imports: ctx.external_imports,
-        expr_depth: MAX_EXPR_DEPTH / 2,
+        expr_depth: if ctx.expr_depth <= 1 && is_void_stmt && matches!(ctx.language, "c" | "cpp") {
+            2
+        } else {
+            MAX_EXPR_DEPTH / 2
+        },
     };
     if matches!(ctx.language, "c" | "cpp")
         && let Some(f_src) = ctx
@@ -12472,6 +12804,7 @@ fn eval_same_file_flag_helper(
         }
         if ctx.language == "cpp" {
             seed_cpp_typedef_decls(f_src, &mut sub_env, &sub_ctx);
+            seed_cpp_stack_placement_new_decls(f_src, &mut sub_env);
             seed_cpp_ref_aliases(f_src, &mut sub_env);
             seed_cpp_unresolved_ptr_copies(f_src, &mut sub_env);
         }
