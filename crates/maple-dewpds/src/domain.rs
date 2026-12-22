@@ -756,11 +756,10 @@ impl CharSet {
                 }
             }
         }
-        let body = pat
-            .strip_prefix('^')
-            .or_else(|| pat.strip_prefix("\\A"))?
+        let after_prefix = pat.strip_prefix('^').or_else(|| pat.strip_prefix("\\A"))?;
+        let body = after_prefix
             .strip_suffix('$')
-            .or_else(|| pat.strip_prefix('^')?.strip_suffix("\\z"))?;
+            .or_else(|| after_prefix.strip_suffix("\\z"))?;
 
         let mut allowed = Self::EMPTY;
         let bytes = body.as_bytes();
@@ -1520,6 +1519,8 @@ pub struct AbstractVal {
     pub is_zero_arg_new: bool,
     /// True when assigned from a 0-arg external C/C++ call into an unsigned `size_t` (checked strictly at `CWE-789` alloc sinks).
     pub is_c_zero_arg_size: bool,
+    /// Anchored `M1` regex character-set mask carried along fluent schema-validator chains (`z.string().regex(/.../).safeParse(x)`).
+    pub regex_chain_mask: Option<CharSet>,
     pub wadler_write_count: u8,
     pub wadler_singleton: Option<Box<AbstractVal>>,
     /// C++ reference alias (`T &ref = data;`) pointing to an in-scope variable name.
@@ -1635,6 +1636,7 @@ impl AbstractVal {
             wadler_fresh: false,
             is_zero_arg_new: false,
             is_c_zero_arg_size: false,
+            regex_chain_mask: None,
             wadler_write_count: 0,
             wadler_singleton: None,
             ref_alias_of: None,
@@ -1876,6 +1878,10 @@ impl AbstractVal {
             is_c_zero_arg_size: (self.is_c_zero_arg_size || other.is_c_zero_arg_size)
                 && !self.checked_upper
                 && !other.checked_upper,
+            regex_chain_mask: match (self.regex_chain_mask, other.regex_chain_mask) {
+                (Some(a), Some(b)) => Some(a.union(b)),
+                _ => None,
+            },
             wadler_write_count: self.wadler_write_count.max(other.wadler_write_count),
             wadler_singleton: if self.wadler_singleton == other.wadler_singleton {
                 self.wadler_singleton.clone()
@@ -1999,17 +2005,21 @@ impl AbstractVal {
             is_static_ext_float: self.is_static_ext_float || other.is_static_ext_float,
             may_hit_type_max: self.may_hit_type_max || other.may_hit_type_max,
             may_hit_type_min: self.may_hit_type_min || other.may_hit_type_min,
-            sym_sizeof_factor: if self.sym_sizeof_factor == other.sym_sizeof_factor {
+            sym_sizeof_factor: if self.sym_sizeof_factor == other.sym_sizeof_factor
+                || matches!(other.typestate, Typestate::Null | Typestate::Uninit)
+            {
                 self.sym_sizeof_factor.clone()
+            } else if matches!(self.typestate, Typestate::Null | Typestate::Uninit) {
+                other.sym_sizeof_factor.clone()
             } else {
                 None
             },
-            sym_sizeof_type: if self.sym_sizeof_type == other.sym_sizeof_type {
+            sym_sizeof_type: if self.sym_sizeof_type == other.sym_sizeof_type
+                || matches!(other.typestate, Typestate::Null | Typestate::Uninit)
+            {
                 self.sym_sizeof_type.clone()
-            } else if self.typestate == Typestate::Null {
+            } else if matches!(self.typestate, Typestate::Null | Typestate::Uninit) {
                 other.sym_sizeof_type.clone()
-            } else if other.typestate == Typestate::Null {
-                self.sym_sizeof_type.clone()
             } else {
                 None
             },

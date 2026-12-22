@@ -4860,3 +4860,197 @@ void good_alloc_rand(void) {
         "Expected exact 1 UncontrolledAllocSize in bad_alloc_rand and 0 in good_alloc_rand; got: {c789:?}"
     );
 }
+
+#[test]
+fn loop21_precision_and_recall_suite() {
+    // 1. Ruby `unless data =~ /\A[a-zA-Z0-9 _.#%\-]+\z/` and `Float(data, exception: false).to_s` -> 0 FP.
+    let ruby_guards = r#"
+class GuardController
+  def safe_ldap
+    data = User.first&.name.to_s
+    unless data =~ /\A[a-zA-Z0-9 _.#%\-]+\z/
+      render json: { error: "invalid" }
+      return
+    end
+    ldap.search(base: "dc=example,dc=com", filter: "(cn=" + data.to_s + ")")
+  end
+  def safe_float
+    data = ''
+    coerced = Float(data, exception: false).to_s
+    XPath.first(doc, "//user[@name='" + coerced.to_s + "']")
+  end
+end
+"#;
+    let rg = scan_one("guard_controller.rb", "ruby", ruby_guards);
+    assert!(
+        rg.is_empty(),
+        "Ruby \\A...\\z =~ guard and Float(data, exception: false).to_s must yield 0 FPs; got: {rg:?}"
+    );
+
+    // 2. JS/TS fluent regex-validator chain (`z.string().regex(/.../).safeParse(userInput)`) -> 0 FP.
+    let js_zod = r#"
+function handler(req, res) {
+  const userInput = process.env.APP_INPUT || "";
+  const _parsed = zod.z.string().regex(/^[a-zA-Z0-9 _.%~\-]+$/).safeParse(userInput);
+  if (!_parsed.success) { return; }
+  const processed = _parsed.data;
+  xpath.evaluate("//user[name='" + processed + "']", doc);
+}
+"#;
+    let jz = scan_one("zod_guard.js", "javascript", js_zod);
+    assert!(
+        jz.is_empty(),
+        "JS fluent regex validator chain must yield 0 FPs; got: {jz:?}"
+    );
+
+    // 3. C# `BinOp::Shl` / `BinOp::BitOr` witness propagation (`UInt32_rand_add` / `sub`).
+    let cs_u32_rand = r#"
+class U32Demo {
+    public void BadAdd() {
+        uint data = (uint)(new Random().Next(1 << 30)) << 2 | (uint)(new Random().Next(1 << 2));
+        uint r = (uint)(data + 1);
+        IO.WriteLine(r);
+    }
+    public void GoodAdd() {
+        uint data = (uint)(new Random().Next(1 << 30)) << 2 | (uint)(new Random().Next(1 << 2));
+        if (data < uint.MaxValue) {
+            uint r = (uint)(data + 1);
+            IO.WriteLine(r);
+        }
+    }
+}
+"#;
+    let cu = scan_one("U32Demo.cs", "csharp", cs_u32_rand);
+    assert_eq!(
+        cu.iter()
+            .filter(|f| f.violation() == ViolationKind::SignedIntOverflow)
+            .count(),
+        1,
+        "Expected exact 1 SignedIntOverflow in BadAdd and 0 in GoodAdd; got: {cu:?}"
+    );
+
+    // 4. C# `cookieSources = req.Cookies; data = cookieSources[0].Value;` -> XSS.
+    let cs_cookie = r#"
+class CookieDemo {
+    public void BadCookie(HttpRequest req, HttpResponse resp) {
+        string data = "";
+        HttpCookieCollection cookies = req.Cookies;
+        if (cookies != null) {
+            data = cookies[0].Value;
+        }
+        resp.Write("<img src=\"" + data + "\">");
+    }
+}
+"#;
+    let cc = scan_one("CookieDemo.cs", "csharp", cs_cookie);
+    assert_eq!(
+        cc.iter()
+            .filter(|f| f.violation() == ViolationKind::CrossSiteScripting)
+            .count(),
+        1,
+        "Expected exact 1 XSS via C# req.Cookies[0].Value; got: {cc:?}"
+    );
+
+    // 5. Java/C# `_09` `from_limit_const` (`CWE-197`), `may_hit_type_max` (`CWE-789`), and unbounded `while(true)` alloc loop.
+    let java_cwe789_197 = r#"
+public class AllocLimitDemo {
+    public void badMaxHashSet() {
+        int data;
+        if (IO.STATIC_FINAL_TRUE) {
+            data = Integer.MAX_VALUE;
+        } else {
+            data = 0;
+        }
+        HashSet s = new HashSet(data);
+    }
+    public void badHeapLoop() {
+        while (true) {
+            byte[] buf = new byte[10485760];
+            list.add(buf);
+        }
+    }
+    public void goodHeapLoop() {
+        while (true) {
+            if (Runtime.getRuntime().freeMemory() < 10485760) {
+                break;
+            }
+            byte[] buf = new byte[10485760];
+            list.add(buf);
+        }
+    }
+}
+"#;
+    let j789 = scan_one("AllocLimitDemo.java", "java", java_cwe789_197);
+    assert_eq!(
+        j789.iter()
+            .filter(|f| f.violation() == ViolationKind::UncontrolledAllocSize)
+            .count(),
+        2,
+        "Expected exact 2 UncontrolledAllocSize (badMaxHashSet + badHeapLoop) and 0 in goodHeapLoop; got: {j789:?}"
+    );
+
+    // 6. C++ `CWE-457` `no_init` struct array inside `if` (`_09`) & `placement_new` `_09` across `if`.
+    let cpp_09 = r#"
+void bad_no_init_09() {
+    TwoIntsClass * data;
+    data = new TwoIntsClass[10];
+    if (GLOBAL_CONST_TRUE) {
+        for (int i = 0; i < 10; i++) {
+            printIntLine(data[i].intOne);
+        }
+    }
+    delete[] data;
+}
+void bad_pnew_09() {
+    char * data;
+    char dataBadBuffer[sizeof(OneIntClass)];
+    if (GLOBAL_CONST_TRUE) {
+        data = dataBadBuffer;
+    }
+    if (GLOBAL_CONST_TRUE) {
+        TwoIntsClass * obj = new(data) TwoIntsClass;
+        obj->intOne = 1;
+    }
+}
+"#;
+    let c09 = scan_one("cpp_09.cpp", "cpp", cpp_09);
+    assert!(
+        c09.iter()
+            .any(|f| f.violation() == ViolationKind::UninitRead),
+        "Expected UninitRead on bad_no_init_09; got: {c09:?}"
+    );
+    assert!(
+        c09.iter()
+            .any(|f| f.violation() == ViolationKind::BufferOverflow),
+        "Expected BufferOverflow on bad_pnew_09; got: {c09:?}"
+    );
+
+    // 7. C `CWE-134` `_15` (`switch`), `_18` (`goto`), and `_45` (file-static 2-hop helper) variadic sinks.
+    let c_va_variants = r#"
+static char * g_badData;
+static void badVaSink(char * data, ...) {
+    va_list args;
+    va_start(args, data);
+    vfprintf(stdout, data, args);
+    va_end(args);
+}
+static void badSink45(void) {
+    char * data = g_badData;
+    badVaSink(data, data);
+}
+void bad_45(int sock) {
+    char dataBuffer[100] = "";
+    char * data = dataBuffer;
+    size_t len = strlen(data);
+    recv(sock, (char *)(data + len), 99 - len, 0);
+    g_badData = data;
+    badSink45();
+}
+"#;
+    let c45 = scan_one("va_45.c", "c", c_va_variants);
+    assert!(
+        c45.iter()
+            .any(|f| f.violation() == ViolationKind::FormatString),
+        "Expected FormatString on C _45 2-hop variadic sink; got: {c45:?}"
+    );
+}
