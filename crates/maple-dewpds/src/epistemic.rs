@@ -528,8 +528,12 @@ pub fn check_ax1_partial_index_guard(
     }
 
     let is_shifted_sub = matches!(idx_expr, HirExpr::Binary { op: BinOp::Sub, .. });
-    let is_unbounded_below = is_shifted_sub || idx_val.num.may.lo <= NEG_INF / 2;
-    let has_neg_witness = is_shifted_sub || idx_val.neg_witness || env.has_sibling_neg_check;
+    let is_unbounded_below =
+        idx_val.num.may.lo <= NEG_INF / 2 || (is_shifted_sub && idx_val.parse_witness);
+    let has_neg_witness = idx_val.neg_witness
+        || idx_val.parse_witness
+        || env.has_sibling_neg_check
+        || (is_shifted_sub && idx_val.num.may.lo <= NEG_INF / 2);
     if !idx_val.is_unsigned
         && idx_val.checked_upper
         && !idx_val.checked_lower_nonneg

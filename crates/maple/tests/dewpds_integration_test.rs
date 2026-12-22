@@ -3556,3 +3556,219 @@ public class ByteMax09 {
         "Expected exact 1 Byte.MAX_VALUE feasible witness overflow in bad() and 0 in good(); got: {jm:?}"
     );
 }
+
+#[test]
+fn loop15_precision_and_recall_suite() {
+    // 1. Part A #1: Null + Const join (`goodG2B1/2` in Java/C# CWE-606), `ConstSet` in C `sscanf`
+    //    (`CWE-606`), and non-negative joined `[0, 99] - 1` (`CWE-194/195`) must yield 0 FPs.
+    let java_606_good = r#"
+public class Loop606Good {
+    public void goodG2B1() {
+        String data;
+        if (IO.STATIC_FINAL_FALSE) { data = null; } else { data = "5"; }
+        int n = 1;
+        try { n = Integer.parseInt(data); } catch (Exception e) {}
+        for (int i = 0; i < n; i++) { IO.writeLine("hi"); }
+    }
+}
+"#;
+    let j6 = scan_one("Loop606Good.java", "java", java_606_good);
+    assert!(
+        j6.is_empty(),
+        "Java Null+Const string join before Integer.parseInt must yield 0 FPs; got: {j6:?}"
+    );
+
+    let c_194_606_good = r#"
+void good194(int flag) {
+    short data = 0;
+    if (flag) { printLine("fixed"); } else { data = 100 - 1; }
+    if (data < 100) {
+        char * buf = (char *)malloc(data);
+        if (buf == NULL) { exit(-1); }
+        memset(buf, 'A', data - 1);
+        buf[data - 1] = '\0';
+        free(buf);
+    }
+}
+void good606(int flag) {
+    char dataBuffer[100] = "";
+    char * data = dataBuffer;
+    if (flag) { printLine("fixed"); } else { strcpy(data, "15"); }
+    int i, n;
+    if (sscanf(data, "%d", &n) == 1) {
+        for (i = 0; i < n; i++) { printIntLine(i); }
+    }
+}
+"#;
+    let c194 = scan_one("c_194_606_good.c", "c", c_194_606_good);
+    assert!(
+        c194.is_empty(),
+        "C non-negative [0, 99] - 1 and ConstSet sscanf must yield 0 FPs; got: {c194:?}"
+    );
+
+    // 2. Part A #2: PHP `\W` non-word regex deletion in `<style>` & single-quoted `eval` discharge.
+    let php_w_eval = r#"<!DOCTYPE html><html><head><style><?php
+$t = `cat /tmp/tainted.txt`;
+$t2 = preg_replace('/\W/si', '', $t);
+echo "body { color :\"" . $t2 . "\" ; }";
+$t3 = preg_replace('/\'/', '', $t);
+$q = sprintf("echo $'%s';", $t3);
+eval($q);
+?></style></head><body></body></html>"#;
+    let pw = scan_one("php_w_eval.php", "php", php_w_eval);
+    assert!(
+        pw.is_empty(),
+        "PHP /\\W/ CSS deletion and single-quoted eval after /'/ deletion must yield 0 FPs; got: {pw:?}"
+    );
+
+    // 3. Part A #3 & #4: C++ unused sibling fixture alloc (`placement_new`) & Java local helper `thing.doSomething(constVar)` -> 0 FPs.
+    let cpp_pnew = r#"
+void goodPlacementNew() {
+    char * badBuf = (char *)malloc(sizeof(OneIntClass));
+    if (badBuf == NULL) { exit(-1); }
+    char * goodBuf = (char *)malloc(sizeof(TwoIntsClass));
+    if (goodBuf == NULL) { exit(-1); }
+    char * data = goodBuf;
+    free(data);
+}
+"#;
+    let cp = scan_one("cpp_pnew.cpp", "cpp", cpp_pnew);
+    assert!(
+        cp.is_empty(),
+        "Unused sibling malloc fixture buffer must not emit mem_leak_exit FP; got: {cp:?}"
+    );
+
+    let java_owasp = r#"
+public class ThingSafe {
+    public void doPost() {
+        ThingInterface thing = ThingFactory.createThing();
+        String g = "barbarians_at_the_gate";
+        String bar = thing.doSomething(g);
+        String sql = "SELECT * from USERS where PASSWORD='" + bar + "'";
+        statement.execute(sql);
+    }
+}
+"#;
+    let jo = scan_one("ThingSafe.java", "java", java_owasp);
+    assert!(
+        jo.is_empty(),
+        "Java local helper receiving const String ident must yield 0 SQLi FPs; got: {jo:?}"
+    );
+
+    // 4. Part B #5: C++ `_33` lvalue ref alias (`int64_t * &dataRef = data`) & `_43` empty pass-by-ref uninit (`int64_t &data`).
+    let cpp_33_43 = r#"
+namespace ns_l15 {
+static void badRefUninitSrc(int64_t &data) { ; }
+static void goodRefInitSrc(int64_t &data) { data = 5; }
+void bad43() {
+    int64_t data;
+    badRefUninitSrc(data);
+    printLongLongLine(data);
+}
+void good43() {
+    int64_t data;
+    goodRefInitSrc(data);
+    printLongLongLine(data);
+}
+void bad33() {
+    int64_t * data;
+    int64_t * &dataRef = data;
+    data = NULL;
+    data = (int64_t *)malloc(50 * sizeof(int64_t));
+    if (data == NULL) { exit(-1); }
+    {
+        int64_t * data = dataRef;
+        int64_t source[100] = {0};
+        memcpy(data, source, 100 * sizeof(int64_t));
+        free(data);
+    }
+}
+void good33() {
+    int64_t * data;
+    int64_t * &dataRef = data;
+    data = NULL;
+    data = (int64_t *)malloc(100 * sizeof(int64_t));
+    if (data == NULL) { exit(-1); }
+    {
+        int64_t * data = dataRef;
+        int64_t source[100] = {0};
+        memcpy(data, source, 100 * sizeof(int64_t));
+        free(data);
+    }
+}
+}
+"#;
+    let c33 = scan_one("cpp_33_43.cpp", "cpp", cpp_33_43);
+    assert_eq!(
+        c33.iter()
+            .filter(|f| f.violation() == ViolationKind::UninitRead)
+            .count(),
+        1,
+        "Expected exact 1 UninitRead in bad43() and 0 in good43(); got: {c33:?}"
+    );
+    assert_eq!(
+        c33.iter()
+            .filter(|f| f.violation() == ViolationKind::BufferOverflow)
+            .count(),
+        1,
+        "Expected exact 1 BufferOverflow in bad33() and 0 in good33(); got: {c33:?}"
+    );
+
+    // 5. Part B #6: Algebraic `(N * sizeof(T)) / sizeof(T) == N` for opaque struct ALLOCA/malloc loops & memcpy.
+    let c_sym = r#"
+void bad_struct_alloca() {
+    twoIntsStruct * data = (twoIntsStruct *)ALLOCA(50 * sizeof(twoIntsStruct));
+    twoIntsStruct source[100];
+    size_t i;
+    for (i = 0; i < 100; i++) { data[i] = source[i]; }
+}
+void good_struct_alloca() {
+    twoIntsStruct * data = (twoIntsStruct *)ALLOCA(100 * sizeof(twoIntsStruct));
+    twoIntsStruct source[100];
+    size_t i;
+    for (i = 0; i < 100; i++) { data[i] = source[i]; }
+}
+void bad_struct_malloc() {
+    twoIntsStruct * data = (twoIntsStruct *)malloc(50 * sizeof(twoIntsStruct));
+    if (data == NULL) { exit(-1); }
+    twoIntsStruct source[100];
+    memcpy(data, source, 100 * sizeof(twoIntsStruct));
+    free(data);
+}
+"#;
+    let cs = scan_one("c_sym.c", "c", c_sym);
+    assert!(
+        cs.iter()
+            .filter(|f| matches!(
+                f.violation(),
+                ViolationKind::BufferOverflow | ViolationKind::OutOfBoundsRead
+            ))
+            .count()
+            >= 2,
+        "Expected algebraic struct sizeof overflow in bad_struct_alloca and bad_struct_malloc; got: {cs:?}"
+    );
+
+    // 6. Part B #7: C# `float data = long.MaxValue + 5f` narrowed to `(byte)` and `(long)`.
+    let cs_fl = r#"
+class FloatLarge {
+    public void Bad() {
+        float data = long.MaxValue + 5f;
+        IO.WriteLine((byte)data);
+        IO.WriteLine((long)data);
+    }
+    public void Good() {
+        float data = 2;
+        IO.WriteLine((byte)data);
+        IO.WriteLine((long)data);
+    }
+}
+"#;
+    let cfl = scan_one("FloatLarge.cs", "csharp", cs_fl);
+    assert_eq!(
+        cfl.iter()
+            .filter(|f| f.violation() == ViolationKind::NumericTruncation)
+            .count(),
+        2,
+        "Expected exact 2 NumericTruncation findings in Bad() and 0 in Good(); got: {cfl:?}"
+    );
+}

@@ -1569,12 +1569,18 @@ pub struct AbstractVal {
     pub is_php_byref_cmd_ext: bool,
     /// True when an IEEE-754 `double` expression strictly exceeds `f32::MAX` (e.g. `float.MaxValue + 5`).
     pub exceeds_f32_max: bool,
+    /// True when an IEEE-754 floating-point expression strictly exceeds `i64::MAX` / `i64::MIN` (e.g. `long.MaxValue + 5f`).
+    pub exceeds_i64_max: bool,
     /// True when a `float`/`double` came from an unguarded 0-arg static external call (`IO.GetRandomDouble()`).
     pub is_static_ext_float: bool,
     /// True when an explicit `T::MAX` type-limit constant was assigned on a feasible branch (`_09`..`_14`).
     pub may_hit_type_max: bool,
     /// True when an explicit `T::MIN` type-limit constant was assigned on a feasible branch (`_09`..`_14`).
     pub may_hit_type_min: bool,
+    /// Algebraic symbolic byte factor `(N, T)` for `N * sizeof(T)` when `sizeof(T)` is opaque (ISO C11 §6.5.3.4).
+    pub sym_sizeof_factor: Option<(i128, String)>,
+    /// Canonical opaque element type `T` for a buffer allocated with `N * sizeof(T)`.
+    pub sym_sizeof_type: Option<String>,
 }
 
 impl Default for AbstractVal {
@@ -1644,9 +1650,12 @@ impl AbstractVal {
             is_php_ext_handle: false,
             is_php_byref_cmd_ext: false,
             exceeds_f32_max: false,
+            exceeds_i64_max: false,
             is_static_ext_float: false,
             may_hit_type_max: false,
             may_hit_type_min: false,
+            sym_sizeof_factor: None,
+            sym_sizeof_type: None,
         }
     }
 
@@ -1748,7 +1757,24 @@ impl AbstractVal {
         let parse_witness = feasible_core.is_some() && (self.parse_witness || other.parse_witness);
         // Joining a sanitized (`passed_opaque_call = true`) branch with a constant numeric branch
         // (e.g. PHP `if (settype($t, "integer")) $t = $t; else $t = 0;`) MUST preserve `passed_opaque_call`!
-        let mut joined_str = self.str_val.join(&other.str_val);
+        // Joining a `Typestate::Null` branch with a constant string branch (`if (c) data = null; else data = "5";`)
+        // preserves the constant string (since null cannot supply a non-constant string to a parser).
+        let mut joined_str = if self.typestate == Typestate::Null
+            && matches!(
+                other.str_val,
+                StringTemplate::Const(_) | StringTemplate::ConstSet(_)
+            ) {
+            other.str_val.clone()
+        } else if other.typestate == Typestate::Null
+            && matches!(
+                self.str_val,
+                StringTemplate::Const(_) | StringTemplate::ConstSet(_)
+            )
+        {
+            self.str_val.clone()
+        } else {
+            self.str_val.join(&other.str_val)
+        };
         if (self.str_val.passed_opaque_call() && other.num.as_exact().is_some())
             || (other.str_val.passed_opaque_call() && self.num.as_exact().is_some())
         {
@@ -1919,9 +1945,24 @@ impl AbstractVal {
             is_php_ext_handle: self.is_php_ext_handle || other.is_php_ext_handle,
             is_php_byref_cmd_ext: self.is_php_byref_cmd_ext || other.is_php_byref_cmd_ext,
             exceeds_f32_max: self.exceeds_f32_max || other.exceeds_f32_max,
+            exceeds_i64_max: self.exceeds_i64_max || other.exceeds_i64_max,
             is_static_ext_float: self.is_static_ext_float || other.is_static_ext_float,
             may_hit_type_max: self.may_hit_type_max || other.may_hit_type_max,
             may_hit_type_min: self.may_hit_type_min || other.may_hit_type_min,
+            sym_sizeof_factor: if self.sym_sizeof_factor == other.sym_sizeof_factor {
+                self.sym_sizeof_factor.clone()
+            } else {
+                None
+            },
+            sym_sizeof_type: if self.sym_sizeof_type == other.sym_sizeof_type {
+                self.sym_sizeof_type.clone()
+            } else if self.typestate == Typestate::Null {
+                other.sym_sizeof_type.clone()
+            } else if other.typestate == Typestate::Null {
+                self.sym_sizeof_type.clone()
+            } else {
+                None
+            },
         }
     }
 }

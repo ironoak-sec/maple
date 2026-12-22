@@ -525,15 +525,12 @@ fn run_caller_collector(
             .get(f.span.start as usize..f.span.end as usize)
     {
         seed_cpp_static_local_arrays(f_src, &mut env, &ctx);
-    }
-    if ctx.language == "cpp"
-        && let Some(f_src) = fae
-            .gf
-            .source
-            .get(f.span.start as usize..f.span.end as usize)
-    {
         for line in f_src.lines() {
-            let _ = bind_cpp_unresolved_non_new_ptr_decl(line.trim(), &mut env);
+            let _ = bind_cpp_unresolved_non_new_ptr_decl(line.trim(), hir.language, &mut env);
+        }
+        if hir.language == "cpp" {
+            seed_cpp_typedef_decls(f_src, &mut env, &ctx);
+            seed_cpp_ref_aliases(f_src, &mut env);
         }
     }
     record_calls_in_stmts(&f.body, &mut env, &mut ctx, defined, track_keys, out);
@@ -883,9 +880,13 @@ fn analyze_function(
             av.alloc_id = av.alloc_id.or(cp.alloc_id);
             av.float_const = av.float_const.or(cp.float_const);
             av.exceeds_f32_max = av.exceeds_f32_max || cp.exceeds_f32_max;
+            av.exceeds_i64_max = av.exceeds_i64_max || cp.exceeds_i64_max;
             av.is_static_ext_float = av.is_static_ext_float || cp.is_static_ext_float;
             av.may_hit_type_max = av.may_hit_type_max || cp.may_hit_type_max;
             av.may_hit_type_min = av.may_hit_type_min || cp.may_hit_type_min;
+            if av.sym_sizeof_type.is_none() {
+                av.sym_sizeof_type = cp.sym_sizeof_type.clone();
+            }
             av.missing_nul_term = av.missing_nul_term || cp.missing_nul_term;
             av.may_be_uninit = av.may_be_uninit || cp.may_be_uninit;
             if av.is_wide_str.is_none() {
@@ -968,15 +969,18 @@ fn analyze_function(
             .unwrap_or(&empty_ext),
         expr_depth: 0,
     };
-    // Pre-seed ISO C/C++ local `static T arr[N];` declarations & C++ unresolved-type `T * p = (T *)ALLOCA(...)`.
+    // Pre-seed ISO C/C++ local `static T arr[N];` declarations, unresolved-type `T * p = (T *)ALLOCA(...)`,
+    // and C++ lvalue reference aliases (`T &ref = target;` / `T * &ref = target;`).
     if matches!(language, "c" | "cpp")
         && let Some(f_src) = source.get(f.span.start as usize..f.span.end as usize)
     {
         seed_cpp_static_local_arrays(f_src, &mut env, &ctx);
+        for line in f_src.lines() {
+            let _ = bind_cpp_unresolved_non_new_ptr_decl(line.trim(), language, &mut env);
+        }
         if language == "cpp" {
-            for line in f_src.lines() {
-                let _ = bind_cpp_unresolved_non_new_ptr_decl(line.trim(), &mut env);
-            }
+            seed_cpp_typedef_decls(f_src, &mut env, &ctx);
+            seed_cpp_ref_aliases(f_src, &mut env);
         }
     }
     exec_stmts(&f.body, &mut env, &mut ctx);
@@ -1169,6 +1173,7 @@ fn check_local_heap_leaks_on_exit(env: &Env, fn_span: Span, out: &mut Vec<RawFin
         }
         if v.is_heap_alloc
             && !v.heap_escaped
+            && (v.used_by_local_sink || v.typestate == Typestate::MaybeFreed)
             && matches!(
                 v.typestate,
                 Typestate::Live { .. }
@@ -1176,6 +1181,7 @@ fn check_local_heap_leaks_on_exit(env: &Env, fn_span: Span, out: &mut Vec<RawFin
                         from_malloc: true,
                         ..
                     }
+                    | Typestate::MaybeFreed
             )
             && let Some(aid) = v.alloc_id
             && reported_allocs.insert(aid)
@@ -1925,6 +1931,25 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                                 }
                             } else if raw.contains('*') {
                                 check_pointer_deref(&existing, &synth, *span, env, ctx);
+                            } else if !env.suppress_uninit
+                                && !env.in_conditional_branch
+                                && !env.addr_or_cond_assigned.contains(var_name)
+                                && !env.written_in_any_branch.contains(var_name)
+                                && existing.typestate == Typestate::Uninit
+                                && !existing.hir_type.as_ref().is_some_and(|t| t.is_array())
+                                && !raw.contains('&')
+                                && !ty.as_deref().is_some_and(is_all_caps_c_macro)
+                            {
+                                ctx.findings.push(RawFinding {
+                                    layer: AnalysisLayer::CoreDualWpds,
+                                    violation: ViolationKind::UninitRead,
+                                    rule_tag: "uninit_read".to_string(),
+                                    span: *span,
+                                    line_override: None,
+                                    message: format!(
+                                        "Layer A must-bug: reading uninitialized variable `{var_name}`"
+                                    ),
+                                });
                             }
                         }
                         return;
@@ -1933,16 +1958,21 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
             }
             if ctx.language == "cpp"
                 && init.is_none()
-                && ctx.emit_findings
                 && let Some(raw) = ctx
                     .graph_file
                     .source
                     .get(span.start as usize..span.end as usize)
                 && raw.contains('=')
-                && raw.contains('(')
-                && raw.contains(')')
             {
-                check_cpp_unresolved_decl_wide_cast(raw, *span, env, ctx);
+                if try_exec_cpp_ref_alias_stmt(raw, env) {
+                    return;
+                }
+                if try_exec_cpp_unresolved_ptr_copy_stmt(raw, env) {
+                    return;
+                }
+                if ctx.emit_findings && raw.contains('(') && raw.contains(')') {
+                    check_cpp_unresolved_decl_wide_cast(raw, *span, env, ctx);
+                }
             }
             if matches!(ctx.language, "c" | "cpp")
                 && let Some(raw) = ctx
@@ -2057,6 +2087,15 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
             value,
             span,
         } => {
+            if ctx.language == "cpp"
+                && let Some(raw) = ctx
+                    .graph_file
+                    .source
+                    .get(span.start as usize..span.end as usize)
+                && try_exec_cpp_ref_alias_stmt(raw, env)
+            {
+                return;
+            }
             if ctx.language == "go"
                 && matches!(op, AssignOp::Assign)
                 && let HirTarget::Destructure(items) = target
@@ -2068,6 +2107,15 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
             exec_assign(target, *op, value, *span, env, ctx);
         }
         HirStmt::Expr { expr, span } => {
+            if ctx.language == "cpp"
+                && let Some(raw) = ctx
+                    .graph_file
+                    .source
+                    .get(span.start as usize..span.end as usize)
+                && try_exec_cpp_ref_alias_stmt(raw, env)
+            {
+                return;
+            }
             if matches!(ctx.language, "c" | "cpp")
                 && let Some(raw) = ctx
                     .graph_file
@@ -4386,6 +4434,7 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
                         v.may_hit_type_max = false;
                         v.may_hit_type_min = false;
                         v.exceeds_f32_max = false;
+                        v.exceeds_i64_max = false;
                         if let Some(fc) = v.feasible_core {
                             let ref_fc = fc.meet(iv);
                             v.feasible_core = if ref_fc.is_empty() {
@@ -4593,6 +4642,7 @@ fn apply_numeric_refinement(k: &str, op: BinOp, c: i128, env: &mut Env) {
             v.checked_upper = true;
             v.may_hit_type_max = false;
             v.exceeds_f32_max = false;
+            v.exceeds_i64_max = false;
             if c <= 0 {
                 v.checked_upper_lt_zero = true;
                 v.checked_nonzero = true;
@@ -4602,6 +4652,7 @@ fn apply_numeric_refinement(k: &str, op: BinOp, c: i128, env: &mut Env) {
         BinOp::Le => {
             v.checked_upper = true;
             v.exceeds_f32_max = false;
+            v.exceeds_i64_max = false;
             if c < i8::MAX as i128 || (!v.is_unsigned && c == 0) {
                 v.may_hit_type_max = false;
             }
@@ -5868,7 +5919,13 @@ fn eval_expr_inner(
             let sz = eval_sizeof(operand, env, ctx);
             let mut av = match sz {
                 Some(n) => AbstractVal::exact_int(n as i128),
-                None => AbstractVal::unknown(),
+                None => {
+                    let mut u = AbstractVal::unknown();
+                    if let Some(t_name) = symbolic_sizeof_type_name(operand) {
+                        u.sym_sizeof_factor = Some((1, t_name));
+                    }
+                    u
+                }
             };
             av.is_unsigned = true;
             av.is_64bit = true;
@@ -6225,7 +6282,8 @@ fn eval_expr_inner(
             out
         }
         HirExpr::Raw { text, .. } => {
-            if let Some((b, f)) = text.trim().split_once('.')
+            let tr = text.trim();
+            if let Some((b, f)) = tr.split_once('.')
                 && let Some((lim_val, bits, is_u)) =
                     parse_polyglot_int_limit(ctx.language, b.trim(), f.trim())
             {
@@ -6240,6 +6298,17 @@ fn eval_expr_inner(
                 } else if lim_val < 0 || (is_u && lim_val == 0) {
                     av.may_hit_type_min = true;
                 }
+                return av;
+            }
+            if let Some(fv) = parse_suffixed_float_literal(tr) {
+                let mut av = AbstractVal::unknown();
+                av.float_const = Some(fv);
+                if fv == 0.0 {
+                    av.is_exact_zero_float = true;
+                    av.num = DualInterval::exact(0);
+                }
+                av.exceeds_f32_max = fv.is_infinite() || fv.abs() > f32::MAX as f64;
+                av.exceeds_i64_max = fv.is_infinite() || fv.abs() > i64::MAX as f64;
                 return av;
             }
             AbstractVal::unknown()
@@ -6461,7 +6530,11 @@ fn eval_ident(name: &str, span: Span, env: &mut Env, ctx: &mut AnalyzeContext<'_
             return target_v;
         }
         // Strict Closed-Function C `uninit_read` Gate!
+        let is_cpp_ref_bind_line = ctx.language == "cpp"
+            && line_slice_at(&ctx.graph_file.source, span.start as usize)
+                .is_some_and(|ln| is_cpp_ref_alias_binding_for(ln, name));
         if ctx.emit_findings
+            && !is_cpp_ref_bind_line
             && !env.suppress_uninit
             && !env.addr_or_cond_assigned.contains(name)
             && !env.written_in_any_branch.contains(name)
@@ -6800,6 +6873,15 @@ fn eval_binary(
                     {
                         out.exceeds_f32_max = true;
                     }
+                    if sum.is_infinite()
+                        || sum.abs() > i64::MAX as f64
+                        || (lv.num.as_exact() == Some(i64::MAX as i128) && b > 0.0)
+                        || (rv.num.as_exact() == Some(i64::MAX as i128) && a > 0.0)
+                        || (lv.num.as_exact() == Some(u64::MAX as i128) && b > 0.0)
+                        || (rv.num.as_exact() == Some(u64::MAX as i128) && a > 0.0)
+                    {
+                        out.exceeds_i64_max = true;
+                    }
                 }
             }
             if any_witness {
@@ -6859,6 +6941,12 @@ fn eval_binary(
                     {
                         out.exceeds_f32_max = true;
                     }
+                    if diff.is_infinite()
+                        || diff.abs() > i64::MAX as f64
+                        || (lv.num.as_exact() == Some(i64::MIN as i128) && b > 0.0)
+                    {
+                        out.exceeds_i64_max = true;
+                    }
                 }
             }
             if any_witness {
@@ -6868,7 +6956,10 @@ fn eval_binary(
                     _ => None,
                 };
             }
-            out.neg_witness = true;
+            out.neg_witness = lv.neg_witness
+                || lv.parse_witness
+                || lv.num.may.lo < 0
+                || out.num.must.is_some_and(|m| m.lo < 0);
             if lv.checked_upper && rv.num.may.lo >= 0 {
                 out.checked_upper = true;
             }
@@ -6892,6 +6983,11 @@ fn eval_binary(
         }
         BinOp::Mul => {
             out.num = lv.num.mul_iv(rv.num);
+            if let (Some(n), Some((k, t))) = (lv.num.as_exact(), &rv.sym_sizeof_factor) {
+                out.sym_sizeof_factor = Some((n.saturating_mul(*k), t.clone()));
+            } else if let (Some((k, t)), Some(n)) = (&lv.sym_sizeof_factor, rv.num.as_exact()) {
+                out.sym_sizeof_factor = Some((k.saturating_mul(n), t.clone()));
+            }
             if any_witness {
                 out.parse_witness = true;
                 out.feasible_core = match (l_fc, r_fc) {
@@ -7212,7 +7308,7 @@ fn eval_call(
                     }
                     other => other.charset(),
                 };
-                let eff_req_mask = if !is_eval && single_quoted_hole {
+                let eff_req_mask = if single_quoted_hole {
                     CharSet::SINGLE_QUOTE
                 } else {
                     req_mask
@@ -8099,6 +8195,10 @@ fn eval_call(
                 || (is_all_caps_c_macro(fn_name) && expr_has_sizeof(&args[0].value)))
         {
             let cap_b_opt = arg_vals[0].num.as_exact().filter(|&n| n > 0);
+            let sym_elems_opt = arg_vals[0]
+                .sym_sizeof_factor
+                .as_ref()
+                .filter(|(n, _)| *n > 0);
             let es = type_hint
                 .and_then(|t| pointee_byte_size(ctx, t, Some(&t.raw)))
                 .unwrap_or(1)
@@ -8113,14 +8213,20 @@ fn eval_call(
             };
             out.may_be_non_heap = true;
             out.elements_uninit = true;
+            if let Some((_, t_name)) = sym_elems_opt {
+                out.sym_sizeof_type = Some(t_name.clone());
+            }
             if let Some(t) = type_hint
                 && t.kind == HirTypeKind::Char
             {
                 out.is_wide_str = Some(is_wide_char_type(t));
             }
+            let cap_elems_opt = cap_b_opt
+                .map(|cb| DualInterval::exact(cb / es as i128))
+                .or_else(|| sym_elems_opt.map(|(n, _)| DualInterval::exact(*n)));
             out.typestate = Typestate::Live {
                 cap_bytes: cap_b_opt.map(DualInterval::exact),
-                cap_elems: cap_b_opt.map(|cb| DualInterval::exact(cb / es as i128)),
+                cap_elems: cap_elems_opt,
                 elem_size: Some(es),
                 is_stack: true,
                 pointee_var: None,
@@ -8274,6 +8380,45 @@ fn eval_call(
                 && dst_cap_e.is_some_and(|ce| cnt <= ce)
             {
                 dv.missing_nul_term = true;
+            }
+        }
+        // Algebraic `(M * sizeof(T)) / sizeof(T) == M` 3-arg copy check for opaque struct/class buffers.
+        if ctx.emit_findings
+            && args.len() == 3
+            && is_ptr_or_arr_val(&arg_vals[0])
+            && is_ptr_or_arr_val(&arg_vals[1])
+            && arg_vals[2].num.as_exact().is_none()
+            && let Some((copy_elems, ref copy_ty)) = arg_vals[2].sym_sizeof_factor
+            && copy_elems > 0
+        {
+            let dst = &arg_vals[0];
+            let dst_ty_matches = dst.sym_sizeof_type.as_deref() == Some(copy_ty.as_str())
+                || dst
+                    .hir_type
+                    .as_ref()
+                    .is_some_and(|t| clean_type_name(&t.raw) == *copy_ty);
+            if dst_ty_matches {
+                let cap_exceeded = dst
+                    .typestate
+                    .cap_elems_upper()
+                    .is_some_and(|ce| ce > 1 && copy_elems > ce)
+                    || (!env.in_conditional_branch
+                        && dst
+                            .typestate
+                            .min_cap_elems_feasible()
+                            .is_some_and(|mc| copy_elems > mc));
+                if cap_exceeded {
+                    ctx.findings.push(RawFinding {
+                        layer: AnalysisLayer::CoreDualWpds,
+                        violation: ViolationKind::BufferOverflow,
+                        rule_tag: "mc2c_sym_sizeof_overflow".to_string(),
+                        span,
+                        line_override: None,
+                        message: format!(
+                            "Layer A M_C2c: symbolic 3-arg copy of {copy_elems} * sizeof({copy_ty}) exceeds destination element capacity"
+                        ),
+                    });
+                }
             }
         }
         // `M_C2e` 4-arg format copy `fn(dst, count, "%s", src)` (e.g. `snprintf(data, 100, "%s", source)`):
@@ -9028,6 +9173,13 @@ fn eval_call(
             .as_ref()
             .is_some_and(|rv| rv.str_val.passed_opaque_call())
         && !matches!(ctx.language, "c" | "cpp")
+        && !(matches!(ctx.language, "java" | "csharp")
+            && args.len() == 1
+            && matches!(args[0].value, HirExpr::Ident { .. })
+            && arg_vals[0].str_val.as_const().is_some()
+            && recv_expr.is_some_and(
+                |r| matches!(r, HirExpr::Ident { name, .. } if env.local_vars.contains(name)),
+            ))
         && !arg_vals
             .first()
             .is_some_and(|a| a.str_val.as_const() == Some(""))
@@ -9073,11 +9225,11 @@ fn eval_call(
     out
 }
 
-fn bind_cpp_unresolved_non_new_ptr_decl(raw: &str, env: &mut Env) -> bool {
+fn bind_cpp_unresolved_non_new_ptr_decl(raw: &str, language: &str, env: &mut Env) -> bool {
     let Some((lhs, rhs)) = raw.split_once('=') else {
         return false;
     };
-    if !lhs.contains('*') {
+    if !lhs.contains('*') || lhs.contains('&') {
         return false;
     }
     let var_name = lhs
@@ -9092,7 +9244,7 @@ fn bind_cpp_unresolved_non_new_ptr_decl(raw: &str, env: &mut Env) -> bool {
     {
         return false;
     }
-    // Check for `(Type *)CALL(...)` where `CALL` is an ALL-CAPS C/C++ macro or `is_c_alloc` (NOT `new`!).
+    // Check for `(Type *)CALL(...)` where `CALL` is an ALL-CAPS C/C++ macro (NOT `new` or `malloc`!).
     let rhs_trim = rhs.trim();
     let after_cast = if rhs_trim.starts_with('(')
         && let Some(rp) = rhs_trim.find(')')
@@ -9113,13 +9265,23 @@ fn bind_cpp_unresolved_non_new_ptr_decl(raw: &str, env: &mut Env) -> bool {
         return false;
     }
     if is_all_caps_c_macro(callee_tok) {
+        let arg_inner = after_cast[lp + 1..].trim_end().trim_end_matches(';').trim();
+        let arg_inner = arg_inner.strip_suffix(')').unwrap_or(arg_inner).trim();
+        let sym_factor = parse_mul_sizeof_from_src(arg_inner);
         let mut av = AbstractVal::unknown();
         av.is_pointer = true;
-        av.alloc_origin = AllocOrigin::CppNonNewCall;
+        av.alloc_origin = if language == "cpp" {
+            AllocOrigin::CppNonNewCall
+        } else {
+            AllocOrigin::Stack
+        };
         av.may_be_non_heap = true;
+        if let Some((_, ref t_name)) = sym_factor {
+            av.sym_sizeof_type = Some(t_name.clone());
+        }
         av.typestate = Typestate::Live {
             cap_bytes: None,
-            cap_elems: None,
+            cap_elems: sym_factor.map(|(n, _)| DualInterval::exact(n)),
             elem_size: None,
             is_stack: true,
             pointee_var: None,
@@ -9130,6 +9292,375 @@ fn bind_cpp_unresolved_non_new_ptr_decl(raw: &str, env: &mut Env) -> bool {
         return true;
     }
     false
+}
+
+/// Parses an algebraic `N * sizeof(T)` or `sizeof(T) * N` expression from raw C/C++ source.
+fn parse_mul_sizeof_from_src(expr: &str) -> Option<(i128, String)> {
+    let e = expr.trim();
+    let (a, b) = e.split_once('*')?;
+    let a = a.trim().trim_matches(|c| c == '(' || c == ')').trim();
+    let b = b.trim().trim_matches(|c| c == '(' || c == ')').trim();
+    let extract_sizeof = |s: &str| -> Option<String> {
+        let lp = s.find('(')?;
+        let rp = s.rfind(')')?;
+        if rp <= lp || lp == 0 {
+            return None;
+        }
+        let inner = s[lp + 1..rp].trim();
+        if inner.is_empty() {
+            return None;
+        }
+        Some(clean_type_name(inner))
+    };
+    if let Ok(n) = a.parse::<i128>()
+        && n > 0
+        && let Some(t) = extract_sizeof(b)
+    {
+        return Some((n, t));
+    }
+    if let Ok(n) = b.parse::<i128>()
+        && n > 0
+        && let Some(t) = extract_sizeof(a)
+    {
+        return Some((n, t));
+    }
+    None
+}
+
+/// Strips trailing `/* ... */` or `// ...` comments from a single C/C++ source line.
+fn strip_c_line_comment(line: &str) -> &str {
+    let s = line.split("//").next().unwrap_or(line);
+    let s = s.split("/*").next().unwrap_or(s);
+    s.trim()
+}
+
+fn line_slice_at(source: &str, byte_offset: usize) -> Option<&str> {
+    if byte_offset > source.len() {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let mut start = byte_offset;
+    while start > 0 && bytes[start - 1] != b'\n' {
+        start -= 1;
+    }
+    let mut end = byte_offset;
+    while end < bytes.len() && bytes[end] != b'\n' {
+        end += 1;
+    }
+    source.get(start..end)
+}
+
+fn is_cpp_ref_alias_binding_for(line: &str, target_ident: &str) -> bool {
+    let trimmed = strip_c_line_comment(line);
+    if !trimmed.contains('&') || !trimmed.contains('=') || trimmed.contains("==") {
+        return false;
+    }
+    let Some((lhs, rhs)) = trimmed.split_once('=') else {
+        return false;
+    };
+    if !lhs.contains('&') || lhs.contains('(') || lhs.contains('[') {
+        return false;
+    }
+    let rhs_ident = rhs.trim().trim_end_matches(';').trim();
+    rhs_ident == target_ident
+}
+
+/// Seeds ISO C++ `<stdint.h>`/`<stddef.h>` primitive typedef declarations (`int64_t data;`,
+/// `size_t data;`, `int64_t source[100] = {0};`) that parse as `unresolved_init_declarator_list`
+/// in C++ without a typedef symbol table (purely via `ironoak_hir::parse_type`, zero string literals).
+fn seed_cpp_typedef_decls(f_src: &str, env: &mut Env, ctx: &AnalyzeContext<'_>) {
+    for line in f_src.lines() {
+        let trimmed = strip_c_line_comment(line);
+        if trimmed.is_empty()
+            || trimmed.starts_with(['/', '*', '#', '{', '}'])
+            || trimmed.contains('(')
+            || trimmed.contains('&')
+            || !trimmed.ends_with(';')
+        {
+            continue;
+        }
+        let body = trimmed.trim_end_matches(';').trim();
+        let has_init = body.contains('=');
+        let decl_lhs = body.split('=').next().unwrap_or(body).trim();
+        if decl_lhs.contains('*') {
+            continue;
+        }
+        // Array declarator: `int64_t source[100] = {0};` or `int64_t buf[50];`
+        if let Some(lb) = decl_lhs.find('[')
+            && let Some(rb_rel) = decl_lhs[lb + 1..].find(']')
+        {
+            let before_lb = decl_lhs[..lb].trim();
+            let mut parts = before_lb.split_whitespace();
+            let Some(ty_tok) = parts.next() else {
+                continue;
+            };
+            let Some(var_name) = parts.next() else {
+                continue;
+            };
+            if parts.next().is_some()
+                || env.vars.contains_key(var_name)
+                || !var_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                continue;
+            }
+            let mut parsed = normalize_hir_type("cpp", parse_type("cpp", ty_tok));
+            if !parsed.kind.is_primitive_scalar() {
+                continue;
+            }
+            let len_opt =
+                parse_bracket_len_from_src(&decl_lhs[lb..=lb + 1 + rb_rel], env, ctx.macros)
+                    .and_then(|n| usize::try_from(n).ok());
+            let es = parsed.element_byte_size().unwrap_or(4);
+            parsed.array_dims.push(len_opt);
+            let mut av = AbstractVal::unknown();
+            av.hir_type = Some(parsed);
+            av.alloc_origin = AllocOrigin::Stack;
+            av.may_be_non_heap = true;
+            av.elements_uninit = !has_init;
+            av.typestate = Typestate::Live {
+                cap_bytes: len_opt.map(|l| DualInterval::exact((l * es) as i128)),
+                cap_elems: len_opt.map(|l| DualInterval::exact(l as i128)),
+                elem_size: Some(es),
+                is_stack: true,
+                pointee_var: None,
+                offset_elems: DualInterval::exact(0),
+            };
+            env.local_vars.insert(var_name.to_string());
+            env.vars.insert(var_name.to_string(), av);
+            continue;
+        }
+        // Scalar uninitialized declaration: `int64_t data;` or `size_t data;`
+        if has_init {
+            continue;
+        }
+        let mut parts = decl_lhs.split_whitespace();
+        let Some(ty_tok) = parts.next() else {
+            continue;
+        };
+        let Some(var_name) = parts.next() else {
+            continue;
+        };
+        if parts.next().is_some()
+            || env.vars.contains_key(var_name)
+            || !var_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            continue;
+        }
+        let parsed = normalize_hir_type("cpp", parse_type("cpp", ty_tok));
+        if !parsed.kind.is_primitive_scalar() {
+            continue;
+        }
+        let av = make_uninit_decl_val(ctx, Some(&parsed), Some(ty_tok));
+        env.local_vars.insert(var_name.to_string());
+        env.vars.insert(var_name.to_string(), av);
+    }
+}
+
+/// Handles a single C++ lvalue reference binding statement (`T &ref = target;` or
+/// `T * &ref = target;`) without treating reference binding as an uninitialized read.
+fn try_exec_cpp_ref_alias_stmt(raw: &str, env: &mut Env) -> bool {
+    let trimmed = strip_c_line_comment(raw);
+    if trimmed.contains('\n')
+        || !trimmed.contains('&')
+        || !trimmed.contains('=')
+        || trimmed.contains("==")
+        || trimmed.contains("&&")
+    {
+        return false;
+    }
+    let Some((lhs, rhs)) = trimmed.split_once('=') else {
+        return false;
+    };
+    if !lhs.contains('&') || lhs.contains('(') || lhs.contains('[') {
+        return false;
+    }
+    let before_amp = lhs.split('&').next().unwrap_or("").trim();
+    if before_amp.is_empty() {
+        return false;
+    }
+    let ref_name = lhs
+        .rsplit('&')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('*')
+        .trim();
+    let target_name = rhs.trim().trim_end_matches(';').trim();
+    if ref_name.is_empty()
+        || target_name.is_empty()
+        || ref_name == target_name
+        || !ref_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !target_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return false;
+    }
+    env.local_vars.insert(ref_name.to_string());
+    let entry = env.vars.entry(ref_name.to_string()).or_default();
+    entry.ref_alias_of = Some(target_name.to_string());
+    true
+}
+
+/// Handles a single C++ `unresolved_pointer_declaration` copy (`T * var = rhs_ident;`)
+/// where `ironoak-hir` omitted the initializer, copying `rhs_ident` (dereferencing any
+/// C++ reference alias) instead of clobbering `var` with `Uninit`.
+fn try_exec_cpp_unresolved_ptr_copy_stmt(raw: &str, env: &mut Env) -> bool {
+    let trimmed = strip_c_line_comment(raw);
+    if trimmed.contains('\n')
+        || !trimmed.contains('*')
+        || !trimmed.contains('=')
+        || trimmed.contains('&')
+        || trimmed.contains('(')
+    {
+        return false;
+    }
+    let Some((lhs, rhs)) = trimmed.split_once('=') else {
+        return false;
+    };
+    let var_name = lhs
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+        .trim_start_matches('*');
+    let src_name = rhs.trim().trim_end_matches(';').trim();
+    if var_name.is_empty()
+        || src_name.is_empty()
+        || !var_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !src_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return false;
+    }
+    let Some(sv) = env.vars.get(src_name).cloned() else {
+        return false;
+    };
+    let mut resolved = sv
+        .ref_alias_of
+        .as_deref()
+        .and_then(|t| env.vars.get(t).cloned())
+        .unwrap_or(sv);
+    resolved.ref_alias_of = None;
+    env.local_vars.insert(var_name.to_string());
+    env.set_var_with_worlds(var_name.to_string(), resolved);
+    true
+}
+
+/// Pure ISO C++ lvalue reference declarator seeding (`T &ref = target;` / `T * &ref = target;`),
+/// ensuring C++ typedef/user-type `unresolved_*_declaration` lines bind `ref -> target`.
+fn seed_cpp_ref_aliases(f_src: &str, env: &mut Env) {
+    for line in f_src.lines() {
+        let trimmed = strip_c_line_comment(line);
+        if !trimmed.contains('&') || !trimmed.contains('=') || trimmed.contains("==") {
+            continue;
+        }
+        let Some((lhs, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if !lhs.contains('&') || lhs.contains('(') {
+            continue;
+        }
+        let ref_name = lhs
+            .rsplit('&')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches('*')
+            .trim();
+        let target_name = rhs.trim().trim_end_matches(';').trim();
+        if ref_name.is_empty()
+            || target_name.is_empty()
+            || ref_name == target_name
+            || !ref_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || !target_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            continue;
+        }
+        let entry = env.vars.entry(ref_name.to_string()).or_default();
+        entry.ref_alias_of = Some(target_name.to_string());
+    }
+}
+
+/// Seeds C++ user-defined pointer copy declarations (`TwoIntsClass * data = badData;`)
+/// dropped as `unresolved_pointer_declaration` when `src_ident` is already bound in `env`.
+fn seed_cpp_unresolved_ptr_copies(f_src: &str, env: &mut Env) {
+    for line in f_src.lines() {
+        let trimmed = strip_c_line_comment(line);
+        if !trimmed.contains('*') || !trimmed.contains('=') || trimmed.contains('&') {
+            continue;
+        }
+        let Some((lhs, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if lhs.contains('(') {
+            continue;
+        }
+        let var_name = lhs
+            .split_whitespace()
+            .last()
+            .unwrap_or("")
+            .trim_start_matches('*');
+        let src_name = rhs.trim().trim_end_matches(';').trim();
+        if var_name.is_empty()
+            || src_name.is_empty()
+            || var_name == src_name
+            || env.vars.contains_key(var_name)
+            || !var_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || !src_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            continue;
+        }
+        if let Some(sv) = env.vars.get(src_name).cloned() {
+            env.local_vars.insert(var_name.to_string());
+            env.vars.insert(var_name.to_string(), sv);
+        }
+    }
+}
+
+fn symbolic_sizeof_type_name(op: &SizeOfOperand) -> Option<String> {
+    match op {
+        SizeOfOperand::Type(t) => {
+            let clean = clean_type_name(t);
+            if clean.is_empty() { None } else { Some(clean) }
+        }
+        SizeOfOperand::Expr(e) => match e.as_ref() {
+            HirExpr::Ident { name, .. } if !name.is_empty() => Some(name.clone()),
+            _ => None,
+        },
+    }
+}
+
+fn parse_suffixed_float_literal(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.len() < 2 {
+        return None;
+    }
+    let last = s.as_bytes()[s.len() - 1];
+    if !matches!(last, b'f' | b'F' | b'd' | b'D' | b'm' | b'M') {
+        return None;
+    }
+    let num_part = &s[..s.len() - 1];
+    if !num_part.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    num_part.parse::<f64>().ok()
 }
 
 fn check_cpp_unresolved_decl_wide_cast(
@@ -9443,6 +9974,10 @@ fn eval_c_alloc_call(
             let es = sz
                 .as_exact()
                 .and_then(|s| if s > 0 { Some(s as usize) } else { None });
+            if let Some((_, ref t_name)) = arg_vals.get(1).and_then(|a| a.sym_sizeof_factor.clone())
+            {
+                out.sym_sizeof_type = Some(t_name.clone());
+            }
             out.typestate = Typestate::MaybeNull {
                 cap_bytes: Some(bytes),
                 cap_elems: Some(count),
@@ -9461,6 +9996,7 @@ fn eval_c_alloc_call(
         }
         _ => {
             let bytes = arg_vals.first().map(|a| a.num).unwrap_or(DualInterval::TOP);
+            let sym_factor = arg_vals.first().and_then(|a| a.sym_sizeof_factor.clone());
             let es = type_hint.and_then(|t| pointee_byte_size(ctx, t, Some(&t.raw)));
             out.elements_uninit = true;
             if let Some(t) = type_hint
@@ -9468,18 +10004,30 @@ fn eval_c_alloc_call(
             {
                 out.is_wide_str = Some(is_wide_char_type(t));
             }
-            let elems = es.and_then(|s| {
-                if s > 0 {
-                    Some(DualInterval {
-                        must: bytes
-                            .must
-                            .map(|m| Interval::range(m.lo / s as i128, m.hi / s as i128)),
-                        may: Interval::range(bytes.may.lo / s as i128, bytes.may.hi / s as i128),
-                    })
-                } else {
-                    None
-                }
-            });
+            if let Some((_, ref t_name)) = sym_factor {
+                out.sym_sizeof_type = Some(t_name.clone());
+            }
+            let elems = es
+                .and_then(|s| {
+                    if s > 0 {
+                        Some(DualInterval {
+                            must: bytes
+                                .must
+                                .map(|m| Interval::range(m.lo / s as i128, m.hi / s as i128)),
+                            may: Interval::range(
+                                bytes.may.lo / s as i128,
+                                bytes.may.hi / s as i128,
+                            ),
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    sym_factor
+                        .filter(|(n, _)| *n > 0)
+                        .map(|(n, _)| DualInterval::exact(n))
+                });
             out.typestate = Typestate::MaybeNull {
                 cap_bytes: Some(bytes),
                 cap_elems: elems,
@@ -10530,10 +11078,12 @@ fn expr_is_const_str(expr: &HirExpr, env: &Env) -> bool {
             value: HirLiteral::Str(_),
             ..
         } => true,
-        HirExpr::Ident { name, .. } => env
-            .vars
-            .get(name)
-            .is_some_and(|v| v.str_val.as_const().is_some()),
+        HirExpr::Ident { name, .. } => env.vars.get(name).is_some_and(|v| {
+            matches!(
+                v.str_val,
+                StringTemplate::Const(_) | StringTemplate::ConstSet(_)
+            )
+        }),
         HirExpr::Call { callee, .. } => {
             if let HirExpr::Field { base, .. } = callee.as_ref() {
                 expr_is_const_str(base, env)
@@ -10726,9 +11276,12 @@ fn apply_w2b_fmt_witness(
         return;
     };
     if fmt_idx > 0
-        && arg_vals
-            .first()
-            .is_some_and(|v| v.str_val.as_const().is_some())
+        && arg_vals.first().is_some_and(|v| {
+            matches!(
+                v.str_val,
+                StringTemplate::Const(_) | StringTemplate::ConstSet(_)
+            )
+        })
     {
         return;
     }
@@ -10909,11 +11462,13 @@ fn check_numeric_truncation(
         }
     }
     // Class A-float: IEEE-754 constant float/double exceeding integer target range
-    // (e.g. `double data = float.MaxValue + 5; (byte)data;` -> CWE-197!).
-    if let Some(fv) = v.float_const
-        && is_float_to_int
-        && (fv.is_infinite() || fv < dest_min as f64 || fv > dest_max as f64)
+    // (e.g. `double data = float.MaxValue + 5; (byte)data;` or `float data = long.MaxValue + 5f; (long)data;`).
+    if is_float_to_int
+        && ((v.exceeds_i64_max && dest_bits <= 64)
+            || v.float_const
+                .is_some_and(|fv| fv.is_infinite() || fv < dest_min as f64 || fv > dest_max as f64))
     {
+        let fv = v.float_const.unwrap_or(f64::INFINITY);
         ctx.findings.push(RawFinding {
             layer: AnalysisLayer::CoreDualWpds,
             violation: ViolationKind::NumericTruncation,
@@ -11267,10 +11822,23 @@ fn eval_same_file_flag_helper(
     }
     let mut flag_bindings: Vec<(String, AbstractVal)> = Vec::new();
     for (k, v) in &env.vars {
-        if !env.local_vars.contains(k) && matches!(v.num.as_exact(), Some(0 | 1)) {
-            flag_bindings.push((k.clone(), v.clone()));
-            if let Some((_, field)) = k.split_once('.') {
-                flag_bindings.push((field.to_string(), v.clone()));
+        if !env.local_vars.contains(k) {
+            let is_bool_flag = matches!(v.num.as_exact(), Some(0 | 1));
+            let is_c_static_data = matches!(ctx.language, "c" | "cpp")
+                && (v.may_be_non_heap
+                    || v.alloc_origin != AllocOrigin::Unknown
+                    || v.parse_witness
+                    || v.known_str_len.is_some()
+                    || v.str_val.is_sql_ldap_xpath_raw()
+                    || v.typestate.cap_elems_upper().is_some()
+                    || v.typestate == Typestate::Freed
+                    || v.from_calloc_unchecked
+                    || v.missing_nul_term);
+            if is_bool_flag || is_c_static_data {
+                flag_bindings.push((k.clone(), v.clone()));
+                if let Some((_, field)) = k.split_once('.') {
+                    flag_bindings.push((field.to_string(), v.clone()));
+                }
             }
         }
     }
@@ -11357,13 +11925,21 @@ fn eval_same_file_flag_helper(
         external_imports: ctx.external_imports,
         expr_depth: MAX_EXPR_DEPTH / 2,
     };
-    if ctx.language == "cpp"
+    if matches!(ctx.language, "c" | "cpp")
         && let Some(f_src) = ctx
             .graph_file
             .source
             .get(target_fn.span.start as usize..target_fn.span.end as usize)
     {
         seed_cpp_static_local_arrays(f_src, &mut sub_env, &sub_ctx);
+        for line in f_src.lines() {
+            let _ = bind_cpp_unresolved_non_new_ptr_decl(line.trim(), ctx.language, &mut sub_env);
+        }
+        if ctx.language == "cpp" {
+            seed_cpp_typedef_decls(f_src, &mut sub_env, &sub_ctx);
+            seed_cpp_ref_aliases(f_src, &mut sub_env);
+            seed_cpp_unresolved_ptr_copies(f_src, &mut sub_env);
+        }
     }
     exec_stmts(&target_fn.body, &mut sub_env, &mut sub_ctx);
     // C++ `_43` reference out-parameter writeback (`void badSource(T &data)`).
@@ -11426,7 +12002,7 @@ fn regex_deletion_keep_mask(raw: &str) -> Option<CharSet> {
     }
     // Negated word/character class deletion (`/\W/` or `/[^a-zA-Z0-9_-]/`): keeps ONLY the complement!
     if body == "\\W" || body == "\\W+" {
-        return Some(CharSet::ALNUM.union(CharSet::PUNCT_SAFE));
+        return Some(CharSet::ALNUM);
     }
     if body == "\\D" || body == "\\D+" {
         return Some(CharSet::DIGIT);
