@@ -1926,9 +1926,23 @@ impl AbstractVal {
                 None
             },
             wide_narrow_mismatch: self.wide_narrow_mismatch || other.wide_narrow_mismatch,
-            elements_uninit: self.elements_uninit && other.elements_uninit,
+            elements_uninit: (self.elements_uninit && other.elements_uninit)
+                || (self.elements_uninit
+                    && matches!(other.typestate, Typestate::Null | Typestate::Uninit))
+                || (other.elements_uninit
+                    && matches!(self.typestate, Typestate::Null | Typestate::Uninit)),
             init_prefix_len: match (self.init_prefix_len, other.init_prefix_len) {
                 (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None)
+                    if matches!(other.typestate, Typestate::Null | Typestate::Uninit) =>
+                {
+                    Some(a)
+                }
+                (None, Some(b))
+                    if matches!(self.typestate, Typestate::Null | Typestate::Uninit) =>
+                {
+                    Some(b)
+                }
                 _ => None,
             },
             is_va_list: self.is_va_list && other.is_va_list,
@@ -2006,6 +2020,8 @@ pub struct Env {
     pub addr_or_cond_assigned: BTreeSet<String>,
     /// Variables written inside any branch of an `if`/`switch` in this function (strict C `uninit_read` gate).
     pub written_in_any_branch: BTreeSet<String>,
+    /// Buffers with at least one indexed element store (`arr[i] = ...`) anywhere in the current function.
+    pub index_written_in_fn: BTreeSet<String>,
     pub next_alloc_id: u32,
     pub in_conditional_branch: bool,
     /// Active C/C++ preprocessor `#ifdef/#else` arm commitments `(block_id -> arm_id)`.
@@ -2047,6 +2063,7 @@ impl Env {
             suppress_uninit: false,
             addr_or_cond_assigned: BTreeSet::new(),
             written_in_any_branch: BTreeSet::new(),
+            index_written_in_fn: BTreeSet::new(),
             next_alloc_id: 1,
             in_conditional_branch: false,
             pp_committed: std::collections::HashMap::new(),
@@ -2160,6 +2177,11 @@ impl Env {
             written_in_any_branch: self
                 .written_in_any_branch
                 .union(&other.written_in_any_branch)
+                .cloned()
+                .collect(),
+            index_written_in_fn: self
+                .index_written_in_fn
+                .union(&other.index_written_in_fn)
                 .cloned()
                 .collect(),
             next_alloc_id: self.next_alloc_id.max(other.next_alloc_id),

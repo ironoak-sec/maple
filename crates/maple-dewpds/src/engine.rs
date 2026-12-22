@@ -775,6 +775,7 @@ fn analyze_function(
     env.in_conditional_branch = false;
     env.addr_or_cond_assigned.clear();
     env.written_in_any_branch.clear();
+    env.index_written_in_fn.clear();
     env.guard_worlds.clear();
     env.go_err_pairs.clear();
     env.go_err_active_nonnull.clear();
@@ -802,6 +803,7 @@ fn analyze_function(
         env.suppress_uninit = has_pp || stmts_have_allcaps_macro(&f.body, &fae.ws.summaries);
         collect_addr_cond_and_for_assigned(&f.body, &mut env.addr_or_cond_assigned);
         collect_branch_written_vars(&f.body, false, &mut env.written_in_any_branch);
+        collect_index_written_bases(&f.body, &mut env.index_written_in_fn);
         collect_unresolved_call_arg_vars(
             &f.body,
             &fae.ws.summaries,
@@ -2775,6 +2777,7 @@ fn bind_target(
                 check_pointer_deref(&base_val, base, span, env, ctx);
                 if !matches!(ctx.language, "c" | "cpp" | "php" | "php_only") {
                     check_sql_template_breakout(&val.str_val, span, ctx.findings);
+                    check_ldap_filter_breakout(&val.str_val, span, ctx.findings);
                 }
             }
             if let Some(aid) = val.alloc_id {
@@ -5848,12 +5851,15 @@ fn eval_expr_inner(
                     .is_some_and(|t| t.kind.is_primitive_scalar());
                 if matches!(ctx.language, "c" | "cpp")
                     && is_prim_elem
-                    && !env.in_conditional_branch
                     && let HirExpr::Ident { name, .. } = base.as_ref()
                     && !env.addr_or_cond_assigned.contains(name)
                     && !env.written_in_any_branch.contains(name)
                 {
-                    if bv.elements_uninit {
+                    if bv.elements_uninit
+                        && (!env.in_conditional_branch
+                            || (bv.alloc_origin == AllocOrigin::HeapNewArray
+                                && !env.index_written_in_fn.contains(name)))
+                    {
                         ctx.findings.push(RawFinding {
                             layer: AnalysisLayer::CoreDualWpds,
                             violation: ViolationKind::UninitRead,
@@ -5864,7 +5870,8 @@ fn eval_expr_inner(
                                 "Layer A CWE-457: reading uninitialized element of buffer `{name}`"
                             ),
                         });
-                    } else if let Some(init_k) = bv.init_prefix_len
+                    } else if !env.in_conditional_branch
+                        && let Some(init_k) = bv.init_prefix_len
                         && iv.num.may.hi >= init_k
                     {
                         ctx.findings.push(RawFinding {
@@ -7202,21 +7209,18 @@ fn eval_binary(
         }
         BinOp::Shl | BinOp::Shr => {
             if let Some(shift) = rv.num.as_exact() {
-                // Only assume 32-bit width when LHS is a known explicit primitive integer type
-                // (never assume opaque typedefs like `curl_off_t` or `off_t` are 32-bit!).
-                let lhs_bits: i128 = if let Some(ref ty) = lv.hir_type {
-                    match ty.kind {
-                        HirTypeKind::SignedInt(b) | HirTypeKind::UnsignedInt(b) if b >= 64 => 64,
-                        HirTypeKind::SignedInt(b) | HirTypeKind::UnsignedInt(b) if b > 0 => 32,
-                        _ => 64,
-                    }
-                } else {
-                    64
-                };
+                // Only check upper shift bound when LHS has an explicit known primitive integer width
+                // (never assume `auto`, `native_uint128`, or opaque typedefs are 32- or 64-bit!).
+                let lhs_bits: Option<i128> = lv.hir_type.as_ref().and_then(|ty| match ty.kind {
+                    HirTypeKind::SignedInt(b) | HirTypeKind::UnsignedInt(b) if b >= 64 => Some(64),
+                    HirTypeKind::SignedInt(b) | HirTypeKind::UnsignedInt(b) if b > 0 => Some(32),
+                    _ => None,
+                });
                 if matches!(ctx.language, "c" | "cpp")
                     && ctx.emit_findings
-                    && (shift < 0 || shift >= lhs_bits)
+                    && (shift < 0 || lhs_bits.is_some_and(|bits| shift >= bits))
                 {
+                    let bits_label = lhs_bits.unwrap_or(64);
                     ctx.findings.push(RawFinding {
                         layer: AnalysisLayer::CoreDualWpds,
                         violation: ViolationKind::SignedIntOverflow,
@@ -7224,7 +7228,7 @@ fn eval_binary(
                         span,
                         line_override: None,
                         message: format!(
-                            "Layer A ISO C99 §6.5.7: bit-shift count {shift} out of range [0, {lhs_bits})"
+                            "Layer A ISO C99 §6.5.7: bit-shift count {shift} out of range [0, {bits_label})"
                         ),
                     });
                 } else if let Some(l) = lv.num.as_exact()
@@ -7805,7 +7809,15 @@ fn eval_call(
     // 4. Constructor (`new Foo(...)` / `new T[N]`).
     if is_new {
         let mut out = AbstractVal::unknown();
-        let cls_clean = clean_type_name(fn_name);
+        let new_ty_name = match callee {
+            HirExpr::Index { base, .. } => match base.as_ref() {
+                HirExpr::Ident { name, .. } => name.as_str(),
+                HirExpr::Field { field, .. } => field.as_str(),
+                _ => fn_name,
+            },
+            _ => fn_name,
+        };
+        let cls_clean = clean_type_name(new_ty_name);
         out.class_name = Some(cls_clean.clone());
         out.checked_nonnull = true;
         out.wadler_fresh = true;
@@ -7943,13 +7955,20 @@ fn eval_call(
             };
         }
         let new_elem_sz: Option<usize> = if matches!(ctx.language, "c" | "cpp") {
-            let parsed_cls = normalize_hir_type(ctx.language, parse_type(ctx.language, fn_name));
+            let parsed_cls =
+                normalize_hir_type(ctx.language, parse_type(ctx.language, new_ty_name));
             if is_arr_new
                 && parsed_cls.kind.is_primitive_scalar()
                 && !raw_src.trim_end().ends_with("()")
                 && !raw_src.contains('{')
             {
                 out.elements_uninit = true;
+            }
+            if is_arr_new && parsed_cls.kind == HirTypeKind::Named && !cls_clean.is_empty() {
+                out.sym_sizeof_type = Some(cls_clean.clone());
+                if let Some(n) = arr_len_opt {
+                    out.sym_sizeof_factor = Some((n, cls_clean.clone()));
+                }
             }
             parsed_cls
                 .element_byte_size()
@@ -8640,23 +8659,34 @@ fn eval_call(
             && args.len() == 4
             && is_ptr_or_arr_val(&arg_vals[0])
             && is_ptr_or_arr_val(&arg_vals[3])
-            && let Some(cnt) = arg_vals[1].num.as_exact()
+            && let Some(cnt) = arg_vals[1].num.as_exact().or(
+                if !env.in_conditional_branch && !arg_vals[1].checked_upper {
+                    arg_vals[1].max_str_len_feasible
+                } else {
+                    None
+                },
+            )
             && cnt > 0
             && arg_vals[2]
                 .str_val
                 .as_const()
                 .is_some_and(|fmt| fmt.contains("%s"))
+            && let Some(src_len) = arg_vals[3].known_str_len.or(if !env.in_conditional_branch {
+                arg_vals[3].max_str_len_feasible
+            } else {
+                None
+            })
             && let Some(dst_cap_e) = if !env.in_conditional_branch
                 && let Some(mc) = arg_vals[0].typestate.min_cap_elems_feasible()
                 && cnt > mc
-                && arg_vals[3].known_str_len.is_some_and(|sl| sl >= mc)
+                && src_len >= mc
             {
                 Some(mc)
             } else {
                 arg_vals[0]
                     .typestate
                     .cap_elems_upper()
-                    .filter(|&ce| cnt > ce && arg_vals[3].known_str_len.is_some_and(|sl| sl >= ce))
+                    .filter(|&ce| cnt > ce && src_len >= ce)
             }
         {
             ctx.findings.push(RawFinding {
@@ -9452,6 +9482,15 @@ fn eval_call(
         {
             out.is_static_ext_float = true;
         }
+    }
+    if args.is_empty()
+        && ((matches!(ctx.language, "csharp" | "java")
+            && matches!(recv_expr, Some(HirExpr::Call { is_new: true, .. })))
+            || (matches!(ctx.language, "c" | "cpp")
+                && recv_expr.is_none()
+                && is_all_caps_c_macro(fn_name)))
+    {
+        out.neg_witness = true;
     }
     out
 }
@@ -10452,7 +10491,6 @@ fn check_pointer_deref(
     match &pv.typestate {
         Typestate::Uninit
             if !env.suppress_uninit
-                && !env.in_conditional_branch
                 && expr_key(ptr_expr).is_some_and(|k| {
                     env.local_vars.contains(&k)
                         && !env.addr_or_cond_assigned.contains(&k)
@@ -10624,6 +10662,30 @@ fn check_index_access(
             message: format!(
                 "Layer A must-bug: array index [{}, {}] out of bounds for capacity {cap}",
                 m.lo, m.hi
+            ),
+        });
+        return;
+    }
+
+    // Java/C# finite concrete-constant `may` upper bound exceeding known array length across branches
+    // (e.g. `if (FLAG) data = 100; else data = 0; if (data >= 0) array[data];` where `array.length == 5`).
+    if matches!(ctx.language, "java" | "csharp")
+        && iv.num.must.is_none()
+        && !iv.checked_upper
+        && iv.num.may.lo > NEG_INF / 2
+        && iv.num.may.hi < INF / 2
+        && iv.num.may.lo <= iv.num.may.hi
+        && iv.num.may.hi >= cap
+    {
+        ctx.findings.push(RawFinding {
+            layer: AnalysisLayer::CoreDualWpds,
+            violation: ViolationKind::OutOfBoundsRead,
+            rule_tag: "oob_index_finite_may".to_string(),
+            span,
+            line_override: None,
+            message: format!(
+                "Layer A CWE-129: finite feasible index range [{}, {}] exceeds fixed array capacity {cap}",
+                iv.num.may.lo, iv.num.may.hi
             ),
         });
         return;
@@ -11772,9 +11834,21 @@ fn check_numeric_truncation(
         });
         return;
     }
-    // Class A: concrete out-of-range constant (in C/C++, require extreme limit magnitude >= 32767
-    // so intentional byte masks like `(int8_t)0xff` never false-positive).
-    if let Some(m) = v.num.must
+    // Class A: concrete out-of-range constant (or joined finite concrete constants in C/C++, e.g. `[-1, 32772]`;
+    // require extreme limit magnitude >= 32767 in C/C++ so intentional byte masks like `(int8_t)0xff` never FP).
+    let finite_iv = v.num.must.or(
+        if matches!(ctx.language, "c" | "cpp")
+            && !v.checked_upper
+            && v.num.may.lo > NEG_INF / 2
+            && v.num.may.hi < INF / 2
+            && v.num.may.lo <= v.num.may.hi
+        {
+            Some(v.num.may)
+        } else {
+            None
+        },
+    );
+    if let Some(m) = finite_iv
         && (m.lo < dest_min || m.hi > dest_max)
     {
         if matches!(ctx.language, "c" | "cpp")

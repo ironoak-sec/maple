@@ -853,7 +853,7 @@ pub fn check_html_template_breakout(
     let mut benign = String::new();
     let mut has_direct_hole = false;
     let mut has_fresh_hole = false;
-    let mut holes: Vec<(usize, CharSet)> = Vec::new();
+    let mut holes: Vec<(usize, CharSet, bool)> = Vec::new();
 
     for (idx, seg) in segs.iter().enumerate() {
         match seg {
@@ -866,12 +866,12 @@ pub fn check_html_template_breakout(
             TemplateSeg::Hole { alphabet, .. } => {
                 if seg.is_direct_raw() {
                     has_direct_hole = true;
-                    holes.push((idx, alphabet.may));
+                    holes.push((idx, alphabet.may, false));
                 } else if !matches!(language, "c" | "cpp" | "php" | "php_only")
                     && seg.is_sql_ldap_xpath_raw()
                 {
                     has_fresh_hole = true;
-                    holes.push((idx, alphabet.may));
+                    holes.push((idx, alphabet.may, true));
                 }
                 benign.push_str("BENIGN");
             }
@@ -912,17 +912,49 @@ pub fn check_html_template_breakout(
         return;
     };
 
-    for (hole_idx, cs) in holes {
-        if !cs.contains(CharSet::LT) || !cs.contains(CharSet::GT) {
-            continue;
+    for (hole_idx, cs, is_fresh) in holes {
+        let mut before_hole = String::new();
+        for (idx, seg) in segs.iter().enumerate() {
+            if idx == hole_idx {
+                break;
+            }
+            match seg {
+                TemplateSeg::Lit(s) => before_hole.push_str(s),
+                TemplateSeg::Hole { .. } => before_hole.push_str("BENIGN"),
+            }
         }
+        let in_open_tag = before_hole
+            .rfind('<')
+            .is_some_and(|lt| before_hole.rfind('>').is_none_or(|gt| lt > gt));
+        let payload = if in_open_tag {
+            let tag_tail = before_hole
+                .rfind('<')
+                .map(|p| &before_hole[p..])
+                .unwrap_or("");
+            match quote_context_before(tag_tail) {
+                QuoteCtx::DoubleQuoted if is_fresh && cs.contains(CharSet::DOUBLE_QUOTE) => {
+                    "\" onerror=\"x"
+                }
+                QuoteCtx::SingleQuoted if is_fresh && cs.contains(CharSet::SINGLE_QUOTE) => {
+                    "' onerror='x"
+                }
+                QuoteCtx::Unquoted if cs.contains(CharSet::LT) && cs.contains(CharSet::GT) => {
+                    "<script>x</script>"
+                }
+                _ => continue,
+            }
+        } else if cs.contains(CharSet::LT) && cs.contains(CharSet::GT) {
+            "<script>x</script>"
+        } else {
+            continue;
+        };
         let mut injected = String::new();
         for (idx, seg) in segs.iter().enumerate() {
             match seg {
                 TemplateSeg::Lit(s) => injected.push_str(s),
                 TemplateSeg::Hole { .. } => {
                     if idx == hole_idx {
-                        injected.push_str("<script>x</script>");
+                        injected.push_str(payload);
                     } else {
                         injected.push_str("BENIGN");
                     }

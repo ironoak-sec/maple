@@ -4003,3 +4003,219 @@ class ListCmd {
         "Expected exact 1 CommandInjection in ListCmd.bad and 0 in ListCmd.good; got: {jlc:?}"
     );
 }
+
+#[test]
+fn loop17_precision_and_recall_suite() {
+    // 1. Item #1: C++ `auto` / opaque 128-bit typedef `p >> 64` must not trigger `c_ub_bit_shift`.
+    let cpp_u128_shift = r#"
+uint64_t high_half(uint64_t a, uint64_t b) {
+    auto p = static_cast<uint128_t>(a) * b;
+    return static_cast<uint64_t>(p >> 64);
+}
+"#;
+    let u128_f = scan_one("u128_shift.cpp", "cpp", cpp_u128_shift);
+    assert!(
+        u128_f.is_empty(),
+        "C++ auto/128-bit right shift by 64 must produce 0 FPs; got: {u128_f:?}"
+    );
+
+    // 2. Item #2: W3C HTML5 quoted attribute XSS (`<img src="HOLE">` on FreshExt, 0 FP on bare helper params/const).
+    let java_attr_xss = r#"
+class AttrXss {
+    public void bad(Resp resp) {
+        Reader sr = new Reader();
+        String data = sr.readLine();
+        resp.write("<br>Bad() - <img src=\"" + data + "\">");
+    }
+    public void good(Resp resp) {
+        String data = "logo.png";
+        resp.write("<br>Good() - <img src=\"" + data + "\">");
+    }
+    public void helper(Resp resp, String encVal) {
+        resp.write("<input type=\"hidden\" value=\"" + encVal + "\"/>");
+    }
+}
+"#;
+    let ax = scan_one("AttrXss.java", "java", java_attr_xss);
+    assert_eq!(
+        ax.iter()
+            .filter(|f| f.violation() == ViolationKind::CrossSiteScripting)
+            .count(),
+        1,
+        "Expected exact 1 HTML5 attribute XSS in AttrXss.bad and 0 in good; got: {ax:?}"
+    );
+
+    // 3. Item #3: RFC 4515 LDAP filter on property/field assignment (`search.Filter = ...`).
+    let cs_ldap_prop = r#"
+class LdapProp {
+    public void Bad(Reader sr, Searcher search) {
+        string data = sr.ReadLine();
+        search.Filter = "(&(objectClass=user)(employeename=" + data + "))";
+    }
+    public void Good(Searcher search) {
+        string data = "alice";
+        search.Filter = "(&(objectClass=user)(employeename=" + data + "))";
+    }
+}
+"#;
+    let lp = scan_one("LdapProp.cs", "csharp", cs_ldap_prop);
+    assert_eq!(
+        lp.iter()
+            .filter(|f| f.violation() == ViolationKind::LdapInjection)
+            .count(),
+        1,
+        "Expected exact 1 LDAP injection on property assignment in Bad and 0 in Good; got: {lp:?}"
+    );
+
+    // 4. Item #4 & #8: C++ `new T[N]` uninit join across branches & C uninit pointer deref inside `if`.
+    let cpp_new_branch = r#"
+extern int FLAG_T;
+extern int FLAG_F;
+void bad_new_if() {
+    double *data = new double[10];
+    if (FLAG_T) { ; }
+    if (FLAG_T) {
+        for (int i = 0; i < 10; i++) {
+            print_d(data[i]);
+        }
+    }
+    delete [] data;
+}
+void good_new_if() {
+    double *data = new double[10];
+    if (FLAG_F) { ; }
+    else {
+        for (int i = 0; i < 10; i++) { data[i] = 1.0; }
+    }
+    if (FLAG_T) {
+        for (int i = 0; i < 10; i++) { print_d(data[i]); }
+    }
+    delete [] data;
+}
+void bad_ptr_if() {
+    double *p;
+    if (FLAG_T) { ; }
+    if (FLAG_T) { print_d(*p); }
+}
+"#;
+    let cnb = scan_one("uninit_branch.cpp", "cpp", cpp_new_branch);
+    assert!(
+        cnb.iter()
+            .any(|f| f.violation() == ViolationKind::UninitRead && f.line <= 14),
+        "Expected UninitRead in bad_new_if; got: {cnb:?}"
+    );
+    assert!(
+        !cnb.iter().any(|f| f.line >= 15 && f.line <= 25),
+        "Expected 0 findings in good_new_if; got: {cnb:?}"
+    );
+    assert!(
+        cnb.iter()
+            .any(|f| f.violation() == ViolationKind::UninitRead && f.line >= 26),
+        "Expected UninitRead in bad_ptr_if; got: {cnb:?}"
+    );
+
+    // 5. Item #5 & #6: C `snprintf` `max_str_len_feasible` + finite-constant `may` truncation (`CWE-197`).
+    let c_806_197 = r#"
+extern int FLAG;
+void bad_snprintf(void) {
+    char *data = (char *)malloc(100 * sizeof(char));
+    if (data == NULL) { exit(-1); }
+    if (FLAG) {
+        memset(data, 'A', 99);
+        data[99] = '\0';
+    }
+    char dest[50] = "";
+    snprintf(dest, strlen(data), "%s", data);
+    free(data);
+}
+void bad_trunc(void) {
+    int data = -1;
+    if (FLAG) {
+        data = SHRT_MAX + 5;
+    }
+    char c = (char)data;
+    print_c(c);
+}
+void good_trunc(void) {
+    int data = -1;
+    if (FLAG) {
+        data = CHAR_MAX - 5;
+    }
+    char c = (char)data;
+    print_c(c);
+}
+"#;
+    let c819 = scan_one("c806_197.c", "c", c_806_197);
+    assert_eq!(
+        c819.iter()
+            .filter(|f| f.violation() == ViolationKind::BufferOverflow)
+            .count(),
+        1,
+        "Expected exact 1 snprintf BufferOverflow; got: {c819:?}"
+    );
+    assert_eq!(
+        c819.iter()
+            .filter(|f| f.violation() == ViolationKind::NumericTruncation)
+            .count(),
+        1,
+        "Expected exact 1 NumericTruncation in bad_trunc and 0 in good_trunc; got: {c819:?}"
+    );
+
+    // 6. Item #7: Java `CWE-129` finite-constant `may.hi >= arr_len` across branches.
+    let java_129 = r#"
+class ArrMay {
+    public void bad(boolean flag) {
+        int data;
+        if (flag) { data = 100; } else { data = 0; }
+        int array[] = { 0, 1, 2, 3, 4 };
+        if (data >= 0) {
+            IO.writeLine(array[data]);
+        }
+    }
+    public void good(boolean flag) {
+        int data;
+        if (flag) { data = 100; } else { data = 0; }
+        int array[] = { 0, 1, 2, 3, 4 };
+        if (data >= 0 && data < array.length) {
+            IO.writeLine(array[data]);
+        }
+    }
+}
+"#;
+    let j129 = scan_one("ArrMay.java", "java", java_129);
+    assert_eq!(
+        j129.iter()
+            .filter(|f| f.violation() == ViolationKind::OutOfBoundsRead)
+            .count(),
+        1,
+        "Expected exact 1 OutOfBoundsRead in ArrMay.bad and 0 in good; got: {j129:?}"
+    );
+
+    // 7. Item #9: C++ `new TwoIntsClass[50]` symbolic `sizeof(T)` overflow.
+    let cpp_new_cls = r#"
+void bad_cls() {
+    TwoIntsClass *data;
+    data = NULL;
+    data = new TwoIntsClass[50];
+    TwoIntsClass source[100];
+    memcpy(data, source, 100 * sizeof(TwoIntsClass));
+    delete [] data;
+}
+void good_cls() {
+    TwoIntsClass *data;
+    data = NULL;
+    data = new TwoIntsClass[100];
+    TwoIntsClass source[100];
+    memcpy(data, source, 100 * sizeof(TwoIntsClass));
+    delete [] data;
+}
+"#;
+    let cnc = scan_one("new_cls.cpp", "cpp", cpp_new_cls);
+    assert_eq!(
+        cnc.iter()
+            .filter(|f| f.violation() == ViolationKind::BufferOverflow)
+            .count(),
+        1,
+        "Expected exact 1 BufferOverflow in bad_cls and 0 in good_cls; got: {cnc:?}"
+    );
+}
