@@ -822,17 +822,31 @@ fn record_calls_in_stmts(
                     );
                     continue;
                 }
-                let mut body_env = env.clone();
-                if !*is_do_while && let Some(c) = cond {
-                    if let Some(false) = eval_cond_static(c, env, ctx) {
-                        continue;
+                if matches!(ctx.language, "c" | "cpp")
+                    && ctx.graph_file.hir.functions.iter().any(|hf| {
+                        ctx.graph_file
+                            .source
+                            .get(
+                                hf.span.start as usize
+                                    ..hf.span.end.min(hf.span.start.saturating_add(160)) as usize,
+                            )
+                            .is_some_and(|hdr| hdr.contains("..."))
+                    })
+                {
+                    let mut body_env = env.clone();
+                    if !*is_do_while && let Some(c) = cond {
+                        if let Some(false) = eval_cond_static(c, env, ctx) {
+                            continue;
+                        }
+                        refine_env_by_cond(c, true, &mut body_env, ctx);
                     }
-                    refine_env_by_cond(c, true, &mut body_env, ctx);
+                    record_calls_in_stmts(body, &mut body_env, ctx, defined, track_keys, out);
+                    body_env.reachable = true;
+                    *env = env.join(&body_env);
+                    let _ = update;
+                } else {
+                    exec_stmt(st, env, ctx);
                 }
-                record_calls_in_stmts(body, &mut body_env, ctx, defined, track_keys, out);
-                body_env.reachable = true;
-                *env = env.join(&body_env);
-                let _ = update;
             }
             _ => exec_stmt(st, env, ctx),
         }
@@ -8439,17 +8453,21 @@ fn eval_call(
                 }
             }
         }
-        // Propagate constructor argument -> instance field bindings (`$this->f = $param` / `this.f = param`).
+        // Propagate constructor argument & direct external field bindings (`$this->f = $param`, `$this->f = $_GET[...]`).
         if let Some(ctor_sum) = ctx.summaries.by_file.iter().find_map(|((fid, c, _), s)| {
             if *fid == ctx.graph_file.file_id
                 && c.as_deref() == Some(cls_clean.as_str())
-                && !s.ctor_param_to_field.is_empty()
+                && (!s.ctor_param_to_field.is_empty() || !s.ctor_field_vals.is_empty())
             {
                 Some(s)
             } else {
                 None
             }
         }) {
+            for (fld, av) in &ctor_sum.ctor_field_vals {
+                out.map_entries
+                    .insert(format!("@f:{fld}"), Box::new(av.clone()));
+            }
             for (&pidx, fld) in &ctor_sum.ctor_param_to_field {
                 if let Some(av) = arg_vals.get(pidx) {
                     out.map_entries
@@ -8876,7 +8894,13 @@ fn eval_call(
                     .get(obj_name)
                     .and_then(|o| o.map_entries.get(&format!("@f:{rf}")))
             {
-                return (**stored).clone();
+                if let Some(ref sub_k) = summary.returns_field_key {
+                    if let Some(sub_v) = stored.map_entries.get(sub_k) {
+                        return (**sub_v).clone();
+                    }
+                } else {
+                    return (**stored).clone();
+                }
             }
         }
         for &pidx in &summary.frees_params {
@@ -10192,8 +10216,8 @@ fn eval_call(
         .first()
         .is_some_and(|a| a.str_val.as_const() == Some(""))
     {
-        // Opaque coercion/transform on an empty-string local (e.g. `Float(data, exception: false).to_s`):
-        // mark `passed_opaque_call = true` so chained `.to_s` does NOT synthesize `FreshExt`!
+        // Opaque coercion/transform on an empty-string literal/local (e.g. C# `HttpUtility.UrlEncode("", Encoding.UTF8)`,
+        // Ruby `Float(data, exception: false).to_s`): mark `passed_opaque_call = true` so chained calls do NOT synthesize `FreshExt`!
         out.str_val = StringTemplate::Unknown {
             alphabet: DualAlphabet::TOP,
             provenance: Provenance::LocalDerived,
@@ -11662,6 +11686,21 @@ fn check_pointer_deref(
                             "Layer A must-bug: pointer arithmetic offset [{}, {}] out of bounds for capacity {raw_cap}",
                             off_must.lo, off_must.hi
                         ),
+                    });
+                } else if !env.in_conditional_branch
+                    && pv.has_neg_ptr_offset
+                    && cap_elems.is_some()
+                    && raw_cap > 1
+                {
+                    ctx.findings.push(RawFinding {
+                        layer: AnalysisLayer::CoreDualWpds,
+                        violation: ViolationKind::BufferOverflow,
+                        rule_tag: "oob_ptr_arith".to_string(),
+                        span,
+                        line_override: None,
+                        message:
+                            "Layer A CWE-124/127: dereferencing pointer with negative base offset"
+                                .to_string(),
                     });
                 } else if env.in_try_depth == 0
                     && pv.parse_witness

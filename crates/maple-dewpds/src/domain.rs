@@ -2023,11 +2023,7 @@ impl AbstractVal {
             } else {
                 None
             },
-            has_neg_ptr_offset: (self.has_neg_ptr_offset && other.has_neg_ptr_offset)
-                || (self.has_neg_ptr_offset
-                    && matches!(other.typestate, Typestate::Null | Typestate::Uninit))
-                || (other.has_neg_ptr_offset
-                    && matches!(self.typestate, Typestate::Null | Typestate::Uninit)),
+            has_neg_ptr_offset: self.has_neg_ptr_offset || other.has_neg_ptr_offset,
             from_limit_const: self.from_limit_const || other.from_limit_const,
         }
     }

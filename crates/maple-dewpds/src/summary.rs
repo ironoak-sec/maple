@@ -78,8 +78,12 @@ pub struct FnSummary {
     pub returns_param_idx: Option<usize>,
     /// Constructor/setter parameter-to-receiver-field map (`param_idx -> field_name`, e.g. `$this->data = $input`).
     pub ctor_param_to_field: BTreeMap<usize, String>,
-    /// Getter method returning receiver field directly (`return $this->data;`).
+    /// Constructor direct field assignments from external sources (`$this->input = $_GET[...]`, `$this->input['k'] = $_GET[...]`).
+    pub ctor_field_vals: BTreeMap<String, AbstractVal>,
+    /// Getter method returning receiver field directly (`return $this->data;` or `return $this->data['k'];`).
     pub returns_field: Option<String>,
+    /// Optional constant subscript key on `returns_field` (`return $this->input['realOne'];` / `return $this->input[1];`).
+    pub returns_field_key: Option<String>,
     /// Receiver fields overwritten by an opaque call inside this method (`$this->data = opaque($this->data)`).
     pub opaque_mutates_fields: BTreeSet<String>,
     pub output_endo: Option<AlphabetEndomorphism>,
@@ -894,6 +898,14 @@ fn summarize_fn(
         {
             if let Some(ptag) = v.param_tag {
                 sum.ctor_param_to_field.insert(ptag, field.to_string());
+            } else if f.is_constructor
+                && !v.str_val.passed_opaque_call()
+                && (v.str_val.provenance().is_external()
+                    || v.map_entries
+                        .values()
+                        .any(|mv| mv.str_val.provenance().is_external()))
+            {
+                sum.ctor_field_vals.insert(field.to_string(), v.clone());
             }
             if v.str_val.passed_opaque_call() {
                 sum.opaque_mutates_fields.insert(field.to_string());
@@ -901,8 +913,9 @@ fn summarize_fn(
         }
     }
     collect_opaque_receiver_field_mutations(&f.body, &mut sum.opaque_mutates_fields);
-    if let Some(ret_field) = detect_simple_receiver_field_return(&f.body) {
+    if let Some((ret_field, ret_key)) = detect_simple_receiver_field_return(&f.body) {
         sum.returns_field = Some(ret_field);
+        sum.returns_field_key = ret_key;
     }
 
     // Record C++ reference-parameter out-values (`_43` flow variant: `goodG2BSource(int &data)` / `badSource(int &data)`).
@@ -1855,7 +1868,7 @@ fn collect_opaque_receiver_field_mutations(stmts: &[HirStmt], out: &mut BTreeSet
     }
 }
 
-fn detect_simple_receiver_field_return(stmts: &[HirStmt]) -> Option<String> {
+fn detect_simple_receiver_field_return(stmts: &[HirStmt]) -> Option<(String, Option<String>)> {
     for st in stmts {
         match st {
             HirStmt::Return {
@@ -1865,7 +1878,33 @@ fn detect_simple_receiver_field_return(stmts: &[HirStmt]) -> Option<String> {
                 if let HirExpr::Ident { name, .. } = base.as_ref()
                     && is_receiver_ident(name.trim_start_matches('$'))
                 {
-                    return Some(field.clone());
+                    return Some((field.clone(), None));
+                }
+            }
+            HirStmt::Return {
+                value: Some(HirExpr::Index { base, index, .. }),
+                ..
+            } => {
+                if let HirExpr::Field {
+                    base: recv, field, ..
+                } = base.as_ref()
+                    && let HirExpr::Ident { name, .. } = recv.as_ref()
+                    && is_receiver_ident(name.trim_start_matches('$'))
+                {
+                    let key_opt = match index.as_ref() {
+                        HirExpr::Lit {
+                            value: ironoak_hir::HirLiteral::Str(s),
+                            ..
+                        } => Some(s.clone()),
+                        HirExpr::Lit {
+                            value: ironoak_hir::HirLiteral::Int(n),
+                            ..
+                        } => Some(n.to_string()),
+                        _ => None,
+                    };
+                    if key_opt.is_some() {
+                        return Some((field.clone(), key_opt));
+                    }
                 }
             }
             HirStmt::Block { stmts: inner, .. } => {

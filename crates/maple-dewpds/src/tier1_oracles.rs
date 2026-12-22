@@ -914,17 +914,58 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
             i += 1;
             continue;
         }
-        // Skip HTML comments `<!-- ... -->`.
+        // Inspect HTML comments `<!-- ... -->` for rawtext/RCDATA comment breakout mXSS (`</noscript><img onerror=...>`).
         if source[i..].starts_with("<!--") {
             if let Some(end) = source[i + 4..].find("-->") {
+                let comment_body = &source[i + 4..i + 4 + end];
+                let cl = comment_body.to_ascii_lowercase();
+                if cl.contains("</") && (has_inline_on_handler(&cl) || cl.contains("<script")) {
+                    let sp = Span::new(i as u32, (i + 4 + end + 3).min(u32::MAX as usize) as u32);
+                    out.push(RawFinding {
+                        layer: AnalysisLayer::CsmiTier1,
+                        violation: ViolationKind::CrossSiteScripting,
+                        rule_tag: "tier1_w3c_comment_breakout".to_string(),
+                        span: sp,
+                        line_override: None,
+                        message:
+                            "Tier-1 W3C HTML5: comment breakout payload with closing tag and active script/handler"
+                                .to_string(),
+                    });
+                    return;
+                }
                 i = i + 4 + end + 3;
                 continue;
             }
             break;
         }
-        // Skip DOCTYPE / processing instructions `<!...>` / `<?...>`.
+        // Inspect processing instructions `<?...>` and DTD declarations `<!...>` (excluding CDATA `<![`)
+        // for active stylesheet/script URIs or entity-encoded tag injection (`<!ENTITY ... "&#x3C;...">`).
         if i + 1 < n && matches!(bytes[i + 1], b'!' | b'?') {
             if let Some(end) = source[i + 2..].find('>') {
+                let decl = &source[i..i + 2 + end + 1];
+                let dl = decl.to_ascii_lowercase();
+                let is_active_pi = bytes[i + 1] == b'?'
+                    && (dl.contains("href=")
+                        || dl.contains("javascript:")
+                        || dl.contains("expression("));
+                let is_active_entity = bytes[i + 1] == b'!'
+                    && i + 2 < n
+                    && bytes[i + 2] != b'['
+                    && (dl.contains("&#") || decl[2..].contains('<'));
+                if is_active_pi || is_active_entity {
+                    let sp = Span::new(i as u32, (i + 2 + end + 1).min(u32::MAX as usize) as u32);
+                    out.push(RawFinding {
+                        layer: AnalysisLayer::CsmiTier1,
+                        violation: ViolationKind::CrossSiteScripting,
+                        rule_tag: "tier1_w3c_xml_pi_or_entity".to_string(),
+                        span: sp,
+                        line_override: None,
+                        message:
+                            "Tier-1 W3C XML/HTML5: active processing instruction or DTD entity markup injection"
+                                .to_string(),
+                    });
+                    return;
+                }
                 i = i + 2 + end + 1;
                 continue;
             }
@@ -984,6 +1025,28 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
                 ),
             });
             return;
+        }
+        // Rule 2a-bis: W3C HTML5 §13.2.6.5 foreign-content `<svg>`/`<math>` `<style>` mXSS
+        // (tags nested inside foreign `<style>` trigger HTML-vs-XML parser differential).
+        if svg_math_depth > 0 && is_w3c_style_attr(tag_local) && !self_closing {
+            let rest_lo = source[tag_end..].to_ascii_lowercase();
+            let style_body = match rest_lo.find("</style") {
+                Some(pos) => &source[tag_end..tag_end + pos],
+                None => &source[tag_end..],
+            };
+            if style_body.contains('<') {
+                out.push(RawFinding {
+                    layer: AnalysisLayer::CsmiTier1,
+                    violation: ViolationKind::CrossSiteScripting,
+                    rule_tag: "tier1_w3c_svg_math_style_mxss".to_string(),
+                    span: sp,
+                    line_override: None,
+                    message:
+                        "Tier-1 W3C HTML5 §13.2.6.5: markup inside foreign `<svg>`/`<math>` `<style>` element (mXSS)"
+                            .to_string(),
+                });
+                return;
+            }
         }
 
         // Rule 2b: Legacy active plugin elements `<embed>` / `<applet>`.
@@ -1057,13 +1120,18 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
                 return;
             }
             // Rule 4: W3C `on*` event handlers on non-interactive tags, empty/boolean `on*` attrs,
-            // or unquoted `on*=` attributes (`<form onsubmit=alert(1)>`).
+            // unquoted `on*=` attributes (`<form onsubmit=alert(1)>`), or active `javascript:` URI values.
             if is_w3c_on_event_attr(&attr_lower) {
                 let is_empty_or_bool = val_opt
                     .as_deref()
                     .map(|v| v.trim().is_empty())
                     .unwrap_or(true);
-                if !is_w3c_interactive_ui_tag(tag_local) || is_empty_or_bool || is_unquoted {
+                let has_active_uri = val_opt.as_deref().is_some_and(check_w3c_active_url_value);
+                if !is_w3c_interactive_ui_tag(tag_local)
+                    || is_empty_or_bool
+                    || is_unquoted
+                    || has_active_uri
+                {
                     out.push(RawFinding {
                         layer: AnalysisLayer::CsmiTier1,
                         violation: ViolationKind::CrossSiteScripting,

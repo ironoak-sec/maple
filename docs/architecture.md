@@ -42,7 +42,7 @@ flowchart TB
 | :--- | :--- |
 | `crates/maple-core` | Core findings/SARIF/severity types, sealed international standards (`axioms.rs`), and Ironoak workspace loader |
 | `crates/maple-dewpds` | Unified DE-WPDS engine (`domain.rs`, `engine.rs`, `epistemic.rs`, `csmi.rs`, `tier1_oracles.rs`, `summary.rs`, `delta.rs`, `asm_x86.rs`, `c_headers.rs`) |
-| `crates/maple` | Safe facade, `maple scan` & `maple diff` CLI, SARIF 2.1.0 serializer, Sealed Hard Gate 2 (`alpha_equivalence_test.rs`), and 26 integration suites (`dewpds_integration_test.rs`) |
+| `crates/maple` | Safe facade, `maple scan` & `maple diff` CLI, SARIF 2.1.0 serializer, Sealed Hard Gate 2 (`alpha_equivalence_test.rs`), and 29 integration suites (`dewpds_integration_test.rs`) |
 
 ---
 
@@ -82,13 +82,13 @@ Runs differential epistemic witnessing over `git diff base...head` (`Δ-Axioms 1
 
 ---
 
-## 4. Empirical Verification Summary (Loop 21)
+## 4. Empirical Verification Summary (Loop 22)
 
-- **Full 204,626-Case `ironoak-sast-bench` (Strict CWE, Official `evaluate.py`, `5m15s`):**
-  - **Overall:** **`60.1%` TPR (`61,460` TP) | `0.3%` FPR (`292` FP) | `99.5%` Precision | `74.9%` F1 | `+59.8%` Youden**
-  - **Independent Only (`203,006` cases):** **`60.5%` TPR | `0.3%` FPR | `99.6%` Precision | `75.3%` F1 | `+60.2%` Youden**
-  - **All 4 NIST Juliet Suites (`142,216` cases):** `56,528` TP / `11` FP (`99.981%` Precision, `0.0%` FPR across `juliet_java` `+80.5%`, `juliet_c_cpp` `+80.4%`, `juliet_csharp_full` `+77.8%`, `juliet_csharp` `+44.3%`).
-- **36 Production Open-Source Frameworks (`40,055` files / `115,868` functions across 12 languages, `2m31s`):**
-  - **`440` total alerts (`0.0110` alerts/file), `0` crashes, `0` timeouts, `15/36` frameworks at exact `0` alerts.**
+- **Full 204,626-Case `ironoak-sast-bench` (Strict CWE, Official `evaluate.py`, `5m05s`):**
+  - **Overall:** **`60.2%` TPR (`61,634` TP) | `0.3%` FPR (`287` FP) | `99.5%` Precision | `75.1%` F1 | `+60.0%` Youden**
+  - **Independent Only (`203,006` cases):** **`60.7%` TPR | `0.3%` FPR | `99.6%` Precision | `75.4%` F1 | `+60.4%` Youden**
+  - **All 4 NIST Juliet Suites (`142,216` cases):** `56,674` TP / `8` FP (`99.986%` Precision, `0.0%` FPR across `juliet_java` `+80.9%` at `0` FP, `juliet_c_cpp` `+80.6%` at `3` FP, `juliet_csharp_full` `+77.8%` at `5` FP, `juliet_csharp` `+44.3%` at `0` FP).
+- **36 Production Open-Source Frameworks (`40,055` files / `115,868` functions across 12 languages, `2m17s`):**
+  - **`438` total alerts (`0.0109` alerts/file), `0` crashes, `0` timeouts, `15/36` frameworks at exact `0` alerts.**
 
 See [experiment_log.md](experiment_log.md) for the complete experiment history, loop-by-loop scorecard, and falsified hypotheses.

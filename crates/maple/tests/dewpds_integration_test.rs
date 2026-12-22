@@ -5054,3 +5054,198 @@ void bad_45(int sock) {
         "Expected FormatString on C _45 2-hop variadic sink; got: {c45:?}"
     );
 }
+
+#[test]
+fn loop22_precision_and_recall_suite() {
+    // 1. Java `_21` `while` loop `record_calls_in_stmts` must NOT regress `CWE-129` good (0 FP) or `CWE-89` bad (TP).
+    let java_21_good = r#"
+public class Loop21Good {
+    private boolean flag = false;
+    private void goodSink(int data) {
+        if (flag) {
+            int[] arr = null;
+            if (data >= 0) {
+                arr = new int[data];
+            } else {
+                System.out.println("neg");
+            }
+            arr[0] = 5;
+        }
+    }
+    public void good(String qs) {
+        int data = 2;
+        java.util.StringTokenizer st = new java.util.StringTokenizer(qs, "&");
+        while (st.hasMoreTokens()) {
+            String tok = st.nextToken();
+            if (tok.startsWith("id=")) {
+                data = 2;
+                break;
+            }
+        }
+        flag = false;
+        goodSink(data);
+    }
+}
+"#;
+    let j21g = scan_one("Loop21Good.java", "java", java_21_good);
+    assert!(
+        j21g.is_empty(),
+        "Java _21 good with while-break loop must yield 0 FPs; got: {j21g:?}"
+    );
+
+    // 2. C `do { scanf; } while (len < MIN || len > MAX);` must preserve exit refinement (0 FP on CASTLE-787-9 shape).
+    let c_do_while_bounded = r#"
+void helper(char buf[], int len) {
+    for (int i = 0; i < len; i++) {
+        buf[i] = 'a';
+    }
+    buf[len] = '\0';
+}
+int main(void) {
+    int length = 0;
+    char pwd[17];
+    do {
+        scanf("%9d", &length);
+    } while (length < 8 || length > 16);
+    helper(pwd, length);
+    return 0;
+}
+"#;
+    let cdw = scan_one("castle_bounded.c", "c", c_do_while_bounded);
+    assert!(
+        cdw.is_empty(),
+        "Bounded do-while scanf loop must refine exit range and yield 0 FPs; got: {cdw:?}"
+    );
+
+    // 3. PHP OOP constructor direct-external field & associative/indexed array getter propagation (TP + safe = 0 FP).
+    let php_oop_bad = r#"<?php
+class InputClassic {
+    private $input;
+    public function __construct() {
+        $this->input = $_GET['UserData'];
+    }
+    public function getInput() {
+        return $this->input;
+    }
+}
+class InputAssoc {
+    private $input;
+    public function __construct() {
+        $this->input = array();
+        $this->input['safe'] = 'ok';
+        $this->input['real'] = $_GET['UserData'];
+    }
+    public function getReal() {
+        return $this->input['real'];
+    }
+    public function getSafe() {
+        return $this->input['safe'];
+    }
+}
+$a = new InputClassic();
+$t1 = $a->getInput();
+$q1 = "SELECT * FROM users WHERE name = '" . $t1 . "'";
+mysql_query($q1);
+$b = new InputAssoc();
+$t2 = $b->getReal();
+$q2 = "SELECT * FROM users WHERE name = '" . $t2 . "'";
+mysql_query($q2);
+$s = $b->getSafe();
+$q3 = "SELECT * FROM users WHERE name = '" . $s . "'";
+mysql_query($q3);
+?>"#;
+    let po = scan_one("php_oop.php", "php", php_oop_bad);
+    let sql_hits: Vec<_> = po
+        .iter()
+        .filter(|f| f.violation() == ViolationKind::SqlInjection)
+        .collect();
+    assert_eq!(
+        sql_hits.len(),
+        2,
+        "Expected exactly 2 PHP OOP SQLi findings (classic + real assoc key, NOT safe key); got: {po:?}"
+    );
+
+    // 4. C `CWE-124` `_12` negative pointer offset preserved across `if/else` join (bad = TP, good = 0 FP).
+    let c_neg_join = r#"
+void bad_underwrite_12(void) {
+    char * data;
+    char buf[100];
+    if (globalReturnsTrueOrFalse()) {
+        data = buf - 8;
+    } else {
+        data = buf;
+    }
+    char src[100];
+    memset(src, 'C', 99);
+    src[99] = '\0';
+    for (int i = 0; i < 100; i++) {
+        data[i] = src[i];
+    }
+    data[99] = '\0';
+}
+void good_underwrite_12(void) {
+    char * data;
+    char buf[100];
+    if (globalReturnsTrueOrFalse()) {
+        data = buf;
+    } else {
+        data = buf;
+    }
+    char src[100];
+    memset(src, 'C', 99);
+    src[99] = '\0';
+    strcpy(data, src);
+}
+"#;
+    let cnj = scan_one("cwe124_12.c", "c", c_neg_join);
+    assert!(
+        cnj.iter()
+            .any(|f| f.violation() == ViolationKind::BufferOverflow && f.line <= 17),
+        "Expected BufferOverflow on bad_underwrite_12; got: {cnj:?}"
+    );
+    assert!(
+        !cnj.iter().any(|f| f.line >= 18),
+        "Expected 0 FPs on good_underwrite_12; got: {cnj:?}"
+    );
+
+    // 5. W3C HTML5 standalone mXSS rules: comment breakout, XML PI/ENTITY, foreign `<svg>`/`<math>` `<style>` mXSS,
+    // and quoted `on*=` with `javascript:` URI (all TP = 1, benign CDATA/interactive onclick = 0 FP).
+    let html_tps = [
+        r#"<!DOCTYPE html><html><body><button onclick="javascript:alert(1)">ok</button></body></html>"#,
+        r#"<!DOCTYPE html><html><body><noscript><!-- </noscript><img src=x onerror=alert(1)> --></noscript></body></html>"#,
+        r#"<!DOCTYPE html><html><body><?xml-stylesheet type="text/css" href="data:,*{x:expression(write(2));}"?></body></html>"#,
+        r#"<!DOCTYPE html><html><body><math><mtext><svg><style><a title="</style><img onerror=alert(1)>"></style></svg></mtext></math></body></html>"#,
+    ];
+    for (idx, h) in html_tps.iter().enumerate() {
+        let res = scan_one(&format!("mxss_tp_{idx}.html"), "html", h);
+        assert_eq!(
+            res.len(),
+            1,
+            "Expected 1 W3C HTML5 mXSS finding for case {idx}; got: {res:?}"
+        );
+        assert_eq!(res[0].violation(), ViolationKind::CrossSiteScripting);
+    }
+    let html_safe = r#"<!DOCTYPE html><html><body><script>//<![CDATA[
+var a = 1 < 2;
+//]]></script><button onclick="handleClick()">ok</button><svg></svg><style>p { color: red; }</style></body></html>"#;
+    let hs = scan_one("mxss_safe.html", "html", html_safe);
+    assert!(
+        hs.is_empty(),
+        "Benign CDATA, normal onclick, and closed <svg></svg><style> must yield 0 FPs; got: {hs:?}"
+    );
+
+    // 6. C# `HttpUtility.UrlEncode("", Encoding.UTF8)` with empty first-arg literal must NOT synthesize FreshExt (0 FP).
+    let cs_empty_encode = r#"
+class SafeHeader {
+    public void GoodB2G(HttpResponse resp) {
+        string data = HttpUtility.UrlEncode("", Encoding.UTF8);
+        resp.AddHeader("Location", "/author.jsp?lang=" + data);
+    }
+}
+"#;
+    let ce = scan_one("SafeHeader.cs", "csharp", cs_empty_encode);
+    assert!(
+        ce.is_empty(),
+        "C# call with Const(\"\") first arg must yield 0 FPs; got: {ce:?}"
+    );
+}
