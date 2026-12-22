@@ -233,10 +233,7 @@ pub fn check_ldap_filter_breakout(tpl: &StringTemplate, span: Span, out: &mut Ve
             }
         }
     }
-    if !vuln_hole {
-        return;
-    }
-    if is_rfc4515_ldap_filter(benign.trim()) {
+    if vuln_hole && is_rfc4515_ldap_filter(benign.trim()) {
         out.push(RawFinding {
             layer: AnalysisLayer::CsmiTier1,
             violation: ViolationKind::LdapInjection,
@@ -247,7 +244,82 @@ pub fn check_ldap_filter_breakout(tpl: &StringTemplate, span: Span, out: &mut Ve
                 "CSMI M4 RFC 4515 LDAP filter interpolation with unescaped filter metacharacters"
                     .to_string(),
         });
+        return;
     }
+    check_rfc4514_ldap_dn_breakout(tpl, span, out);
+}
+
+/// M4-LDAP-DN: Formal RFC 4514 Distinguished Name breakout (`CWE-90`).
+/// Recognizes `>= 2` comma-separated `attrType=val` RDNs whose constant segments carry a standard
+/// RFC 4514/4519 hierarchical RDN suffix (`,ou=`, `,dc=`, `,o=`, `,cn=`) and an unescaped external
+/// hole sits inside an RDN value without M1/CSMI metacharacter exclusion.
+pub fn check_rfc4514_ldap_dn_breakout(tpl: &StringTemplate, span: Span, out: &mut Vec<RawFinding>) {
+    let StringTemplate::Template(segs) = tpl else {
+        return;
+    };
+    let mut benign = String::new();
+    let mut vuln_hole = false;
+    let mut has_const_hier_rdn = false;
+    // RFC 4514 §2.4 DN metacharacters (`\`, `;`, `<`, `>`, `"`) not admitted by safe identifier regexes.
+    let rfc4514_meta = CharSet::SLASH
+        .union(CharSet::SEMI)
+        .union(CharSet::LT)
+        .union(CharSet::GT)
+        .union(CharSet::DOUBLE_QUOTE);
+
+    for seg in segs {
+        match seg {
+            TemplateSeg::Lit(s) => {
+                let lo = s.to_ascii_lowercase();
+                if has_rfc4514_hier_suffix(&lo) {
+                    has_const_hier_rdn = true;
+                }
+                benign.push_str(s);
+            }
+            TemplateSeg::Hole {
+                alphabet, excluded, ..
+            } => {
+                let cur_rdn = benign.rsplit(',').next().unwrap_or(&benign);
+                let in_rdn_value = cur_rdn.contains('=');
+                if in_rdn_value
+                    && seg.is_sql_ldap_xpath_raw()
+                    && alphabet.may.intersects(rfc4514_meta)
+                    && !excluded.contains(",")
+                    && !excluded.contains("=")
+                    && !excluded.contains("+")
+                {
+                    vuln_hole = true;
+                }
+                benign.push_str("foo");
+            }
+        }
+    }
+    if vuln_hole && has_const_hier_rdn && is_rfc4514_dn_literal(benign.trim()) {
+        out.push(RawFinding {
+            layer: AnalysisLayer::CsmiTier1,
+            violation: ViolationKind::LdapInjection,
+            rule_tag: "tier1_rfc4514_ldap_dn".to_string(),
+            span,
+            line_override: None,
+            message:
+                "Tier-1 RFC 4514: LDAP Distinguished Name interpolation with unescaped DN metacharacters"
+                    .to_string(),
+        });
+    }
+}
+
+fn has_rfc4514_hier_suffix(lower: &str) -> bool {
+    for part in lower.split(',').skip(1) {
+        let t = part.trim_start();
+        if t.starts_with("ou=")
+            || t.starts_with("dc=")
+            || t.starts_with("o=")
+            || t.starts_with("cn=")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_rfc4515_ldap_filter(s: &str) -> bool {
@@ -379,7 +451,53 @@ fn count_unescaped(s: &str, target: char) -> usize {
     n
 }
 
+fn strip_xpath_func_wrapper(s: &str) -> &str {
+    let mut cur = s.trim();
+    for _ in 0..2 {
+        if let Some(lp) = cur.find('(')
+            && cur.ends_with(')')
+            && (1..=32).contains(&lp)
+        {
+            let fn_part = cur[..lp].trim();
+            let valid_fn = fn_part
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic())
+                && fn_part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'));
+            if valid_fn {
+                let mut depth = 0i32;
+                let mut balanced_to_end = true;
+                for (i, ch) in cur[lp..].char_indices() {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 && lp + i + 1 < cur.len() {
+                                balanced_to_end = false;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if balanced_to_end && depth == 0 {
+                    let inner = cur[lp + 1..cur.len() - 1].trim();
+                    if inner.starts_with('/') {
+                        cur = inner;
+                        continue;
+                    }
+                }
+            }
+        }
+        break;
+    }
+    cur
+}
+
 fn is_xpath_location_path_with_predicate(s: &str) -> bool {
+    let s = strip_xpath_func_wrapper(s);
     if !s.starts_with('/') {
         return false;
     }

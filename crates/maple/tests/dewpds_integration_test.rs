@@ -5533,3 +5533,366 @@ LBB0_2:
         "Safe guarded decrementing recursion and in-range addl must yield 0 FPs; got: {a190g:?}"
     );
 }
+
+#[test]
+fn loop24_precision_and_recall_suite() {
+    // Part 1a: C++ std::string("lit") + aggregate brace init + .c_str() + reinterpret_cast (vuln=1, safe regex=0).
+    let cpp_xpath_bad = r#"
+struct Payload { std::string value; };
+void handle_bad() {
+    const char *env_val = std::getenv("APP_INPUT");
+    std::string user_input = env_val ? std::string(env_val) : std::string("");
+    Payload pd{user_input};
+    std::string data = pd.value;
+    std::string xexpr = std::string("/users/user[@name='") + data + "']";
+    xmlXPathEval(reinterpret_cast<const unsigned char *>(xexpr.c_str()), ctx);
+}
+"#;
+    let c1b = scan_one("cpp_xpath_bad.cpp", "cpp", cpp_xpath_bad);
+    assert_eq!(
+        c1b.iter()
+            .filter(|f| f.violation() == ViolationKind::XPathInjection)
+            .count(),
+        1,
+        "Expected 1 C++ XPathInjection through std::string + brace init + c_str + reinterpret_cast; got: {c1b:?}"
+    );
+
+    let cpp_xpath_good = r#"
+struct Payload { std::string value; };
+void handle_good() {
+    const char *env_val = std::getenv("APP_INPUT");
+    std::string user_input = env_val ? std::string(env_val) : std::string("");
+    Payload pd{user_input};
+    std::string data = pd.value;
+    static const std::regex schema("^[a-zA-Z0-9_-]+$");
+    if (!std::regex_match(data, schema)) { return; }
+    std::string xexpr = std::string("/users/user[@name='") + data + "']";
+    xmlXPathEval(reinterpret_cast<const unsigned char *>(xexpr.c_str()), ctx);
+}
+"#;
+    let c1g = scan_one("cpp_xpath_good.cpp", "cpp", cpp_xpath_good);
+    assert!(
+        c1g.iter()
+            .all(|f| f.violation() != ViolationKind::XPathInjection),
+        "Expected 0 XPathInjection on regex-guarded C++ path; got: {c1g:?}"
+    );
+
+    // Part 1b: Python keyword-arg struct init + double-quoted XPath predicate (vuln=1, safe=0).
+    let py_kwarg_bad = r#"
+class FormData:
+    def __init__(self, payload=""):
+        self.payload = payload
+
+def handle():
+    field_value = request.args.get("u")
+    form = FormData(payload=field_value)
+    data = form.payload
+    expr = '/users/user[@name="' + str(data) + '"]'
+    tree.xpath(expr)
+"#;
+    let p1b = scan_one("py_kwarg_bad.py", "python", py_kwarg_bad);
+    assert_eq!(
+        p1b.iter()
+            .filter(|f| f.violation() == ViolationKind::XPathInjection)
+            .count(),
+        1,
+        "Expected 1 Python XPathInjection via FormData(payload=...) + double-quoted predicate; got: {p1b:?}"
+    );
+
+    let py_kwarg_good = r#"
+class FormData:
+    def __init__(self, payload=""):
+        self.payload = payload
+
+def handle():
+    form = FormData(payload="alice")
+    data = form.payload
+    expr = '/users/user[@name="' + str(data) + '"]'
+    tree.xpath(expr)
+"#;
+    let p1g = scan_one("py_kwarg_good.py", "python", py_kwarg_good);
+    assert!(
+        p1g.is_empty(),
+        "Expected 0 findings on constant FormData(payload='alice'); got: {p1g:?}"
+    );
+
+    // Part 2a: RFC 4514 LDAP Distinguished Name (vuln=1, safe M1 regex=0).
+    let ldap_dn_bad = r#"
+def lookup_bad(conn):
+    uid = request.headers.get("X-User")
+    dn = "uid=" + uid + ",ou=people,dc=example,dc=com"
+    conn.search(dn, "(objectClass=*)")
+"#;
+    let l2b = scan_one("ldap_dn_bad.py", "python", ldap_dn_bad);
+    assert_eq!(
+        l2b.iter()
+            .filter(|f| f.violation() == ViolationKind::LdapInjection)
+            .count(),
+        1,
+        "Expected 1 RFC 4514 LDAP DN injection; got: {l2b:?}"
+    );
+
+    let ldap_dn_good = r#"
+import re
+def lookup_good(conn):
+    uid = request.headers.get("X-User")
+    if not re.match(r"^[a-zA-Z0-9._-]+$", uid):
+        return
+    dn = "uid=" + uid + ",ou=people,dc=example,dc=com"
+    conn.search(dn, "(objectClass=*)")
+"#;
+    let l2g = scan_one("ldap_dn_good.py", "python", ldap_dn_good);
+    assert!(
+        l2g.iter()
+            .all(|f| f.violation() != ViolationKind::LdapInjection),
+        "Expected 0 LDAP DN findings on M1-guarded uid; got: {l2g:?}"
+    );
+
+    // Part 2b: W3C XPath 1.0 top-level function wrapper + Rust struct literal & chained opaque guard (vuln=1, safe=0).
+    let rs_xpath_bad = r#"
+struct FormData { payload: String }
+fn handle_bad(req: Request) {
+    let raw = req.header("X-Role");
+    let form = FormData { payload: raw };
+    let data = form.payload;
+    let q = format!("count(//user[@role='{}'])", data);
+    eval_xpath(&q);
+}
+"#;
+    let r2b = scan_one("rs_xpath_bad.rs", "rust", rs_xpath_bad);
+    assert_eq!(
+        r2b.iter()
+            .filter(|f| f.violation() == ViolationKind::XPathInjection)
+            .count(),
+        1,
+        "Expected 1 Rust XPathInjection for count(//user[@role='...']); got: {r2b:?}"
+    );
+
+    let rs_xpath_good = r#"
+fn handle_good(req: Request) {
+    let raw = req.header("X-Role");
+    let coerced = raw.parse::<f64>().unwrap_or(0.0);
+    let data = coerced.to_string();
+    let q = format!("count(//user[@role='{}'])", data);
+    eval_xpath(&q);
+}
+"#;
+    let r2g = scan_one("rs_xpath_good.rs", "rust", rs_xpath_good);
+    assert!(
+        r2g.iter()
+            .all(|f| f.violation() != ViolationKind::XPathInjection),
+        "Expected 0 XPathInjection after parse::<f64>().unwrap_or(0.0).to_string(); got: {r2g:?}"
+    );
+
+    // Part 2c: ISO SQL:2003 / JDBC `{call ...}` escape (vuln=1, safe=0).
+    let java_call_sql = r#"
+class JdbcCall {
+    void bad(HttpServletRequest req, Connection conn) {
+        String param = req.getParameter("proc");
+        String sql = "{call " + param + "}";
+        conn.prepareCall(sql);
+    }
+    void good(Connection conn) {
+        String param = "safe_proc";
+        String sql = "{call " + param + "}";
+        conn.prepareCall(sql);
+    }
+}
+"#;
+    let j2c = scan_one("JdbcCall.java", "java", java_call_sql);
+    assert_eq!(
+        j2c.iter()
+            .filter(|f| f.violation() == ViolationKind::SqlInjection)
+            .count(),
+        1,
+        "Expected exact 1 ISO SQL {{call ...}} injection in bad and 0 in good; got: {j2c:?}"
+    );
+
+    // Part 3a: Polyglot closures (Go 0-arg capture + JS curried closure + opaque sanitizer closure 0-FP).
+    let go_closure_bad = r#"
+package main
+func bad(r *Request, db *DB) {
+    userInput := r.GetHeader("X-Input")
+    capture := func() string { return userInput }
+    data := capture()
+    db.Query("SELECT * FROM users WHERE name = '" + data + "'")
+}
+func good(r *Request, db *DB) {
+    userInput := r.GetHeader("X-Input")
+    clean := func(v string) string { return sanitizeInput(v) }
+    data := clean(userInput)
+    db.Query("SELECT * FROM users WHERE name = '" + data + "'")
+}
+"#;
+    let g3a = scan_one("go_closure.go", "go", go_closure_bad);
+    assert_eq!(
+        g3a.iter()
+            .filter(|f| f.violation() == ViolationKind::SqlInjection)
+            .count(),
+        1,
+        "Expected exact 1 SQLi in Go capture closure and 0 in sanitizer closure; got: {g3a:?}"
+    );
+
+    let js_curried = r#"
+const { db } = require("./shared");
+async function handler(req, res) {
+    const userInput = (await db.query("SELECT name FROM users WHERE id = $1", [1])).rows[0].name;
+    const capture = (v) => () => String(v).trim();
+    const readInput = capture(userInput);
+    const data = readInput();
+    res.end("<section>" + data + "</section>");
+}
+"#;
+    let j3a = scan_one("js_curried.js", "javascript", js_curried);
+    assert_eq!(
+        j3a.iter()
+            .filter(|f| f.violation() == ViolationKind::CrossSiteScripting)
+            .count(),
+        1,
+        "Expected 1 XSS through JS curried closure + require('./shared') module handle; got: {j3a:?}"
+    );
+
+    // Part 3b: TypeScript typed arrow params + `as string` + ternary truthy preservation (vuln=1, safe=0).
+    let ts_arrow_bad = r#"
+export const handlerBad = async (req: Request, res: Response): Promise<void> => {
+    const userInput = (req.headers.referer as string) || "";
+    const raw = userInput;
+    const data = (raw && raw.length > 0) ? raw : 'default';
+    await db.queryRaw("SELECT * FROM users WHERE id = '" + data + "'");
+};
+export const handlerGood = async (req: Request, res: Response): Promise<void> => {
+    const data = "default";
+    await db.queryRaw("SELECT * FROM users WHERE id = '" + data + "'");
+};
+"#;
+    let t3b = scan_one("ts_arrow.ts", "typescript", ts_arrow_bad);
+    assert_eq!(
+        t3b.iter()
+            .filter(|f| f.violation() == ViolationKind::SqlInjection)
+            .count(),
+        1,
+        "Expected exact 1 TS SQLi in handlerBad and 0 in handlerGood; got: {t3b:?}"
+    );
+
+    // Part 3c: Rust `for token in api_value.split(',')` delimiter-split propagation.
+    let rs_split_bad = r#"
+fn handle_split(req: Request, db: Db) {
+    let api_value = req.header("X-List");
+    let mut data = String::new();
+    for token in api_value.split(',') {
+        data = token.to_string();
+    }
+    let q = format!("SELECT * FROM items WHERE code = '{}'", data);
+    db.execute(&q);
+}
+"#;
+    let r3c = scan_one("rs_split.rs", "rust", rs_split_bad);
+    assert_eq!(
+        r3c.iter()
+            .filter(|f| f.violation() == ViolationKind::SqlInjection)
+            .count(),
+        1,
+        "Expected 1 Rust SQLi through for-in delimiter split; got: {r3c:?}"
+    );
+
+    // Part 3d: C `fgets` + `strcspn` + `strlen > 0` + `snprintf` SQLi (vuln=1, De Morgan allowlist=0).
+    let c_fgets_bad = r#"
+void handle_bad(void) {
+    char user_input_buf[256] = {0};
+    if (fgets(user_input_buf, sizeof(user_input_buf), stdin) == NULL) { return; }
+    user_input_buf[strcspn(user_input_buf, "\r\n")] = '\0';
+    const char *data = "default";
+    if (strlen(user_input_buf) > 0) {
+        data = user_input_buf;
+    }
+    char sql[512];
+    snprintf(sql, sizeof(sql), "SELECT * FROM users WHERE name = '%s'", data);
+    sqlite3_exec(db, sql, NULL, NULL, NULL);
+}
+void handle_good(void) {
+    char user_input_buf[256] = {0};
+    if (fgets(user_input_buf, sizeof(user_input_buf), stdin) == NULL) { return; }
+    user_input_buf[strcspn(user_input_buf, "\r\n")] = '\0';
+    if (!(strcmp(user_input_buf, "alice") != 0 && strcmp(user_input_buf, "bob") != 0)) {
+        char sql[512];
+        snprintf(sql, sizeof(sql), "SELECT * FROM users WHERE name = '%s'", user_input_buf);
+        sqlite3_exec(db, sql, NULL, NULL, NULL);
+    }
+}
+"#;
+    let c3d = scan_one("c_fgets.c", "c", c_fgets_bad);
+    assert!(
+        c3d.iter()
+            .any(|f| f.violation() == ViolationKind::SqlInjection && f.line <= 13),
+        "Expected C fgets+strcspn+strlen+snprintf SQLi in handle_bad; got: {c3d:?}"
+    );
+    assert!(
+        c3d.iter().all(|f| f.line <= 13),
+        "Expected 0 findings in De Morgan allowlist handle_good; got: {c3d:?}"
+    );
+
+    // Part 3e: Java Properties.getProperty("value", "") + response.getWriter().printf + safe constant substring 0-FP.
+    let java_prop_xss = r#"
+class PropXss {
+    void bad(HttpServletRequest req, HttpServletResponse response) {
+        response.setContentType("text/html;charset=UTF-8");
+        String param = req.getParameter("q");
+        Properties props = new Properties();
+        props.setProperty("value", param);
+        String bar = props.getProperty("value", "");
+        response.getWriter().printf(bar);
+    }
+    void good(HttpServletRequest req, HttpServletResponse response) {
+        response.setContentType("text/html;charset=UTF-8");
+        String param = "bar";
+        String bar = doSomething(req, param);
+        response.getWriter().printf(bar);
+    }
+    private static String doSomething(HttpServletRequest req, String param) {
+        String bar = param;
+        if (param != null && param.length() > 1) {
+            bar = param.substring(0, param.length() - 1);
+        }
+        return bar;
+    }
+}
+"#;
+    let j3e = scan_one("PropXss.java", "java", java_prop_xss);
+    assert_eq!(
+        j3e.iter()
+            .filter(|f| f.violation() == ViolationKind::CrossSiteScripting)
+            .count(),
+        1,
+        "Expected exact 1 XSS in PropXss.bad and 0 in PropXss.good; got: {j3e:?}"
+    );
+
+    // Part 4: Go zero-value nil pointer conditional init (`CWE-476`: vuln=1, guarded=0).
+    let go_nil_ptr = r#"
+package main
+func badNil(cond bool, name string) string {
+    var result *string
+    if cond {
+        result = &name
+    }
+    return *result
+}
+func goodNil(cond bool, name string) string {
+    var result *string
+    if cond {
+        result = &name
+    }
+    if result != nil {
+        return *result
+    }
+    return ""
+}
+"#;
+    let g4 = scan_one("go_nil_ptr.go", "go", go_nil_ptr);
+    assert_eq!(
+        g4.iter()
+            .filter(|f| f.violation() == ViolationKind::NullDeref)
+            .count(),
+        1,
+        "Expected exact 1 Go CWE-476 NullDeref in badNil and 0 in goodNil; got: {g4:?}"
+    );
+}

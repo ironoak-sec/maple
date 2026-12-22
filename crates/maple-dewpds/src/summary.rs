@@ -104,6 +104,8 @@ pub struct FnSummary {
 #[derive(Clone, Debug, Default)]
 pub struct StructSchema {
     pub fields: BTreeMap<String, BTreeMap<String, HirType>>,
+    /// Declared field order per struct/class for C++ aggregate brace-init & positional constructors.
+    pub field_order: BTreeMap<String, Vec<String>>,
     pub struct_sizes: BTreeMap<String, usize>,
     /// Class inheritance map (`Derived -> [Base...]`) for CHA/RTA dispatch.
     pub class_bases: BTreeMap<String, Vec<String>>,
@@ -118,9 +120,13 @@ impl StructSchema {
                 self.class_bases.insert(cls.name.clone(), cls.bases.clone());
             }
             let entry = self.fields.entry(cls.name.clone()).or_default();
+            let order_entry = self.field_order.entry(cls.name.clone()).or_default();
             let mut total_bytes = 0usize;
             let last_idx = cls.fields.len().saturating_sub(1);
             for (idx, f) in cls.fields.iter().enumerate() {
+                if !f.name.is_empty() && !order_entry.contains(&f.name) {
+                    order_entry.push(f.name.clone());
+                }
                 if let Some(ref ty_str) = f.ty {
                     let mut parsed = parse_type(language, ty_str);
                     // Pre-C99 Flexible Array Member exemption on final struct field (`cap <= 1`).
@@ -279,6 +285,50 @@ impl StructSchema {
                         i = j;
                         continue;
                     }
+                } else if is_c_struct_kw(tok) {
+                    let mut j = i;
+                    while j < n && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let tag_start = j;
+                    while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                        j += 1;
+                    }
+                    let tag_name = &source[tag_start..j];
+                    while j < n && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if !tag_name.is_empty() && j < n && bytes[j] == b'{' {
+                        let body_start = j + 1;
+                        let mut depth = 1usize;
+                        j += 1;
+                        while j < n && depth > 0 {
+                            match bytes[j] {
+                                b'{' => depth += 1,
+                                b'}' => depth -= 1,
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        if depth == 0 && j > body_start {
+                            let inner = &source[body_start..j - 1];
+                            let order_entry =
+                                self.field_order.entry(tag_name.to_string()).or_default();
+                            for decl in inner.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+                                if decl.contains('(') || decl.contains('{') {
+                                    continue;
+                                }
+                                let clean_decl = decl.split('=').next().unwrap_or(decl).trim();
+                                if let Some((_ty_s, fname)) = split_c_field_decl(clean_decl)
+                                    && !order_entry.contains(&fname)
+                                {
+                                    order_entry.push(fname);
+                                }
+                            }
+                        }
+                        i = j;
+                        continue;
+                    }
                 }
             } else {
                 i += 1;
@@ -292,6 +342,14 @@ impl StructSchema {
                 .entry(cls.clone())
                 .or_default()
                 .extend(flds.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        for (cls, order) in &other.field_order {
+            let dst = self.field_order.entry(cls.clone()).or_default();
+            for fname in order {
+                if !dst.contains(fname) {
+                    dst.push(fname.clone());
+                }
+            }
         }
         for (cls, &sz) in &other.struct_sizes {
             self.struct_sizes.insert(cls.clone(), sz);
@@ -307,6 +365,7 @@ impl StructSchema {
 pub struct SummaryTable {
     pub by_file: BTreeMap<(usize, Option<String>, String), FnSummary>,
     pub by_qualified: BTreeMap<(Option<String>, String), FnSummary>,
+    pub ambiguous_qualified: BTreeSet<(Option<String>, String)>,
     pub by_name: BTreeMap<String, FnSummary>,
     pub ambiguous_names: BTreeSet<String>,
     pub structs: StructSchema,
@@ -322,18 +381,18 @@ impl SummaryTable {
             ),
             summary.clone(),
         );
-        self.by_qualified.insert(
-            (summary.class_name.clone(), summary.name.clone()),
-            summary.clone(),
-        );
-        if self.by_name.contains_key(&summary.name) {
-            let prev_cls = self
-                .by_name
-                .get(&summary.name)
-                .and_then(|s| s.class_name.as_deref());
-            if prev_cls != summary.class_name.as_deref() {
-                self.ambiguous_names.insert(summary.name.clone());
-            }
+        let qkey = (summary.class_name.clone(), summary.name.clone());
+        if let Some(prev) = self.by_qualified.get(&qkey)
+            && prev.file_id != summary.file_id
+        {
+            self.ambiguous_qualified.insert(qkey.clone());
+        }
+        self.by_qualified.insert(qkey, summary.clone());
+        if let Some(prev) = self.by_name.get(&summary.name)
+            && (prev.class_name.as_deref() != summary.class_name.as_deref()
+                || prev.file_id != summary.file_id)
+        {
+            self.ambiguous_names.insert(summary.name.clone());
         }
         self.by_name.insert(summary.name.clone(), summary);
     }
@@ -370,16 +429,16 @@ impl SummaryTable {
     /// Looks up a function/method summary with CHA/RTA base-class traversal.
     pub fn lookup(&self, class_hint: Option<&str>, fn_name: &str) -> Option<&FnSummary> {
         if let Some(cls) = class_hint {
-            if let Some(s) = self
-                .by_qualified
-                .get(&(Some(cls.to_string()), fn_name.to_string()))
+            let k1 = (Some(cls.to_string()), fn_name.to_string());
+            if !self.ambiguous_qualified.contains(&k1)
+                && let Some(s) = self.by_qualified.get(&k1)
             {
                 return Some(s);
             }
             if let Some(short) = cls.rsplit('.').next() {
-                if let Some(s) = self
-                    .by_qualified
-                    .get(&(Some(short.to_string()), fn_name.to_string()))
+                let k2 = (Some(short.to_string()), fn_name.to_string());
+                if !self.ambiguous_qualified.contains(&k2)
+                    && let Some(s) = self.by_qualified.get(&k2)
                 {
                     return Some(s);
                 }
@@ -395,9 +454,9 @@ impl SummaryTable {
                         if let Some(bases) = self.structs.class_bases.get(cur) {
                             for b in bases {
                                 let b_short = b.rsplit('.').next().unwrap_or(b);
-                                if let Some(s) = self
-                                    .by_qualified
-                                    .get(&(Some(b_short.to_string()), fn_name.to_string()))
+                                let kb = (Some(b_short.to_string()), fn_name.to_string());
+                                if !self.ambiguous_qualified.contains(&kb)
+                                    && let Some(s) = self.by_qualified.get(&kb)
                                 {
                                     return Some(s);
                                 }
@@ -415,7 +474,12 @@ impl SummaryTable {
         if !self.ambiguous_names.contains(fn_name) {
             return self.by_name.get(fn_name);
         }
-        self.by_qualified.get(&(None, fn_name.to_string()))
+        let k_none = (None, fn_name.to_string());
+        if !self.ambiguous_qualified.contains(&k_none) {
+            self.by_qualified.get(&k_none)
+        } else {
+            None
+        }
     }
 }
 

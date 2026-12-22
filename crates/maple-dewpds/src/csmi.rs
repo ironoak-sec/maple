@@ -494,6 +494,11 @@ pub fn check_sql_template_breakout(tpl: &StringTemplate, span: Span, out: &mut V
         }
     }
 
+    // ISO SQL:2003 / JDBC `{call <proc>}` and `{? = call <proc>}` escape syntax (`CWE-89`).
+    if check_iso_sql_call_escape(segs, &benign, span, out) {
+        return;
+    }
+
     if !has_external_hole || hole_positions.is_empty() || !looks_like_sql_dml_prefix(&benign) {
         return;
     }
@@ -642,6 +647,66 @@ pub fn check_sql_template_breakout(tpl: &StringTemplate, span: Span, out: &mut V
             return;
         }
     }
+}
+
+/// ISO SQL:2003 / JDBC `{call <proc>}` and `{? = call <proc>}` escape syntax oracle (`CWE-89`).
+fn check_iso_sql_call_escape(
+    segs: &[TemplateSeg],
+    benign: &str,
+    span: Span,
+    out: &mut Vec<RawFinding>,
+) -> bool {
+    let trimmed = benign.trim();
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+        return false;
+    }
+    let mut inner = trimmed[1..trimmed.len() - 1].trim();
+    if let Some(after_q) = inner.strip_prefix('?') {
+        let after_q = after_q.trim_start();
+        if let Some(after_eq) = after_q.strip_prefix('=') {
+            inner = after_eq.trim_start();
+        }
+    }
+    let inner_lo = inner.to_ascii_lowercase();
+    if !(inner_lo.starts_with("call ") || inner_lo.starts_with("call\t")) {
+        return false;
+    }
+    let call_meta = CharSet::PAREN
+        .union(CharSet::SPACE)
+        .union(CharSet::SEMI)
+        .union(CharSet::SINGLE_QUOTE);
+    let mut saw_call_lit = false;
+    for seg in segs {
+        match seg {
+            TemplateSeg::Lit(s) => {
+                let lo = s.to_ascii_lowercase();
+                if lo.contains("call ") || lo.contains("call\t") {
+                    saw_call_lit = true;
+                }
+            }
+            TemplateSeg::Hole {
+                alphabet, excluded, ..
+            } => {
+                if saw_call_lit
+                    && seg.is_sql_ldap_xpath_raw()
+                    && alphabet.may.intersects(call_meta)
+                    && !excluded.contains("'")
+                    && !excluded.contains(")")
+                {
+                    out.push(RawFinding {
+                        layer: AnalysisLayer::CsmiTier1,
+                        violation: ViolationKind::SqlInjection,
+                        rule_tag: "tier1_iso_sql_call_escape".to_string(),
+                        span,
+                        line_override: None,
+                        message: "Tier-1 ISO SQL / JDBC `{call ...}` escape interpolated with unvalidated external input".to_string(),
+                    });
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Returns `true` iff `s` contains a genuine HTML opening tag `<[a-zA-Z][a-zA-Z0-9-]*[\s/>]`

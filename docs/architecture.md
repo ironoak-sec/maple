@@ -42,7 +42,7 @@ flowchart TB
 | :--- | :--- |
 | `crates/maple-core` | Core findings/SARIF/severity types, sealed international standards (`axioms.rs`), and Ironoak workspace loader |
 | `crates/maple-dewpds` | Unified DE-WPDS engine (`domain.rs`, `engine.rs`, `epistemic.rs`, `csmi.rs`, `tier1_oracles.rs`, `summary.rs`, `delta.rs`, `asm_x86.rs`, `c_headers.rs`) |
-| `crates/maple` | Safe facade, `maple scan` & `maple diff` CLI, SARIF 2.1.0 serializer, Sealed Hard Gate 2 (`alpha_equivalence_test.rs`), and 30 integration suites (`dewpds_integration_test.rs`) |
+| `crates/maple` | Safe facade, `maple scan` & `maple diff` CLI, SARIF 2.1.0 serializer, Sealed Hard Gate 2 (`alpha_equivalence_test.rs`), and 31 integration suites (`dewpds_integration_test.rs`) |
 
 ---
 
@@ -82,14 +82,14 @@ Runs differential epistemic witnessing over `git diff base...head` (`Δ-Axioms 1
 
 ---
 
-## 4. Empirical Verification Summary (Loop 23)
+## 4. Empirical Verification Summary (Loop 24)
 
-- **Full 204,626-Case `ironoak-sast-bench` (Strict CWE, Official `evaluate.py`, `5m05s`):**
-  - **Overall:** **`60.8%` TPR (`62,186` TP) | `0.3%` FPR (`287` FP) | `99.5%` Precision | `75.5%` F1 | `+60.5%` Youden**
-  - **Independent Only (`203,006` cases):** **`61.2%` TPR | `0.3%` FPR | `99.6%` Precision | `75.8%` F1 | `+61.0%` Youden**
+- **Full 204,626-Case `ironoak-sast-bench` (Strict CWE, Official `evaluate.py`, `4m55s`):**
+  - **Overall:** **`61.2%` TPR (`62,640` TP) | `0.3%` FPR (`266` FP) | `99.6%` Precision | `75.8%` F1 | `+61.0%` Youden**
+  - **Independent Only (`203,006` cases):** **`61.7%` TPR | `0.2%` FPR | `99.6%` Precision | `76.2%` F1 | `+61.4%` Youden**
   - **All 4 NIST Juliet Suites (`142,216` cases):** `57,001` TP / `8` FP (`99.986%` Precision, `0.0%` FPR across `juliet_java` `+80.9%` at `0` FP, `juliet_c_cpp` `+80.9%` at `3` FP, `juliet_csharp_full` `+78.9%` at `5` FP, `juliet_csharp` `+51.1%` at `0` FP).
-  - **Pure-ISA x86_64 Assembly (`compiled_asm`, `1,146` cases):** **`45.1%` TPR | `0.0%` FPR (`0` FP) | `100.0%` Precision | `+45.1%` Youden**.
-- **36 Production Open-Source Frameworks (`40,055` files / `115,868` functions across 12 languages, `2m19s`):**
-  - **`438` total alerts (`0.0109` alerts/file), `0` crashes, `0` timeouts, `15/36` frameworks at exact `0` alerts.**
+  - **Pure-ISA x86_64 Assembly (`compiled_asm`, `1,146` cases):** **`46.8%` TPR | `0.0%` FPR (`0` FP) | `100.0%` Precision | `+46.8%` Youden**.
+- **36 Production Open-Source Frameworks (`40,055` files / `115,868` functions across 12 languages, `2m13s`):**
+  - **`439` total alerts (`0.0110` alerts/file), `0` crashes, `0` timeouts, `15/36` frameworks at exact `0` alerts.**
 
 See [experiment_log.md](experiment_log.md) for the complete experiment history, loop-by-loop scorecard, and falsified hypotheses.

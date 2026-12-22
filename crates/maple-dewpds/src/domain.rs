@@ -1594,6 +1594,8 @@ pub struct AbstractVal {
     pub from_limit_const: bool,
     /// True if a tracked C/C++ heap allocation was passed as a raw pointer argument to any call (strict CWE-401 deref-only gate).
     pub passed_raw_to_call: bool,
+    /// Go Language Spec §The zero value: local `var p *T` initialized to `nil` without explicit init.
+    pub go_zero_nil_ptr: bool,
     /// Source string variable name parsed inside a `try` block (`int? parsedNum = int.Parse(data);`) so `if (parsedNum != null)` narrows `data` to `CharSet::NUMERIC`.
     pub parsed_from_var: Option<String>,
 }
@@ -1678,6 +1680,7 @@ impl AbstractVal {
             has_neg_ptr_offset: false,
             from_limit_const: false,
             passed_raw_to_call: false,
+            go_zero_nil_ptr: false,
             parsed_from_var: None,
         }
     }
@@ -1835,6 +1838,9 @@ impl AbstractVal {
             checked_nonzero: self.checked_nonzero && other.checked_nonzero,
             opaque_guarded: self.opaque_guarded && other.opaque_guarded,
             go_err_maybe_nil_ptr: self.go_err_maybe_nil_ptr || other.go_err_maybe_nil_ptr,
+            go_zero_nil_ptr: (self.go_zero_nil_ptr || other.go_zero_nil_ptr)
+                && !(matches!(self.typestate, Typestate::Live { .. })
+                    && matches!(other.typestate, Typestate::Live { .. })),
             alloc_id: match (self.alloc_id, other.alloc_id) {
                 (Some(a), Some(b)) if a == b => Some(a),
                 (Some(a), None)
