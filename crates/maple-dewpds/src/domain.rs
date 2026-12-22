@@ -1583,6 +1583,10 @@ pub struct AbstractVal {
     pub sym_sizeof_factor: Option<(i128, String)>,
     /// Canonical opaque element type `T` for a buffer allocated with `N * sizeof(T)`.
     pub sym_sizeof_type: Option<String>,
+    /// True if pointer had a negative offset (`p = buf - k`) preserved across `Null | Uninit` joins (`CWE-124`/`127`).
+    pub has_neg_ptr_offset: bool,
+    /// True if integer value derives from an explicit ISO C limit constant (`CHAR_MAX`/`SHRT_MAX`/`INT_MAX`).
+    pub from_limit_const: bool,
 }
 
 impl Default for AbstractVal {
@@ -1659,6 +1663,8 @@ impl AbstractVal {
             may_hit_type_min: false,
             sym_sizeof_factor: None,
             sym_sizeof_type: None,
+            has_neg_ptr_offset: false,
+            from_limit_const: false,
         }
     }
 
@@ -1995,6 +2001,12 @@ impl AbstractVal {
             } else {
                 None
             },
+            has_neg_ptr_offset: (self.has_neg_ptr_offset && other.has_neg_ptr_offset)
+                || (self.has_neg_ptr_offset
+                    && matches!(other.typestate, Typestate::Null | Typestate::Uninit))
+                || (other.has_neg_ptr_offset
+                    && matches!(self.typestate, Typestate::Null | Typestate::Uninit)),
+            from_limit_const: self.from_limit_const || other.from_limit_const,
         }
     }
 }
@@ -2022,6 +2034,8 @@ pub struct Env {
     pub written_in_any_branch: BTreeSet<String>,
     /// Buffers with at least one indexed element store (`arr[i] = ...`) anywhere in the current function.
     pub index_written_in_fn: BTreeSet<String>,
+    /// Struct/object variables with at least one direct field store (`s.f = ...`) anywhere in the current function.
+    pub field_written_in_fn: BTreeSet<String>,
     pub next_alloc_id: u32,
     pub in_conditional_branch: bool,
     /// Active C/C++ preprocessor `#ifdef/#else` arm commitments `(block_id -> arm_id)`.
@@ -2064,6 +2078,7 @@ impl Env {
             addr_or_cond_assigned: BTreeSet::new(),
             written_in_any_branch: BTreeSet::new(),
             index_written_in_fn: BTreeSet::new(),
+            field_written_in_fn: BTreeSet::new(),
             next_alloc_id: 1,
             in_conditional_branch: false,
             pp_committed: std::collections::HashMap::new(),
@@ -2182,6 +2197,11 @@ impl Env {
             index_written_in_fn: self
                 .index_written_in_fn
                 .union(&other.index_written_in_fn)
+                .cloned()
+                .collect(),
+            field_written_in_fn: self
+                .field_written_in_fn
+                .union(&other.field_written_in_fn)
                 .cloned()
                 .collect(),
             next_alloc_id: self.next_alloc_id.max(other.next_alloc_id),

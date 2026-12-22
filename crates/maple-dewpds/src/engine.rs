@@ -776,6 +776,7 @@ fn analyze_function(
     env.addr_or_cond_assigned.clear();
     env.written_in_any_branch.clear();
     env.index_written_in_fn.clear();
+    env.field_written_in_fn.clear();
     env.guard_worlds.clear();
     env.go_err_pairs.clear();
     env.go_err_active_nonnull.clear();
@@ -804,6 +805,7 @@ fn analyze_function(
         collect_addr_cond_and_for_assigned(&f.body, &mut env.addr_or_cond_assigned);
         collect_branch_written_vars(&f.body, false, &mut env.written_in_any_branch);
         collect_index_written_bases(&f.body, &mut env.index_written_in_fn);
+        collect_field_written_bases(&f.body, &mut env.field_written_in_fn);
         collect_unresolved_call_arg_vars(
             &f.body,
             &fae.ws.summaries,
@@ -2071,7 +2073,23 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                 }
                 v
             } else {
-                make_uninit_decl_val(ctx, parsed_ty.as_ref(), ty.as_deref())
+                let mut v = make_uninit_decl_val(ctx, parsed_ty.as_ref(), ty.as_deref());
+                // C++11 uniform brace-initialization (`Payload _pd{user_input};`) or direct
+                // constructor initialization (`Payload _pd(x);`) initializes the object even when
+                // lowered with `init: None`.
+                if matches!(ctx.language, "c" | "cpp")
+                    && ctx
+                        .graph_file
+                        .source
+                        .get(span.start as usize..span.end as usize)
+                        .is_some_and(|raw| raw.contains('{') || raw.contains('('))
+                {
+                    v.elements_uninit = false;
+                    if v.typestate == Typestate::Uninit {
+                        v.typestate = Typestate::Unknown;
+                    }
+                }
+                v
             };
             if !ctx.in_top_level
                 && let HirTarget::Ident(vname) = target
@@ -2452,6 +2470,9 @@ fn make_uninit_decl_val(
                 AllocOrigin::Stack
             };
             v.may_be_non_heap = true;
+            if matches!(ctx.language, "c" | "cpp") && !ctx.in_top_level && !is_static_or_extern {
+                v.elements_uninit = true;
+            }
             v.typestate = Typestate::Live {
                 cap_bytes: None,
                 cap_elems: None,
@@ -2469,6 +2490,16 @@ fn make_uninit_decl_val(
         {
             v.typestate = Typestate::Uninit;
             v.may_be_uninit = true;
+        } else if matches!(ctx.language, "c" | "cpp")
+            && !ctx.in_top_level
+            && !is_static_or_extern
+            && ty.kind == HirTypeKind::Named
+            && !ty.is_pointer()
+            && !ty.is_array()
+            && !ty.raw.contains('<')
+            && !ty.raw.contains("::")
+        {
+            v.elements_uninit = true;
         }
     }
     v
@@ -2766,9 +2797,9 @@ fn bind_target(
         }
         HirTarget::Field { base, field } => {
             if matches!(ctx.language, "c" | "cpp")
-                && let HirExpr::Index { base: arr, .. } = base.as_ref()
-                && let HirExpr::Ident { name, .. } = arr.as_ref()
-                && let Some(av) = env.vars.get_mut(name)
+                && let Some(root_name) = root_ident_of_expr(base)
+                && let Some(av) = env.vars.get_mut(root_name)
+                && (!av.is_pointer || matches!(base.as_ref(), HirExpr::Index { .. }))
             {
                 av.elements_uninit = false;
             }
@@ -5676,6 +5707,55 @@ fn eval_expr_inner(
             }
             let bv = eval_expr(base, env, ctx);
             if ctx.emit_findings {
+                // C/C++ CWE-457: direct public data-member read on an uninitialized local POD struct
+                // (`twoIntsStruct data; printIntLine(data.intOne);`) or uninitialized struct array element
+                // (`data[i].intOne`). Never fires on method calls (`eval_call` does not evaluate `HirExpr::Field`)
+                // or structs with any field/index write anywhere in the function.
+                if matches!(ctx.language, "c" | "cpp") && !env.in_conditional_branch {
+                    if let HirExpr::Ident { name, .. } = base.as_ref()
+                        && !env.suppress_uninit
+                        && bv.elements_uninit
+                        && !bv.is_pointer
+                        && !bv.hir_type.as_ref().is_some_and(|t| t.is_array())
+                        && !env.addr_or_cond_assigned.contains(name)
+                        && !env.written_in_any_branch.contains(name)
+                        && !env.field_written_in_fn.contains(name)
+                    {
+                        ctx.findings.push(RawFinding {
+                            layer: AnalysisLayer::CoreDualWpds,
+                            violation: ViolationKind::UninitRead,
+                            rule_tag: "uninit_struct_field_read".to_string(),
+                            span: *span,
+                            line_override: None,
+                            message: format!(
+                                "Layer A CWE-457: reading field `{field}` of uninitialized struct `{name}`"
+                            ),
+                        });
+                    } else if let HirExpr::Index { base: arr_base, .. } = base.as_ref()
+                        && let HirExpr::Ident { name, .. } = arr_base.as_ref()
+                        && let Some(arr_v) = env.vars.get(name)
+                        && arr_v.elements_uninit
+                        && (arr_v
+                            .hir_type
+                            .as_ref()
+                            .is_some_and(|t| t.kind == HirTypeKind::Named)
+                            || arr_v.sym_sizeof_type.is_some())
+                        && !env.addr_or_cond_assigned.contains(name)
+                        && !env.written_in_any_branch.contains(name)
+                        && !env.index_written_in_fn.contains(name)
+                    {
+                        ctx.findings.push(RawFinding {
+                            layer: AnalysisLayer::CoreDualWpds,
+                            violation: ViolationKind::UninitRead,
+                            rule_tag: "uninit_struct_array_elem_read".to_string(),
+                            span: *span,
+                            line_override: None,
+                            message: format!(
+                                "Layer A CWE-457: reading field `{field}` of uninitialized struct array `{name}`"
+                            ),
+                        });
+                    }
+                }
                 check_pointer_deref(&bv, base, *span, env, ctx);
                 check_guaranteed_null_deref(
                     &bv,
@@ -5832,12 +5912,22 @@ fn eval_expr_inner(
                         return (**stored).clone();
                     }
                     if !bv.list_elems.is_empty() {
-                        let resolved_idx = if i < 0 {
-                            (bv.list_elems.len() as i128 + i) as usize
+                        let resolved_opt = if i < 0 {
+                            if matches!(ctx.language, "python" | "ruby") {
+                                let r = bv.list_elems.len() as i128 + i;
+                                if r >= 0 { Some(r as usize) } else { None }
+                            } else {
+                                None
+                            }
                         } else {
-                            i as usize
+                            Some(i as usize)
                         };
-                        if let Some(el) = bv.list_elems.get(resolved_idx) {
+                        if let Some(resolved_idx) = resolved_opt
+                            && let Some(el) = bv.list_elems.get(resolved_idx)
+                        {
+                            if ctx.emit_findings {
+                                check_index_access(&bv, base, index, &iv, *span, env, ctx);
+                            }
                             return el.clone();
                         }
                     }
@@ -6670,6 +6760,7 @@ fn eval_ident(name: &str, span: Span, env: &mut Env, ctx: &mut AnalyzeContext<'_
                 a.is_unsigned = is_unsigned;
                 a.is_64bit = is_64bit;
                 if parse_c_limit_const(name).is_some() {
+                    a.from_limit_const = true;
                     if val > 0 {
                         a.may_hit_type_max = true;
                     } else if val < 0 || (is_unsigned && val == 0) {
@@ -6899,6 +6990,7 @@ fn eval_binary(
             pointee_var: pointee_var.clone(),
             offset_elems: new_off,
         };
+        out.has_neg_ptr_offset = new_off.must.is_some_and(|m| m.lo < 0);
         return out;
     }
 
@@ -6962,6 +7054,7 @@ fn eval_binary(
     match op {
         BinOp::Add => {
             out.num = lv.num.add_iv(rv.num);
+            out.from_limit_const = lv.from_limit_const || rv.from_limit_const;
             if lv.float_const.is_some() || rv.float_const.is_some() {
                 let lf = lv
                     .float_const
@@ -7031,6 +7124,7 @@ fn eval_binary(
         }
         BinOp::Sub => {
             out.num = lv.num.sub_iv(rv.num);
+            out.from_limit_const = lv.from_limit_const || rv.from_limit_const;
             if lv.float_const.is_some() || rv.float_const.is_some() {
                 let lf = lv
                     .float_const
@@ -7781,6 +7875,33 @@ fn eval_call(
     // 2. Irreducible ISO C memory & termination primitives (via `maple_core::axioms`).
     if recv_expr.is_none() && matches!(ctx.language, "c" | "cpp") {
         if is_c_alloc(fn_name) {
+            // ISO C CWE-467 / CWE-122: `malloc(sizeof(ptr))` allocating pointer size instead of pointee size
+            // when `ptr` is a single-indirection non-void/non-char pointer variable (`double *data; malloc(sizeof(data))`).
+            if ctx.emit_findings
+                && fn_name.starts_with('m')
+                && args.len() == 1
+                && let HirExpr::SizeOf {
+                    operand: SizeOfOperand::Expr(inner),
+                    ..
+                } = &args[0].value
+                && let HirExpr::Ident { name: ptr_n, .. } = inner.as_ref()
+                && let Some(pv) = env.vars.get(ptr_n)
+                && let Some(ref pty) = pv.hir_type
+                && pty.pointer_depth == 1
+                && !pty.is_array()
+                && !matches!(pty.kind, HirTypeKind::Void | HirTypeKind::Char)
+            {
+                ctx.findings.push(RawFinding {
+                    layer: AnalysisLayer::CoreDualWpds,
+                    violation: ViolationKind::BufferOverflow,
+                    rule_tag: "c_malloc_sizeof_ptr".to_string(),
+                    span,
+                    line_override: None,
+                    message: format!(
+                        "Layer A ISO C CWE-467/122: `malloc(sizeof({ptr_n}))` allocates pointer size instead of pointee size"
+                    ),
+                });
+            }
             return eval_c_alloc_call(fn_name, &arg_vals, type_hint, span, env, ctx);
         }
         if is_c_free(fn_name) {
@@ -7958,7 +8079,7 @@ fn eval_call(
             let parsed_cls =
                 normalize_hir_type(ctx.language, parse_type(ctx.language, new_ty_name));
             if is_arr_new
-                && parsed_cls.kind.is_primitive_scalar()
+                && (parsed_cls.kind.is_primitive_scalar() || parsed_cls.kind == HirTypeKind::Named)
                 && !raw_src.trim_end().ends_with("()")
                 && !raw_src.contains('{')
             {
@@ -8525,7 +8646,7 @@ fn eval_call(
                     cap_elems: Some(_),
                     ..
                 } if offset_elems.must.is_some_and(|m| m.lo < 0)
-            );
+            ) || (!env.in_conditional_branch && dst.has_neg_ptr_offset);
             let src_neg = matches!(
                 src.typestate,
                 Typestate::Live {
@@ -8533,7 +8654,7 @@ fn eval_call(
                     cap_elems: Some(_),
                     ..
                 } if offset_elems.must.is_some_and(|m| m.lo < 0)
-            );
+            ) || (!env.in_conditional_branch && src.has_neg_ptr_offset);
             let dst_cap_b = dst.typestate.cap_bytes_upper();
             let dst_cap_e = dst.typestate.cap_elems_upper();
             let src_cap_b = src.typestate.cap_bytes_upper();
@@ -8653,6 +8774,54 @@ fn eval_call(
                 }
             }
         }
+        // ISO C CWE-121 struct-field type overrun: `memcpy(s.field, src, sizeof(s))` (or `s->field` with `sizeof(*s)`)
+        // where `s`'s struct definition has >= 2 fields so `sizeof(s) > sizeof(s.field)` strictly!
+        if ctx.emit_findings
+            && args.len() == 3
+            && let HirExpr::Field {
+                base: fld_base,
+                field: fld_name,
+                ..
+            } = &args[0].value
+            && let HirExpr::Ident { name: s_name, .. } = fld_base.as_ref()
+            && let HirExpr::SizeOf {
+                operand: SizeOfOperand::Expr(sz_inner),
+                ..
+            } = &args[2].value
+        {
+            let sz_matches_s = match sz_inner.as_ref() {
+                HirExpr::Ident { name: sn, .. } => sn == s_name,
+                HirExpr::Deref { expr: operand, .. } => {
+                    matches!(operand.as_ref(), HirExpr::Ident { name: sn, .. } if sn == s_name)
+                }
+                _ => false,
+            };
+            if sz_matches_s
+                && let Some(sv) = env.vars.get(s_name)
+                && let Some(ty_name) = sv
+                    .class_name
+                    .as_deref()
+                    .or_else(|| sv.hir_type.as_ref().map(|t| t.raw.as_str()))
+                    .map(clean_type_name)
+                && ctx
+                    .summaries
+                    .structs
+                    .fields
+                    .get(&ty_name)
+                    .is_some_and(|flds| flds.len() >= 2 && flds.contains_key(fld_name))
+            {
+                ctx.findings.push(RawFinding {
+                    layer: AnalysisLayer::CoreDualWpds,
+                    violation: ViolationKind::BufferOverflow,
+                    rule_tag: "c_struct_field_overrun".to_string(),
+                    span,
+                    line_override: None,
+                    message: format!(
+                        "Layer A ISO C CWE-121: copying `sizeof({s_name})` into member `{s_name}.{fld_name}` of multi-field struct `{ty_name}`"
+                    ),
+                });
+            }
+        }
         // `M_C2e` 4-arg format copy `fn(dst, count, "%s", src)` (e.g. `snprintf(data, 100, "%s", source)`):
         if ctx.emit_findings
             && recv_expr.is_none()
@@ -8734,7 +8903,7 @@ fn eval_call(
                     cap_elems: Some(_),
                     ..
                 } if offset_elems.must.is_some_and(|m| m.lo < 0)
-            );
+            ) || (!env.in_conditional_branch && dst.has_neg_ptr_offset);
             let src_neg = matches!(
                 src.typestate,
                 Typestate::Live {
@@ -8742,7 +8911,7 @@ fn eval_call(
                     cap_elems: Some(_),
                     ..
                 } if offset_elems.must.is_some_and(|m| m.lo < 0)
-            );
+            ) || (!env.in_conditional_branch && src.has_neg_ptr_offset);
             let src_len_guarded =
                 expr_key(&args[1].value).is_some_and(|k| env.copy_len_guarded_vars.contains(&k));
             if dst_neg {
@@ -9696,7 +9865,7 @@ fn seed_cpp_typedef_decls(f_src: &str, env: &mut Env, ctx: &AnalyzeContext<'_>) 
             av.hir_type = Some(parsed);
             av.alloc_origin = AllocOrigin::Stack;
             av.may_be_non_heap = true;
-            av.elements_uninit = !is_named_struct_arr && !has_init;
+            av.elements_uninit = !has_init;
             if is_named_struct_arr {
                 av.sym_sizeof_type = Some(ty_tok.to_string());
             }
@@ -9735,12 +9904,21 @@ fn seed_cpp_typedef_decls(f_src: &str, env: &mut Env, ctx: &AnalyzeContext<'_>) 
             continue;
         }
         let parsed = normalize_hir_type("cpp", parse_type("cpp", ty_tok));
-        if !parsed.kind.is_primitive_scalar() {
-            continue;
+        if parsed.kind.is_primitive_scalar() {
+            let av = make_uninit_decl_val(ctx, Some(&parsed), Some(ty_tok));
+            env.local_vars.insert(var_name.to_string());
+            env.vars.insert(var_name.to_string(), av);
+        } else if parsed.kind == HirTypeKind::Named
+            && !ty_tok.contains('<')
+            && !ty_tok.contains("::")
+            && !trimmed.contains('{')
+        {
+            let mut av = AbstractVal::unknown();
+            av.hir_type = Some(parsed);
+            av.elements_uninit = true;
+            env.local_vars.insert(var_name.to_string());
+            env.vars.insert(var_name.to_string(), av);
         }
-        let av = make_uninit_decl_val(ctx, Some(&parsed), Some(ty_tok));
-        env.local_vars.insert(var_name.to_string());
-        env.vars.insert(var_name.to_string(), av);
     }
 }
 
@@ -10592,7 +10770,19 @@ fn check_pointer_deref(
                 }
             }
         }
-        _ => {}
+        _ => {
+            if !env.in_conditional_branch && pv.has_neg_ptr_offset {
+                ctx.findings.push(RawFinding {
+                    layer: AnalysisLayer::CoreDualWpds,
+                    violation: ViolationKind::BufferOverflow,
+                    rule_tag: "oob_ptr_arith".to_string(),
+                    span,
+                    line_override: None,
+                    message: "Layer A CWE-124/127: dereferencing pointer with negative base offset"
+                        .to_string(),
+                });
+            }
+        }
     }
 
     if !pv.checked_nonnull
@@ -10667,15 +10857,15 @@ fn check_index_access(
         return;
     }
 
-    // Java/C# finite concrete-constant `may` upper bound exceeding known array length across branches
-    // (e.g. `if (FLAG) data = 100; else data = 0; if (data >= 0) array[data];` where `array.length == 5`).
+    // Java/C# finite concrete-constant `may` bounds exceeding known array range `[0, cap)` across branches
+    // (e.g. `if (FLAG) data = 100; else data = 0;` or `if (FLAG) data = -1; else data = 0;`).
     if matches!(ctx.language, "java" | "csharp")
         && iv.num.must.is_none()
-        && !iv.checked_upper
         && iv.num.may.lo > NEG_INF / 2
         && iv.num.may.hi < INF / 2
         && iv.num.may.lo <= iv.num.may.hi
-        && iv.num.may.hi >= cap
+        && ((iv.num.may.hi >= cap && !iv.checked_upper)
+            || (iv.num.may.lo < 0 && !iv.checked_lower_nonneg))
     {
         ctx.findings.push(RawFinding {
             layer: AnalysisLayer::CoreDualWpds,
@@ -11852,6 +12042,7 @@ fn check_numeric_truncation(
         && (m.lo < dest_min || m.hi > dest_max)
     {
         if matches!(ctx.language, "c" | "cpp")
+            && !v.from_limit_const
             && m.lo > -(i16::MAX as i128)
             && m.hi < i16::MAX as i128
         {
@@ -12402,7 +12593,19 @@ fn collect_index_written_bases(stmts: &[HirStmt], out: &mut BTreeSet<String>) {
                     out.insert(name.clone());
                 }
             }
-            HirStmt::Block { stmts: inner, .. } => collect_index_written_bases(inner, out),
+            HirStmt::Assign {
+                target: HirTarget::Field { base, .. },
+                ..
+            } => {
+                if let HirExpr::Index { base: arr, .. } = base.as_ref()
+                    && let HirExpr::Ident { name, .. } = arr.as_ref()
+                {
+                    out.insert(name.clone());
+                }
+            }
+            HirStmt::Block { stmts: inner, .. } | HirStmt::Loop { body: inner, .. } => {
+                collect_index_written_bases(inner, out);
+            }
             HirStmt::If {
                 then_body,
                 else_body,
@@ -12410,6 +12613,47 @@ fn collect_index_written_bases(stmts: &[HirStmt], out: &mut BTreeSet<String>) {
             } => {
                 collect_index_written_bases(then_body, out);
                 collect_index_written_bases(else_body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_field_written_bases(stmts: &[HirStmt], out: &mut BTreeSet<String>) {
+    for st in stmts {
+        match st {
+            HirStmt::Assign {
+                target: HirTarget::Field { base, .. },
+                ..
+            }
+            | HirStmt::Expr {
+                expr:
+                    HirExpr::AssignExpr {
+                        target: HirTarget::Field { base, .. },
+                        ..
+                    },
+                ..
+            } => {
+                if let Some(root_name) = root_ident_of_expr(base) {
+                    out.insert(root_name.to_string());
+                }
+            }
+            HirStmt::Block { stmts: inner, .. } | HirStmt::Loop { body: inner, .. } => {
+                collect_field_written_bases(inner, out);
+            }
+            HirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_field_written_bases(then_body, out);
+                collect_field_written_bases(else_body, out);
+            }
+            HirStmt::Switch { arms, default, .. } => {
+                for a in arms {
+                    collect_field_written_bases(&a.body, out);
+                }
+                collect_field_written_bases(default, out);
             }
             _ => {}
         }

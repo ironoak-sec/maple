@@ -4219,3 +4219,210 @@ void good_cls() {
         "Expected exact 1 BufferOverflow in bad_cls and 0 in good_cls; got: {cnc:?}"
     );
 }
+
+#[test]
+fn loop18_precision_and_recall_suite() {
+    // 1. Item #1: C++ `CWE-124` negative pointer offset preserved across `Null` branch join.
+    let cpp_neg_join = r#"
+extern int FLAG;
+void bad_underwrite() {
+    char *data = NULL;
+    if (FLAG) {
+        char *buf = new char[100];
+        memset(buf, 'A', 99);
+        buf[99] = '\0';
+        data = buf - 8;
+    }
+    char src[100];
+    memset(src, 'C', 99);
+    src[99] = '\0';
+    strcpy(data, src);
+}
+void good_underwrite() {
+    char *data = NULL;
+    if (FLAG) {
+        char *buf = new char[100];
+        memset(buf, 'A', 99);
+        buf[99] = '\0';
+        data = buf;
+    }
+    char src[100];
+    memset(src, 'C', 99);
+    src[99] = '\0';
+    strcpy(data, src);
+}
+"#;
+    let cnj = scan_one("neg_join.cpp", "cpp", cpp_neg_join);
+    assert_eq!(
+        cnj.iter()
+            .filter(|f| f.violation() == ViolationKind::BufferOverflow)
+            .count(),
+        1,
+        "Expected exact 1 BufferOverflow in bad_underwrite and 0 in good_underwrite; got: {cnj:?}"
+    );
+
+    // 2. Item #2: C/C++ uninitialized struct and struct-array field reads (`CWE-457`).
+    let c_uninit_struct = r#"
+void bad_struct(void) {
+    PairRec data;
+    print_i(data.a);
+}
+void good_struct(void) {
+    PairRec data;
+    data.a = 1;
+    print_i(data.a);
+}
+void bad_struct_arr(void) {
+    PairRec *arr = (PairRec *)ALLOCA(10 * sizeof(PairRec));
+    for (int i = 0; i < 10; i++) {
+        print_i(arr[i].a);
+    }
+}
+void good_struct_arr(void) {
+    PairRec *arr = (PairRec *)ALLOCA(10 * sizeof(PairRec));
+    for (int i = 0; i < 10; i++) {
+        arr[i].a = i;
+    }
+    for (int i = 0; i < 10; i++) {
+        print_i(arr[i].a);
+    }
+}
+"#;
+    let cus = scan_one("uninit_struct.c", "c", c_uninit_struct);
+    assert_eq!(
+        cus.iter()
+            .filter(|f| f.violation() == ViolationKind::UninitRead)
+            .count(),
+        2,
+        "Expected exact 2 UninitRead (bad_struct + bad_struct_arr) and 0 in good_*; got: {cus:?}"
+    );
+
+    // 3. Item #3 & #4: C struct-field type overrun `memcpy(s.field, src, sizeof(s))` & `malloc(sizeof(ptr))`.
+    let c_overrun_and_sizeof = r#"
+typedef struct _pairBuf {
+    char first[16];
+    void *second;
+} pairBuf;
+void bad_overrun(void) {
+    pairBuf s;
+    memcpy(s.first, "0123456789abcdef0123456789abcde", sizeof(s));
+}
+void good_overrun(void) {
+    pairBuf s;
+    memcpy(s.first, "0123456789abcde", sizeof(s.first));
+}
+void bad_sizeof_ptr(void) {
+    double *p = NULL;
+    p = (double *)malloc(sizeof(p));
+    if (p == NULL) { exit(-1); }
+    *p = 1.0;
+    free(p);
+}
+void good_sizeof_ptr(void) {
+    double *p = NULL;
+    p = (double *)malloc(sizeof(*p));
+    if (p == NULL) { exit(-1); }
+    *p = 1.0;
+    free(p);
+}
+"#;
+    let cos = scan_one("overrun_sizeof.c", "c", c_overrun_and_sizeof);
+    assert_eq!(
+        cos.iter()
+            .filter(|f| f.violation() == ViolationKind::BufferOverflow)
+            .count(),
+        2,
+        "Expected exact 2 BufferOverflow (bad_overrun + bad_sizeof_ptr) and 0 in good_*; got: {cos:?}"
+    );
+
+    // 4. Item #5: Java/C# concrete negative array index (`array[-1]`).
+    let java_neg_idx = r#"
+class NegIdx {
+    public void bad() {
+        int data = -1;
+        int array[] = { 0, 1, 2, 3, 4 };
+        IO.writeLine(array[data]);
+    }
+    public void good() {
+        int data = 2;
+        int array[] = { 0, 1, 2, 3, 4 };
+        IO.writeLine(array[data]);
+    }
+}
+"#;
+    let jni = scan_one("NegIdx.java", "java", java_neg_idx);
+    assert_eq!(
+        jni.iter()
+            .filter(|f| f.violation() == ViolationKind::OutOfBoundsRead)
+            .count(),
+        1,
+        "Expected exact 1 OutOfBoundsRead in NegIdx.bad and 0 in NegIdx.good; got: {jni:?}"
+    );
+
+    // 5. Item #6: C `short data = CHAR_MAX + 1; (char)data;` truncation (`CWE-197`).
+    let c_short_trunc = r#"
+void bad_short(void) {
+    short data = -1;
+    data = CHAR_MAX + 1;
+    char c = (char)data;
+    print_c(c);
+}
+void good_short(void) {
+    short data = -1;
+    data = CHAR_MAX - 5;
+    char c = (char)data;
+    print_c(c);
+}
+"#;
+    let cst = scan_one("short_trunc.c", "c", c_short_trunc);
+    assert_eq!(
+        cst.iter()
+            .filter(|f| f.violation() == ViolationKind::NumericTruncation)
+            .count(),
+        1,
+        "Expected exact 1 NumericTruncation in bad_short and 0 in good_short; got: {cst:?}"
+    );
+
+    // 6. Item #7: W3C HTML5 unquoted `on*=` handler & WHATWG Unicode whitespace `javascript:` URI.
+    let html_unquoted = "<form onsubmit=alert(1)><input onfocus=alert(2)></form>";
+    let hu = scan_one("unquoted.html", "html", html_unquoted);
+    assert!(
+        hu.iter()
+            .any(|f| f.violation() == ViolationKind::CrossSiteScripting),
+        "Expected XSS on unquoted onsubmit=alert(1); got: {hu:?}"
+    );
+    let html_ws_js = "<a href='\u{2028}javascript:alert(1)'>click</a>";
+    let hw = scan_one("ws_js.html", "html", html_ws_js);
+    assert!(
+        hw.iter()
+            .any(|f| f.violation() == ViolationKind::CrossSiteScripting),
+        "Expected XSS on U+2028-prefixed javascript: URI; got: {hw:?}"
+    );
+
+    // 7. Regression: nested C struct field writes (`data.list.prev = ...;`) and C++11 brace-init (`Payload p{x};`)
+    // must NEVER trigger `uninit_struct_field_read`.
+    let c_nested_field_init = r#"
+void good_nested_field(void) {
+    BadStruct data;
+    data.list.prev = 0;
+    data.list.next = 0;
+    print_p(data.list.prev);
+}
+"#;
+    let cnf = scan_one("nested_field_init.c", "c", c_nested_field_init);
+    assert!(
+        cnf.is_empty(),
+        "Nested struct field initialization must produce 0 FPs; got: {cnf:?}"
+    );
+    let cpp_brace_init = r#"
+void good_brace_init(const char *s) {
+    Payload pd{s};
+    print_s(pd.val);
+}
+"#;
+    let cbi = scan_one("brace_init.cpp", "cpp", cpp_brace_init);
+    assert!(
+        cbi.is_empty(),
+        "C++11 brace-initialized struct must produce 0 FPs; got: {cbi:?}"
+    );
+}

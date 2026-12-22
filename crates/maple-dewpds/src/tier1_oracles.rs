@@ -1002,7 +1002,7 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
         // Parse attributes inside `source[j..k]`.
         let attr_slice = &source[j..k.min(n)];
         let attrs = parse_html_tag_attrs(attr_slice);
-        for (attr_raw, val_opt) in attrs {
+        for (attr_raw, val_opt, is_unquoted) in attrs {
             let attr_lower = attr_raw.to_ascii_lowercase();
             // Rule 2c: `<iframe srcdoc=...>`, `<script xmlns=...>`, `<object classid=...>`, XML-Events.
             if is_w3c_srcdoc_attr(&attr_lower)
@@ -1056,13 +1056,14 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
                 });
                 return;
             }
-            // Rule 4: W3C `on*` event handlers on non-interactive tags OR empty/boolean `on*` attrs.
+            // Rule 4: W3C `on*` event handlers on non-interactive tags, empty/boolean `on*` attrs,
+            // or unquoted `on*=` attributes (`<form onsubmit=alert(1)>`).
             if is_w3c_on_event_attr(&attr_lower) {
                 let is_empty_or_bool = val_opt
                     .as_deref()
                     .map(|v| v.trim().is_empty())
                     .unwrap_or(true);
-                if !is_w3c_interactive_ui_tag(tag_local) || is_empty_or_bool {
+                if !is_w3c_interactive_ui_tag(tag_local) || is_empty_or_bool || is_unquoted {
                     out.push(RawFinding {
                         layer: AnalysisLayer::CsmiTier1,
                         violation: ViolationKind::CrossSiteScripting,
@@ -1090,7 +1091,7 @@ fn is_w3c_on_event_attr(attr_lower: &str) -> bool {
     b.len() >= 4 && b[0] == b'o' && b[1] == b'n' && b[2..].iter().all(|c| c.is_ascii_alphabetic())
 }
 
-fn parse_html_tag_attrs(s: &str) -> Vec<(String, Option<String>)> {
+fn parse_html_tag_attrs(s: &str) -> Vec<(String, Option<String>, bool)> {
     let mut out = Vec::new();
     let b = s.as_bytes();
     let n = b.len();
@@ -1126,7 +1127,7 @@ fn parse_html_tag_attrs(s: &str) -> Vec<(String, Option<String>)> {
                 while i < n && b[i] != q {
                     i += 1;
                 }
-                out.push((name, Some(s[vs..i].to_string())));
+                out.push((name, Some(s[vs..i].to_string()), false));
                 if i < n {
                     i += 1;
                 }
@@ -1135,10 +1136,10 @@ fn parse_html_tag_attrs(s: &str) -> Vec<(String, Option<String>)> {
                 while i < n && !b[i].is_ascii_whitespace() && b[i] != b'>' {
                     i += 1;
                 }
-                out.push((name, Some(s[vs..i].to_string())));
+                out.push((name, Some(s[vs..i].to_string()), true));
             }
         } else {
-            out.push((name, None));
+            out.push((name, None, false));
         }
     }
     out
@@ -1149,7 +1150,7 @@ fn check_w3c_active_url_value(raw: &str) -> bool {
     let url_decoded = decode_percent_encoding(&html_decoded, false);
     let norm: String = url_decoded
         .chars()
-        .filter(|&c| (c as u32) > 0x20 && c != '\u{7f}')
+        .filter(|&c| (c as u32) > 0x20 && !c.is_whitespace() && !c.is_control())
         .map(|c| c.to_ascii_lowercase())
         .collect();
     if is_w3c_active_uri_prefix(&norm) && !is_w3c_benign_js_uri(&norm) {
