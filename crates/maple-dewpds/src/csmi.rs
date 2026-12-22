@@ -726,10 +726,12 @@ fn starts_with_html_tag(s: &str) -> bool {
     j < b.len() && (b[j] == b'>' || b[j] == b'/' || b[j].is_ascii_whitespace())
 }
 
-/// Pure template-syntax oracle: detects unescaped `{{ expr | safe }}` inside a literal HTML element.
-pub fn check_unescaped_html_template_lit(lit: &str, span: Span, out: &mut Vec<RawFinding>) {
+/// Pure template-syntax oracle: extracts variable names rendered through `{{ expr | safe }}`
+/// inside a literal HTML element so the caller can verify whether the bound value is still raw external.
+pub fn extract_unescaped_html_template_vars(lit: &str) -> Vec<String> {
+    let mut vars = Vec::new();
     if !lit.contains("{{") || !lit.contains("}}") || !has_real_html_open_tag(lit) {
-        return;
+        return vars;
     }
     let bytes = lit.as_bytes();
     let mut i = 0usize;
@@ -754,17 +756,12 @@ pub fn check_unescaped_html_template_lit(lit: &str, span: Span, out: &mut Vec<Ra
                         && filt[2].eq_ignore_ascii_case(&b'f')
                         && filt[3].eq_ignore_ascii_case(&b'e')
                     {
-                        out.push(RawFinding {
-                            layer: AnalysisLayer::CsmiTier1,
-                            violation: ViolationKind::CrossSiteScripting,
-                            rule_tag: "tier1_html_unescaped_template_filter".to_string(),
-                            span,
-                            line_override: None,
-                            message:
-                                "Tier-1 HTML template: unescaped `|safe` filter inside HTML tag"
-                                    .to_string(),
-                        });
-                        return;
+                        let expr_s = std::str::from_utf8(&inner[..pipe_pos]).unwrap_or("").trim();
+                        let root_var = expr_s
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .next()
+                            .unwrap_or("");
+                        vars.push(root_var.to_string());
                     }
                 }
                 i = j + 2;
@@ -772,6 +769,68 @@ pub fn check_unescaped_html_template_lit(lit: &str, span: Span, out: &mut Vec<Ra
             }
         }
         i += 1;
+    }
+    vars
+}
+
+/// Checks a template rendering call (`renderString("<div ...>{{ bio | safe }}</div>", { bio: v })`
+/// or `render_template_string("...{{ bio | safe }}...", bio=v)`) and certifies `CrossSiteScripting`
+/// ONLY when the bound context value is raw external (NOT sanitized via `passed_opaque_call`!).
+pub fn check_unescaped_html_template_call(
+    lit: &str,
+    args: &[ironoak_hir::HirArg],
+    arg_vals: &[AbstractVal],
+    span: Span,
+    out: &mut Vec<RawFinding>,
+) {
+    let vars = extract_unescaped_html_template_vars(lit);
+    if vars.is_empty() {
+        return;
+    }
+    let is_raw_ext = |v: &AbstractVal| -> bool {
+        v.str_val.provenance().is_external()
+            && !v.str_val.passed_opaque_call()
+            && v.str_val.charset().contains(CharSet::LT)
+    };
+    let mut matched_any_binding = false;
+    let mut any_bound_raw = false;
+    for var in &vars {
+        if var.is_empty() {
+            continue;
+        }
+        for (a, av) in args.iter().skip(1).zip(arg_vals.iter().skip(1)) {
+            if a.name.as_deref() == Some(var.as_str()) {
+                matched_any_binding = true;
+                if is_raw_ext(av) {
+                    any_bound_raw = true;
+                }
+            }
+            if let Some(mv) = av.map_entries.get(var) {
+                matched_any_binding = true;
+                if is_raw_ext(mv) {
+                    any_bound_raw = true;
+                }
+            }
+        }
+    }
+    let should_fire = if matched_any_binding {
+        any_bound_raw
+    } else {
+        arg_vals
+            .iter()
+            .skip(1)
+            .any(|av| is_raw_ext(av) || av.map_entries.values().any(|mv| is_raw_ext(mv)))
+    };
+    if should_fire {
+        out.push(RawFinding {
+            layer: AnalysisLayer::CsmiTier1,
+            violation: ViolationKind::CrossSiteScripting,
+            rule_tag: "tier1_html_unescaped_template_filter".to_string(),
+            span,
+            line_override: None,
+            message: "Tier-1 HTML template: unescaped `|safe` filter renders raw external data inside HTML tag"
+                .to_string(),
+        });
     }
 }
 

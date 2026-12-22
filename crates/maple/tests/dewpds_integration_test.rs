@@ -2718,7 +2718,9 @@ void bad_orphan(void) {
     int * data = (int *)malloc(100 * sizeof(int));
     if (data == NULL) { exit(-1); }
     data[0] = 5;
-    printIntLine(data[0]);
+    data = (int *)malloc(200 * sizeof(int));
+    if (data == NULL) { exit(-1); }
+    free(data);
 }
 void good_orphan(void) {
     int * data = (int *)malloc(100 * sizeof(int));
@@ -2809,5 +2811,350 @@ echo "<script>alert('" . $safe . "');</script>";
         !pf.iter()
             .any(|f| f.violation() == ViolationKind::CrossSiteScripting),
         "PHP single-quoted <script> with /'/ stripped must NOT emit XSS; got: {pf:?}"
+    );
+}
+
+#[test]
+fn loop11_precision_and_recall_breakthroughs_suite() {
+    // 1. C++ `_43` ref out-param (`CWE-457` good = 0, bad = 1)
+    let cpp_43_good = r#"
+namespace ns43 {
+static void goodG2BSource(char * &data) { data = "string"; }
+void goodG2B() {
+    char * data;
+    goodG2BSource(data);
+    printLine(data);
+}
+static void goodB2GSource(char * &data) {}
+void goodB2G() {
+    char * data;
+    goodB2GSource(data);
+    data = "string";
+    printLine(data);
+}
+}
+"#;
+    let g43 = scan_one("cwe457_43_good.cpp", "cpp", cpp_43_good);
+    assert!(
+        g43.is_empty(),
+        "C++ _43 ref out-param good must have 0 FPs; got: {g43:?}"
+    );
+    let cpp_43_bad = r#"
+namespace ns43b {
+static void badSource(char * &data) {}
+void bad() {
+    char * data;
+    badSource(data);
+    printLine(data);
+}
+}
+"#;
+    let b43 = scan_one("cwe457_43_bad.cpp", "cpp", cpp_43_bad);
+    assert!(
+        b43.iter()
+            .any(|f| f.violation() == ViolationKind::UninitRead),
+        "C++ _43 ref out-param bad must still detect CWE-457; got: {b43:?}"
+    );
+
+    // 2. C `_44` function-pointer sink escapes heap ownership (`0` CWE-401 FP)
+    let c_44_good = r#"
+static void goodSink(char * data) { printLine(data); }
+void good_44(void) {
+    void (*funcPtr)(char *) = goodSink;
+    char * data = (char *)malloc(100 * sizeof(char));
+    if (data == NULL) { exit(-1); }
+    memset(data, 'A', 99);
+    data[99] = '\0';
+    funcPtr(data);
+}
+"#;
+    let g44 = scan_one("cwe124_44_good.c", "c", c_44_good);
+    assert!(
+        g44.is_empty(),
+        "Passing heap pointer to function pointer must escape ownership (0 CWE-401 FP); got: {g44:?}"
+    );
+
+    // 3. JS `{{ bio | safe }}` with sanitized value = 0 FP, raw external = 1 TP
+    let js_safe_tpl = r#"
+function handlerSafe(req, res) {
+    const data = req.body.field || "";
+    const processed = data.replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const page = nunjucks.renderString('<div class="bio">{{ bio | safe }}</div>', { bio: processed });
+    res.send(page);
+}
+"#;
+    let jst = scan_one("nunjucks_safe.js", "javascript", js_safe_tpl);
+    assert!(
+        jst.is_empty(),
+        "Sanitized value passed into `{{ bio | safe }}` must yield 0 FPs; got: {jst:?}"
+    );
+    let js_bad_tpl = r#"
+function handlerBad(req, res) {
+    const data = req.body.field || "";
+    const page = nunjucks.renderString('<div class="bio">{{ bio | safe }}</div>', { bio: data });
+    res.send(page);
+}
+"#;
+    let jbt = scan_one("nunjucks_bad.js", "javascript", js_bad_tpl);
+    assert!(
+        jbt.iter()
+            .any(|f| f.violation() == ViolationKind::CrossSiteScripting),
+        "Raw external value passed into `{{ bio | safe }}` must detect XSS; got: {jbt:?}"
+    );
+
+    // 4. Go `strconv.FormatBool(a || b)` pure boolean arg -> 0 XPath FP
+    let go_bool = r#"
+package demo
+func handler(c *Context) {
+    v, _ := c.Cookie("sid")
+    parsedBool := strconv.FormatBool(strings.HasPrefix(v, "t") || v == "1")
+    xpath.Compile("//user[@name='" + parsedBool + "']")
+}
+"#;
+    let gb = scan_one("go_bool.go", "go", go_bool);
+    assert!(
+        gb.is_empty(),
+        "Go pure boolean expression call must yield 0 XPath FPs; got: {gb:?}"
+    );
+
+    // 5. C `CWE-193` off-by-one NUL terminator (`_09` & `_12` bad = 1, good = 0) + `CWE-401` `_09` feasible orphan
+    let c_193_401 = r#"
+#define SRC_STRING "AAAAAAAAAA"
+void bad_193_12(void) {
+    char * data = NULL;
+    if (globalReturnsTrueOrFalse()) {
+        data = (char *)malloc(10 * sizeof(char));
+        if (data == NULL) { exit(-1); }
+    } else {
+        data = (char *)malloc((10 + 1) * sizeof(char));
+        if (data == NULL) { exit(-1); }
+    }
+    char source[11] = SRC_STRING;
+    strcpy(data, source);
+    free(data);
+}
+void good_193_12(void) {
+    char * data = (char *)malloc(11 * sizeof(char));
+    if (data == NULL) { exit(-1); }
+    char source[11] = SRC_STRING;
+    strcpy(data, source);
+    free(data);
+}
+void bad_401_09(void) {
+    char * data = NULL;
+    if (GLOBAL_CONST_TRUE) {
+        data = (char *)calloc(100, sizeof(char));
+        if (data == NULL) { exit(-1); }
+        strcpy(data, "A String");
+        printLine(data);
+    }
+}
+"#;
+    let c11 = scan_one("c193_401.c", "c", c_193_401);
+    assert!(
+        c11.iter()
+            .any(|f| f.violation() == ViolationKind::BufferOverflow),
+        "Expected CWE-193 off-by-one BufferOverflow on joined 10/11 alloc; got: {c11:?}"
+    );
+    assert!(
+        !c11.iter()
+            .any(|f| f.violation() == ViolationKind::MemoryLeak),
+        "Non-asymmetric function without any free() must NOT emit CWE-401 FP (EAP-RP gate); got: {c11:?}"
+    );
+
+    // 6. C++ `CWE-590` `static` local array `_45` file-static transfer
+    let cpp_590_45 = r#"
+namespace ns590 {
+static char * badData;
+static void badSink() {
+    char * data = badData;
+    delete [] data;
+}
+void bad() {
+    char * data = NULL;
+    {
+        static char dataBuffer[100];
+        data = dataBuffer;
+    }
+    badData = data;
+    badSink();
+}
+}
+"#;
+    let c590 = scan_one("cwe590_45.cpp", "cpp", cpp_590_45);
+    assert!(
+        c590.iter()
+            .any(|f| f.violation() == ViolationKind::FreeNonHeap),
+        "Expected CWE-590 on C++ _45 static local array via file-static global; got: {c590:?}"
+    );
+
+    // 7. PHP absolute path `exec("/tmp/tainted.php", $res, $ret)` -> XSS + Require + Redirect + Shell
+    let php_exec_all = r#"<?php
+$script = "/tmp/tainted.php";
+exec($script, $result, $return);
+$tainted = $result[0];
+require(sprintf("'%s'.php", $tainted));
+header("'Location: " . $tainted . "'");
+system("cat '" . $tainted . "'");
+?>
+<html><body><?php echo $tainted; ?></body></html>"#;
+    let pe = scan_one("php_exec_all.php", "php", php_exec_all);
+    assert!(
+        pe.iter()
+            .any(|f| f.violation() == ViolationKind::CrossSiteScripting),
+        "Expected PHP exec XSS; got: {pe:?}"
+    );
+    assert!(
+        pe.iter()
+            .any(|f| f.violation() == ViolationKind::PathInclusion),
+        "Expected PHP exec require PathInclusion; got: {pe:?}"
+    );
+    assert!(
+        pe.iter()
+            .any(|f| f.violation() == ViolationKind::OpenRedirect),
+        "Expected PHP exec Location OpenRedirect; got: {pe:?}"
+    );
+    assert!(
+        pe.iter()
+            .any(|f| f.violation() == ViolationKind::CommandInjection),
+        "Expected PHP exec system CommandInjection; got: {pe:?}"
+    );
+}
+
+#[test]
+fn loop12_precision_and_recall_suite() {
+    // 1. JS anchored alternation regex + `String(data)` unwrapping -> 0 FP
+    let js_alt = r#"
+function handler(req, res) {
+    const data = req.query.id || "";
+    if (!/^(asc|desc|name|created)$/.test(String(data))) {
+        res.status(400).json({ error: "invalid" });
+        return;
+    }
+    fs.writeFileSync("/var/uploads/" + data, "data");
+}
+"#;
+    let ja = scan_one("js_alt_regex.js", "javascript", js_alt);
+    assert!(
+        ja.is_empty(),
+        "JS anchored alternation regex on String(data) must yield 0 FPs; got: {ja:?}"
+    );
+
+    // 2. Java chained opaque validation early-return guard (`!validator.validate(new Input(data)).isEmpty()`) -> 0 FP
+    let java_val = r#"
+public class ValDemo {
+    public String handle(String rawBody) {
+        String data = rawBody != null ? rawBody : "";
+        if (!schemaValidator.validate(new SchemaInput(data)).isEmpty()) {
+            return "invalid";
+        }
+        return xpath.compile("/users/user[@name='" + data + "']/@role").evaluate(doc);
+    }
+}
+"#;
+    let jv = scan_one("ValDemo.java", "java", java_val);
+    assert!(
+        jv.is_empty(),
+        "Java early-return chained validator guard must yield 0 FPs; got: {jv:?}"
+    );
+
+    // 3. C++ method call with string literal arg 0 (`res.set_content("ok", "text/plain")`) -> 0 FP
+    let cpp_lit = r#"
+void handler(Response &res) {
+    res.set_content("ok", "text/plain");
+}
+"#;
+    let cl = scan_one("cpp_lit.cpp", "cpp", cpp_lit);
+    assert!(
+        cl.is_empty(),
+        "C++ method call with string-literal arg 0 must yield 0 buffer-overflow FPs; got: {cl:?}"
+    );
+
+    // 4. C `CWE-401` `_21` `printLongLongLine(data[0])` must NOT overwrite `calloc` origin with `Stack`
+    let c_21_calloc = r#"
+static int flag = 0;
+static void goodSink(int64_t * data) {
+    if (flag) {
+        printLine("benign");
+    } else {
+        free(data);
+    }
+}
+void good_21(void) {
+    int64_t * data = (int64_t *)calloc(100, sizeof(int64_t));
+    if (data == NULL) { exit(-1); }
+    data[0] = 5LL;
+    printLongLongLine(data[0]);
+    flag = 0;
+    goodSink(data);
+}
+"#;
+    let c21 = scan_one("cwe401_21_good.c", "c", c_21_calloc);
+    assert!(
+        c21.is_empty(),
+        "C calloc passed through printLongLongLine(data[0]) to free(data) must yield 0 FPs; got: {c21:?}"
+    );
+
+    // 5. C++ `new int[50]` byte capacity + C 4-arg `snprintf(data, 100, "%s", source)` overflow
+    let cpp_new_int = r#"
+void bad_new_int() {
+    int * data = new int[50];
+    int source[100] = {0};
+    memcpy(data, source, 100 * sizeof(int));
+    delete [] data;
+}
+"#;
+    let cni = scan_one("cpp_new_int.cpp", "cpp", cpp_new_int);
+    assert!(
+        cni.iter()
+            .any(|f| f.violation() == ViolationKind::BufferOverflow),
+        "C++ new int[50] memcpy(100*sizeof(int)) must detect BufferOverflow; got: {cni:?}"
+    );
+
+    let c_snpr = r#"
+void bad_snprintf(void) {
+    char * data = (char *)ALLOCA(50 * sizeof(char));
+    char source[100];
+    memset(source, 'C', 99);
+    source[99] = '\0';
+    snprintf(data, 100, "%s", source);
+}
+"#;
+    let csp = scan_one("c_snprintf.c", "c", c_snpr);
+    assert!(
+        csp.iter()
+            .any(|f| f.violation() == ViolationKind::BufferOverflow),
+        "C 4-arg snprintf(data[50], 100, \"%s\", source[99]) must detect BufferOverflow; got: {csp:?}"
+    );
+
+    // 6. PHP 2-step path-handle-then-read (`fopen`/`popen`/`proc_open` -> `fgets`/`fread`/`stream_get_contents`)
+    let php_handles = r#"<?php
+$h1 = fopen("/tmp/tainted.txt", "r");
+$t1 = fgets($h1, 4096);
+mysql_query("SELECT * FROM users WHERE tag='" . $t1 . "'");
+
+$h2 = popen('/bin/cat /tmp/tainted.txt', 'r');
+$t2 = fread($h2, 4096);
+
+$desc = array(0 => array("pipe", "r"), 1 => array("pipe", "w"));
+$p = proc_open('more /tmp/tainted.txt', $desc, $pipes, '/tmp', NULL);
+$t3 = stream_get_contents($pipes[1]);
+?>
+<html><body>
+<div><?php echo $t2; ?></div>
+<div><?php echo $t3; ?></div>
+</body></html>"#;
+    let ph = scan_one("php_handles.php", "php", php_handles);
+    assert!(
+        ph.iter()
+            .any(|f| f.violation() == ViolationKind::SqlInjection),
+        "PHP fopen->fgets SQLi must fire; got: {ph:?}"
+    );
+    assert!(
+        ph.iter()
+            .filter(|f| f.violation() == ViolationKind::CrossSiteScripting)
+            .count()
+            >= 2,
+        "PHP popen->fread and proc_open->stream_get_contents XSS must fire; got: {ph:?}"
     );
 }

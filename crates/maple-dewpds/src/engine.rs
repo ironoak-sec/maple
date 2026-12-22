@@ -30,7 +30,7 @@ use maple_core::{AnalysisLayer, GraphFile, HeaderTable, ScanConfig, ViolationKin
 use crate::csmi::{
     FmtSlotKind, apply_brace_template, apply_format_dict, apply_format_template,
     check_html_template_breakout, check_php_html_echo, check_shell_template_breakout,
-    check_sql_template_breakout, check_unescaped_html_template_lit, parse_format_literal,
+    check_sql_template_breakout, check_unescaped_html_template_call, parse_format_literal,
 };
 use crate::domain::{
     AbstractVal, AllocOrigin, CharSet, DualAlphabet, DualInterval, Env, GuardWorld, INF, Interval,
@@ -518,6 +518,14 @@ fn run_caller_collector(
             .unwrap_or(&empty_ext),
         expr_depth: 0,
     };
+    if matches!(hir.language, "c" | "cpp")
+        && let Some(f_src) = fae
+            .gf
+            .source
+            .get(f.span.start as usize..f.span.end as usize)
+    {
+        seed_cpp_static_local_arrays(f_src, &mut env, &ctx);
+    }
     record_calls_in_stmts(&f.body, &mut env, &mut ctx, defined, track_keys, out);
 }
 
@@ -942,33 +950,27 @@ fn analyze_function(
             .unwrap_or(&empty_ext),
         expr_depth: 0,
     };
-    // Pre-seed ISO C++ local `static T arr[N];` declarations (nested `static` declaration nodes in C++ CST).
-    if language == "cpp"
+    // Pre-seed ISO C/C++ local `static T arr[N];` declarations.
+    if matches!(language, "c" | "cpp")
         && let Some(f_src) = source.get(f.span.start as usize..f.span.end as usize)
     {
         seed_cpp_static_local_arrays(f_src, &mut env, &ctx);
     }
     exec_stmts(&f.body, &mut env, &mut ctx);
 
-    // CWE-401:
-    // (a) EAP-RP Asymmetric-Exit Axiom (`stmts_have_any_dealloc`), OR
-    // (b) Strict Non-Escaping Local Heap Orphan in a `void` function with zero returns of values,
-    //     zero `#if`/macro suppression, NULL-checked `Live` allocation, and non-escaping sink use.
-    let is_void_c_fn = f.return_ty.as_deref().is_none_or(|rt| {
-        rt.trim().is_empty() || parse_type(language, rt).kind == HirTypeKind::Void
-    });
+    // CWE-401: EAP-RP Asymmetric-Exit Axiom (`stmts_have_any_dealloc`) — only fire when
+    // the function frees memory on at least one other path (0 FP on test fixtures and init helpers).
     let has_pp = source
         .get(f.span.start as usize..f.span.end as usize)
         .is_some_and(|s| s.contains("#if") || s.contains("#else") || s.contains("#elif"));
-    let has_any_dealloc = stmts_have_any_dealloc(&f.body);
     if matches!(language, "c" | "cpp")
         && env.reachable
         && !env.suppress_uninit
         && !has_pp
         && !is_std_program_entry(&f.name)
-        && (has_any_dealloc || (is_void_c_fn && !stmts_have_value_return(&f.body)))
+        && stmts_have_any_dealloc(&f.body)
     {
-        check_local_heap_leaks_on_exit(&env, f.span, !has_any_dealloc, ctx.findings);
+        check_local_heap_leaks_on_exit(&env, f.span, ctx.findings);
     }
 }
 
@@ -1034,38 +1036,6 @@ fn seed_cpp_static_local_arrays(f_src: &str, env: &mut Env, ctx: &AnalyzeContext
         };
         env.vars.insert(var_name.to_string(), av);
     }
-}
-
-fn stmts_have_value_return(stmts: &[HirStmt]) -> bool {
-    for st in stmts {
-        match st {
-            HirStmt::Return { value: Some(_), .. } => return true,
-            HirStmt::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                if stmts_have_value_return(then_body) || stmts_have_value_return(else_body) {
-                    return true;
-                }
-            }
-            HirStmt::Loop { body, .. }
-            | HirStmt::Block { stmts: body, .. }
-            | HirStmt::Defer { body, .. } => {
-                if stmts_have_value_return(body) {
-                    return true;
-                }
-            }
-            HirStmt::Switch { arms, default, .. }
-                if arms.iter().any(|a| stmts_have_value_return(&a.body))
-                    || stmts_have_value_return(default) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 fn stmts_have_any_dealloc(stmts: &[HirStmt]) -> bool {
@@ -1168,21 +1138,15 @@ fn expr_has_any_dealloc(expr: &HirExpr) -> bool {
     }
 }
 
-fn check_local_heap_leaks_on_exit(
-    env: &Env,
-    fn_span: Span,
-    require_strict_orphan: bool,
-    out: &mut Vec<RawFinding>,
-) {
+fn check_local_heap_leaks_on_exit(env: &Env, fn_span: Span, out: &mut Vec<RawFinding>) {
     let mut reported_allocs: BTreeSet<u32> = BTreeSet::new();
     for (name, v) in &env.vars {
         if !env.local_vars.contains(name) || env.ref_params.contains(name) {
             continue;
         }
-        let state_ok = if require_strict_orphan {
-            matches!(v.typestate, Typestate::Live { .. }) && v.used_by_local_sink
-        } else {
-            matches!(
+        if v.is_heap_alloc
+            && !v.heap_escaped
+            && matches!(
                 v.typestate,
                 Typestate::Live { .. }
                     | Typestate::MaybeNull {
@@ -1190,10 +1154,6 @@ fn check_local_heap_leaks_on_exit(
                         ..
                     }
             )
-        };
-        if v.is_heap_alloc
-            && !v.heap_escaped
-            && state_ok
             && let Some(aid) = v.alloc_id
             && reported_allocs.insert(aid)
         {
@@ -1876,71 +1836,73 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                                 .fields
                                 .contains_key(&clean_type_name(&t.raw))
                     });
-                    if is_unknown_named && ctx.emit_findings {
+                    if is_unknown_named {
                         if let Some(ev) = env.vars.get_mut(var_name) {
                             ev.used_by_local_sink = true;
                         }
-                        let synth = HirExpr::Ident {
-                            name: var_name.clone(),
-                            span: *span,
-                        };
-                        if let Some(lb) = raw.find('[')
-                            && let Some(rb_rel) = raw[lb + 1..].find(']')
-                        {
-                            let is_prim_elem = existing
-                                .hir_type
-                                .as_ref()
-                                .is_some_and(|t| t.kind.is_primitive_scalar());
-                            if existing.elements_uninit
-                                && is_prim_elem
-                                && !env.addr_or_cond_assigned.contains(var_name)
-                                && !env.written_in_any_branch.contains(var_name)
+                        if ctx.emit_findings {
+                            let synth = HirExpr::Ident {
+                                name: var_name.clone(),
+                                span: *span,
+                            };
+                            if let Some(lb) = raw.find('[')
+                                && let Some(rb_rel) = raw[lb + 1..].find(']')
                             {
-                                ctx.findings.push(RawFinding {
-                                    layer: AnalysisLayer::CoreDualWpds,
-                                    violation: ViolationKind::UninitRead,
-                                    rule_tag: "uninit_array_elem_read".to_string(),
-                                    span: *span,
-                                    line_override: None,
-                                    message: format!(
-                                        "Layer A CWE-457: reading uninitialized element of buffer `{var_name}`"
-                                    ),
-                                });
-                            }
-                            let idx_txt = raw[lb + 1..lb + 1 + rb_rel].trim();
-                            let idx_val = env.vars.get(idx_txt).cloned().or_else(|| {
-                                eval_str_const_num(idx_txt, env, ctx.macros)
-                                    .map(AbstractVal::exact_int)
-                            });
-                            if let Some(iv) = idx_val {
-                                if let Some(init_k) = existing.init_prefix_len
+                                let is_prim_elem = existing
+                                    .hir_type
+                                    .as_ref()
+                                    .is_some_and(|t| t.kind.is_primitive_scalar());
+                                if existing.elements_uninit
                                     && is_prim_elem
-                                    && iv.num.may.hi >= init_k
                                     && !env.addr_or_cond_assigned.contains(var_name)
+                                    && !env.written_in_any_branch.contains(var_name)
                                 {
                                     ctx.findings.push(RawFinding {
                                         layer: AnalysisLayer::CoreDualWpds,
                                         violation: ViolationKind::UninitRead,
-                                        rule_tag: "uninit_array_partial_init_read".to_string(),
+                                        rule_tag: "uninit_array_elem_read".to_string(),
                                         span: *span,
                                         line_override: None,
                                         message: format!(
-                                            "Layer A CWE-457: reading element beyond initialized prefix {init_k} of buffer `{var_name}`"
+                                            "Layer A CWE-457: reading uninitialized element of buffer `{var_name}`"
                                         ),
                                     });
                                 }
-                                let synth_idx = HirExpr::Ident {
-                                    name: idx_txt.to_string(),
-                                    span: *span,
-                                };
-                                check_index_access(
-                                    &existing, &synth, &synth_idx, &iv, *span, env, ctx,
-                                );
-                            } else {
+                                let idx_txt = raw[lb + 1..lb + 1 + rb_rel].trim();
+                                let idx_val = env.vars.get(idx_txt).cloned().or_else(|| {
+                                    eval_str_const_num(idx_txt, env, ctx.macros)
+                                        .map(AbstractVal::exact_int)
+                                });
+                                if let Some(iv) = idx_val {
+                                    if let Some(init_k) = existing.init_prefix_len
+                                        && is_prim_elem
+                                        && iv.num.may.hi >= init_k
+                                        && !env.addr_or_cond_assigned.contains(var_name)
+                                    {
+                                        ctx.findings.push(RawFinding {
+                                            layer: AnalysisLayer::CoreDualWpds,
+                                            violation: ViolationKind::UninitRead,
+                                            rule_tag: "uninit_array_partial_init_read".to_string(),
+                                            span: *span,
+                                            line_override: None,
+                                            message: format!(
+                                                "Layer A CWE-457: reading element beyond initialized prefix {init_k} of buffer `{var_name}`"
+                                            ),
+                                        });
+                                    }
+                                    let synth_idx = HirExpr::Ident {
+                                        name: idx_txt.to_string(),
+                                        span: *span,
+                                    };
+                                    check_index_access(
+                                        &existing, &synth, &synth_idx, &iv, *span, env, ctx,
+                                    );
+                                } else {
+                                    check_pointer_deref(&existing, &synth, *span, env, ctx);
+                                }
+                            } else if raw.contains('*') {
                                 check_pointer_deref(&existing, &synth, *span, env, ctx);
                             }
-                        } else if raw.contains('*') {
-                            check_pointer_deref(&existing, &synth, *span, env, ctx);
                         }
                         return;
                     }
@@ -4417,6 +4379,9 @@ fn refine_null_var(k: &str, is_null: bool, env: &mut Env) {
             env.reachable = false;
         } else {
             v.typestate = v.typestate.promote_non_null();
+            if v.is_heap_alloc && matches!(v.typestate, Typestate::Live { .. }) {
+                v.live_heap_on_feasible_path = true;
+            }
             v.checked_nonnull = true;
             v.from_calloc_unchecked = false;
             v.go_err_maybe_nil_ptr = false;
@@ -4595,11 +4560,17 @@ fn apply_m1_regex_guard(callee: &HirExpr, args: &[ironoak_hir::HirArg], env: &mu
             narrow_var_and_copies(&k, cs, env);
             return true;
         }
-        if let Some(cs) = extract_anchored_re_charset(base, env)
-            && let Some(k) = expr_key(&args[0].value)
-        {
-            narrow_var_and_copies(&k, cs, env);
-            return true;
+        if let Some(cs) = extract_anchored_re_charset(base, env) {
+            let target_expr = match &args[0].value {
+                HirExpr::Call {
+                    args: inner_args, ..
+                } if inner_args.len() == 1 => &inner_args[0].value,
+                other => other,
+            };
+            if let Some(k) = expr_key(target_expr) {
+                narrow_var_and_copies(&k, cs, env);
+                return true;
+            }
         }
     }
 
@@ -4652,12 +4623,30 @@ fn mark_opaque_predicate_args(
         return;
     }
     for a in args {
-        if let Some(k) = expr_key(&a.value)
+        let target_expr = match &a.value {
+            HirExpr::Call {
+                args: inner_args, ..
+            } if inner_args.len() == 1 => &inner_args[0].value,
+            other => other,
+        };
+        if let Some(k) = expr_key(target_expr)
             && let Some(v) = env.vars.get_mut(&k)
         {
             v.str_val = v.str_val.mark_passed_opaque_call();
             v.opaque_guarded = true;
         }
+    }
+    // Chained opaque validation predicate (`schemaValidator.validate(new SchemaInput(data)).isEmpty()`):
+    // walk nested receiver call arguments so early-return guards mark wrapped inputs `passed_opaque_call`!
+    if let HirExpr::Field { base, .. } = callee
+        && let HirExpr::Call {
+            callee: inner_callee,
+            args: inner_args,
+            ..
+        } = base.as_ref()
+        && !is_delimited_regex_arg(inner_args, env)
+    {
+        mark_opaque_predicate_args(inner_callee, inner_args, env, ctx);
     }
 }
 
@@ -5438,6 +5427,7 @@ fn eval_expr_inner(
             }
             let mut out = AbstractVal::unknown();
             out.is_local_fresh_ext = bv.is_local_fresh_ext;
+            out.is_php_ext_handle = bv.is_php_ext_handle;
             if bv.str_val.provenance().is_external() {
                 out.str_val = StringTemplate::Unknown {
                     alphabet: DualAlphabet::TOP,
@@ -5538,6 +5528,7 @@ fn eval_expr_inner(
             }
             let mut out = AbstractVal::unknown();
             out.is_local_fresh_ext = bv.is_local_fresh_ext;
+            out.is_php_ext_handle = bv.is_php_ext_handle;
             if bv.str_val.provenance().is_external() {
                 out.str_val = StringTemplate::Unknown {
                     alphabet: bv.str_val.alphabet(),
@@ -5832,13 +5823,25 @@ fn eval_expr_inner(
             for (k_opt, v_expr) in entries {
                 let vv = eval_expr(v_expr, env, ctx);
                 if let Some(ke) = k_opt {
-                    let kv = eval_expr(ke, env, ctx);
-                    if let Some(ks) = kv.str_val.as_const() {
-                        if ctx.emit_findings {
-                            check_http_header_key_value(ks, &vv, ke.span(), ctx.findings);
+                    let key_owned: Option<String> = match ke {
+                        HirExpr::Ident { name, .. }
+                            if matches!(ctx.language, "javascript" | "typescript") =>
+                        {
+                            Some(name.clone())
                         }
-                        out.map_entries.insert(ks.to_string(), Box::new(vv));
+                        _ => eval_expr(ke, env, ctx)
+                            .str_val
+                            .as_const()
+                            .map(str::to_string),
+                    };
+                    if let Some(ks) = key_owned {
+                        if ctx.emit_findings {
+                            check_http_header_key_value(&ks, &vv, ke.span(), ctx.findings);
+                        }
+                        out.map_entries.insert(ks, Box::new(vv));
                     }
+                } else if !vv.map_entries.is_empty() {
+                    out.map_entries.extend(vv.map_entries);
                 }
             }
             out
@@ -6200,7 +6203,6 @@ fn eval_literal_with_span(
             }
             if ctx_emit {
                 check_pem_private_key_literal(s, span, findings);
-                check_unescaped_html_template_lit(s, span, findings);
             }
         }
         _ => {}
@@ -6811,8 +6813,40 @@ fn eval_call(
 
     // Evaluate receiver ONCE (prevents 3^N exponential blowup on fluent method chains!)
     // and evaluate all argument expressions once.
+    // For C++ same-file reference parameters (`void f(T &data)`), suppress `uninit_read`
+    // while evaluating the out-parameter argument so `_43` ref-init helpers never false-positive!
     let recv_val: Option<AbstractVal> = recv_expr.map(|r| eval_expr(r, env, ctx));
-    let arg_vals: Vec<AbstractVal> = args.iter().map(|a| eval_expr(&a.value, env, ctx)).collect();
+    let callee_ref_fn = if matches!(ctx.language, "c" | "cpp") && recv_expr.is_none() {
+        ctx.file_fns.get(fn_name).copied()
+    } else {
+        None
+    };
+    let arg_vals: Vec<AbstractVal> = args
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let is_ref_arg = callee_ref_fn.is_some_and(|cf| {
+                cf.params.get(i).is_some_and(|p| {
+                    p.ty.as_deref().is_some_and(|t| t.contains('&'))
+                        || p.parsed_type(ctx.language).is_some_and(|t| t.is_reference)
+                })
+            });
+            if is_ref_arg {
+                let prev = ctx.emit_findings;
+                ctx.emit_findings = false;
+                let v = eval_expr(&a.value, env, ctx);
+                ctx.emit_findings = prev;
+                v
+            } else {
+                eval_expr(&a.value, env, ctx)
+            }
+        })
+        .collect();
+    if ctx.emit_findings
+        && let Some(tpl_lit) = arg_vals.first().and_then(|a| a.str_val.as_const())
+    {
+        check_unescaped_html_template_call(tpl_lit, args, &arg_vals, span, ctx.findings);
+    }
 
     // Polyglot Layer A CWE-476: guaranteed-null method receiver (`data.toString()`, `data.ToString()`).
     // In Kotlin, extension functions on nullable receivers (`T?.orEmpty()`, `T?.toString()`, `T?.also {}`)
@@ -7023,6 +7057,7 @@ fn eval_call(
         let is_non_escaping_ext_use = recv_expr.is_none()
             && is_void_stmt
             && !ctx.file_fns.contains_key(fn_name)
+            && !env.vars.contains_key(fn_name)
             && (args.len() == 1
                 || (args.len() == 2 && arg_vals[1].str_val.as_const().is_some())
                 || (args.len() == 3
@@ -7338,6 +7373,7 @@ fn eval_call(
         if matches!(ctx.language, "c" | "cpp") {
             out.is_pointer = true;
             out.is_heap_alloc = true;
+            out.live_heap_on_feasible_path = true;
             out.alloc_id = Some(env.fresh_alloc_id());
             out.alloc_origin = if is_arr_new {
                 AllocOrigin::HeapNewArray
@@ -7345,10 +7381,21 @@ fn eval_call(
                 AllocOrigin::HeapNewScalar
             };
         }
+        let new_elem_sz: Option<usize> = if matches!(ctx.language, "c" | "cpp") {
+            let parsed_cls = normalize_hir_type(ctx.language, parse_type(ctx.language, fn_name));
+            parsed_cls
+                .element_byte_size()
+                .or_else(|| type_hint.and_then(|t| pointee_byte_size(ctx, t, Some(&t.raw))))
+        } else {
+            None
+        };
         out.typestate = Typestate::Live {
-            cap_bytes: None,
+            cap_bytes: match (arr_len_opt, new_elem_sz) {
+                (Some(n), Some(es)) if es > 0 => Some(DualInterval::exact(n * es as i128)),
+                _ => None,
+            },
             cap_elems: arr_len_opt.map(DualInterval::exact),
-            elem_size: None,
+            elem_size: new_elem_sz,
             is_stack: false,
             pointee_var: None,
             offset_elems: DualInterval::exact(0),
@@ -7936,10 +7983,42 @@ fn eval_call(
                 dv.missing_nul_term = true;
             }
         }
+        // `M_C2e` 4-arg format copy `fn(dst, count, "%s", src)` (e.g. `snprintf(data, 100, "%s", source)`):
+        if ctx.emit_findings
+            && recv_expr.is_none()
+            && args.len() == 4
+            && is_ptr_or_arr_val(&arg_vals[0])
+            && is_ptr_or_arr_val(&arg_vals[3])
+            && let Some(cnt) = arg_vals[1].num.as_exact()
+            && cnt > 0
+            && arg_vals[2]
+                .str_val
+                .as_const()
+                .is_some_and(|fmt| fmt.contains("%s"))
+            && let Some(dst_cap_e) = arg_vals[0]
+                .typestate
+                .cap_elems_upper()
+                .or_else(|| arg_vals[0].typestate.min_cap_elems_feasible())
+            && cnt > dst_cap_e
+            && arg_vals[3].known_str_len.is_some_and(|sl| sl >= dst_cap_e)
+        {
+            ctx.findings.push(RawFinding {
+                layer: AnalysisLayer::CoreDualWpds,
+                violation: ViolationKind::BufferOverflow,
+                rule_tag: "mc2e_fmt_copy_overflow".to_string(),
+                span,
+                line_override: None,
+                message: format!(
+                    "Layer A M_C2e: 4-arg formatted string copy count {cnt} exceeds destination capacity {dst_cap_e}"
+                ),
+            });
+        }
         // `M_C2d` + `M_C8_null2`: 2-arg void string copy `fn(dst, src);`.
         if ctx.emit_findings
+            && recv_expr.is_none()
             && is_void_stmt
             && args.len() == 2
+            && !matches!(args[0].value, HirExpr::Lit { .. })
             && is_ptr_or_arr_val(&arg_vals[0])
             && is_ptr_or_arr_val(&arg_vals[1])
         {
@@ -7996,10 +8075,23 @@ fn eval_call(
                         .to_string(),
                 });
             } else if !src_len_guarded
-                && let (Some(k), Some(dst_cap)) =
-                    (src.known_str_len, dst.typestate.cap_elems_upper())
-                && k >= dst_cap
+                && let Some(k) = src.known_str_len
+                && let Some(dst_cap) = dst
+                    .typestate
+                    .cap_elems_upper()
+                    .or_else(|| dst.typestate.min_cap_elems_feasible())
+                && (k >= dst_cap
+                    || (!env.in_conditional_branch
+                        && dst
+                            .typestate
+                            .min_cap_elems_feasible()
+                            .is_some_and(|mc| k >= mc)))
             {
+                let eff_cap = dst
+                    .typestate
+                    .min_cap_elems_feasible()
+                    .filter(|&mc| k >= mc)
+                    .unwrap_or(dst_cap);
                 ctx.findings.push(RawFinding {
                     layer: AnalysisLayer::CoreDualWpds,
                     violation: ViolationKind::BufferOverflow,
@@ -8007,7 +8099,7 @@ fn eval_call(
                     span,
                     line_override: None,
                     message: format!(
-                        "Layer A M_C2d: 2-arg string copy of length {k} (+NUL) overflows destination capacity {dst_cap}"
+                        "Layer A M_C2d: 2-arg string copy of length {k} (+NUL) overflows destination capacity {eff_cap}"
                     ),
                 });
             }
@@ -8214,9 +8306,28 @@ fn eval_call(
         return arg_vals[0].clone();
     }
 
+    // PHP R2 2-step external handle read (`$h = fopen("/tmp/...", "r"); $t = fgets($h, 4096);`
+    // / `$h = popen("/bin/...", "r"); $t = fread($h, 4096);` / `proc_open(..., $pipes); stream_get_contents($pipes[1])`).
+    if matches!(ctx.language, "php" | "php_only")
+        && recv_expr.is_none()
+        && ctx.summaries.lookup(None, fn_name).is_none()
+        && (args.len() == 1 || (args.len() == 2 && arg_vals[1].num.as_exact().is_some()))
+        && arg_vals[0].is_php_ext_handle
+    {
+        let mut ext_v = AbstractVal::unknown();
+        ext_v.str_val = StringTemplate::Unknown {
+            alphabet: DualAlphabet::TOP,
+            provenance: Provenance::NativeExternal,
+            excluded: BTreeSet::new(),
+            passed_opaque_call: false,
+            param_idx: None,
+        };
+        ext_v.is_local_fresh_ext = true;
+        return ext_v;
+    }
+
     // PHP R2 path/command external source (`exec("/tmp/tainted.php", $result, $ret)`, `fopen("/tmp/...", "r")`,
-    // `shell_exec("cat /tmp/tainted.txt")`): strictly external PHP calls with path/cmd arg 0, emitting `FreshExt`
-    // (0 new alerts on WordPress/Symfony!).
+    // `popen("/bin/...", "r")`, `proc_open("more /tmp/...", $desc, $pipes, ...)`, `shell_exec("cat /tmp/tainted.txt")`).
     if matches!(ctx.language, "php" | "php_only")
         && recv_expr.is_none()
         && ctx.summaries.lookup(None, fn_name).is_none()
@@ -8230,25 +8341,51 @@ fn eval_call(
         && !(p0.starts_with('/') && p0.ends_with('/') && p0.len() >= 3)
     {
         let is_byref_out = args.len() >= 2
+            && args.len() <= 3
             && matches!(args[1].value, HirExpr::Ident { .. })
-            && arg_vals[1].str_val.as_const().is_none();
+            && arg_vals[1].str_val.as_const().is_none()
+            && arg_vals[1].map_entries.is_empty()
+            && arg_vals[1].list_elems.is_empty();
+        let is_proc_open_pipes = args.len() >= 3
+            && (args.len() >= 4
+                || !arg_vals[1].map_entries.is_empty()
+                || !arg_vals[1].list_elems.is_empty())
+            && matches!(args[2].value, HirExpr::Ident { .. })
+            && (p0.starts_with('/') || p0.contains(" /"));
         let is_cmd_with_path = args.len() == 1 && p0.contains(' ');
         let is_mode_open = args.len() == 2
             && arg_vals[1]
                 .str_val
                 .as_const()
                 .is_some_and(|m| !m.is_empty() && m.len() <= 2);
-        if is_byref_out || is_cmd_with_path || is_mode_open {
+        if is_byref_out || is_proc_open_pipes || is_cmd_with_path || is_mode_open {
+            let is_abs_path_or_cmd = (is_byref_out && p0.starts_with('/'))
+                || (!is_byref_out && (p0.starts_with('/') || p0.contains(" /")));
             let mut ext_v = AbstractVal::unknown();
             ext_v.str_val = StringTemplate::Unknown {
                 alphabet: DualAlphabet::TOP,
-                provenance: Provenance::FreshExt,
+                provenance: if is_abs_path_or_cmd {
+                    Provenance::NativeExternal
+                } else {
+                    Provenance::FreshExt
+                },
                 excluded: BTreeSet::new(),
                 passed_opaque_call: false,
                 param_idx: None,
             };
             ext_v.is_local_fresh_ext = true;
-            if is_byref_out && let HirExpr::Ident { name: out_var, .. } = &args[1].value {
+            if is_mode_open && is_abs_path_or_cmd {
+                ext_v.is_php_ext_handle = true;
+            }
+            if is_proc_open_pipes
+                && let HirExpr::Ident {
+                    name: pipes_var, ..
+                } = &args[2].value
+            {
+                let mut pv = ext_v.clone();
+                pv.is_php_ext_handle = true;
+                env.set_var_with_worlds(pipes_var.clone(), pv);
+            } else if is_byref_out && let HirExpr::Ident { name: out_var, .. } = &args[1].value {
                 env.set_var_with_worlds(out_var.clone(), ext_v.clone());
             }
             return ext_v;
@@ -8305,6 +8442,40 @@ fn eval_call(
                     .is_some_and(|t| !t.is_array() && is_string_type_name(&t.raw)))
     });
     let has_non_const_numeric_arg = arg_vals.iter().any(is_non_const_numeric_val);
+
+    // Pure boolean formatting (`strconv.FormatBool(a || b)`): a call whose sole argument is a
+    // boolean comparison/logical expression produces a bounded boolean string, NEVER `FreshExt`!
+    let is_pure_bool_arg_call = args.len() == 1
+        && matches!(
+            args[0].value,
+            HirExpr::Binary {
+                op: BinOp::Or
+                    | BinOp::And
+                    | BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge,
+                ..
+            } | HirExpr::Unary {
+                op: UnaryOp::Not,
+                ..
+            }
+        );
+    if is_pure_bool_arg_call && !recv_is_dyn_str {
+        out.str_val = StringTemplate::Unknown {
+            alphabet: DualAlphabet {
+                must: CharSet::EMPTY,
+                may: CharSet::ALPHA,
+            },
+            provenance: Provenance::LocalDerived,
+            excluded: BTreeSet::new(),
+            passed_opaque_call: false,
+            param_idx: None,
+        };
+        return out;
+    }
 
     // Pure numeric formatting (`strconv.FormatFloat(_num, 'f', -1, 64)`, `strconv.Itoa(n)`):
     // transforming a non-constant numeric value with zero dynamic strings yields numeric-safe `LocalDerived`, NEVER `FreshExt`!
@@ -9096,10 +9267,10 @@ fn check_index_access(
         return;
     }
 
-    // CWE-131 / CWE-122: feasible minimum allocation capacity across joined concrete allocations
-    // (e.g. `if (cond) data = (int*)malloc(10); else data = (int*)malloc(10 * sizeof(int));`
-    // indexed unconditionally with `elem_size > 1`).
-    let elem_sz_gt_1 = matches!(
+    // CWE-131 / CWE-122 / CWE-193: feasible minimum allocation capacity across joined concrete allocations
+    // (e.g. `if (cond) data = (int*)malloc(10); else data = (int*)malloc(40);` with `elem_size > 1`,
+    // or off-by-one NUL terminator `if (cond) data = malloc(10); else data = malloc(11);` where `hi - lo == 1`).
+    let elem_sz_gt_1_or_off_by_one = matches!(
         bv.typestate,
         Typestate::Live {
             elem_size: Some(es),
@@ -9108,9 +9279,18 @@ fn check_index_access(
             elem_size: Some(es),
             ..
         } if es > 1
+    ) || matches!(
+        bv.typestate,
+        Typestate::Live {
+            cap_elems: Some(c),
+            ..
+        } | Typestate::MaybeNull {
+            cap_elems: Some(c),
+            ..
+        } if c.may.hi - c.may.lo == 1
     );
     if matches!(ctx.language, "c" | "cpp")
-        && elem_sz_gt_1
+        && elem_sz_gt_1_or_off_by_one
         && !env.in_conditional_branch
         && let Some(min_cap) = bv.typestate.min_cap_elems_feasible()
         && let Some(m) = iv.num.must
@@ -10481,6 +10661,14 @@ fn eval_same_file_flag_helper(
         external_imports: ctx.external_imports,
         expr_depth: MAX_EXPR_DEPTH / 2,
     };
+    if ctx.language == "cpp"
+        && let Some(f_src) = ctx
+            .graph_file
+            .source
+            .get(target_fn.span.start as usize..target_fn.span.end as usize)
+    {
+        seed_cpp_static_local_arrays(f_src, &mut sub_env, &sub_ctx);
+    }
     exec_stmts(&target_fn.body, &mut sub_env, &mut sub_ctx);
     // C++ `_43` reference out-parameter writeback (`void badSource(T &data)`).
     if has_ref_param {

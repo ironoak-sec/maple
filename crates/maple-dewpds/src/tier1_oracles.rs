@@ -457,7 +457,9 @@ pub fn check_http_header_template(tpl: &StringTemplate, span: Span, out: &mut Ve
                     let trimmed = prefix.trim_end();
                     if let Some(colon) = trimmed.rfind(':') {
                         let line_start = trimmed[..colon].rfind('\n').map(|p| p + 1).unwrap_or(0);
-                        let hdr_key = trimmed[line_start..colon].trim();
+                        let hdr_key = trimmed[line_start..colon]
+                            .trim()
+                            .trim_start_matches(['\'', '"']);
                         if is_rfc9110_location_header(hdr_key)
                             && alphabet.may.contains(CharSet::SLASH)
                         {

@@ -577,7 +577,7 @@ impl Typestate {
             | (Typestate::MaybeFreed, _)
             | (_, Typestate::MaybeFreed) => Typestate::MaybeFreed,
             (
-                Typestate::Null,
+                Typestate::Null | Typestate::Uninit,
                 Typestate::Live {
                     cap_bytes,
                     cap_elems,
@@ -592,7 +592,7 @@ impl Typestate {
                     elem_size,
                     ..
                 },
-                Typestate::Null,
+                Typestate::Null | Typestate::Uninit,
             ) => Typestate::MaybeNull {
                 cap_bytes: *cap_bytes,
                 cap_elems: *cap_elems,
@@ -1561,6 +1561,10 @@ pub struct AbstractVal {
     pub err_checked_args: Vec<String>,
     /// True when a local heap allocation was used by a non-escaping external display/copy call (`CWE-401` strict orphan gate).
     pub used_by_local_sink: bool,
+    /// True when a local heap allocation passed a NULL check (`Live`) along a feasible path (`CWE-401` `_09`-`_14`).
+    pub live_heap_on_feasible_path: bool,
+    /// True when a PHP variable/array holds a stream/pipe handle opened from an absolute path/command (`fopen`/`popen`/`proc_open`).
+    pub is_php_ext_handle: bool,
 }
 
 impl Default for AbstractVal {
@@ -1626,6 +1630,8 @@ impl AbstractVal {
             is_va_list: false,
             err_checked_args: Vec::new(),
             used_by_local_sink: false,
+            live_heap_on_feasible_path: false,
+            is_php_ext_handle: false,
         }
     }
 
@@ -1766,8 +1772,16 @@ impl AbstractVal {
             go_err_maybe_nil_ptr: self.go_err_maybe_nil_ptr || other.go_err_maybe_nil_ptr,
             alloc_id: match (self.alloc_id, other.alloc_id) {
                 (Some(a), Some(b)) if a == b => Some(a),
-                (Some(a), None) if other.typestate == Typestate::Null => Some(a),
-                (None, Some(a)) if self.typestate == Typestate::Null => Some(a),
+                (Some(a), None)
+                    if matches!(other.typestate, Typestate::Null | Typestate::Uninit) =>
+                {
+                    Some(a)
+                }
+                (None, Some(a))
+                    if matches!(self.typestate, Typestate::Null | Typestate::Uninit) =>
+                {
+                    Some(a)
+                }
                 _ => None,
             },
             alloc_origin: if self.alloc_origin == other.alloc_origin {
@@ -1857,6 +1871,29 @@ impl AbstractVal {
                 Vec::new()
             },
             used_by_local_sink: self.used_by_local_sink || other.used_by_local_sink,
+            live_heap_on_feasible_path: !matches!(
+                self.typestate,
+                Typestate::Freed | Typestate::MaybeFreed
+            ) && !matches!(
+                other.typestate,
+                Typestate::Freed | Typestate::MaybeFreed
+            ) && ((self.live_heap_on_feasible_path
+                && matches!(
+                    other.typestate,
+                    Typestate::Null
+                        | Typestate::Uninit
+                        | Typestate::Live { .. }
+                        | Typestate::MaybeNull { .. }
+                ))
+                || (other.live_heap_on_feasible_path
+                    && matches!(
+                        self.typestate,
+                        Typestate::Null
+                            | Typestate::Uninit
+                            | Typestate::Live { .. }
+                            | Typestate::MaybeNull { .. }
+                    ))),
+            is_php_ext_handle: self.is_php_ext_handle || other.is_php_ext_handle,
         }
     }
 }
