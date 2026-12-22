@@ -5249,3 +5249,287 @@ class SafeHeader {
         "C# call with Const(\"\") first arg must yield 0 FPs; got: {ce:?}"
     );
 }
+
+#[test]
+fn loop23_precision_and_recall_suite() {
+    // 1. ISO C99 §7.20.3.4 `p = realloc(p, new_size)` self-overwrite leak (bad = 1, tmpData/exit = 0).
+    let c_realloc_bad = r#"
+void bad_realloc_self_overwrite(void) {
+    int * data = (int *)malloc(100 * sizeof(int));
+    if (data == NULL) { exit(-1); }
+    data[0] = 5;
+    data = (int *)realloc(data, 130000 * sizeof(int));
+    if (data != NULL) {
+        data[0] = 10;
+        free(data);
+    }
+}
+"#;
+    let rb = scan_one("realloc_bad.c", "c", c_realloc_bad);
+    assert_eq!(
+        rb.iter()
+            .filter(|f| f.violation() == ViolationKind::MemoryLeak)
+            .count(),
+        1,
+        "Expected 1 CWE-401 self-overwrite realloc leak; got: {rb:?}"
+    );
+
+    let c_realloc_good = r#"
+void good_realloc_tmp(void) {
+    int * data = (int *)malloc(100 * sizeof(int));
+    if (data == NULL) { exit(-1); }
+    int * tmpData;
+    data[0] = 5;
+    tmpData = (int *)realloc(data, 130000 * sizeof(int));
+    if (tmpData != NULL) {
+        data = tmpData;
+        data[0] = 10;
+    }
+    free(data);
+}
+void good_realloc_exit_on_null(void) {
+    int * data = (int *)malloc(100 * sizeof(int));
+    if (data == NULL) { exit(-1); }
+    data = (int *)realloc(data, 200 * sizeof(int));
+    if (data == NULL) { exit(-1); }
+    free(data);
+}
+"#;
+    let rg = scan_one("realloc_good.c", "c", c_realloc_good);
+    assert!(
+        rg.iter()
+            .all(|f| f.violation() != ViolationKind::MemoryLeak),
+        "Safe tmpData and exit-on-NULL realloc patterns must yield 0 MemoryLeak FPs; got: {rg:?}"
+    );
+
+    // 2. C# CWE-94 Self-Hosted Ironoak C# Parser Oracle + Try/Catch Numeric-Parse Narrowing (bad = 1, good = 0).
+    let cs_cwe94_bad = r#"
+using System;
+using System.Text;
+class CodeGenBad {
+    public void Bad() {
+        string data = "";
+        using (StreamReader sr = new StreamReader("data.txt")) {
+            data = sr.ReadLine();
+        }
+        StringBuilder sourceCode = new StringBuilder("");
+        sourceCode.Append("public class Calculator \n{\n");
+        sourceCode.Append("\tpublic int Sum()\n\t{\n");
+        sourceCode.Append("\t\treturn (10 + " + data.ToString() + ");\n");
+        sourceCode.Append("\t}\n");
+        sourceCode.Append("}\n");
+        provider.CompileAssemblyFromSource(cp, sourceCode.ToString());
+    }
+}
+"#;
+    let c94b = scan_one("cwe94_bad.cs", "csharp", cs_cwe94_bad);
+    assert_eq!(
+        c94b.iter()
+            .filter(|f| f.violation() == ViolationKind::CodeInjection)
+            .count(),
+        1,
+        "Expected 1 CWE-94 CodeInjection finding on dynamic C# StringBuilder template; got: {c94b:?}"
+    );
+
+    let cs_cwe94_good = r#"
+using System;
+using System.Text;
+class CodeGenGood {
+    public void GoodB2G() {
+        string data = "";
+        using (StreamReader sr = new StreamReader("data.txt")) {
+            data = sr.ReadLine();
+        }
+        int? parsedNum = null;
+        try {
+            parsedNum = int.Parse(data);
+        } catch (FormatException ex) {
+        }
+        if (parsedNum != null) {
+            StringBuilder sourceCode = new StringBuilder("");
+            sourceCode.Append("public class Calculator \n{\n");
+            sourceCode.Append("\tpublic int Sum()\n\t{\n");
+            sourceCode.Append("\t\treturn (10 + " + data.ToString() + ");\n");
+            sourceCode.Append("\t}\n");
+            sourceCode.Append("}\n");
+            provider.CompileAssemblyFromSource(cp, sourceCode.ToString());
+        }
+    }
+}
+"#;
+    let c94g = scan_one("cwe94_good.cs", "csharp", cs_cwe94_good);
+    assert!(
+        c94g.is_empty(),
+        "Numeric-parsed `if (parsedNum != null)` guard must yield 0 FPs on C# CWE-94; got: {c94g:?}"
+    );
+
+    // 3. Pure-ISA x86_64: CWE-476 unchecked alloc deref (bad = 1, null-checked good = 0).
+    let asm_476_bad = r#"
+	.section	__TEXT,__text,regular,pure_instructions
+	.globl	_main
+_main:
+	pushq	%rbp
+	movq	%rsp, %rbp
+	subq	$32, %rsp
+	movl	$40, %edi
+	callq	_malloc
+	movq	%rax, -16(%rbp)
+	movq	-16(%rbp), %rax
+	movl	$1, (%rax)
+	movq	-16(%rbp), %rdi
+	callq	_free
+	xorl	%eax, %eax
+	addq	$32, %rsp
+	popq	%rbp
+	retq
+"#;
+    let a476b = scan_one("asm476_bad.S", "asm", asm_476_bad);
+    assert!(
+        a476b
+            .iter()
+            .any(|f| f.violation() == ViolationKind::NullDeref),
+        "Expected asm CWE-476 unchecked alloc deref; got: {a476b:?}"
+    );
+
+    let asm_476_good = r#"
+	.section	__TEXT,__text,regular,pure_instructions
+	.globl	_main
+_main:
+	pushq	%rbp
+	movq	%rsp, %rbp
+	subq	$32, %rsp
+	movl	$40, %edi
+	callq	_malloc
+	movq	%rax, -16(%rbp)
+	cmpq	$0, -16(%rbp)
+	je	LBB0_2
+	movq	-16(%rbp), %rax
+	movl	$1, (%rax)
+	movq	-16(%rbp), %rdi
+	callq	_free
+LBB0_2:
+	xorl	%eax, %eax
+	addq	$32, %rsp
+	popq	%rbp
+	retq
+"#;
+    let a476g = scan_one("asm476_good.S", "asm", asm_476_good);
+    assert!(
+        a476g.is_empty(),
+        "Null-checked & freed asm alloc must yield 0 FPs; got: {a476g:?}"
+    );
+
+    // 4. Pure-ISA x86_64: CWE-401 non-escaping heap leak (bad = 1, returned good = 0).
+    let asm_401_bad = r#"
+	.section	__TEXT,__text,regular,pure_instructions
+	.globl	_leak
+_leak:
+	pushq	%rbp
+	movq	%rsp, %rbp
+	subq	$16, %rsp
+	movl	$40, %edi
+	callq	_malloc
+	movq	%rax, -8(%rbp)
+	cmpq	$0, -8(%rbp)
+	je	LBB0_2
+	movq	-8(%rbp), %rax
+	movl	$7, (%rax)
+LBB0_2:
+	xorl	%eax, %eax
+	addq	$16, %rsp
+	popq	%rbp
+	retq
+"#;
+    let a401b = scan_one("asm401_bad.S", "asm", asm_401_bad);
+    assert_eq!(
+        a401b
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::MemoryLeak)
+            .count(),
+        1,
+        "Expected 1 asm CWE-401 non-escaping heap leak; got: {a401b:?}"
+    );
+
+    let asm_401_good = r#"
+	.section	__TEXT,__text,regular,pure_instructions
+	.globl	_make
+_make:
+	pushq	%rbp
+	movq	%rsp, %rbp
+	subq	$16, %rsp
+	movl	$40, %edi
+	callq	_malloc
+	movq	%rax, -8(%rbp)
+	cmpq	$0, -8(%rbp)
+	je	LBB0_2
+	movq	-8(%rbp), %rax
+	movl	$7, (%rax)
+LBB0_2:
+	movq	-8(%rbp), %rax
+	addq	$16, %rsp
+	popq	%rbp
+	retq
+"#;
+    let a401g = scan_one("asm401_good.S", "asm", asm_401_good);
+    assert!(
+        a401g.is_empty(),
+        "Returned heap pointer in %rax must yield 0 FPs; got: {a401g:?}"
+    );
+
+    // 5. Pure-ISA x86_64: CWE-190 32-bit signed overflow & CWE-674 unconditional self-recursion (bad = 1, good = 0).
+    let asm_190_674_bad = r#"
+	.section	__TEXT,__text,regular,pure_instructions
+	.globl	_ovf
+_ovf:
+	pushq	%rbp
+	movq	%rsp, %rbp
+	movl	$2147483647, %eax
+	addl	$1, %eax
+	popq	%rbp
+	retq
+	.globl	_infrec
+_infrec:
+	pushq	%rbp
+	movq	%rsp, %rbp
+	callq	_infrec
+	popq	%rbp
+	retq
+"#;
+    let a190b = scan_one("asm190_674_bad.S", "asm", asm_190_674_bad);
+    assert!(
+        a190b
+            .iter()
+            .any(|f| f.violation() == ViolationKind::SignedIntOverflow),
+        "Expected asm CWE-190 32-bit addl overflow; got: {a190b:?}"
+    );
+    assert!(
+        a190b
+            .iter()
+            .any(|f| f.violation() == ViolationKind::UnconditionalRecursion),
+        "Expected asm CWE-674 unconditional self-recursion; got: {a190b:?}"
+    );
+
+    let asm_190_674_good = r#"
+	.section	__TEXT,__text,regular,pure_instructions
+	.globl	_safe_rec
+_safe_rec:
+	pushq	%rbp
+	movq	%rsp, %rbp
+	movl	%edi, -4(%rbp)
+	cmpl	$0, -4(%rbp)
+	jle	LBB0_2
+	movl	-4(%rbp), %edi
+	subl	$1, %edi
+	callq	_safe_rec
+LBB0_2:
+	movl	$10, %eax
+	addl	$5, %eax
+	popq	%rbp
+	retq
+"#;
+    let a190g = scan_one("asm190_674_good.S", "asm", asm_190_674_good);
+    assert!(
+        a190g.is_empty(),
+        "Safe guarded decrementing recursion and in-range addl must yield 0 FPs; got: {a190g:?}"
+    );
+}

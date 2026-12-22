@@ -67,6 +67,8 @@ pub struct FnSummary {
     pub name: String,
     pub class_name: Option<String>,
     pub frees_params: Vec<usize>,
+    /// C/C++ pointer parameters that are never freed, returned, stored, addr-taken, or passed to any call.
+    pub inert_ptr_params: Vec<usize>,
     pub mutates_ref_params: Vec<usize>,
     /// Post-state values written to C++ reference parameters (`int &data` — `_43` flow variant).
     pub ref_out_vals: BTreeMap<usize, AbstractVal>,
@@ -789,6 +791,8 @@ fn summarize_fn(
     for (idx, pname) in param_names.iter().enumerate() {
         if stmt_list_unconditionally_frees(&f.body, pname) {
             sum.frees_params.push(idx);
+        } else if matches!(language, "c" | "cpp") && stmts_param_is_inert(&f.body, pname) {
+            sum.inert_ptr_params.push(idx);
         }
         let p = &f.params[idx];
         let is_ref_p = matches!(
@@ -1047,6 +1051,129 @@ fn eval_simple_const_expr(expr: &HirExpr, macros: &MacroTable) -> Option<Abstrac
             None
         }
         _ => None,
+    }
+}
+
+fn stmts_param_is_inert(stmts: &[HirStmt], pname: &str) -> bool {
+    for st in stmts {
+        let ok = match st {
+            HirStmt::VarDecl { init, .. } => init
+                .as_ref()
+                .is_none_or(|e| expr_param_is_inert(e, pname, false)),
+            HirStmt::Assign { target, value, .. } => {
+                let lhs_ok = match target {
+                    HirTarget::Ident(n) => n != pname,
+                    HirTarget::Field { base, .. } => expr_param_is_inert(base, pname, false),
+                    HirTarget::Index { base, index } => {
+                        expr_param_is_inert(base, pname, false)
+                            && expr_param_is_inert(index, pname, false)
+                    }
+                    _ => true,
+                };
+                lhs_ok && expr_param_is_inert(value, pname, true)
+            }
+            HirStmt::Expr { expr, .. } => expr_param_is_inert(expr, pname, false),
+            HirStmt::Return { value, .. } => value
+                .as_ref()
+                .is_none_or(|e| expr_param_is_inert(e, pname, true)),
+            HirStmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                expr_param_is_inert(cond, pname, false)
+                    && stmts_param_is_inert(then_body, pname)
+                    && stmts_param_is_inert(else_body, pname)
+            }
+            HirStmt::Loop {
+                init,
+                cond,
+                update,
+                body,
+                ..
+            } => {
+                init.as_deref()
+                    .is_none_or(|s| stmts_param_is_inert(std::slice::from_ref(s), pname))
+                    && cond
+                        .as_ref()
+                        .is_none_or(|e| expr_param_is_inert(e, pname, false))
+                    && update
+                        .as_deref()
+                        .is_none_or(|s| stmts_param_is_inert(std::slice::from_ref(s), pname))
+                    && stmts_param_is_inert(body, pname)
+            }
+            HirStmt::Switch {
+                scrutinee,
+                arms,
+                default,
+                ..
+            } => {
+                expr_param_is_inert(scrutinee, pname, false)
+                    && arms.iter().all(|a| stmts_param_is_inert(&a.body, pname))
+                    && stmts_param_is_inert(default, pname)
+            }
+            HirStmt::Block { stmts: b, .. }
+            | HirStmt::ScopedResource { body: b, .. }
+            | HirStmt::Defer { body: b, .. } => stmts_param_is_inert(b, pname),
+            HirStmt::Try {
+                body,
+                catches,
+                finally,
+                ..
+            } => {
+                stmts_param_is_inert(body, pname)
+                    && catches.iter().all(|c| stmts_param_is_inert(&c.body, pname))
+                    && stmts_param_is_inert(finally, pname)
+            }
+            HirStmt::Label { stmt: Some(s), .. } => {
+                stmts_param_is_inert(std::slice::from_ref(s.as_ref()), pname)
+            }
+            _ => true,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn expr_param_is_inert(expr: &HirExpr, pname: &str, escaping_ctx: bool) -> bool {
+    match expr {
+        HirExpr::Ident { name, .. } => !(escaping_ctx && name == pname),
+        HirExpr::Delete { expr: inner, .. } => !expr_mentions_ident(inner, pname),
+        HirExpr::AddressOf { expr: inner, .. } => !expr_mentions_ident(inner, pname),
+        HirExpr::Call { callee, args, .. } => {
+            expr_param_is_inert(callee, pname, false)
+                && args
+                    .iter()
+                    .all(|a| expr_param_is_inert(&a.value, pname, true))
+        }
+        HirExpr::Cast { expr: inner, .. } => expr_param_is_inert(inner, pname, escaping_ctx),
+        HirExpr::Deref { expr: inner, .. } => expr_param_is_inert(inner, pname, false),
+        HirExpr::Field { base, .. } => expr_param_is_inert(base, pname, false),
+        HirExpr::Index { base, index, .. } => {
+            expr_param_is_inert(base, pname, false) && expr_param_is_inert(index, pname, false)
+        }
+        HirExpr::Binary { left, right, .. } => {
+            expr_param_is_inert(left, pname, false) && expr_param_is_inert(right, pname, false)
+        }
+        HirExpr::Unary { operand, .. } => expr_param_is_inert(operand, pname, false),
+        HirExpr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            expr_param_is_inert(cond, pname, false)
+                && expr_param_is_inert(then_expr, pname, escaping_ctx)
+                && expr_param_is_inert(else_expr, pname, escaping_ctx)
+        }
+        HirExpr::AssignExpr { value, .. } => expr_param_is_inert(value, pname, true),
+        HirExpr::Comma { exprs, .. } => exprs
+            .iter()
+            .all(|e| expr_param_is_inert(e, pname, escaping_ctx)),
+        _ => true,
     }
 }
 

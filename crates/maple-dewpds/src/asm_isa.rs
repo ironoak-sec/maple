@@ -13,12 +13,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ironoak_hir::Span;
 use maple_core::axioms::{
-    AsmDir, AsmOp, is_c_alloc, is_c_free, is_gas_rbp, is_gas_rip, is_gas_text_section_line,
-    parse_gas_directive, parse_x86_64_op,
+    AsmDir, AsmOp, is_c_alloc, is_c_free, is_c_noreturn, is_gas_rbp, is_gas_rip,
+    is_gas_text_section_line, parse_gas_directive, parse_x86_64_op,
 };
 use maple_core::{AnalysisLayer, RawDoc, ViolationKind};
 
+use crate::csmi::{
+    FmtSlotKind, apply_format_template, check_sql_template_breakout, parse_format_literal,
+};
+use crate::domain::{AbstractVal, CharSet, DualAlphabet, Provenance, StringTemplate};
 use crate::epistemic::RawFinding;
+use crate::tier1_oracles::{check_ldap_filter_breakout, check_xpath_predicate_breakout};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Reg {
@@ -63,6 +68,14 @@ impl Reg {
         }
     }
 
+    fn is_32bit_tok(tok: &str) -> bool {
+        let b = tok.trim().as_bytes();
+        if b.len() < 3 || b[0] != b'%' {
+            return false;
+        }
+        b[1] == b'e' || (b[1] == b'r' && b.last() == Some(&b'd'))
+    }
+
     fn is_caller_saved(self) -> bool {
         matches!(
             self,
@@ -84,25 +97,86 @@ enum PtrState {
     Unknown,
     Null,
     MaybeNullHeap(u32),
+    /// Return value of an external 2+-arg SysV AMD64 call before any dominating `cmpq $0`/`testq` null check.
+    MaybeNullExt,
     LiveHeap(u32),
+    /// Non-null checked heap on one path and NULL on another (safe to skip deref check; leaks if unfreed!).
+    NullOrLive(u32),
     Freed(u32),
+    /// Freed on one path and NULL on another (safe: neither NULL nor Freed is a leak or double-free).
+    NullOrFreed(u32),
+    /// Still live on one feasible path and freed on another (asymmetric-exit CWE-401 leak!).
+    LiveAndFreed(u32),
     StackSlot(i64),
 }
 
 impl PtrState {
+    fn alloc_id(self) -> Option<u32> {
+        match self {
+            Self::MaybeNullHeap(id)
+            | Self::LiveHeap(id)
+            | Self::NullOrLive(id)
+            | Self::Freed(id)
+            | Self::NullOrFreed(id)
+            | Self::LiveAndFreed(id) => Some(id),
+            _ => None,
+        }
+    }
+
     fn join(self, other: Self) -> Self {
         if self == other {
             return self;
         }
         match (self, other) {
-            (Self::Null, Self::LiveHeap(id) | Self::MaybeNullHeap(id))
-            | (Self::LiveHeap(id) | Self::MaybeNullHeap(id), Self::Null) => Self::MaybeNullHeap(id),
-            (Self::LiveHeap(id), Self::MaybeNullHeap(id2))
-            | (Self::MaybeNullHeap(id), Self::LiveHeap(id2))
+            (Self::Null, Self::LiveHeap(id) | Self::NullOrLive(id))
+            | (Self::LiveHeap(id) | Self::NullOrLive(id), Self::Null) => Self::NullOrLive(id),
+            (Self::LiveHeap(id), Self::NullOrLive(id2))
+            | (Self::NullOrLive(id), Self::LiveHeap(id2))
+                if id == id2 =>
+            {
+                Self::NullOrLive(id)
+            }
+            (Self::Null, Self::MaybeNullHeap(id)) | (Self::MaybeNullHeap(id), Self::Null) => {
+                Self::MaybeNullHeap(id)
+            }
+            (Self::LiveHeap(id) | Self::NullOrLive(id), Self::MaybeNullHeap(id2))
+            | (Self::MaybeNullHeap(id), Self::LiveHeap(id2) | Self::NullOrLive(id2))
                 if id == id2 =>
             {
                 Self::MaybeNullHeap(id)
             }
+            (Self::Null, Self::Freed(id) | Self::NullOrFreed(id))
+            | (Self::Freed(id) | Self::NullOrFreed(id), Self::Null) => Self::NullOrFreed(id),
+            (Self::Freed(id), Self::NullOrFreed(id2))
+            | (Self::NullOrFreed(id), Self::Freed(id2))
+                if id == id2 =>
+            {
+                Self::NullOrFreed(id)
+            }
+            (
+                Self::LiveHeap(id) | Self::NullOrLive(id),
+                Self::Freed(id2) | Self::NullOrFreed(id2),
+            )
+            | (
+                Self::Freed(id) | Self::NullOrFreed(id),
+                Self::LiveHeap(id2) | Self::NullOrLive(id2),
+            ) if id == id2 => Self::LiveAndFreed(id),
+            (
+                Self::LiveAndFreed(id),
+                Self::Null
+                | Self::Freed(_)
+                | Self::NullOrFreed(_)
+                | Self::LiveHeap(_)
+                | Self::NullOrLive(_),
+            )
+            | (
+                Self::Null
+                | Self::Freed(_)
+                | Self::NullOrFreed(_)
+                | Self::LiveHeap(_)
+                | Self::NullOrLive(_),
+                Self::LiveAndFreed(id),
+            ) => Self::LiveAndFreed(id),
             _ => Self::Unknown,
         }
     }
@@ -115,6 +189,12 @@ struct AsmVal {
     loop_hi: Option<i128>,
     from_slot: Option<i64>,
     const_sym: Option<String>,
+    heap_offset_nonzero: bool,
+    /// When loaded via an indexed stack-slot array (`movq -800(%rbp,%rax,8), %rdi`) in a small counted loop
+    /// where two distinct indices hold the same `LiveHeap(aid)`, records `Some(aid)` for double-free detection.
+    loop_dup_free_aid: Option<u32>,
+    /// True iff value is an unmodified copy of entry argument `%edi`/`%rdi` (detects `f(n--)` self-recursion).
+    is_orig_param0: bool,
 }
 
 impl Default for AsmVal {
@@ -131,6 +211,9 @@ impl AsmVal {
             loop_hi: None,
             from_slot: None,
             const_sym: None,
+            heap_offset_nonzero: false,
+            loop_dup_free_aid: None,
+            is_orig_param0: false,
         }
     }
 
@@ -145,6 +228,9 @@ impl AsmVal {
             loop_hi: None,
             from_slot: None,
             const_sym: None,
+            heap_offset_nonzero: false,
+            loop_dup_free_aid: None,
+            is_orig_param0: false,
         }
     }
 
@@ -171,6 +257,13 @@ impl AsmVal {
             } else {
                 None
             },
+            heap_offset_nonzero: self.heap_offset_nonzero || other.heap_offset_nonzero,
+            loop_dup_free_aid: if self.loop_dup_free_aid == other.loop_dup_free_aid {
+                self.loop_dup_free_aid
+            } else {
+                None
+            },
+            is_orig_param0: self.is_orig_param0 && other.is_orig_param0,
         }
     }
 }
@@ -192,8 +285,14 @@ struct FrameState {
     reachable: bool,
     regs: BTreeMap<Reg, AsmVal>,
     slots: BTreeMap<i64, AsmVal>,
+    /// Stack slots written on one incoming branch of a join but uninitialized on another.
+    maybe_uninit_slots: BTreeSet<i64>,
     addr_taken_slots: BTreeSet<i64>,
     stack_arrays: BTreeMap<i64, usize>,
+    /// Active M1 anchored-regex character-set mask narrowed in this function (`CharSet::ALL` initially).
+    regex_mask: CharSet,
+    /// Allocation byte size for `LiveHeap(aid)` / `MaybeNullHeap(aid)` when allocated with a constant size.
+    alloc_sizes: BTreeMap<u32, i128>,
     last_cmp: Option<CmpState>,
     next_alloc_id: u32,
 }
@@ -204,8 +303,11 @@ impl FrameState {
             reachable: true,
             regs: BTreeMap::new(),
             slots: BTreeMap::new(),
+            maybe_uninit_slots: BTreeSet::new(),
             addr_taken_slots: BTreeSet::new(),
             stack_arrays: BTreeMap::new(),
+            regex_mask: CharSet::ALL,
+            alloc_sizes: BTreeMap::new(),
             last_cmp: None,
             next_alloc_id: 1,
         }
@@ -227,12 +329,20 @@ impl FrameState {
 
     fn mark_alloc_freed(&mut self, aid: u32) {
         for v in self.regs.values_mut() {
-            if matches!(v.ptr, PtrState::LiveHeap(id) | PtrState::MaybeNullHeap(id) if id == aid) {
+            if matches!(
+                v.ptr,
+                PtrState::LiveHeap(id) | PtrState::MaybeNullHeap(id) | PtrState::NullOrLive(id)
+                    if id == aid
+            ) {
                 v.ptr = PtrState::Freed(aid);
             }
         }
         for v in self.slots.values_mut() {
-            if matches!(v.ptr, PtrState::LiveHeap(id) | PtrState::MaybeNullHeap(id) if id == aid) {
+            if matches!(
+                v.ptr,
+                PtrState::LiveHeap(id) | PtrState::MaybeNullHeap(id) | PtrState::NullOrLive(id)
+                    if id == aid
+            ) {
                 v.ptr = PtrState::Freed(aid);
             }
         }
@@ -252,25 +362,44 @@ impl FrameState {
             }
         }
         let mut slots = BTreeMap::new();
+        let mut maybe_uninit_slots: BTreeSet<i64> = self
+            .maybe_uninit_slots
+            .union(&other.maybe_uninit_slots)
+            .copied()
+            .collect();
         for (&k, v1) in &self.slots {
             if let Some(v2) = other.slots.get(&k) {
                 slots.insert(k, v1.join(v2));
+            } else {
+                maybe_uninit_slots.insert(k);
+            }
+        }
+        for &k in other.slots.keys() {
+            if !self.slots.contains_key(&k) {
+                maybe_uninit_slots.insert(k);
             }
         }
         let mut stack_arrays = self.stack_arrays.clone();
         for (&k, &sz) in &other.stack_arrays {
             stack_arrays.entry(k).or_insert(sz);
         }
+        let mut alloc_sizes = self.alloc_sizes.clone();
+        for (&k, &sz) in &other.alloc_sizes {
+            alloc_sizes.entry(k).or_insert(sz);
+        }
         Self {
             reachable: true,
             regs,
             slots,
+            maybe_uninit_slots,
             addr_taken_slots: self
                 .addr_taken_slots
                 .union(&other.addr_taken_slots)
                 .copied()
                 .collect(),
             stack_arrays,
+            regex_mask: self.regex_mask.union(other.regex_mask),
+            alloc_sizes,
             last_cmp: None,
             next_alloc_id: self.next_alloc_id.max(other.next_alloc_id),
         }
@@ -280,7 +409,7 @@ impl FrameState {
 #[derive(Clone, Debug)]
 struct AsmInst<'a> {
     line: u32,
-    op: AsmOp,
+    op: Option<AsmOp>,
     ops: Vec<&'a str>,
 }
 
@@ -311,25 +440,90 @@ enum MemOperand {
 /// Analyzes an x86_64 GAS assembly document (`RawDoc`) with pure ISA abstract interpretation.
 pub fn analyze_asm_doc(doc: &RawDoc) -> Vec<RawFinding> {
     let const_sizes = collect_const_array_sizes(&doc.source);
+    let const_strings = collect_const_strings(&doc.source);
     let fns = parse_asm_functions(&doc.source);
     if fns.is_empty() {
         return Vec::new();
     }
 
-    // Phase 1: 1-hop intra-file `MustFree` summaries (functions that unconditionally free `%rdi`).
+    // Phase 1: 1-hop intra-file `MustFree`, `SwapPtrs`, and defined-function symbol set.
+    let mut defined_fns: BTreeSet<String> = BTreeSet::new();
     let mut must_free_rdi: BTreeSet<String> = BTreeSet::new();
+    let mut swap_rdi_rsi: BTreeSet<String> = BTreeSet::new();
     for f in &fns {
+        defined_fns.insert(f.name.clone());
         if fn_unconditionally_frees_rdi(f) {
             must_free_rdi.insert(f.name.clone());
+        } else if fn_swaps_rdi_rsi(f) {
+            swap_rdi_rsi.insert(f.name.clone());
         }
     }
 
     // Phase 2: Analyze each function over its basic-block CFG.
     let mut findings = Vec::new();
     for f in &fns {
-        analyze_asm_fn(f, &must_free_rdi, &const_sizes, &mut findings);
+        analyze_asm_fn(
+            f,
+            &defined_fns,
+            &must_free_rdi,
+            &swap_rdi_rsi,
+            &const_sizes,
+            &const_strings,
+            &mut findings,
+        );
     }
     findings
+}
+
+fn collect_const_strings(source: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut cur_label: Option<String> = None;
+    for raw_line in source.lines() {
+        let line = strip_asm_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(lbl) = line.strip_suffix(':') {
+            cur_label = Some(lbl.trim().to_string());
+            continue;
+        }
+        if let Some(ref lbl) = cur_label
+            && line.starts_with('.')
+            && let Some(q1) = line.find('"')
+            && let Some(q2) = line.rfind('"')
+            && q2 > q1
+        {
+            let unescaped = unescape_gas_str(&line[q1 + 1..q2]);
+            out.entry(lbl.clone()).or_insert(unescaped);
+            cur_label = None;
+        }
+    }
+    out
+}
+
+fn unescape_gas_str(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('\'') => out.push('\''),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => break,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn collect_const_array_sizes(source: &str) -> BTreeMap<String, usize> {
@@ -448,9 +642,8 @@ fn parse_asm_functions(source: &str) -> Vec<AsmFn<'_>> {
         let Some(cur_bb) = cur_fn.blocks.last_mut() else {
             continue;
         };
-        if let Some((op_s, rest)) = split_op_and_operands(line)
-            && let Some(op) = parse_x86_64_op(op_s)
-        {
+        if let Some((op_s, rest)) = split_op_and_operands(line) {
+            let op = parse_x86_64_op(op_s);
             let ops = split_operands(rest);
             cur_bb.insts.push(AsmInst {
                 line: line_no,
@@ -471,10 +664,11 @@ fn fn_unconditionally_frees_rdi(f: &AsmFn<'_>) -> bool {
     rdi_regs.insert(Reg::Rdi);
 
     for inst in &entry.insts {
-        if is_branch_op(inst.op) || inst.op == AsmOp::Ret {
+        let Some(op) = inst.op else { continue };
+        if is_branch_op(op) || op == AsmOp::Ret {
             return false;
         }
-        if inst.op == AsmOp::MovQ && inst.ops.len() == 2 {
+        if op == AsmOp::MovQ && inst.ops.len() == 2 {
             let src = inst.ops[0];
             let dst = inst.ops[1];
             let src_has_rdi = Reg::parse(src).is_some_and(|r| rdi_regs.contains(&r))
@@ -492,7 +686,7 @@ fn fn_unconditionally_frees_rdi(f: &AsmFn<'_>) -> bool {
                     rdi_slots.remove(&off);
                 }
             }
-        } else if inst.op == AsmOp::Call && inst.ops.len() == 1 {
+        } else if op == AsmOp::Call && inst.ops.len() == 1 {
             let sym = inst.ops[0].trim().trim_start_matches('_');
             if is_c_free(sym) && rdi_regs.contains(&Reg::Rdi) {
                 return true;
@@ -503,10 +697,307 @@ fn fn_unconditionally_frees_rdi(f: &AsmFn<'_>) -> bool {
     false
 }
 
+fn fn_swaps_rdi_rsi(f: &AsmFn<'_>) -> bool {
+    if f.blocks.len() != 1 {
+        return false;
+    }
+    let entry = &f.blocks[0];
+    let mut rdi_slots: BTreeSet<i64> = BTreeSet::new();
+    let mut rsi_slots: BTreeSet<i64> = BTreeSet::new();
+    let mut rdi_regs: BTreeSet<Reg> = BTreeSet::from([Reg::Rdi]);
+    let mut rsi_regs: BTreeSet<Reg> = BTreeSet::from([Reg::Rsi]);
+    let mut deref_rdi_regs: BTreeSet<Reg> = BTreeSet::new();
+    let mut deref_rsi_regs: BTreeSet<Reg> = BTreeSet::new();
+    let mut deref_rdi_slots: BTreeSet<i64> = BTreeSet::new();
+    let mut deref_rsi_slots: BTreeSet<i64> = BTreeSet::new();
+    let mut wrote_rsi_to_rdi = false;
+    let mut wrote_rdi_to_rsi = false;
+
+    for inst in &entry.insts {
+        let Some(op) = inst.op else { continue };
+        if op == AsmOp::Call || is_branch_op(op) {
+            return false;
+        }
+        if op == AsmOp::MovQ && inst.ops.len() == 2 {
+            let src = inst.ops[0];
+            let dst = inst.ops[1];
+            let src_is_rdi = Reg::parse(src).is_some_and(|r| rdi_regs.contains(&r))
+                || matches!(parse_mem_operand(src), Some(MemOperand::RbpSlot(off)) if rdi_slots.contains(&off));
+            let src_is_rsi = Reg::parse(src).is_some_and(|r| rsi_regs.contains(&r))
+                || matches!(parse_mem_operand(src), Some(MemOperand::RbpSlot(off)) if rsi_slots.contains(&off));
+            let src_is_deref_rdi = Reg::parse(src).is_some_and(|r| deref_rdi_regs.contains(&r))
+                || matches!(parse_mem_operand(src), Some(MemOperand::RbpSlot(off)) if deref_rdi_slots.contains(&off))
+                || matches!(parse_mem_operand(src), Some(MemOperand::RegDeref(r)) if rdi_regs.contains(&r));
+            let src_is_deref_rsi = Reg::parse(src).is_some_and(|r| deref_rsi_regs.contains(&r))
+                || matches!(parse_mem_operand(src), Some(MemOperand::RbpSlot(off)) if deref_rsi_slots.contains(&off))
+                || matches!(parse_mem_operand(src), Some(MemOperand::RegDeref(r)) if rsi_regs.contains(&r));
+
+            if let Some(dr) = Reg::parse(dst) {
+                rdi_regs.remove(&dr);
+                rsi_regs.remove(&dr);
+                deref_rdi_regs.remove(&dr);
+                deref_rsi_regs.remove(&dr);
+                if src_is_rdi {
+                    rdi_regs.insert(dr);
+                }
+                if src_is_rsi {
+                    rsi_regs.insert(dr);
+                }
+                if src_is_deref_rdi {
+                    deref_rdi_regs.insert(dr);
+                }
+                if src_is_deref_rsi {
+                    deref_rsi_regs.insert(dr);
+                }
+            } else if let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(dst) {
+                rdi_slots.remove(&off);
+                rsi_slots.remove(&off);
+                deref_rdi_slots.remove(&off);
+                deref_rsi_slots.remove(&off);
+                if src_is_rdi {
+                    rdi_slots.insert(off);
+                }
+                if src_is_rsi {
+                    rsi_slots.insert(off);
+                }
+                if src_is_deref_rdi {
+                    deref_rdi_slots.insert(off);
+                }
+                if src_is_deref_rsi {
+                    deref_rsi_slots.insert(off);
+                }
+            } else if let Some(MemOperand::RegDeref(r)) = parse_mem_operand(dst) {
+                if rdi_regs.contains(&r) && src_is_deref_rsi {
+                    wrote_rsi_to_rdi = true;
+                }
+                if rsi_regs.contains(&r) && src_is_deref_rdi {
+                    wrote_rdi_to_rsi = true;
+                }
+            }
+        }
+    }
+    wrote_rsi_to_rdi && wrote_rdi_to_rsi
+}
+
+#[derive(Default)]
+struct FnAsmMeta {
+    written_slots: BTreeSet<i64>,
+    written_ranges: Vec<(i64, i64)>,
+    indexed_written_bases: BTreeSet<i64>,
+    addr_taken_slots: BTreeSet<i64>,
+    freed_allocs: BTreeSet<u32>,
+    escaped_allocs: BTreeSet<u32>,
+    returned_allocs: BTreeSet<u32>,
+    alloc_lines: BTreeMap<u32, u32>,
+    reported_leaks: BTreeSet<u32>,
+    must_enter_loops: BTreeSet<usize>,
+    loop_freed_allocs: BTreeMap<usize, BTreeSet<u32>>,
+    reported_self_rec: bool,
+    is_single_arg: bool,
+}
+
+fn check_uncond_self_recursion(
+    f: &AsmFn<'_>,
+    lbl_to_idx: &BTreeMap<&str, usize>,
+    findings: &mut Vec<RawFinding>,
+) {
+    let mut cur_idx = 0usize;
+    let mut visited = BTreeSet::new();
+    while visited.insert(cur_idx) && cur_idx < f.blocks.len() {
+        let bb = &f.blocks[cur_idx];
+        let mut jumped = false;
+        for inst in &bb.insts {
+            let Some(op) = inst.op else { continue };
+            if is_cond_branch_op(op) || op == AsmOp::Ret {
+                return;
+            }
+            if op == AsmOp::Call && inst.ops.len() == 1 {
+                let raw_sym = inst.ops[0].trim();
+                let sym = raw_sym.trim_start_matches('_');
+                if raw_sym == f.name {
+                    findings.push(RawFinding {
+                        layer: AnalysisLayer::CoreDualWpds,
+                        violation: ViolationKind::UnconditionalRecursion,
+                        rule_tag: "asm_uncond_recursion".to_string(),
+                        span: Span::new(0, 0),
+                        line_override: Some(inst.line),
+                        message: format!(
+                            "Layer A x86_64 ISA: `{raw_sym}` recursively calls itself with zero dominating base-case exit"
+                        ),
+                    });
+                    return;
+                }
+                if is_c_noreturn(sym) {
+                    return;
+                }
+            }
+            if op == AsmOp::Jmp {
+                if let Some(target) = inst.ops.first()
+                    && let Some(&next_idx) = lbl_to_idx.get(target.trim())
+                {
+                    cur_idx = next_idx;
+                    jumped = true;
+                    break;
+                }
+                return;
+            }
+        }
+        if !jumped {
+            cur_idx += 1;
+        }
+    }
+}
+
+fn check_asm_infinite_loops(
+    f: &AsmFn<'_>,
+    lbl_to_idx: &BTreeMap<&str, usize>,
+    in_states: &[Option<FrameState>],
+    findings: &mut Vec<RawFinding>,
+) {
+    let mut reported_hdrs = BTreeSet::new();
+    for (back_idx, bb) in f.blocks.iter().enumerate() {
+        let Some(last) = bb.insts.last() else {
+            continue;
+        };
+        if last.op != Some(AsmOp::Jmp) {
+            continue;
+        }
+        let Some(target) = last.ops.first() else {
+            continue;
+        };
+        let Some(&hdr_idx) = lbl_to_idx.get(target.trim()) else {
+            continue;
+        };
+        if hdr_idx > back_idx || !reported_hdrs.insert(hdr_idx) {
+            continue;
+        }
+        let mut has_ret_or_noreturn = false;
+        let mut exit_branches: Vec<(usize, AsmOp, Option<CmpState>)> = Vec::new();
+        let mut loop_written_slots: BTreeSet<i64> = BTreeSet::new();
+        let mut loop_addr_taken: BTreeSet<i64> = BTreeSet::new();
+
+        for (bi, lbb) in f.blocks[hdr_idx..=back_idx].iter().enumerate() {
+            let mut local_cmp: Option<CmpState> = None;
+            for inst in &lbb.insts {
+                let Some(op) = inst.op else { continue };
+                if op == AsmOp::Ret {
+                    has_ret_or_noreturn = true;
+                }
+                if op == AsmOp::Call && inst.ops.len() == 1 {
+                    let sym = inst.ops[0].trim().trim_start_matches('_');
+                    if is_c_noreturn(sym) {
+                        has_ret_or_noreturn = true;
+                    }
+                }
+                if op == AsmOp::Jmp {
+                    let t_idx = inst
+                        .ops
+                        .first()
+                        .and_then(|t| lbl_to_idx.get(t.trim()).copied());
+                    if t_idx.is_none_or(|t| t > back_idx || t < hdr_idx) {
+                        has_ret_or_noreturn = true;
+                    }
+                }
+                if op == AsmOp::LeaQ
+                    && inst.ops.len() == 2
+                    && let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(inst.ops[0])
+                {
+                    loop_addr_taken.insert(off);
+                }
+                if matches!(op, AsmOp::Mov | AsmOp::MovQ | AsmOp::MovL)
+                    && inst.ops.len() == 2
+                    && let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(inst.ops[1])
+                {
+                    loop_written_slots.insert(off);
+                }
+                if op == AsmOp::Cmp && inst.ops.len() == 2 {
+                    if let Some(imm) = parse_imm(inst.ops[0])
+                        && let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(inst.ops[1])
+                    {
+                        local_cmp = Some(CmpState {
+                            target: CmpTarget::Slot(off),
+                            imm,
+                        });
+                    } else {
+                        local_cmp = None;
+                    }
+                }
+                if is_cond_branch_op(op) {
+                    let t_idx = inst
+                        .ops
+                        .first()
+                        .and_then(|t| lbl_to_idx.get(t.trim()).copied());
+                    if t_idx.is_none_or(|t| t > back_idx || t < hdr_idx) {
+                        exit_branches.push((hdr_idx + bi, op, local_cmp.clone()));
+                    }
+                }
+            }
+        }
+        if has_ret_or_noreturn {
+            continue;
+        }
+        if exit_branches.is_empty() {
+            findings.push(RawFinding {
+                layer: AnalysisLayer::CoreDualWpds,
+                violation: ViolationKind::InfiniteLoop,
+                rule_tag: "asm_infinite_loop".to_string(),
+                span: Span::new(0, 0),
+                line_override: Some(last.line),
+                message: "Layer A x86_64 ISA: unconditional loop backedge with zero exit branches"
+                    .to_string(),
+            });
+            continue;
+        }
+        if exit_branches.len() == 1
+            && let (
+                eb_bb,
+                eb_op,
+                Some(CmpState {
+                    target: CmpTarget::Slot(off),
+                    imm,
+                }),
+            ) = &exit_branches[0]
+            && *eb_bb == hdr_idx
+            && !loop_written_slots.contains(off)
+            && !loop_addr_taken.contains(off)
+            && let Some(Some(entry_st)) = in_states.get(hdr_idx)
+            && !entry_st.addr_taken_slots.contains(off)
+            && let Some(v) = entry_st.get_slot(*off).int_val
+        {
+            let exits_immediately = match eb_op {
+                AsmOp::Je => v == *imm,
+                AsmOp::Jne => v != *imm,
+                AsmOp::Jg => v > *imm,
+                AsmOp::Jge => v >= *imm,
+                AsmOp::Jl => v < *imm,
+                AsmOp::Jle => v <= *imm,
+                AsmOp::Ja => (v as u128) > (*imm as u128),
+                AsmOp::Jae => (v as u128) >= (*imm as u128),
+                AsmOp::Jb => (v as u128) < (*imm as u128),
+                AsmOp::Jbe => (v as u128) <= (*imm as u128),
+                _ => true,
+            };
+            if !exits_immediately {
+                findings.push(RawFinding {
+                    layer: AnalysisLayer::CoreDualWpds,
+                    violation: ViolationKind::InfiniteLoop,
+                    rule_tag: "asm_infinite_loop_invariant".to_string(),
+                    span: Span::new(0, 0),
+                    line_override: Some(last.line),
+                    message: "Layer A x86_64 ISA: loop exit condition depends on loop-invariant stack slot that never exits".to_string(),
+                });
+            }
+        }
+    }
+}
+
 fn analyze_asm_fn(
     f: &AsmFn<'_>,
+    defined_fns: &BTreeSet<String>,
     must_free_rdi: &BTreeSet<String>,
+    swap_rdi_rsi: &BTreeSet<String>,
     const_sizes: &BTreeMap<String, usize>,
+    const_strings: &BTreeMap<String, String>,
     findings: &mut Vec<RawFinding>,
 ) {
     let n_bb = f.blocks.len();
@@ -518,8 +1009,76 @@ fn analyze_asm_fn(
         lbl_to_idx.insert(bb.label.as_str(), i);
     }
 
+    check_uncond_self_recursion(f, &lbl_to_idx, findings);
+
+    let mut meta = FnAsmMeta::default();
+    let entry_reads_multi_arg = f.blocks[0].insts.iter().any(|inst| {
+        matches!(inst.op, Some(AsmOp::Mov | AsmOp::MovQ | AsmOp::MovL))
+            && inst.ops.len() == 2
+            && matches!(
+                Reg::parse(inst.ops[0]),
+                Some(Reg::Rsi | Reg::Rdx | Reg::Rcx)
+            )
+            && matches!(parse_mem_operand(inst.ops[1]), Some(MemOperand::RbpSlot(_)))
+    });
+    meta.is_single_arg = !entry_reads_multi_arg;
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            let Some(op) = inst.op else {
+                // Unknown instruction writing a stack slot (e.g. `movss`, `stosq`, `addl $1, -4(%rbp)`):
+                if let Some(last_op) = inst.ops.last() {
+                    match parse_mem_operand(last_op) {
+                        Some(MemOperand::RbpSlot(off)) => {
+                            meta.written_slots.insert(off);
+                            meta.written_ranges.push((off, off + 8));
+                        }
+                        Some(MemOperand::RbpIndexed { base_off, .. }) => {
+                            meta.written_slots.insert(base_off);
+                            meta.indexed_written_bases.insert(base_off);
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            };
+            if op == AsmOp::LeaQ
+                && inst.ops.len() == 2
+                && let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(inst.ops[0])
+            {
+                meta.addr_taken_slots.insert(off);
+            }
+            if matches!(
+                op,
+                AsmOp::Mov | AsmOp::MovQ | AsmOp::MovL | AsmOp::Add | AsmOp::Sub | AsmOp::Xor
+            ) && inst.ops.len() == 2
+            {
+                let width = match op {
+                    AsmOp::MovQ => 8,
+                    AsmOp::MovL => 4,
+                    AsmOp::Mov => 2,
+                    _ => 8,
+                };
+                match parse_mem_operand(inst.ops[1]) {
+                    Some(MemOperand::RbpSlot(off)) => {
+                        meta.written_slots.insert(off);
+                        meta.written_ranges.push((off, off + width));
+                    }
+                    Some(MemOperand::RbpIndexed { base_off, .. }) => {
+                        meta.written_slots.insert(base_off);
+                        meta.indexed_written_bases.insert(base_off);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     let mut in_states: Vec<Option<FrameState>> = vec![None; n_bb];
-    in_states[0] = Some(FrameState::new());
+    let mut entry_st = FrameState::new();
+    let mut p0 = AsmVal::unknown();
+    p0.is_orig_param0 = true;
+    entry_st.regs.insert(Reg::Rdi, p0);
+    in_states[0] = Some(entry_st);
 
     for pass in 0..2 {
         let emit = pass == 1;
@@ -538,11 +1097,19 @@ fn analyze_asm_fn(
                     fell_through = false;
                     break;
                 }
-                if inst.op == AsmOp::Ret {
+                if inst.op == Some(AsmOp::Ret) {
+                    let ret_aid = st.get_reg(Reg::Rax).ptr.alloc_id();
+                    if let Some(aid) = ret_aid {
+                        meta.returned_allocs.insert(aid);
+                        meta.escaped_allocs.insert(aid);
+                    }
+                    if emit {
+                        check_asm_leaks_on_ret(&st, &mut meta, inst.line, findings);
+                    }
                     fell_through = false;
                     break;
                 }
-                if inst.op == AsmOp::Jmp {
+                if inst.op == Some(AsmOp::Jmp) {
                     if let Some(target) = inst.ops.first()
                         && let Some(&t_idx) = lbl_to_idx.get(target.trim())
                     {
@@ -551,12 +1118,30 @@ fn analyze_asm_fn(
                     fell_through = false;
                     break;
                 }
-                if is_cond_branch_op(inst.op) {
+                if let Some(cond_op) = inst.op
+                    && is_cond_branch_op(cond_op)
+                {
                     let target_idx = inst
                         .ops
                         .first()
                         .and_then(|t| lbl_to_idx.get(t.trim()).copied());
-                    let (taken_st, fall_st) = split_cond_branch(inst.op, &st, bb_idx, f);
+                    let (mut taken_st, fall_st) =
+                        split_cond_branch(cond_op, &st, bb_idx, f, &mut meta);
+                    if meta.must_enter_loops.contains(&bb_idx)
+                        && let Some(freed_in_loop) = meta.loop_freed_allocs.get(&bb_idx)
+                    {
+                        for &aid in freed_in_loop {
+                            for v in taken_st
+                                .slots
+                                .values_mut()
+                                .chain(taken_st.regs.values_mut())
+                            {
+                                if v.ptr == PtrState::LiveAndFreed(aid) {
+                                    v.ptr = PtrState::Freed(aid);
+                                }
+                            }
+                        }
+                    }
                     if let Some(t_idx) = target_idx
                         && taken_st.reachable
                     {
@@ -565,11 +1150,70 @@ fn analyze_asm_fn(
                     st = fall_st;
                     continue;
                 }
-                exec_asm_inst(inst, &mut st, must_free_rdi, const_sizes, emit, findings);
+                let mut ictx = AsmInstCtx {
+                    fn_name: &f.name,
+                    bb_idx,
+                    defined_fns,
+                    must_free_rdi,
+                    swap_rdi_rsi,
+                    const_sizes,
+                    const_strings,
+                    meta: &mut meta,
+                    emit,
+                };
+                exec_asm_inst(inst, &mut st, &mut ictx, findings);
             }
             if fell_through && st.reachable && bb_idx + 1 < n_bb {
                 merge_in_state(&mut in_states[bb_idx + 1], &st);
             }
+        }
+    }
+
+    check_asm_infinite_loops(f, &lbl_to_idx, &in_states, findings);
+}
+
+fn check_asm_leaks_on_ret(
+    st: &FrameState,
+    meta: &mut FnAsmMeta,
+    ret_line: u32,
+    findings: &mut Vec<RawFinding>,
+) {
+    let ret_aid = st.get_reg(Reg::Rax).ptr.alloc_id();
+    for v in st.slots.values().chain(st.regs.values()) {
+        match v.ptr {
+            PtrState::LiveAndFreed(aid)
+                if Some(aid) != ret_aid
+                    && !meta.returned_allocs.contains(&aid)
+                    && meta.reported_leaks.insert(aid) =>
+            {
+                let line = meta.alloc_lines.get(&aid).copied().unwrap_or(ret_line);
+                findings.push(RawFinding {
+                    layer: AnalysisLayer::CoreDualWpds,
+                    violation: ViolationKind::MemoryLeak,
+                    rule_tag: "asm_heap_leak_asym".to_string(),
+                    span: Span::new(0, 0),
+                    line_override: Some(line),
+                    message: "Layer A x86_64 ISA: heap allocation freed on one path leaks on an asymmetric exit path".to_string(),
+                });
+            }
+            PtrState::LiveHeap(aid) | PtrState::NullOrLive(aid)
+                if Some(aid) != ret_aid
+                    && !meta.returned_allocs.contains(&aid)
+                    && !meta.escaped_allocs.contains(&aid)
+                    && !meta.freed_allocs.contains(&aid)
+                    && meta.reported_leaks.insert(aid) =>
+            {
+                let line = meta.alloc_lines.get(&aid).copied().unwrap_or(ret_line);
+                findings.push(RawFinding {
+                    layer: AnalysisLayer::CoreDualWpds,
+                    violation: ViolationKind::MemoryLeak,
+                    rule_tag: "asm_heap_leak_non_escaping".to_string(),
+                    span: Span::new(0, 0),
+                    line_override: Some(line),
+                    message: "Layer A x86_64 ISA: non-escaping heap allocation reaches `retq` without deallocation".to_string(),
+                });
+            }
+            _ => {}
         }
     }
 }
@@ -589,6 +1233,7 @@ fn split_cond_branch(
     st: &FrameState,
     bb_idx: usize,
     f: &AsmFn<'_>,
+    meta: &mut FnAsmMeta,
 ) -> (FrameState, FrameState) {
     let mut taken = st.clone();
     let mut fall = st.clone();
@@ -624,6 +1269,9 @@ fn split_cond_branch(
             } else {
                 taken.reachable = false;
             }
+        } else if !is_taken {
+            meta.must_enter_loops.insert(bb_idx);
+            taken.reachable = false;
         }
     }
 
@@ -658,10 +1306,11 @@ fn block_has_backedge_inc(bb_idx: usize, slot_off: i64, f: &AsmFn<'_>) -> bool {
         let mut jumps_back = false;
         let mut writes_slot = false;
         for inst in &bb.insts {
-            if inst.op == AsmOp::Jmp && inst.ops.first().is_some_and(|t| t.trim() == hdr_lbl) {
+            if inst.op == Some(AsmOp::Jmp) && inst.ops.first().is_some_and(|t| t.trim() == hdr_lbl)
+            {
                 jumps_back = true;
             }
-            if inst.op == AsmOp::MovL
+            if inst.op == Some(AsmOp::MovL)
                 && inst.ops.len() == 2
                 && matches!(parse_mem_operand(inst.ops[1]), Some(MemOperand::RbpSlot(o)) if o == slot_off)
             {
@@ -697,7 +1346,7 @@ fn apply_null_refinement(v: &mut AsmVal, is_null: bool) {
     } else {
         if let PtrState::MaybeNullHeap(aid) = v.ptr {
             v.ptr = PtrState::LiveHeap(aid);
-        } else if v.ptr == PtrState::Null {
+        } else if matches!(v.ptr, PtrState::Null | PtrState::MaybeNullExt) {
             v.ptr = PtrState::Unknown;
         }
         if v.int_val == Some(0) {
@@ -706,16 +1355,39 @@ fn apply_null_refinement(v: &mut AsmVal, is_null: bool) {
     }
 }
 
+struct AsmInstCtx<'a> {
+    fn_name: &'a str,
+    bb_idx: usize,
+    defined_fns: &'a BTreeSet<String>,
+    must_free_rdi: &'a BTreeSet<String>,
+    swap_rdi_rsi: &'a BTreeSet<String>,
+    const_sizes: &'a BTreeMap<String, usize>,
+    const_strings: &'a BTreeMap<String, String>,
+    meta: &'a mut FnAsmMeta,
+    emit: bool,
+}
 fn exec_asm_inst(
     inst: &AsmInst<'_>,
     st: &mut FrameState,
-    must_free_rdi: &BTreeSet<String>,
-    const_sizes: &BTreeMap<String, usize>,
-    emit: bool,
+    ictx: &mut AsmInstCtx<'_>,
     findings: &mut Vec<RawFinding>,
 ) {
     let line = inst.line;
-    match inst.op {
+    let emit = ictx.emit;
+    let Some(op) = inst.op else {
+        // Unrecognized x86_64 instruction (e.g. `andq`, `shlq`, `imull`, `movss`):
+        // conservatively clobber AT&T destination operand so stale `from_slot`/`int_val` never leak!
+        if let Some(dst) = inst.ops.last() {
+            if let Some(dr) = Reg::parse(dst) {
+                st.regs.insert(dr, AsmVal::unknown());
+            } else if let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(dst) {
+                st.slots.insert(off, AsmVal::unknown());
+                st.maybe_uninit_slots.remove(&off);
+            }
+        }
+        return;
+    };
+    match op {
         AsmOp::Call if inst.ops.len() == 1 => {
             let raw_sym = inst.ops[0].trim();
             let sym = raw_sym.trim_start_matches('_');
@@ -723,7 +1395,14 @@ fn exec_asm_inst(
 
             if is_c_alloc(sym) {
                 let aid = st.fresh_id();
+                let alloc_sz = rdi.int_val;
+                ictx.meta.alloc_lines.insert(aid, line);
                 clobber_caller_saved(st);
+                if let Some(sz) = alloc_sz
+                    && sz > 0
+                {
+                    st.alloc_sizes.insert(aid, sz);
+                }
                 st.regs.insert(
                     Reg::Rax,
                     AsmVal {
@@ -732,15 +1411,64 @@ fn exec_asm_inst(
                         loop_hi: None,
                         from_slot: None,
                         const_sym: None,
+                        heap_offset_nonzero: false,
+                        loop_dup_free_aid: None,
+                        is_orig_param0: false,
                     },
                 );
                 return;
             }
-            if is_c_free(sym) || must_free_rdi.contains(raw_sym) {
+            if emit
+                && raw_sym == ictx.fn_name
+                && rdi.is_orig_param0
+                && ictx.meta.is_single_arg
+                && !ictx.meta.reported_self_rec
+            {
+                ictx.meta.reported_self_rec = true;
+                findings.push(RawFinding {
+                    layer: AnalysisLayer::CoreDualWpds,
+                    violation: ViolationKind::UnconditionalRecursion,
+                    rule_tag: "asm_self_rec_unchanged_param".to_string(),
+                    span: Span::new(0, 0),
+                    line_override: Some(line),
+                    message: format!(
+                        "Layer A x86_64 ISA: `{raw_sym}` recursively invokes itself with unmodified `%rdi`/`%edi` argument"
+                    ),
+                });
+            }
+            if is_c_free(sym) || ictx.must_free_rdi.contains(raw_sym) {
+                let is_direct_free = is_c_free(sym);
+                if emit
+                    && is_direct_free
+                    && rdi.heap_offset_nonzero
+                    && matches!(rdi.ptr, PtrState::LiveHeap(_) | PtrState::MaybeNullHeap(_))
+                {
+                    findings.push(RawFinding {
+                        layer: AnalysisLayer::CoreDualWpds,
+                        violation: ViolationKind::FreeNonBasePointer,
+                        rule_tag: "asm_free_non_base".to_string(),
+                        span: Span::new(0, 0),
+                        line_override: Some(line),
+                        message: format!(
+                            "Layer A x86_64 ISA: `{raw_sym}` invoked on non-base heap pointer in `%rdi`"
+                        ),
+                    });
+                }
+                if emit && is_direct_free && rdi.loop_dup_free_aid.is_some() {
+                    findings.push(RawFinding {
+                        layer: AnalysisLayer::CoreDualWpds,
+                        violation: ViolationKind::DoubleFree,
+                        rule_tag: "asm_double_free_loop_alias".to_string(),
+                        span: Span::new(0, 0),
+                        line_override: Some(line),
+                        message: format!(
+                            "Layer A x86_64 ISA: `{raw_sym}` frees aliased stack-array heap pointer multiple times in loop"
+                        ),
+                    });
+                }
                 match rdi.ptr {
                     PtrState::Freed(_) => {
                         if emit {
-                            let is_direct_free = is_c_free(sym);
                             findings.push(RawFinding {
                                 layer: AnalysisLayer::CoreDualWpds,
                                 violation: if is_direct_free {
@@ -761,13 +1489,142 @@ fn exec_asm_inst(
                             });
                         }
                     }
-                    PtrState::LiveHeap(aid) | PtrState::MaybeNullHeap(aid) => {
+                    PtrState::LiveHeap(aid)
+                    | PtrState::MaybeNullHeap(aid)
+                    | PtrState::NullOrLive(aid) => {
+                        ictx.meta.freed_allocs.insert(aid);
+                        if ictx.meta.must_enter_loops.contains(&ictx.bb_idx) {
+                            ictx.meta
+                                .loop_freed_allocs
+                                .entry(ictx.bb_idx)
+                                .or_default()
+                                .insert(aid);
+                        }
                         st.mark_alloc_freed(aid);
                     }
                     _ => {}
                 }
                 clobber_caller_saved(st);
                 return;
+            }
+            if ictx.swap_rdi_rsi.contains(raw_sym) {
+                let rsi = st.get_reg(Reg::Rsi);
+                if let (PtrState::StackSlot(o1), PtrState::StackSlot(o2)) = (rdi.ptr, rsi.ptr) {
+                    let v1 = st.get_slot(o1);
+                    let v2 = st.get_slot(o2);
+                    st.slots.insert(o1, v2);
+                    st.slots.insert(o2, v1);
+                    clobber_caller_saved(st);
+                    return;
+                }
+            }
+            if is_c_noreturn(sym) {
+                st.reachable = false;
+                return;
+            }
+            // M1 Anchored Regex Literal Narrowing in x86_64: passing `^...$` `.cstring` literal narrows `st.regex_mask`.
+            for arg_r in [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx] {
+                if let Some(ref sym_name) = st.get_reg(arg_r).const_sym
+                    && let Some(lit) = ictx.const_strings.get(sym_name)
+                    && let Some(mask) = CharSet::from_anchored_regex_literal(lit)
+                {
+                    st.regex_mask = st.regex_mask.intersect(mask);
+                }
+            }
+
+            // SysV AMD64 variadic format calls (`%al == 0`):
+            // - FORTIFY `sprintf(dst, 0, obj_sz, fmt_in_%rcx, src_in_%r8)` -> unbounded `%s` into fixed <= 64B buffer
+            // - FORTIFY `snprintf(dst, sz, 0, obj_sz, fmt_in_%r8, arg_in_%r9)` -> CSMI M2a+M3 SQL/LDAP/XPath oracles!
+            if emit && st.get_reg(Reg::Rax).int_val == Some(0) {
+                let rcx_fmt = st
+                    .get_reg(Reg::Rcx)
+                    .const_sym
+                    .and_then(|s| ictx.const_strings.get(&s));
+                let r8_fmt = st
+                    .get_reg(Reg::R8)
+                    .const_sym
+                    .and_then(|s| ictx.const_strings.get(&s));
+                if st.get_reg(Reg::Rsi).int_val == Some(0)
+                    && let Some(fmt_str) = rcx_fmt
+                    && let Some((_, slots)) = parse_format_literal(fmt_str)
+                    && slots.contains(&FmtSlotKind::StringLike)
+                {
+                    let dst_small_stack = st
+                        .get_reg(Reg::Rdx)
+                        .int_val
+                        .is_some_and(|n| (1..=64).contains(&n));
+                    let dst_small_heap = rdi
+                        .ptr
+                        .alloc_id()
+                        .and_then(|aid| st.alloc_sizes.get(&aid).copied())
+                        .is_some_and(|n| (1..=64).contains(&n));
+                    if dst_small_stack || dst_small_heap {
+                        findings.push(RawFinding {
+                            layer: AnalysisLayer::CoreDualWpds,
+                            violation: ViolationKind::BufferOverflow,
+                            rule_tag: "asm_unbounded_sprintf_s".to_string(),
+                            span: Span::new(0, 0),
+                            line_override: Some(line),
+                            message: format!(
+                                "Layer A x86_64 ISA: unbounded `%s` format copy via `{raw_sym}` into fixed-size buffer"
+                            ),
+                        });
+                    }
+                }
+                let (csmi_fmt, csmi_arg_reg) = if st.get_reg(Reg::Rdx).int_val == Some(0) {
+                    if r8_fmt.is_some() {
+                        (r8_fmt, Reg::R9)
+                    } else {
+                        (rcx_fmt, Reg::R8)
+                    }
+                } else if rcx_fmt.is_some() {
+                    (rcx_fmt, Reg::R8)
+                } else {
+                    (r8_fmt, Reg::R9)
+                };
+                let arg_is_const_lit = st
+                    .get_reg(csmi_arg_reg)
+                    .const_sym
+                    .as_ref()
+                    .and_then(|s| ictx.const_strings.get(s));
+                if let Some(fmt_str) = csmi_fmt
+                    && arg_is_const_lit.is_none()
+                    && let Some((_, slots)) = parse_format_literal(fmt_str)
+                    && slots.contains(&FmtSlotKind::StringLike)
+                {
+                    let mut hole_arg = AbstractVal::unknown();
+                    hole_arg.str_val = StringTemplate::Unknown {
+                        alphabet: DualAlphabet::from_may(st.regex_mask),
+                        provenance: Provenance::FreshExt,
+                        excluded: BTreeSet::new(),
+                        passed_opaque_call: false,
+                        param_idx: None,
+                    };
+                    let args_vec = vec![hole_arg; slots.len()];
+                    if let Some(tpl) = apply_format_template(fmt_str, &args_vec) {
+                        let mut csmi_out = Vec::new();
+                        check_sql_template_breakout(&tpl, Span::new(0, 0), &mut csmi_out);
+                        check_ldap_filter_breakout(&tpl, Span::new(0, 0), &mut csmi_out);
+                        check_xpath_predicate_breakout(&tpl, Span::new(0, 0), &mut csmi_out);
+                        for mut f in csmi_out {
+                            f.line_override = Some(line);
+                            findings.push(f);
+                        }
+                    }
+                }
+            }
+
+            // SysV AMD64 variadic print (`%rdi` = rodata literal, `%al` = 0) and FORTIFY copy (`%rdx` = -1)
+            // never take heap ownership or free their arguments.
+            let is_sysv_variadic_fmt =
+                st.get_reg(Reg::Rdi).const_sym.is_some() && st.get_reg(Reg::Rax).int_val == Some(0);
+            let is_fortify_copy = st.get_reg(Reg::Rdx).int_val == Some(-1);
+            if !is_sysv_variadic_fmt && !is_fortify_copy {
+                for arg_r in [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9] {
+                    if let Some(aid) = st.get_reg(arg_r).ptr.alloc_id() {
+                        ictx.meta.escaped_allocs.insert(aid);
+                    }
+                }
             }
             if emit {
                 for arg_r in [Reg::Rdi, Reg::Rsi, Reg::Rdx] {
@@ -786,10 +1643,20 @@ fn exec_asm_inst(
                     }
                 }
             }
+            let ext_multi_arg = !ictx.defined_fns.contains(raw_sym)
+                && !is_sysv_variadic_fmt
+                && !is_fortify_copy
+                && st.regs.contains_key(&Reg::Rdi)
+                && st.regs.contains_key(&Reg::Rsi);
             for &off in &st.addr_taken_slots {
                 st.slots.insert(off, AsmVal::unknown());
             }
             clobber_caller_saved(st);
+            if ext_multi_arg {
+                let mut ret_v = AsmVal::unknown();
+                ret_v.ptr = PtrState::MaybeNullExt;
+                st.regs.insert(Reg::Rax, ret_v);
+            }
         }
         AsmOp::Div if inst.ops.len() == 1 => {
             let denom = eval_asm_operand(inst.ops[0], st);
@@ -862,21 +1729,49 @@ fn exec_asm_inst(
             if let Some(dst_r) = Reg::parse(inst.ops[1]) {
                 let cur = st.get_reg(dst_r);
                 let next_int = match (cur.int_val, src_v.int_val) {
-                    (Some(a), Some(b)) => Some(if inst.op == AsmOp::Add {
-                        a.saturating_add(b)
-                    } else {
-                        a.saturating_sub(b)
-                    }),
+                    (Some(a), Some(b)) => {
+                        let res = if op == AsmOp::Add {
+                            a.saturating_add(b)
+                        } else {
+                            a.saturating_sub(b)
+                        };
+                        if emit
+                            && Reg::is_32bit_tok(inst.ops[1])
+                            && (res > i32::MAX as i128 || res < i32::MIN as i128)
+                        {
+                            findings.push(RawFinding {
+                                layer: AnalysisLayer::CoreDualWpds,
+                                violation: ViolationKind::SignedIntOverflow,
+                                rule_tag: "asm_signed_int_overflow".to_string(),
+                                span: Span::new(0, 0),
+                                line_override: Some(line),
+                                message: format!(
+                                    "Layer A x86_64 ISA: 32-bit integer arithmetic overflows i32 range ({res})"
+                                ),
+                            });
+                        }
+                        Some(res)
+                    }
                     _ => None,
                 };
+                let (next_ptr, next_off_nz) =
+                    if matches!(cur.ptr, PtrState::LiveHeap(_) | PtrState::MaybeNullHeap(_)) {
+                        let delta_nz = src_v.int_val.is_none_or(|v| v != 0);
+                        (cur.ptr, cur.heap_offset_nonzero || delta_nz)
+                    } else {
+                        (PtrState::Unknown, false)
+                    };
                 st.regs.insert(
                     dst_r,
                     AsmVal {
-                        ptr: PtrState::Unknown,
+                        ptr: next_ptr,
                         int_val: next_int,
                         loop_hi: None,
                         from_slot: None,
                         const_sym: None,
+                        heap_offset_nonzero: next_off_nz,
+                        loop_dup_free_aid: None,
+                        is_orig_param0: false,
                     },
                 );
             }
@@ -885,8 +1780,8 @@ fn exec_asm_inst(
             let src = inst.ops[0];
             let dst = inst.ops[1];
             if emit {
-                check_mem_deref(src, false, line, st, findings);
-                check_mem_deref(dst, true, line, st, findings);
+                check_mem_deref(src, false, line, st, ictx.meta, findings);
+                check_mem_deref(dst, true, line, st, ictx.meta, findings);
             }
             let mut val = eval_asm_operand(src, st);
             if let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(src) {
@@ -900,12 +1795,46 @@ fn exec_asm_inst(
             } else if let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(dst) {
                 if let Some(ref sym) = val.const_sym
                     && !sym.contains('+')
-                    && let Some(&sz) = const_sizes.get(sym)
+                    && let Some(&sz) = ictx.const_sizes.get(sym)
                     && sz >= 8
                 {
                     st.stack_arrays.insert(off, sz);
                 }
+                if emit
+                    && let Some(prev) = st.slots.get(&off)
+                    && let PtrState::LiveHeap(old_aid) = prev.ptr
+                    && val.ptr.alloc_id() != Some(old_aid)
+                    && !ictx.meta.escaped_allocs.contains(&old_aid)
+                    && !ictx.meta.freed_allocs.contains(&old_aid)
+                    && !st
+                        .slots
+                        .iter()
+                        .any(|(&k, ov)| k != off && ov.ptr.alloc_id() == Some(old_aid))
+                    && !st
+                        .regs
+                        .values()
+                        .any(|ov| ov.ptr.alloc_id() == Some(old_aid))
+                    && ictx.meta.reported_leaks.insert(old_aid)
+                {
+                    findings.push(RawFinding {
+                        layer: AnalysisLayer::CoreDualWpds,
+                        violation: ViolationKind::MemoryLeak,
+                        rule_tag: "asm_heap_leak_overwrite".to_string(),
+                        span: Span::new(0, 0),
+                        line_override: Some(line),
+                        message: format!(
+                            "Layer A x86_64 ISA: overwriting live unfreed heap pointer in stack slot {off}(%rbp)"
+                        ),
+                    });
+                }
                 st.slots.insert(off, val);
+                st.maybe_uninit_slots.remove(&off);
+            } else if matches!(
+                parse_mem_operand(dst),
+                Some(MemOperand::RegDeref(_) | MemOperand::RipSym(_))
+            ) && let Some(aid) = val.ptr.alloc_id()
+            {
+                ictx.meta.escaped_allocs.insert(aid);
             }
         }
         _ => {}
@@ -917,6 +1846,7 @@ fn check_mem_deref(
     is_write: bool,
     line: u32,
     st: &FrameState,
+    meta: &FnAsmMeta,
     findings: &mut Vec<RawFinding>,
 ) {
     match parse_mem_operand(operand) {
@@ -946,7 +1876,59 @@ fn check_mem_deref(
                                 .to_string(),
                     });
                 }
+                PtrState::MaybeNullHeap(_) => {
+                    findings.push(RawFinding {
+                        layer: AnalysisLayer::CoreDualWpds,
+                        violation: ViolationKind::NullDeref,
+                        rule_tag: "asm_unchecked_alloc_deref".to_string(),
+                        span: Span::new(0, 0),
+                        line_override: Some(line),
+                        message:
+                            "Layer A x86_64 ISA: memory dereference of unchecked allocator return pointer"
+                                .to_string(),
+                    });
+                }
+                PtrState::MaybeNullExt => {
+                    findings.push(RawFinding {
+                        layer: AnalysisLayer::CoreDualWpds,
+                        violation: ViolationKind::NullDeref,
+                        rule_tag: "asm_unchecked_ext_ptr_deref".to_string(),
+                        span: Span::new(0, 0),
+                        line_override: Some(line),
+                        message:
+                            "Layer A x86_64 ISA: memory dereference of unchecked external call return pointer"
+                                .to_string(),
+                    });
+                }
                 _ => {}
+            }
+        }
+        Some(MemOperand::RbpSlot(off)) if !is_write && off < 0 => {
+            let covered_by_addr = meta.addr_taken_slots.iter().any(|&a| a <= off);
+            let covered_by_indexed = meta.indexed_written_bases.iter().any(|&b| b <= off);
+            let covered_by_prev_write = meta
+                .written_ranges
+                .iter()
+                .any(|&(lo, hi)| off >= lo && off < hi);
+            let never_written = !covered_by_prev_write
+                && !covered_by_addr
+                && !covered_by_indexed
+                && !st.stack_arrays.contains_key(&off);
+            let cond_uninit = st.maybe_uninit_slots.contains(&off)
+                && !covered_by_addr
+                && !covered_by_indexed
+                && !st.stack_arrays.contains_key(&off);
+            if never_written || cond_uninit {
+                findings.push(RawFinding {
+                    layer: AnalysisLayer::CoreDualWpds,
+                    violation: ViolationKind::UninitRead,
+                    rule_tag: "asm_uninit_stack_read".to_string(),
+                    span: Span::new(0, 0),
+                    line_override: Some(line),
+                    message: format!(
+                        "Layer A x86_64 ISA: read from uninitialized stack frame slot {off}(%rbp)"
+                    ),
+                });
             }
         }
         Some(MemOperand::RbpIndexed {
@@ -954,6 +1936,24 @@ fn check_mem_deref(
             idx_reg,
             scale,
         }) => {
+            if !is_write
+                && base_off < 0
+                && !meta.written_slots.contains(&base_off)
+                && !meta.indexed_written_bases.iter().any(|&b| b <= base_off)
+                && !meta.addr_taken_slots.iter().any(|&a| a <= base_off)
+                && !st.stack_arrays.contains_key(&base_off)
+            {
+                findings.push(RawFinding {
+                    layer: AnalysisLayer::CoreDualWpds,
+                    violation: ViolationKind::UninitRead,
+                    rule_tag: "asm_uninit_stack_read".to_string(),
+                    span: Span::new(0, 0),
+                    line_override: Some(line),
+                    message: format!(
+                        "Layer A x86_64 ISA: indexed read from uninitialized stack frame array at {base_off}(%rbp)"
+                    ),
+                });
+            }
             if let Some(&arr_bytes) = st.stack_arrays.get(&base_off) {
                 let iv = st.get_reg(idx_reg);
                 let oob_idx = if let Some(hi) = iv.loop_hi
@@ -999,6 +1999,47 @@ fn eval_asm_operand(operand: &str, st: &FrameState) -> AsmVal {
     }
     if let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(operand) {
         return st.get_slot(off);
+    }
+    if let Some(MemOperand::RbpIndexed {
+        base_off,
+        idx_reg,
+        scale,
+    }) = parse_mem_operand(operand)
+    {
+        let iv = st.get_reg(idx_reg);
+        if let Some(exact) = iv.int_val
+            && let Some(off) = i64::try_from(exact.saturating_mul(scale)).ok()
+        {
+            return st.get_slot(base_off.saturating_add(off));
+        }
+        if let Some(hi) = iv.loop_hi
+            && (1..=8).contains(&hi)
+        {
+            let mut seen_aids: BTreeSet<u32> = BTreeSet::new();
+            let mut dup_aid: Option<u32> = None;
+            for k in 0..=hi {
+                if let Ok(off) = i64::try_from(k.saturating_mul(scale))
+                    && let PtrState::LiveHeap(aid) | PtrState::MaybeNullHeap(aid) =
+                        st.get_slot(base_off.saturating_add(off)).ptr
+                    && !seen_aids.insert(aid)
+                {
+                    dup_aid = Some(aid);
+                    break;
+                }
+            }
+            if let Some(aid) = dup_aid {
+                let mut av = AsmVal::unknown();
+                av.loop_dup_free_aid = Some(aid);
+                return av;
+            }
+            if seen_aids.len() == 1
+                && let Some(&sole_aid) = seen_aids.iter().next()
+            {
+                let mut av = AsmVal::unknown();
+                av.ptr = PtrState::LiveHeap(sole_aid);
+                return av;
+            }
+        }
     }
     AsmVal::unknown()
 }

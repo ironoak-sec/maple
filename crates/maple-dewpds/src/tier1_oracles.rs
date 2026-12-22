@@ -37,6 +37,14 @@ thread_local! {
             stack: 4_096,
         },
     ));
+    static CSHARP_PARSER: RefCell<Parser<'static>> = RefCell::new(Parser::with_limits(
+        Language::csharp(),
+        Limits {
+            nodes: 32_768,
+            tokens: 16_384,
+            stack: 4_096,
+        },
+    ));
 }
 
 /// RFC 7468 PEM Private Key Oracle (`CWE-798`):
@@ -1721,5 +1729,140 @@ fn collect_pipeline_command_words(node: NodeRef<'_, '_>, src: &str, out: &mut Ve
     }
     for c in node.children() {
         collect_pipeline_command_words(c, src, out);
+    }
+}
+
+fn count_cst_nodes(root: NodeRef<'_, '_>) -> usize {
+    let mut n = 0usize;
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        n += 1;
+        for c in cur.children() {
+            stack.push(c);
+        }
+    }
+    n
+}
+
+/// Self-Hosted Ironoak C# Grammar Breakout Oracle (`CWE-94` / `ViolationKind::CodeInjection`).
+///
+/// Certifies dynamic C# source templates containing unvalidated external holes (admitting `;`
+/// and `)` or `"`) by parsing BOTH a benign substitution (`0`) and a statement-injection probe
+/// (`0); x(); return (0` / `0; x(); return 0` / `x"; x(); var s = "x`) through Ironoak's own
+/// assembly `Language::csharp()` parser and verifying that the probe parses cleanly with
+/// strictly more AST nodes (an injected statement/call).
+pub fn check_csharp_code_injection(
+    language: &str,
+    tpl: &StringTemplate,
+    span: Span,
+    out: &mut Vec<RawFinding>,
+) {
+    if language != "csharp" {
+        return;
+    }
+    let StringTemplate::Template(segs) = tpl else {
+        return;
+    };
+
+    let mut const_has_lbrace = false;
+    let mut const_has_rbrace = false;
+    let mut const_has_semi = false;
+    let mut benign = String::new();
+    let mut vuln_holes: Vec<(usize, CharSet, &std::collections::BTreeSet<String>)> = Vec::new();
+
+    for (idx, seg) in segs.iter().enumerate() {
+        match seg {
+            TemplateSeg::Lit(s) => {
+                if s.contains('{') {
+                    const_has_lbrace = true;
+                }
+                if s.contains('}') {
+                    const_has_rbrace = true;
+                }
+                if s.contains(';') {
+                    const_has_semi = true;
+                }
+                benign.push_str(s);
+            }
+            TemplateSeg::Hole {
+                alphabet, excluded, ..
+            } => {
+                if seg.is_sql_ldap_xpath_raw()
+                    && alphabet.may.contains(CharSet::SEMI)
+                    && !excluded.contains(";")
+                {
+                    vuln_holes.push((idx, alphabet.may, excluded));
+                }
+                benign.push('0');
+            }
+        }
+    }
+
+    if vuln_holes.is_empty() || !const_has_lbrace || !const_has_rbrace || !const_has_semi {
+        return;
+    }
+    let trimmed = benign.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('<') {
+        return;
+    }
+
+    let Some(benign_nodes) = CSHARP_PARSER.with(|p| {
+        let mut parser = p.borrow_mut();
+        let tree = parser.parse(&benign).ok()?;
+        let root = tree.root();
+        if root.has_error() {
+            return None;
+        }
+        Some(count_cst_nodes(root))
+    }) else {
+        return;
+    };
+
+    for (hole_idx, cs, excluded) in vuln_holes {
+        let mut probes: Vec<&str> = Vec::new();
+        if cs.contains(CharSet::PAREN) && !excluded.contains(")") {
+            probes.push("0); f(); return (0");
+        }
+        probes.push("0; f(); return 0");
+        if cs.contains(CharSet::DOUBLE_QUOTE) && !excluded.contains("\"") {
+            probes.push("0\"; f(); var _p = \"0");
+        }
+
+        for probe in probes {
+            let mut injected = String::new();
+            for (idx, seg) in segs.iter().enumerate() {
+                match seg {
+                    TemplateSeg::Lit(s) => injected.push_str(s),
+                    TemplateSeg::Hole { .. } => {
+                        if idx == hole_idx {
+                            injected.push_str(probe);
+                        } else {
+                            injected.push('0');
+                        }
+                    }
+                }
+            }
+            let breaks_ast = CSHARP_PARSER.with(|p| {
+                let mut parser = p.borrow_mut();
+                let Ok(tree) = parser.parse(&injected) else {
+                    return false;
+                };
+                let root = tree.root();
+                !root.has_error() && count_cst_nodes(root) >= benign_nodes + 4
+            });
+            if breaks_ast {
+                out.push(RawFinding {
+                    layer: AnalysisLayer::CsmiTier1,
+                    violation: ViolationKind::CodeInjection,
+                    rule_tag: "tier1_csharp_code_injection".to_string(),
+                    span,
+                    line_override: None,
+                    message: format!(
+                        "Tier-1 Ironoak C# Grammar Oracle: dynamic C# code template admits unescaped statement injection (benign nodes={benign_nodes})"
+                    ),
+                });
+                return;
+            }
+        }
     }
 }

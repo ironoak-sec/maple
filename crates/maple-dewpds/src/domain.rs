@@ -1592,6 +1592,10 @@ pub struct AbstractVal {
     pub has_neg_ptr_offset: bool,
     /// True if integer value derives from an explicit ISO C limit constant (`CHAR_MAX`/`SHRT_MAX`/`INT_MAX`).
     pub from_limit_const: bool,
+    /// True if a tracked C/C++ heap allocation was passed as a raw pointer argument to any call (strict CWE-401 deref-only gate).
+    pub passed_raw_to_call: bool,
+    /// Source string variable name parsed inside a `try` block (`int? parsedNum = int.Parse(data);`) so `if (parsedNum != null)` narrows `data` to `CharSet::NUMERIC`.
+    pub parsed_from_var: Option<String>,
 }
 
 impl Default for AbstractVal {
@@ -1673,6 +1677,8 @@ impl AbstractVal {
             sym_sizeof_type: None,
             has_neg_ptr_offset: false,
             from_limit_const: false,
+            passed_raw_to_call: false,
+            parsed_from_var: None,
         }
     }
 
@@ -2025,6 +2031,16 @@ impl AbstractVal {
             },
             has_neg_ptr_offset: self.has_neg_ptr_offset || other.has_neg_ptr_offset,
             from_limit_const: self.from_limit_const || other.from_limit_const,
+            passed_raw_to_call: self.passed_raw_to_call || other.passed_raw_to_call,
+            parsed_from_var: if self.parsed_from_var == other.parsed_from_var {
+                self.parsed_from_var.clone()
+            } else if matches!(self.typestate, Typestate::Null | Typestate::Uninit) {
+                other.parsed_from_var.clone()
+            } else if matches!(other.typestate, Typestate::Null | Typestate::Uninit) {
+                self.parsed_from_var.clone()
+            } else {
+                None
+            },
         }
     }
 }
