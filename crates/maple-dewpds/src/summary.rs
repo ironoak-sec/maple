@@ -787,7 +787,10 @@ fn summarize_fn(
             sum.frees_params.push(idx);
         }
         let p = &f.params[idx];
-        let is_ref_p = p.parsed_type(language).is_some_and(|t| t.is_reference)
+        let is_ref_p = matches!(
+            p.mode,
+            ironoak_hir::HirParamMode::ByMutRef | ironoak_hir::HirParamMode::ByRef
+        ) || p.parsed_type(language).is_some_and(|t| t.is_reference)
             || p.ty.as_deref().is_some_and(|s| s.contains('&'));
         if is_ref_p {
             sum.mutates_ref_params.push(idx);

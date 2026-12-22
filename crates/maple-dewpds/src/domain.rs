@@ -1565,6 +1565,16 @@ pub struct AbstractVal {
     pub live_heap_on_feasible_path: bool,
     /// True when a PHP variable/array holds a stream/pipe handle opened from an absolute path/command (`fopen`/`popen`/`proc_open`).
     pub is_php_ext_handle: bool,
+    /// True when a PHP value came from a 2+-arg command/output-param call (`system('ls', $retval)`).
+    pub is_php_byref_cmd_ext: bool,
+    /// True when an IEEE-754 `double` expression strictly exceeds `f32::MAX` (e.g. `float.MaxValue + 5`).
+    pub exceeds_f32_max: bool,
+    /// True when a `float`/`double` came from an unguarded 0-arg static external call (`IO.GetRandomDouble()`).
+    pub is_static_ext_float: bool,
+    /// True when an explicit `T::MAX` type-limit constant was assigned on a feasible branch (`_09`..`_14`).
+    pub may_hit_type_max: bool,
+    /// True when an explicit `T::MIN` type-limit constant was assigned on a feasible branch (`_09`..`_14`).
+    pub may_hit_type_min: bool,
 }
 
 impl Default for AbstractVal {
@@ -1632,6 +1642,11 @@ impl AbstractVal {
             used_by_local_sink: false,
             live_heap_on_feasible_path: false,
             is_php_ext_handle: false,
+            is_php_byref_cmd_ext: false,
+            exceeds_f32_max: false,
+            is_static_ext_float: false,
+            may_hit_type_max: false,
+            may_hit_type_min: false,
         }
     }
 
@@ -1902,6 +1917,11 @@ impl AbstractVal {
                             | Typestate::MaybeNull { .. }
                     ))),
             is_php_ext_handle: self.is_php_ext_handle || other.is_php_ext_handle,
+            is_php_byref_cmd_ext: self.is_php_byref_cmd_ext || other.is_php_byref_cmd_ext,
+            exceeds_f32_max: self.exceeds_f32_max || other.exceeds_f32_max,
+            is_static_ext_float: self.is_static_ext_float || other.is_static_ext_float,
+            may_hit_type_max: self.may_hit_type_max || other.may_hit_type_max,
+            may_hit_type_min: self.may_hit_type_min || other.may_hit_type_min,
         }
     }
 }
@@ -1951,6 +1971,10 @@ pub struct Env {
     pub html_response_var: Option<String>,
     /// R3 C/C++ buffers guarded by `1arg_call(src) < sizeof(dst)` (discharges fixed-buffer copy overflow).
     pub copy_len_guarded_vars: BTreeSet<String>,
+    /// True iff the enclosing C/C++ function body contains any `free`/`delete` call (EAP-RP ownership gate).
+    pub fn_has_dealloc: bool,
+    /// Accumulated variable store reaching `break` statements inside the innermost enclosing loop.
+    pub break_exit_vars: Option<BTreeMap<String, AbstractVal>>,
 }
 
 impl Env {
@@ -1977,6 +2001,8 @@ impl Env {
             in_try_depth: 0,
             html_response_var: None,
             copy_len_guarded_vars: BTreeSet::new(),
+            fn_has_dealloc: false,
+            break_exit_vars: None,
         }
     }
 
@@ -2014,11 +2040,21 @@ impl Env {
     }
 
     pub fn join(&self, other: &Self) -> Self {
+        let merged_break = match (&self.break_exit_vars, &other.break_exit_vars) {
+            (Some(a), Some(b)) => Some(join_var_maps(a, b)),
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        };
         if !self.reachable {
-            return other.clone();
+            let mut res = other.clone();
+            res.break_exit_vars = merged_break;
+            return res;
         }
         if !other.reachable {
-            return self.clone();
+            let mut res = self.clone();
+            res.break_exit_vars = merged_break;
+            return res;
         }
         let vars = join_var_maps(&self.vars, &other.vars);
         let mut derefed = BTreeMap::new();
@@ -2095,6 +2131,8 @@ impl Env {
                 .intersection(&other.copy_len_guarded_vars)
                 .cloned()
                 .collect(),
+            fn_has_dealloc: self.fn_has_dealloc || other.fn_has_dealloc,
+            break_exit_vars: merged_break,
         }
     }
 }

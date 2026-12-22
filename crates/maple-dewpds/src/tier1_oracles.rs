@@ -453,19 +453,18 @@ pub fn check_http_header_template(tpl: &StringTemplate, span: Span, out: &mut Ve
             TemplateSeg::Hole {
                 alphabet, excluded, ..
             } => {
-                if seg.is_direct_raw() {
+                if seg.is_direct_raw() || seg.is_sql_ldap_xpath_raw() {
                     let trimmed = prefix.trim_end();
                     if let Some(colon) = trimmed.rfind(':') {
                         let line_start = trimmed[..colon].rfind('\n').map(|p| p + 1).unwrap_or(0);
-                        let hdr_key = trimmed[line_start..colon]
-                            .trim()
-                            .trim_start_matches(['\'', '"']);
+                        let hdr_key = trimmed[line_start..colon].trim().trim_matches(['\'', '"']);
                         if is_rfc9110_location_header(hdr_key)
                             && alphabet.may.contains(CharSet::SLASH)
                         {
                             saw_location_hole = true;
                         }
-                        if prefix.contains("\r\n")
+                        if seg.is_direct_raw()
+                            && prefix.contains("\r\n")
                             && is_valid_rfc9110_header_token(hdr_key)
                             && alphabet.may.contains(CharSet::NEWLINE)
                             && !excluded.contains("\r")

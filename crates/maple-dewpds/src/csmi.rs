@@ -968,32 +968,54 @@ pub fn check_php_html_echo(val: &AbstractVal, span: Span, source: &str, out: &mu
     if !any_html {
         return;
     }
-    if !val.str_val.is_direct_raw() || val.str_val.provenance() != Provenance::NativeExternal {
+    let allow_native =
+        val.str_val.is_direct_raw() && val.str_val.provenance() == Provenance::NativeExternal;
+    let allow_byref_cmd = val.is_php_byref_cmd_ext
+        && val.str_val.is_sql_ldap_xpath_raw()
+        && !val.str_val.passed_opaque_call();
+    if !allow_native && !allow_byref_cmd {
         return;
     }
-    // Compute charset strictly from direct-raw `NativeExternal` holes (NEVER union constant HTML
+    // Compute charset strictly from unescaped external holes (NEVER union constant HTML
     // literals like `"<div "` into the hole charset, so `(int)`/`(float)` casts stay `NUMERIC`!).
+    let mut echo_lit_before_hole = String::new();
     let cs = match &val.str_val {
         StringTemplate::Template(segs) => {
             let mut acc = CharSet::EMPTY;
+            let mut seen_hole = false;
             for seg in segs {
-                if let TemplateSeg::Hole {
-                    alphabet,
-                    provenance,
-                    passed_opaque_call,
-                    ..
-                } = seg
-                    && *provenance == Provenance::NativeExternal
-                    && !*passed_opaque_call
-                {
-                    acc = acc.union(alphabet.may);
+                match seg {
+                    TemplateSeg::Lit(s) if !seen_hole => echo_lit_before_hole.push_str(s),
+                    TemplateSeg::Hole {
+                        alphabet,
+                        provenance,
+                        passed_opaque_call,
+                        ..
+                    } if !*passed_opaque_call
+                        && (*provenance == Provenance::NativeExternal
+                            || (allow_byref_cmd && *provenance == Provenance::FreshExt)) =>
+                    {
+                        seen_hole = true;
+                        acc = acc.union(alphabet.may);
+                    }
+                    _ => {}
                 }
             }
             acc
         }
         other => other.charset(),
     };
-    let lower_before = html_ctx.to_ascii_lowercase();
+    let before_php = if html_ctx.contains('<') {
+        html_ctx
+    } else {
+        before_open
+    };
+    let combined_before = if echo_lit_before_hole.is_empty() {
+        before_php.to_string()
+    } else {
+        format!("{before_php}{echo_lit_before_hole}")
+    };
+    let lower_before = combined_before.to_ascii_lowercase();
     let lower_all = before_open.to_ascii_lowercase();
     let in_script = match (
         lower_before.rfind("<script"),
@@ -1016,20 +1038,20 @@ pub fn check_php_html_echo(val: &AbstractVal, span: Span, source: &str, out: &mu
             _ => false,
         },
     };
-    let before_php = if html_ctx.contains('<') {
-        html_ctx
-    } else {
-        before_open
-    };
-    let in_open_tag = match (before_php.rfind('<'), before_php.rfind('>')) {
+    let in_open_tag = match (combined_before.rfind('<'), combined_before.rfind('>')) {
         (Some(lt), Some(gt)) => lt > gt,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let in_comment = match (combined_before.rfind("<!--"), combined_before.rfind("-->")) {
+        (Some(open), Some(close)) => open > close,
         (Some(_), None) => true,
         _ => false,
     };
     let vulnerable = if in_script {
         // Inside `<script>`, if the echo template places the hole inside a single-quoted JS string
         // (e.g. `echo "alert('" . $tainted . "')"`), breaking out of `'...'` requires `SINGLE_QUOTE`.
-        let in_single_quoted_js = match &val.str_val {
+        let (in_single_quoted_js, in_double_quoted_js) = match &val.str_val {
             StringTemplate::Template(segs) => {
                 let mut sq = 0usize;
                 let mut dq = 0usize;
@@ -1051,12 +1073,17 @@ pub fn check_php_html_echo(val: &AbstractVal, span: Span, source: &str, out: &mu
                         }
                     }
                 }
-                found_hole && sq % 2 == 1 && dq.is_multiple_of(2)
+                (
+                    found_hole && sq % 2 == 1 && dq.is_multiple_of(2),
+                    found_hole && dq % 2 == 1 && sq.is_multiple_of(2),
+                )
             }
-            _ => false,
+            _ => (false, false),
         };
         if in_single_quoted_js {
             cs.contains(CharSet::SINGLE_QUOTE)
+        } else if in_double_quoted_js {
+            cs.contains(CharSet::DOUBLE_QUOTE)
         } else {
             cs.intersects(
                 CharSet::SEMI
@@ -1073,20 +1100,30 @@ pub fn check_php_html_echo(val: &AbstractVal, span: Span, source: &str, out: &mu
                 .union(CharSet::LT)
                 .union(CharSet::from_char('}')),
         )
+    } else if in_comment {
+        cs.contains(CharSet::GT) || cs.contains(CharSet::LT)
     } else if in_open_tag {
-        let tag_tail = before_php
+        let tag_tail = combined_before
             .rfind('<')
-            .map(|p| &before_php[p..])
+            .map(|p| &combined_before[p..])
             .unwrap_or("");
         match quote_context_before(tag_tail) {
             QuoteCtx::DoubleQuoted => {
-                cs.contains(CharSet::DOUBLE_QUOTE)
-                    || (cs.contains(CharSet::LT) && cs.contains(CharSet::GT))
+                // Inside double-quoted attribute value (e.g. `onmouseover="x='HOLE'"` or `id="HOLE"`):
+                // if an inner single-quoted JS string was opened inside the double-quoted attr,
+                // require `SINGLE_QUOTE` (or `DOUBLE_QUOTE` only if not inner single-quoted).
+                let after_dq = tag_tail
+                    .rfind('"')
+                    .map(|p| &tag_tail[p + 1..])
+                    .unwrap_or("");
+                let inner_sq_odd = after_dq.bytes().filter(|&b| b == b'\'').count() % 2 == 1;
+                if inner_sq_odd {
+                    cs.contains(CharSet::SINGLE_QUOTE)
+                } else {
+                    cs.contains(CharSet::DOUBLE_QUOTE)
+                }
             }
-            QuoteCtx::SingleQuoted => {
-                cs.contains(CharSet::SINGLE_QUOTE)
-                    || (cs.contains(CharSet::LT) && cs.contains(CharSet::GT))
-            }
+            QuoteCtx::SingleQuoted => cs.contains(CharSet::SINGLE_QUOTE),
             QuoteCtx::Unquoted => {
                 cs.intersects(CharSet::SPACE.union(CharSet::GT).union(CharSet::LT))
             }
@@ -1095,10 +1132,14 @@ pub fn check_php_html_echo(val: &AbstractVal, span: Span, source: &str, out: &mu
         cs.contains(CharSet::LT) && cs.contains(CharSet::GT)
     };
     if vulnerable {
+        let after_php = source
+            .get((span.end as usize).min(source.len())..)
+            .and_then(|s| s.split_once("?>").map(|(_, r)| r))
+            .unwrap_or("</body></html>");
         let sample_html = if in_script {
-            format!("{before_php}alert(1);</script></body></html>")
+            format!("{combined_before}alert(1);{after_php}")
         } else {
-            format!("{before_php}<script>x</script></body></html>")
+            format!("{combined_before}<script>x</script>{after_php}")
         };
         let parses_html = HTML_PARSER.with(|p| {
             let mut parser = p.borrow_mut();

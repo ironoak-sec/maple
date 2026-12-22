@@ -3327,3 +3327,232 @@ void good_cls() {
         "Expected exactly 1 CWE-590 on C++ TwoIntsClass ALLOCA delete[]; got: {cc:?}"
     );
 }
+
+#[test]
+fn loop14_precision_and_recall_suite() {
+    // 1. PHP `system('ls', $retval)` with undeclared output param recovers FreshExt + CWE-90 & CWE-601,
+    //    while `preg_replace('/\'/', '', $t)` clears `SINGLE_QUOTE` for single-quoted `require` & event handler.
+    let php_sys_ldap = r#"<?php
+$tainted = system('ls', $retval);
+$query = "name='" . $tainted . "'";
+$sr = ldap_search($ds, "o=My Company, c=US", $query);
+$var = header("'Location: " . $tainted . "'");
+?>"#;
+    let p1 = scan_one("php_sys_ldap.php", "php", php_sys_ldap);
+    assert!(
+        p1.iter()
+            .any(|f| f.violation() == ViolationKind::LdapInjection),
+        "Expected PHP system('ls', $retval) CWE-90 LDAP injection; got: {p1:?}"
+    );
+    assert!(
+        p1.iter()
+            .any(|f| f.violation() == ViolationKind::OpenRedirect),
+        "Expected PHP quoted Location: header CWE-601 open redirect; got: {p1:?}"
+    );
+
+    let php_preg_safe = r#"<!DOCTYPE html><html><body><?php
+$tainted = `cat /tmp/tainted.txt`;
+$tainted = preg_replace('/\'/', '', $tainted);
+$var = require("'" . $tainted . ".php'");
+echo "<div onmouseover=\"x='" . $tainted . "'\>";
+?></body></html>"#;
+    let p2 = scan_one("php_preg_safe.php", "php", php_preg_safe);
+    assert!(
+        p2.is_empty(),
+        "PHP preg_replace('/\\'/', '', $t) must discharge single-quoted require and event-handler echo; got: {p2:?}"
+    );
+
+    // 2. Java CWE-643 loop-break + substring(3) + split("||") + StringEscapeUtils.escapeXml(tokens[0]):
+    //    bad = 1 XPathInjection, good = 0 FPs.
+    let java_xpath = r#"
+public class XPathLoop {
+    public void bad(HttpServletRequest request) {
+        String data = "";
+        StringTokenizer tok = new StringTokenizer(request.getQueryString(), "&");
+        while (tok.hasMoreTokens()) {
+            String t = tok.nextToken();
+            if (t.startsWith("id=")) {
+                data = t.substring(3);
+                break;
+            }
+        }
+        String[] tokens = data.split("||");
+        String q = "//users/user[name/text()='" + tokens[0] + "']/secret/text()";
+        xPath.evaluate(q, inputXml, XPathConstants.STRING);
+    }
+    public void good(HttpServletRequest request) {
+        String data = "foo";
+        String[] tokens = data.split("||");
+        String q1 = "//users/user[name/text()='" + tokens[0] + "']/secret/text()";
+        xPath.evaluate(q1, inputXml, XPathConstants.STRING);
+
+        String data2 = "";
+        StringTokenizer tok = new StringTokenizer(request.getQueryString(), "&");
+        while (tok.hasMoreTokens()) {
+            String t = tok.nextToken();
+            if (t.startsWith("id=")) {
+                data2 = t.substring(3);
+                break;
+            }
+        }
+        String[] tokens2 = data2.split("||");
+        String u = StringEscapeUtils.escapeXml(tokens2[0]);
+        String q2 = "//users/user[name/text()='" + u + "']/secret/text()";
+        xPath.evaluate(q2, inputXml, XPathConstants.STRING);
+    }
+}
+"#;
+    let jx = scan_one("XPathLoop.java", "java", java_xpath);
+    assert_eq!(
+        jx.iter()
+            .filter(|f| f.violation() == ViolationKind::XPathInjection)
+            .count(),
+        1,
+        "Expected exact 1 CWE-643 XPathInjection in bad() and 0 in good(); got: {jx:?}"
+    );
+
+    // 3. C++ `_44` empty function-pointer sink after delete[] & `_43` size_t &data ref out-param: 0 FPs.
+    let cpp_fp_ref = r#"
+namespace ns_l14 {
+static void goodSink(char * data) { ; }
+static void good44() {
+    void (*funcPtr)(char *) = goodSink;
+    char * data = new char[100];
+    delete [] data;
+    funcPtr(data);
+}
+static void goodRefSrc(size_t &data) { data = 20; }
+static void good43() {
+    size_t data = 0;
+    goodRefSrc(data);
+    if (data > 5) {
+        char * s = (char *)malloc(data * sizeof(char));
+        if (s == NULL) { exit(-1); }
+        strcpy(s, "hello");
+        free(s);
+    }
+}
+}
+"#;
+    let cfr = scan_one("cpp_fp_ref.cpp", "cpp", cpp_fp_ref);
+    assert!(
+        cfr.is_empty(),
+        "C++ _44 empty fn-ptr sink and _43 ref out-param must yield 0 FPs; got: {cfr:?}"
+    );
+
+    // 4. C `M_C2e` `min_cap_elems_feasible` on `_12` snprintf (bad = 1, good = 0) & `0u - 1` underflow (bad = 1, good = 0).
+    let c_l14 = r#"
+void bad_snprintf_12(int cond) {
+    char * data;
+    char * badBuf = (char *)ALLOCA(50 * sizeof(char));
+    char * goodBuf = (char *)ALLOCA(100 * sizeof(char));
+    if (cond) { data = badBuf; } else { data = goodBuf; }
+    char src[100];
+    memset(src, 'C', 99);
+    src[99] = '\0';
+    snprintf(data, 100, "%s", src);
+}
+void good_snprintf_12(int cond) {
+    char * data;
+    char * goodBuf = (char *)ALLOCA(100 * sizeof(char));
+    if (cond) { data = goodBuf; } else { data = goodBuf; }
+    char src[100];
+    memset(src, 'C', 99);
+    src[99] = '\0';
+    snprintf(data, 100, "%s", src);
+}
+void bad_uint_underflow() {
+    unsigned int data = 0;
+    unsigned int r = data - 1;
+    use(r);
+}
+void good_uint_underflow() {
+    unsigned int data = 0;
+    if (data > 0) {
+        unsigned int r = data - 1;
+        use(r);
+    }
+    unsigned int d2 = -2;
+    unsigned int r2 = d2 - 1;
+    use(r2);
+}
+"#;
+    let cl = scan_one("c_l14.c", "c", c_l14);
+    assert_eq!(
+        cl.iter()
+            .filter(|f| f.violation() == ViolationKind::BufferOverflow)
+            .count(),
+        1,
+        "Expected exact 1 BufferOverflow in bad_snprintf_12; got: {cl:?}"
+    );
+    assert_eq!(
+        cl.iter()
+            .filter(|f| f.violation() == ViolationKind::SignedIntOverflow)
+            .count(),
+        1,
+        "Expected exact 1 unsigned 0 - 1 underflow in bad_uint_underflow; got: {cl:?}"
+    );
+
+    // 5. IEEE-754 C# `CWE-197` (`double -> float`, `float -> long`, `IO.GetRandomDouble() -> byte/float`)
+    //    and Java `CWE-190` feasible `Byte.MAX_VALUE` branch witness (`_09`).
+    let cs_f = r#"
+class FloatTrunc {
+    public void BadLarge() {
+        double data = float.MaxValue + 5;
+        IO.WriteLine((float)data);
+    }
+    public void BadRand() {
+        double data = IO.GetRandomDouble();
+        IO.WriteLine((byte)data);
+        IO.WriteLine((float)data);
+    }
+    public void BadFloatToLong(string s) {
+        float data = float.MinValue;
+        try { data = float.Parse(s); } catch (Exception e) {}
+        IO.WriteLine((long)data);
+    }
+    public void GoodConst() {
+        double data = 2;
+        IO.WriteLine((byte)data);
+        IO.WriteLine((float)data);
+    }
+}
+"#;
+    let csf = scan_one("FloatTrunc.cs", "csharp", cs_f);
+    assert_eq!(
+        csf.iter()
+            .filter(|f| f.violation() == ViolationKind::NumericTruncation)
+            .count(),
+        4,
+        "Expected exact 4 IEEE-754 NumericTruncation findings in Bad methods and 0 in GoodConst; got: {csf:?}"
+    );
+
+    let java_max09 = r#"
+public class ByteMax09 {
+    public void bad() {
+        byte data;
+        if (IO.STATIC_FINAL_TRUE) { data = Byte.MAX_VALUE; } else { data = 0; }
+        if (IO.STATIC_FINAL_TRUE) {
+            byte res = (byte)(data + 1);
+            IO.writeLine(res);
+        }
+    }
+    public void good() {
+        byte data;
+        if (IO.STATIC_FINAL_TRUE) { data = Byte.MAX_VALUE; } else { data = 0; }
+        if (data < Byte.MAX_VALUE) {
+            byte res = (byte)(data + 1);
+            IO.writeLine(res);
+        }
+    }
+}
+"#;
+    let jm = scan_one("ByteMax09.java", "java", java_max09);
+    assert_eq!(
+        jm.iter()
+            .filter(|f| f.violation() == ViolationKind::SignedIntOverflow)
+            .count(),
+        1,
+        "Expected exact 1 Byte.MAX_VALUE feasible witness overflow in bad() and 0 in good(); got: {jm:?}"
+    );
+}

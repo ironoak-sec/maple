@@ -786,6 +786,7 @@ fn analyze_function(
     env.local_nullable_vars.clear();
     env.c_filled_char_bufs.clear();
     env.in_try_depth = 0;
+    env.fn_has_dealloc = matches!(language, "c" | "cpp") && stmts_have_any_dealloc(&f.body);
 
     // Strict Closed-Function C `uninit_read` Gate!
     if matches!(language, "c" | "cpp") {
@@ -819,7 +820,10 @@ fn analyze_function(
         let ty = p
             .parsed_type(language)
             .map(|t| normalize_hir_type(language, t));
-        let is_ref_p = ty.as_ref().is_some_and(|t| t.is_reference)
+        let is_ref_p = matches!(
+            p.mode,
+            ironoak_hir::HirParamMode::ByMutRef | ironoak_hir::HirParamMode::ByRef
+        ) || ty.as_ref().is_some_and(|t| t.is_reference)
             || p.ty.as_deref().is_some_and(|s| s.contains('&'));
         if is_ref_p {
             env.ref_params.insert(p.name.clone());
@@ -878,6 +882,10 @@ fn analyze_function(
             av.is_heap_alloc = av.is_heap_alloc || cp.is_heap_alloc;
             av.alloc_id = av.alloc_id.or(cp.alloc_id);
             av.float_const = av.float_const.or(cp.float_const);
+            av.exceeds_f32_max = av.exceeds_f32_max || cp.exceeds_f32_max;
+            av.is_static_ext_float = av.is_static_ext_float || cp.is_static_ext_float;
+            av.may_hit_type_max = av.may_hit_type_max || cp.may_hit_type_max;
+            av.may_hit_type_min = av.may_hit_type_min || cp.may_hit_type_min;
             av.missing_nul_term = av.missing_nul_term || cp.missing_nul_term;
             av.may_be_uninit = av.may_be_uninit || cp.may_be_uninit;
             if av.is_wide_str.is_none() {
@@ -2179,7 +2187,14 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                 exec_stmt(s, env, ctx);
             }
         }
-        HirStmt::Goto { .. } | HirStmt::Break { .. } | HirStmt::Continue { .. } => {
+        HirStmt::Break { .. } => {
+            env.break_exit_vars = Some(match env.break_exit_vars.take() {
+                Some(prev) => crate::domain::join_var_maps(&prev, &env.vars),
+                None => env.vars.clone(),
+            });
+            env.reachable = false;
+        }
+        HirStmt::Goto { .. } | HirStmt::Continue { .. } => {
             env.reachable = false;
         }
         HirStmt::Return { value, span } => {
@@ -2601,6 +2616,23 @@ fn bind_target(
 ) {
     match target {
         HirTarget::Ident(name) => {
+            if ctx.language == "python" && name.contains(',') {
+                let first_id = name
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_start_matches(['(', '['])
+                    .trim();
+                if !first_id.is_empty()
+                    && first_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    env.local_vars.insert(first_id.to_string());
+                    env.set_var_with_worlds(first_id.to_string(), val.clone());
+                }
+            }
             env.clear_derefs_for(name);
             let mut val = val;
             if val.num.may.lo >= 0 {
@@ -2784,6 +2816,14 @@ fn bind_target(
                     entry.map_entries.insert(key_str.to_string(), Box::new(val));
                     return;
                 }
+            } else if matches!(ctx.language, "php" | "php_only")
+                && let Some(idx_n) = idx_val.num.as_exact()
+                && (0..=64).contains(&idx_n)
+                && let Some(base_k) = expr_key(base)
+            {
+                let entry = env.vars.entry(base_k).or_default();
+                entry.map_entries.insert(idx_n.to_string(), Box::new(val));
+                return;
             }
             let base_val = eval_expr(base, env, ctx);
             if let Some(aid) = val.alloc_id {
@@ -2797,7 +2837,7 @@ fn bind_target(
             for (i, item) in items.iter().enumerate() {
                 let item_val = if let Some(el) = val.list_elems.get(i) {
                     el.clone()
-                } else if i == 0 && val.str_val.is_sql_ldap_xpath_raw() {
+                } else if i == 0 && val.str_val.provenance().is_external() {
                     val.clone()
                 } else {
                     AbstractVal::unknown()
@@ -2805,7 +2845,33 @@ fn bind_target(
                 bind_target(item, item_val, span, env, ctx);
             }
         }
-        HirTarget::Wildcard => {}
+        HirTarget::Wildcard => {
+            if ctx.language == "python"
+                && val.str_val.provenance().is_external()
+                && let Some(raw) = ctx
+                    .graph_file
+                    .source
+                    .get(span.start as usize..span.end as usize)
+                && let Some((lhs, _)) = raw.split_once('=')
+                && lhs.contains(',')
+            {
+                let first_id = lhs
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_start_matches(['(', '['])
+                    .trim();
+                if !first_id.is_empty()
+                    && first_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    env.local_vars.insert(first_id.to_string());
+                    env.set_var_with_worlds(first_id.to_string(), val);
+                }
+            }
+        }
     }
 }
 
@@ -3063,7 +3129,18 @@ fn apply_compound_op(
                 out.is_local_fresh_ext = lhs.is_local_fresh_ext || rhs.is_local_fresh_ext;
             }
             if ctx.emit_findings {
-                check_signed_overflow(ctx, lhs, rhs, &out, env.in_try_depth, lhs.signed_bits, span);
+                check_signed_overflow(
+                    ctx,
+                    OverflowCtx {
+                        op: ArithOverflowOp::Add,
+                        in_try_depth: env.in_try_depth,
+                        target_bits: lhs.signed_bits,
+                    },
+                    lhs,
+                    rhs,
+                    &out,
+                    span,
+                );
                 if !matches!(ctx.language, "c" | "cpp" | "php" | "php_only") {
                     check_sql_template_breakout(&out.str_val, span, ctx.findings);
                     check_sql_template_breakout(&rhs.str_val, span, ctx.findings);
@@ -3119,7 +3196,18 @@ fn apply_compound_op(
                 out.str_val = out.str_val.narrow_charset(CharSet::NUMERIC);
             }
             if ctx.emit_findings {
-                check_signed_overflow(ctx, lhs, rhs, &out, env.in_try_depth, lhs.signed_bits, span);
+                check_signed_overflow(
+                    ctx,
+                    OverflowCtx {
+                        op: ArithOverflowOp::Sub,
+                        in_try_depth: env.in_try_depth,
+                        target_bits: lhs.signed_bits,
+                    },
+                    lhs,
+                    rhs,
+                    &out,
+                    span,
+                );
             }
         }
         AssignOp::MulAssign => {
@@ -3135,7 +3223,18 @@ fn apply_compound_op(
                 out.str_val = out.str_val.narrow_charset(CharSet::NUMERIC);
             }
             if ctx.emit_findings {
-                check_signed_overflow(ctx, lhs, rhs, &out, env.in_try_depth, lhs.signed_bits, span);
+                check_signed_overflow(
+                    ctx,
+                    OverflowCtx {
+                        op: ArithOverflowOp::Mul,
+                        in_try_depth: env.in_try_depth,
+                        target_bits: lhs.signed_bits,
+                    },
+                    lhs,
+                    rhs,
+                    &out,
+                    span,
+                );
             }
         }
         AssignOp::DivAssign => {
@@ -4153,6 +4252,13 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
                     if c == 0 {
                         v.checked_nonzero = true;
                         v.maybe_zero_fallthrough = false;
+                        if v.is_unsigned {
+                            v.may_hit_type_min = false;
+                        }
+                    } else if c > 0 {
+                        v.may_hit_type_max = false;
+                    } else {
+                        v.may_hit_type_min = false;
                     }
                     v.num = v.num.refine_ne(c);
                     if v.num.may.is_empty() {
@@ -4174,6 +4280,13 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
                     if c == 0 {
                         v.checked_nonzero = true;
                         v.maybe_zero_fallthrough = false;
+                        if v.is_unsigned {
+                            v.may_hit_type_min = false;
+                        }
+                    } else if c > 0 {
+                        v.may_hit_type_max = false;
+                    } else {
+                        v.may_hit_type_min = false;
                     }
                     v.num = v.num.refine_ne(c);
                     if v.num.may.is_empty() {
@@ -4270,6 +4383,9 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
                         v.num = v.num.refine(iv);
                         v.checked_upper = true;
                         v.checked_lower_nonneg = true;
+                        v.may_hit_type_max = false;
+                        v.may_hit_type_min = false;
+                        v.exceeds_f32_max = false;
                         if let Some(fc) = v.feasible_core {
                             let ref_fc = fc.meet(iv);
                             v.feasible_core = if ref_fc.is_empty() {
@@ -4285,6 +4401,9 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
                 } else if let Some(v) = env.vars.get_mut(&k) {
                     v.checked_upper = true;
                     v.checked_lower_nonneg = true;
+                    v.may_hit_type_max = false;
+                    v.may_hit_type_min = false;
+                    v.exceeds_f32_max = false;
                     v.parse_witness = false;
                     v.feasible_core = None;
                 }
@@ -4445,6 +4564,9 @@ fn apply_numeric_refinement(k: &str, op: BinOp, c: i128, env: &mut Env) {
         BinOp::Ge => {
             if c >= 0 {
                 v.checked_lower_nonneg = true;
+                if !v.is_unsigned {
+                    v.may_hit_type_min = false;
+                }
             }
             if c == 0 {
                 v.checked_zero_inclusive_half_guard = true;
@@ -4452,10 +4574,12 @@ fn apply_numeric_refinement(k: &str, op: BinOp, c: i128, env: &mut Env) {
             if c > 0 {
                 v.checked_lower_gt_zero = true;
                 v.checked_nonzero = true;
+                v.may_hit_type_min = false;
             }
             Interval::range(c, INF)
         }
         BinOp::Gt => {
+            v.may_hit_type_min = false;
             if c >= -1 {
                 v.checked_lower_nonneg = true;
             }
@@ -4467,6 +4591,8 @@ fn apply_numeric_refinement(k: &str, op: BinOp, c: i128, env: &mut Env) {
         }
         BinOp::Lt => {
             v.checked_upper = true;
+            v.may_hit_type_max = false;
+            v.exceeds_f32_max = false;
             if c <= 0 {
                 v.checked_upper_lt_zero = true;
                 v.checked_nonzero = true;
@@ -4475,12 +4601,17 @@ fn apply_numeric_refinement(k: &str, op: BinOp, c: i128, env: &mut Env) {
         }
         BinOp::Le => {
             v.checked_upper = true;
+            v.exceeds_f32_max = false;
+            if c < i8::MAX as i128 || (!v.is_unsigned && c == 0) {
+                v.may_hit_type_max = false;
+            }
             if c == 0 {
                 v.checked_zero_inclusive_half_guard = true;
             }
             if c < 0 {
                 v.checked_upper_lt_zero = true;
                 v.checked_nonzero = true;
+                v.may_hit_type_max = false;
             }
             Interval::range(NEG_INF, c)
         }
@@ -5023,9 +5154,11 @@ fn exec_loop(parts: LoopParts<'_>, env: &mut Env, ctx: &mut AnalyzeContext<'_>) 
         return;
     }
 
+    let saved_outer_break = env.break_exit_vars.take();
     // General loop: 1 widened abstract pass.
     let pre = env.clone();
     let mut body_env = env.clone();
+    body_env.break_exit_vars = None;
     if let Some(c) = parts.cond {
         if expr_has_assign(c) {
             let (bt, _) = eval_cond_branch_envs(c, &body_env, ctx);
@@ -5067,6 +5200,7 @@ fn exec_loop(parts: LoopParts<'_>, env: &mut Env, ctx: &mut AnalyzeContext<'_>) 
     if let Some(u) = parts.update {
         exec_stmt(u, &mut body_env, ctx);
     }
+    let loop_break_vars = body_env.break_exit_vars.take();
     body_env.reachable = true;
     // M_C6 (`CWE-761`): preserve positive in-place heap pointer shift (`for (; *data != '\0'; data++)`)
     // when the loop header directly increments a heap-allocated pointer in place.
@@ -5086,6 +5220,10 @@ fn exec_loop(parts: LoopParts<'_>, env: &mut Env, ctx: &mut AnalyzeContext<'_>) 
         None
     };
     *env = pre.join(&body_env);
+    if let Some(bvars) = loop_break_vars {
+        env.vars = crate::domain::join_var_maps(&env.vars, &bvars);
+    }
+    env.break_exit_vars = saved_outer_break;
     if let Some((ptr_name, step)) = shifted_heap_ptr
         && let Some(v) = env.vars.get_mut(&ptr_name)
         && let Typestate::Live { offset_elems, .. } = &mut v.typestate
@@ -5364,12 +5502,18 @@ fn eval_expr_inner(
                         av.signed_bits = Some(bits);
                     }
                     av.is_64bit = bits >= 64;
+                    if lim_val > 0 {
+                        av.may_hit_type_max = true;
+                    } else if lim_val < 0 || (is_u && lim_val == 0) {
+                        av.may_hit_type_min = true;
+                    }
                     return av;
                 }
                 if let Some((fval, bits)) = parse_polyglot_float_limit(ctx.language, base_n, field)
                 {
                     let mut av = AbstractVal::unknown();
                     av.float_const = Some(fval);
+                    av.exceeds_f32_max = fval.is_infinite() || fval.abs() > f32::MAX as f64;
                     av.is_64bit = bits >= 64;
                     let mut ft = parse_type(ctx.language, base_n);
                     ft.kind = HirTypeKind::Float(bits);
@@ -5523,16 +5667,26 @@ fn eval_expr_inner(
                         return (**stored).clone();
                     }
                 }
-                if let Some(i) = iv.num.as_exact()
-                    && !bv.list_elems.is_empty()
-                {
-                    let resolved_idx = if i < 0 {
-                        (bv.list_elems.len() as i128 + i) as usize
-                    } else {
-                        i as usize
-                    };
-                    if let Some(el) = bv.list_elems.get(resolved_idx) {
-                        return el.clone();
+                if let Some(i) = iv.num.as_exact() {
+                    let key_s = i.to_string();
+                    if let Some(stored) = bv.map_entries.get(&key_s) {
+                        return (**stored).clone();
+                    }
+                    if let Some(bk) = expr_key(base)
+                        && let Some(ev) = env.vars.get(&bk)
+                        && let Some(stored) = ev.map_entries.get(&key_s)
+                    {
+                        return (**stored).clone();
+                    }
+                    if !bv.list_elems.is_empty() {
+                        let resolved_idx = if i < 0 {
+                            (bv.list_elems.len() as i128 + i) as usize
+                        } else {
+                            i as usize
+                        };
+                        if let Some(el) = bv.list_elems.get(resolved_idx) {
+                            return el.clone();
+                        }
                     }
                 }
             }
@@ -5577,6 +5731,18 @@ fn eval_expr_inner(
                 }
             }
             let mut out = AbstractVal::unknown();
+            if let Some(mut elem_ty) = bv.hir_type.clone()
+                && !elem_ty.array_dims.is_empty()
+            {
+                elem_ty.array_dims.pop();
+                elem_ty.raw = elem_ty
+                    .raw
+                    .trim_end()
+                    .trim_end_matches("[]")
+                    .trim_end()
+                    .to_string();
+                out.hir_type = Some(elem_ty);
+            }
             out.is_local_fresh_ext = bv.is_local_fresh_ext;
             out.is_php_ext_handle = bv.is_php_ext_handle;
             if bv.str_val.provenance().is_external() {
@@ -5892,6 +6058,8 @@ fn eval_expr_inner(
                     }
                 } else if !vv.map_entries.is_empty() {
                     out.map_entries.extend(vv.map_entries);
+                } else {
+                    out.list_elems.push(vv);
                 }
             }
             out
@@ -6067,6 +6235,11 @@ fn eval_expr_inner(
                     av.signed_bits = Some(bits);
                 }
                 av.is_64bit = bits >= 64;
+                if lim_val > 0 {
+                    av.may_hit_type_max = true;
+                } else if lim_val < 0 || (is_u && lim_val == 0) {
+                    av.may_hit_type_min = true;
+                }
                 return av;
             }
             AbstractVal::unknown()
@@ -6317,6 +6490,13 @@ fn eval_ident(name: &str, span: Span, env: &mut Env, ctx: &mut AnalyzeContext<'_
                 let mut a = AbstractVal::exact_int(val);
                 a.is_unsigned = is_unsigned;
                 a.is_64bit = is_64bit;
+                if parse_c_limit_const(name).is_some() {
+                    if val > 0 {
+                        a.may_hit_type_max = true;
+                    } else if val < 0 || (is_unsigned && val == 0) {
+                        a.may_hit_type_min = true;
+                    }
+                }
                 a
             }
             MacroVal::Str(s) => {
@@ -6370,11 +6550,17 @@ fn eval_ident(name: &str, span: Span, env: &mut Env, ctx: &mut AnalyzeContext<'_
                 av.signed_bits = Some(bits);
             }
             av.is_64bit = bits >= 64;
+            if lim_val > 0 {
+                av.may_hit_type_max = true;
+            } else if lim_val < 0 || (is_u && lim_val == 0) {
+                av.may_hit_type_min = true;
+            }
             return av;
         }
         if let Some((fval, bits)) = parse_polyglot_float_limit(ctx.language, b.trim(), f.trim()) {
             let mut av = AbstractVal::unknown();
             av.float_const = Some(fval);
+            av.exceeds_f32_max = fval.is_infinite() || fval.abs() > f32::MAX as f64;
             av.is_64bit = bits >= 64;
             let mut ft = parse_type(ctx.language, b.trim());
             ft.kind = HirTypeKind::Float(bits);
@@ -6570,7 +6756,14 @@ fn eval_binary(
         && (lv.num.as_exact() == Some(u32::MAX as i128)
             || rv.num.as_exact() == Some(u32::MAX as i128)
             || lv.num.as_exact() == Some(u64::MAX as i128)
-            || rv.num.as_exact() == Some(u64::MAX as i128));
+            || rv.num.as_exact() == Some(u64::MAX as i128)
+            || lv.may_hit_type_max
+            || rv.may_hit_type_max
+            || lv.may_hit_type_min
+            || (matches!(op, BinOp::Sub)
+                && matches!(left, HirExpr::Ident { .. })
+                && lv.num.as_exact() == Some(0)
+                && rv.num.must.is_some_and(|m| m.lo >= 1)));
     let hint_suppresses_i32 = ctx.language != "csharp"
         && !any_witness
         && !c_unsigned_max_exact
@@ -6598,7 +6791,15 @@ fn eval_binary(
                     .float_const
                     .or_else(|| rv.num.as_exact().map(|n| n as f64));
                 if let (Some(a), Some(b)) = (lf, rf) {
-                    out.float_const = Some(a + b);
+                    let sum = a + b;
+                    out.float_const = Some(sum);
+                    if sum.is_infinite()
+                        || sum.abs() > f32::MAX as f64
+                        || (a >= f32::MAX as f64 && b > 0.0)
+                        || (b >= f32::MAX as f64 && a > 0.0)
+                    {
+                        out.exceeds_f32_max = true;
+                    }
                 }
             }
             if any_witness {
@@ -6624,11 +6825,14 @@ fn eval_binary(
             if ctx.emit_findings && !hint_suppresses_i32 {
                 check_signed_overflow(
                     ctx,
+                    OverflowCtx {
+                        op: ArithOverflowOp::Add,
+                        in_try_depth: env.in_try_depth,
+                        target_bits: target_signed_bits,
+                    },
                     &lv,
                     &rv,
                     &out,
-                    env.in_try_depth,
-                    target_signed_bits,
                     span,
                 );
             }
@@ -6647,7 +6851,14 @@ fn eval_binary(
                     .float_const
                     .or_else(|| rv.num.as_exact().map(|n| n as f64));
                 if let (Some(a), Some(b)) = (lf, rf) {
-                    out.float_const = Some(a - b);
+                    let diff = a - b;
+                    out.float_const = Some(diff);
+                    if diff.is_infinite()
+                        || diff.abs() > f32::MAX as f64
+                        || (a <= -(f32::MAX as f64) && b > 0.0)
+                    {
+                        out.exceeds_f32_max = true;
+                    }
                 }
             }
             if any_witness {
@@ -6667,11 +6878,14 @@ fn eval_binary(
             if ctx.emit_findings && !hint_suppresses_i32 {
                 check_signed_overflow(
                     ctx,
+                    OverflowCtx {
+                        op: ArithOverflowOp::Sub,
+                        in_try_depth: env.in_try_depth,
+                        target_bits: target_signed_bits,
+                    },
                     &lv,
                     &rv,
                     &out,
-                    env.in_try_depth,
-                    target_signed_bits,
                     span,
                 );
             }
@@ -6694,11 +6908,14 @@ fn eval_binary(
             if ctx.emit_findings && !hint_suppresses_i32 {
                 check_signed_overflow(
                     ctx,
+                    OverflowCtx {
+                        op: ArithOverflowOp::Mul,
+                        in_try_depth: env.in_try_depth,
+                        target_bits: target_signed_bits,
+                    },
                     &lv,
                     &rv,
                     &out,
-                    env.in_try_depth,
-                    target_signed_bits,
                     span,
                 );
                 check_ax5a_mul_overflow(left, right, &lv, &rv, ctx.language, span, ctx.findings);
@@ -6877,7 +7094,10 @@ fn eval_call(
         .map(|(i, a)| {
             let is_ref_arg = callee_ref_fn.is_some_and(|cf| {
                 cf.params.get(i).is_some_and(|p| {
-                    p.ty.as_deref().is_some_and(|t| t.contains('&'))
+                    matches!(
+                        p.mode,
+                        ironoak_hir::HirParamMode::ByMutRef | ironoak_hir::HirParamMode::ByRef
+                    ) || p.ty.as_deref().is_some_and(|t| t.contains('&'))
                         || p.parsed_type(ctx.language).is_some_and(|t| t.is_reference)
                 })
             });
@@ -6964,29 +7184,42 @@ fn eval_call(
                 CharSet::SLASH.union(CharSet::PUNCT_SAFE)
             };
             for av in &arg_vals {
+                let mut single_quoted_hole = false;
                 let hole_cs = match &av.str_val {
                     StringTemplate::Template(segs) => {
                         let mut acc = CharSet::EMPTY;
+                        let mut lit_pfx = String::new();
                         for seg in segs {
-                            if let crate::domain::TemplateSeg::Hole {
-                                alphabet,
-                                provenance,
-                                passed_opaque_call,
-                                ..
-                            } = seg
-                                && *provenance == Provenance::NativeExternal
-                                && !*passed_opaque_call
-                            {
-                                acc = acc.union(alphabet.may);
+                            match seg {
+                                crate::domain::TemplateSeg::Lit(s) => lit_pfx.push_str(s),
+                                crate::domain::TemplateSeg::Hole {
+                                    alphabet,
+                                    provenance,
+                                    passed_opaque_call,
+                                    ..
+                                } if *provenance == Provenance::NativeExternal
+                                    && !*passed_opaque_call =>
+                                {
+                                    if lit_pfx.bytes().filter(|&b| b == b'\'').count() % 2 == 1 {
+                                        single_quoted_hole = true;
+                                    }
+                                    acc = acc.union(alphabet.may);
+                                }
+                                _ => {}
                             }
                         }
                         acc
                     }
                     other => other.charset(),
                 };
+                let eff_req_mask = if !is_eval && single_quoted_hole {
+                    CharSet::SINGLE_QUOTE
+                } else {
+                    req_mask
+                };
                 if av.str_val.is_direct_raw()
                     && av.str_val.provenance() == Provenance::NativeExternal
-                    && hole_cs.intersects(req_mask)
+                    && hole_cs.intersects(eff_req_mask)
                 {
                     ctx.findings.push(RawFinding {
                         layer: AnalysisLayer::CsmiTier1,
@@ -7034,6 +7267,11 @@ fn eval_call(
         && !is_c_free(fn_name)
         && !is_c_alloc(fn_name)
         && !ctx.file_fns.contains_key(fn_name)
+        && !env
+            .vars
+            .get(fn_name)
+            .and_then(|v| v.class_name.as_deref())
+            .is_some_and(|t| ctx.file_fns.contains_key(t))
         && ctx.emit_findings
     {
         for (a, av) in args.iter().zip(arg_vals.iter()) {
@@ -7989,10 +8227,13 @@ fn eval_call(
                         || (dst_cap_e.is_some_and(|ce| cnt > ce)
                             && src.known_str_len.is_some_and(|sl| Some(sl) >= dst_cap_e)))
                     || (!env.in_conditional_branch
-                        && dst
+                        && (dst
                             .typestate
                             .min_cap_bytes_feasible()
-                            .is_some_and(|mb| cnt > mb)))
+                            .is_some_and(|mb| cnt > mb)
+                            || dst.typestate.min_cap_elems_feasible().is_some_and(|mc| {
+                                cnt > mc && src.known_str_len.is_some_and(|sl| sl >= mc)
+                            }))))
             {
                 ctx.findings.push(RawFinding {
                     layer: AnalysisLayer::CoreDualWpds,
@@ -8047,12 +8288,18 @@ fn eval_call(
                 .str_val
                 .as_const()
                 .is_some_and(|fmt| fmt.contains("%s"))
-            && let Some(dst_cap_e) = arg_vals[0]
-                .typestate
-                .cap_elems_upper()
-                .or_else(|| arg_vals[0].typestate.min_cap_elems_feasible())
-            && cnt > dst_cap_e
-            && arg_vals[3].known_str_len.is_some_and(|sl| sl >= dst_cap_e)
+            && let Some(dst_cap_e) = if !env.in_conditional_branch
+                && let Some(mc) = arg_vals[0].typestate.min_cap_elems_feasible()
+                && cnt > mc
+                && arg_vals[3].known_str_len.is_some_and(|sl| sl >= mc)
+            {
+                Some(mc)
+            } else {
+                arg_vals[0]
+                    .typestate
+                    .cap_elems_upper()
+                    .filter(|&ce| cnt > ce && arg_vals[3].known_str_len.is_some_and(|sl| sl >= ce))
+            }
         {
             ctx.findings.push(RawFinding {
                 layer: AnalysisLayer::CoreDualWpds,
@@ -8268,7 +8515,13 @@ fn eval_call(
     if arg_vals.len() >= 2
         && let Some(fmt_str) = arg_vals[0].str_val.as_const()
     {
-        if let Some(tpl) = apply_format_template(fmt_str, &arg_vals[1..]) {
+        let fmt_args: &[AbstractVal] = if arg_vals.len() == 2 && !arg_vals[1].list_elems.is_empty()
+        {
+            &arg_vals[1].list_elems
+        } else {
+            &arg_vals[1..]
+        };
+        if let Some(tpl) = apply_format_template(fmt_str, fmt_args) {
             let mut out = AbstractVal::unknown();
             out.str_val = tpl;
             return out;
@@ -8480,13 +8733,17 @@ fn eval_call(
     };
 
     let has_dyn_str_arg = arg_vals.iter().any(|av| {
-        av.str_val.as_const().is_none()
+        (av.str_val.as_const().is_none()
             && !is_typed_non_string_val(av)
             && (av.str_val.provenance().is_external()
                 || av
                     .hir_type
                     .as_ref()
-                    .is_some_and(|t| !t.is_array() && is_string_type_name(&t.raw)))
+                    .is_some_and(|t| !t.is_array() && is_string_type_name(&t.raw))))
+            || av
+                .list_elems
+                .iter()
+                .any(|el| el.str_val.provenance().is_external())
     });
     let recv_is_dyn_str = recv_val.as_ref().is_some_and(|rv| {
         rv.str_val.as_const().is_none()
@@ -8605,15 +8862,41 @@ fn eval_call(
         return out;
     }
 
-    // R2 `M1-Replace` Regex Deletion Morphism (`fn("/regex/", "", x)` — ZERO function names!):
-    // Single-char/simple-class deletion removes ONLY those characters (preserving DirectRaw),
+    // Pure integer-only substring projection (`token.substring(3)`, `s.slice(1, 5)`):
+    // slicing a string by constant integer bounds cannot escape quotes or markup metacharacters!
+    let type_hint_is_non_str_prim = type_hint.is_some_and(|t| {
+        !t.is_array()
+            && matches!(
+                t.kind,
+                HirTypeKind::SignedInt(_)
+                    | HirTypeKind::UnsignedInt(_)
+                    | HirTypeKind::Float(_)
+                    | HirTypeKind::Bool
+                    | HirTypeKind::Char
+            )
+    });
+    if !matches!(ctx.language, "c" | "cpp" | "php" | "php_only")
+        && !args.is_empty()
+        && args.len() <= 2
+        && !type_hint_is_non_str_prim
+        && arg_vals.iter().all(|a| a.num.as_exact().is_some())
+        && let Some(rv) = recv_val.as_ref()
+        && rv.str_val.provenance().is_sql_ldap_xpath_prov()
+        && !rv.str_val.passed_opaque_call()
+        && !is_typed_non_string_val(rv)
+    {
+        return rv.clone();
+    }
+
+    // R2 `M1-Replace` Regex-Replacement Transducer (`fn("/regex/", repl_const, x)` — ZERO function names!):
+    // Any metacharacter matched by `regex` that does NOT appear in `repl_const` is cleared from `x`'s CSMI alphabet,
     // while negated-class deletion (`/\W/` or `/[^a-zA-Z0-9]/`) narrows `x` to the kept CharSet!
     if arg_vals.len() == 3
         && let Some(re_raw) = arg_vals[0].str_val.as_const()
-        && arg_vals[1].str_val.as_const() == Some("")
+        && let Some(repl_const) = arg_vals[1].str_val.as_const()
         && arg_vals[2].str_val.provenance().is_external()
         && !arg_vals[2].str_val.passed_opaque_call()
-        && let Some(keep_mask) = regex_deletion_keep_mask(re_raw)
+        && let Some(keep_mask) = regex_replace_keep_mask(re_raw, repl_const)
     {
         let mut res = arg_vals[2].clone();
         res.str_val = res.str_val.narrow_charset(keep_mask);
@@ -8723,6 +9006,13 @@ fn eval_call(
                 best_prov = best_prov.join(p);
                 best_alpha = av.str_val.alphabet();
             }
+            for el in &av.list_elems {
+                let ep = el.str_val.provenance();
+                if ep.is_external() {
+                    best_prov = best_prov.join(ep);
+                    best_alpha = el.str_val.alphabet();
+                }
+            }
         }
         if best_prov.is_external() {
             out.str_val = StringTemplate::Unknown {
@@ -8741,15 +9031,10 @@ fn eval_call(
         && !arg_vals
             .first()
             .is_some_and(|a| a.str_val.as_const() == Some(""))
-        && !args.iter().zip(arg_vals.iter()).any(|(a, av)| {
-            matches!(a.value, HirExpr::Ident { .. })
-                && av.str_val.as_const().is_none()
-                && av.num.as_exact().is_none()
-                && !is_typed_non_string_val(av)
-        })
         && !(matches!(ctx.language, "php" | "php_only")
             && (!out.list_elems.is_empty()
-                || arg_vals.iter().any(|a| a.str_val.as_const() == Some(""))))
+                || (recv_expr.is_none()
+                    && arg_vals.iter().any(|a| a.str_val.as_const() == Some("")))))
     {
         // FreshExt: external call taking ZERO dynamic non-constant string arguments
         // (cannot be a sanitizer; allowed strictly in SQL single-quoted / LDAP / XPath oracles).
@@ -8761,6 +9046,29 @@ fn eval_call(
             param_idx: None,
         };
         out.is_local_fresh_ext = true;
+        if matches!(ctx.language, "php" | "php_only")
+            && recv_expr.is_none()
+            && args.len() == 2
+            && arg_vals[0].str_val.as_const().is_some()
+            && let HirExpr::Ident { name: out_p, .. } = &args[1].value
+            && !env.vars.contains_key(out_p)
+        {
+            out.is_php_byref_cmd_ext = true;
+        }
+        if matches!(ctx.language, "csharp" | "java")
+            && args.is_empty()
+            && recv_expr.is_some_and(|r| {
+                matches!(
+                    r,
+                    HirExpr::Ident { name, .. }
+                        if !is_receiver_ident(name)
+                            && !env.local_vars.contains(name)
+                            && !env.vars.contains_key(name)
+                )
+            })
+        {
+            out.is_static_ext_float = true;
+        }
     }
     out
 }
@@ -9364,7 +9672,7 @@ fn check_pointer_deref(
         }
         Typestate::MaybeNull {
             from_malloc: true, ..
-        } if pv.from_calloc_unchecked && !pv.checked_nonnull => {
+        } if pv.from_calloc_unchecked && !pv.checked_nonnull && env.fn_has_dealloc => {
             ctx.findings.push(RawFinding {
                 layer: AnalysisLayer::CoreDualWpds,
                 violation: ViolationKind::NullDeref,
@@ -9595,15 +9903,30 @@ fn havoc_address_of_args(args: &[ironoak_hir::HirArg], env: &mut Env) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArithOverflowOp {
+    Add,
+    Sub,
+    Mul,
+}
+
+#[derive(Clone, Copy)]
+struct OverflowCtx {
+    op: ArithOverflowOp,
+    in_try_depth: usize,
+    target_bits: Option<u8>,
+}
+
 fn check_signed_overflow(
     ctx: &mut AnalyzeContext<'_>,
+    octx: OverflowCtx,
     lv: &AbstractVal,
     rv: &AbstractVal,
     out: &AbstractVal,
-    in_try_depth: usize,
-    target_bits: Option<u8>,
     span: Span,
 ) {
+    let in_try_depth = octx.in_try_depth;
+    let target_bits = octx.target_bits;
     let res = out.num;
     let feasible_core = out.feasible_core;
     let has_witness = out.parse_witness;
@@ -9646,12 +9969,21 @@ fn check_signed_overflow(
     } else {
         None
     };
+    let c_unsigned_underflow_exact = matches!(ctx.language, "c" | "cpp")
+        && octx.op == ArithOverflowOp::Sub
+        && is_u(lv)
+        && lv.num.as_exact() == Some(0)
+        && rv.num.must.is_some_and(|m| m.lo >= 1);
     let c_unsigned_max_exact = matches!(ctx.language, "c" | "cpp")
         && (is_u(lv) || is_u(rv))
         && (lv.num.as_exact() == Some(u32::MAX as i128)
             || rv.num.as_exact() == Some(u32::MAX as i128)
             || lv.num.as_exact() == Some(u64::MAX as i128)
-            || rv.num.as_exact() == Some(u64::MAX as i128));
+            || rv.num.as_exact() == Some(u64::MAX as i128)
+            || lv.may_hit_type_max
+            || rv.may_hit_type_max
+            || lv.may_hit_type_min
+            || c_unsigned_underflow_exact);
     let c_unsigned_witness_bits: Option<u8> = if matches!(ctx.language, "c" | "cpp")
         && (has_witness || c_unsigned_max_exact)
         && (is_u(lv) || is_u(rv))
@@ -9703,6 +10035,7 @@ fn check_signed_overflow(
     };
     if let Some(m) = res.must
         && (m.hi > t_max || m.lo < t_min)
+        && (!c_unsigned_max_exact || c_unsigned_underflow_exact || m.hi > t_max)
     {
         ctx.findings.push(RawFinding {
             layer: AnalysisLayer::CoreDualWpds,
@@ -9716,6 +10049,46 @@ fn check_signed_overflow(
             ),
         });
         return;
+    }
+    if in_try_depth == 0 && res.must.is_none() {
+        let lv_matches_width = lv.signed_bits.unwrap_or(bits) >= bits
+            || target_bits.is_some_and(|tb| lv.signed_bits == Some(tb));
+        let rv_matches_width = rv.signed_bits.unwrap_or(bits) >= bits
+            || target_bits.is_some_and(|tb| rv.signed_bits == Some(tb));
+        let limit_witness = match octx.op {
+            ArithOverflowOp::Add => {
+                (lv.may_hit_type_max && lv_matches_width && rv.num.must.is_some_and(|m| m.lo >= 1))
+                    || (rv.may_hit_type_max
+                        && rv_matches_width
+                        && lv.num.must.is_some_and(|m| m.lo >= 1))
+            }
+            ArithOverflowOp::Sub => {
+                lv.may_hit_type_min && lv_matches_width && rv.num.must.is_some_and(|m| m.lo >= 1)
+            }
+            ArithOverflowOp::Mul => {
+                ((lv.may_hit_type_max || lv.may_hit_type_min)
+                    && lv_matches_width
+                    && rv.num.must.is_some_and(|m| m.lo >= 2 || m.hi <= -2))
+                    || ((rv.may_hit_type_max || rv.may_hit_type_min)
+                        && rv_matches_width
+                        && lv.num.must.is_some_and(|m| m.lo >= 2 || m.hi <= -2))
+                    || (lv.may_hit_type_max && rv.may_hit_type_max && lv_matches_width)
+                    || (lv.may_hit_type_min && rv.may_hit_type_min && lv_matches_width)
+            }
+        };
+        if limit_witness {
+            ctx.findings.push(RawFinding {
+                layer: AnalysisLayer::Epistemic,
+                violation: ViolationKind::SignedIntOverflow,
+                rule_tag: format!("int_overflow_limit_witness_i{bits}"),
+                span,
+                line_override: None,
+                message: format!(
+                    "Epistemic witness: unguarded feasible {bits}-bit type limit constant overflows [{t_min}, {t_max}]"
+                ),
+            });
+            return;
+        }
     }
     if in_try_depth == 0
         && has_witness
@@ -10499,6 +10872,42 @@ fn check_numeric_truncation(
     if v.checked_upper && v.checked_lower_nonneg {
         return;
     }
+    // Class A-f32: IEEE-754 `double` -> `float` (`f64` -> `f32`) narrowing cast when value exceeds `f32::MAX`
+    // (including `float.MaxValue + 5`, `double.MaxValue`, or unguarded external/parsed `double`).
+    if dest_ty.kind == HirTypeKind::Float(32) && src_is_float && src_bits >= 64 {
+        if v.exceeds_f32_max
+            || v.float_const
+                .is_some_and(|fv| fv.is_infinite() || fv.abs() > f32::MAX as f64)
+        {
+            ctx.findings.push(RawFinding {
+                layer: AnalysisLayer::CoreDualWpds,
+                violation: ViolationKind::NumericTruncation,
+                rule_tag: "numeric_truncation_f64_to_f32".to_string(),
+                span,
+                line_override: None,
+                message: "Layer A CWE-197: narrowing IEEE-754 f64 value exceeding f32::MAX to f32"
+                    .to_string(),
+            });
+            return;
+        }
+        if (v.parse_witness || v.is_static_ext_float)
+            && !v.checked_upper
+            && !v.checked_lower_nonneg
+            && v.num.as_exact().is_none()
+            && v.float_const.is_none()
+        {
+            ctx.findings.push(RawFinding {
+                layer: AnalysisLayer::Epistemic,
+                violation: ViolationKind::NumericTruncation,
+                rule_tag: "numeric_truncation_f64_to_f32_witness".to_string(),
+                span,
+                line_override: None,
+                message: "Epistemic CWE-197: unguarded external IEEE-754 f64 value narrowed to f32"
+                    .to_string(),
+            });
+            return;
+        }
+    }
     // Class A-float: IEEE-754 constant float/double exceeding integer target range
     // (e.g. `double data = float.MaxValue + 5; (byte)data;` -> CWE-197!).
     if let Some(fv) = v.float_const
@@ -10513,6 +10922,27 @@ fn check_numeric_truncation(
             line_override: None,
             message: format!(
                 "Layer A CWE-197: narrowing IEEE-754 floating-point constant {fv:e} to {dest_bits}-bit integer [{dest_min}, {dest_max}]"
+            ),
+        });
+        return;
+    }
+    // Class A-static-ext-float: unguarded 0-arg static external float/double narrowed to fixed-width int
+    // (e.g. `double data = IO.GetRandomDouble(); (byte)data;`).
+    if is_float_to_int
+        && v.is_static_ext_float
+        && !v.checked_upper
+        && !v.checked_lower_nonneg
+        && v.num.as_exact().is_none()
+        && v.float_const.is_none()
+    {
+        ctx.findings.push(RawFinding {
+            layer: AnalysisLayer::Epistemic,
+            violation: ViolationKind::NumericTruncation,
+            rule_tag: "numeric_truncation_ext_float".to_string(),
+            span,
+            line_override: None,
+            message: format!(
+                "Epistemic CWE-197: unguarded external IEEE-754 float narrowed to {dest_bits}-bit integer [{dest_min}, {dest_max}]"
             ),
         });
         return;
@@ -10545,7 +10975,7 @@ fn check_numeric_truncation(
     if v.parse_witness
         && !v.checked_upper
         && let Some(fc) = v.feasible_core
-        && (fc.lo < dest_min || fc.hi > dest_max || (is_float_to_int && src_bits >= dest_bits))
+        && (fc.lo < dest_min || fc.hi > dest_max || is_float_to_int)
     {
         ctx.findings.push(RawFinding {
             layer: AnalysisLayer::Epistemic,
@@ -10852,6 +11282,7 @@ fn eval_same_file_flag_helper(
                 || av.from_calloc_unchecked
                 || av.known_str_len.is_some()
                 || av.missing_nul_term
+                || av.typestate == Typestate::Freed
         });
     let target_fn = ctx
         .graph_file
@@ -10863,10 +11294,12 @@ fn eval_same_file_flag_helper(
         .find(|m| m.name == fn_name && m.params.len() == arg_vals.len() && m.body.len() <= 24)?;
 
     let has_ref_param = ctx.language == "cpp"
-        && target_fn
-            .params
-            .iter()
-            .any(|p| p.ty.as_deref().is_some_and(|t| t.contains('&')));
+        && target_fn.params.iter().any(|p| {
+            matches!(
+                p.mode,
+                ironoak_hir::HirParamMode::ByMutRef | ironoak_hir::HirParamMode::ByRef
+            ) || p.ty.as_deref().is_some_and(|t| t.contains('&'))
+        });
     let is_c_cpp_source_helper = matches!(ctx.language, "c" | "cpp")
         && target_fn.body.len() <= 16
         && ((!is_void_stmt && arg_vals.len() <= 1) || has_ref_param);
@@ -10891,6 +11324,8 @@ fn eval_same_file_flag_helper(
 
     let mut sub_env = Env::new_reachable();
     sub_env.suppress_uninit = true;
+    sub_env.fn_has_dealloc =
+        matches!(ctx.language, "c" | "cpp") && stmts_have_any_dealloc(&target_fn.body);
     for (k, v) in flag_bindings {
         sub_env.vars.insert(k, v);
     }
@@ -10934,7 +11369,10 @@ fn eval_same_file_flag_helper(
     // C++ `_43` reference out-parameter writeback (`void badSource(T &data)`).
     if has_ref_param {
         for (idx, p) in target_fn.params.iter().enumerate() {
-            if p.ty.as_deref().is_some_and(|t| t.contains('&'))
+            if (matches!(
+                p.mode,
+                ironoak_hir::HirParamMode::ByMutRef | ironoak_hir::HirParamMode::ByRef
+            ) || p.ty.as_deref().is_some_and(|t| t.contains('&')))
                 && let Some(HirExpr::Ident { name: caller_v, .. }) = args.get(idx).map(|a| &a.value)
                 && let Some(mut out_v) = sub_env.vars.get(&p.name).cloned()
             {
@@ -10960,6 +11398,18 @@ fn eval_same_file_flag_helper(
         joined = joined.join(rv);
     }
     Some(joined)
+}
+
+/// R2 `M1-Replace`: computes the retained `CharSet` mask for a delimited regex replacement
+/// `fn("/regex/", repl_const, x)`: any metacharacter matched by `regex` that does NOT appear in
+/// `repl_const` is cleared from the CSMI alphabet (e.g. `/'/` -> clears `SINGLE_QUOTE`; `/\W/` keeps `ALNUM`).
+fn regex_replace_keep_mask(raw: &str, repl_const: &str) -> Option<CharSet> {
+    let keep = regex_deletion_keep_mask(raw)?;
+    if repl_const.is_empty() {
+        Some(keep)
+    } else {
+        Some(keep.union(CharSet::from_literal(repl_const)))
+    }
 }
 
 /// R2 `M1-Replace`: computes the retained `CharSet` mask for a delimited regex deletion
@@ -10997,6 +11447,24 @@ fn regex_deletion_keep_mask(raw: &str) -> Option<CharSet> {
     if body.starts_with('[') && body.ends_with(']') && !body.starts_with("[^") && body.len() >= 3 {
         let inner_re = format!("^{body}*$");
         if let Some(deleted) = CharSet::from_anchored_regex_literal(&inner_re) {
+            return Some(CharSet::ALL.difference(deleted));
+        }
+    }
+    // Single-character alternation deletion (`/'|"/` or `/\<|\>/`): deletes each listed single char.
+    if body.contains('|') {
+        let mut deleted = CharSet::EMPTY;
+        for part in body.split('|') {
+            let p = part.strip_prefix('\\').unwrap_or(part);
+            if p.chars().count() == 1
+                && let Some(ch) = p.chars().next()
+                && !matches!(ch, '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']')
+            {
+                deleted = deleted.union(CharSet::from_char(ch));
+            } else {
+                return None;
+            }
+        }
+        if deleted != CharSet::EMPTY {
             return Some(CharSet::ALL.difference(deleted));
         }
     }
