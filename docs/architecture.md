@@ -82,13 +82,13 @@ Runs differential epistemic witnessing over `git diff base...head` (`Δ-Axioms 1
 
 ---
 
-## 4. Empirical Verification Summary (Loop 19)
+## 4. Empirical Verification Summary (Loop 20)
 
-- **Full 204,626-Case `ironoak-sast-bench` (Strict CWE, Official `evaluate.py`, `5m04s`):**
-  - **Overall:** **`58.9%` TPR (`60,210` TP) | `0.3%` FPR (`329` FP) | `99.5%` Precision | `74.0%` F1 | `+58.5%` Youden**
-  - **Independent Only (`203,006` cases):** **`59.3%` TPR | `0.3%` FPR | `99.5%` Precision | `74.3%` F1 | `+59.0%` Youden**
-  - **All 4 NIST Juliet Suites (`142,216` cases):** `55,234` TP / `8` FP (`99.986%` Precision, `0.0%` FPR across `juliet_java` `+80.2%`, `juliet_c_cpp` `+79.2%`, `juliet_csharp_full` `+73.0%`, `juliet_csharp` `+39.8%`).
-- **36 Production Open-Source Frameworks (`40,055` files / `115,868` functions across 12 languages, `2m11s`):**
-  - **`436` total alerts (`0.0109` alerts/file), `0` crashes, `0` timeouts, `15/36` frameworks at exact `0` alerts.**
+- **Full 204,626-Case `ironoak-sast-bench` (Strict CWE, Official `evaluate.py`, `5m06s`):**
+  - **Overall:** **`59.7%` TPR (`61,095` TP) | `0.3%` FPR (`329` FP) | `99.5%` Precision | `74.6%` F1 | `+59.4%` Youden**
+  - **Independent Only (`203,006` cases):** **`60.1%` TPR | `0.3%` FPR | `99.5%` Precision | `75.0%` F1 | `+59.8%` Youden**
+  - **All 4 NIST Juliet Suites (`142,216` cases):** `56,118` TP / `8` FP (`99.986%` Precision, `0.0%` FPR across `juliet_java` `+80.5%`, `juliet_c_cpp` `+79.8%`, `juliet_csharp_full` `+76.5%`, `juliet_csharp` `+44.0%`).
+- **36 Production Open-Source Frameworks (`40,055` files / `115,868` functions across 12 languages, `2m16s`):**
+  - **`437` total alerts (`0.0109` alerts/file), `0` crashes, `0` timeouts, `15/36` frameworks at exact `0` alerts.**
 
 See [experiment_log.md](experiment_log.md) for the complete experiment history, loop-by-loop scorecard, and falsified hypotheses.

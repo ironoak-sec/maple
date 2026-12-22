@@ -140,12 +140,14 @@ Before writing new analyzer code, we stepped back from benchmarks and analyzed P
 | Loop 16 (`3f0f83a`) | 54.5% (55,730) | 0.3% (324) | 99.4% | 70.4% | +54.2% | +54.5% | 436 (14/36 exact-0) |
 | Loop 17 (`e555e0a`) | 55.4% (56,634) | 0.3% (326) | 99.4% | 71.1% | +55.0% | +55.4% | 439 (15/36 exact-0) |
 | Loop 18 (`128164b`) | 56.3% (57,613) | 0.3% (329) | 99.4% | 71.9% | +56.0% | +56.4% | 439 (`+0`, 15/36 exact-0) |
-| **Loop 19 (`4576aaf`)** | **58.9% (60,210)** | **0.3% (329)** | **99.5%** | **74.0%** | **+58.5%** | **+59.0%** | **436 (`-3`, 15/36 exact-0)** |
+| Loop 19 (`4576aaf`) | 58.9% (60,210) | 0.3% (329) | 99.5% | 74.0% | +58.5% | +59.0% | 436 (`-3`, 15/36 exact-0) |
+| **Loop 20** | **59.7% (61,095)** | **0.3% (329)** | **99.5%** | **74.6%** | **+59.4%** | **+59.8%** | **437 (`+1`, 15/36 exact-0)** |
 
-- **Loop 19 Track Highlights:**
-  - `juliet_java` (`33,054`): **`80.2%` TPR (`13,247` TP) | `0.0%` FPR (`0` FP) | `100.00%` Precision**
-  - `juliet_c_cpp` (`75,802`): **`79.2%` TPR (`30,020` TP) | `0.0%` FPR (`3` FP) | `99.99%` Precision**
-  - `juliet_csharp_full` (`32,034`): **`73.1%` TPR (`11,703` TP) | `0.0%` FPR (`5` FP) | `99.96%` Precision**
+- **Loop 20 Track Highlights:**
+  - `juliet_java` (`33,054`): **`80.5%` TPR (`13,313` TP) | `0.0%` FPR (`0` FP) | `100.00%` Precision**
+  - `juliet_c_cpp` (`75,802`): **`79.8%` TPR (`30,262` TP) | `0.0%` FPR (`3` FP) | `99.99%` Precision**
+  - `juliet_csharp_full` (`32,034`): **`76.5%` TPR (`12,251` TP) | `0.0%` FPR (`5` FP) | `99.96%` Precision**
+  - `juliet_csharp` (`1,326`): **`44.0%` TPR (`292` TP) | `0.0%` FPR (`0` FP) | `100.00%` Precision**
   - `libinjection_sql` (`800`): **`+87.5%` Youden** | `dompurify_html` (`1,218`): **`+54.5%` Youden** (`0.5%` FPR) | `ironoak_challenge` (`42`): **`+38.1%` Youden** (`0.0%` FPR) | `juliet_php_only` (`1,400`): **`+27.0%` Youden** (`0.4%` FPR) | `toyota_itc` (`1,282`): **`+24.5%` Youden** | `sven_cve` (`1,598`): **`+16.0%` Youden** | `owasp_python`: **`+12.0%` Youden** | `owasp_java`: **`+11.7%` Youden** | `benchproctor` (`15,372`): **`+10.2%` Youden**.
 - **Falsified Approaches (Recorded So We Never Repeat Them):**
   1. **Non-asymmetric `CWE-401` local heap-leak check on exit:** Caused `619` FPs across Juliet `CWE-416`/`457`/`124`/`127`/`122` `_good` files (`-149` net Youden); reverted in favor of the `0`-FP `EAP-RP` asymmetric-exit axiom (`stmts_have_any_dealloc`).

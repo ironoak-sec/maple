@@ -4646,3 +4646,217 @@ void good_va_41(int sock) {
         "Expected exact 1 FormatString (bad_va_41) and 0 in good_va_41; got: {cva:?}"
     );
 }
+
+#[test]
+fn loop20_precision_and_recall_suite() {
+    // 1. C# 0-arg static-class numeric call (`ulong data = IO.GetRandomULong();`) overflow & truncation.
+    let cs_static_num = r#"
+class StaticNumDemo {
+    public void BadAdd() {
+        ulong data = IO.GetRandomULong();
+        ulong result = (ulong)(data + 1);
+        IO.WriteLine(result);
+    }
+    public void GoodAdd() {
+        ulong data = IO.GetRandomULong();
+        if (data < ulong.MaxValue) {
+            ulong result = (ulong)(data + 1);
+            IO.WriteLine(result);
+        }
+    }
+    public void BadTrunc() {
+        long data = IO.GetRandomLong();
+        IO.WriteLine((byte)data);
+    }
+}
+"#;
+    let csn = scan_one("StaticNumDemo.cs", "csharp", cs_static_num);
+    assert_eq!(
+        csn.iter()
+            .filter(|f| f.violation() == ViolationKind::SignedIntOverflow)
+            .count(),
+        1,
+        "Expected exact 1 SignedIntOverflow in BadAdd and 0 in GoodAdd; got: {csn:?}"
+    );
+    assert_eq!(
+        csn.iter()
+            .filter(|f| f.violation() == ViolationKind::NumericTruncation)
+            .count(),
+        1,
+        "Expected exact 1 NumericTruncation in BadTrunc; got: {csn:?}"
+    );
+
+    // 2. Java & C# 1-arg bounded `(new T()).m(bound)` (`CWE-197`) and float `new T()` -> `r.m()` (`CWE-369`).
+    let java_bounded_and_float = r#"
+public class BoundedFloatDemo {
+    public void badShortTrunc() {
+        short data = (short)((new SecureRandom()).nextInt(Short.MAX_VALUE + 1));
+        IO.writeLine((byte)data);
+    }
+    public void badFloatDiv() {
+        SecureRandom sr = new SecureRandom();
+        float data = sr.nextFloat();
+        int res = (int)(100.0 / data);
+    }
+    public void goodFloatDiv() {
+        SecureRandom sr = new SecureRandom();
+        float data = sr.nextFloat();
+        if (Math.abs(data) > 0.000001) {
+            int res = (int)(100.0 / data);
+        }
+    }
+}
+"#;
+    let jbf = scan_one("BoundedFloatDemo.java", "java", java_bounded_and_float);
+    assert_eq!(
+        jbf.iter()
+            .filter(|f| f.violation() == ViolationKind::NumericTruncation)
+            .count(),
+        1,
+        "Expected exact 1 NumericTruncation on bounded short_random; got: {jbf:?}"
+    );
+    assert_eq!(
+        jbf.iter()
+            .filter(|f| f.violation() == ViolationKind::DivisionByZero)
+            .count(),
+        1,
+        "Expected exact 1 DivisionByZero (badFloatDiv) and 0 in goodFloatDiv; got: {jbf:?}"
+    );
+
+    // 3. C# parameter property indexer `req.QueryString["id"]` (XSS) & `req.Params.Get("name")` (SQLi).
+    let cs_web = r#"
+class WebDemo {
+    public void BadXss(HttpRequest req, HttpResponse resp) {
+        string data = "";
+        if (req.QueryString["id"] != null) {
+            data = req.QueryString["id"];
+        }
+        resp.Write("<br><img src=\"" + data + "\">");
+    }
+    public void GoodXss(HttpRequest req, HttpResponse resp) {
+        string data = "foo";
+        resp.Write("<br><img src=\"" + data + "\">");
+    }
+    public void BadSqli(HttpRequest req, SqlCommand cmd) {
+        string data = req.Params.Get("name");
+        cmd.CommandText = "select * from users where name='" + data + "'";
+    }
+}
+"#;
+    let cw = scan_one("WebDemo.cs", "csharp", cs_web);
+    assert_eq!(
+        cw.iter()
+            .filter(|f| f.violation() == ViolationKind::CrossSiteScripting)
+            .count(),
+        1,
+        "Expected exact 1 XSS in BadXss and 0 in GoodXss; got: {cw:?}"
+    );
+    assert_eq!(
+        cw.iter()
+            .filter(|f| f.violation() == ViolationKind::SqlInjection)
+            .count(),
+        1,
+        "Expected exact 1 SqlInjection in BadSqli; got: {cw:?}"
+    );
+
+    // 4. ISO C++ placement `new(data) TwoIntsClass` in `sizeof(OneIntClass)` buffer (`CWE-121`/`122`).
+    let cpp_pnew_sz = r#"
+void bad_pnew_overflow() {
+    char * data;
+    char dataBadBuffer[sizeof(OneIntClass)];
+    data = dataBadBuffer;
+    TwoIntsClass * obj = new(data) TwoIntsClass;
+    obj->intOne = 1;
+}
+void good_pnew_fit() {
+    char * data;
+    char dataGoodBuffer[sizeof(TwoIntsClass)];
+    data = dataGoodBuffer;
+    TwoIntsClass * obj = new(data) TwoIntsClass;
+    obj->intOne = 1;
+}
+"#;
+    let cps = scan_one("pnew_overflow.cpp", "cpp", cpp_pnew_sz);
+    assert_eq!(
+        cps.iter()
+            .filter(|f| f.violation() == ViolationKind::BufferOverflow)
+            .count(),
+        1,
+        "Expected exact 1 BufferOverflow in bad_pnew_overflow and 0 in good_pnew_fit; got: {cps:?}"
+    );
+
+    // 5. C/C++ `partial_init` struct array across `if (FLAG)` branches (`_09` bad TP + good 0 FP).
+    let cpp_partial_09 = r#"
+void bad_partial_09() {
+    TwoIntsClass * data;
+    data = new TwoIntsClass[10];
+    if (GLOBAL_CONST_TRUE) {
+        for (int i = 0; i < (10 / 2); i++) {
+            data[i].intOne = i;
+        }
+    }
+    if (GLOBAL_CONST_TRUE) {
+        for (int i = 0; i < 10; i++) {
+            printIntLine(data[i].intOne);
+        }
+    }
+    delete[] data;
+}
+void good_partial_09() {
+    TwoIntsClass * data;
+    data = new TwoIntsClass[10];
+    if (GLOBAL_CONST_TRUE) {
+        for (int i = 0; i < (10 / 2); i++) {
+            data[i].intOne = i;
+        }
+    }
+    if (GLOBAL_CONST_TRUE) {
+        for (int i = 0; i < 10; i++) {
+            data[i].intOne = i;
+        }
+        for (int i = 0; i < 10; i++) {
+            printIntLine(data[i].intOne);
+        }
+    }
+    delete[] data;
+}
+"#;
+    let cp09 = scan_one("partial_09.cpp", "cpp", cpp_partial_09);
+    assert_eq!(
+        cp09.iter()
+            .filter(|f| f.violation() == ViolationKind::UninitRead)
+            .count(),
+        1,
+        "Expected exact 1 UninitRead in bad_partial_09 and 0 in good_partial_09; got: {cp09:?}"
+    );
+
+    // 6. C/C++ `CWE-789` `size_t data = rand(); malloc(data * sizeof(char))` vs upper-bounded `good`.
+    let c_789_rand = r#"
+void bad_alloc_rand(void) {
+    size_t data = 0;
+    data = rand();
+    if (data > 5) {
+        char * p = (char *)malloc(data * sizeof(char));
+        if (p == NULL) { exit(-1); }
+        free(p);
+    }
+}
+void good_alloc_rand(void) {
+    size_t data = 0;
+    data = rand();
+    if (data > 5 && data < 100) {
+        char * p = (char *)malloc(data * sizeof(char));
+        if (p == NULL) { exit(-1); }
+        free(p);
+    }
+}
+"#;
+    let c789 = scan_one("alloc_rand.c", "c", c_789_rand);
+    assert_eq!(
+        c789.iter()
+            .filter(|f| f.violation() == ViolationKind::UncontrolledAllocSize)
+            .count(),
+        1,
+        "Expected exact 1 UncontrolledAllocSize in bad_alloc_rand and 0 in good_alloc_rand; got: {c789:?}"
+    );
+}

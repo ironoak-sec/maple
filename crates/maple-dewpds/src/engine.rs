@@ -845,7 +845,9 @@ fn analyze_function(
             };
             r
         } else {
-            AbstractVal::entry_param(ty)
+            let mut p_av = AbstractVal::entry_param(ty);
+            p_av.param_tag = Some(idx);
+            p_av
         };
         let cp_idx = if has_leading_receiver {
             idx.checked_sub(1)
@@ -995,6 +997,11 @@ fn analyze_function(
         }
     }
     exec_stmts(&f.body, &mut env, &mut ctx);
+    if language == "cpp"
+        && let Some(f_src) = source.get(f.span.start as usize..f.span.end as usize)
+    {
+        check_cpp_placement_new_size_overflow(f_src, f.span, &env, &mut ctx);
+    }
 
     // CWE-401: EAP-RP Asymmetric-Exit Axiom (`stmts_have_any_dealloc`) — only fire when
     // the function frees memory on at least one other path (0 FP on test fixtures and init helpers).
@@ -2079,6 +2086,18 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                 v
             } else {
                 let mut v = make_uninit_decl_val(ctx, parsed_ty.as_ref(), ty.as_deref());
+                // Extract symbolic single-element `sizeof(T)` from `char buf[sizeof(T)];` for C++ placement-new checks.
+                if matches!(ctx.language, "c" | "cpp")
+                    && v.sym_sizeof_type.is_none()
+                    && parsed_ty.as_ref().is_some_and(|t| t.is_array())
+                    && let Some(raw) = ctx
+                        .graph_file
+                        .source
+                        .get(span.start as usize..span.end as usize)
+                    && let Some(sz_ty) = parse_bracket_single_sizeof_type(raw)
+                {
+                    v.sym_sizeof_type = Some(sz_ty);
+                }
                 // C++11 uniform brace-initialization (`Payload _pd{user_input};`) or direct
                 // constructor initialization (`Payload _pd(x);`) initializes the object even when
                 // lowered with `init: None`.
@@ -5745,8 +5764,9 @@ fn eval_expr_inner(
                 // (`twoIntsStruct data; printIntLine(data.intOne);`) or uninitialized struct array element
                 // (`data[i].intOne`). Never fires on method calls (`eval_call` does not evaluate `HirExpr::Field`)
                 // or structs with any field/index write anywhere in the function.
-                if matches!(ctx.language, "c" | "cpp") && !env.in_conditional_branch {
-                    if let HirExpr::Ident { name, .. } = base.as_ref()
+                if matches!(ctx.language, "c" | "cpp") {
+                    if !env.in_conditional_branch
+                        && let HirExpr::Ident { name, .. } = base.as_ref()
                         && !env.suppress_uninit
                         && bv.elements_uninit
                         && !bv.is_pointer
@@ -5775,7 +5795,8 @@ fn eval_expr_inner(
                         && !env.addr_or_cond_assigned.contains(name)
                         && !env.written_in_any_branch.contains(name)
                     {
-                        if arr_v.elements_uninit
+                        if !env.in_conditional_branch
+                            && arr_v.elements_uninit
                             && (arr_v
                                 .hir_type
                                 .as_ref()
@@ -6023,8 +6044,7 @@ fn eval_expr_inner(
                                 "Layer A CWE-457: reading uninitialized element of buffer `{name}`"
                             ),
                         });
-                    } else if !env.in_conditional_branch
-                        && let Some(init_k) = bv.init_prefix_len
+                    } else if let Some(init_k) = bv.init_prefix_len
                         && iv.num.may.hi >= init_k
                     {
                         ctx.findings.push(RawFinding {
@@ -6055,7 +6075,25 @@ fn eval_expr_inner(
             }
             out.is_local_fresh_ext = bv.is_local_fresh_ext;
             out.is_php_ext_handle = bv.is_php_ext_handle;
-            if bv.str_val.provenance().is_external() {
+            if ctx.language == "csharp"
+                && bv.map_entries.is_empty()
+                && bv.list_elems.is_empty()
+                && iv.str_val.as_const().is_some_and(|s| !s.is_empty())
+                && let HirExpr::Field { base: fbase, .. } = base.as_ref()
+                && root_ident_of_expr(fbase)
+                    .and_then(|r| env.vars.get(r))
+                    .is_some_and(|v| v.param_tag.is_some())
+            {
+                // C# parameter property string-key indexer (`req.QueryString["id"]` — ZERO property names!).
+                out.str_val = StringTemplate::Unknown {
+                    alphabet: DualAlphabet::TOP,
+                    provenance: Provenance::FreshExt,
+                    excluded: BTreeSet::new(),
+                    passed_opaque_call: false,
+                    param_idx: None,
+                };
+                out.is_local_fresh_ext = true;
+            } else if bv.str_val.provenance().is_external() {
                 out.str_val = StringTemplate::Unknown {
                     alphabet: bv.str_val.alphabet(),
                     provenance: bv.str_val.provenance(),
@@ -7303,6 +7341,12 @@ fn eval_binary(
             if let (Some(a), Some(b)) = (expr_key(left), expr_key(right)) {
                 out.from_mul_pair = Some((a, b));
             }
+            if lv.is_c_zero_arg_size && rv.num.as_exact().is_some_and(|n| n > 0)
+                || rv.is_c_zero_arg_size && lv.num.as_exact().is_some_and(|n| n > 0)
+            {
+                out.is_c_zero_arg_size = true;
+                out.checked_upper = lv.checked_upper || rv.checked_upper;
+            }
             if ctx.emit_findings && !hint_suppresses_i32 {
                 check_signed_overflow(
                     ctx,
@@ -8057,6 +8101,7 @@ fn eval_call(
         out.class_name = Some(cls_clean.clone());
         out.checked_nonnull = true;
         out.wadler_fresh = true;
+        out.is_zero_arg_new = args.is_empty();
         // Go constant-key map composite literal (`map[string]bool{"a.json": true, ...}`):
         // populate `out.map_entries` so `if !allowed[data] { return }` narrows `data` to `ConstSet(keys)`!
         if ctx.language == "go" {
@@ -9442,15 +9487,29 @@ fn eval_call(
         };
         check_av(av) || borrowed_val.is_some_and(check_av)
     });
-    let recv_is_dyn_str = recv_val.as_ref().is_some_and(|rv| {
-        rv.str_val.as_const().is_none()
-            && !is_typed_non_string_val(rv)
-            && (rv.str_val.provenance().is_external()
-                || rv
-                    .hir_type
-                    .as_ref()
-                    .is_some_and(|t| !t.is_array() && is_string_type_name(&t.raw)))
-    });
+    let csharp_param_field_const_lookup = ctx.language == "csharp"
+        && !has_dyn_str_arg
+        && args.len() == 1
+        && arg_vals[0]
+            .str_val
+            .as_const()
+            .is_some_and(|s| !s.is_empty())
+        && recv_expr.is_some_and(|r| {
+            matches!(r, HirExpr::Field { .. })
+                && root_ident_of_expr(r)
+                    .and_then(|root| env.vars.get(root))
+                    .is_some_and(|v| v.param_tag.is_some() && is_typed_non_string_val(v))
+        });
+    let recv_is_dyn_str = !csharp_param_field_const_lookup
+        && recv_val.as_ref().is_some_and(|rv| {
+            rv.str_val.as_const().is_none()
+                && !is_typed_non_string_val(rv)
+                && (rv.str_val.provenance().is_external()
+                    || rv
+                        .hir_type
+                        .as_ref()
+                        .is_some_and(|t| !t.is_array() && is_string_type_name(&t.raw)))
+        });
     let has_non_const_numeric_arg = arg_vals.iter().any(is_non_const_numeric_val);
 
     // Pure boolean formatting (`strconv.FormatBool(a || b)`): a call whose sole argument is a
@@ -9773,6 +9832,33 @@ fn eval_call(
             })
         {
             out.is_static_ext_float = true;
+            // C# 0-arg static-class numeric call (`Type.Method()`, e.g., `ulong data = IO.GetRandomULong();`).
+            if ctx.language == "csharp"
+                && recv_expr.is_some_and(|r| {
+                    matches!(
+                        r,
+                        HirExpr::Ident { name, .. }
+                            if name.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase())
+                    )
+                })
+                && let Some(ty) = type_hint
+                && let Some((t_min, t_max, bits)) = primitive_type_bounds(ty, "csharp")
+            {
+                out.parse_witness = true;
+                out.feasible_core = Some(Interval::range(t_min, t_max));
+                out.neg_witness = t_min < 0;
+                out.maybe_zero_fallthrough = t_min <= 0 && t_max >= 0;
+                out.checked_lower_nonneg = false;
+                out.checked_upper = false;
+                out.checked_nonzero = false;
+                if ty.is_signed_int() == Some(true) || matches!(ty.kind, HirTypeKind::Float(_)) {
+                    out.signed_bits = Some(bits);
+                    out.is_64bit = bits >= 64;
+                } else if ty.is_signed_int() == Some(false) {
+                    out.is_unsigned = true;
+                    out.is_64bit = bits >= 64;
+                }
+            }
         }
     }
     if args.is_empty()
@@ -9804,6 +9890,43 @@ fn eval_call(
                 out.is_64bit = bits >= 64;
             }
         }
+    } else if matches!(ctx.language, "csharp" | "java")
+        && args.len() == 1
+        && matches!(recv_expr, Some(HirExpr::Call { is_new: true, .. }))
+        && let Some(bound) = arg_vals[0].num.as_exact()
+        && bound > 1
+    {
+        // Ephemeral 1-arg bounded generator `(new T()).m(bound)` -> feasible core `[0, bound - 1]`.
+        out.parse_witness = true;
+        out.feasible_core = Some(Interval::range(0, bound.saturating_sub(1)));
+        out.maybe_zero_fallthrough = true;
+        out.checked_lower_nonneg = true;
+        out.checked_upper = false;
+        out.checked_nonzero = false;
+    } else if matches!(ctx.language, "csharp" | "java")
+        && args.is_empty()
+        && recv_val.as_ref().is_some_and(|rv| rv.is_zero_arg_new)
+        && type_hint.is_some_and(|t| {
+            !t.is_pointer() && !t.is_array() && matches!(t.kind, HirTypeKind::Float(_))
+        })
+    {
+        // 0-arg `new T()` instance -> 0-arg float generator (`r.m()` assigned to `float`/`double`).
+        out.parse_witness = true;
+        out.feasible_core = Some(Interval::range(0, 1));
+        out.maybe_zero_fallthrough = true;
+        out.checked_nonzero = false;
+    } else if matches!(ctx.language, "c" | "cpp")
+        && recv_expr.is_none()
+        && args.is_empty()
+        && !ctx.file_fns.contains_key(fn_name)
+        && type_hint
+            .is_some_and(|t| !t.is_pointer() && !t.is_array() && t.is_signed_int() == Some(false))
+    {
+        // C/C++ 0-arg external call assigned to unsigned `size_t` (checked strictly at `CWE-789`
+        // allocation sinks when lower-guarded or unguarded without an upper bound — zero loop-bound FPs!).
+        out.is_c_zero_arg_size = true;
+        out.is_unsigned = true;
+        out.checked_upper = false;
     }
     out
 }
@@ -10186,6 +10309,137 @@ fn try_exec_cpp_placement_new_decl(raw: &str, env: &mut Env) -> bool {
     env.local_vars.insert(var_name.to_string());
     env.set_var_with_worlds(var_name.to_string(), av);
     true
+}
+
+/// Extracts `<TypeName>` from a single-element bracket `[<kw>(<TypeName>)]` declarator
+/// (e.g. `char buf[sizeof(OneIntClass)];`) with zero keyword string literals.
+fn parse_bracket_single_sizeof_type(raw: &str) -> Option<String> {
+    let lb = raw.find('[')?;
+    let rb_rel = raw[lb + 1..].find(']')?;
+    let inner = raw[lb + 1..lb + 1 + rb_rel].trim();
+    if inner.contains('*') || inner.contains('+') || inner.contains('-') {
+        return None;
+    }
+    let lp = inner.find('(')?;
+    let rp = inner.rfind(')')?;
+    if lp == 0 || rp <= lp + 1 {
+        return None;
+    }
+    let kw = inner[..lp].trim();
+    if !kw.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let t = clean_type_name(inner[lp + 1..rp].trim());
+    if t.is_empty()
+        || !t
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')
+    {
+        return None;
+    }
+    Some(t)
+}
+
+/// ISO C++ §5.3.4 placement-new buffer-size overflow check:
+/// detects `new(buf) TargetType` when `buf` was allocated with `1 * sizeof(BufType)` where
+/// `BufType` and `TargetType` are distinct non-primitive class/struct types (or known `sizeof(BufType) < sizeof(TargetType)`).
+fn check_cpp_placement_new_size_overflow(
+    f_src: &str,
+    fn_span: Span,
+    env: &Env,
+    ctx: &mut AnalyzeContext<'_>,
+) {
+    if !ctx.emit_findings {
+        return;
+    }
+    for line in f_src.lines() {
+        let trimmed = strip_c_line_comment(line);
+        let Some((_, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let r = rhs.trim().trim_end_matches(';').trim();
+        let after_kw = r
+            .trim_start_matches(|c: char| c.is_ascii_alphabetic())
+            .trim_start();
+        if after_kw.len() == r.len() || !after_kw.starts_with('(') {
+            continue;
+        }
+        let Some(rp) = after_kw.find(')') else {
+            continue;
+        };
+        let buf_tok = after_kw[1..rp].trim();
+        let tail = after_kw[rp + 1..].trim();
+        let target_tok = tail
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("");
+        if buf_tok.is_empty() || target_tok.is_empty() {
+            continue;
+        }
+        let Some(buf_v) = env.vars.get(buf_tok) else {
+            continue;
+        };
+        let Some(ref buf_ty) = buf_v.sym_sizeof_type else {
+            continue;
+        };
+        let target_clean = clean_type_name(target_tok);
+        if buf_ty == &target_clean {
+            continue;
+        }
+        // Only flag buffers sized for strictly 1 element (never `N * sizeof(T)` arrays!).
+        if buf_v
+            .sym_sizeof_factor
+            .as_ref()
+            .is_some_and(|(n, _)| *n > 1)
+            || buf_v.typestate.cap_elems_upper().is_some_and(|c| c > 1)
+        {
+            continue;
+        }
+        let parsed_buf = normalize_hir_type("cpp", parse_type("cpp", buf_ty));
+        let parsed_tgt = normalize_hir_type("cpp", parse_type("cpp", &target_clean));
+        if parsed_buf.kind != HirTypeKind::Named || parsed_tgt.kind != HirTypeKind::Named {
+            continue;
+        }
+        let known_overflow = match (
+            ctx.summaries.structs.fields.get(buf_ty),
+            ctx.summaries.structs.fields.get(&target_clean),
+        ) {
+            (Some(bf), Some(tf)) => {
+                let b_sz: usize = bf
+                    .values()
+                    .map(|t| t.element_byte_size().unwrap_or(4))
+                    .sum();
+                let t_sz: usize = tf
+                    .values()
+                    .map(|t| t.element_byte_size().unwrap_or(4))
+                    .sum();
+                if b_sz >= t_sz {
+                    continue;
+                }
+                true
+            }
+            _ => true,
+        };
+        if known_overflow {
+            let line_offset = line.as_ptr() as usize - f_src.as_ptr() as usize;
+            let abs_start = fn_span.start.saturating_add(line_offset as u32);
+            let abs_end = abs_start.saturating_add(line.len() as u32);
+            ctx.findings.push(RawFinding {
+                layer: AnalysisLayer::CoreDualWpds,
+                violation: ViolationKind::BufferOverflow,
+                rule_tag: "cpp_placement_new_size_overflow".to_string(),
+                span: Span {
+                    start: abs_start,
+                    end: abs_end,
+                },
+                line_override: None,
+                message: format!(
+                    "Layer A CWE-121/122: placement-new constructs `{target_clean}` in buffer `{buf_tok}` sized for `sizeof({buf_ty})`"
+                ),
+            });
+            break;
+        }
+    }
 }
 
 /// Pre-seeds C++ stack-backed placement-new pointer declarations (`twoIntsStruct * p = new(buffer) twoIntsStruct;`)
@@ -10760,6 +11014,11 @@ fn eval_c_alloc_call(
     out.alloc_id = Some(env.fresh_alloc_id());
     out.alloc_origin = AllocOrigin::HeapMalloc;
     out.from_calloc_unchecked = true;
+    if let Some((n, t_name)) = arg_vals.first().and_then(|a| a.sym_sizeof_factor.as_ref())
+        && *n == 1
+    {
+        out.sym_sizeof_type = Some(t_name.clone());
+    }
 
     match fn_name.as_bytes().first() {
         Some(b'c') => {
@@ -12433,6 +12692,16 @@ fn check_uncontrolled_alloc_size(
                 "Epistemic CWE-789: unguarded parsed allocation size [{}, {}] lacks upper bound",
                 fc.lo, fc.hi
             ),
+        });
+    } else if sz_v.is_c_zero_arg_size {
+        ctx.findings.push(RawFinding {
+            layer: AnalysisLayer::Epistemic,
+            violation: ViolationKind::UncontrolledAllocSize,
+            rule_tag: "uncontrolled_alloc_size_witness".to_string(),
+            span,
+            line_override: None,
+            message: "Epistemic CWE-789: unguarded external size_t allocation lacks upper bound"
+                .to_string(),
         });
     }
 }

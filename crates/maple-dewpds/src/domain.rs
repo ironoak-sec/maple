@@ -1516,6 +1516,10 @@ pub struct AbstractVal {
     pub container_write_method: Option<String>,
     /// Wadler parametricity tracking for fresh non-escaping generic containers `new C<...>()`.
     pub wadler_fresh: bool,
+    /// True when constructed via a 0-arg `new T()` expression (e.g. `Random r = new Random();`).
+    pub is_zero_arg_new: bool,
+    /// True when assigned from a 0-arg external C/C++ call into an unsigned `size_t` (checked strictly at `CWE-789` alloc sinks).
+    pub is_c_zero_arg_size: bool,
     pub wadler_write_count: u8,
     pub wadler_singleton: Option<Box<AbstractVal>>,
     /// C++ reference alias (`T &ref = data;`) pointing to an in-scope variable name.
@@ -1629,6 +1633,8 @@ impl AbstractVal {
             list_elems: Vec::new(),
             container_write_method: None,
             wadler_fresh: false,
+            is_zero_arg_new: false,
+            is_c_zero_arg_size: false,
             wadler_write_count: 0,
             wadler_singleton: None,
             ref_alias_of: None,
@@ -1866,6 +1872,10 @@ impl AbstractVal {
                 .clone()
                 .or_else(|| other.container_write_method.clone()),
             wadler_fresh: self.wadler_fresh && other.wadler_fresh,
+            is_zero_arg_new: self.is_zero_arg_new && other.is_zero_arg_new,
+            is_c_zero_arg_size: (self.is_c_zero_arg_size || other.is_c_zero_arg_size)
+                && !self.checked_upper
+                && !other.checked_upper,
             wadler_write_count: self.wadler_write_count.max(other.wadler_write_count),
             wadler_singleton: if self.wadler_singleton == other.wadler_singleton {
                 self.wadler_singleton.clone()
@@ -1940,12 +1950,14 @@ impl AbstractVal {
             init_prefix_len: match (self.init_prefix_len, other.init_prefix_len) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (Some(a), None)
-                    if matches!(other.typestate, Typestate::Null | Typestate::Uninit) =>
+                    if other.elements_uninit
+                        || matches!(other.typestate, Typestate::Null | Typestate::Uninit) =>
                 {
                     Some(a)
                 }
                 (None, Some(b))
-                    if matches!(self.typestate, Typestate::Null | Typestate::Uninit) =>
+                    if self.elements_uninit
+                        || matches!(self.typestate, Typestate::Null | Typestate::Uninit) =>
                 {
                     Some(b)
                 }
