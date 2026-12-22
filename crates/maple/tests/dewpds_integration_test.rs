@@ -3158,3 +3158,172 @@ $t3 = stream_get_contents($pipes[1]);
         "PHP popen->fread and proc_open->stream_get_contents XSS must fire; got: {ph:?}"
     );
 }
+
+#[test]
+fn loop13_precision_and_recall_suite() {
+    // 1. Java const-equality allowlist guard `if (!("true".equals(data) || "false".equals(data))) return;` -> 0 FP
+    let java_eq_allow = r#"
+public class EqAllow {
+    public String handle(String host) {
+        String data = host != null ? host : "";
+        if (!("true".equals(data) || "false".equals(data))) {
+            return "bad";
+        }
+        return xpath.compile("/users/user[@name='" + data + "']/@role").evaluate(doc);
+    }
+}
+"#;
+    let je = scan_one("EqAllow.java", "java", java_eq_allow);
+    assert!(
+        je.is_empty(),
+        "Java negated disjunction of const-string equals must yield 0 FPs; got: {je:?}"
+    );
+
+    // 2. Python `bleach.clean(data)` and PHP `basename($data)` on non-const ident -> NEVER FreshExt (0 FP)
+    let py_clean = r#"
+def handler(request):
+    ref = request.META.get('HTTP_REFERER', '')
+    data, _s, _r = str(ref).partition('\x00')
+    processed = bleach.clean(data)
+    resp.write('<div>' + str(processed) + '</div>')
+"#;
+    let pc = scan_one("py_clean.py", "python", py_clean);
+    assert!(
+        pc.is_empty(),
+        "Python opaque 1-arg sanitizer on non-const var must yield 0 FPs; got: {pc:?}"
+    );
+
+    let php_base = r#"<?php
+function handle($request) {
+    $u = $request->header('Authorization', '');
+    $data = vsprintf('%1$s', [$u]);
+    $p = '/var/app/data/' . basename($data);
+    unlink((string)$p);
+}
+?>"#;
+    let pb = scan_one("php_base.php", "php", php_base);
+    assert!(
+        pb.is_empty(),
+        "PHP opaque 1-arg basename on non-const var must yield 0 FPs; got: {pb:?}"
+    );
+
+    // 3. C# `CWE-197` `max_abs` float_const across `if/else` join (bad = 1, good = 0)
+    let cs_197 = r#"
+class FloatJoin {
+    public void Bad(bool flag) {
+        double data;
+        if (flag) { data = float.MaxValue + 5; } else { data = 0.0d; }
+        IO.WriteLine((byte)data);
+    }
+    public void Good(bool flag) {
+        double data;
+        if (flag) { data = 0.0d; } else { data = 2; }
+        IO.WriteLine((byte)data);
+    }
+}
+"#;
+    let cj = scan_one("FloatJoin.cs", "csharp", cs_197);
+    assert_eq!(
+        cj.iter()
+            .filter(|f| f.violation() == ViolationKind::NumericTruncation)
+            .count(),
+        1,
+        "Expected exactly 1 CWE-197 on C# float_const max_abs join; got: {cj:?}"
+    );
+
+    // 4. C `CWE-690` unchecked malloc + `CWE-457` `*uninit_ptr` + `CWE-197` `(char)data` + `CWE-121/122` `_12`
+    let c_unlocks = r#"
+#define SRC_STR "AAAAAAAAAA"
+void bad_690(void) {
+    char * data = (char *)malloc(20 * sizeof(char));
+    strcpy(data, "Initialize");
+    free(data);
+}
+void bad_457_ptr(void) {
+    double * data;
+    printDoubleLine(*data);
+}
+void bad_197_char(void) {
+    char buf[32];
+    recv(0, buf, 31, 0);
+    buf[31] = '\0';
+    int data = atoi(buf);
+    char c = (char)data;
+    printHexCharLine(c);
+}
+void bad_122_loop12(int cond) {
+    char * data = NULL;
+    if (cond) {
+        data = (char *)malloc(50 * sizeof(char));
+        if (data == NULL) { exit(-1); }
+    } else {
+        data = (char *)malloc(100 * sizeof(char));
+        if (data == NULL) { exit(-1); }
+    }
+    char src[100];
+    memset(src, 'C', 99);
+    src[99] = '\0';
+    size_t i;
+    for (i = 0; i < 100; i++) {
+        data[i] = src[i];
+    }
+    free(data);
+}
+void bad_121_decl12(int cond) {
+    char * data;
+    char badBuf[10];
+    char goodBuf[10+1];
+    if (cond) { data = badBuf; } else { data = goodBuf; }
+    char src[10+1] = SRC_STR;
+    strcpy(data, src);
+}
+"#;
+    let cu = scan_one("loop13_c.c", "c", c_unlocks);
+    assert!(
+        cu.iter().any(|f| f.violation() == ViolationKind::NullDeref),
+        "Expected CWE-690 unchecked malloc NullDeref; got: {cu:?}"
+    );
+    assert!(
+        cu.iter()
+            .any(|f| f.violation() == ViolationKind::UninitRead),
+        "Expected CWE-457 *uninit_ptr UninitRead; got: {cu:?}"
+    );
+    assert!(
+        cu.iter()
+            .any(|f| f.violation() == ViolationKind::NumericTruncation),
+        "Expected CWE-197 (char)data NumericTruncation; got: {cu:?}"
+    );
+    assert!(
+        cu.iter()
+            .filter(|f| f.violation() == ViolationKind::BufferOverflow)
+            .count()
+            >= 2,
+        "Expected both CWE-122 loop_12 and CWE-121 declare_12 BufferOverflow; got: {cu:?}"
+    );
+
+    // 5. C++ user-defined class `ALLOCA` -> `delete[]` (`CWE-590`)
+    let cpp_cls = r#"
+namespace ns_cls {
+void bad_cls() {
+    TwoIntsClass * data = NULL;
+    {
+        TwoIntsClass * dataBuffer = (TwoIntsClass *)ALLOCA(100 * sizeof(TwoIntsClass));
+        data = dataBuffer;
+    }
+    delete [] data;
+}
+void good_cls() {
+    TwoIntsClass * data = new TwoIntsClass[100];
+    delete [] data;
+}
+}
+"#;
+    let cc = scan_one("cpp_cls_alloca.cpp", "cpp", cpp_cls);
+    assert_eq!(
+        cc.iter()
+            .filter(|f| f.violation() == ViolationKind::FreeNonHeap)
+            .count(),
+        1,
+        "Expected exactly 1 CWE-590 on C++ TwoIntsClass ALLOCA delete[]; got: {cc:?}"
+    );
+}

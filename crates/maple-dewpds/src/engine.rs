@@ -526,6 +526,16 @@ fn run_caller_collector(
     {
         seed_cpp_static_local_arrays(f_src, &mut env, &ctx);
     }
+    if ctx.language == "cpp"
+        && let Some(f_src) = fae
+            .gf
+            .source
+            .get(f.span.start as usize..f.span.end as usize)
+    {
+        for line in f_src.lines() {
+            let _ = bind_cpp_unresolved_non_new_ptr_decl(line.trim(), &mut env);
+        }
+    }
     record_calls_in_stmts(&f.body, &mut env, &mut ctx, defined, track_keys, out);
 }
 
@@ -950,11 +960,16 @@ fn analyze_function(
             .unwrap_or(&empty_ext),
         expr_depth: 0,
     };
-    // Pre-seed ISO C/C++ local `static T arr[N];` declarations.
+    // Pre-seed ISO C/C++ local `static T arr[N];` declarations & C++ unresolved-type `T * p = (T *)ALLOCA(...)`.
     if matches!(language, "c" | "cpp")
         && let Some(f_src) = source.get(f.span.start as usize..f.span.end as usize)
     {
         seed_cpp_static_local_arrays(f_src, &mut env, &ctx);
+        if language == "cpp" {
+            for line in f_src.lines() {
+                let _ = bind_cpp_unresolved_non_new_ptr_decl(line.trim(), &mut env);
+            }
+        }
     }
     exec_stmts(&f.body, &mut env, &mut ctx);
 
@@ -2533,6 +2548,12 @@ fn resolve_array_len(ty: &HirType, raw_ty: Option<&str>, macros: &MacroTable) ->
         {
             return Some(n as usize);
         }
+        // Handle constant arithmetic array dimensions like `char buf[10+1];` or `char buf[N-1];`.
+        if let Some(n) = eval_str_const_num(dim, &Env::default(), macros)
+            && n >= 0
+        {
+            return usize::try_from(n).ok();
+        }
     }
     None
 }
@@ -3932,6 +3953,35 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
             if !truth {
                 refine_env_by_cond(left, false, env, ctx);
                 refine_env_by_cond(right, false, env, ctx);
+            } else {
+                // Pure polyglot constant-equality allowlist guard:
+                // `if (!("true".equals(data) || "false".equals(data))) { return; }`
+                // or `if (!(x == "a" || x == "b")) { return; }` constrains `x` to `ConstSet`.
+                let mut lits = BTreeSet::new();
+                if let Some(var_k) = collect_or_const_str_allowlist(cond, env, &mut lits)
+                    && !lits.is_empty()
+                {
+                    let const_set = StringTemplate::ConstSet(lits);
+                    if let Some(v) = env.vars.get_mut(&var_k) {
+                        v.str_val = const_set.clone();
+                    }
+                    let alias_keys: Vec<String> = env
+                        .vars
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            if v.str_source_var.as_deref() == Some(var_k.as_str()) {
+                                Some(k.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    for ak in alias_keys {
+                        if let Some(v) = env.vars.get_mut(&ak) {
+                            v.str_val = const_set.clone();
+                        }
+                    }
+                }
             }
         }
         HirExpr::Comma { exprs, .. } => {
@@ -7802,13 +7852,15 @@ fn eval_call(
     // - `W2a-Offset`: external call with ZERO string-literal args passing `buf` or `ptr + off`
     // - `W2b-fmt`: format-specifier scalar scan (`%d`/`%c`/`%u`/`%f` & `&scalar`)
     if matches!(ctx.language, "c" | "cpp") {
-        // Zero-name 1-arg non-`malloc`/non-`new` pointer allocator `(T*)fn(cap_bytes)` (e.g. `alloca`/`ALLOCA`):
+        // Zero-name 1-arg non-`malloc`/non-`new` pointer allocator `(T*)fn(cap_bytes)` (e.g. `alloca`/`ALLOCA`),
+        // including user-defined C++ classes `(TwoIntsClass *)ALLOCA(100 * sizeof(TwoIntsClass))` where `sizeof(T)` is symbolic!
         if recv_expr.is_none()
             && args.len() == 1
             && type_hint.is_some_and(|t| t.is_pointer())
-            && let Some(cap_b) = arg_vals[0].num.as_exact()
-            && cap_b > 0
+            && (arg_vals[0].num.as_exact().is_some_and(|n| n > 0)
+                || (is_all_caps_c_macro(fn_name) && expr_has_sizeof(&args[0].value)))
         {
+            let cap_b_opt = arg_vals[0].num.as_exact().filter(|&n| n > 0);
             let es = type_hint
                 .and_then(|t| pointee_byte_size(ctx, t, Some(&t.raw)))
                 .unwrap_or(1)
@@ -7829,8 +7881,8 @@ fn eval_call(
                 out.is_wide_str = Some(is_wide_char_type(t));
             }
             out.typestate = Typestate::Live {
-                cap_bytes: Some(DualInterval::exact(cap_b)),
-                cap_elems: Some(DualInterval::exact(cap_b / es as i128)),
+                cap_bytes: cap_b_opt.map(DualInterval::exact),
+                cap_elems: cap_b_opt.map(|cb| DualInterval::exact(cb / es as i128)),
                 elem_size: Some(es),
                 is_stack: true,
                 pointee_var: None,
@@ -8013,9 +8065,13 @@ fn eval_call(
                 ),
             });
         }
-        // `M_C2d` + `M_C8_null2`: 2-arg void string copy `fn(dst, src);`.
+        // `M_C2d` + `M_C8_null2`: 2-arg void string copy `fn(dst, src);` / `std::strcpy(dst, src);`.
+        // Allow namespace-qualified calls (`std::strcpy`) where `recv_expr` is NOT a local/param variable,
+        // while rejecting object method calls (`res.set_content("ok", "text/plain")`) and string-literal dsts!
+        let recv_is_ns_or_none =
+            recv_expr.is_none_or(|r| expr_key(r).is_none_or(|rk| !env.vars.contains_key(&rk)));
         if ctx.emit_findings
-            && recv_expr.is_none()
+            && recv_is_ns_or_none
             && is_void_stmt
             && args.len() == 2
             && !matches!(args[0].value, HirExpr::Lit { .. })
@@ -8685,6 +8741,12 @@ fn eval_call(
         && !arg_vals
             .first()
             .is_some_and(|a| a.str_val.as_const() == Some(""))
+        && !args.iter().zip(arg_vals.iter()).any(|(a, av)| {
+            matches!(a.value, HirExpr::Ident { .. })
+                && av.str_val.as_const().is_none()
+                && av.num.as_exact().is_none()
+                && !is_typed_non_string_val(av)
+        })
         && !(matches!(ctx.language, "php" | "php_only")
             && (!out.list_elems.is_empty()
                 || arg_vals.iter().any(|a| a.str_val.as_const() == Some(""))))
@@ -8701,6 +8763,65 @@ fn eval_call(
         out.is_local_fresh_ext = true;
     }
     out
+}
+
+fn bind_cpp_unresolved_non_new_ptr_decl(raw: &str, env: &mut Env) -> bool {
+    let Some((lhs, rhs)) = raw.split_once('=') else {
+        return false;
+    };
+    if !lhs.contains('*') {
+        return false;
+    }
+    let var_name = lhs
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+        .trim_start_matches(['*', '&']);
+    if var_name.is_empty()
+        || !var_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return false;
+    }
+    // Check for `(Type *)CALL(...)` where `CALL` is an ALL-CAPS C/C++ macro or `is_c_alloc` (NOT `new`!).
+    let rhs_trim = rhs.trim();
+    let after_cast = if rhs_trim.starts_with('(')
+        && let Some(rp) = rhs_trim.find(')')
+    {
+        rhs_trim[rp + 1..].trim_start()
+    } else {
+        rhs_trim
+    };
+    let Some(lp) = after_cast.find('(') else {
+        return false;
+    };
+    let callee_tok = after_cast[..lp].trim();
+    if callee_tok.is_empty()
+        || !callee_tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return false;
+    }
+    if is_all_caps_c_macro(callee_tok) {
+        let mut av = AbstractVal::unknown();
+        av.is_pointer = true;
+        av.alloc_origin = AllocOrigin::CppNonNewCall;
+        av.may_be_non_heap = true;
+        av.typestate = Typestate::Live {
+            cap_bytes: None,
+            cap_elems: None,
+            elem_size: None,
+            is_stack: true,
+            pointee_var: None,
+            offset_elems: DualInterval::exact(0),
+        };
+        env.local_vars.insert(var_name.to_string());
+        env.set_var_with_worlds(var_name.to_string(), av);
+        return true;
+    }
+    false
 }
 
 fn check_cpp_unresolved_decl_wide_cast(
@@ -8753,6 +8874,103 @@ fn check_cpp_unresolved_decl_wide_cast(
             }
         }
         i += 1;
+    }
+}
+
+fn expr_has_sizeof(expr: &HirExpr) -> bool {
+    match expr {
+        HirExpr::SizeOf { .. } => true,
+        HirExpr::Binary { left, right, .. } => expr_has_sizeof(left) || expr_has_sizeof(right),
+        HirExpr::Unary { operand, .. } | HirExpr::Cast { expr: operand, .. } => {
+            expr_has_sizeof(operand)
+        }
+        _ => false,
+    }
+}
+
+fn collect_or_const_str_allowlist(
+    expr: &HirExpr,
+    env: &Env,
+    lits: &mut BTreeSet<String>,
+) -> Option<String> {
+    match expr {
+        HirExpr::Binary {
+            op: BinOp::Or,
+            left,
+            right,
+            ..
+        } => {
+            let lk = collect_or_const_str_allowlist(left, env, lits)?;
+            let rk = collect_or_const_str_allowlist(right, env, lits)?;
+            if lk == rk { Some(lk) } else { None }
+        }
+        HirExpr::Binary {
+            op: BinOp::Eq,
+            left,
+            right,
+            ..
+        } => {
+            if let HirExpr::Lit {
+                value: HirLiteral::Str(s),
+                ..
+            } = left.as_ref()
+                && let Some(k) = expr_key(right)
+            {
+                lits.insert(s.clone());
+                return Some(k);
+            }
+            if let HirExpr::Lit {
+                value: HirLiteral::Str(s),
+                ..
+            } = right.as_ref()
+                && let Some(k) = expr_key(left)
+            {
+                lits.insert(s.clone());
+                return Some(k);
+            }
+            None
+        }
+        HirExpr::Call { callee, args, .. } if args.len() == 1 => {
+            let HirExpr::Field { base, .. } = callee.as_ref() else {
+                return None;
+            };
+            let base_const = match base.as_ref() {
+                HirExpr::Lit {
+                    value: HirLiteral::Str(s),
+                    ..
+                } => Some(s.clone()),
+                HirExpr::Ident { name, .. } => env
+                    .vars
+                    .get(name)
+                    .and_then(|v| v.str_val.as_const().map(str::to_string)),
+                _ => None,
+            };
+            if let Some(s) = base_const
+                && let Some(k) = expr_key(&args[0].value)
+            {
+                lits.insert(s);
+                return Some(k);
+            }
+            let arg_const = match &args[0].value {
+                HirExpr::Lit {
+                    value: HirLiteral::Str(s),
+                    ..
+                } => Some(s.clone()),
+                HirExpr::Ident { name, .. } => env
+                    .vars
+                    .get(name)
+                    .and_then(|v| v.str_val.as_const().map(str::to_string)),
+                _ => None,
+            };
+            if let Some(s) = arg_const
+                && let Some(k) = expr_key(base)
+            {
+                lits.insert(s);
+                return Some(k);
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -8882,7 +9100,7 @@ fn parse_bracket_len_from_src(raw: &str, env: &Env, macros: &MacroTable) -> Opti
     if let Some(MacroVal::Int { val, .. }) = macros.lookup(inner) {
         return Some(val);
     }
-    None
+    eval_str_const_num(inner, env, macros)
 }
 
 fn eval_c_alloc_call(
@@ -8907,6 +9125,7 @@ fn eval_c_alloc_call(
     out.is_heap_alloc = true;
     out.alloc_id = Some(env.fresh_alloc_id());
     out.alloc_origin = AllocOrigin::HeapMalloc;
+    out.from_calloc_unchecked = true;
 
     match fn_name.as_bytes().first() {
         Some(b'c') => {
@@ -8916,7 +9135,6 @@ fn eval_c_alloc_call(
             let es = sz
                 .as_exact()
                 .and_then(|s| if s > 0 { Some(s as usize) } else { None });
-            out.from_calloc_unchecked = true;
             out.typestate = Typestate::MaybeNull {
                 cap_bytes: Some(bytes),
                 cap_elems: Some(count),
@@ -9106,6 +9324,24 @@ fn check_pointer_deref(
         return;
     }
     match &pv.typestate {
+        Typestate::Uninit
+            if !env.suppress_uninit
+                && !env.in_conditional_branch
+                && expr_key(ptr_expr).is_some_and(|k| {
+                    env.local_vars.contains(&k)
+                        && !env.addr_or_cond_assigned.contains(&k)
+                        && !env.written_in_any_branch.contains(&k)
+                }) =>
+        {
+            ctx.findings.push(RawFinding {
+                layer: AnalysisLayer::CoreDualWpds,
+                violation: ViolationKind::UninitRead,
+                rule_tag: "uninit_ptr_deref".to_string(),
+                span,
+                line_override: None,
+                message: "Layer A CWE-457: dereference of uninitialized pointer".to_string(),
+            });
+        }
         Typestate::Null => {
             ctx.findings.push(RawFinding {
                 layer: AnalysisLayer::CoreDualWpds,
@@ -9269,8 +9505,8 @@ fn check_index_access(
 
     // CWE-131 / CWE-122 / CWE-193: feasible minimum allocation capacity across joined concrete allocations
     // (e.g. `if (cond) data = (int*)malloc(10); else data = (int*)malloc(40);` with `elem_size > 1`,
-    // or off-by-one NUL terminator `if (cond) data = malloc(10); else data = malloc(11);` where `hi - lo == 1`).
-    let elem_sz_gt_1_or_off_by_one = matches!(
+    // off-by-one NUL terminator `hi - lo == 1`, or a counted loop `0..hi` matching the larger branch's exact cap).
+    let elem_sz_gt_1_or_off_by_one_or_exact_hi_loop = matches!(
         bv.typestate,
         Typestate::Live {
             elem_size: Some(es),
@@ -9288,9 +9524,13 @@ fn check_index_access(
             cap_elems: Some(c),
             ..
         } if c.may.hi - c.may.lo == 1
+            || iv
+                .num
+                .must
+                .is_some_and(|m| m.lo == 0 && m.hi + 1 == c.may.hi && c.may.lo < c.may.hi)
     );
     if matches!(ctx.language, "c" | "cpp")
-        && elem_sz_gt_1_or_off_by_one
+        && elem_sz_gt_1_or_off_by_one_or_exact_hi_loop
         && !env.in_conditional_branch
         && let Some(min_cap) = bv.typestate.min_cap_elems_feasible()
         && let Some(m) = iv.num.must
@@ -9699,16 +9939,34 @@ fn parse_simple_ptr_arith(
 }
 
 fn eval_str_const_num(s: &str, env: &Env, macros: &MacroTable) -> Option<i128> {
-    if let Ok(n) = s.parse::<i128>() {
+    let t = s.trim();
+    if let Ok(n) = t.parse::<i128>() {
         return Some(n);
     }
-    if let Some(v) = env.vars.get(s)
+    if let Some(v) = env.vars.get(t)
         && let Some(n) = v.num.as_exact()
     {
         return Some(n);
     }
-    if let Some(MacroVal::Int { val: n, .. }) = macros.lookup(s) {
+    if let Some(MacroVal::Int { val: n, .. }) = macros.lookup(t) {
         return Some(n);
+    }
+    if let Some((l, r)) = t.split_once('+')
+        && let (Some(a), Some(b)) = (
+            eval_str_const_num(l, env, macros),
+            eval_str_const_num(r, env, macros),
+        )
+    {
+        return a.checked_add(b);
+    }
+    if let Some((l, r)) = t.rsplit_once('-')
+        && !l.trim().is_empty()
+        && let (Some(a), Some(b)) = (
+            eval_str_const_num(l, env, macros),
+            eval_str_const_num(r, env, macros),
+        )
+    {
+        return a.checked_sub(b);
     }
     None
 }
@@ -10193,6 +10451,9 @@ fn check_numeric_truncation(
         .is_some_and(|t| matches!(t.kind, HirTypeKind::Float(_)));
     let (dest_bits, dest_min, dest_max): (u8, i128, i128) = match dest_ty.kind {
         HirTypeKind::SignedInt(8) => (8, i8::MIN as i128, i8::MAX as i128),
+        HirTypeKind::Char if matches!(ctx.language, "c" | "cpp") => {
+            (8, i8::MIN as i128, i8::MAX as i128)
+        }
         HirTypeKind::SignedInt(16) => (16, i16::MIN as i128, i16::MAX as i128),
         HirTypeKind::SignedInt(32) => (32, i32::MIN as i128, i32::MAX as i128),
         HirTypeKind::SignedInt(64) if src_is_float => (64, i64::MIN as i128, i64::MAX as i128),

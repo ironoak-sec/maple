@@ -1838,7 +1838,15 @@ impl AbstractVal {
             min_cap_zero_witness: self.min_cap_zero_witness || other.min_cap_zero_witness,
             may_be_non_heap: self.may_be_non_heap || other.may_be_non_heap,
             float_const: match (self.float_const, other.float_const) {
-                (Some(a), Some(b)) if (a - b).abs() < f64::EPSILON => Some(a),
+                (Some(a), Some(b)) => Some(if a.abs() >= b.abs() { a } else { b }),
+                (Some(a), None) if other.num.as_exact().is_some() => {
+                    let b = other.num.as_exact().unwrap_or(0) as f64;
+                    Some(if a.abs() >= b.abs() { a } else { b })
+                }
+                (None, Some(b)) if self.num.as_exact().is_some() => {
+                    let a = self.num.as_exact().unwrap_or(0) as f64;
+                    Some(if a.abs() >= b.abs() { a } else { b })
+                }
                 _ => None,
             },
             wadler_invalidated: self.wadler_invalidated || other.wadler_invalidated,
