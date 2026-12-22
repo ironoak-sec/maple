@@ -66,3 +66,10 @@ cargo test --workspace --profile ci
 ```
 
 `crates/maple/tests/alpha_equivalence_test.rs` uses Ironoak's own Rust parser to audit **all three crates** (`maple`, `maple-core`, `maple-dewpds`) across both raw CST (`const`, `static`, `macro_rules!`, `b"..."`, `br"..."`, banning `from_utf8(b"...")`) and lowered HIR on every `cargo test` run, enforcing `MAX_CORE_AXIOM_LITERALS == 20`, zero ad-hoc identifier matching outside `axioms.rs`, and 9-language polyglot auto-$\alpha$-renaming invariance.
+
+---
+
+## Documentation
+
+- [Architecture & Formal Oracles](docs/architecture.md)
+- [Research & Experiment Log (Experiments 1–8, Loops 1–19)](docs/experiment_log.md)

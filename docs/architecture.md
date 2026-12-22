@@ -1,193 +1,94 @@
-# Maple v3 Architecture — Constructive Witness `(E, pi, x)` SAST
+# Maple v4 Architecture — DE-WPDS + Δ-WPDS Static Analysis Engine
 
-This document explains the mathematical model, crate boundaries, formal oracles, and roadmap for **Maple v3**.
+This document describes the mathematical model, crate boundaries, formal wire-format oracles, and mechanical zero-whack-a-mole gate of **Maple v4**.
 
 ---
 
-## 1. The Core Inversion: From Over-Approximation to Constructive Proof
+## 1. Core Design: Dual-Approximation Epistemic Witnessing
 
-Traditional SAST tries to answer a **universal** question: *"Can I prove this program has NO bugs?"* Because Rice's Theorem makes universal verification undecidable, traditional engines over-approximate (`may-taint`, `may-alias`, `may-overflow`). Whenever real production code uses an idiom the engine did not anticipate, over-approximation emits a **false positive**, trapping engineering teams in an endless whack-a-mole loop of framework-specific rules and suppressions.
+Traditional SAST engines either over-approximate every unknown call (flooding real repositories with false positives and trapping teams in framework-rule whack-a-mole) or execute concrete paths only (collapsing to `~1%` recall when opaque external APIs appear).
 
-Maple v3 inverts the problem — the exact architectural shift that allowed automated theorem provers (e.g., AlphaProof + Lean) to solve competition mathematics:
-
-> **Separate *Search* (finding a candidate proof) from *Verification* (checking the proof in a formal oracle).**
+**Maple v4** solves this inside a **single, zero-dependency static binary** built on Ironoak's hand-written AArch64/x86_64 assembly parsers and universal HIR, without executing target code or embedding framework/stdlib/CLI dictionaries:
 
 ```mermaid
 flowchart TB
-    subgraph ProofBoundary["Compile-Time Enforced Proof Boundary"]
-        direction LR
-        Prover["maple-prover\n(Untrusted Search)\nCannot construct VerifiedWitness"]
-        Oracle["maple-oracle\n(Trusted Formal Kernel O_lang)\nHolds OracleMint capability"]
-        Finding["maple_core::Finding\nRequires VerifiedWitness(E, pi, x)"]
+    Source["Target Repository\n(23 Ironoak Languages)"] --> Ironoak["Ironoak Assembly CST + HIR + WorkspaceIr\n(Zero-Alloc Arenas, Internal/External Call Graph)"]
+    Ironoak --> Core["maple-core\n(#![forbid(unsafe_code)])\nCore Types & Sealed International Standards (<=20 Core Literals)"]
+    Core --> Engine["maple-dewpds\n(#![forbid(unsafe_code)])\nLayer A + Layer B + Layer C + Delta-WPDS"]
 
-        Prover -->|"Candidate (E, pi, x)"| Oracle
-        Oracle -->|"Pass: mint()"| Finding
-        Oracle -->|"Fail: None"| Refuted["Refuted Candidate\n(Counted, Never Reported)"]
+    subgraph EngineLayers["DE-WPDS Verification Stack"]
+        direction TB
+        LA["Layer A: Dual-Approximation (I_under, I_over)\nHoare Loops, C/C++ Header Gamma_H, EAP-RP, Pure-ISA x86_64"]
+        LB["Layer B: Epistemic Belief Ghost Lattice (Ax1a-Ax6b)\nPartial & Contradictory Programmer Guards as Self-Witnesses"]
+        LC["Layer C: 32-Bit Dual-Alphabet CSMI + Tier-1 Oracles (E1-E4)\nFreshExt vs PostExt, M1 Regex DFA, Wadler C<T>, SQL/HTML/Bash/LDAP/XPath/HTTP"]
+        LD["PR-Mode Delta-WPDS (maple diff)\nDifferential Epistemic Witnessing over git diff base...head"]
     end
+
+    Engine --> EngineLayers
+    EngineLayers --> CLI["maple CLI\nText / JSON / GitHub Code Scanning SARIF 2.1.0"]
+    CLI -.->|"Audited on every cargo test"| Gate2["Sealed Hard Gate 2\nRaw Rust CST + HIR Self-Audit\n9-Language Auto-Alpha-Equivalence"]
 ```
 
-### Why This Changes the Scaling Law
-
-1. **False positives are bounded by the oracle, not the searcher.** If `maple-prover` explores a wild candidate path or tries an aggressive heuristic, `maple-oracle` refuses to mint a `VerifiedWitness` unless the concrete witness `(E, pi, x)` actually violates `O_lang`.
-2. **Recall scales monotonically.** Upgrading search (Normalized Post-HIR CFG slicing and backward constraint solving) can only discover *more* valid witnesses without breaking precision on clean repos.
-3. **Zero whack-a-mole rules.** Instead of listing thousands of framework quirks, every primitive is defined by an objective mathematical specification.
+### Hard Invariants
+1. **Single Static Binary, Zero Third-Party Dependencies:** Drops straight into CI/GitHub Actions with zero target-language runtime installation.
+2. **Zero Whack-a-Mole (Mechanically Sealed):** `crates/maple/tests/alpha_equivalence_test.rs` parses **all three crates** (`maple`, `maple-core`, `maple-dewpds`) with Ironoak's own Rust parser across both raw CST (`const`, `static`, `macro_rules!`, `b"..."`, `br"..."`, banning `from_utf8`) and lowered HIR, enforcing `MAX_CORE_AXIOM_LITERALS == 20`, `MAX_TOTAL_SPEC_AXIOMS == 195`, zero framework/stdlib/CLI dictionaries, and 9-language auto-α-renaming invariance.
+3. **Memory-Safe Engine:** `#![forbid(unsafe_code)]`, zero `#[allow(...)]` attributes, zero clippy warnings.
 
 ---
 
-## 2. Crate Dependency Graph & Responsibilities
+## 2. Crate Layout
 
-```mermaid
-graph TD
-    Ironoak["ironoak + ironoak-hir + ironoak-ir\n(Assembly CSTs + Pure-Syntax HIR + WorkspaceIr)"]
-    Core["maple-core\n(#![forbid(unsafe_code)])\nCore Types, Axioms (<=20), Ironoak Loader & Structural Entry E"]
-    Oracle["maple-oracle\n(#![forbid(unsafe_code)])\nHard Gate 1: Concrete HIR Proof Kernel + P1/P2/P3 Oracles"]
-    Prover["maple-prover\n(#![forbid(unsafe_code)])\nUntrusted ProofObject Search"]
-    CLI["maple\n(#![forbid(unsafe_code)])\nFacade + CLI + Hard Gate 2 Suite"]
-
-    Core --> Ironoak
-    Oracle --> Core
-    Oracle --> Ironoak
-    Prover --> Core
-    Prover --> Oracle
-    Prover --> Ironoak
-    CLI --> Core
-    CLI --> Oracle
-    CLI --> Prover
-```
+| Crate | Purpose |
+| :--- | :--- |
+| `crates/maple-core` | Core findings/SARIF/severity types, sealed international standards (`axioms.rs`), and Ironoak workspace loader |
+| `crates/maple-dewpds` | Unified DE-WPDS engine (`domain.rs`, `engine.rs`, `epistemic.rs`, `csmi.rs`, `tier1_oracles.rs`, `summary.rs`, `delta.rs`, `asm_x86.rs`, `c_headers.rs`) |
+| `crates/maple` | Safe facade, `maple scan` & `maple diff` CLI, SARIF 2.1.0 serializer, Sealed Hard Gate 2 (`alpha_equivalence_test.rs`), and 26 integration suites (`dewpds_integration_test.rs`) |
 
 ---
 
-## 3. Strict External Entry-Point Discovery (`E` in `maple-graph`)
+## 3. The Four Analysis Layers
 
-A bug witness `(E, pi, x)` is only real if an attacker can actually supply `x` at an external trust boundary `E`. Maple v2 produced hundreds of false positives on Django because it treated internal database drivers (`CursorWrapper.execute`) and local developer CLI tools (`manage.py shell` reading `sys.stdin`) as public HTTP endpoints.
+### Layer A — Dual-Approximation Core `(I_under, I_over)` & `EAP-RP`
+Maintains synchronized must-reach witness cores (`I_under`) and may-safe invariants (`I_over`) across intra- and inter-procedural HIR CFG paths:
+- **Memory & Buffer Safety (ISO C/C++):**
+  - Algebraic `(N * sizeof(T)) / sizeof(T) == N` element-count cancellation for opaque `struct`/`class` buffers (`malloc`, `calloc`, `ALLOCA`, `new T[N]`).
+  - Feasible cross-branch bounds (`min_cap_elems_feasible`, `max_str_len_feasible`, `has_neg_ptr_offset`) for `_12` mixed allocations, `snprintf`/`memcpy`/`memmove`/`strncpy`/`strcpy`, and pointer underwrite/underread (`CWE-121`/`122`/`124`/`126`/`127`).
+  - Struct-field type overrun (`memcpy(s.field, src, sizeof(s))`), `malloc(sizeof(ptr))` (`CWE-467`), in-repo `.h` header table (`Gamma_H` with flexible array member exemption).
+  - ISO C++ semantics: true lvalue reference aliasing (`T &ref = x`), pass-by-reference writeback & uninit tracking, placement-`new` (`new(buf) T`) → `delete` (`CWE-590`), `new T[N]` uninitialized heap arrays & POD struct `init_prefix_len` (`CWE-457`), mismatched `malloc`/`new`/`new[]` deallocation (`CWE-762`), `UAF`/`double-free` (`CWE-415`/`416`), and same-file function-pointer dispatch.
+- **Numeric, Bit-Shift & Control-Flow Safety (Polyglot):**
+  - Signed/unsigned integer overflow & underflow (`CWE-190`/`191`), concrete unsigned `0u - k`, feasible `T::MAX`/`T::MIN` branch witnesses, IEEE-754 `float`/`double` → int and `double` → `float` truncation (`CWE-197`), ISO C99 §6.5.7 out-of-range bit-shifts, division/modulo by zero (`CWE-369`), concrete negative & finite-may array indexing (`CWE-129`), unchecked `malloc`/`realloc` deref (`CWE-690`), reachable `assert` on unguarded external witnesses (`CWE-617`), and Go `(T, error)` / explicit nullable type contracts.
+  - Pure-syntax ephemeral 0-arg numeric generators (`(new T()).m()` in Java/C#, 0-arg ALL-CAPS macro `F()` in C/C++) treated as unbounded numeric witnesses without naming any class, method, or macro.
+- **Resource & Assembly Analysis:**
+  - 4-axiom Dyck-1 `EAP-RP` lock/resource pairing (`CWE-667`, asymmetric-exit `CWE-401`), bounded 2-hop C/C++ variadic (`va_list`) `CWE-134` format-string wrappers, and pure-ISA x86_64 GAS assembly analysis (`asm_x86.rs`).
 
-`maple-graph` enforces a strict boundary gate before any proving begins:
+### Layer B — Epistemic Belief Ghost Lattice (`Ax1a`–`Ax6b`)
+Treats explicit programmer-authored partial or contradictory guards as self-witnesses of developer belief about an untrusted value's domain:
+- `Ax1a`: lower-only index guard (`if (i >= 0) A[i]`) without upper bound.
+- `Ax1b`: upper-only signed index guard (`if (i < N) A[i]`) with negative witness and no `i >= 0`.
+- `Ax2`–`Ax6b`: deref-before-null check, sibling branch asymmetry, cast-aware zero-entropy checks, multiplicative overflow/underflow half-guards (`if (x > 0) x * 2` / `if (x < 0) x * 2`), and div-zero half-guards.
 
-```mermaid
-flowchart TD
-    Fn["Function / Method in HIR"] --> Lang{"Target Language"}
-    Lang -->|"C / C++"| CCheck{"main() or non-static\nexported function?"}
-    CCheck -->|"Yes"| CE["EntryKind::CEntryPoint"]
-    CCheck -->|"No (static helper)"| Skip1["Internal Helper (Not an Entry E)"]
+### Layer C — 32-Bit Dual-Alphabet `CSMI` + Stateless Tier-1 Wire Oracles (`E1`–`E4`)
+Models string-producing and string-sanitizing morphisms purely from structural call shapes and formal international wire grammars:
+- **Source-vs-Sanitizer Arity Separation (`FreshExt` vs `PostExt`):** External inputs enter as `FreshExt`; passing tainted data through an opaque 1-arg call yields `PostExt` (fail-closed against false positives on unknown sanitizers like `htmlspecialchars`, `bleach.clean`, `basename`, `ammonia::clean(&s)` without naming any of them).
+- **`M1` Regex DFA & Deletion Transducer:** Evaluates PCRE/ECMA regex guards (`preg_match`, `re.match`) and 3-arg regex-deletion transducers `(regex_const, repl_const, x)` (including `\W` and quote-stripping) directly onto the 32-bit `CSMI` metacharacter alphabet.
+- **`M2a`/`M2b` Formatters & `M4+` Containers:** Tracks `%` format templates, structural brace templates, Wadler parametricity `C<T>`, branch-joined `List` elements (`["sh", "-c", cmd]`), and PHP numeric/associative map entries.
+- **Tier-1 Formal Wire Oracles (`E1`–`E4`):**
+  - `E1`: Ironoak's assembly parsers for **SQL** (DML-only), **HTML5** (text, script/style, quoted & unquoted attributes, PHP template-mode context, WHATWG whitespace-stripped active URI schemes), and gated **POSIX Bash**.
+  - `E2`: **RFC 4515** LDAP filters (calls and property assignments), **W3C XPath 1.0**, and **RFC 9110** HTTP CRLF / `Location:` headers.
+  - `E3`–`E4`: **RFC 7468** PEM + ASN.1 `0x30` DER private keys, **NIST** 3-tuple `*/ECB/*` & `{DES,RC2,RC4}/*/*` cipher transforms, and **POSIX Dockerfile** `RUN` / `USER root`.
 
-    Lang -->|"Python / JS / TS / Go / Java / PHP / Ruby"| CLI{"Subclasses Command /\nBaseCommand?"}
-    CLI -->|"Yes"| CLIGate{"--include-cli enabled?"}
-    CLIGate -->|"No (default)"| Skip2["Skip Local CLI Tool"]
-    CLIGate -->|"Yes"| CLIE["EntryKind::CliEntry"]
-
-    CLI -->|"No"| WebCheck{"Routed in urls / route decorator /\nView HTTP method /\nreads request.{GET,POST,body,...}?"}
-    WebCheck -->|"Yes"| HttpE["EntryKind::HttpHandler"]
-    WebCheck -->|"No (internal method / DB driver)"| Skip3["Internal Function (Not an Entry E)"]
-```
-
----
-
-## 4. The Three Formal Oracles (`O_lang` in `maple-oracle`)
-
-### Primitive 1: Dataflow + Grammar (`maple-oracle::p1`)
-
-Instead of regex-matching SQL keywords or guessing whether string concatenation is dangerous, Maple v3 substitutes two concrete inputs — a benign value `b` and an attack payload `a` — into the symbolic template `T(•)` reaching a sink and runs **Ironoak's real pure-assembly parsers** on both:
-
-```mermaid
-flowchart LR
-    T["Symbolic Template T(•)\ne.g. SELECT * FROM u WHERE name = '•'"] --> B["Render T(mapleval1)"]
-    T --> A["Render T(' OR 1=1--)"]
-    B --> PB["Ironoak Assembly SQL Parser\n-> AST_benign (N nodes)"]
-    A --> PA["Ironoak Assembly SQL Parser\n-> AST_attack (M nodes)"]
-    PB --> Diff{"Non-Interference Check:\nM > N and AST_attack != AST_benign?"}
-    PA --> Diff
-    Diff -->|"Yes (Grammar Breakout!)"| Mint1["Mint VerifiedWitness (P1)"]
-    Diff -->|"No (Remains Safe Literal)"| Refute1["Refute (0 FPs)"]
-```
-
-| P1 Violation Class | Formal Oracle in `maple-oracle::p1` | Why Safe Code Is Refuted Automatically |
-| :--- | :--- | :--- |
-| `SqlInjection` (`CWE-89`) | `Ironoak-SQL-AST` (Differential SQL AST) | Parameterized `cursor.execute("... %s", [q])` has no hole in `args[0]`; `int(q)` kills string holes |
-| `CommandInjection` (`CWE-78`) | `Ironoak-Bash-AST` (Differential Bash AST) | `subprocess.run(["ping", host])` has no `shell=True`; `shlex.quote` kills holes |
-| `CrossSiteScripting` (`CWE-79`) | `Ironoak-HTML-AST` (Differential HTML AST) | `html.escape`, `format_html("<b>{}</b>", q)`, and `content_type="application/json"` cannot mutate HTML AST |
-| `CodeInjection` (`CWE-94`) | `Ironoak-CodeEval-AST` (Python/JS AST) | Local `BaseCommand.handle` is excluded from HTTP entries; static strings have no hole |
-| `PathTraversal` (`CWE-22`) | `Algebraic-Path-Confinement` | Lexical canonicalization proves whether `../../../../etc/passwd` escapes the base directory prefix; `os.path.basename` / `safe_join` prevents escape |
-| `OpenRedirect` (`CWE-601`) | `RFC3986-Origin-Oracle` | Parses `(scheme, authority)` per RFC 3986; guards like `url_has_allowed_host_and_scheme` + fallback joins refute safe redirects |
-
-### Primitive 2: Typestate / Temporal (`maple-oracle::p2`)
-
-Executes a concrete event sequence (`Alloc`, `AllocMaybeNull`, `DeclareUninit`, `Init`, `Free`, `Deref`, `Read`) through a deterministic finite state machine gated by `LangSpec`:
-
-```mermaid
-stateDiagram-v2
-    [*] --> Uninit: DeclareUninit
-    [*] --> Live: Alloc / Init
-    [*] --> Null: AllocMaybeNull (inject NULL)
-
-    Uninit --> Live: Init
-    Uninit --> UninitRead_VIOLATION: Read (if has_manual_memory)
-
-    Live --> Freed: Free (if has_manual_memory)
-    Live --> Live: Deref / Read (Safe)
-
-    Null --> NullDeref_VIOLATION: Deref (if null_deref_is_corruption)
-    Null --> Live: Init / Non-null guard
-
-    Freed --> UseAfterFree_VIOLATION: Deref (if has_manual_memory)
-    Freed --> DoubleFree_VIOLATION: Free (if has_manual_memory)
-    Freed --> Live: Realloc / p = NULL
-```
-
-### Primitive 3: Value / Interval (`maple-oracle::p3`)
-
-Evaluates concrete index, fixed-width arithmetic, and division operations strictly under `LangSpec`:
-
-| Language (`LangSpec`) | Manual Memory (`P2`) | Raw NULL Corruption (`P2`) | Fixed-Width Signed Overflow (`P3`) | Negative Indexing `seq[-1]` (`P3`) | Div-by-Zero Trap (`P3`) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| C / C++ | Yes | Yes | Yes (`i32`/`i64`) | **No (OOB!)** | Yes (`SIGFPE`) |
-| Python / Ruby | **No** | **No** | **No (BigInt!)** | **Yes (`len + idx`)** | Yes (`ZeroDivisionError`) |
-| JavaScript / TypeScript | **No** | **No** | **No (IEEE-754)** | No | **No (`Infinity`/`NaN`)** |
-| Java / Kotlin / C# / Go / Rust / Swift | **No** | **No** | Yes | No | Yes |
+### PR-Mode `Δ-WPDS` (`maple diff`)
+Runs differential epistemic witnessing over `git diff base...head` (`Δ-Axioms 1–3`), suppressing findings when whole-repo semantic contract preservation (`P_req(head) <= P_req(base)`) holds.
 
 ---
 
-## 5. Path-Sensitive Post-If Join Semantics (Why Real Django Hits 0 FPs)
+## 4. Empirical Verification Summary (Loop 19)
 
-Real production frameworks heavily use **guard-and-repair** patterns rather than early returns — for example, Django's `views/i18n.py::set_language`:
+- **Full 204,626-Case `ironoak-sast-bench` (Strict CWE, Official `evaluate.py`, `5m04s`):**
+  - **Overall:** **`58.9%` TPR (`60,210` TP) | `0.3%` FPR (`329` FP) | `99.5%` Precision | `74.0%` F1 | `+58.5%` Youden**
+  - **Independent Only (`203,006` cases):** **`59.3%` TPR | `0.3%` FPR | `99.5%` Precision | `74.3%` F1 | `+59.0%` Youden**
+  - **All 4 NIST Juliet Suites (`142,216` cases):** `55,234` TP / `8` FP (`99.986%` Precision, `0.0%` FPR across `juliet_java` `+80.2%`, `juliet_c_cpp` `+79.2%`, `juliet_csharp_full` `+73.0%`, `juliet_csharp` `+39.8%`).
+- **36 Production Open-Source Frameworks (`40,055` files / `115,868` functions across 12 languages, `2m11s`):**
+  - **`436` total alerts (`0.0109` alerts/file), `0` crashes, `0` timeouts, `15/36` frameworks at exact `0` alerts.**
 
-```python
-next_url = request.POST.get("next", request.GET.get("next"))
-if (next_url or request.accepts("text/html")) and not url_has_allowed_host_and_scheme(
-    url=next_url, allowed_hosts={request.get_host()}, require_https=request.is_secure()
-):
-    next_url = request.META.get("HTTP_REFERER")
-    if not url_has_allowed_host_and_scheme(url=next_url, ...):
-        next_url = "/"
-response = HttpResponseRedirect(next_url) if next_url else HttpResponse(status=204)
-```
-
-`maple-prover` models exact path-sensitive post-if joins across both P1 and P3:
-
-```mermaid
-flowchart TD
-    In["next_url = untrusted HTTP param"] --> Cond{"not valid(next_url)?"}
-    Cond -->|"True (Invalid Branch)"| Repair["Reassign / Re-validate -> next_url = '/'"]
-    Cond -->|"False (Valid Branch)"| Valid["valid(next_url) == True"]
-    Repair --> Join["Post-If Join:\nSafe on BOTH branches!"]
-    Valid --> Join
-    Join --> Sink["HttpResponseRedirect(next_url)\n-> Proven Safe (0 FPs)"]
-```
-
----
-
-## 6. Post-HIR Scaling Path: Normalized CFG & Backward Witness Search
-
-Because `maple-oracle` is a hard mathematical gate, Maple scales cleanly on the left side of the oracle boundary without weakening precision:
-
-```mermaid
-flowchart LR
-    Ironoak["Ironoak HIR + WorkspaceIr\n(Internal / External Call Graph)"] --> CFG["Normalized Post-HIR CFG\n(Goto, Defer, ScopedResource)"]
-    CFG --> Search["Backward Witness Search\n(Fault-Driven Slicing +\nConstraint Solving)"]
-    Search --> Oracle{"Hard Gate 1\nmaple-oracle (E, pi, x)"}
-    Oracle -->|"Verified"| Witness["VerifiedWitness\n(Guaranteed Real Bug)"]
-    Oracle -->|"Refuted"| Feedback["Refutation Feedback\n(Prune Infeasible Branch)"]
-```
-
-- **Phase 1 (Current Clean Baseline):** Hard Gate 1 (Concrete cell-store HIR Proof Kernel) + Hard Gate 2 (Zero-loophole Ironoak AST self-audit, `MAX_AXIOM_LITERALS <= 20`, CST auto-alpha-equivalence).
-- **Phase 2 (Next — P3 & Intrinsic P2):** Build the language-neutral **Normalized Post-HIR CFG** directly on Ironoak's hardened `ironoak-hir` + `WorkspaceIr` (`ImportTarget`/`CallTarget`/`HirVisibility`), replacing redundant graph-adapter code and driving backward witness search for P3 and intrinsic P2.
-- **Phase 3 (P1 External Boundary):** Plug a principled, zero-whack-a-mole external-contract theory into the `CallTarget::External` seam without adding framework or stdlib API dictionaries. *(Legacy `crates/maple-nn` and `tools/wsp` are archived on branch `archive/nn-and-wsp`.)*
+See [experiment_log.md](experiment_log.md) for the complete experiment history, loop-by-loop scorecard, and falsified hypotheses.
