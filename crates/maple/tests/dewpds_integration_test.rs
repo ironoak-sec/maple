@@ -7126,3 +7126,442 @@ def good_py_match():
         "Expected exact 1 CrossSiteScripting in bad_py_match (arm 'A'|'D') and 0 in good_py_match (arm 'B'); got: {pym:?}"
     );
 }
+
+#[test]
+fn loop28_precision_and_recall_suite() {
+    // Part 1.1: Filesystem-tree-local chunking keeps sibling `helpers/` and `testcode/` in one chunk.
+    let mut paths: Vec<(String, &'static str, std::path::PathBuf)> = Vec::new();
+    for i in 0..45 {
+        let p = format!("other/pkg/Filler{i}.java");
+        paths.push((p.clone(), "java", std::path::PathBuf::from(p)));
+    }
+    for i in 0..10 {
+        let p = format!("org/pkg/helpers/Helper{i}.java");
+        paths.push((p.clone(), "java", std::path::PathBuf::from(p)));
+    }
+    for i in 0..20 {
+        let p = format!("org/pkg/testcode/Test{i}.java");
+        paths.push((p.clone(), "java", std::path::PathBuf::from(p)));
+    }
+    let chunks = maple_core::workspace::chunk_paths(paths, 64);
+    assert_eq!(
+        chunks.len(),
+        2,
+        "Expected 2 chunks (45 filler + 30 atomic org/pkg group); got: {}",
+        chunks.len()
+    );
+    let pkg_chunk = chunks
+        .iter()
+        .find(|c| c.iter().any(|(p, _, _)| p.contains("helpers/Helper0.java")))
+        .expect("helpers chunk must exist");
+    assert!(
+        pkg_chunk
+            .iter()
+            .any(|(p, _, _)| p.contains("testcode/Test19.java")),
+        "Sibling helpers/ and testcode/ under org/pkg must land in the same chunk"
+    );
+
+    // Part 1.2: Juliet C# `int?` correlated guard, opaque-branch abstinence, and private helper non-null caller vs real bad TP.
+    let cs_476 = r#"
+using System;
+class IO {
+    public static readonly bool STATIC_READONLY_TRUE = true;
+    public static readonly bool STATIC_READONLY_FALSE = false;
+    public static void WriteLine(string s) {}
+}
+class Demo476 {
+    public void GoodG2B2() {
+        int? data;
+        if (IO.STATIC_READONLY_TRUE) {
+            data = Int32.Parse("5");
+        } else {
+            data = null;
+        }
+        if (IO.STATIC_READONLY_TRUE) {
+            IO.WriteLine(data.ToString());
+        }
+    }
+    private void GoodG2BSink(int? data) {
+        IO.WriteLine(data.ToString());
+    }
+    public void GoodG2B() {
+        int? data = Int32.Parse("5");
+        GoodG2BSink(data);
+    }
+    private void BadSink(int? data) {
+        IO.WriteLine(data.ToString());
+    }
+    public void Bad() {
+        int? data = null;
+        BadSink(data);
+    }
+}
+"#;
+    let cs_res = scan_one("loop28_cs476.cs", "csharp", cs_476);
+    assert_eq!(
+        cs_res
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::NullDeref)
+            .count(),
+        1,
+        "Expected exact 1 C# CWE-476 in BadSink (0 in GoodG2B2/GoodG2BSink); got: {cs_res:?}"
+    );
+
+    // Part 1.3: Toyota ITC C LHS write `ptr_s[i].arri[i] = 'a'` (0 FP) + pointer-alias NULL check `if (buf != NULL)` (0 FP).
+    let c_itc_good = r#"
+#include <stdlib.h>
+typedef struct { char arri[4]; } S;
+void good_lhs_write(int i) {
+    S *ptr_s = (S *)calloc(4, sizeof(S));
+    if (ptr_s != NULL && i >= 0 && i < 4) {
+        ptr_s[i].arri[i] = 'a';
+    }
+    free(ptr_s);
+}
+void good_alias_check(void) {
+    char *buf = (char *)calloc(4, sizeof(int));
+    int *p = (int *)buf;
+    if (buf != NULL) {
+        *(p + 0) = 1;
+    }
+    free(buf);
+}
+"#;
+    let itc_res = scan_one("loop28_itc_good.c", "c", c_itc_good);
+    assert!(
+        itc_res.is_empty(),
+        "LHS struct-array write and aliased NULL-checked calloc must yield 0 FPs; got: {itc_res:?}"
+    );
+
+    // Part 1.4: Java `setSecure(true)` setter (0 FP) vs missing `setSecure(true)` (TP); C upper-checked `alloc = req + 1` (0 FP).
+    let java_cookie = r#"
+public class CookieDemo {
+    public void goodCookie(HttpServletResponse response, String val) {
+        Cookie c = new Cookie("sid", val);
+        c.setSecure(true);
+        c.setHttpOnly(true);
+        c.setAttribute("SameSite", "Strict");
+        response.addCookie(c);
+    }
+    public void badCookie(HttpServletResponse response, String val) {
+        Cookie c = new Cookie("sid", val);
+        c.setSecure(false);
+        c.setHttpOnly(true);
+        response.addCookie(c);
+    }
+}
+"#;
+    let jc = scan_one("loop28_cookie.java", "java", java_cookie);
+    assert_eq!(
+        jc.iter()
+            .filter(|f| f.violation() == ViolationKind::InsecureCookie)
+            .count(),
+        1,
+        "Expected exact 1 InsecureCookie in badCookie and 0 in goodCookie; got: {jc:?}"
+    );
+
+    let c_alloc_good = r#"
+#include <stdlib.h>
+void good_alloc(const char *s) {
+    long req = strtol(s, NULL, 10);
+    if (req < 0 || req > 2147483646L) return;
+    long alloc = req + 1;
+    char *p = (char *)malloc((size_t)alloc);
+    if (p) free(p);
+}
+"#;
+    let ca = scan_one("loop28_alloc_good.c", "c", c_alloc_good);
+    assert!(
+        ca.is_empty(),
+        "Range-guarded `req + 1` malloc must yield 0 FPs; got: {ca:?}"
+    );
+
+    // Part 2.1: PHP array destructuring + chained `->header('Location', ...)` (TP) vs relative path (0 FP);
+    // Java annotated `@HeaderParam` + chained `.header("Location", ...)` (TP) vs host allowlist regex (0 FP).
+    let php_loc = r#"<?php
+function bad_php_loc($request) {
+    $u = $_GET['next'];
+    [$data] = [$u, 'http'];
+    return response('', 302)->header('Location', (string)$data);
+}
+function good_php_loc($request) {
+    $u = $_GET['id'];
+    [$data] = [$u, 'http'];
+    return response('', 302)->header('Location', '/items/' . (string)$data);
+}
+"#;
+    let pl = scan_one("loop28_php_loc.php", "php", php_loc);
+    assert_eq!(
+        pl.iter()
+            .filter(|f| f.violation() == ViolationKind::OpenRedirect)
+            .count(),
+        1,
+        "Expected exact 1 OpenRedirect in bad_php_loc and 0 in good_php_loc; got: {pl:?}"
+    );
+
+    let java_loc = r#"
+public class RedirectDemo {
+    public Response badRedirect(@HeaderParam("Host") String host) {
+        String target = host != null ? host : "";
+        return Response.status(302).header("Location", target).build();
+    }
+    public Response goodRedirect(@HeaderParam("Host") String host) {
+        String target = host != null ? host : "";
+        java.net.URI parsed = java.net.URI.create(target);
+        String parsedHost = parsed.getHost() == null ? "" : parsed.getHost();
+        if (!parsedHost.matches("^(api\\.svc\\.local|cdn\\.acmecdn\\.net)$")) {
+            return Response.status(403).build();
+        }
+        return Response.status(302).header("Location", target).build();
+    }
+}
+"#;
+    let jl = scan_one("loop28_java_loc.java", "java", java_loc);
+    assert_eq!(
+        jl.iter()
+            .filter(|f| f.violation() == ViolationKind::OpenRedirect)
+            .count(),
+        1,
+        "Expected exact 1 OpenRedirect in badRedirect and 0 in goodRedirect; got: {jl:?}"
+    );
+
+    // Part 2.2: Ruby stabby lambda, block mutation, rescue parsed dict, named format, cookie opts (TP vs safe).
+    let rb_cases = r#"
+class DemoController
+  def bad_lambda
+    user_input = params[:q].to_s
+    transform = ->(v) { v.to_s.strip }
+    data = transform.call(user_input)
+    ActiveRecord::Base.connection.execute("SELECT * FROM users WHERE name = '" + data + "'")
+  end
+
+  def bad_block_and_rescue
+    raw = request.body.read
+    parsed = JSON.parse(raw)["value"] rescue ""
+    data = ""
+    parsed.split(",").each { |tok| data = tok }
+    send_data("<div>" + data + "</div>", type: "text/html")
+  end
+
+  def bad_cookie
+    u = params[:sid].to_s
+    data = format("%<value>s", value: u)
+    cookies[:session_id] = { value: data, httponly: true, same_site: :strict }
+  end
+
+  def good_cookie
+    u = params[:sid].to_s
+    cookies[:session_id] = { value: u, secure: true, httponly: true, same_site: :strict }
+  end
+end
+"#;
+    let rb = scan_one("loop28_ruby.rb", "ruby", rb_cases);
+    assert!(
+        rb.iter()
+            .any(|f| f.violation() == ViolationKind::SqlInjection),
+        "Expected Ruby stabby-lambda SQLi; got: {rb:?}"
+    );
+    assert!(
+        rb.iter()
+            .any(|f| f.violation() == ViolationKind::CrossSiteScripting),
+        "Expected Ruby rescue+block+send_data text/html XSS; got: {rb:?}"
+    );
+    assert_eq!(
+        rb.iter()
+            .filter(|f| f.violation() == ViolationKind::InsecureCookie)
+            .count(),
+        1,
+        "Expected exact 1 Ruby InsecureCookie in bad_cookie and 0 in good_cookie; got: {rb:?}"
+    );
+
+    // Part 2.3: Rust iterator chain + `libc::system` + `content_type("text/html")` + `streaming` vs `html_escape` safe.
+    let rs_cases = r#"
+pub fn bad_rust_cmd(req: &HttpRequest) {
+    let referer_value = req.headers().get("referer").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let data = referer_value.split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+    let _cmdline = std::ffi::CString::new(format!("grep {} /var/log/app.log", data)).unwrap_or_default();
+    unsafe { libc::system(_cmdline.as_ptr()) };
+}
+pub fn bad_rust_xss(req: &HttpRequest) {
+    let val = req.headers().get("x-user").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let _chunk = web::Bytes::from(format!("<div>{}</div>", val));
+    let mut _response = HttpResponse::Ok();
+    _response.content_type("text/html; charset=utf-8");
+    _response.streaming(stream_once(_chunk));
+}
+pub fn good_rust_xss(req: &HttpRequest) {
+    let val = req.headers().get("x-user").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let processed = html_escape::encode_text(&val).to_string();
+    let _chunk = web::Bytes::from(format!("<div>{}</div>", processed));
+    let mut _response = HttpResponse::Ok();
+    _response.content_type("text/html; charset=utf-8");
+    _response.streaming(stream_once(_chunk));
+}
+"#;
+    let rs = scan_one("loop28_rust.rs", "rust", rs_cases);
+    assert!(
+        rs.iter()
+            .any(|f| f.violation() == ViolationKind::CommandInjection),
+        "Expected Rust iterator+CString+libc::system CommandInjection; got: {rs:?}"
+    );
+    assert!(
+        rs.iter()
+            .any(|f| f.violation() == ViolationKind::CrossSiteScripting && f.line <= 14),
+        "Expected Rust bad_rust_xss CrossSiteScripting; got: {rs:?}"
+    );
+    assert!(
+        !rs.iter()
+            .any(|f| f.violation() == ViolationKind::CrossSiteScripting && f.line >= 15),
+        "Rust html_escape::encode_text(&val) in good_rust_xss must NOT fire XSS; got: {rs:?}"
+    );
+
+    // Part 2.4: Pure-spec `CWE-476` null derefs (C++ `unordered_map`, Java `Map.of`, JS `.match(/...(...)/)[1]`) + guarded safe cases.
+    let cpp_476 = r#"
+#include <string>
+#include <unordered_map>
+struct Plan { int tier; };
+struct Request { std::string get_param_value(const std::string &k) const; };
+int bad_cpp_map(const Request &req) {
+    std::string data = req.get_param_value("plan");
+    static const Plan basic{1};
+    std::unordered_map<std::string, const Plan *> plans{{"basic", &basic}};
+    const Plan *p = plans[data];
+    return p->tier;
+}
+int good_cpp_map(const Request &req) {
+    std::string data = req.get_param_value("plan");
+    static const Plan basic{1};
+    std::unordered_map<std::string, const Plan *> plans{{"basic", &basic}};
+    const Plan *p = plans[data];
+    if (p == nullptr) return 0;
+    return p->tier;
+}
+"#;
+    let c476 = scan_one("loop28_cpp476.cpp", "cpp", cpp_476);
+    assert_eq!(
+        c476.iter()
+            .filter(|f| f.violation() == ViolationKind::NullDeref)
+            .count(),
+        1,
+        "Expected exact 1 C++ unordered_map CWE-476 in bad_cpp_map and 0 in good_cpp_map; got: {c476:?}"
+    );
+
+    let java_476 = r#"
+public class MapNullDemo {
+    public boolean badMap(@QueryParam("r") String region) {
+        java.util.Map<String, String> endpoints = java.util.Map.of("us", "https://us.example", "eu", "https://eu.example");
+        String ep = endpoints.get(region);
+        return ep.startsWith("https://");
+    }
+    public boolean goodMap(@QueryParam("r") String region) {
+        java.util.Map<String, String> endpoints = java.util.Map.of("us", "https://us.example", "eu", "https://eu.example");
+        String ep = endpoints.get(region);
+        if (ep == null) return false;
+        return ep.startsWith("https://");
+    }
+}
+"#;
+    let j476 = scan_one("loop28_java476.java", "java", java_476);
+    assert_eq!(
+        j476.iter()
+            .filter(|f| f.violation() == ViolationKind::NullDeref)
+            .count(),
+        1,
+        "Expected exact 1 Java Map.of CWE-476 in badMap and 0 in goodMap; got: {j476:?}"
+    );
+
+    let js_476 = r#"
+function badMatch(req) {
+    const data = req.headers["x-user"];
+    const domain = String(data).match(/@([a-z0-9.-]+)$/)[1];
+    return domain;
+}
+function goodMatch(req) {
+    const data = req.headers["x-user"];
+    const m = String(data).match(/@([a-z0-9.-]+)$/);
+    return m ? m[1] : "";
+}
+function goodBootstrapToType(object) {
+    return Object.prototype.toString.call(object).match(/\s([a-z]+)/i)[1].toLowerCase();
+}
+"#;
+    let js4 = scan_one("loop28_js476.js", "javascript", js_476);
+    assert_eq!(
+        js4.iter()
+            .filter(|f| f.violation() == ViolationKind::NullDeref)
+            .count(),
+        1,
+        "Expected exact 1 JS regex-match CWE-476 in badMatch and 0 in goodMatch/goodBootstrapToType; got: {js4:?}"
+    );
+
+    // Part 2.5: Python `@property` getter + empty-list `append` + `DES.MODE_ECB`.
+    let py_cases = r#"
+class Payload:
+    def __init__(self, raw):
+        self._raw = raw
+    @property
+    def value(self):
+        return self._raw
+
+def bad_py_prop_and_list():
+    u = request.args.get("x")
+    p = Payload(u)
+    parts = []
+    for tok in p.value.split(","):
+        parts.append(tok.strip())
+    joined = ",".join(parts)
+    cipher = DES.new(b"8bytekey", DES.MODE_ECB)
+    return HttpResponse("<div>" + joined + "</div>")
+"#;
+    let py28 = scan_one("loop28_py.py", "python", py_cases);
+    assert!(
+        py28.iter()
+            .any(|f| f.violation() == ViolationKind::CrossSiteScripting),
+        "Expected Python @property + list append + join XSS; got: {py28:?}"
+    );
+    assert!(
+        py28.iter()
+            .any(|f| f.violation() == ViolationKind::WeakCipherTransform),
+        "Expected Python DES.MODE_ECB WeakCipherTransform; got: {py28:?}"
+    );
+
+    // Part 2.7: W3C HTML5 mXSS `<option><iframe></select><b><script>alert(1)</script>` (TP) vs normal HTML (0 FP).
+    let mxss_tp = "<option><iframe></select><b><script>alert(1)</script>";
+    let mxss_fp = "<html><body><script>var x = 1;</script></body></html>";
+    let h_tp = scan_one("loop28_mxss_tp.html", "html", mxss_tp);
+    let h_fp = scan_one("loop28_mxss_fp.html", "html", mxss_fp);
+    assert!(
+        h_tp.iter()
+            .any(|f| f.violation() == ViolationKind::CrossSiteScripting),
+        "Expected HTML5 mXSS CrossSiteScripting; got: {h_tp:?}"
+    );
+    assert!(
+        h_fp.is_empty(),
+        "Normal well-formed HTML with inline <script> must yield 0 FPs; got: {h_fp:?}"
+    );
+
+    // Bonus precision check: C++ char-by-char HTML escape loop must yield 0 XSS FPs.
+    let cpp_esc = r#"
+#include <string>
+struct Request { std::string get_param_value(const std::string &k) const; };
+void good_cpp_html_esc(const Request &req) {
+    std::string data = req.get_param_value("id");
+    std::string arg;
+    for (char c : data) {
+        if (c == '&') arg += "&amp;";
+        else if (c == '<') arg += "&lt;";
+        else if (c == '>') arg += "&gt;";
+        else if (c == '"') arg += "&quot;";
+        else if (c == '\'') arg += "&#39;";
+        else arg.push_back(c);
+    }
+    std::string html = std::string("<div data-a=\"") + arg + "\">" + arg + "</div>";
+    (void)html;
+}
+"#;
+    let ce = scan_one("loop28_cpp_esc.cpp", "cpp", cpp_esc);
+    assert!(
+        ce.is_empty(),
+        "C++ char-by-char HTML escape loop must yield 0 XSS FPs; got: {ce:?}"
+    );
+}

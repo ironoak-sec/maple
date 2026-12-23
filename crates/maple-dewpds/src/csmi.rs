@@ -206,12 +206,12 @@ pub fn apply_brace_template(
     coalesce_template(segs)
 }
 
-/// Python named `%` dict formatting: `"SELECT ... %(key)s" % {'key': val}`.
+/// Python `%(key)s` and Ruby `%<key>s` / `%{key}` named dict/keyword formatting.
 pub fn apply_format_dict(
     fmt: &str,
     entries: &std::collections::BTreeMap<String, Box<AbstractVal>>,
 ) -> Option<StringTemplate> {
-    if !fmt.contains("%(") {
+    if !fmt.contains("%(") && !fmt.contains("%<") && !fmt.contains("%{") {
         return None;
     }
     let bytes = fmt.as_bytes();
@@ -220,39 +220,52 @@ pub fn apply_format_dict(
     let mut i = 0usize;
     let mut expanded_any = false;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 1 < bytes.len()
-            && bytes[i + 1] == b'('
-            && let Some(close_rel) = fmt[i + 2..].find(')')
-        {
-            let key = &fmt[i + 2..i + 2 + close_rel];
-            let after_paren = i + 2 + close_rel + 1;
-            if after_paren < bytes.len() {
-                let spec_ch = bytes[after_paren];
-                if let Some(arg) = entries.get(key)
-                    && matches!(
-                        spec_ch,
-                        b's' | b'r' | b'd' | b'i' | b'u' | b'f' | b'x' | b'X'
-                    )
-                {
-                    if !cur.is_empty() {
-                        segs.push(TemplateSeg::Lit(std::mem::take(&mut cur)));
-                    }
-                    if matches!(spec_ch, b'd' | b'i' | b'u' | b'f' | b'x' | b'X') {
-                        segs.push(TemplateSeg::Hole {
-                            alphabet: arg.str_val.alphabet().narrow(CharSet::NUMERIC),
-                            provenance: arg.str_val.provenance(),
-                            excluded: Default::default(),
-                            from_format_spec: true,
-                            passed_opaque_call: arg.str_val.passed_opaque_call(),
-                            param_idx: arg.param_tag,
-                        });
-                    } else {
+        if bytes[i] == b'%' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'(' | b'<' | b'{') {
+            let (close_ch, has_spec) = match bytes[i + 1] {
+                b'(' => (')', true),
+                b'<' => ('>', true),
+                _ => ('}', false),
+            };
+            if let Some(close_rel) = fmt[i + 2..].find(close_ch) {
+                let key = &fmt[i + 2..i + 2 + close_rel];
+                let after_close = i + 2 + close_rel + 1;
+                if !has_spec {
+                    if let Some(arg) = entries.get(key) {
+                        if !cur.is_empty() {
+                            segs.push(TemplateSeg::Lit(std::mem::take(&mut cur)));
+                        }
                         arg.str_val.push_segs(&mut segs);
+                        expanded_any = true;
+                        i = after_close;
+                        continue;
                     }
-                    expanded_any = true;
-                    i = after_paren + 1;
-                    continue;
+                } else if after_close < bytes.len() {
+                    let spec_ch = bytes[after_close];
+                    if let Some(arg) = entries.get(key)
+                        && matches!(
+                            spec_ch,
+                            b's' | b'r' | b'd' | b'i' | b'u' | b'f' | b'x' | b'X'
+                        )
+                    {
+                        if !cur.is_empty() {
+                            segs.push(TemplateSeg::Lit(std::mem::take(&mut cur)));
+                        }
+                        if matches!(spec_ch, b'd' | b'i' | b'u' | b'f' | b'x' | b'X') {
+                            segs.push(TemplateSeg::Hole {
+                                alphabet: arg.str_val.alphabet().narrow(CharSet::NUMERIC),
+                                provenance: arg.str_val.provenance(),
+                                excluded: Default::default(),
+                                from_format_spec: true,
+                                passed_opaque_call: arg.str_val.passed_opaque_call(),
+                                param_idx: arg.param_tag,
+                            });
+                        } else {
+                            arg.str_val.push_segs(&mut segs);
+                        }
+                        expanded_any = true;
+                        i = after_close + 1;
+                        continue;
+                    }
                 }
             }
         }

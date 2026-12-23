@@ -278,43 +278,71 @@ pub fn collect_paths(
     Ok(out)
 }
 
-/// Groups collected paths into directory-coherent chunks of approximately `chunk_size` files.
-pub fn chunk_paths(
-    paths: Vec<(String, &'static str, PathBuf)>,
-    chunk_size: usize,
-) -> Vec<Vec<(String, &'static str, PathBuf)>> {
-    let mut by_dir: BTreeMap<String, Vec<(String, &'static str, PathBuf)>> = BTreeMap::new();
+type PathEntry = (String, &'static str, PathBuf);
+type LeafDirMap = BTreeMap<String, Vec<PathEntry>>;
+
+/// Groups collected paths into filesystem-tree-coherent chunks of approximately `chunk_size` files.
+/// Sibling directories sharing a parent directory (e.g. `pkg/helpers` + `pkg/testcode`) are packed
+/// atomically into the same chunk whenever their combined size fits within `chunk_size`, preserving
+/// cross-directory class/method resolution across sibling packages.
+pub fn chunk_paths(paths: Vec<PathEntry>, chunk_size: usize) -> Vec<Vec<PathEntry>> {
+    let mut by_parent: BTreeMap<String, LeafDirMap> = BTreeMap::new();
     for item in paths {
         let dir = item
             .0
             .rsplit_once('/')
             .map(|(d, _)| d.to_string())
             .unwrap_or_default();
-        by_dir.entry(dir).or_default().push(item);
+        let parent = dir
+            .rsplit_once('/')
+            .map(|(p, _)| p.to_string())
+            .unwrap_or_else(|| dir.clone());
+        by_parent
+            .entry(parent)
+            .or_default()
+            .entry(dir)
+            .or_default()
+            .push(item);
     }
 
     let cap = chunk_size.max(64);
     let mut chunks = Vec::new();
     let mut current = Vec::new();
-    for (_dir, mut group) in by_dir {
-        if group.len() >= cap {
-            if !current.is_empty() {
+    for (_parent, leaf_dirs) in by_parent {
+        let parent_total: usize = leaf_dirs.values().map(Vec::len).sum();
+        let has_large_leaf = leaf_dirs.values().any(|g| g.len() > cap);
+        if parent_total <= cap || (has_large_leaf && parent_total <= cap * 2) {
+            if !current.is_empty() && current.len() + parent_total > cap {
                 chunks.push(std::mem::take(&mut current));
             }
-            while group.len() > cap {
-                let tail = group.split_off(cap);
-                chunks.push(group);
-                group = tail;
+            for (_dir, group) in leaf_dirs {
+                current.extend(group);
             }
-            if !group.is_empty() {
-                chunks.push(group);
+            if current.len() >= cap {
+                chunks.push(std::mem::take(&mut current));
             }
             continue;
         }
-        if !current.is_empty() && current.len() + group.len() > cap {
-            chunks.push(std::mem::take(&mut current));
+        for (_dir, mut group) in leaf_dirs {
+            if group.len() >= cap {
+                if !current.is_empty() {
+                    chunks.push(std::mem::take(&mut current));
+                }
+                while group.len() > cap {
+                    let tail = group.split_off(cap);
+                    chunks.push(group);
+                    group = tail;
+                }
+                if !group.is_empty() {
+                    chunks.push(group);
+                }
+                continue;
+            }
+            if !current.is_empty() && current.len() + group.len() > cap {
+                chunks.push(std::mem::take(&mut current));
+            }
+            current.extend(group);
         }
-        current.extend(group);
     }
     if !current.is_empty() {
         chunks.push(current);

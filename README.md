@@ -37,25 +37,25 @@ cargo build --release -p maple --bin maple
 ## Empirical Verification (`ironoak-sast-bench` + 36 Real Frameworks)
 
 ### Full 204,626-Case `ironoak-sast-bench` (Strict CWE, Official `evaluate.py` SARIF)
-- **Overall (204,626 cases, `4m56s`):** **`62.9%` TPR (`64,391` TP) | `0.2%` FPR (`232` FP) | `99.6%` Precision | `77.1%` F1 | `+62.7%` Youden** (`+63.2%` Independent Only, `63.4%` TPR, `0.2%` FPR, `99.7%` Precision, `77.5%` F1; `53.2×` TP over Maple v3 concrete execution — with **zero** framework, stdlib, or CLI binary dictionaries).
+- **Overall (204,626 cases, `5m05s`):** **`63.1%` TPR (`64,574` TP) | `0.2%` FPR (`173` FP) | `99.7%` Precision | `77.3%` F1 | `+62.9%` Youden** (`+63.4%` Independent Only, `63.5%` TPR, `0.1%` FPR, `99.8%` Precision, `77.6%` F1; `53.4×` TP over Maple v3 concrete execution — with **zero** framework, stdlib, or CLI binary dictionaries).
 - **Track Highlights:**
   - `libinjection_sql` (`800` cases): **`89.0%` TPR | `1.5%` FPR | `98.3%` Precision | `+87.5%` Youden**
   - `juliet_java` (`33,054` cases): **`81.3%` TPR | `0.0%` FPR (`0` FP) | `100.0%` Precision | `89.7%` F1 | `+81.3%` Youden**
-  - `juliet_c_cpp` (`75,802` cases): **`81.2%` TPR | `0.0%` FPR (`3` FP) | `99.99%` Precision | `89.6%` F1 | `+81.2%` Youden**
-  - `juliet_csharp_full` (`32,034` cases): **`78.9%` TPR | `0.0%` FPR (`5` FP) | `99.96%` Precision | `88.2%` F1 | `+78.9%` Youden**
+  - `juliet_c_cpp` (`75,802` cases): **`81.2%` TPR | `0.0%` FPR (`6` FP) | `99.98%` Precision | `89.6%` F1 | `+81.2%` Youden**
+  - `juliet_csharp_full` (`32,034` cases): **`78.9%` TPR | `0.0%` FPR (`0` FP) | `100.0%` Precision | `88.2%` F1 | `+78.9%` Youden**
   - `compiled_asm` (`1,146` cases): **`69.9%` TPR | `0.0%` FPR (`0` FP) | `100.0%` Precision | `82.3%` F1 | `+69.9%` Youden**
-  - `dompurify_html` (`1,218` cases): **`67.2%` TPR | `0.5%` FPR (`3` FP) | `99.3%` Precision | `80.1%` F1 | `+66.7%` Youden**
+  - `dompurify_html` (`1,218` cases): **`67.5%` TPR | `0.5%` FPR (`3` FP) | `99.3%` Precision | `80.3%` F1 | `+67.0%` Youden**
   - `juliet_csharp` (`1,326` cases): **`51.1%` TPR | `0.0%` FPR (`0` FP) | `100.0%` Precision | `67.7%` F1 | `+51.1%` Youden**
   - `ironoak_challenge` (`42` cases): **`38.1%` TPR | `0.0%` FPR | `+38.1%` Youden** (`cross_file_wrapper` `66.7% / 0.0%`, `polyglot_infra_cli` `66.7% / 0.0%`)
-  - `benchproctor` (`15,372` cases): **`32.8%` TPR | `0.4%` FPR | `98.9%` Precision | `+32.4%` Youden**
+  - `benchproctor` (`15,372` cases): **`34.9%` TPR | `0.2%` FPR (`13` FP) | `99.5%` Precision | `+34.7%` Youden**
   - `juliet_php_only` (`1,400` cases): **`27.9%` TPR | `0.4%` FPR (`3` FP) | `98.5%` Precision | `+27.4%` Youden** (`juliet_php_full`: `19.6%` TPR / `0.2%` FPR / `+19.4%` Youden)
-  - `toyota_itc` (`1,282` cases): **`34.0%` TPR | `+25.9%` Youden** | `castle_c250`: **`29.3%` TPR | `+19.3%` Youden** | `owasp_java` (`2,740` cases): **`21.3%` TPR | `2.8%` FPR | `+18.6%` Youden** | `ironoak_kotlin` (`140` cases): **`18.6%` TPR | `0.0%` FPR | `+18.6%` Youden**
-  - `batou_cve`: **`19.1%` TPR | `+17.0%` Youden** | `sven_cve` (`1,598` real CVEs): **`20.5%` TPR | `+16.9%` Youden** | `owasp_python` (`1,230` cases): **`14.2%` TPR | `0.1%` FPR (`1` FP) | `98.5%` Precision | `+14.0%` Youden**
+  - `toyota_itc` (`1,282` cases): **`33.9%` TPR | `6.9%` FPR | `+27.0%` Youden** | `owasp_java` (`2,740` cases): **`21.6%` TPR | `0.3%` FPR (`4` FP) | `98.7%` Precision | `+21.2%` Youden** | `castle_c250`: **`29.3%` TPR | `+19.3%` Youden** | `ironoak_kotlin` (`140` cases): **`18.6%` TPR | `0.0%` FPR | `+18.6%` Youden**
+  - `sven_cve` (`1,598` real CVEs): **`21.3%` TPR | `+17.4%` Youden** | `batou_cve`: **`19.1%` TPR | `+17.0%` Youden** | `owasp_python` (`1,230` cases): **`14.8%` TPR | `0.3%` FPR (`2` FP) | `97.1%` Precision | `+14.6%` Youden**
 
 ### 36 Production Open-Source Frameworks Across All 12 Languages
-- **40,055 files / 115,868 functions scanned in `2m18s` (`0` crashes, `0` timeouts): `444` total alerts (`0.0111` alerts/file).**
+- **40,055 files / 115,868 functions scanned in `2m26s` (`0` crashes, `0` timeouts): `453` total alerts (`0.0113` alerts/file).**
 - **Exact `0` alerts** on 15 major frameworks: `fmt` (C++), `axum` & `ironoak` (Rust), `gin`, `gorm` & `echo` (Go), `fastapi` & `starlette` (Python), `express`, `fastify` & `koa` (JS/TS), `slim` (PHP), `spring-petclinic` (Java), `carter` (C#), `sinatra` (Ruby).
-- **1–10 alerts** across thousands of files on `cjson` (`1`), `fiber` (`1`), `nancy` (`1`), `tornado` (`3`), `laravel` (`4` / 1,839 files), `struts` (`4` / 851 files), `rails` (`5` / 1,669 files), `vapor` (`5`), `codeigniter4` (`7`), `javalin` (`7`), `libevent` (`8`), `dapper` (`10`).
+- **1–11 alerts** across thousands of files on `cjson` (`1`), `fiber` (`1`), `nancy` (`1`), `struts` (`3` / 851 files), `tornado` (`3`), `laravel` (`4` / 1,839 files), `rails` (`5` / 1,669 files), `vapor` (`5`), `codeigniter4` (`7`), `javalin` (`7`), `dapper` (`9`), `libevent` (`11`).
 
 ---
 
@@ -74,4 +74,4 @@ cargo test --workspace --profile ci
 ## Documentation
 
 - [Architecture & Formal Oracles](docs/architecture.md)
-- [Research & Experiment Log (Experiments 1–8, Loops 1–27)](docs/experiment_log.md)
+- [Research & Experiment Log (Experiments 1–8, Loops 1–28)](docs/experiment_log.md)

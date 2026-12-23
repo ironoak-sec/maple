@@ -1608,6 +1608,10 @@ pub struct AbstractVal {
     pub stored_to_escape: bool,
     /// True when a local `Typestate::Uninit` primitive scalar was assigned only in a top-level `if`/`else if` chain with an empty fallthrough `else`.
     pub may_be_uninit_missing_else: bool,
+    /// True when a local container was initialized as a finite constant-key map (`std::unordered_map<K, V*>{...}`, `Map.of("k1", ...)`).
+    pub is_finite_const_map: bool,
+    /// True when a value came from a potentially-missing finite lookup or regex capture (`map[ext]`, `finiteMap.get(ext)`, `str.match(/...(...)/)`).
+    pub maybe_null_lookup: bool,
 }
 
 impl Default for AbstractVal {
@@ -1695,6 +1699,8 @@ impl AbstractVal {
             pointee_scalar_bits: None,
             stored_to_escape: false,
             may_be_uninit_missing_else: false,
+            is_finite_const_map: false,
+            maybe_null_lookup: false,
         }
     }
 
@@ -2076,6 +2082,8 @@ impl AbstractVal {
             stored_to_escape: self.stored_to_escape || other.stored_to_escape,
             may_be_uninit_missing_else: self.may_be_uninit_missing_else
                 || other.may_be_uninit_missing_else,
+            is_finite_const_map: self.is_finite_const_map && other.is_finite_const_map,
+            maybe_null_lookup: self.maybe_null_lookup || other.maybe_null_lookup,
         }
     }
 }
@@ -2141,6 +2149,9 @@ pub struct Env {
     pub single_if_chain_written: BTreeSet<String>,
     /// Nesting depth inside `HirStmt::Loop` bodies.
     pub loop_depth: usize,
+    /// True iff an anchored domain/host allowlist regex guard (`^(a\.b|c\.d)$` / `\A(a\.b|c\.d)\z`)
+    /// dominates the current path (discharges RFC 9110 `Location` open redirect).
+    pub host_allowlist_guarded: bool,
 }
 
 impl Env {
@@ -2175,6 +2186,7 @@ impl Env {
             fn_freed_vars: BTreeSet::new(),
             single_if_chain_written: BTreeSet::new(),
             loop_depth: 0,
+            host_allowlist_guarded: false,
         }
     }
 
@@ -2327,6 +2339,7 @@ impl Env {
                 .cloned()
                 .collect(),
             loop_depth: self.loop_depth.min(other.loop_depth),
+            host_allowlist_guarded: self.host_allowlist_guarded && other.host_allowlist_guarded,
         }
     }
 }

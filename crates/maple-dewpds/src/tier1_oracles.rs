@@ -612,11 +612,42 @@ pub fn check_http_header_key_value(
     span: Span,
     out: &mut Vec<RawFinding>,
 ) {
-    if !val.str_val.is_direct_raw() {
+    if !is_rfc9110_location_header(key) {
         return;
     }
-    let cs = val.str_val.charset();
-    if is_rfc9110_location_header(key) && cs.contains(CharSet::SLASH) {
+    let redirectable = match &val.str_val {
+        StringTemplate::Unknown { .. } => {
+            (val.str_val.is_direct_raw()
+                || (val.is_local_fresh_ext && val.str_val.is_sql_ldap_xpath_raw()))
+                && val.str_val.charset().contains(CharSet::SLASH)
+        }
+        StringTemplate::Template(segs) => {
+            // Only flag templates where external input controls the scheme/authority
+            // (leading raw hole, or `"//" + hole`, or `"...://" + hole`), never safe relative `"/items/" + id`.
+            let mut prefix = String::new();
+            let mut found = false;
+            for seg in segs {
+                match seg {
+                    TemplateSeg::Lit(s) => prefix.push_str(s),
+                    TemplateSeg::Hole { alphabet, .. } => {
+                        let p = prefix.trim_start();
+                        let controls_origin = p.is_empty() || p == "//" || p.ends_with("://");
+                        if controls_origin
+                            && (seg.is_direct_raw()
+                                || (val.is_local_fresh_ext && seg.is_sql_ldap_xpath_raw()))
+                            && alphabet.may.contains(CharSet::SLASH)
+                        {
+                            found = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            found
+        }
+        _ => false,
+    };
+    if redirectable {
         out.push(RawFinding {
             layer: AnalysisLayer::CsmiTier1,
             violation: ViolationKind::OpenRedirect,
@@ -1336,6 +1367,7 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
     let mut i = 0usize;
     let mut svg_math_depth = 0usize;
     let mut open_tags: Vec<String> = Vec::new();
+    let mut saw_unmatched_close = false;
 
     while i < n {
         if bytes[i] != b'<' {
@@ -1537,6 +1569,8 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
             }
             if let Some(pos) = open_tags.iter().rposition(|t| t == tag_local) {
                 open_tags.truncate(pos);
+            } else {
+                saw_unmatched_close = true;
             }
             i = tag_end;
             continue;
@@ -1610,8 +1644,26 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
 
         // Parse attributes inside `source[j..k]`.
         let attr_slice = &source[j..k.min(n)];
-        // Rule 2d: Malformed nested `<script` inside an unquoted tag attribute section (`<b <script>alert(1)`).
+        // Rule 2d: Malformed nested `<script` inside an unquoted tag attribute section (`<b <script>alert(1)`),
+        // OR W3C HTML5 §13.2.6.4 mXSS inline `<script>` following a stray unmatched closing tag inside unclosed inner elements.
         let attr_lo_raw = attr_slice.to_ascii_lowercase();
+        if saw_unmatched_close
+            && open_tags.len() >= 3
+            && format!("<{tag_local}") == "<script"
+            && !attr_lo_raw.contains("src=")
+        {
+            out.push(RawFinding {
+                layer: AnalysisLayer::CsmiTier1,
+                violation: ViolationKind::CrossSiteScripting,
+                rule_tag: "tier1_w3c_mxss_unclosed_script".to_string(),
+                span: sp,
+                line_override: None,
+                message:
+                    "Tier-1 W3C HTML5 §13.2.6.4: inline `<script>` after stray unmatched closing tag inside unclosed elements (mXSS)"
+                        .to_string(),
+            });
+            return;
+        }
         if !attr_slice.contains('"')
             && !attr_slice.contains('\'')
             && attr_lo_raw.contains("<script")
