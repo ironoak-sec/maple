@@ -33,7 +33,7 @@ use crate::csmi::{
     check_html_template_breakout, check_html_template_breakout_explicit_html, check_php_html_echo,
     check_shell_template_breakout, check_sql_template_breakout,
     check_unescaped_html_template_binding, check_unescaped_html_template_call,
-    extract_unescaped_html_template_vars, parse_format_literal,
+    extract_unescaped_html_template_vars, looks_like_sql_dml_prefix, parse_format_literal,
 };
 use crate::domain::{
     AbstractVal, AllocOrigin, CharSet, DualAlphabet, DualInterval, Env, GuardWorld, INF, Interval,
@@ -46,8 +46,9 @@ use crate::epistemic::{
 };
 use crate::preproc::{MacroTable, MacroVal};
 use crate::pure_lang_cwes::{
-    check_fn_ptr_type_mismatch, check_unconditional_assert_zero,
-    check_variadic_format_polymorphism, run_structural_layer_a_checks,
+    FnPtrCastCheck, check_fn_ptr_cast_mismatch, check_fn_ptr_type_mismatch,
+    check_unconditional_assert_zero, check_variadic_format_polymorphism,
+    run_structural_layer_a_checks,
 };
 use crate::summary::{CondReturnKind, SummaryTable, WorkspaceSummary};
 use crate::tier1_oracles::{
@@ -2692,6 +2693,9 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                 if try_exec_cpp_placement_new_decl(raw, env) {
                     return;
                 }
+                if try_exec_cpp_unresolved_scalar_init(raw, env, ctx) {
+                    return;
+                }
                 if ctx.emit_findings && raw.contains('(') && raw.contains(')') {
                     check_cpp_unresolved_decl_wide_cast(raw, *span, env, ctx);
                     check_cpp_unresolved_decl_call_templates(raw, *span, env, ctx);
@@ -2735,24 +2739,23 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
             }
             let parsed_ty = ty.as_deref().map(|t| {
                 let mut pt = normalize_hir_type(ctx.language, parse_type(ctx.language, t));
-                // Java/C/C++ C-style array declarator (`String names[] = ...`, `static char dataBuffer[100];`):
-                // brackets follow the variable identifier rather than the base type token.
-                if !pt.is_array() {
-                    let decl_lhs = if let Some(init_e) = init {
-                        ctx.graph_file
-                            .source
-                            .get(span.start as usize..init_e.span().start as usize)
-                            .unwrap_or("")
-                    } else {
-                        ctx.graph_file
-                            .source
-                            .get(span.start as usize..span.end as usize)
-                            .unwrap_or("")
-                    };
-                    if decl_lhs.contains('[') {
+                // Java/C/C++ C-style array declarator (`String names[] = ...`, `static char dataBuffer[100];`,
+                // `char _buf[16] = "fixedcontent12";`): recover bracket length whenever `fixed_array_len()` is missing.
+                if pt.fixed_array_len().is_none() {
+                    let full_decl = ctx
+                        .graph_file
+                        .source
+                        .get(span.start as usize..span.end as usize)
+                        .unwrap_or("");
+                    let decl_lhs = full_decl.split('=').next().unwrap_or(full_decl);
+                    if decl_lhs.contains('[') && !decl_lhs.contains('(') {
                         let parsed_len = parse_bracket_len_from_src(decl_lhs, env, ctx.macros)
                             .and_then(|n| usize::try_from(n).ok());
-                        pt.array_dims.push(parsed_len);
+                        if pt.array_dims.is_empty() {
+                            pt.array_dims.push(parsed_len);
+                        } else if parsed_len.is_some() {
+                            pt.array_dims[0] = parsed_len;
+                        }
                     }
                 }
                 pt
@@ -2828,8 +2831,8 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                     }
                     v.is_64bit = bits >= 64;
                 }
-                // C++ aggregate brace initialization (`Payload _pd = {user_input};` or `Payload _pd{user_input};`).
-                if ctx.language == "cpp" {
+                // C/C++ aggregate brace initialization (`struct c_ctx _clx = { user_input };`, `Payload _pd{user_input};`).
+                if matches!(ctx.language, "c" | "cpp") {
                     let cls_n_opt = v
                         .class_name
                         .clone()
@@ -3007,6 +3010,35 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                     let items = [target.clone(), HirTarget::Wildcard];
                     exec_go_tuple_bind(&items, value, *span, env, ctx);
                     return;
+                }
+            }
+            if ctx.language == "ruby"
+                && matches!(op, AssignOp::Assign)
+                && let HirTarget::Ident(rhs_t) = target
+            {
+                let src = ctx.graph_file.source.as_str();
+                let st = (span.start as usize).min(src.len());
+                let line_start = src[..st].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                let line_end = src[st..].find('\n').map(|p| st + p).unwrap_or(src.len());
+                if let Some(line) = src.get(line_start..line_end)
+                    && let Some((lhs_part, _rhs_part)) = line.split_once('=')
+                    && let Some((first_raw, rest_raw)) = lhs_part.split_once(',')
+                {
+                    let first_id = first_raw.trim();
+                    let second_id = rest_raw.trim();
+                    if second_id == rhs_t
+                        && !first_id.is_empty()
+                        && first_id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        let v0 = eval_expr(value, env, ctx);
+                        env.local_vars.insert(first_id.to_string());
+                        env.set_var_with_worlds(first_id.to_string(), v0);
+                        env.local_vars.insert(rhs_t.clone());
+                        env.set_var_with_worlds(rhs_t.clone(), AbstractVal::unknown());
+                        return;
+                    }
                 }
             }
             let before_assign = ctx.findings.len();
@@ -3633,14 +3665,17 @@ fn make_uninit_decl_val(
         let raw_clean = clean_type_name(raw_ty.unwrap_or(""));
         if ctx.summaries.structs.fields.contains_key(&raw_clean) {
             v.class_name = Some(raw_clean);
-            v.alloc_origin = if ctx.in_top_level || is_static_or_extern {
-                AllocOrigin::GlobalOrLit
-            } else {
-                AllocOrigin::Stack
-            };
-            v.may_be_non_heap = true;
-            if matches!(ctx.language, "c" | "cpp") && !ctx.in_top_level && !is_static_or_extern {
-                v.elements_uninit = true;
+            if !ty.is_pointer() {
+                v.alloc_origin = if ctx.in_top_level || is_static_or_extern {
+                    AllocOrigin::GlobalOrLit
+                } else {
+                    AllocOrigin::Stack
+                };
+                v.may_be_non_heap = true;
+                if matches!(ctx.language, "c" | "cpp") && !ctx.in_top_level && !is_static_or_extern
+                {
+                    v.elements_uninit = true;
+                }
             }
             v.typestate = Typestate::Live {
                 cap_bytes: None,
@@ -3672,7 +3707,16 @@ fn make_uninit_decl_val(
             && !ty.raw.contains('<')
             && !ty.raw.contains("::")
         {
-            v.elements_uninit = true;
+            if let Some(rt) = raw_ty {
+                let anon_fields = parse_anon_c_struct_fields(rt);
+                if !anon_fields.is_empty() {
+                    v.uninit_struct_fields = anon_fields;
+                } else {
+                    v.elements_uninit = true;
+                }
+            } else {
+                v.elements_uninit = true;
+            }
         }
     }
     v
@@ -3919,6 +3963,9 @@ fn bind_target(
                 target_val.ref_alias_of = None;
                 env.set_var_with_worlds(target_var.clone(), target_val);
             }
+            if matches!(ctx.language, "c" | "cpp") {
+                clear_points_to_uninit_for(name, env);
+            }
             if val.alloc_id.is_none()
                 && matches!(
                     val.typestate,
@@ -3989,10 +4036,14 @@ fn bind_target(
                 && (!av.is_pointer || matches!(base.as_ref(), HirExpr::Index { .. }))
             {
                 av.elements_uninit = false;
+                av.uninit_struct_fields.remove(field);
             }
             let base_val = eval_expr(base, env, ctx);
             if ctx.emit_findings {
                 check_pointer_deref(&base_val, base, span, env, ctx);
+                if matches!(ctx.language, "c" | "cpp") {
+                    check_c_struct_cast_small_buf(&base_val, field, span, ctx);
+                }
                 if !matches!(ctx.language, "c" | "cpp" | "php" | "php_only") {
                     check_sql_template_breakout(&val.str_val, span, ctx.findings);
                     check_ldap_filter_breakout(&val.str_val, span, ctx.findings);
@@ -4276,9 +4327,14 @@ fn exec_assign(
                         if off_iv.as_exact() == Some(0)
                             && let Some(ref tv) = pointee_var
                         {
+                            clear_points_to_uninit_for(tv, env);
                             env.set_var_with_worlds(tv.clone(), rhs);
                         }
                     }
+                    if let Some(ref ut) = pv.points_to_uninit.clone() {
+                        clear_points_to_uninit_for(ut, env);
+                    }
+                    pv.points_to_uninit = None;
                     let synth = HirExpr::Ident {
                         name: ptr_name,
                         span,
@@ -4310,7 +4366,11 @@ fn exec_assign(
             if let Some(aid) = rhs.alloc_id {
                 mark_alloc_escaped(aid, env);
             }
-            if let Some(pv) = env.vars.get(inner).cloned() {
+            if let Some(mut pv) = env.vars.get(inner).cloned() {
+                if let Some(ref ut) = pv.points_to_uninit.clone() {
+                    clear_points_to_uninit_for(ut, env);
+                }
+                pv.points_to_uninit = None;
                 let synthetic = HirExpr::Ident {
                     name: inner.to_string(),
                     span,
@@ -6612,6 +6672,12 @@ fn mark_opaque_predicate_args(
             }
         }
         if let Some(k) = expr_key(target_expr)
+            && !(matches!(ctx.language, "c" | "cpp")
+                && env.c_filled_char_bufs.contains(&k)
+                && args
+                    .iter()
+                    .skip(1)
+                    .any(|a2| matches!(a2.value, HirExpr::SizeOf { .. })))
             && let Some(v) = env.vars.get_mut(&k)
         {
             v.str_val = v.str_val.mark_passed_opaque_call();
@@ -7046,7 +7112,22 @@ fn exec_loop(parts: LoopParts<'_>, env: &mut Env, ctx: &mut AnalyzeContext<'_>) 
     let pre = env.clone();
     let mut body_env = env.clone();
     body_env.break_exit_vars = None;
-    if let Some(c) = parts.cond {
+    let rust_while_let_pop: Option<(String, String)> = if ctx.language == "rust"
+        && parts.iter_var.is_none()
+        && let Some(first_body) = parts.body.first()
+        && parts.stmt_span.start < first_body.span().start
+        && let Some(hdr) = ctx
+            .graph_file
+            .source
+            .get(parts.stmt_span.start as usize..first_body.span().start as usize)
+    {
+        parse_rust_while_let_pop(hdr)
+    } else {
+        None
+    };
+    if rust_while_let_pop.is_none()
+        && let Some(c) = parts.cond
+    {
         if expr_has_assign(c) {
             let (bt, _) = eval_cond_branch_envs(c, &body_env, ctx);
             body_env = bt;
@@ -7116,6 +7197,21 @@ fn exec_loop(parts: LoopParts<'_>, env: &mut Env, ctx: &mut AnalyzeContext<'_>) 
                 .unwrap_or_else(AbstractVal::unknown);
             body_env.vars.insert(target_var.to_string(), iter_elem_val);
         }
+    } else if let Some((pat_var, recv_var)) = rust_while_let_pop.as_ref()
+        && let Some(rv) = body_env.vars.get(recv_var).cloned()
+        && (rv.is_split_container
+            || (rv.str_val.is_sql_ldap_xpath_raw() && !rv.str_val.passed_opaque_call()))
+    {
+        let elem_val = if !rv.list_elems.is_empty() {
+            let mut acc = rv.list_elems[0].clone();
+            for el in &rv.list_elems[1..] {
+                acc = acc.join(el);
+            }
+            acc
+        } else {
+            rv
+        };
+        body_env.vars.insert(pat_var.clone(), elem_val);
     } else if let Some(iv_target) = parts.iter_var {
         let iter_elem_val = parts
             .iter_expr
@@ -7185,10 +7281,30 @@ fn exec_loop(parts: LoopParts<'_>, env: &mut Env, ctx: &mut AnalyzeContext<'_>) 
             ..
         }) = parts.cond
         && let HirExpr::Ident { name: ivar, .. } = left.as_ref()
-        && env.vars.get(ivar).and_then(|v| v.num.as_exact()) == Some(0)
+        && (env.vars.get(ivar).and_then(|v| v.num.as_exact()) == Some(0)
+            || parts.init.is_some_and(|st| {
+                ctx.graph_file
+                    .source
+                    .get(st.span().start as usize..st.span().end as usize)
+                    .is_some_and(|s| {
+                        s.split('=')
+                            .nth(1)
+                            .is_some_and(|r| r.trim().trim_end_matches(';').trim() == "0")
+                    })
+            })
+            || ctx
+                .graph_file
+                .source
+                .get(parts.stmt_span.start as usize..parts.stmt_span.end as usize)
+                .and_then(|s| s.split_once('(').map(|(_, rest)| rest))
+                .and_then(|rest| rest.split(';').next())
+                .is_some_and(|init_hdr| {
+                    init_hdr.split('=').nth(1).is_some_and(|r| r.trim() == "0")
+                }))
         && let HirExpr::Ident { name: bvar, .. } = right.as_ref()
         && let Some(bv) = env.vars.get(bvar)
         && bv.parse_witness
+        && !bv.checked_upper
         && let Some(b_hi) = bv
             .feasible_core
             .map(|fc| fc.hi)
@@ -7200,12 +7316,12 @@ fn exec_loop(parts: LoopParts<'_>, env: &mut Env, ctx: &mut AnalyzeContext<'_>) 
         } else {
             b_hi
         };
-        if let Some(iv) = body_env.vars.get_mut(ivar) {
-            iv.parse_witness = true;
-            iv.feasible_core = Some(Interval::range(0, idx_hi));
-            iv.checked_lower_nonneg = true;
-            iv.checked_upper = bv.checked_upper;
-        }
+        let iv = body_env.vars.entry(ivar.clone()).or_default();
+        iv.num = DualInterval::may_only(0, idx_hi);
+        iv.parse_witness = true;
+        iv.feasible_core = Some(Interval::range(0, idx_hi));
+        iv.checked_lower_nonneg = true;
+        iv.checked_upper = bv.checked_upper;
     }
     body_env.loop_depth += 1;
     exec_stmts(parts.body, &mut body_env, ctx);
@@ -7247,7 +7363,9 @@ fn exec_loop(parts: LoopParts<'_>, env: &mut Env, ctx: &mut AnalyzeContext<'_>) 
     {
         offset_elems.must = Some(Interval::range(step, INF));
     }
-    if let Some(c) = parts.cond {
+    if rust_while_let_pop.is_none()
+        && let Some(c) = parts.cond
+    {
         refine_env_by_cond(c, false, env, ctx);
     }
 }
@@ -7638,7 +7756,24 @@ fn eval_expr_inner(
                 // (`data[i].intOne`). Never fires on method calls (`eval_call` does not evaluate `HirExpr::Field`)
                 // or structs with any field/index write anywhere in the function.
                 if matches!(ctx.language, "c" | "cpp") {
+                    check_c_struct_cast_small_buf(&bv, field, *span, ctx);
                     if !env.in_conditional_branch
+                        && !env.suppress_uninit
+                        && let HirExpr::Ident { name, .. } = base.as_ref()
+                        && bv.uninit_struct_fields.contains(field)
+                        && !env.addr_or_cond_assigned.contains(name)
+                    {
+                        ctx.findings.push(RawFinding {
+                            layer: AnalysisLayer::CoreDualWpds,
+                            violation: ViolationKind::UninitRead,
+                            rule_tag: "uninit_anon_struct_field_read".to_string(),
+                            span: *span,
+                            line_override: None,
+                            message: format!(
+                                "Layer A CWE-457: reading uninitialized field `{field}` of anonymous local struct `{name}`"
+                            ),
+                        });
+                    } else if !env.in_conditional_branch
                         && let HirExpr::Ident { name, .. } = base.as_ref()
                         && !env.suppress_uninit
                         && bv.elements_uninit
@@ -7911,6 +8046,9 @@ fn eval_expr_inner(
                     param_idx: None,
                 };
                 out.is_local_fresh_ext = true;
+            } else if ctx.language == "ruby" && matches!(bv.str_val, StringTemplate::Template(_)) {
+                // Ruby parentheseless 0-arg method on a formatted template (e.g. `("<div>" + data + "</div>").html_safe`).
+                out.str_val = bv.str_val.clone();
             } else if bv.str_val.provenance().is_external() {
                 out.str_val = StringTemplate::Unknown {
                     alphabet: bv.str_val.alphabet(),
@@ -8196,6 +8334,22 @@ fn eval_expr_inner(
             let pv = eval_expr(inner, env, ctx);
             if ctx.emit_findings {
                 check_pointer_deref(&pv, inner, *span, env, ctx);
+                if matches!(ctx.language, "c" | "cpp")
+                    && !env.suppress_uninit
+                    && !env.in_conditional_branch
+                    && pv.points_to_uninit.is_some()
+                {
+                    ctx.findings.push(RawFinding {
+                        layer: AnalysisLayer::CoreDualWpds,
+                        violation: ViolationKind::UninitRead,
+                        rule_tag: "uninit_pointee_deref".to_string(),
+                        span: *span,
+                        line_override: None,
+                        message:
+                            "Layer A CWE-457: dereferencing pointer to uninitialized local variable"
+                                .to_string(),
+                    });
+                }
                 check_maybe_null_lookup_deref(&pv, inner.span(), *span, false, ctx);
                 // ISO C §6.5(7) Type Confusion (`CWE-843`): dereferencing a pointer to a single stack
                 // scalar (`char`/`short`) cast via `void *` to a strictly wider scalar pointer (`int *`).
@@ -8321,6 +8475,7 @@ fn eval_expr_inner(
                 av.list_elems = riv.list_elems;
             }
             av.is_pointer = true;
+            let mut addr_of_uninit: Option<String> = None;
             let pv = match inner.as_ref() {
                 HirExpr::Ident { name, .. } => {
                     env.invalidate_guard_var(name);
@@ -8329,8 +8484,22 @@ fn eval_expr_inner(
                     {
                         mark_alloc_escaped(aid, env);
                     }
+                    if matches!(ctx.language, "c" | "cpp")
+                        && !env.written_in_any_branch.contains(name)
+                        && env.vars.get(name).is_some_and(|tv| {
+                            tv.typestate == Typestate::Uninit
+                                && !tv.is_pointer
+                                && !tv
+                                    .hir_type
+                                    .as_ref()
+                                    .is_some_and(|t| t.is_array() || t.is_pointer())
+                        })
+                    {
+                        addr_of_uninit = Some(name.clone());
+                    }
                     if let Some(v) = env.vars.get_mut(name) {
                         v.elements_uninit = false;
+                        v.uninit_struct_fields.clear();
                         v.go_zero_nil_ptr = false;
                     }
                     if let Some(target_v) = env.vars.get_mut(name) {
@@ -8353,6 +8522,7 @@ fn eval_expr_inner(
                 }
                 _ => None,
             };
+            av.points_to_uninit = addr_of_uninit;
             av.alloc_origin = AllocOrigin::Stack;
             av.may_be_non_heap = true;
             if matches!(ctx.language, "c" | "cpp")
@@ -8428,6 +8598,15 @@ fn eval_expr_inner(
             }
             let mut v = eval_expr_with_type_hint(inner, Some(&parsed), env, ctx);
             let orig_wide = v.is_wide_str;
+            let orig_buf_bytes = if matches!(ctx.language, "c" | "cpp")
+                && parsed.is_pointer()
+                && v.hir_type.as_ref().is_some_and(|t| {
+                    t.is_array() && t.array_dims.first().and_then(|d| *d).is_some()
+                }) {
+                v.typestate.cap_bytes_upper().filter(|&b| b > 0)
+            } else {
+                None
+            };
             if ctx.emit_findings
                 && env.in_try_depth == 0
                 && !matches!(ctx.language, "php" | "php_only")
@@ -8435,6 +8614,34 @@ fn eval_expr_inner(
                 check_numeric_truncation(&v, &parsed, *span, ctx);
             }
             apply_decl_type(ctx, Some(&parsed), Some(ty), Some(inner), &mut v);
+            if let Some(buf_b) = orig_buf_bytes {
+                let target_s = clean_type_name(ty);
+                if ctx.summaries.structs.fields.contains_key(&target_s) {
+                    v.cast_from_buf_bytes = Some(buf_b);
+                    v.class_name = Some(target_s);
+                }
+            }
+            if matches!(ctx.language, "c" | "cpp") {
+                let raw_cast = ctx
+                    .graph_file
+                    .source
+                    .get(span.start as usize..span.end as usize)
+                    .unwrap_or("");
+                if let Some((cast_ret, cast_params)) = parse_c_fn_ptr_cast_sig(ty, raw_cast) {
+                    let target_ident = match inner.as_ref() {
+                        HirExpr::Ident { name, .. } => Some(name.as_str()),
+                        HirExpr::AddressOf { expr: a_inner, .. } => match a_inner.as_ref() {
+                            HirExpr::Ident { name, .. } => Some(name.as_str()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(tn) = target_ident {
+                        v.class_name = Some(tn.to_string());
+                        v.fn_ptr_cast_sig = Some((cast_ret, cast_params));
+                    }
+                }
+            }
             if matches!(ctx.language, "c" | "cpp")
                 && let Some(w) = orig_wide
             {
@@ -9519,6 +9726,17 @@ fn eval_binary(
         && (rv.str_val.as_const().is_some()
             || matches!(rv.str_val, StringTemplate::Template(_))
             || rv.str_val.provenance().is_external());
+    if !is_cpp_str_add
+        && matches!(op, BinOp::Add | BinOp::Sub)
+        && matches!(ctx.language, "c" | "cpp")
+        && lv.is_pointer
+        && matches!(lv.typestate, Typestate::Freed | Typestate::Null)
+    {
+        let mut out = AbstractVal::unknown();
+        out.is_pointer = true;
+        out.typestate = lv.typestate.clone();
+        return out;
+    }
     if !is_cpp_str_add
         && matches!(op, BinOp::Add | BinOp::Sub)
         && let Typestate::Live {
@@ -11217,22 +11435,75 @@ fn eval_call(
         }
     }
 
-    // 1e. CWE-843a: In-repo function-pointer indirect call ABI/arity mismatch.
+    // 1e. CWE-843a: In-repo function-pointer indirect call ABI/arity mismatch & explicit cast mismatch.
     if matches!(ctx.language, "c" | "cpp")
         && recv_expr.is_none()
         && ctx.emit_findings
         && let Some(fp_var) = env.vars.get(fn_name)
         && let Some(ref target_name) = fp_var.class_name
-        && let Some(target_fn) = ctx.file_fns.get(target_name)
     {
-        check_fn_ptr_type_mismatch(
-            target_fn,
-            &arg_vals,
-            ctx.language,
-            &ctx.graph_file.source,
-            span,
-            ctx.findings,
-        );
+        if let Some(target_fn) = ctx.file_fns.get(target_name) {
+            check_fn_ptr_type_mismatch(
+                target_fn,
+                &arg_vals,
+                ctx.language,
+                &ctx.graph_file.source,
+                span,
+                ctx.findings,
+            );
+        }
+        if let Some((ref cast_ret, ref cast_params)) = fp_var.fn_ptr_cast_sig {
+            if let Some(target_fn) = ctx.file_fns.get(target_name) {
+                let decl_ret_owned =
+                    extract_c_fn_ret_ty_from_src(&ctx.graph_file.source, target_fn)
+                        .or_else(|| target_fn.return_ty.clone());
+                let decl_params: Vec<Option<String>> = target_fn
+                    .params
+                    .iter()
+                    .filter(|p| {
+                        !(p.ty.is_none() && {
+                            let pt = parse_type(ctx.language, &p.name);
+                            !pt.is_pointer() && matches!(pt.kind, HirTypeKind::Void)
+                        })
+                    })
+                    .map(|p| p.ty.clone())
+                    .collect();
+                let is_var = ctx
+                    .graph_file
+                    .source
+                    .get(target_fn.span.start as usize..target_fn.span.end as usize)
+                    .is_some_and(|s| s.split('{').next().unwrap_or(s).contains("..."));
+                check_fn_ptr_cast_mismatch(
+                    &FnPtrCastCheck {
+                        target_name,
+                        cast_ret_raw: cast_ret,
+                        cast_params_raw: cast_params,
+                        decl_ret_raw: decl_ret_owned.as_deref(),
+                        decl_params_raw: &decl_params,
+                        is_variadic: is_var,
+                        language: ctx.language,
+                        span,
+                    },
+                    ctx.findings,
+                );
+            } else if let Some((decl_ret, decl_params, is_var)) =
+                ctx.summaries.lookup_c_sig(target_name)
+            {
+                check_fn_ptr_cast_mismatch(
+                    &FnPtrCastCheck {
+                        target_name,
+                        cast_ret_raw: cast_ret,
+                        cast_params_raw: cast_params,
+                        decl_ret_raw: decl_ret,
+                        decl_params_raw: decl_params,
+                        is_variadic: is_var,
+                        language: ctx.language,
+                        span,
+                    },
+                    ctx.findings,
+                );
+            }
+        }
     }
 
     // 1f. CWE-134: Whole-workspace self-witnessed variadic format polymorphism.
@@ -11987,6 +12258,7 @@ fn eval_call(
     {
         if arg_vals.len() == 1 && arg_vals[0].num.as_exact().is_none() {
             lst_var.list_elems.push(arg_vals[0].clone());
+            return AbstractVal::unknown();
         } else if arg_vals.len() == 1
             && let Some(idx) = arg_vals[0].num.as_exact()
             && !lst_var.list_elems.is_empty()
@@ -12063,6 +12335,7 @@ fn eval_call(
                 arg_vals[0].str_val.as_const(),
                 arg_vals[1].str_val.as_const(),
             )
+            && !(is_shell_vector_bin(k1) && is_shell_vector_flag(k2))
             && let Some(obj) = env.vars.get_mut(obj_name)
         {
             obj.map_entries
@@ -12523,16 +12796,26 @@ fn eval_call(
     let has_addr_of_arg = args
         .iter()
         .any(|a| matches!(a.value, HirExpr::AddressOf { .. }));
+    let is_c_struct_ctx_addr_arg = matches!(ctx.language, "c" | "cpp")
+        && !is_void_stmt
+        && args.len() == 1
+        && matches!(&args[0].value, HirExpr::AddressOf { expr: inner, .. }
+            if matches!(inner.as_ref(), HirExpr::Ident { name, .. }
+                if env.vars.get(name).is_some_and(|sv| sv.map_entries.keys().any(|k| k.starts_with("@f:")))));
+    let is_java_const_arg = ctx.language == "java"
+        && !is_void_stmt
+        && args.len() == 1
+        && arg_vals[0].str_val.as_const().is_some();
     let sum_has_side_effects = ctx
         .summaries
         .lookup_in_file(ctx.graph_file.file_id, class_hint, eff_fn_name)
         .is_some_and(|s| !s.swaps_deref_params.is_empty() || !s.frees_params.is_empty());
     if !is_external_call
-        && !has_addr_of_arg
+        && (!has_addr_of_arg || is_c_struct_ctx_addr_arg)
         && !sum_has_side_effects
         && args.len() <= 2
         && eff_fn_name != ctx.fn_name
-        && ctx.expr_depth <= 2
+        && (ctx.expr_depth <= 2 || (is_java_const_arg && ctx.expr_depth <= 6))
         && let Some(inline_ret) =
             eval_same_file_flag_helper(eff_fn_name, args, &arg_vals, is_void_stmt, env, ctx)
     {
@@ -12668,11 +12951,47 @@ fn eval_call(
             return rv;
         }
         if summary.swaps_deref_params.is_empty() {
+            if matches!(ctx.language, "c" | "cpp") {
+                for a in args {
+                    match &a.value {
+                        HirExpr::Ident { name, .. } => {
+                            if let Some(ut) =
+                                env.vars.get(name).and_then(|v| v.points_to_uninit.clone())
+                            {
+                                clear_points_to_uninit_for(&ut, env);
+                            }
+                        }
+                        HirExpr::AddressOf { expr: inner, .. } => {
+                            if let HirExpr::Ident { name, .. } = inner.as_ref() {
+                                clear_points_to_uninit_for(name, env);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             havoc_address_of_args(args, env);
         }
         return AbstractVal::unknown();
     }
 
+    if matches!(ctx.language, "c" | "cpp") {
+        for a in args {
+            match &a.value {
+                HirExpr::Ident { name, .. } => {
+                    if let Some(ut) = env.vars.get(name).and_then(|v| v.points_to_uninit.clone()) {
+                        clear_points_to_uninit_for(&ut, env);
+                    }
+                }
+                HirExpr::AddressOf { expr: inner, .. } => {
+                    if let HirExpr::Ident { name, .. } = inner.as_ref() {
+                        clear_points_to_uninit_for(name, env);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     havoc_address_of_args(args, env);
 
     // 7b. Round 9/10/11 C/C++ Pure-PL External Call Laws (ZERO stdlib/macro names!):
@@ -13724,6 +14043,14 @@ fn eval_call(
     // 9b. R4 `L2` 2-Arg `(T.MinValue, T.MaxValue)` Range Witness (ZERO API names!).
     if matches!(ctx.language, "java" | "csharp")
         && arg_vals.len() == 2
+        && !recv_val.as_ref().is_some_and(|rv| {
+            rv.str_val.provenance().is_external()
+                || rv
+                    .hir_type
+                    .as_ref()
+                    .is_some_and(|t| !t.is_array() && is_string_type_name(&t.raw))
+        })
+        && !type_hint.is_some_and(|t| !t.is_array() && is_string_type_name(&t.raw))
         && let (Some(lo), Some(hi)) = (arg_vals[0].num.as_exact(), arg_vals[1].num.as_exact())
         && (lo <= -128 || (lo == 0 && hi >= 255))
         && hi >= 127
@@ -13750,6 +14077,56 @@ fn eval_call(
         v.str_val = v.str_val.mark_passed_opaque_call();
     }
 
+    // Rust static `String` constructors (`String::new()`, `String::from("...")`, `String::from_utf8_lossy(&body)`):
+    // byte-to-String decoding cannot escape SQL/Shell/HTML/numeric metacharacters, and `String::new()` is `Const("")`.
+    if ctx.language == "rust"
+        && (fn_name
+            .split_once("::")
+            .is_some_and(|(base, _)| is_string_type_name(base))
+            || recv_expr.is_some_and(|r| match r {
+                HirExpr::Ident { name, .. } => is_string_type_name(name),
+                _ => false,
+            }))
+    {
+        if args.is_empty() {
+            return AbstractVal::const_str(String::new());
+        }
+        if args.len() == 1
+            && (arg_vals[0].str_val.as_const().is_some()
+                || (arg_vals[0].str_val.is_sql_ldap_xpath_raw()
+                    && !arg_vals[0].str_val.passed_opaque_call()))
+        {
+            return arg_vals[0].clone();
+        }
+    }
+    // Java 1-arg constant SQL DML query call (`stmt.executeQuery("SELECT ...")`): returns external DB data (`FreshExt`).
+    if ctx.language == "java"
+        && args.len() == 1
+        && arg_vals[0]
+            .str_val
+            .as_const()
+            .is_some_and(looks_like_sql_dml_prefix)
+    {
+        let mut ext_rs = AbstractVal::unknown();
+        ext_rs.str_val = StringTemplate::Unknown {
+            alphabet: DualAlphabet::TOP,
+            provenance: Provenance::FreshExt,
+            excluded: BTreeSet::new(),
+            passed_opaque_call: false,
+            param_idx: None,
+        };
+        ext_rs.is_local_fresh_ext = true;
+        return ext_rs;
+    }
+    // Java `Optional.ofNullable(ext).orElse("")`: 1-arg empty-string fallback on a wrapped external value.
+    if ctx.language == "java"
+        && args.len() == 1
+        && arg_vals[0].str_val.as_const() == Some("")
+        && let Some(rv) = recv_val.as_ref()
+        && let Some(ref inner) = rv.wrapped_ext_arg
+    {
+        return (**inner).clone();
+    }
     // 10. Source-vs-Sanitizer Arity Separation (`FreshExt` vs `PostExt`) + PHP const-array literal tracking.
     // Pure language-spec string type conversion (`str(x)` in Python, `string(x)` in Go, `std::string(x)` in C++) preserves provenance!
     if recv_expr.is_none() && arg_vals.len() == 1 && is_string_type_name(fn_name) {
@@ -14167,13 +14544,14 @@ fn eval_call(
         && !type_hint.is_some_and(|t| {
             !t.is_pointer()
                 && !t.is_array()
-                && matches!(
+                && (matches!(
                     t.kind,
                     HirTypeKind::SignedInt(_)
                         | HirTypeKind::UnsignedInt(_)
                         | HirTypeKind::Float(_)
                         | HirTypeKind::Bool
-                )
+                ) || raw_ty_is_unsigned(&t.raw)
+                    || raw_ty_is_64bit(&t.raw))
         })
         && recv_val.as_ref().is_some_and(|rv| {
             matches!(rv.str_val, StringTemplate::Template(_))
@@ -14182,6 +14560,7 @@ fn eval_call(
     if cpp_cstr_passthrough && let Some(rv) = recv_val.as_ref() {
         let mut out_cstr = rv.clone();
         out_cstr.is_pointer = true;
+        out_cstr.str_source_var = recv_expr.and_then(expr_key);
         return out_cstr;
     }
     // Rust fallback-closure combinator (`.unwrap_or_else(|_| ua_value.clone())`):
@@ -14321,6 +14700,16 @@ fn eval_call(
             split_out.list_elems = vec![rv.clone()];
             return split_out;
         }
+        let rust_char_delim = ctx.language == "rust"
+            && (arg_vals[0].str_val.as_const().is_some_and(|s| s.len() == 1)
+                || ctx
+                    .graph_file
+                    .source
+                    .get(args[0].value.span().start as usize..args[0].value.span().end as usize)
+                    .is_some_and(|s| {
+                        let t = s.trim();
+                        t.starts_with('\'') && t.ends_with('\'') && t.len() <= 6
+                    }));
         if rv.str_val.provenance().is_external()
             && !rv.str_val.passed_opaque_call()
             && !is_typed_non_string_val(rv)
@@ -14328,13 +14717,24 @@ fn eval_call(
                 args[0].value,
                 HirExpr::Closure { .. } | HirExpr::List { .. }
             ) || (ctx.language == "rust"
-                && arg_vals[0].str_val.as_const().is_some_and(|s| {
-                    s.len() <= 32
-                        && !s.contains('%')
-                        && !s.contains('<')
-                        && !s.contains('{')
-                        && CharSet::from_anchored_regex_literal(s).is_none()
-                }))
+                && (rust_char_delim
+                    || match &args[0].value {
+                        HirExpr::Ident { name, .. } => name
+                            .split_once("::")
+                            .is_some_and(|(b, _)| is_string_type_name(b)),
+                        HirExpr::Field { base, .. } => matches!(
+                            base.as_ref(),
+                            HirExpr::Ident { name, .. } if is_string_type_name(name)
+                        ),
+                        _ => false,
+                    }
+                    || arg_vals[0].str_val.as_const().is_some_and(|s| {
+                        s.len() <= 32
+                            && !s.contains('%')
+                            && !s.contains('<')
+                            && !s.contains('{')
+                            && CharSet::from_anchored_regex_literal(s).is_none()
+                    })))
                 || (ctx.language == "ruby"
                     && (arg_vals[0].str_val.as_const().is_some_and(|s| s.len() <= 4)
                         || ctx
@@ -14346,10 +14746,16 @@ fn eval_call(
                             )
                             .is_some_and(|s| {
                                 let t = s.trim();
-                                t.starts_with(':') && t.len() <= 16
+                                t.starts_with(':')
+                                    && t.len() <= 48
+                                    && !t.contains(char::is_whitespace)
                             }))))
         {
-            return rv.clone();
+            let mut res = rv.clone();
+            if rust_char_delim {
+                res.is_split_container = true;
+            }
+            return res;
         }
     }
 
@@ -14840,6 +15246,15 @@ fn eval_call(
                     passed_opaque_call: true,
                     param_idx: None,
                 };
+                if ctx.language == "java"
+                    && args.len() == 1
+                    && recv_expr
+                        .is_none_or(|r| expr_key(r).is_none_or(|rk| !env.vars.contains_key(&rk)))
+                    && arg_vals[0].str_val.is_sql_ldap_xpath_raw()
+                    && !arg_vals[0].str_val.passed_opaque_call()
+                {
+                    out.wrapped_ext_arg = Some(Box::new(arg_vals[0].clone()));
+                }
                 // Rust non-primitive turbofish deserializer (`serde_json::from_str::<Value>(&ext)`):
                 // stays fail-closed `PostExt` on direct use, while remembering `ext` for `.ok().and_then(|v| v["k"]...)`.
                 if ctx.language == "rust"
@@ -14957,6 +15372,15 @@ fn eval_call(
         && !arg_vals
             .first()
             .is_some_and(|a| a.str_val.as_const() == Some(""))
+        && !(ctx.language == "ruby"
+            && args.iter().zip(arg_vals.iter()).any(|(a, av)| {
+                matches!(
+                    &a.value,
+                    HirExpr::Ident { name, .. }
+                        if env.local_vars.contains(name) || env.vars.contains_key(name)
+                ) && av.str_val.as_const().is_none()
+                    && av.num.as_exact().is_none()
+            }))
         && !(ctx.language == "python"
             && recv_expr.is_some()
             && args.len() == 1
@@ -17675,7 +18099,59 @@ fn normalize_hir_type(language: &str, mut ty: HirType) -> HirType {
     {
         ty.kind = HirTypeKind::UnsignedInt(bits);
     }
+    if matches!(language, "c" | "cpp") && ty.kind == HirTypeKind::Named && !ty.raw.contains('{') {
+        if raw_ty_is_unsigned(&ty.raw) {
+            ty.kind = HirTypeKind::UnsignedInt(if raw_ty_is_64bit(&ty.raw) { 64 } else { 32 });
+        } else if raw_ty_is_64bit(&ty.raw) {
+            ty.kind = HirTypeKind::SignedInt(64);
+        }
+    }
     ty
+}
+
+/// Parses field names declared inside an anonymous C/C++ local `struct { int id; int flags; }` specifier.
+fn parse_anon_c_struct_fields(raw_ty: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let trimmed = raw_ty.trim();
+    let first_tok = trimmed.split_whitespace().next().unwrap_or("");
+    if !maple_core::axioms::is_c_struct_kw(first_tok) {
+        return out;
+    }
+    let Some(lb) = trimmed.find('{') else {
+        return out;
+    };
+    let Some(rb) = trimmed.rfind('}') else {
+        return out;
+    };
+    if rb <= lb + 1 {
+        return out;
+    }
+    let body = &trimmed[lb + 1..rb];
+    if body.contains('{') {
+        return out;
+    }
+    for decl in body.split(';') {
+        let d = decl.trim();
+        if d.is_empty() || d.contains('(') {
+            continue;
+        }
+        // Handle comma-separated declarators like `int id, flags;`
+        for piece in d.split(',') {
+            let p = piece.split('[').next().unwrap_or("").trim();
+            let p = p.split(':').next().unwrap_or("").trim();
+            if let Some(tok) = p
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .rfind(|t| !t.is_empty())
+                && tok
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            {
+                out.insert(tok.to_string());
+            }
+        }
+    }
+    out
 }
 
 fn primitive_type_bounds(ty: &HirType, language: &str) -> Option<(i128, i128, u8)> {
@@ -19000,8 +19476,13 @@ fn eval_same_file_flag_helper(
                     .source
                     .get(m.span.start as usize..m.span.end as usize)
                     .is_some_and(|s| s.split('{').next().unwrap_or(s).contains("..."));
+            let is_java_const_src = ctx.language == "java"
+                && !is_void_stmt
+                && arg_vals.len() == 1
+                && arg_vals[0].str_val.as_const().is_some()
+                && m.body.len() <= 8;
             if ctx.expr_depth >= 2 {
-                return is_c_variadic;
+                return is_c_variadic || is_java_const_src;
             }
             m.params.len() == arg_vals.len() || is_c_variadic
         })?;
@@ -19016,7 +19497,16 @@ fn eval_same_file_flag_helper(
     let is_c_cpp_source_helper = matches!(ctx.language, "c" | "cpp")
         && target_fn.body.len() <= 16
         && ((!is_void_stmt && arg_vals.len() <= 1) || has_ref_param);
-    if flag_bindings.is_empty() && !(is_void_stmt && has_witness_arg) && !is_c_cpp_source_helper {
+    let is_java_const_source_helper = ctx.language == "java"
+        && !is_void_stmt
+        && arg_vals.len() == 1
+        && arg_vals[0].str_val.as_const().is_some()
+        && target_fn.body.len() <= 8;
+    if flag_bindings.is_empty()
+        && !(is_void_stmt && has_witness_arg)
+        && !is_c_cpp_source_helper
+        && !is_java_const_source_helper
+    {
         return None;
     }
 
@@ -19031,7 +19521,8 @@ fn eval_same_file_flag_helper(
         .iter()
         .any(|(k, _)| fn_src.contains(k.as_str()));
     let is_small_void_sink = is_void_stmt && has_witness_arg && target_fn.body.len() <= 12;
-    if !uses_flag && !is_small_void_sink && !is_c_cpp_source_helper {
+    if !uses_flag && !is_small_void_sink && !is_c_cpp_source_helper && !is_java_const_source_helper
+    {
         return None;
     }
 
@@ -19042,8 +19533,20 @@ fn eval_same_file_flag_helper(
     for (k, v) in flag_bindings {
         sub_env.vars.insert(k, v);
     }
-    for (p, av) in target_fn.params.iter().zip(arg_vals.iter()) {
+    for (idx, (p, av)) in target_fn.params.iter().zip(arg_vals.iter()).enumerate() {
         let mut pv = av.clone();
+        if matches!(ctx.language, "c" | "cpp")
+            && let Some(a_expr) = args.get(idx)
+            && let HirExpr::AddressOf { expr: inner, .. } = &a_expr.value
+            && let HirExpr::Ident { name: s_name, .. } = inner.as_ref()
+            && let Some(sv) = env.vars.get(s_name)
+            && sv.map_entries.keys().any(|k| k.starts_with("@f:"))
+        {
+            pv.map_entries = sv.map_entries.clone();
+            if pv.class_name.is_none() {
+                pv.class_name = sv.class_name.clone();
+            }
+        }
         if pv.hir_type.is_none() {
             pv.hir_type = p
                 .parsed_type(ctx.language)
@@ -19537,6 +20040,207 @@ fn is_strict_echo_cmd_template(tpl: &StringTemplate) -> bool {
         && segs.iter().any(|seg| {
             matches!(seg, crate::domain::TemplateSeg::Hole { passed_opaque_call: false, .. } if seg.is_sql_ldap_xpath_raw())
         })
+}
+
+/// Clears `points_to_uninit` on all pointers in `env.vars` currently pointing to `target`.
+fn clear_points_to_uninit_for(target: &str, env: &mut Env) {
+    for v in env.vars.values_mut() {
+        if v.points_to_uninit.as_deref() == Some(target) {
+            v.points_to_uninit = None;
+        }
+    }
+}
+
+/// ISO C CWE-121: Checks struct/union member access through a pointer cast from a strictly smaller fixed buffer
+/// (`char buf[10]; S *p = (S *)buf; ret = p->c;` where `offsetof(S, c) + sizeof(p->c) > 10`).
+fn check_c_struct_cast_small_buf(
+    bv: &AbstractVal,
+    field: &str,
+    span: Span,
+    ctx: &mut AnalyzeContext<'_>,
+) {
+    if let Some(buf_bytes) = bv.cast_from_buf_bytes
+        && let Some(ref struct_name) = bv.class_name
+        && let Some((_off, end_byte)) = ctx.summaries.structs.field_byte_range(struct_name, field)
+        && end_byte > buf_bytes
+    {
+        ctx.findings.push(RawFinding {
+            layer: AnalysisLayer::CoreDualWpds,
+            violation: ViolationKind::BufferOverflow,
+            rule_tag: "c_struct_cast_small_buf".to_string(),
+            span,
+            line_override: None,
+            message: format!(
+                "Layer A ISO C CWE-121: field `{struct_name}.{field}` ends at byte {end_byte}, exceeding cast buffer size {buf_bytes}"
+            ),
+        });
+    }
+}
+
+/// Extracts the full declared ISO C/C++ return type (including pointer `*` declarator stars)
+/// preceding `f.name` in the function header, stripping leading `static`/`extern` qualifiers.
+fn extract_c_fn_ret_ty_from_src(source: &str, f: &HirFn) -> Option<String> {
+    if f.name.is_empty() {
+        return None;
+    }
+    let raw = source.get(f.span.start as usize..f.span.end as usize)?;
+    let hdr = raw.split('{').next()?;
+    let lp = hdr.find('(')?;
+    let before_lp = hdr[..lp].trim_end();
+    let before_name = before_lp.strip_suffix(f.name.as_str())?.trim();
+    if before_name.is_empty() {
+        return None;
+    }
+    let cleaned: Vec<&str> = before_name
+        .split_whitespace()
+        .filter(|tok| !is_c_static_or_extern_kw(tok))
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.join(" "))
+    }
+}
+
+/// Parses an explicit C/C++ function-pointer cast `(RetTy (*)(Arg1, Arg2))` into `(RetTy, [Arg1, Arg2])`.
+fn parse_c_fn_ptr_cast_sig(cast_ty: &str, raw_cast: &str) -> Option<(String, Vec<String>)> {
+    let src = if cast_ty.contains("(*") {
+        cast_ty
+    } else if raw_cast.contains("(*") {
+        raw_cast
+    } else {
+        return None;
+    };
+    let s = src.trim();
+    let s = s.strip_prefix('(').unwrap_or(s);
+    let star_pos = s.find("(*")?;
+    let ret_ty = s[..star_pos].trim();
+    if ret_ty.is_empty() {
+        return None;
+    }
+    let after_star = &s[star_pos + 2..];
+    let close_ptr = after_star.find(')')?;
+    let rest = after_star[close_ptr + 1..].trim_start();
+    let rest = rest.strip_prefix('(')?;
+    let close_args = rest.find(')')?;
+    let args_str = rest[..close_args].trim();
+    let params = if args_str.is_empty() {
+        Vec::new()
+    } else {
+        args_str.split(',').map(|p| p.trim().to_string()).collect()
+    };
+    Some((ret_ty.to_string(), params))
+}
+
+/// Recovers C++ typedef scalar declarations parsed as `unresolved_init_declarator`
+/// (e.g. `size_t _n = data.size();` and `size_t _span = std::strtoul(data.c_str(), nullptr, 10);`).
+fn try_exec_cpp_unresolved_scalar_init(raw: &str, env: &mut Env, ctx: &AnalyzeContext<'_>) -> bool {
+    let body = raw.trim().trim_end_matches(';').trim();
+    let Some((lhs, rhs)) = body.split_once('=') else {
+        return false;
+    };
+    let lhs_parts: Vec<&str> = lhs.split_whitespace().collect();
+    if lhs_parts.len() != 2 {
+        return false;
+    }
+    let (ty_tok, var_name) = (lhs_parts[0], lhs_parts[1]);
+    if !(raw_ty_is_unsigned(ty_tok) || raw_ty_is_64bit(ty_tok))
+        || !var_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return false;
+    }
+    let parsed_ty = normalize_hir_type("cpp", parse_type("cpp", ty_tok));
+    let rhs_t = rhs.trim();
+
+    // Case 1: `size_t _n = data.size();` (0-arg method on a local string variable -> tracks `str_source_var`).
+    if let Some(dot) = rhs_t.find('.')
+        && rhs_t.ends_with("()")
+        && !rhs_t[..dot].contains('(')
+    {
+        let obj_name = rhs_t[..dot].trim();
+        if let Some(ov) = env.vars.get(obj_name)
+            && (ov.str_val.provenance().is_external()
+                || ov.hir_type.as_ref().is_some_and(|t| {
+                    is_string_type_name(t.raw.rsplit("::").next().unwrap_or(&t.raw))
+                }))
+        {
+            let mut v = AbstractVal::unknown();
+            apply_decl_type(ctx, Some(&parsed_ty), Some(ty_tok), None, &mut v);
+            v.str_source_var = Some(obj_name.to_string());
+            env.local_vars.insert(var_name.to_string());
+            env.set_var_with_worlds(var_name.to_string(), v);
+            return true;
+        }
+    }
+
+    // Case 2: `size_t _span = std::strtoul(data.c_str(), nullptr, 10);` (3-arg C99 radix parse on external string).
+    if let Some(lp) = rhs_t.find('(')
+        && rhs_t.ends_with(')')
+        && let Some((t_min, t_max, bits)) = primitive_type_bounds(&parsed_ty, "cpp")
+    {
+        let inner = &rhs_t[lp + 1..rhs_t.len() - 1];
+        let args_v: Vec<&str> = inner.split(',').map(str::trim).collect();
+        let is_radix3 = args_v.len() == 3
+            && (is_null_ident(args_v[1]) || args_v[1] == "0")
+            && args_v[2]
+                .parse::<i64>()
+                .is_ok_and(|r| r == 0 || (2..=36).contains(&r));
+        if is_radix3 {
+            let src_name = args_v[0].split('.').next().unwrap_or("").trim();
+            if let Some(sv) = env.vars.get(src_name)
+                && sv.str_val.as_const().is_none()
+                && sv.str_val.is_sql_ldap_xpath_raw()
+                && !sv.str_val.passed_opaque_call()
+            {
+                let mut v = AbstractVal::unknown();
+                apply_decl_type(ctx, Some(&parsed_ty), Some(ty_tok), None, &mut v);
+                v.parse_witness = true;
+                v.feasible_core = Some(Interval::range(t_min, t_max));
+                v.neg_witness = t_min < 0;
+                v.maybe_zero_fallthrough = t_min <= 0 && t_max >= 0;
+                v.checked_lower_nonneg = t_min >= 0;
+                v.checked_upper = false;
+                v.checked_nonzero = false;
+                if parsed_ty.is_signed_int() == Some(true) {
+                    v.signed_bits = Some(bits);
+                }
+                v.is_64bit = bits >= 64;
+                env.local_vars.insert(var_name.to_string());
+                env.set_var_with_worlds(var_name.to_string(), v);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Parses a Rust `while let Wrapper(var) = recv.pop_front() {` header into `(var, recv)` with zero keyword literals.
+fn parse_rust_while_let_pop(hdr: &str) -> Option<(String, String)> {
+    let eq_pos = hdr.find('=')?;
+    if hdr.as_bytes().get(eq_pos + 1) == Some(&b'=')
+        || eq_pos > 0 && matches!(hdr.as_bytes()[eq_pos - 1], b'!' | b'<' | b'>' | b'=')
+    {
+        return None;
+    }
+    let lhs = hdr[..eq_pos].trim();
+    let lp = lhs.rfind('(')?;
+    let rp = lhs[lp + 1..].find(')')?;
+    let pat = lhs[lp + 1..lp + 1 + rp].trim();
+    if pat.is_empty() || !pat.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let rhs = hdr[eq_pos + 1..].trim().trim_end_matches('{').trim();
+    let dot = rhs.find('.')?;
+    let recv = rhs[..dot].trim();
+    if recv.is_empty()
+        || !recv.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !rhs[dot + 1..].contains("()")
+    {
+        return None;
+    }
+    Some((pat.to_string(), recv.to_string()))
 }
 
 /// Returns `true` iff `expr` is a Rust `data.parse().unwrap_or(0)` chain on an unescaped

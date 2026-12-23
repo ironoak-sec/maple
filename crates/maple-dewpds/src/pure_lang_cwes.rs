@@ -637,7 +637,21 @@ pub fn check_fn_ptr_type_mismatch(
             return;
         }
     }
-    if arg_vals.len() != target_fn.params.len() {
+    let eff_params: Vec<_> = target_fn
+        .params
+        .iter()
+        .filter(|p| {
+            let ty_is_void = p.parsed_type(language).is_some_and(|t| {
+                !t.is_pointer() && matches!(t.kind, ironoak_hir::HirTypeKind::Void)
+            });
+            let bare_void = p.ty.is_none() && {
+                let pt = ironoak_hir::parse_type(language, &p.name);
+                !pt.is_pointer() && matches!(pt.kind, ironoak_hir::HirTypeKind::Void)
+            };
+            !ty_is_void && !bare_void
+        })
+        .collect();
+    if arg_vals.len() != eff_params.len() {
         out.push(RawFinding {
             layer: AnalysisLayer::CoreDualWpds,
             violation: ViolationKind::TypeConfusionFnPtr,
@@ -648,12 +662,12 @@ pub fn check_fn_ptr_type_mismatch(
                 "Layer A CWE-843a: indirect call to `{}` passes {} args, expected {}",
                 target_fn.name,
                 arg_vals.len(),
-                target_fn.params.len()
+                eff_params.len()
             ),
         });
         return;
     }
-    for (idx, (p, av)) in target_fn.params.iter().zip(arg_vals.iter()).enumerate() {
+    for (idx, (p, av)) in eff_params.iter().zip(arg_vals.iter()).enumerate() {
         let Some(p_ty) = p.parsed_type(language) else {
             continue;
         };
@@ -683,6 +697,110 @@ fn hard_abi_mismatch(expected: &HirType, actual: &HirType) -> bool {
     }
     (expected.is_pointer() && actual.is_primitive_scalar())
         || (actual.is_pointer() && expected.is_primitive_scalar())
+}
+
+/// Context for checking explicit C/C++ function-pointer cast mismatches (`CWE-843a`).
+pub struct FnPtrCastCheck<'a> {
+    pub target_name: &'a str,
+    pub cast_ret_raw: &'a str,
+    pub cast_params_raw: &'a [String],
+    pub decl_ret_raw: Option<&'a str>,
+    pub decl_params_raw: &'a [Option<String>],
+    pub is_variadic: bool,
+    pub language: &'a str,
+    pub span: Span,
+}
+
+/// CWE-843a: Explicit C/C++ function-pointer cast mismatch (`func = (RetTy (*)(Args))target_fn; func(...);`).
+/// Compares the cast return type & parameter arity/ABI against `target_fn`'s declared workspace C signature.
+/// Strictly permits standard C `void * <-> T *` same-indirection generic callbacks and variadic targets.
+pub fn check_fn_ptr_cast_mismatch(chk: &FnPtrCastCheck<'_>, out: &mut Vec<RawFinding>) {
+    if chk.is_variadic {
+        return;
+    }
+    let cast_ret = ironoak_hir::parse_type(chk.language, chk.cast_ret_raw);
+    let decl_ret = chk
+        .decl_ret_raw
+        .map(|r| ironoak_hir::parse_type(chk.language, r))
+        .unwrap_or_else(|| ironoak_hir::parse_type(chk.language, ""));
+
+    let ret_mismatch = fn_ptr_ret_conflict(&cast_ret, &decl_ret);
+    let non_empty_cast_params: Vec<&str> = chk
+        .cast_params_raw
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| {
+            !s.is_empty()
+                && !matches!(
+                    ironoak_hir::parse_type(chk.language, s).kind,
+                    ironoak_hir::HirTypeKind::Void
+                )
+        })
+        .collect();
+    let non_empty_decl_params: Vec<Option<&str>> = chk
+        .decl_params_raw
+        .iter()
+        .map(|p| p.as_deref().map(str::trim))
+        .filter(|p| {
+            !p.is_some_and(|s| {
+                let pt = ironoak_hir::parse_type(chk.language, s);
+                !pt.is_pointer() && matches!(pt.kind, ironoak_hir::HirTypeKind::Void)
+            })
+        })
+        .collect();
+    let arity_mismatch = !non_empty_cast_params.is_empty()
+        && non_empty_cast_params.len() != non_empty_decl_params.len();
+    let param_mismatch = !non_empty_cast_params.is_empty()
+        && non_empty_cast_params.len() == non_empty_decl_params.len()
+        && non_empty_cast_params
+            .iter()
+            .zip(non_empty_decl_params.iter())
+            .any(|(cp_raw, dp_opt)| {
+                let Some(dp_raw) = dp_opt else {
+                    return false;
+                };
+                let cp = ironoak_hir::parse_type(chk.language, cp_raw);
+                let dp = ironoak_hir::parse_type(chk.language, dp_raw);
+                fn_ptr_ret_conflict(&cp, &dp)
+            });
+
+    if ret_mismatch || arity_mismatch || param_mismatch {
+        out.push(RawFinding {
+            layer: AnalysisLayer::CoreDualWpds,
+            violation: ViolationKind::TypeConfusionFnPtr,
+            rule_tag: "fn_ptr_cast_abi_mismatch".to_string(),
+            span: chk.span,
+            line_override: None,
+            message: format!(
+                "Layer A CWE-843a: function pointer cast of `{}` mismatches declared ABI (`{}` vs `{}`)",
+                chk.target_name, cast_ret.raw, decl_ret.raw
+            ),
+        });
+    }
+}
+
+fn fn_ptr_ret_conflict(cast_ret: &HirType, decl_ret: &HirType) -> bool {
+    use ironoak_hir::HirTypeKind;
+    let cast_is_void = !cast_ret.is_pointer() && matches!(cast_ret.kind, HirTypeKind::Void);
+    let decl_is_void = !decl_ret.is_pointer() && matches!(decl_ret.kind, HirTypeKind::Void);
+    if cast_is_void != decl_is_void {
+        return true;
+    }
+    if cast_ret.pointer_depth != decl_ret.pointer_depth {
+        return true;
+    }
+    if cast_ret.is_pointer() && decl_ret.is_pointer() {
+        // Allow `void * <-> T *` generic callbacks; flag incompatible concrete pointee kinds (`float**` vs `char**`).
+        if matches!(cast_ret.kind, HirTypeKind::Void) || matches!(decl_ret.kind, HirTypeKind::Void)
+        {
+            return false;
+        }
+        return (matches!(cast_ret.kind, HirTypeKind::Float(_))
+            != matches!(decl_ret.kind, HirTypeKind::Float(_)))
+            || (matches!(cast_ret.kind, HirTypeKind::Char)
+                != matches!(decl_ret.kind, HirTypeKind::Char));
+    }
+    matches!(cast_ret.kind, HirTypeKind::Float(_)) != matches!(decl_ret.kind, HirTypeKind::Float(_))
 }
 
 /// CWE-617: Unconditionally reachable `assert(0)` / `assert(false)`.

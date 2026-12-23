@@ -571,7 +571,9 @@ impl Typestate {
             return self.clone();
         }
         match (self, other) {
-            (Typestate::Freed, Typestate::Freed) => Typestate::Freed,
+            (Typestate::Freed, Typestate::Freed)
+            | (Typestate::Freed, Typestate::Null)
+            | (Typestate::Null, Typestate::Freed) => Typestate::Freed,
             (Typestate::Freed, _)
             | (_, Typestate::Freed)
             | (Typestate::MaybeFreed, _)
@@ -1616,6 +1618,16 @@ pub struct AbstractVal {
     pub is_split_container: bool,
     /// Raw external source passed into a Rust non-primitive turbofish deserializer (`deser::<Value>(&ext)`), recoverable on constant-key field extraction.
     pub rust_deser_src: Option<Box<AbstractVal>>,
+    /// Unescaped external arg wrapped by a Java 1-arg static wrapper (`Optional.ofNullable(ext)`), recoverable solely on empty-string fallback `.m("")`.
+    pub wrapped_ext_arg: Option<Box<AbstractVal>>,
+    /// C/C++ anonymous local struct fields guaranteed still uninitialized (`struct { int id; int flags; } _rec;`).
+    pub uninit_struct_fields: BTreeSet<String>,
+    /// ISO C/C++ local pointer bound via `p = &x` while `x` is still `Typestate::Uninit`.
+    pub points_to_uninit: Option<String>,
+    /// ISO C/C++ backing fixed-buffer byte size preserved across a struct-pointer cast (`(S *)buf`).
+    pub cast_from_buf_bytes: Option<i128>,
+    /// ISO C/C++ explicit function-pointer cast signature `(cast_ret_ty, cast_param_tys)` for CWE-843 checks.
+    pub fn_ptr_cast_sig: Option<(String, Vec<String>)>,
 }
 
 impl Default for AbstractVal {
@@ -1707,6 +1719,11 @@ impl AbstractVal {
             maybe_null_lookup: false,
             is_split_container: false,
             rust_deser_src: None,
+            wrapped_ext_arg: None,
+            uninit_struct_fields: BTreeSet::new(),
+            points_to_uninit: None,
+            cast_from_buf_bytes: None,
+            fn_ptr_cast_sig: None,
         }
     }
 
@@ -2096,6 +2113,31 @@ impl AbstractVal {
                 (Some(a), None) => Some(a.clone()),
                 (None, Some(b)) => Some(b.clone()),
                 (None, None) => None,
+            },
+            wrapped_ext_arg: match (&self.wrapped_ext_arg, &other.wrapped_ext_arg) {
+                (Some(a), Some(b)) => Some(Box::new(a.join(b))),
+                (Some(a), None) => Some(a.clone()),
+                (None, Some(b)) => Some(b.clone()),
+                (None, None) => None,
+            },
+            uninit_struct_fields: self
+                .uninit_struct_fields
+                .intersection(&other.uninit_struct_fields)
+                .cloned()
+                .collect(),
+            points_to_uninit: if self.points_to_uninit == other.points_to_uninit {
+                self.points_to_uninit.clone()
+            } else {
+                None
+            },
+            cast_from_buf_bytes: match (self.cast_from_buf_bytes, other.cast_from_buf_bytes) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                _ => None,
+            },
+            fn_ptr_cast_sig: if self.fn_ptr_cast_sig == other.fn_ptr_cast_sig {
+                self.fn_ptr_cast_sig.clone()
+            } else {
+                None
             },
         }
     }

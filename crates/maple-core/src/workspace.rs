@@ -449,7 +449,12 @@ pub fn build_from_memory(
             match tree_res {
                 Ok(tree) => {
                     let mut hir = lower_to_hir(lang_name, &tree, src);
-                    if lang_name == "cpp"
+                    if lang_name == "c"
+                        && hir.functions.is_empty()
+                        && let Some(recovered) = recover_c_hir(src)
+                    {
+                        hir = recovered;
+                    } else if lang_name == "cpp"
                         && hir.functions.is_empty()
                         && hir.classes.is_empty()
                         && let Some(recovered) = recover_cpp_namespace_hir(src)
@@ -595,6 +600,242 @@ fn compute_line_offsets(src: &str) -> Vec<u32> {
         }
     }
     out
+}
+
+/// Byte-offset-preserving ISO C top-level declaration recovery when an exotic file-scope construct
+/// (e.g. function returning pointer-to-array `T (*fn(...))[N]` or C23-keyword `typedef enum { ... = ... } ...;`)
+/// triggers CST error recovery and drops all functions in the file. Preserves exact byte offsets and line numbers.
+fn recover_c_hir(src: &str) -> Option<HirFile> {
+    let lang = Language::by_name("c")?;
+    let bytes = src.as_bytes();
+    let mut masked = bytes.to_vec();
+    let mut changed = false;
+
+    // Walk top-level C items at brace depth 0, skipping comments, strings, chars, and `#` preprocessor lines.
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut in_line_c = false;
+    let mut in_block_c = false;
+    let mut in_str = false;
+    let mut in_chr = false;
+    let mut esc = false;
+    let mut item_start = 0usize;
+    let mut item_has_brace = false;
+    let mut item_has_eq_in_brace = false;
+
+    while i < n {
+        let b = bytes[i];
+        if in_line_c {
+            if b == b'\n' {
+                in_line_c = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_c {
+            if b == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                in_block_c = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_chr {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'\'' {
+                in_chr = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            in_line_c = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            in_block_c = true;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_chr = true;
+            i += 1;
+            continue;
+        }
+        if depth == 0 && b == b'#' {
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            item_start = (i + 1).min(n);
+            item_has_brace = false;
+            item_has_eq_in_brace = false;
+            continue;
+        }
+        if b == b'{' {
+            if depth == 0 {
+                // Check if header `[item_start..i]` contains pointer-to-array function syntax `(*ident(...))[...]`.
+                let hdr = &bytes[item_start..i];
+                if let Some(sp) = hdr.windows(2).position(|w| w[0] == b'(' && w[1] == b'*')
+                    && let Some(rb) = hdr[sp + 2..]
+                        .windows(2)
+                        .rposition(|w| w[0] == b')' && w[1] == b'[')
+                    && let Some(close_br) = hdr[sp + 2 + rb + 2..].iter().position(|&c| c == b']')
+                {
+                    let abs_lp = item_start + sp;
+                    let abs_rp = item_start + sp + 2 + rb;
+                    let abs_end = abs_rp + 2 + close_br;
+                    masked[abs_lp] = b' ';
+                    for slot in &mut masked[abs_rp..=abs_end] {
+                        if *slot != b'\n' && *slot != b'\r' {
+                            *slot = b' ';
+                        }
+                    }
+                    changed = true;
+                }
+            }
+            depth += 1;
+            item_has_brace = true;
+        } else if b == b'}' {
+            depth = (depth - 1).max(0);
+            if depth == 0 {
+                // Check whether this top-level `{...}` is followed by a function body end or a `;`-terminated decl.
+                let mut k = i + 1;
+                while k < n && matches!(bytes[k], b' ' | b'\t' | b'\r' | b'\n') {
+                    k += 1;
+                }
+                let is_decl_tail = k < n
+                    && (bytes[k] == b';'
+                        || bytes[k].is_ascii_alphabetic()
+                        || bytes[k] == b'_'
+                        || bytes[k] == b'*');
+                if !is_decl_tail {
+                    // End of a top-level function definition.
+                    // If its body contains an abstract pointer-to-array cast `(*)[...]`, normalize that cast.
+                    let mut p = item_start;
+                    while p + 4 <= i {
+                        if masked[p] == b'('
+                            && masked[p + 1] == b'*'
+                            && masked[p + 2] == b')'
+                            && masked[p + 3] == b'['
+                            && let Some(cb) = masked[p + 4..=i].iter().position(|&c| c == b']')
+                        {
+                            for slot in &mut masked[p..=p + 4 + cb] {
+                                if *slot != b'\n' && *slot != b'\r' {
+                                    *slot = b' ';
+                                }
+                            }
+                            masked[p] = b'*';
+                            changed = true;
+                            p += 5 + cb;
+                            continue;
+                        }
+                        p += 1;
+                    }
+                    item_start = i + 1;
+                    item_has_brace = false;
+                    item_has_eq_in_brace = false;
+                }
+            }
+        } else if b == b'=' && depth > 0 {
+            item_has_eq_in_brace = true;
+        } else if b == b';' && depth == 0 {
+            if item_has_brace {
+                if item_has_eq_in_brace {
+                    // Top-level `;`-terminated declaration with `{ ... = ... }` (e.g. `typedef enum { true=1, false=0 } bool;`).
+                    for slot in &mut masked[item_start..=i] {
+                        if *slot != b'\n' && *slot != b'\r' {
+                            *slot = b' ';
+                        }
+                    }
+                    changed = true;
+                } else {
+                    // Top-level struct/union typedef containing macro-sized array fields (`int arr[MAX];`):
+                    // replace `[IDENT]` with `[1  ]` preserving exact byte length so the C parser keeps all functions.
+                    let mut p = item_start;
+                    while p + 2 <= i {
+                        if masked[p] == b'[' {
+                            let mut q = p + 1;
+                            while q < i && matches!(masked[q], b' ' | b'\t') {
+                                q += 1;
+                            }
+                            if q < i && (masked[q].is_ascii_alphabetic() || masked[q] == b'_') {
+                                let id_start = q;
+                                while q < i
+                                    && (masked[q].is_ascii_alphanumeric() || masked[q] == b'_')
+                                {
+                                    q += 1;
+                                }
+                                let id_end = q;
+                                while q < i && matches!(masked[q], b' ' | b'\t') {
+                                    q += 1;
+                                }
+                                if q < i && masked[q] == b']' && id_end > id_start {
+                                    masked[id_start] = b'1';
+                                    for slot in &mut masked[id_start + 1..id_end] {
+                                        *slot = b' ';
+                                    }
+                                    changed = true;
+                                    p = q + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        p += 1;
+                    }
+                }
+            } else {
+                // Top-level `;`-terminated global pointer-to-pointer or function-pointer declaration
+                // (e.g. `T * (*fptr_gbl)(T *);`, `long ** gbl;`): mask preserving newlines when file parsed 0 fns.
+                let decl = &bytes[item_start..=i];
+                let has_problem_ptr = decl
+                    .windows(2)
+                    .any(|w| (w[0] == b'(' && w[1] == b'*') || (w[0] == b'*' && w[1] == b'*'));
+                if has_problem_ptr {
+                    for slot in &mut masked[item_start..=i] {
+                        if *slot != b'\n' && *slot != b'\r' {
+                            *slot = b' ';
+                        }
+                    }
+                    changed = true;
+                }
+            }
+            item_start = i + 1;
+            item_has_brace = false;
+            item_has_eq_in_brace = false;
+        }
+        i += 1;
+    }
+
+    if !changed {
+        return None;
+    }
+    let masked_str = String::from_utf8(masked).ok()?;
+    let mut parser = ironoak::Parser::with_limits(lang, Limits::for_source_len(masked_str.len()));
+    let tree2 = parser.parse(&masked_str).ok()?;
+    let hir2 = lower_to_hir("c", &tree2, &masked_str);
+    (!hir2.functions.is_empty()).then_some(hir2)
 }
 
 /// Byte-offset-preserving ISO C++ namespace/static-pointer recovery when uninitialized `static T * g;`

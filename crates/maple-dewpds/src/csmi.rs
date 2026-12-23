@@ -1528,9 +1528,9 @@ fn is_explicit_cmd_prefix_template(language: &str, segs: &[TemplateSeg]) -> bool
     if has_bin && has_flag {
         return true;
     }
-    // Case C (C/C++ `W2a-Offset` command buffer prefix): exact single 2–4 char lowercase POSIX command
-    // followed by a single trailing space (`"ls "`, `"cat "`, `"dir "`) with nothing else before the hole.
-    matches!(language, "c" | "cpp")
+    // Case C (C/C++/Ruby `W2a-Offset` command buffer prefix): exact single 2–4 char lowercase POSIX command
+    // followed by a single trailing space (`"ls "`, `"cat "`, `"dir "`, `"echo "`) with nothing else before the hole.
+    matches!(language, "c" | "cpp" | "ruby")
         && trimmed == first
         && first.ends_with(' ')
         && (2..=4).contains(&cmd.len())

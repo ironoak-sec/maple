@@ -7973,3 +7973,376 @@ mysql_query($q2);
         "Expected exact 1 PHP system() unquoted SQLi (0 FP on (int) cast); got: {psys:?}"
     );
 }
+
+#[test]
+fn loop30_precision_and_recall_suite() {
+    // 1. Ruby chained `:symbol` lookups + `"%s" % val` + `render html: (...).html_safe` + `system("echo " + ...)`
+    //    AND 0 FP when escaped via Shellwords.escape / ERB::Util.html_escape.
+    let rb_cmdi_bad = r#"
+class TestCmdiBadController < ApplicationController
+  def run_bad
+    user_input = params.require(:request_data).permit(:payload)[:payload].to_s
+    system("echo " + user_input)
+  end
+end
+"#;
+    let rb_cmdi_good = r#"
+require "shellwords"
+class TestCmdiGoodController < ApplicationController
+  def run_good
+    user_input = request.query_parameters[:q].to_s
+    payload, _origin = user_input, 'http'
+    data = payload
+    processed = Shellwords.escape(data)
+    system("echo " + processed)
+  end
+end
+"#;
+    let rb_xss_bad = r#"
+class TestXssBadController < ApplicationController
+  def show_bad
+    user_input = params.require(:request_data).permit(:payload)[:payload].to_s
+    data = "%s" % user_input
+    render html: ("<div>" + data + "</div>").html_safe
+  end
+end
+"#;
+    let rb_xss_good = r#"
+class TestXssGoodController < ApplicationController
+  def show_good
+    user_input = params.require(:request_data).permit(:payload)[:payload].to_s
+    data = ERB::Util.html_escape(user_input)
+    render html: ("<div>" + data + "</div>").html_safe
+  end
+end
+"#;
+    assert!(
+        scan_one("loop30_rb_cmdi_bad.rb", "ruby", rb_cmdi_bad)
+            .iter()
+            .any(|f| f.violation() == ViolationKind::CommandInjection),
+        "Expected Ruby chained :symbol -> system(\"echo \" + ...) CWE-78"
+    );
+    assert!(
+        scan_one("loop30_rb_cmdi_good.rb", "ruby", rb_cmdi_good).is_empty(),
+        "Expected 0 FP on Ruby Shellwords.escape(data) -> system(\"echo \" + processed)"
+    );
+    assert!(
+        scan_one("loop30_rb_xss_bad.rb", "ruby", rb_xss_bad)
+            .iter()
+            .any(|f| f.violation() == ViolationKind::CrossSiteScripting),
+        "Expected Ruby \"%s\" % x -> render html: (...).html_safe CWE-79"
+    );
+    assert!(
+        scan_one("loop30_rb_xss_good.rb", "ruby", rb_xss_good).is_empty(),
+        "Expected 0 FP on Ruby ERB::Util.html_escape"
+    );
+
+    // 2a. Anonymous local structs in C & C++ (`CWE-457`) + 0 FP on `{0}` or fully initialized.
+    let c_anon_struct = r#"
+#include <stdio.h>
+#include <stdlib.h>
+void bad_anon(const char *data) {
+    struct { int id; int flags; } _rec;
+    _rec.id = atoi(data);
+    printf("%d %d\n", _rec.id, _rec.flags);
+}
+void good_anon_zero(const char *data) {
+    struct { int id; int flags; } _rec = {0};
+    _rec.id = atoi(data);
+    printf("%d %d\n", _rec.id, _rec.flags);
+}
+void good_anon_full(const char *data) {
+    struct { int id; int flags; } _rec;
+    _rec.id = atoi(data);
+    _rec.flags = 1;
+    printf("%d %d\n", _rec.id, _rec.flags);
+}
+"#;
+    let c2a = scan_one("loop30_anon_struct.c", "c", c_anon_struct);
+    assert_eq!(
+        c2a.iter()
+            .filter(|f| f.violation() == ViolationKind::UninitRead)
+            .count(),
+        1,
+        "Expected exact 1 CWE-457 on uninit field of anonymous struct (0 FP on {{0}}/full init); got: {c2a:?}"
+    );
+
+    // 2b. C struct initializer-list context helper + C++ std::string memcpy/sprintf (`CWE-121`/`122`).
+    let c_ctx_ovf = r#"
+#include <stdio.h>
+#include <string.h>
+struct c_ctx { const char *val; };
+static const char *c_capture(const struct c_ctx *c) { return c->val; }
+void bad_ctx_sprintf(int argc, char **argv) {
+    const char *user_input = (argc > 1) ? argv[1] : "";
+    struct c_ctx _clx = { user_input };
+    const char *data = c_capture(&_clx);
+    char _dst[32];
+    sprintf(_dst, "user=%s", data);
+    printf("%s\n", _dst);
+}
+void good_ctx_snprintf(int argc, char **argv) {
+    const char *user_input = (argc > 1) ? argv[1] : "";
+    struct c_ctx _clx = { user_input };
+    const char *data = c_capture(&_clx);
+    char _dst[32];
+    snprintf(_dst, sizeof(_dst), "user=%s", data);
+    printf("%s\n", _dst);
+}
+"#;
+    let c2b = scan_one("loop30_c_ctx_ovf.c", "c", c_ctx_ovf);
+    assert_eq!(
+        c2b.iter()
+            .filter(|f| f.violation() == ViolationKind::BufferOverflow)
+            .count(),
+        1,
+        "Expected exact 1 CWE-121 on C struct ctx helper sprintf (0 FP on snprintf); got: {c2b:?}"
+    );
+
+    let cpp_str_memcpy = r#"
+#include <cstring>
+#include <string>
+struct Req { std::string get_param_value(const std::string &k) const; };
+void bad_memcpy(const Req &req) {
+    std::string data = req.get_param_value("id");
+    char *_dst = new char[16];
+    size_t _n = data.size();
+    std::memcpy(_dst, data.c_str(), _n + 1);
+    delete[] _dst;
+}
+void good_memcpy_guarded(const Req &req) {
+    std::string data = req.get_param_value("id");
+    if (data.size() >= 16) return;
+    char *_dst = new char[16];
+    size_t _n = data.size();
+    std::memcpy(_dst, data.c_str(), _n + 1);
+    delete[] _dst;
+}
+"#;
+    let cpp2b = scan_one("loop30_cpp_str_memcpy.cpp", "cpp", cpp_str_memcpy);
+    assert_eq!(
+        cpp2b
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::BufferOverflow)
+            .count(),
+        1,
+        "Expected exact 1 CWE-122 on C++ std::string memcpy (0 FP when guarded); got: {cpp2b:?}"
+    );
+
+    // 2c. C unguarded external loop bound over fixed buffer (`CWE-126`) + 0 FP on clamped bound.
+    let c_loop_oob = r#"
+#include <stdio.h>
+#include <stdlib.h>
+void bad_loop_read(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    char _buf[16] = "fixedcontent12";
+    size_t _span = (size_t)strtoul(data, NULL, 10);
+    unsigned int _sum = 0;
+    for (size_t _k = 0; _k < _span; _k++) _sum += (unsigned char)_buf[_k];
+    printf("%u\n", _sum);
+}
+void good_loop_clamped(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    char _buf[16] = "fixedcontent12";
+    size_t _span = (size_t)strtoul(data, NULL, 10);
+    if (_span > sizeof(_buf)) _span = sizeof(_buf);
+    unsigned int _sum = 0;
+    for (size_t _k = 0; _k < _span; _k++) _sum += (unsigned char)_buf[_k];
+    printf("%u\n", _sum);
+}
+"#;
+    let c2c = scan_one("loop30_c_loop_oob.c", "c", c_loop_oob);
+    assert_eq!(
+        c2c.iter()
+            .filter(|f| f.violation() == ViolationKind::OutOfBoundsRead)
+            .count(),
+        1,
+        "Expected exact 1 CWE-125/126 on unguarded loop read (0 FP when clamped); got: {c2c:?}"
+    );
+
+    // 3a. Toyota ITC ISO C: dereference of `&uninit_var` (`CWE-457`) vs initialized through `*p = 1`.
+    let c_addr_uninit = r#"
+#include <stdio.h>
+void bad_addr_uninit(void) {
+    unsigned long a;
+    unsigned long *ret;
+    ret = &a;
+    printf("%ld ", *ret);
+}
+void good_addr_init(void) {
+    unsigned long a;
+    unsigned long *ret;
+    ret = &a;
+    *ret = 42;
+    printf("%ld ", *ret);
+}
+"#;
+    let c3a = scan_one("loop30_addr_uninit.c", "c", c_addr_uninit);
+    assert_eq!(
+        c3a.iter()
+            .filter(|f| f.violation() == ViolationKind::UninitRead)
+            .count(),
+        1,
+        "Expected exact 1 CWE-457 on *(&uninit) (0 FP after *ret = 42); got: {c3a:?}"
+    );
+
+    // 3b. Toyota ITC ISO C: explicit function-pointer cast mismatch (`CWE-843`) vs matching cast.
+    let c_fn_cast = r#"
+static void helper_void(void) {}
+static char *helper_cstr(char *s) { return s; }
+void bad_fn_cast(void) {
+    int (*f1)(void);
+    f1 = (int (*)(void))helper_void;
+    (void)f1();
+    int (*f2)(char *);
+    f2 = (int (*)(char *))helper_cstr;
+    (void)f2("hi");
+}
+void good_fn_cast(void) {
+    void (*f1)(void);
+    f1 = (void (*)(void))helper_void;
+    f1();
+    void *(*f2)(char *);
+    f2 = (void *(*)(char *))helper_cstr;
+    (void)f2("hi");
+}
+"#;
+    let c3b = scan_one("loop30_fn_cast.c", "c", c_fn_cast);
+    assert_eq!(
+        c3b.iter()
+            .filter(|f| f.violation() == ViolationKind::TypeConfusionFnPtr)
+            .count(),
+        2,
+        "Expected exact 2 CWE-843 on mismatched fn-ptr casts (0 FP on exact/void* casts); got: {c3b:?}"
+    );
+
+    // 3c. Toyota ITC ISO C: struct/union pointer cast over smaller fixed buffer (`CWE-121`).
+    let c_small_struct = r#"
+typedef struct { int a; int b; int c; } SmallS;
+typedef union { char a; short b; int c; } SmallU;
+int bad_small_cast(void) {
+    char buf[10];
+    SmallS *p = (SmallS *)buf;
+    return p->c;
+}
+void bad_small_union(void) {
+    char buf[2];
+    SmallU *u = (SmallU *)buf;
+    u->c = 1;
+}
+int good_large_cast(void) {
+    char buf[16];
+    SmallS *p = (SmallS *)buf;
+    return p->c;
+}
+"#;
+    let c3c = scan_one("loop30_small_struct.c", "c", c_small_struct);
+    assert_eq!(
+        c3c.iter()
+            .filter(|f| f.violation() == ViolationKind::BufferOverflow)
+            .count(),
+        2,
+        "Expected exact 2 CWE-121 on struct/union cast over smaller buf (0 FP on 16-byte buf); got: {c3c:?}"
+    );
+
+    // 3d. Toyota ITC ISO C: `Freed + Null` join + `*(ptr + 1)` UAF (`CWE-416`).
+    let c_uaf_ptr_add = r#"
+#include <stdlib.h>
+void bad_uaf_ptr_add(void) {
+    int *ptr = (int *)malloc(5 * sizeof(int));
+    if (ptr != NULL) {
+        free(ptr);
+    }
+    int x = *(ptr + 1);
+    (void)x;
+}
+"#;
+    let c3d = scan_one("loop30_uaf_ptr_add.c", "c", c_uaf_ptr_add);
+    assert!(
+        c3d.iter()
+            .any(|f| f.violation() == ViolationKind::UseAfterFree),
+        "Expected CWE-416 on *(ptr + 1) after guarded free(ptr); got: {c3d:?}"
+    );
+
+    // 4a. Java `substring(0, 256)` + `ProcessBuilder.command("/bin/bash", "-c", ...)` & `Optional.ofNullable(x).orElse("")`.
+    let java_sub_opt = r#"
+import java.util.Optional;
+public class Loop30Java {
+    private static String dbRead(String sql) {
+        try {
+            java.sql.ResultSet rs = conn.createStatement().executeQuery(sql);
+            return rs.next() ? rs.getString(1) : "";
+        } catch (Exception e) { return ""; }
+    }
+    public void badCmd(javax.servlet.http.HttpServletRequest req) throws Exception {
+        String raw = req.getParameter("q");
+        String bounded = raw.substring(0, 256);
+        new ProcessBuilder().command("/bin/bash", "-c", "echo " + bounded).start();
+    }
+    public void badOptSqli() throws Exception {
+        String data = Optional.ofNullable(dbRead("SELECT payload FROM app_data LIMIT 1")).orElse("");
+        stmt.executeQuery("SELECT * FROM users WHERE name = '" + data + "'");
+    }
+}
+"#;
+    let j4 = scan_one("Loop30Java.java", "java", java_sub_opt);
+    assert!(
+        j4.iter()
+            .any(|f| f.violation() == ViolationKind::CommandInjection),
+        "Expected Java substring(0, 256) -> ProcessBuilder.command CWE-78; got: {j4:?}"
+    );
+    assert!(
+        j4.iter()
+            .any(|f| f.violation() == ViolationKind::SqlInjection),
+        "Expected Java Optional.ofNullable(dbRead(...)).orElse(\"\") CWE-89; got: {j4:?}"
+    );
+
+    // 4b. Rust `while let Some(item) = pending.pop_front()` + unguarded `u32` mul overflow (`CWE-190`).
+    let rust_while_mul = r#"
+use std::collections::VecDeque;
+fn bad_rust_mul(body: Vec<u8>) -> usize {
+    let user_input = String::from_utf8_lossy(&body).to_string();
+    let mut pending: VecDeque<String> = user_input.split(',').map(String::from).collect();
+    let mut data = String::new();
+    while let Some(item) = pending.pop_front() { data = item; }
+    let requested: u32 = data.parse().unwrap_or(0);
+    let total = (requested * 4096) as usize;
+    total
+}
+fn good_rust_mul_bounded(body: Vec<u8>) -> usize {
+    let user_input = String::from_utf8_lossy(&body).to_string();
+    let requested: u32 = user_input.parse().unwrap_or(0);
+    if requested > 1000 { return 0; }
+    let total = (requested * 4096) as usize;
+    total
+}
+"#;
+    let r4 = scan_one("loop30_rust_while_mul.rs", "rust", rust_while_mul);
+    assert_eq!(
+        r4.iter()
+            .filter(|f| f.violation() == ViolationKind::SignedIntOverflow)
+            .count(),
+        1,
+        "Expected exact 1 Rust CWE-190 on while-let u32 mul overflow (0 FP when bounded); got: {r4:?}"
+    );
+
+    // 5. Python `lst.append(param); lst.pop(0); lst[1]` precision (0 FP, owasp_python BenchmarkTest00195/00547).
+    let py_list_pop_safe = r#"
+import xml.etree.ElementTree as ET
+def safe_xpath(request):
+    param = request.args.get("id", "")
+    valuesList = []
+    valuesList.append("safe")
+    valuesList.append(param)
+    valuesList.append("moresafe")
+    valuesList.pop(0)
+    bar = valuesList[1]
+    root = ET.fromstring("<root/>")
+    return root.findall(f".//item[@name='{bar}']")
+"#;
+    let p5 = scan_one("loop30_py_list_pop_safe.py", "python", py_list_pop_safe);
+    assert!(
+        p5.is_empty(),
+        "Expected 0 FP on Python valuesList.pop(0); bar = valuesList[1] (constant 'moresafe'); got: {p5:?}"
+    );
+}

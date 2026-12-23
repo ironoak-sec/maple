@@ -99,6 +99,10 @@ pub struct FnSummary {
     pub preconds: Vec<ParamPrecond>,
     /// Direct wrapper calls applied to parameter 0 (for `Delta-WPDS` helper-extraction invariance).
     pub param_wrappers: BTreeSet<String>,
+    /// ISO C/C++ declared return type & parameter types for workspace-wide function-pointer cast verification (`CWE-843`).
+    pub fn_ret_ty: Option<String>,
+    pub fn_param_tys: Vec<Option<String>>,
+    pub fn_is_variadic: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -149,6 +153,39 @@ impl StructSchema {
                 self.struct_sizes.insert(cls.name.clone(), total_bytes);
             }
         }
+    }
+
+    /// Computes C ABI `(byte_offset, byte_end)` of `field_name` inside `struct_name` (respecting unions).
+    pub fn field_byte_range(&self, struct_name: &str, field_name: &str) -> Option<(i128, i128)> {
+        let fields_map = self.fields.get(struct_name)?;
+        let order = self.field_order.get(struct_name)?;
+        let is_union = self.union_types.contains(struct_name);
+        let mut offset = 0i128;
+        for fname in order {
+            let fty = fields_map.get(fname)?;
+            let elem_sz = fty.element_byte_size().unwrap_or(4) as i128;
+            let align = elem_sz.clamp(1, 8);
+            let f_sz = if let Some(len) = fty.fixed_array_len() {
+                (len as i128) * elem_sz
+            } else {
+                elem_sz
+            };
+            if is_union {
+                if fname == field_name {
+                    return Some((0, f_sz));
+                }
+            } else {
+                let rem = offset % align;
+                if rem != 0 {
+                    offset += align - rem;
+                }
+                if fname == field_name {
+                    return Some((offset, offset + f_sz));
+                }
+                offset += f_sz;
+            }
+        }
+        None
     }
 
     /// Fallback C++ struct/class data-member recovery when a class definition with inheritance
@@ -230,12 +267,20 @@ impl StructSchema {
                 && body_txt
                     .split_whitespace()
                     .next()
-                    .is_some_and(is_c_struct_kw)
+                    .is_some_and(|kw| is_c_struct_kw(kw) || is_c_union_kw(kw))
                 && let Some(lb) = body_txt.find('{')
                 && let Some(rb) = body_txt.rfind('}')
             {
+                if body_txt
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(is_c_union_kw)
+                {
+                    self.union_types.insert(typedef_name.clone());
+                }
                 let inner = &body_txt[lb + 1..rb];
                 let entry = self.fields.entry(typedef_name.clone()).or_default();
+                let order_entry = self.field_order.entry(typedef_name.clone()).or_default();
                 let mut total_bytes = 0usize;
                 let decls: Vec<&str> = inner
                     .split(';')
@@ -255,6 +300,9 @@ impl StructSchema {
                             parsed.element_byte_size().unwrap_or(8)
                         };
                         total_bytes += f_sz;
+                        if !order_entry.contains(&fname) {
+                            order_entry.push(fname.clone());
+                        }
                         entry.insert(fname, parsed);
                     }
                 }
@@ -292,15 +340,28 @@ impl StructSchema {
         let bytes = source.as_bytes();
         let n = bytes.len();
         let mut i = 0usize;
+        let mut brace_depth = 0usize;
         while i < n {
+            if bytes[i] == b'{' {
+                brace_depth += 1;
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'}' {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
             if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
                 let start = i;
                 while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
                 let tok = &source[start..i];
-                if is_c_union_kw(tok) {
-                    // Skip whitespace and optional union tag name before `{`.
+                let is_u = is_c_union_kw(tok);
+                let is_s = is_c_struct_kw(tok);
+                if is_u || is_s {
+                    // Skip whitespace and optional struct/union tag name before `{`.
                     let mut j = i;
                     while j < n && bytes[j].is_ascii_whitespace() {
                         j += 1;
@@ -314,48 +375,6 @@ impl StructSchema {
                         j += 1;
                     }
                     if j < n && bytes[j] == b'{' {
-                        if !tag_name.is_empty() {
-                            self.union_types.insert(tag_name.to_string());
-                        }
-                        let mut depth = 1usize;
-                        j += 1;
-                        while j < n && depth > 0 {
-                            match bytes[j] {
-                                b'{' => depth += 1,
-                                b'}' => depth -= 1,
-                                _ => {}
-                            }
-                            j += 1;
-                        }
-                        // Capture trailing `typedef union { ... } AliasName;`.
-                        while j < n && bytes[j].is_ascii_whitespace() {
-                            j += 1;
-                        }
-                        let alias_start = j;
-                        while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                            j += 1;
-                        }
-                        let alias = &source[alias_start..j];
-                        if !alias.is_empty() {
-                            self.union_types.insert(alias.to_string());
-                        }
-                        i = j;
-                        continue;
-                    }
-                } else if is_c_struct_kw(tok) {
-                    let mut j = i;
-                    while j < n && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    let tag_start = j;
-                    while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                        j += 1;
-                    }
-                    let tag_name = &source[tag_start..j];
-                    while j < n && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    if !tag_name.is_empty() && j < n && bytes[j] == b'{' {
                         let body_start = j + 1;
                         let mut depth = 1usize;
                         j += 1;
@@ -367,23 +386,63 @@ impl StructSchema {
                             }
                             j += 1;
                         }
-                        if depth == 0 && j > body_start {
-                            let inner = &source[body_start..j - 1];
-                            let order_entry =
-                                self.field_order.entry(tag_name.to_string()).or_default();
-                            for decl in inner.split(';').map(str::trim).filter(|d| !d.is_empty()) {
-                                if decl.contains('(') || decl.contains('{') {
-                                    continue;
-                                }
-                                let clean_decl = decl.split('=').next().unwrap_or(decl).trim();
-                                if let Some((_ty_s, fname)) = split_c_field_decl(clean_decl)
-                                    && !order_entry.contains(&fname)
+                        let body_end = j.saturating_sub(1);
+                        // Capture trailing `typedef struct/union { ... } AliasName;` at top-level.
+                        let mut k = j;
+                        while k < n && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        let alias_start = k;
+                        while k < n && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
+                            k += 1;
+                        }
+                        let alias = if brace_depth == 0 {
+                            &source[alias_start..k]
+                        } else {
+                            ""
+                        };
+                        let mut targets: Vec<&str> = Vec::new();
+                        if !tag_name.is_empty() {
+                            targets.push(tag_name);
+                        }
+                        if !alias.is_empty() && alias != tag_name {
+                            targets.push(alias);
+                        }
+                        if is_u {
+                            for t in &targets {
+                                self.union_types.insert((*t).to_string());
+                            }
+                        }
+                        if depth == 0 && body_end >= body_start && !targets.is_empty() {
+                            let inner = &source[body_start..body_end];
+                            for t in &targets {
+                                let order_entry =
+                                    self.field_order.entry((*t).to_string()).or_default();
+                                let mut entry = if language == "c" && tag_name.is_empty() {
+                                    Some(self.fields.entry((*t).to_string()).or_default())
+                                } else {
+                                    None
+                                };
+                                for decl in
+                                    inner.split(';').map(str::trim).filter(|d| !d.is_empty())
                                 {
-                                    order_entry.push(fname);
+                                    if decl.contains('(') || decl.contains('{') {
+                                        continue;
+                                    }
+                                    let clean_decl = decl.split('=').next().unwrap_or(decl).trim();
+                                    if let Some((ty_s, fname)) = split_c_field_decl(clean_decl) {
+                                        if !order_entry.contains(&fname) {
+                                            order_entry.push(fname.clone());
+                                        }
+                                        if let Some(ref mut flds) = entry {
+                                            flds.entry(fname)
+                                                .or_insert_with(|| parse_type(language, &ty_s));
+                                        }
+                                    }
                                 }
                             }
                         }
-                        i = j;
+                        i = k;
                         continue;
                     }
                 }
@@ -417,6 +476,9 @@ impl StructSchema {
         self.union_types.extend(other.union_types.iter().cloned());
     }
 }
+
+/// Resolved workspace C/C++ function signature `(return_type, param_types, is_variadic)`.
+pub type CFuncSig<'a> = (Option<&'a str>, &'a [Option<String>], bool);
 
 #[derive(Clone, Debug, Default)]
 pub struct SummaryTable {
@@ -452,6 +514,29 @@ impl SummaryTable {
             self.ambiguous_names.insert(summary.name.clone());
         }
         self.by_name.insert(summary.name.clone(), summary);
+    }
+
+    /// Resolves a C/C++ function's declared signature `(ret_ty, param_tys, is_variadic)` when all
+    /// workspace definitions of `fn_name` agree (handles sibling `_bad.c`/`_good.c` helper definitions cleanly).
+    pub fn lookup_c_sig(&self, fn_name: &str) -> Option<CFuncSig<'_>> {
+        let mut found: Option<CFuncSig<'_>> = None;
+        for ((_, cls, name), s) in &self.by_file {
+            if cls.is_none() && name == fn_name {
+                let sig = (
+                    s.fn_ret_ty.as_deref(),
+                    s.fn_param_tys.as_slice(),
+                    s.fn_is_variadic,
+                );
+                if let Some(prev) = found {
+                    if prev.0 != sig.0 || prev.1.len() != sig.1.len() || prev.2 != sig.2 {
+                        return None;
+                    }
+                } else {
+                    found = Some(sig);
+                }
+            }
+        }
+        found
     }
 
     /// File-preferring lookup: resolves same-file helpers (`badSource`/`goodG2BSource`/`badSink`)
@@ -910,10 +995,35 @@ fn summarize_fn(
     } else {
         None
     };
+    let fn_is_variadic = matches!(language, "c" | "cpp")
+        && source
+            .get(f.span.start as usize..f.span.end as usize)
+            .is_some_and(|s| s.split('{').next().unwrap_or(s).contains("..."));
+    let fn_ret_ty = if matches!(language, "c" | "cpp") {
+        extract_c_fn_ret_ty(source, f).or_else(|| f.return_ty.clone())
+    } else {
+        None
+    };
     let mut sum = FnSummary {
         file_id: gf.file_id,
         name: recovered_name.unwrap_or_else(|| f.name.clone()),
         class_name,
+        fn_ret_ty,
+        fn_param_tys: if matches!(language, "c" | "cpp") {
+            f.params
+                .iter()
+                .filter(|p| {
+                    !(p.ty.is_none() && {
+                        let pt = parse_type(language, &p.name);
+                        !pt.is_pointer() && matches!(pt.kind, ironoak_hir::HirTypeKind::Void)
+                    })
+                })
+                .map(|p| p.ty.clone())
+                .collect()
+        } else {
+            Vec::new()
+        },
+        fn_is_variadic,
         ..FnSummary::default()
     };
 
@@ -2294,4 +2404,29 @@ pub(crate) fn run_parallel<T: Send>(
     let mut flat: Vec<(usize, T)> = results.drain(..).flatten().collect();
     flat.sort_by_key(|(idx, _)| *idx);
     flat.into_iter().map(|(_, v)| v).collect()
+}
+
+/// Extracts the full declared ISO C/C++ return type (including pointer `*` declarator stars)
+/// preceding `f.name` in the function header, stripping leading `static`/`extern` qualifiers.
+fn extract_c_fn_ret_ty(source: &str, f: &HirFn) -> Option<String> {
+    if f.name.is_empty() {
+        return None;
+    }
+    let raw = source.get(f.span.start as usize..f.span.end as usize)?;
+    let hdr = raw.split('{').next()?;
+    let lp = hdr.find('(')?;
+    let before_lp = hdr[..lp].trim_end();
+    let before_name = before_lp.strip_suffix(f.name.as_str())?.trim();
+    if before_name.is_empty() {
+        return None;
+    }
+    let cleaned: Vec<&str> = before_name
+        .split_whitespace()
+        .filter(|tok| !maple_core::axioms::is_c_static_or_extern_kw(tok))
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.join(" "))
+    }
 }
