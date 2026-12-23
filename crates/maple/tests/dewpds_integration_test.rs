@@ -6760,3 +6760,369 @@ $res = eval($query);
         "Expected 0 FPs on top-level PHP %d sprintf eval; got: {pe_safe:?}"
     );
 }
+
+#[test]
+fn loop27_precision_and_recall_suite() {
+    // Part 1a: Go CWE-190 (`strconv.ParseInt(data, 10, 32)` -> `int32(qty) * const`) + safe upper-guarded counterpart.
+    let go_int190 = r#"package p
+import "strconv"
+func BadGoInt190(c *Ctx) int32 {
+    data := c.PostForm("qty")
+    quantity, err := strconv.ParseInt(data, 10, 32)
+    if err != nil { return 0 }
+    return int32(quantity) * 1999
+}
+func GoodGoInt190(c *Ctx) int32 {
+    data := c.PostForm("qty")
+    quantity, err := strconv.ParseInt(data, 10, 32)
+    if err != nil { return 0 }
+    if quantity < 0 || quantity > 1000 { return 0 }
+    return int32(quantity) * 1999
+}
+"#;
+    let g190 = scan_one("loop27_go_190.go", "go", go_int190);
+    assert_eq!(
+        g190.iter()
+            .filter(|f| f.violation() == ViolationKind::SignedIntOverflow)
+            .count(),
+        1,
+        "Expected exact 1 SignedIntOverflow in BadGoInt190 and 0 in GoodGoInt190; got: {g190:?}"
+    );
+
+    // Part 1b: Java CWE-190 (`Integer.parseInt(s)` -> `qty * 1250`) + safe upper-guarded counterpart.
+    let java_int190 = r#"
+class Loop27Java190 {
+    int bad(HttpServletRequest req) {
+        String raw = req.getParameter("qty");
+        int quantity = Integer.parseInt(raw);
+        int orderTotal = quantity * 1250;
+        return orderTotal;
+    }
+    int good(HttpServletRequest req) {
+        String raw = req.getParameter("qty");
+        int quantity = Integer.parseInt(raw);
+        if (quantity < 0 || quantity > 10000) return 0;
+        int orderTotal = quantity * 1250;
+        return orderTotal;
+    }
+}
+"#;
+    let j190 = scan_one("Loop27Java190.java", "java", java_int190);
+    assert_eq!(
+        j190.iter()
+            .filter(|f| f.violation() == ViolationKind::SignedIntOverflow)
+            .count(),
+        1,
+        "Expected exact 1 SignedIntOverflow in Loop27Java190.bad and 0 in good; got: {j190:?}"
+    );
+
+    // Part 1c: JS/TS CWE-190 (`parseInt(data, 10)` -> `(count * 64) >>> 0`) + safe upper-guarded counterpart.
+    let js_int190 = r#"
+function badJs190(req) {
+    const data = req.query.count;
+    const recordCount = parseInt(String(data), 10);
+    return new ArrayBuffer((recordCount * 64) >>> 0);
+}
+function goodJs190(req) {
+    const data = req.query.count;
+    const recordCount = parseInt(String(data), 10);
+    if (recordCount < 0 || recordCount > 1024) return null;
+    return new ArrayBuffer((recordCount * 64) >>> 0);
+}
+"#;
+    let js190 = scan_one("loop27_js_190.js", "javascript", js_int190);
+    assert_eq!(
+        js190
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::SignedIntOverflow)
+            .count(),
+        1,
+        "Expected exact 1 SignedIntOverflow in badJs190 and 0 in goodJs190; got: {js190:?}"
+    );
+
+    // Part 1d: C `argv[1]` -> `atoi` CWE-190 + safe upper-guarded counterpart + 0 FP on internal `const char *` helper.
+    let c_int190 = r#"
+#include <stdlib.h>
+struct payload_s { const char *value; };
+void bad_c190(int argc, char **argv) {
+    const char *user_input = (argc > 1) ? argv[1] : "";
+    struct payload_s pd;
+    pd.value = user_input;
+    const char *data = pd.value;
+    int count = atoi(data);
+    int bytes = count * 64;
+    (void)bytes;
+}
+void good_c190(int argc, char **argv) {
+    const char *user_input = (argc > 1) ? argv[1] : "";
+    int count = atoi(user_input);
+    if (count < 0 || count > 1000) return;
+    int bytes = count * 64;
+    (void)bytes;
+}
+int internal_helper(const char *s) {
+    int n = my_len(s);
+    return n + 1;
+}
+"#;
+    let c190 = scan_one("loop27_c_190.c", "c", c_int190);
+    assert_eq!(
+        c190.iter()
+            .filter(|f| f.violation() == ViolationKind::SignedIntOverflow)
+            .count(),
+        1,
+        "Expected exact 1 SignedIntOverflow in bad_c190 and 0 in good_c190/internal_helper; got: {c190:?}"
+    );
+
+    // Part 1e: Rust `u32` `parse().unwrap_or(0)` CWE-190 + safe upper-guarded counterpart.
+    let rs_int190 = r#"
+pub fn bad_rs190(req: &Request) -> u32 {
+    let data = req.header("qty");
+    let qty: u32 = data.parse().unwrap_or(0);
+    qty * 1999
+}
+pub fn good_rs190(req: &Request) -> u32 {
+    let data = req.header("qty");
+    let qty: u32 = data.parse().unwrap_or(0);
+    if qty > 1000 { return 0; }
+    qty * 1999
+}
+"#;
+    let r190 = scan_one("loop27_rs_190.rs", "rust", rs_int190);
+    assert_eq!(
+        r190.iter()
+            .filter(|f| f.violation() == ViolationKind::SignedIntOverflow)
+            .count(),
+        1,
+        "Expected exact 1 SignedIntOverflow in bad_rs190 and 0 in good_rs190; got: {r190:?}"
+    );
+
+    // Part 1f: Python `ctypes.c_int32(int(data) * 16)` CWE-190 + safe bounded counterpart.
+    let py_int190 = r#"
+import ctypes
+def bad_py190(data):
+    qty = int(data)
+    return ctypes.c_int32(qty * 16)
+
+def good_py190(data):
+    qty = int(data)
+    if qty < 0 or qty > 1000:
+        return 0
+    return ctypes.c_int32(qty * 16)
+"#;
+    let p190 = scan_one("loop27_py_190.py", "python", py_int190);
+    assert_eq!(
+        p190.iter()
+            .filter(|f| f.violation() == ViolationKind::SignedIntOverflow)
+            .count(),
+        1,
+        "Expected exact 1 SignedIntOverflow in bad_py190 and 0 in good_py190; got: {p190:?}"
+    );
+
+    // Part 1g: PHP `(int) ($records * 16)` & `pack('l', $req + 1)` CWE-190 + safe `max(0, min((int)$data, 1048576))` counterpart.
+    let php_int190 = r#"<?php
+function bad_php190($request) {
+    $userInput = $request->cookie('n', '');
+    $records = (int) $userInput;
+    return str_repeat("\0", (int) ($records * 16));
+}
+function bad_php190_pack($request) {
+    $userInput = $request->header('X-N', '');
+    $requested = (int) $userInput;
+    return unpack('l', pack('l', $requested + 1))[1];
+}
+function good_php190($request) {
+    $userInput = $request->header('X-N', '');
+    $clamped = max(0, min((int)$userInput, 1048576));
+    $records = (int) $clamped;
+    return str_repeat("\0", (int) ($records * 16));
+}
+"#;
+    let ph190 = scan_one("loop27_php_190.php", "php", php_int190);
+    assert_eq!(
+        ph190
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::SignedIntOverflow)
+            .count(),
+        2,
+        "Expected exact 2 SignedIntOverflow in bad_php190/bad_php190_pack and 0 in good_php190; got: {ph190:?}"
+    );
+
+    // Part 2: CWE-78 — JS NUL-only regex deletion + `{ shell: true }`, Python `shell=True`, C++ `sh -c` argv vector.
+    let js_cmdi = r#"
+function badJsCmdi(req) {
+    const raw = req.query.q;
+    const data = String(raw).replace(/\u0000/g, "");
+    cp.execSync("echo " + data, { shell: true });
+}
+function goodJsCmdi(req) {
+    const raw = req.query.q;
+    const safe = String(raw).replace(/"/g, '""');
+    cp.execSync("echo " + safe, { shell: true });
+}
+"#;
+    let jsc = scan_one("loop27_js_cmdi.js", "javascript", js_cmdi);
+    assert_eq!(
+        jsc.iter()
+            .filter(|f| f.violation() == ViolationKind::CommandInjection)
+            .count(),
+        1,
+        "Expected exact 1 CommandInjection in badJsCmdi and 0 in goodJsCmdi; got: {jsc:?}"
+    );
+
+    let py_cmdi = r#"
+import subprocess
+def bad_py_cmdi():
+    data = request.GET.get("q", "")
+    subprocess.run("echo " + str(data), shell=True)
+
+def good_py_cmdi():
+    data = request.GET.get("q", "")
+    subprocess.run(["echo", str(data)], shell=False)
+"#;
+    let pyc = scan_one("loop27_py_cmdi.py", "python", py_cmdi);
+    assert_eq!(
+        pyc.iter()
+            .filter(|f| f.violation() == ViolationKind::CommandInjection)
+            .count(),
+        1,
+        "Expected exact 1 CommandInjection in bad_py_cmdi and 0 in good_py_cmdi; got: {pyc:?}"
+    );
+
+    let cpp_cmdi = r#"
+#include <string>
+#include <cstdlib>
+void bad_cpp_cmdi() {
+    const char *env = std::getenv("APP_INPUT");
+    std::string data = env ? std::string(env) : std::string();
+    const char *argv_sh[] = { "sh", "-c", data.c_str(), nullptr };
+    (void)argv_sh;
+}
+void good_cpp_cmdi() {
+    const char *argv_sh[] = { "sh", "-c", "echo ok", nullptr };
+    (void)argv_sh;
+}
+"#;
+    let cppc = scan_one("loop27_cpp_cmdi.cpp", "cpp", cpp_cmdi);
+    assert_eq!(
+        cppc.iter()
+            .filter(|f| f.violation() == ViolationKind::CommandInjection)
+            .count(),
+        1,
+        "Expected exact 1 CommandInjection in bad_cpp_cmdi and 0 in good_cpp_cmdi; got: {cppc:?}"
+    );
+
+    // Part 3: CWE-79 & C++ CWE-643 — PHP Blade `{!! $v !!}` + `htmlspecialchars` 0-FP, Python `Template(...).render(Context(...))` + `','.join(parts)` + `html.escape` 0-FP, C++ `extern "C"` XPath.
+    let php_xss = r#"<?php
+function bad_php_blade($request) {
+    $data = $request->input('c', '');
+    return Blade::render('<div class="comment">{!! $comment !!}</div>', ['comment' => $data]);
+}
+function good_php_htmlspecialchars($request) {
+    $userInput = $request->header('X-Custom-Header', '');
+    $data = '';
+    foreach (explode(',', $userInput) as $token) { $data = $token; }
+    $processed = htmlspecialchars($data, ENT_QUOTES, 'UTF-8');
+    return response('<div>' . $processed . '</div>')->header('Content-Type', 'text/html');
+}
+"#;
+    let phx = scan_one("loop27_php_xss.php", "php", php_xss);
+    assert_eq!(
+        phx.iter()
+            .filter(|f| f.violation() == ViolationKind::CrossSiteScripting)
+            .count(),
+        1,
+        "Expected exact 1 CrossSiteScripting in bad_php_blade and 0 in good_php_htmlspecialchars; got: {phx:?}"
+    );
+
+    let py_xss = r#"
+import html
+def bad_py_tpl():
+    raw = request.META.get('HTTP_X_CUSTOM', '')
+    parts = []
+    for tok in str(raw).split(','):
+        parts.append(tok.strip())
+    data = ','.join(parts)
+    return Template('<div>{{ value|safe }}</div>').render(Context({'value': str(data)}))
+
+def good_py_escaped():
+    raw = request.META.get('HTTP_X_CUSTOM', '')
+    parts = []
+    for tok in str(raw).split(','):
+        parts.append(tok.strip())
+    data = ','.join(parts)
+    processed = html.escape(data)
+    return HttpResponse('<div>' + str(processed) + '</div>')
+"#;
+    let pyx = scan_one("loop27_py_xss.py", "python", py_xss);
+    assert_eq!(
+        pyx.iter()
+            .filter(|f| f.violation() == ViolationKind::CrossSiteScripting)
+            .count(),
+        1,
+        "Expected exact 1 CrossSiteScripting in bad_py_tpl and 0 in good_py_escaped; got: {pyx:?}"
+    );
+
+    let cpp_xpath = r#"
+#include <string>
+#include <cstdlib>
+extern "C" void *xmlXPathEval(const unsigned char *str, void *ctx);
+void bad_cpp_xpath(void *ctx) {
+    const char *env = std::getenv("APP_INPUT");
+    std::string data = env ? std::string(env) : std::string();
+    std::string xexpr = std::string("//user[@name='") + data + "']";
+    void *obj = xmlXPathEval(reinterpret_cast<const unsigned char *>(xexpr.c_str()), ctx);
+    (void)obj;
+}
+void good_cpp_xpath(void *ctx) {
+    std::string xexpr = "//user[@name='admin']";
+    void *obj = xmlXPathEval(reinterpret_cast<const unsigned char *>(xexpr.c_str()), ctx);
+    (void)obj;
+}
+"#;
+    let cxp = scan_one("loop27_cpp_xpath.cpp", "cpp", cpp_xpath);
+    assert_eq!(
+        cxp.iter()
+            .filter(|f| f.violation() == ViolationKind::XPathInjection)
+            .count(),
+        1,
+        "Expected exact 1 XPathInjection in bad_cpp_xpath and 0 in good_cpp_xpath; got: {cxp:?}"
+    );
+
+    // Part 4: Python 3.10 `match`/`case` with `|` or-pattern + constant string indexing `"ABC"[0]`.
+    let py_match = r#"
+def bad_py_match():
+    param = request.form.get("k")
+    possible = "ABC"
+    guess = possible[0]
+    match guess:
+        case 'A' | 'D':
+            bar = param
+        case 'B':
+            bar = 'safe'
+        case _:
+            bar = 'safe'
+    return HttpResponse('<div>' + str(bar) + '</div>')
+
+def good_py_match():
+    param = request.form.get("k")
+    possible = "ABC"
+    guess = possible[1]
+    match guess:
+        case 'A' | 'D':
+            bar = param
+        case 'B':
+            bar = 'safe'
+        case _:
+            bar = 'safe'
+    return HttpResponse('<div>' + str(bar) + '</div>')
+"#;
+    let pym = scan_one("loop27_py_match.py", "python", py_match);
+    assert_eq!(
+        pym.iter()
+            .filter(|f| f.violation() == ViolationKind::CrossSiteScripting)
+            .count(),
+        1,
+        "Expected exact 1 CrossSiteScripting in bad_py_match (arm 'A'|'D') and 0 in good_py_match (arm 'B'); got: {pym:?}"
+    );
+}

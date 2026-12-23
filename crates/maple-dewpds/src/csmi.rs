@@ -793,15 +793,42 @@ fn starts_with_html_tag(s: &str) -> bool {
 }
 
 /// Pure template-syntax oracle: extracts variable names rendered through `{{ expr | safe }}`
-/// inside a literal HTML element so the caller can verify whether the bound value is still raw external.
+/// or `{!! $var !!}` raw unescaped delimiters inside a literal HTML element so the caller can
+/// verify whether the bound value is still raw external.
 pub fn extract_unescaped_html_template_vars(lit: &str) -> Vec<String> {
     let mut vars = Vec::new();
-    if !lit.contains("{{") || !lit.contains("}}") || !has_real_html_open_tag(lit) {
+    let has_mustache = lit.contains("{{") && lit.contains("}}");
+    let has_raw_bang = lit.contains("{!!") && lit.contains("!!}");
+    if (!has_mustache && !has_raw_bang) || !has_real_html_open_tag(lit) {
         return vars;
     }
     let bytes = lit.as_bytes();
     let mut i = 0usize;
     while i + 1 < bytes.len() {
+        if i + 2 < bytes.len() && bytes[i] == b'{' && bytes[i + 1] == b'!' && bytes[i + 2] == b'!' {
+            let start = i + 3;
+            let mut j = start;
+            while j + 2 < bytes.len()
+                && !(bytes[j] == b'!' && bytes[j + 1] == b'!' && bytes[j + 2] == b'}')
+            {
+                j += 1;
+            }
+            if j + 2 < bytes.len() {
+                let expr_s = std::str::from_utf8(&bytes[start..j])
+                    .unwrap_or("")
+                    .trim()
+                    .trim_start_matches('$');
+                let root_var = expr_s
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("");
+                if !root_var.is_empty() {
+                    vars.push(root_var.to_string());
+                }
+                i = j + 3;
+                continue;
+            }
+        }
         if bytes[i] == b'{' && bytes[i + 1] == b'{' {
             let start = i + 2;
             let mut j = start;
@@ -839,13 +866,36 @@ pub fn extract_unescaped_html_template_vars(lit: &str) -> Vec<String> {
     vars
 }
 
-/// Checks a template rendering call (`renderString("<div ...>{{ bio | safe }}</div>", { bio: v })`
-/// or `render_template_string("...{{ bio | safe }}...", bio=v)`) and certifies `CrossSiteScripting`
-/// ONLY when the bound context value is raw external (NOT sanitized via `passed_opaque_call`!).
+/// Checks a template rendering call (`renderString("<div ...>{{ bio | safe }}</div>", { bio: v })`,
+/// `render_template_string("...{{ bio | safe }}...", bio=v)`, or `Blade::render("...{!! $v !!}...", ['v' => $d])`)
+/// and certifies `CrossSiteScripting` ONLY when the bound context value is raw external (NOT sanitized via `passed_opaque_call`!).
 pub fn check_unescaped_html_template_call(
     lit: &str,
     args: &[ironoak_hir::HirArg],
     arg_vals: &[AbstractVal],
+    span: Span,
+    out: &mut Vec<RawFinding>,
+) {
+    check_unescaped_html_template_impl(lit, args, arg_vals, 1, span, out);
+}
+
+/// Receiver-template variant (`Template("...{{ v | safe }}...").render(Context({'v': d}))`)
+/// where all arguments (`0..N`) carry template context bindings.
+pub fn check_unescaped_html_template_binding(
+    lit: &str,
+    args: &[ironoak_hir::HirArg],
+    arg_vals: &[AbstractVal],
+    span: Span,
+    out: &mut Vec<RawFinding>,
+) {
+    check_unescaped_html_template_impl(lit, args, arg_vals, 0, span, out);
+}
+
+fn check_unescaped_html_template_impl(
+    lit: &str,
+    args: &[ironoak_hir::HirArg],
+    arg_vals: &[AbstractVal],
+    skip_n: usize,
     span: Span,
     out: &mut Vec<RawFinding>,
 ) {
@@ -864,7 +914,7 @@ pub fn check_unescaped_html_template_call(
         if var.is_empty() {
             continue;
         }
-        for (a, av) in args.iter().skip(1).zip(arg_vals.iter().skip(1)) {
+        for (a, av) in args.iter().skip(skip_n).zip(arg_vals.iter().skip(skip_n)) {
             if a.name.as_deref() == Some(var.as_str()) {
                 matched_any_binding = true;
                 if is_raw_ext(av) {
@@ -884,7 +934,7 @@ pub fn check_unescaped_html_template_call(
     } else {
         arg_vals
             .iter()
-            .skip(1)
+            .skip(skip_n)
             .any(|av| is_raw_ext(av) || av.map_entries.values().any(|mv| is_raw_ext(mv)))
     };
     if should_fire {
@@ -894,7 +944,7 @@ pub fn check_unescaped_html_template_call(
             rule_tag: "tier1_html_unescaped_template_filter".to_string(),
             span,
             line_override: None,
-            message: "Tier-1 HTML template: unescaped `|safe` filter renders raw external data inside HTML tag"
+            message: "Tier-1 HTML template: unescaped template delimiter/filter renders raw external data inside HTML tag"
                 .to_string(),
         });
     }
@@ -907,6 +957,29 @@ pub fn check_html_template_breakout(
     language: &str,
     tpl: &StringTemplate,
     in_repr_or_str: bool,
+    span: Span,
+    out: &mut Vec<RawFinding>,
+) {
+    check_html_template_breakout_impl(language, tpl, in_repr_or_str, false, span, out);
+}
+
+/// Explicit HTML-MIME / PHP-echo variant of `check_html_template_breakout`: permits `FreshExt`
+/// holes when the sink is explicitly known to emit `text/html` or PHP `echo`/`print`, while
+/// still requiring BOTH a leading HTML tag AND a closing tag / attribute (`<div>...</div>`).
+pub fn check_html_template_breakout_explicit_html(
+    language: &str,
+    tpl: &StringTemplate,
+    span: Span,
+    out: &mut Vec<RawFinding>,
+) {
+    check_html_template_breakout_impl(language, tpl, false, true, span, out);
+}
+
+fn check_html_template_breakout_impl(
+    language: &str,
+    tpl: &StringTemplate,
+    in_repr_or_str: bool,
+    explicit_html_sink: bool,
     span: Span,
     out: &mut Vec<RawFinding>,
 ) {
@@ -933,7 +1006,8 @@ pub fn check_html_template_breakout(
                 if seg.is_direct_raw() {
                     has_direct_hole = true;
                     holes.push((idx, alphabet.may, false));
-                } else if !matches!(language, "c" | "cpp" | "php" | "php_only")
+                } else if (explicit_html_sink
+                    || !matches!(language, "c" | "cpp" | "php" | "php_only"))
                     && seg.is_sql_ldap_xpath_raw()
                 {
                     has_fresh_hole = true;
@@ -998,10 +1072,14 @@ pub fn check_html_template_breakout(
                 .map(|p| &before_hole[p..])
                 .unwrap_or("");
             match quote_context_before(tag_tail) {
-                QuoteCtx::DoubleQuoted if is_fresh && cs.contains(CharSet::DOUBLE_QUOTE) => {
+                QuoteCtx::DoubleQuoted
+                    if (is_fresh || explicit_html_sink) && cs.contains(CharSet::DOUBLE_QUOTE) =>
+                {
                     "\" onerror=\"x"
                 }
-                QuoteCtx::SingleQuoted if is_fresh && cs.contains(CharSet::SINGLE_QUOTE) => {
+                QuoteCtx::SingleQuoted
+                    if (is_fresh || explicit_html_sink) && cs.contains(CharSet::SINGLE_QUOTE) =>
+                {
                     "' onerror='x"
                 }
                 QuoteCtx::Unquoted if cs.contains(CharSet::LT) && cs.contains(CharSet::GT) => {
@@ -1418,6 +1496,25 @@ pub fn check_shell_template_breakout(
     out: &mut Vec<RawFinding>,
 ) {
     let StringTemplate::Template(segs) = tpl else {
+        if is_explicit_shell_vector
+            && matches!(language, "c" | "cpp")
+            && tpl.is_sql_ldap_xpath_raw()
+            && !tpl.passed_opaque_call()
+            && (tpl.charset().contains(CharSet::SEMI)
+                || tpl.charset().contains(CharSet::PIPE)
+                || tpl.charset().contains(CharSet::AMP_DOLLAR)
+                || tpl.charset().contains(CharSet::BACKTICK))
+        {
+            out.push(RawFinding {
+                layer: AnalysisLayer::CsmiTier1,
+                violation: ViolationKind::CommandInjection,
+                rule_tag: "csmi_m3_shell_vector_raw".to_string(),
+                span,
+                line_override: None,
+                message: "[CWE-78] CSMI M3: unescaped external string passed directly as POSIX shell `-c` command"
+                    .to_string(),
+            });
+        }
         return;
     };
     let has_ctrl_op = has_unquoted_shell_control_op(segs);

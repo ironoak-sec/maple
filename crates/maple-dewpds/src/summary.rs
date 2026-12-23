@@ -729,6 +729,9 @@ fn summarize_file_fns(
     }
     let mut out = Vec::with_capacity(all_fns.len());
     for (cls_name, f) in all_fns {
+        if matches!(gf.language, "c" | "cpp") && f.body.is_empty() {
+            continue;
+        }
         let ctor_fields = cls_name
             .as_deref()
             .filter(|cn| !is_class_ctor_name(cn, &f.name))

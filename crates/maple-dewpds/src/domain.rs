@@ -1444,7 +1444,11 @@ impl StringTemplate {
             (Self::Const(a), t @ Self::Template(segs))
             | (t @ Self::Template(segs), Self::Const(a))
                 if a.is_empty()
-                    || matches!(segs.first(), Some(TemplateSeg::Lit(prefix)) if prefix == a) =>
+                    || matches!(
+                        segs.first(),
+                        Some(TemplateSeg::Lit(prefix))
+                            if prefix == a || (!prefix.is_empty() && a.starts_with(prefix))
+                    ) =>
             {
                 t.clone()
             }
@@ -1877,6 +1881,10 @@ impl AbstractVal {
             heap_escaped: self.heap_escaped || other.heap_escaped,
             map_entries,
             list_elems: if self.list_elems == other.list_elems {
+                self.list_elems.clone()
+            } else if self.list_elems.is_empty() && other.list_elems.len() <= 16 {
+                other.list_elems.clone()
+            } else if other.list_elems.is_empty() && self.list_elems.len() <= 16 {
                 self.list_elems.clone()
             } else if self.list_elems.len() == other.list_elems.len()
                 && !self.list_elems.is_empty()

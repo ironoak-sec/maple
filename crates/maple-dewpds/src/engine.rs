@@ -29,8 +29,10 @@ use maple_core::{AnalysisLayer, GraphFile, HeaderTable, ScanConfig, ViolationKin
 
 use crate::csmi::{
     FmtSlotKind, apply_brace_template, apply_format_dict, apply_format_template,
-    check_html_template_breakout, check_php_html_echo, check_shell_template_breakout,
-    check_sql_template_breakout, check_unescaped_html_template_call, parse_format_literal,
+    check_html_template_breakout, check_html_template_breakout_explicit_html, check_php_html_echo,
+    check_shell_template_breakout, check_sql_template_breakout,
+    check_unescaped_html_template_binding, check_unescaped_html_template_call,
+    extract_unescaped_html_template_vars, parse_format_literal,
 };
 use crate::domain::{
     AbstractVal, AllocOrigin, CharSet, DualAlphabet, DualInterval, Env, GuardWorld, INF, Interval,
@@ -1119,6 +1121,48 @@ fn analyze_function(
                     av.alloc_origin = cp.alloc_origin;
                 }
             }
+            env.vars.insert(pname.to_string(), av);
+        }
+    }
+    // ISO C++ namespace-qualified parameter recovery (`void f(const httplib::Request &req, ...)`):
+    // bind any parameter whose `::`-qualified type was omitted from `f.params`!
+    if language == "cpp"
+        && let Some(sig) = source
+            .get(f.span.start as usize..f.span.end as usize)
+            .and_then(|s| s.split('{').next())
+        && sig.contains("::")
+        && let Some(lp) = sig.find('(')
+        && let Some(rp) = sig.rfind(')')
+        && rp > lp
+    {
+        for (idx, part) in split_top_level_commas(&sig[lp + 1..rp])
+            .into_iter()
+            .enumerate()
+        {
+            let before_eq = part.split('=').next().unwrap_or(part).trim();
+            if before_eq.is_empty() || before_eq == "..." || !before_eq.contains("::") {
+                continue;
+            }
+            let pname = before_eq
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .find(|t| !t.is_empty())
+                .unwrap_or("");
+            if pname.is_empty()
+                || env.vars.contains_key(pname)
+                || !pname
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            {
+                continue;
+            }
+            let ty_str = before_eq.strip_suffix(pname).unwrap_or(before_eq).trim();
+            if ty_str.is_empty() || !ty_str.contains("::") {
+                continue;
+            }
+            let parsed = normalize_hir_type(language, parse_type(language, ty_str));
+            let mut av = AbstractVal::entry_param(Some(parsed));
+            av.param_tag = Some(idx);
             env.vars.insert(pname.to_string(), av);
         }
     }
@@ -2556,6 +2600,7 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                 }
                 if ctx.emit_findings && raw.contains('(') && raw.contains(')') {
                     check_cpp_unresolved_decl_wide_cast(raw, *span, env, ctx);
+                    check_cpp_unresolved_decl_call_templates(raw, *span, env, ctx);
                 }
             }
             if matches!(ctx.language, "c" | "cpp")
@@ -2573,12 +2618,26 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
             }
             // Go `(T, error)` multi-value declaration: `v, err := f(...)` or `v, _ := f(...)`.
             if ctx.language == "go"
-                && let HirTarget::Destructure(items) = target
-                && items.len() == 2
                 && let Some(init_expr) = init
             {
-                exec_go_tuple_bind(items, init_expr, *span, env, ctx);
-                return;
+                if let HirTarget::Destructure(items) = target
+                    && items.len() == 2
+                {
+                    exec_go_tuple_bind(items, init_expr, *span, env, ctx);
+                    return;
+                }
+                if let HirTarget::Ident(_) = target
+                    && matches!(init_expr, HirExpr::Call { .. })
+                    && ctx
+                        .graph_file
+                        .source
+                        .get(span.start as usize..init_expr.span().start as usize)
+                        .is_some_and(|lhs| lhs.contains(','))
+                {
+                    let items = [target.clone(), HirTarget::Wildcard];
+                    exec_go_tuple_bind(&items, init_expr, *span, env, ctx);
+                    return;
+                }
             }
             let parsed_ty = ty.as_deref().map(|t| {
                 let mut pt = normalize_hir_type(ctx.language, parse_type(ctx.language, t));
@@ -2645,6 +2704,26 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                     && let Some(ref pty) = parsed_ty
                 {
                     maybe_apply_w2a_strict(init_expr, pty, ctx.language, env, &mut v);
+                }
+                // Rust typed external string-to-integer parse (`let x: u32 = data.parse().unwrap_or(0);`):
+                // chained 0-arg method on `FreshExt` string + 1-arg constant numeric fallback into fixed-width int.
+                if ctx.language == "rust"
+                    && v.num.as_exact().is_none()
+                    && let Some(ref pty) = parsed_ty
+                    && let Some((t_min, t_max, bits)) = primitive_type_bounds(pty, "rust")
+                    && rust_expr_is_ext_str_parse_fallback(init_expr, env)
+                {
+                    v.parse_witness = true;
+                    v.feasible_core = Some(Interval::range(t_min, t_max));
+                    v.neg_witness = t_min < 0;
+                    v.maybe_zero_fallthrough = t_min <= 0 && t_max >= 0;
+                    v.checked_lower_nonneg = t_min >= 0;
+                    v.checked_upper = false;
+                    v.checked_nonzero = false;
+                    if pty.is_signed_int() == Some(true) {
+                        v.signed_bits = Some(bits);
+                    }
+                    v.is_64bit = bits >= 64;
                 }
                 // C++ aggregate brace initialization (`Payload _pd = {user_input};` or `Payload _pd{user_input};`).
                 if ctx.language == "cpp" {
@@ -2753,13 +2832,25 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
             {
                 return;
             }
-            if ctx.language == "go"
-                && matches!(op, AssignOp::Assign)
-                && let HirTarget::Destructure(items) = target
-                && items.len() == 2
-            {
-                exec_go_tuple_bind(items, value, *span, env, ctx);
-                return;
+            if ctx.language == "go" && matches!(op, AssignOp::Assign) {
+                if let HirTarget::Destructure(items) = target
+                    && items.len() == 2
+                {
+                    exec_go_tuple_bind(items, value, *span, env, ctx);
+                    return;
+                }
+                if let HirTarget::Ident(_) = target
+                    && matches!(value, HirExpr::Call { .. })
+                    && ctx
+                        .graph_file
+                        .source
+                        .get(span.start as usize..value.span().start as usize)
+                        .is_some_and(|lhs| lhs.contains(','))
+                {
+                    let items = [target.clone(), HirTarget::Wildcard];
+                    exec_go_tuple_bind(&items, value, *span, env, ctx);
+                    return;
+                }
             }
             let before_assign = ctx.findings.len();
             exec_assign(target, *op, value, *span, env, ctx);
@@ -2839,6 +2930,32 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                 env.local_vars.insert(fp_name.clone());
                 env.set_var_with_worlds(fp_name, av);
                 return;
+            }
+            // Python augmented assignment `x += rhs` lowers the RHS `starred_expressions` as `HirStmt::Expr`:
+            // recover the LHS target immediately preceding `+=` (including `x += (\n rhs \n)`).
+            if ctx.language == "python"
+                && !matches!(expr, HirExpr::AssignExpr { .. })
+                && let Some(src_prefix) = ctx.graph_file.source.get(..span.start as usize)
+                && let Some(lhs_raw) = src_prefix
+                    .trim_end()
+                    .trim_end_matches('(')
+                    .trim_end()
+                    .strip_suffix("+=")
+            {
+                let lhs_var = lhs_raw.rsplit('\n').next().unwrap_or(lhs_raw).trim();
+                if !lhs_var.is_empty()
+                    && lhs_var
+                        .bytes()
+                        .next()
+                        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                    && lhs_var
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    let target = HirTarget::Ident(lhs_var.to_string());
+                    exec_assign(&target, AssignOp::AddAssign, expr, *span, env, ctx);
+                    return;
+                }
             }
             if let HirExpr::Call {
                 callee,
@@ -2973,7 +3090,60 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
             exec_stmts(resources, env, ctx);
             exec_stmts(body, env, ctx);
         }
-        HirStmt::Defer { body, .. } | HirStmt::Block { stmts: body, .. } => {
+        HirStmt::Defer { body, .. } => {
+            exec_stmts(body, env, ctx);
+        }
+        HirStmt::Block { stmts: body, span } => {
+            if ctx.language == "cpp"
+                && ctx.in_top_level
+                && let Some(pre) = ctx
+                    .graph_file
+                    .source
+                    .get((span.start as usize).saturating_sub(256)..span.start as usize)
+                && let Some(rp_trim) = pre.trim_end().strip_suffix(')')
+                && let Some(lp) = rp_trim.rfind('(')
+                && rp_trim[lp + 1..].contains("::")
+            {
+                let mut fn_env = env.clone();
+                let mut bound_any = false;
+                for (idx, part) in split_top_level_commas(&rp_trim[lp + 1..])
+                    .into_iter()
+                    .enumerate()
+                {
+                    let before_eq = part.split('=').next().unwrap_or(part).trim();
+                    if before_eq.is_empty() || before_eq == "..." {
+                        continue;
+                    }
+                    let pname = before_eq
+                        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .find(|t| !t.is_empty())
+                        .unwrap_or("");
+                    if pname.is_empty()
+                        || !pname
+                            .bytes()
+                            .next()
+                            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                    {
+                        continue;
+                    }
+                    let ty_str = before_eq.strip_suffix(pname).unwrap_or(before_eq).trim();
+                    if ty_str.is_empty() {
+                        continue;
+                    }
+                    let parsed = normalize_hir_type(ctx.language, parse_type(ctx.language, ty_str));
+                    let mut av = AbstractVal::entry_param(Some(parsed));
+                    av.param_tag = Some(idx);
+                    fn_env.vars.insert(pname.to_string(), av);
+                    bound_any = true;
+                }
+                if bound_any {
+                    let prev_top = ctx.in_top_level;
+                    ctx.in_top_level = false;
+                    exec_stmts(body, &mut fn_env, ctx);
+                    ctx.in_top_level = prev_top;
+                    return;
+                }
+            }
             exec_stmts(body, env, ctx);
         }
         HirStmt::Spawn { expr, .. } => {
@@ -3122,6 +3292,56 @@ fn exec_go_tuple_bind(
     if sum_opt.is_none() && rhs_val.str_val.is_sql_ldap_xpath_raw() {
         v0.str_val = rhs_val.str_val;
         v0.is_local_fresh_ext = rhs_val.is_local_fresh_ext;
+    }
+    // Go `(int/int64, error)` external radix/string integer parse (`strconv.ParseInt(s, 10, 32)`, `strconv.Atoi(s)`):
+    // 3-arg `(non_const_ext_str, radix, bitSize)` or 1-arg `(fresh_ext_str)` external tuple call.
+    if sum_opt.is_none()
+        && let HirExpr::Call {
+            callee: _, args, ..
+        } = rhs
+    {
+        if args.len() == 3 {
+            let a0 = eval_expr(&args[0].value, env, ctx);
+            let radix_ok = eval_pure_const_num(&args[1].value, env, ctx.macros, "go")
+                .is_some_and(|r| r == 0 || (2..=36).contains(&r));
+            let bits_opt = eval_pure_const_num(&args[2].value, env, ctx.macros, "go")
+                .and_then(|b| matches!(b, 8 | 16 | 32 | 64).then_some(b as u8));
+            if radix_ok
+                && let Some(bits) = bits_opt
+                && a0.str_val.as_const().is_none()
+                && a0.str_val.provenance().is_external()
+            {
+                let (t_min, t_max) = match bits {
+                    8 => (i8::MIN as i128, i8::MAX as i128),
+                    16 => (i16::MIN as i128, i16::MAX as i128),
+                    64 => (i64::MIN as i128, i64::MAX as i128),
+                    _ => (i32::MIN as i128, i32::MAX as i128),
+                };
+                v0.parse_witness = true;
+                v0.feasible_core = Some(Interval::range(t_min, t_max));
+                v0.signed_bits = Some(64);
+                v0.is_64bit = true;
+                v0.neg_witness = true;
+                v0.maybe_zero_fallthrough = true;
+                v0.checked_lower_nonneg = false;
+                v0.checked_upper = false;
+                v0.checked_nonzero = false;
+            }
+        } else if args.len() == 1 {
+            let a0 = eval_expr(&args[0].value, env, ctx);
+            if a0.str_val.as_const().is_none()
+                && a0.str_val.is_sql_ldap_xpath_raw()
+                && !a0.str_val.passed_opaque_call()
+            {
+                v0.parse_witness = true;
+                v0.feasible_core = Some(Interval::range(i32::MIN as i128, i32::MAX as i128));
+                v0.neg_witness = true;
+                v0.maybe_zero_fallthrough = true;
+                v0.checked_lower_nonneg = false;
+                v0.checked_upper = false;
+                v0.checked_nonzero = false;
+            }
+        }
     }
     let is_non_error_tuple = sum_opt.is_some_and(|s| s.go_second_return_is_error == Some(false));
     let is_non_ptr_first = sum_opt.is_some_and(|s| s.go_first_return_is_ptr == Some(false));
@@ -5968,6 +6188,17 @@ fn mark_opaque_predicate_args(
             match target_expr {
                 HirExpr::AddressOf { expr: inner, .. } => target_expr = inner.as_ref(),
                 HirExpr::Call {
+                    callee: inner_callee,
+                    args: inner_args,
+                    ..
+                } if inner_args.is_empty() => {
+                    if let HirExpr::Field { base, .. } = inner_callee.as_ref() {
+                        target_expr = base.as_ref();
+                    } else {
+                        break;
+                    }
+                }
+                HirExpr::Call {
                     args: inner_args, ..
                 } if inner_args.len() == 1 => target_expr = &inner_args[0].value,
                 _ => break,
@@ -6058,11 +6289,7 @@ fn exec_switch(
         let mut matched_idx: Option<usize> = None;
         for (idx, arm) in arms.iter().enumerate() {
             for pat in &arm.patterns {
-                let pv = eval_expr(pat, env, ctx);
-                let hit_int = exact_int.is_some() && pv.num.as_exact() == exact_int;
-                let hit_str =
-                    exact_str.is_some() && pv.str_val.as_const().map(str::to_string) == exact_str;
-                if hit_int || hit_str {
+                if switch_pat_matches(pat, exact_int, exact_str.as_deref(), env, ctx) {
                     matched_idx = Some(idx);
                     break;
                 }
@@ -7040,7 +7267,7 @@ fn eval_expr_inner(
             if let Some(fv) = bv.map_entries.get(&format!("@f:{field}")) {
                 return (**fv).clone();
             }
-            if matches!(ctx.language, "rust" | "javascript" | "typescript")
+            if matches!(ctx.language, "rust" | "javascript" | "typescript" | "go")
                 && let Some(fv) = bv.map_entries.get(field)
             {
                 let mut out = (**fv).clone();
@@ -7079,6 +7306,18 @@ fn eval_expr_inner(
                         pointee_var: None,
                         offset_elems: DualInterval::exact(0),
                     };
+                }
+                if bv.str_val.provenance().is_external()
+                    && is_string_type_name(fty.raw.rsplit("::").next().unwrap_or(&fty.raw))
+                {
+                    fv.str_val = StringTemplate::Unknown {
+                        alphabet: bv.str_val.alphabet(),
+                        provenance: bv.str_val.provenance(),
+                        excluded: BTreeSet::new(),
+                        passed_opaque_call: bv.str_val.passed_opaque_call(),
+                        param_idx: None,
+                    };
+                    fv.is_local_fresh_ext = bv.is_local_fresh_ext;
                 }
                 return fv;
             }
@@ -7273,6 +7512,24 @@ fn eval_expr_inner(
                     .is_some_and(|v| v.param_tag.is_some())
             {
                 // C# parameter property string-key indexer (`req.QueryString["id"]` — ZERO property names!).
+                out.str_val = StringTemplate::Unknown {
+                    alphabet: DualAlphabet::TOP,
+                    provenance: Provenance::FreshExt,
+                    excluded: BTreeSet::new(),
+                    passed_opaque_call: false,
+                    param_idx: None,
+                };
+                out.is_local_fresh_ext = true;
+            } else if ctx.language == "c"
+                && bv.param_tag.is_some()
+                && !bv.str_val.passed_opaque_call()
+                && iv.num.as_exact().is_some_and(|i| i >= 1)
+                && bv
+                    .hir_type
+                    .as_ref()
+                    .is_some_and(|t| t.pointer_depth >= 2 && t.kind == HirTypeKind::Char)
+            {
+                // ISO C §5.1.2.2.1 `char **argv` CLI argument indexing (`argv[1]`): fresh external input.
                 out.str_val = StringTemplate::Unknown {
                     alphabet: DualAlphabet::TOP,
                     provenance: Provenance::FreshExt,
@@ -7534,10 +7791,24 @@ fn eval_expr_inner(
             ty,
             span,
         } => {
-            let parsed = normalize_hir_type(ctx.language, parse_type(ctx.language, ty));
+            let mut parsed = normalize_hir_type(ctx.language, parse_type(ctx.language, ty));
+            if ctx.language == "cpp"
+                && !parsed.is_pointer()
+                && let Some(raw_cast) = ctx
+                    .graph_file
+                    .source
+                    .get(span.start as usize..span.end as usize)
+                && let Some(paren_pos) = raw_cast.find('(')
+                && raw_cast[..paren_pos].contains('*')
+            {
+                parsed.pointer_depth = 1;
+            }
             let mut v = eval_expr_with_type_hint(inner, Some(&parsed), env, ctx);
             let orig_wide = v.is_wide_str;
-            if ctx.emit_findings && env.in_try_depth == 0 {
+            if ctx.emit_findings
+                && env.in_try_depth == 0
+                && !matches!(ctx.language, "php" | "php_only")
+            {
                 check_numeric_truncation(&v, &parsed, *span, ctx);
             }
             apply_decl_type(ctx, Some(&parsed), Some(ty), Some(inner), &mut v);
@@ -7562,6 +7833,46 @@ fn eval_expr_inner(
                 && !parsed.is_array()
             {
                 if matches!(ctx.language, "php" | "php_only") {
+                    if matches!(parsed.kind, HirTypeKind::SignedInt(_)) {
+                        if ctx.emit_findings
+                            && env.in_try_depth == 0
+                            && v.parse_witness
+                            && !v.checked_upper
+                            && let Some(fc) = v.feasible_core
+                            && (fc.hi > i32::MAX as i128 || fc.lo < i32::MIN as i128)
+                            && matches!(
+                                inner.as_ref(),
+                                HirExpr::Binary {
+                                    op: BinOp::Mul | BinOp::Add | BinOp::Sub,
+                                    ..
+                                }
+                            )
+                        {
+                            ctx.findings.push(RawFinding {
+                                layer: AnalysisLayer::Epistemic,
+                                violation: ViolationKind::SignedIntOverflow,
+                                rule_tag: "php_int_cast_arith_overflow".to_string(),
+                                span: *span,
+                                line_override: None,
+                                message: format!(
+                                    "PHP (int) cast on unguarded arithmetic over parsed external integer [{}, {}] overflows 32-bit range",
+                                    fc.lo, fc.hi
+                                ),
+                            });
+                        } else if !v.parse_witness
+                            && v.str_val.as_const().is_none()
+                            && v.str_val.provenance() == Provenance::FreshExt
+                            && !v.str_val.passed_opaque_call()
+                        {
+                            v.parse_witness = true;
+                            v.feasible_core =
+                                Some(Interval::range(i32::MIN as i128, i32::MAX as i128));
+                            v.checked_upper = false;
+                            v.neg_witness = true;
+                            v.maybe_zero_fallthrough = false;
+                            v.checked_nonzero = true;
+                        }
+                    }
                     v.str_val = v
                         .str_val
                         .narrow_charset(CharSet::DIGIT)
@@ -8794,6 +9105,30 @@ fn eval_binary(
                     span,
                 );
                 check_ax5a_mul_overflow(left, right, &lv, &rv, ctx.language, span, ctx.findings);
+                // Python explicit fixed-width 32-bit integer arithmetic (`np.int32(x) * np.int32(k)`):
+                if ctx.language == "python"
+                    && env.in_try_depth == 0
+                    && lv.hir_type.is_some()
+                    && rv.hir_type.is_some()
+                    && (lv.signed_bits == Some(32) || rv.signed_bits == Some(32))
+                    && out.parse_witness
+                    && !lv.checked_upper
+                    && !rv.checked_upper
+                    && let Some(fc) = out.feasible_core
+                    && (fc.hi > i32::MAX as i128 || fc.lo < i32::MIN as i128)
+                {
+                    ctx.findings.push(RawFinding {
+                        layer: AnalysisLayer::Epistemic,
+                        violation: ViolationKind::SignedIntOverflow,
+                        rule_tag: "py_fixed_i32_mul_overflow".to_string(),
+                        span,
+                        line_override: None,
+                        message: format!(
+                            "Fixed-width 32-bit integer multiplication [{}, {}] overflows 32-bit bounds",
+                            fc.lo, fc.hi
+                        ),
+                    });
+                }
             }
         }
         BinOp::Div => {
@@ -8860,6 +9195,42 @@ fn eval_binary(
                 }
             }
             if let Some(shift) = rv.num.as_exact() {
+                // ECMA-262 §13.9.3: 32-bit unsigned right-shift wrap `(expr * const) >>> 0` on
+                // an unbounded parsed external integer overflows 32-bit unsigned range (CWE-190).
+                if matches!(ctx.language, "javascript" | "typescript")
+                    && ctx.emit_findings
+                    && op == BinOp::Shr
+                    && shift == 0
+                    && env.in_try_depth == 0
+                    && lv.parse_witness
+                    && !lv.checked_upper
+                    && matches!(
+                        left,
+                        HirExpr::Binary {
+                            op: BinOp::Mul | BinOp::Add | BinOp::Sub,
+                            ..
+                        }
+                    )
+                    && ctx
+                        .graph_file
+                        .source
+                        .get(span.start as usize..span.end as usize)
+                        .is_some_and(|s| s.contains(">>>"))
+                    && let Some(fc) = lv.feasible_core
+                    && fc.hi > u32::MAX as i128
+                {
+                    ctx.findings.push(RawFinding {
+                        layer: AnalysisLayer::Epistemic,
+                        violation: ViolationKind::SignedIntOverflow,
+                        rule_tag: "ecma262_ushr32_overflow".to_string(),
+                        span,
+                        line_override: None,
+                        message: format!(
+                            "ECMA-262 §13.9.3: unguarded parsed integer arithmetic [{}, {}] wraps modulo 2^32 via `>>> 0`",
+                            fc.lo, fc.hi
+                        ),
+                    });
+                }
                 // Only check upper shift bound when LHS has an explicit known primitive integer width
                 // (never assume `auto`, `native_uint128`, or opaque typedefs are 32- or 64-bit!).
                 let lhs_bits: Option<i128> = lv.hir_type.as_ref().and_then(|ty| match ty.kind {
@@ -8919,6 +9290,34 @@ fn eval_binary(
             }
         }
         BinOp::BitOr => {
+            if matches!(ctx.language, "javascript" | "typescript")
+                && ctx.emit_findings
+                && env.in_try_depth == 0
+                && rv.num.as_exact() == Some(0)
+                && lv.parse_witness
+                && !lv.checked_upper
+                && matches!(
+                    left,
+                    HirExpr::Binary {
+                        op: BinOp::Mul | BinOp::Add | BinOp::Sub,
+                        ..
+                    }
+                )
+                && let Some(fc) = lv.feasible_core
+                && (fc.hi > i32::MAX as i128 || fc.lo < i32::MIN as i128)
+            {
+                ctx.findings.push(RawFinding {
+                    layer: AnalysisLayer::Epistemic,
+                    violation: ViolationKind::SignedIntOverflow,
+                    rule_tag: "ecma262_bitor32_overflow".to_string(),
+                    span,
+                    line_override: None,
+                    message: format!(
+                        "ECMA-262 §13.12: unguarded parsed integer arithmetic [{}, {}] wraps modulo 2^32 via `| 0`",
+                        fc.lo, fc.hi
+                    ),
+                });
+            }
             if let (Some(a), Some(b)) = (lv.num.as_exact(), rv.num.as_exact()) {
                 out.num = DualInterval::exact(a | b);
             } else if any_witness
@@ -9163,7 +9562,8 @@ fn recover_closure_header_params(
                     .find(|t| !t.is_empty())
                     .unwrap_or("");
                 if is_valid_id(clean) {
-                    out.push((clean.to_string(), Some(before_eq.to_string())));
+                    let ty_only = before_eq.strip_suffix(clean).unwrap_or(before_eq).trim();
+                    out.push((clean.to_string(), Some(ty_only.to_string())));
                 }
             }
         }
@@ -9540,6 +9940,39 @@ fn eval_call(
     {
         check_unescaped_html_template_call(tpl_lit, args, &arg_vals, span, ctx.findings);
     }
+    if ctx.emit_findings
+        && ctx.language == "python"
+        && let Some(rv) = recv_val.as_ref()
+        && let Some(tpl_v) = rv.map_entries.get("@html_tpl")
+        && let Some(tpl_lit) = tpl_v.str_val.as_const()
+    {
+        check_unescaped_html_template_binding(tpl_lit, args, &arg_vals, span, ctx.findings);
+    }
+    // PHP 2-arg 32-bit binary pack (`pack('l', $requested + 1)`): explicit 32-bit truncation overflow.
+    if ctx.emit_findings
+        && env.in_try_depth == 0
+        && matches!(ctx.language, "php" | "php_only")
+        && recv_expr.is_none()
+        && args.len() == 2
+        && let Some(fmt_c) = arg_vals[0].str_val.as_const()
+        && matches!(fmt_c, "l" | "L" | "N" | "V")
+        && arg_vals[1].parse_witness
+        && !arg_vals[1].checked_upper
+        && let Some(fc) = arg_vals[1].feasible_core
+        && (fc.hi > i32::MAX as i128 || fc.lo < i32::MIN as i128)
+    {
+        ctx.findings.push(RawFinding {
+            layer: AnalysisLayer::Epistemic,
+            violation: ViolationKind::SignedIntOverflow,
+            rule_tag: "php_pack32_overflow".to_string(),
+            span,
+            line_override: None,
+            message: format!(
+                "PHP 32-bit binary pack format `{fmt_c}` truncates unguarded parsed integer [{}, {}]",
+                fc.lo, fc.hi
+            ),
+        });
+    }
 
     // Polyglot Layer A CWE-476: guaranteed-null method receiver (`data.toString()`, `data.ToString()`).
     // In Kotlin, extension functions on nullable receivers (`T?.orEmpty()`, `T?.toString()`, `T?.also {}`)
@@ -9593,6 +10026,14 @@ fn eval_call(
         if is_php_echo_kw(fn_name) {
             for av in &arg_vals {
                 check_php_html_echo(av, span, &ctx.graph_file.source, ctx.findings);
+                if !ctx.in_top_level && ctx.expr_depth > 0 {
+                    check_html_template_breakout_explicit_html(
+                        ctx.language,
+                        &av.str_val,
+                        span,
+                        ctx.findings,
+                    );
+                }
             }
             return AbstractVal::unknown();
         }
@@ -10071,6 +10512,42 @@ fn eval_call(
         }
     }
 
+    // Go entry-param 1-arg struct-binding decoder (`c.ShouldBindJSON(&reqBody)`):
+    // when an HTTP/entry handler parameter populates a local struct via `&localStruct`,
+    // mark `localStruct` as `FreshExt` so its string fields carry unescaped external provenance!
+    if ctx.language == "go"
+        && args.len() == 1
+        && recv_val.as_ref().is_some_and(|rv| {
+            rv.str_val.provenance() == Provenance::EntryParam || rv.param_tag.is_some()
+        })
+        && let HirExpr::AddressOf { expr: inner_a, .. } = &args[0].value
+        && let HirExpr::Ident { name: dst_var, .. } = inner_a.as_ref()
+        && env
+            .vars
+            .get(dst_var)
+            .is_none_or(|v| !v.str_val.passed_opaque_call() && v.str_val.as_const().is_none())
+    {
+        let dv = env.vars.entry(dst_var.clone()).or_default();
+        dv.str_val = StringTemplate::Unknown {
+            alphabet: DualAlphabet::TOP,
+            provenance: Provenance::FreshExt,
+            excluded: BTreeSet::new(),
+            passed_opaque_call: false,
+            param_idx: None,
+        };
+        dv.is_local_fresh_ext = true;
+        let prefix = format!("{dst_var}.");
+        env.vars.retain(|k, _| !k.starts_with(&prefix));
+    }
+    if ctx.language == "go"
+        && let Some(root_var) = recv_expr.and_then(root_ident_through_calls)
+        && arg_vals
+            .iter()
+            .any(|av| av.str_val.as_const().is_some_and(is_rfc9110_text_html_mime))
+    {
+        env.html_response_var = Some(root_var.to_string());
+    }
+
     // 1h. R5 RFC 9110 `"text/html"` Entry-Param-2 Response Sink (`owasp_java CWE-79`):
     // Track `response.setContentType("text/html...")` and certify unencoded external writes on `response`.
     if matches!(ctx.language, "java" | "csharp")
@@ -10103,6 +10580,48 @@ fn eval_call(
                 message: "Tier-1 R5: unencoded external input written to `text/html` HTTP response stream"
                     .to_string(),
             });
+        }
+    }
+
+    // 1i. C++ & PHP RFC 9110 `"text/html"` response sink:
+    // - C++ `res.set_content("<div ...>" + data + "</div>", "text/html")` & chunked provider closure
+    // - PHP `response('<div>' . $data . '</div>')->header('Content-Type', 'text/html')`
+    if matches!(ctx.language, "cpp" | "php" | "php_only")
+        && ctx.emit_findings
+        && arg_vals.len() >= 2
+        && arg_vals
+            .iter()
+            .any(|av| av.str_val.as_const().is_some_and(is_rfc9110_text_html_mime))
+    {
+        for (a, av) in args.iter().zip(arg_vals.iter()) {
+            if !av.str_val.as_const().is_some_and(is_rfc9110_text_html_mime) {
+                check_html_template_breakout_explicit_html(
+                    ctx.language,
+                    &av.str_val,
+                    span,
+                    ctx.findings,
+                );
+                if ctx.language == "cpp"
+                    && matches!(a.value, HirExpr::Closure { .. })
+                    && let Some(raw_cl) = ctx
+                        .graph_file
+                        .source
+                        .get(a.value.span().start as usize..a.value.span().end as usize)
+                {
+                    check_cpp_referenced_html_templates(raw_cl, span, env, ctx);
+                }
+            }
+        }
+        if matches!(ctx.language, "php" | "php_only")
+            && let Some(rv) = recv_val.as_ref()
+            && let Some(html_body) = rv.map_entries.get("@html_body")
+        {
+            check_html_template_breakout_explicit_html(
+                ctx.language,
+                &html_body.str_val,
+                span,
+                ctx.findings,
+            );
         }
     }
 
@@ -10157,18 +10676,198 @@ fn eval_call(
         && let Some(a0) = arg_vals.first()
     {
         let mut out = a0.clone();
+        if fn_name.starts_with('i')
+            && a0.num.as_exact().is_none()
+            && a0.str_val.as_const().is_none()
+            && a0.str_val.is_sql_ldap_xpath_raw()
+            && !a0.str_val.passed_opaque_call()
+        {
+            out.parse_witness = true;
+            out.feasible_core = Some(Interval::range(i32::MIN as i128, i32::MAX as i128));
+            out.neg_witness = true;
+            out.maybe_zero_fallthrough = true;
+            out.checked_lower_nonneg = false;
+            out.checked_upper = false;
+            out.checked_nonzero = false;
+        }
         out.str_val = out.str_val.narrow_charset(CharSet::NUMERIC);
         return out;
+    }
+
+    // 3a. Python explicit fixed-width integer wrapper (`ctypes.c_int32(x)`, `ctypes.c_uint32(x)`, `np.int32(x)`):
+    // parses the suffix after `_` via `parse_type("go", ...)` (ZERO new literals!).
+    if ctx.language == "python" && recv_expr.is_some() && args.len() == 1 && !fn_name.is_empty() {
+        let ty_tok = fn_name.rsplit('_').next().unwrap_or(fn_name);
+        let conv_ty = normalize_hir_type("go", parse_type("go", ty_tok));
+        if !conv_ty.is_pointer()
+            && !conv_ty.is_array()
+            && matches!(
+                conv_ty.kind,
+                HirTypeKind::SignedInt(b) | HirTypeKind::UnsignedInt(b) if b > 0 && b <= 64
+            )
+            && let Some((t_min, t_max, bits)) = primitive_type_bounds(&conv_ty, "go")
+        {
+            let mut out = arg_vals[0].clone();
+            if ctx.emit_findings
+                && env.in_try_depth == 0
+                && bits <= 32
+                && out.parse_witness
+                && !out.checked_upper
+                && matches!(
+                    args[0].value,
+                    HirExpr::Binary {
+                        op: BinOp::Add | BinOp::Sub | BinOp::Mul,
+                        ..
+                    }
+                )
+                && let Some(fc) = out.feasible_core
+                && (fc.hi > t_max || fc.lo < t_min)
+            {
+                ctx.findings.push(RawFinding {
+                    layer: AnalysisLayer::Epistemic,
+                    violation: ViolationKind::SignedIntOverflow,
+                    rule_tag: format!("py_fixed_wrap_overflow_i{bits}"),
+                    span,
+                    line_override: None,
+                    message: format!(
+                        "Fixed-width {bits}-bit integer conversion wraps unguarded parsed arithmetic [{}, {}] outside [{t_min}, {t_max}]",
+                        fc.lo, fc.hi
+                    ),
+                });
+            }
+            apply_decl_type(
+                ctx,
+                Some(&conv_ty),
+                Some(ty_tok),
+                Some(&args[0].value),
+                &mut out,
+            );
+            out.str_val = out.str_val.narrow_charset(CharSet::NUMERIC);
+            return out;
+        }
     }
 
     // 3b. Pure C++ `std::string("const")` literal constructor preserves constant string identity.
     if ctx.language == "cpp"
         && args.len() == 1
-        && is_string_type_name(fn_name)
+        && is_string_type_name(fn_name.rsplit("::").next().unwrap_or(fn_name))
         && recv_expr.is_none_or(|r| expr_key(r).is_none_or(|rk| !env.vars.contains_key(&rk)))
         && arg_vals[0].str_val.as_const().is_some()
     {
         return arg_vals[0].clone();
+    }
+
+    // 3c. Pure Go primitive integer type-conversion call (`int32(x)`, `int64(x)`, `uint32(x)`, `int(x)`):
+    // preserves `parse_witness`/`feasible_core`/`checked_upper`, updates target width, and checks
+    // explicit narrowing overflow (`int32(requested + 1)` where `fc` exceeds 32-bit bounds).
+    if ctx.language == "go"
+        && recv_expr.is_none()
+        && args.len() == 1
+        && ctx.summaries.lookup(None, fn_name).is_none()
+        && !ctx.file_fns.contains_key(fn_name)
+    {
+        let conv_ty = normalize_hir_type("go", parse_type("go", fn_name));
+        if !conv_ty.is_pointer()
+            && !conv_ty.is_array()
+            && matches!(
+                conv_ty.kind,
+                HirTypeKind::SignedInt(_) | HirTypeKind::UnsignedInt(_)
+            )
+        {
+            let mut out = arg_vals[0].clone();
+            if ctx.emit_findings
+                && env.in_try_depth == 0
+                && out.parse_witness
+                && !out.checked_upper
+                && let Some((t_min, t_max, bits)) = primitive_type_bounds(&conv_ty, "go")
+                && bits <= 32
+                && let Some(fc) = out.feasible_core
+                && (fc.hi > t_max || fc.lo < t_min)
+            {
+                ctx.findings.push(RawFinding {
+                    layer: AnalysisLayer::Epistemic,
+                    violation: ViolationKind::SignedIntOverflow,
+                    rule_tag: format!("go_narrow_conv_overflow_i{bits}"),
+                    span,
+                    line_override: None,
+                    message: format!(
+                        "Go Language Spec §Conversions: narrowing unguarded parsed integer [{}, {}] to {bits}-bit overflows [{t_min}, {t_max}]",
+                        fc.lo, fc.hi
+                    ),
+                });
+            }
+            apply_decl_type(
+                ctx,
+                Some(&conv_ty),
+                Some(fn_name),
+                Some(&args[0].value),
+                &mut out,
+            );
+            out.str_val = out.str_val.narrow_charset(CharSet::NUMERIC);
+            return out;
+        }
+    }
+
+    // 3d. Java JLS §4.2.1 boxed integer class string-to-primitive parse (`Integer.parseInt(s)`, `Long.parseLong(s)`):
+    // uses `parse_polyglot_int_limit` (`Byte`/`Short`/`Integer`/`Long`) on non-constant external strings!
+    if ctx.language == "java"
+        && !args.is_empty()
+        && args.len() <= 2
+        && (args.len() == 1
+            || arg_vals[1]
+                .num
+                .as_exact()
+                .is_some_and(|r| (2..=36).contains(&r)))
+        && let Some(HirExpr::Ident { name: cls_name, .. }) = recv_expr
+        && let Some((t_max, bits, false)) = parse_polyglot_int_limit("java", cls_name, "MAX_VALUE")
+        && !expr_is_const_str(&args[0].value, env)
+        && expr_has_string_type(&args[0].value, env)
+        && arg_vals[0].str_val.provenance().is_external()
+    {
+        let t_min = match bits {
+            8 => i8::MIN as i128,
+            16 => i16::MIN as i128,
+            64 => i64::MIN as i128,
+            _ => i32::MIN as i128,
+        };
+        let mut out = AbstractVal::unknown();
+        out.parse_witness = true;
+        out.feasible_core = Some(Interval::range(t_min, t_max));
+        out.parsed_from_var = expr_key(&args[0].value)
+            .or_else(|| root_ident_of_expr(&args[0].value).map(str::to_string));
+        out.neg_witness = true;
+        out.maybe_zero_fallthrough = true;
+        out.checked_lower_nonneg = false;
+        out.checked_upper = false;
+        out.checked_nonzero = false;
+        out.signed_bits = Some(bits);
+        out.is_64bit = bits >= 64;
+        out.str_val = out.str_val.narrow_charset(CharSet::NUMERIC);
+        return out;
+    }
+
+    // 3e. ECMA-262 JS/TS 2-arg radix string-to-integer parse (`parseInt(s, 10)` — ZERO API names!):
+    if matches!(ctx.language, "javascript" | "typescript")
+        && recv_expr.is_none()
+        && args.len() == 2
+        && !ctx.file_fns.contains_key(fn_name)
+        && arg_vals[0].str_val.as_const().is_none()
+        && arg_vals[0].str_val.provenance().is_external()
+        && arg_vals[1]
+            .num
+            .as_exact()
+            .is_some_and(|r| (2..=36).contains(&r))
+    {
+        let mut out = AbstractVal::unknown();
+        out.parse_witness = true;
+        out.feasible_core = Some(Interval::range(i32::MIN as i128, i32::MAX as i128));
+        out.neg_witness = true;
+        out.maybe_zero_fallthrough = true;
+        out.checked_lower_nonneg = false;
+        out.checked_upper = false;
+        out.checked_nonzero = false;
+        out.str_val = out.str_val.narrow_charset(CharSet::NUMERIC);
+        return out;
     }
 
     // 4. Constructor (`new Foo(...)` / `new T[N]`).
@@ -10713,7 +11412,24 @@ fn eval_call(
     let is_external_call = recv_is_external_mod
         || (recv_expr.is_none()
             && ctx.external_imports.contains(eff_fn_name)
-            && !ctx.file_fns.contains_key(eff_fn_name));
+            && !ctx.file_fns.contains_key(eff_fn_name))
+        || (matches!(ctx.language, "c" | "cpp")
+            && ((recv_expr.is_none()
+                && ctx
+                    .file_fns
+                    .get(eff_fn_name)
+                    .is_some_and(|f| f.body.is_empty()))
+                || (recv_expr.is_some()
+                    && ctx.graph_file.hir.classes.iter().any(|c| {
+                        c.methods
+                            .iter()
+                            .any(|m| m.name == eff_fn_name && m.body.is_empty())
+                    })
+                    && !ctx.graph_file.hir.classes.iter().any(|c| {
+                        c.methods
+                            .iter()
+                            .any(|m| m.name == eff_fn_name && !m.body.is_empty())
+                    }))));
     let class_hint = recv_val.as_ref().and_then(|rv| rv.class_name.as_deref());
     // 7a. Path-sensitive same-file helper re-evaluation for `_21`/`_41`/`_42`/`_43`/`_44` helpers!
     // Never intercept functions with address-of args (`swap(&a, &b)`) or pointer-swap/free summaries.
@@ -11676,9 +12392,28 @@ fn eval_call(
             check_shell_template_breakout(ctx.language, &tpl, false, span, ctx.findings);
         }
         if let Some(v) = env.vars.get_mut(dst_name) {
-            v.str_val = tpl;
+            v.str_val = tpl.clone();
+        }
+        if tpl.provenance().is_external() {
+            env.c_filled_char_bufs.insert(dst_name.clone());
         }
         return AbstractVal::unknown();
+    }
+    // Go 3+-arg writer format call (`fmt.Fprintf(c.Writer, "<p>Results for %s</p>", data)`):
+    if ctx.language == "go"
+        && ctx.emit_findings
+        && arg_vals.len() >= 3
+        && let Some(fmt_str) = arg_vals[1].str_val.as_const()
+        && fmt_str.contains('%')
+        && let Some(tpl) = apply_format_template(fmt_str, &arg_vals[2..])
+    {
+        if env.html_response_var.is_some() {
+            check_html_template_breakout_explicit_html(ctx.language, &tpl, span, ctx.findings);
+        } else {
+            check_html_template_breakout(ctx.language, &tpl, false, span, ctx.findings);
+        }
+        check_sql_template_breakout(&tpl, span, ctx.findings);
+        check_shell_template_breakout(ctx.language, &tpl, false, span, ctx.findings);
     }
     if arg_vals.len() >= 2
         && let Some(fmt_str) = arg_vals[0].str_val.as_const()
@@ -11737,6 +12472,30 @@ fn eval_call(
                 check_rfc6265_cookie_template(&el.str_val, true, span, ctx.findings);
                 check_rfc6265_standalone_cookie_tpl(&el.str_val, span, ctx.findings);
             }
+            if ctx.language == "python" && av.list_elems.len() == 1 {
+                check_html_template_breakout(
+                    ctx.language,
+                    &av.list_elems[0].str_val,
+                    ctx.in_repr_or_str,
+                    span,
+                    ctx.findings,
+                );
+            }
+        }
+        if ctx.language == "java"
+            && args.len() == 1
+            && let Some(rv) = recv_val.as_ref()
+            && matches!(rv.str_val, StringTemplate::Template(_))
+            && arg_vals[0].str_val.as_const().is_none()
+            && !arg_vals[0].str_val.provenance().is_external()
+        {
+            check_html_template_breakout(
+                ctx.language,
+                &rv.str_val,
+                ctx.in_repr_or_str,
+                span,
+                ctx.findings,
+            );
         }
         if arg_vals.len() >= 2
             && arg_vals[0]
@@ -11773,6 +12532,51 @@ fn eval_call(
             for av in arg_vals.iter().skip(cmd_start) {
                 check_shell_template_breakout(ctx.language, &av.str_val, true, span, ctx.findings);
             }
+        }
+        // JS/TS `{ shell: true, ... }` & Python `shell=True` explicit shell-execution option:
+        // when a call passes a boolean `true` kwarg / options-object flag alongside a strict
+        // POSIX single-word command prefix template (`"echo " + fresh_ext`), verify Bash AST breakout!
+        let has_bool_true_shell_opt = (ctx.language == "python"
+            && args.iter().skip(1).any(|a| {
+                a.name.is_some()
+                    && matches!(
+                        a.value,
+                        HirExpr::Lit {
+                            value: HirLiteral::Bool(true),
+                            ..
+                        }
+                    )
+            }))
+            || (matches!(ctx.language, "javascript" | "typescript")
+                && args.iter().zip(arg_vals.iter()).skip(1).any(|(a, av)| {
+                    av.map_entries.values().any(|v| v.num.as_exact() == Some(1))
+                        || matches!(
+                            &a.value,
+                            HirExpr::Map { entries, .. }
+                                if entries.iter().any(|(_, ve)| matches!(
+                                    ve,
+                                    HirExpr::Lit {
+                                        value: HirLiteral::Bool(true),
+                                        ..
+                                    }
+                                ))
+                        )
+                        || ctx
+                            .graph_file
+                            .source
+                            .get(a.value.span().start as usize..a.value.span().end as usize)
+                            .is_some_and(|s| s.contains('{') && s.contains(": true"))
+                }));
+        let is_echo_shell_cmd = matches!(ctx.language, "python" | "javascript" | "typescript")
+            && recv_expr.is_some()
+            && arg_vals
+                .first()
+                .is_some_and(|cmd_arg| is_strict_echo_cmd_template(&cmd_arg.str_val));
+        if (has_bool_true_shell_opt || is_echo_shell_cmd)
+            && let Some(cmd_arg) = arg_vals.first()
+            && is_strict_shell_opt_cmd_template(&cmd_arg.str_val)
+        {
+            check_shell_template_breakout(ctx.language, &cmd_arg.str_val, true, span, ctx.findings);
         }
     }
 
@@ -11869,6 +12673,20 @@ fn eval_call(
         {
             return raw_el.clone();
         }
+    }
+    // Java `String.join(const_sep, tokens)` (JLS `java.lang.String`): preserve unescaped external list element!
+    if ctx.language == "java"
+        && args.len() == 2
+        && recv_expr
+            .is_some_and(|r| matches!(r, HirExpr::Ident { name, .. } if is_string_type_name(name)))
+        && arg_vals[0].str_val.as_const().is_some_and(|s| s.len() <= 2)
+        && !arg_vals[1].list_elems.is_empty()
+        && let Some(raw_el) = arg_vals[1]
+            .list_elems
+            .iter()
+            .find(|el| el.str_val.is_sql_ldap_xpath_raw() && !el.str_val.passed_opaque_call())
+    {
+        return raw_el.clone();
     }
 
     // PHP R2 2-step external handle read (`$h = fopen("/tmp/...", "r"); $t = fgets($h, 4096);`
@@ -12069,6 +12887,13 @@ fn eval_call(
         && recv_val.as_ref().is_some_and(|rv| {
             rv.str_val.as_const().is_none()
                 && !is_typed_non_string_val(rv)
+                && !(ctx.language == "python"
+                    && recv_expr.is_some()
+                    && args.len() == 1
+                    && arg_vals[0]
+                        .str_val
+                        .as_const()
+                        .is_some_and(|s| s.len() == 1 && !s.as_bytes()[0].is_ascii_alphanumeric()))
                 && !(matches!(ctx.language, "php" | "php_only") && rv.param_tag.is_some())
                 && (rv.str_val.provenance().is_external()
                     || rv
@@ -12200,11 +13025,19 @@ fn eval_call(
         && args.len() == 1
         && let Some(rv) = recv_val.as_ref()
     {
-        if rv.str_val.as_const().is_some_and(|sep| sep.len() <= 2)
-            && arg_vals[0].str_val.provenance().is_external()
-            && !arg_vals[0].str_val.passed_opaque_call()
-        {
-            return arg_vals[0].clone();
+        if rv.str_val.as_const().is_some_and(|sep| sep.len() <= 2) {
+            if arg_vals[0].str_val.provenance().is_external()
+                && !arg_vals[0].str_val.passed_opaque_call()
+            {
+                return arg_vals[0].clone();
+            }
+            if !arg_vals[0].list_elems.is_empty()
+                && let Some(raw_el) = arg_vals[0].list_elems.iter().find(|el| {
+                    el.str_val.provenance().is_external() && !el.str_val.passed_opaque_call()
+                })
+            {
+                return raw_el.clone();
+            }
         }
         // Python 1-arg single-char delimiter split/partition (`str(x).partition('\x00')`, `str(x).split(',')`)
         // on unescaped external strings: preserve `FreshExt` in both scalar & `list_elems[0]` (cannot escape quotes!).
@@ -12283,12 +13116,31 @@ fn eval_call(
                     | HirTypeKind::Char
             )
     });
-    if !matches!(ctx.language, "c" | "cpp" | "php" | "php_only")
+    if !matches!(ctx.language, "c" | "php" | "php_only")
         && !args.is_empty()
         && args.len() <= 2
         && !type_hint_is_non_str_prim
+        && (ctx.language != "cpp"
+            || recv_val.as_ref().is_some_and(|rv| {
+                rv.hir_type.as_ref().is_some_and(|t| {
+                    t.raw
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .any(is_string_type_name)
+                })
+            }))
         && (arg_vals.iter().all(|a| {
-            (a.num.as_exact().is_some() || a.signed_bits.is_some())
+            (a.num.as_exact().is_some()
+                || a.signed_bits.is_some()
+                || (ctx.language == "cpp"
+                    && (a.is_unsigned
+                        || a.hir_type.as_ref().is_some_and(|t| {
+                            !t.is_pointer()
+                                && !t.is_array()
+                                && matches!(
+                                    t.kind,
+                                    HirTypeKind::SignedInt(_) | HirTypeKind::UnsignedInt(_)
+                                )
+                        }))))
                 && !a.is_exact_zero_float
                 && a.float_const.is_none()
         }) || (arg_vals[0].num.as_exact().is_some()
@@ -12301,7 +13153,7 @@ fn eval_call(
         && let Some(rv) = recv_val.as_ref()
         && rv.str_val.provenance().is_sql_ldap_xpath_prov()
         && !rv.str_val.passed_opaque_call()
-        && !is_typed_non_string_val(rv)
+        && (ctx.language == "cpp" || !is_typed_non_string_val(rv))
     {
         return rv.clone();
     }
@@ -12319,6 +13171,61 @@ fn eval_call(
         let mut res = arg_vals[2].clone();
         res.str_val = res.str_val.narrow_charset(keep_mask);
         return res;
+    }
+    // 2-arg method-form M1 regex / NUL-or-CRLF deletion (`s.replace(/\u0000/g, "")`, `s.replace('\x00', '')`):
+    // strictly restricted to deletion or single-space replacement (`""` or `" "`) so quote-doubling
+    // escapers (`replace(/"/g, '""')`) and HTML-entity escapers remain fail-closed `PostExt`!
+    if recv_is_dyn_str
+        && arg_vals.len() == 2
+        && let Some(rv) = recv_val.as_ref()
+        && !rv.str_val.passed_opaque_call()
+        && let Some(repl_const) = arg_vals[1].str_val.as_const()
+        && (repl_const.is_empty() || repl_const == " ")
+    {
+        if let HirExpr::Lit {
+            value: HirLiteral::Regex { pattern, .. },
+            ..
+        } = &args[0].value
+            && let Some(keep_mask) = regex_replace_keep_mask_any(pattern, repl_const)
+        {
+            let mut res = rv.clone();
+            res.str_val = res.str_val.narrow_charset(keep_mask);
+            return res;
+        }
+        if matches!(ctx.language, "python" | "javascript" | "typescript")
+            && let Some(pat_s) = arg_vals[0].str_val.as_const()
+        {
+            if pat_s == "\0" || pat_s == "\\0" || pat_s == "\\x00" || pat_s == "\\u0000" {
+                return rv.clone();
+            }
+            if pat_s == "\n" || pat_s == "\r" || pat_s == "\r\n" {
+                let mut res = rv.clone();
+                res.str_val = res
+                    .str_val
+                    .narrow_charset(CharSet::ALL.difference(CharSet::NEWLINE));
+                return res;
+            }
+        }
+    }
+    // Go 3-arg NUL/CRLF-only deletion (`strings.ReplaceAll(s, "\x00", "")`): cannot escape shell/SQL/HTML!
+    if ctx.language == "go"
+        && arg_vals.len() == 3
+        && arg_vals[0].str_val.is_sql_ldap_xpath_raw()
+        && !arg_vals[0].str_val.passed_opaque_call()
+        && let Some(pat_s) = arg_vals[1].str_val.as_const()
+        && let Some(repl_s) = arg_vals[2].str_val.as_const()
+        && (repl_s.is_empty() || repl_s == " ")
+    {
+        if pat_s == "\0" || pat_s == "\\0" || pat_s == "\\x00" || pat_s == "\\u0000" {
+            return arg_vals[0].clone();
+        }
+        if pat_s == "\n" || pat_s == "\r" || pat_s == "\r\n" {
+            let mut res = arg_vals[0].clone();
+            res.str_val = res
+                .str_val
+                .narrow_charset(CharSet::ALL.difference(CharSet::NEWLINE));
+            return res;
+        }
     }
 
     // R4 `L5` Non-Idempotent Single-Pass Tag Strip (`CWE-182`: `data.m("(<script>)", "")` — ZERO method names!).
@@ -12458,7 +13365,7 @@ fn eval_call(
         && recv_expr.is_none_or(|r| expr_key(r).is_none_or(|rk| !env.vars.contains_key(&rk)))
         && !is_c_alloc(fn_name)
         && !is_c_free(fn_name)
-        && !ctx.file_fns.contains_key(fn_name)
+        && ctx.file_fns.get(fn_name).is_none_or(|f| f.body.is_empty())
         && args.len() == 1
         && arg_vals[0].str_val.as_const().is_some_and(|s| {
             !s.is_empty()
@@ -12500,6 +13407,62 @@ fn eval_call(
         };
         rv.is_local_fresh_ext |= arg_vals[0].is_local_fresh_ext;
         rv.known_str_len = None;
+    }
+    // C++ 3-arg void substring replacement on a local `std::string` HTML template
+    // (`_page.replace(_at, 8, data)`): interpolate external replacement into the HTML template!
+    if ctx.language == "cpp"
+        && is_void_stmt
+        && args.len() == 3
+        && arg_vals[2].str_val.is_sql_ldap_xpath_raw()
+        && !arg_vals[2].str_val.passed_opaque_call()
+        && let Some(rk) = recv_expr.and_then(expr_key)
+        && let Some(rv) = env.vars.get_mut(&rk)
+        && rv
+            .hir_type
+            .as_ref()
+            .is_some_and(|t| is_string_type_name(t.raw.rsplit("::").next().unwrap_or(&t.raw)))
+        && let Some(page_const) = rv.str_val.as_const().map(str::to_string)
+        && page_const.contains('<')
+        && page_const.contains('>')
+        && let Some(ph_start) = page_const.find("{{")
+        && let Some(ph_end_rel) = page_const[ph_start..].find("}}")
+    {
+        let before = StringTemplate::Const(page_const[..ph_start].to_string());
+        let after = StringTemplate::Const(page_const[ph_start + ph_end_rel + 2..].to_string());
+        rv.str_val = before.concat(&arg_vals[2].str_val).concat(&after);
+        rv.is_local_fresh_ext |= arg_vals[2].is_local_fresh_ext;
+    }
+    // C++ entry-parameter 1-arg constant-key lookup (`req.get_param_value("id")`, `req.get_header_value("Host")`):
+    // placed BEFORE `has_dyn_str_arg || recv_is_dyn_str` because typed entry params (`const Request &req`)
+    // have `is_typed_non_string_val == true`, which suppresses `recv_is_dyn_str`!
+    if ctx.language == "cpp"
+        && !has_dyn_str_arg
+        && !is_c_alloc(fn_name)
+        && !is_c_free(fn_name)
+        && ctx.file_fns.get(fn_name).is_none_or(|f| f.body.is_empty())
+        && args.len() == 1
+        && arg_vals[0]
+            .str_val
+            .as_const()
+            .is_some_and(|s| !s.is_empty() && !s.contains('%'))
+        && recv_val.as_ref().is_some_and(|rv| {
+            rv.str_val.provenance() == Provenance::EntryParam || rv.param_tag.is_some()
+        })
+        && type_hint.is_none_or(|t| {
+            !t.is_array()
+                && (is_string_type_name(t.raw.rsplit("::").next().unwrap_or(&t.raw))
+                    || (t.is_pointer() && t.kind == HirTypeKind::Char))
+        })
+    {
+        out.str_val = StringTemplate::Unknown {
+            alphabet: DualAlphabet::TOP,
+            provenance: Provenance::FreshExt,
+            excluded: BTreeSet::new(),
+            passed_opaque_call: false,
+            param_idx: None,
+        };
+        out.is_local_fresh_ext = true;
+        return out;
     }
     if has_dyn_str_arg || recv_is_dyn_str {
         if has_dyn_str_arg {
@@ -12559,7 +13522,7 @@ fn eval_call(
                 && !type_hint.is_some_and(|t| t.kind.is_primitive_scalar());
             let is_cpp_string_ctor = ctx.language == "cpp"
                 && args.len() == 1
-                && is_string_type_name(fn_name)
+                && is_string_type_name(fn_name.rsplit("::").next().unwrap_or(fn_name))
                 && recv_expr
                     .is_none_or(|r| expr_key(r).is_none_or(|rk| !env.vars.contains_key(&rk)));
             let is_cpp_entry_key_lookup = ctx.language == "cpp"
@@ -12597,6 +13560,13 @@ fn eval_call(
                     passed_opaque_call: true,
                     param_idx: None,
                 };
+                if matches!(ctx.language, "php" | "php_only")
+                    && let Some(a0) = arg_vals.first()
+                    && matches!(a0.str_val, StringTemplate::Template(_))
+                {
+                    out.map_entries
+                        .insert("@html_body".to_string(), Box::new(a0.clone()));
+                }
             }
         }
         if matches!(ctx.language, "c" | "cpp") {
@@ -12673,10 +13643,22 @@ fn eval_call(
         && !arg_vals
             .first()
             .is_some_and(|a| a.str_val.as_const() == Some(""))
+        && !(ctx.language == "python"
+            && recv_expr.is_some()
+            && args.len() == 1
+            && arg_vals[0]
+                .str_val
+                .as_const()
+                .is_some_and(|s| s.len() == 1 && !s.as_bytes()[0].is_ascii_alphanumeric()))
         && !(matches!(ctx.language, "php" | "php_only")
             && (!out.list_elems.is_empty()
                 || (recv_expr.is_none()
                     && (arg_vals.iter().any(|a| a.str_val.as_const() == Some(""))
+                        || arg_vals.iter().any(|a| a.num.as_exact().is_some())
+                        || (args.len() == 3
+                            && matches!(args[0].value, HirExpr::Ident { .. })
+                            && arg_vals[0].str_val.as_const().is_none()
+                            && arg_vals[2].str_val.as_const().is_some())
                         || (args.len() == 2
                             && matches!(
                                 args[1].value,
@@ -12846,6 +13828,18 @@ fn eval_call(
         out.is_c_zero_arg_size = true;
         out.is_unsigned = true;
         out.checked_upper = false;
+    }
+    // Python 1-arg template literal wrapper (`Template('<div>{{ v|safe }}</div>')`) and
+    // dict-context wrapper (`Context({'v': data})`) propagation (ZERO framework/API names!).
+    if ctx.language == "python" && args.len() == 1 {
+        if let Some(tpl_s) = arg_vals[0].str_val.as_const()
+            && !extract_unescaped_html_template_vars(tpl_s).is_empty()
+        {
+            out.map_entries
+                .insert("@html_tpl".to_string(), Box::new(arg_vals[0].clone()));
+        } else if !arg_vals[0].map_entries.is_empty() && out.map_entries.is_empty() {
+            out.map_entries = arg_vals[0].map_entries.clone();
+        }
     }
     out
 }
@@ -14859,7 +15853,30 @@ fn check_signed_overflow(
     } else {
         None
     };
-    let eff_unsigned_bits = csharp_unsigned_bits.or(c_unsigned_witness_bits);
+    let rust_unsigned_witness_bits: Option<u8> = if ctx.language == "rust"
+        && has_witness
+        && !lv.checked_upper
+        && !rv.checked_upper
+        && (is_u(lv) || is_u(rv))
+    {
+        lv.hir_type
+            .as_ref()
+            .and_then(|t| match t.kind {
+                HirTypeKind::UnsignedInt(b) if b > 0 => Some(b),
+                _ => None,
+            })
+            .or_else(|| {
+                rv.hir_type.as_ref().and_then(|t| match t.kind {
+                    HirTypeKind::UnsignedInt(b) if b > 0 => Some(b),
+                    _ => None,
+                })
+            })
+    } else {
+        None
+    };
+    let eff_unsigned_bits = csharp_unsigned_bits
+        .or(c_unsigned_witness_bits)
+        .or(rust_unsigned_witness_bits);
     if (is_u(lv) || is_u(rv)) && eff_unsigned_bits.is_none() {
         return;
     }
@@ -14885,7 +15902,11 @@ fn check_signed_overflow(
                 (Some(a), None) | (None, Some(a)) => a,
                 (None, None) => default_bits,
             };
-            inferred.max(default_bits)
+            if ctx.language == "go" {
+                inferred
+            } else {
+                inferred.max(default_bits)
+            }
         };
         let (mn, mx): (i128, i128) = match b {
             8 => (i8::MIN as i128, i8::MAX as i128),
@@ -15563,12 +16584,30 @@ fn maybe_apply_w2a_strict(
             .hir_type
             .as_ref()
             .is_some_and(|t| t.is_array() && t.kind == HirTypeKind::Char)
-        && !(is_unsigned_target && args.len() == 1 && buf_v.known_str_len.is_some());
+        && !(is_unsigned_target && args.len() == 1);
     let w2a_radix_ext = is_c99_radix_str_parse
-        && is_unsigned_target
+        && (is_unsigned_target || language == "cpp")
         && buf_v.str_val.as_const().is_none()
         && buf_v.num.as_exact().is_none();
-    if !w2a_char_arr && !w2a_radix_ext {
+    let w2a_cpp_str_parse = language == "cpp"
+        && args.len() == 1
+        && target_ty.is_signed_int() == Some(true)
+        && matches!(
+            &args[0].value,
+            HirExpr::Call {
+                args: inner_args,
+                ..
+            } if inner_args.is_empty()
+        )
+        && buf_v.str_val.provenance() == Provenance::FreshExt
+        && !buf_v.str_val.passed_opaque_call();
+    let w2a_c_fresh_str_parse = language == "c"
+        && args.len() == 1
+        && target_ty.is_signed_int() == Some(true)
+        && target_ty.bit_width().is_none_or(|b| b <= 32)
+        && buf_v.str_val.provenance() == Provenance::FreshExt
+        && !buf_v.str_val.passed_opaque_call();
+    if !w2a_char_arr && !w2a_radix_ext && !w2a_cpp_str_parse && !w2a_c_fresh_str_parse {
         return;
     }
     rhs.feasible_core = Some(Interval::range(t_min, t_max));
@@ -16027,6 +17066,7 @@ fn check_uncontrolled_loop_bound(cond: &HirExpr, env: &Env, ctx: &mut AnalyzeCon
         return;
     }
     if bv.parse_witness
+        && !matches!(ctx.language, "javascript" | "typescript")
         && let Some(fc) = bv.feasible_core
         && fc.hi >= 65_536
     {
@@ -16771,6 +17811,15 @@ fn regex_replace_keep_mask(raw: &str, repl_const: &str) -> Option<CharSet> {
     }
 }
 
+fn regex_replace_keep_mask_any(raw: &str, repl_const: &str) -> Option<CharSet> {
+    let keep = regex_deletion_keep_mask(raw).or_else(|| regex_deletion_keep_mask_body(raw))?;
+    if repl_const.is_empty() {
+        Some(keep)
+    } else {
+        Some(keep.union(CharSet::from_literal(repl_const)))
+    }
+}
+
 /// R2 `M1-Replace`: computes the retained `CharSet` mask for a delimited regex deletion
 /// `fn("/regex/", "", x)` (e.g. `/'/` deletes only `SINGLE_QUOTE`; `/\W/` keeps `ALNUM`).
 fn regex_deletion_keep_mask(raw: &str) -> Option<CharSet> {
@@ -16780,8 +17829,23 @@ fn regex_deletion_keep_mask(raw: &str) -> Option<CharSet> {
     }
     let last_slash = trimmed[1..].rfind('/')? + 1;
     let body = &trimmed[1..last_slash];
+    regex_deletion_keep_mask_body(body)
+}
+
+fn regex_deletion_keep_mask_body(body: &str) -> Option<CharSet> {
     if body.is_empty() || body.contains('^') && !body.starts_with("[^") {
         return None;
+    }
+    // NUL-only deletion (`\u0000`, `\x00`, `\0`): removes zero SQL/HTML/Bash/LDAP/XPath metacharacters!
+    if matches!(body, "\\u0000" | "\\x00" | "\\0" | "\0") {
+        return Some(CharSet::ALL);
+    }
+    // CR/LF-only deletion (`\r`, `\n`, `[\r\n]`, `[\r\n]+`, `\r|\n`, `\n|\r`): clears only CRLF.
+    if matches!(
+        body,
+        "\\r" | "\\n" | "[\\r\\n]" | "[\\r\\n]+" | "\\r|\\n" | "\\n|\\r"
+    ) {
+        return Some(CharSet::ALL.difference(CharSet::NEWLINE));
     }
     // Negated word/character class deletion (`/\W/` or `/[^a-zA-Z0-9_-]/`): keeps ONLY the complement!
     if body == "\\W" || body == "\\W+" {
@@ -17062,6 +18126,190 @@ fn propagate_c_byte_copy_loop(stmts: &[HirStmt], env: &mut Env) {
             }
             HirStmt::Block { stmts: inner, .. } => propagate_c_byte_copy_loop(inner, env),
             _ => {}
+        }
+    }
+}
+
+/// Recursively matches Python 3.10 `match/case` patterns including `|` or-patterns (`case 'C' | 'D':`).
+fn switch_pat_matches(
+    pat: &HirExpr,
+    exact_int: Option<i128>,
+    exact_str: Option<&str>,
+    env: &mut Env,
+    ctx: &mut AnalyzeContext<'_>,
+) -> bool {
+    if let HirExpr::Binary {
+        op: BinOp::BitOr,
+        left,
+        right,
+        ..
+    } = pat
+    {
+        return switch_pat_matches(left, exact_int, exact_str, env, ctx)
+            || switch_pat_matches(right, exact_int, exact_str, env, ctx);
+    }
+    let pv = eval_expr(pat, env, ctx);
+    (exact_int.is_some() && pv.num.as_exact() == exact_int)
+        || (exact_str.is_some() && pv.str_val.as_const() == exact_str)
+}
+
+/// Returns `true` iff `tpl` starts with a single lowercase POSIX command token + trailing space
+/// (`"echo "`, `"ls "`, `"cat "`, `"grep "`, `"sh -c "`, etc.) followed by an unescaped
+/// `FreshExt`/`DirectRaw` hole — used ONLY when the call explicitly passes a boolean `true`
+/// option (`shell=True` / `{ shell: true }`).
+fn is_strict_shell_opt_cmd_template(tpl: &StringTemplate) -> bool {
+    let StringTemplate::Template(segs) = tpl else {
+        return false;
+    };
+    let Some(crate::domain::TemplateSeg::Lit(first)) = segs.first() else {
+        return false;
+    };
+    if first.contains("://")
+        || first.contains('<')
+        || first.contains('{')
+        || first.contains('\n')
+        || !first.ends_with(' ')
+    {
+        return false;
+    }
+    let trimmed = first.trim_start();
+    let Some(ws_idx) = trimmed.find(|c: char| c.is_ascii_whitespace()) else {
+        return false;
+    };
+    let cmd = &trimmed[..ws_idx];
+    let rest = trimmed[ws_idx..].trim();
+    let single_cmd = (2..=6).contains(&cmd.len())
+        && cmd.bytes().all(|b| b.is_ascii_lowercase())
+        && rest.is_empty();
+    let shell_bin_flag = is_shell_vector_bin(cmd.rsplit(['/', '\\']).next().unwrap_or(cmd))
+        && rest
+            .split_whitespace()
+            .next()
+            .is_some_and(is_shell_vector_flag);
+    if !single_cmd && !shell_bin_flag {
+        return false;
+    }
+    segs.iter().any(|seg| {
+        matches!(seg, crate::domain::TemplateSeg::Hole { passed_opaque_call: false, .. } if seg.is_sql_ldap_xpath_raw())
+    })
+}
+
+/// Returns `true` iff `tpl` starts with `"echo "` (using `is_php_echo_kw` in `axioms.rs`)
+/// immediately followed by an unescaped external hole — zero prose false positives.
+fn is_strict_echo_cmd_template(tpl: &StringTemplate) -> bool {
+    let StringTemplate::Template(segs) = tpl else {
+        return false;
+    };
+    let Some(crate::domain::TemplateSeg::Lit(first)) = segs.first() else {
+        return false;
+    };
+    let trimmed = first.trim_start();
+    let Some(ws_idx) = trimmed.find(|c: char| c.is_ascii_whitespace()) else {
+        return false;
+    };
+    let cmd = &trimmed[..ws_idx];
+    let rest = trimmed[ws_idx..].trim();
+    first.ends_with(' ')
+        && rest.is_empty()
+        && is_php_echo_kw(cmd)
+        && cmd.starts_with('e')
+        && segs.iter().any(|seg| {
+            matches!(seg, crate::domain::TemplateSeg::Hole { passed_opaque_call: false, .. } if seg.is_sql_ldap_xpath_raw())
+        })
+}
+
+/// Returns `true` iff `expr` is a Rust `data.parse().unwrap_or(0)` chain on an unescaped
+/// `FreshExt` string variable (0-arg method on `FreshExt` receiver + 1-arg constant numeric fallback).
+fn rust_expr_is_ext_str_parse_fallback(expr: &HirExpr, env: &Env) -> bool {
+    let HirExpr::Call { callee, args, .. } = expr else {
+        return false;
+    };
+    if args.len() != 1
+        || !matches!(
+            args[0].value,
+            HirExpr::Lit {
+                value: HirLiteral::Int(_),
+                ..
+            }
+        )
+    {
+        return false;
+    }
+    let HirExpr::Field { base, .. } = callee.as_ref() else {
+        return false;
+    };
+    let HirExpr::Call {
+        callee: inner_callee,
+        args: inner_args,
+        ..
+    } = base.as_ref()
+    else {
+        return false;
+    };
+    if !inner_args.is_empty() {
+        return false;
+    }
+    let HirExpr::Field { base: str_base, .. } = inner_callee.as_ref() else {
+        return false;
+    };
+    expr_key(str_base)
+        .and_then(|k| env.vars.get(&k))
+        .is_some_and(|v| {
+            v.str_val.as_const().is_none()
+                && v.str_val.is_sql_ldap_xpath_raw()
+                && !v.str_val.passed_opaque_call()
+        })
+}
+
+/// Checks template arguments referenced on the RHS call of a C++ `unresolved_init_declarator`
+/// (`xmlXPathObjectPtr _xobj = xmlXPathEval(reinterpret_cast<const unsigned char *>(_xexpr.c_str()), _xctx);`).
+fn check_cpp_unresolved_decl_call_templates(
+    raw: &str,
+    span: Span,
+    env: &Env,
+    ctx: &mut AnalyzeContext<'_>,
+) {
+    let Some((_, rhs)) = raw.split_once('=') else {
+        return;
+    };
+    let Some(lp) = rhs.find('(') else {
+        return;
+    };
+    let args_src = &rhs[lp + 1..];
+    let mut seen = BTreeSet::new();
+    for tok in args_src.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if tok.is_empty() || !seen.insert(tok) {
+            continue;
+        }
+        if let Some(v) = env.vars.get(tok)
+            && matches!(v.str_val, StringTemplate::Template(_))
+        {
+            check_call_arg_templates(v, span, true, ctx);
+        }
+    }
+}
+
+/// Checks local HTML templates referenced inside a C++ `"text/html"` chunked-provider closure.
+fn check_cpp_referenced_html_templates(
+    raw_closure: &str,
+    span: Span,
+    env: &Env,
+    ctx: &mut AnalyzeContext<'_>,
+) {
+    let mut seen = BTreeSet::new();
+    for tok in raw_closure.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if tok.is_empty() || !seen.insert(tok) {
+            continue;
+        }
+        if let Some(v) = env.vars.get(tok)
+            && matches!(v.str_val, StringTemplate::Template(_))
+        {
+            check_html_template_breakout_explicit_html(
+                ctx.language,
+                &v.str_val,
+                span,
+                ctx.findings,
+            );
         }
     }
 }
