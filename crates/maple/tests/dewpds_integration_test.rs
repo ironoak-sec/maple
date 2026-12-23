@@ -6391,3 +6391,372 @@ fn safe_html(header_value: String) -> String {
         "Expected 0 XSS FP on Rust immutable local borrow ammonia::clean(&data); got: {rs3e:?}"
     );
 }
+
+#[test]
+fn loop26_precision_and_recall_suite() {
+    // Part 1.1: C/C++ `sprintf(dst, "...%s...", src)` & `memcpy(dst, src, strlen(src)+1)` buffer overflow (`CWE-121`/`122`).
+    let c_sprintf_ovf = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+void bad_sprintf(void) {
+    const char *data = getenv("APP_INPUT");
+    if (data == NULL) data = "";
+    char _dst[32];
+    sprintf(_dst, "user=%s", data);
+    printf("%s\n", _dst);
+}
+void bad_memcpy_strlen(void) {
+    const char *user_input = getenv("APP_INPUT");
+    if (user_input == NULL) user_input = "";
+    char _dst[16];
+    size_t _n = strlen(user_input);
+    memcpy(_dst, user_input, _n + 1);
+    printf("%s\n", _dst);
+}
+void good_sprintf_precision(void) {
+    const char *data = getenv("APP_INPUT");
+    if (data == NULL) data = "";
+    char _dst[32];
+    sprintf(_dst, "user=%.20s", data);
+    printf("%s\n", _dst);
+}
+void good_sprintf_guarded(void) {
+    const char *data = getenv("APP_INPUT");
+    if (data == NULL) data = "";
+    char _dst[32];
+    if (strlen(data) < 20) {
+        sprintf(_dst, "user=%s", data);
+        printf("%s\n", _dst);
+    }
+}
+"#;
+    let l11 = scan_one("loop26_sprintf.c", "c", c_sprintf_ovf);
+    assert_eq!(
+        l11.iter()
+            .filter(|f| f.violation() == ViolationKind::BufferOverflow)
+            .count(),
+        2,
+        "Expected exact 2 BufferOverflow findings (bad_sprintf + bad_memcpy_strlen) and 0 on guarded/precision variants; got: {l11:?}"
+    );
+
+    let cpp_env_ovf = r#"
+#include <iostream>
+#include <string>
+#include <cstdlib>
+#include <cstring>
+void bad_cpp_strcpy(void) {
+    const char *env_v = std::getenv("APP_INPUT");
+    std::string user_input = env_v ? std::string(env_v) : std::string();
+    std::string data;
+    std::string::size_type i = 0;
+    while (i < user_input.size()) { data.push_back(user_input[i]); ++i; }
+    char _dst[16];
+    std::strcpy(_dst, data.c_str());
+    std::cout << _dst << std::endl;
+}
+void good_cpp_guarded(void) {
+    const char *env_v = std::getenv("APP_INPUT");
+    std::string data = env_v ? std::string(env_v) : std::string();
+    char _dst[16];
+    if (data.size() < sizeof(_dst)) {
+        std::strcpy(_dst, data.c_str());
+        std::cout << _dst << std::endl;
+    }
+}
+"#;
+    let l11_cpp = scan_one("loop26_cpp_ovf.cpp", "cpp", cpp_env_ovf);
+    assert_eq!(
+        l11_cpp
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::BufferOverflow)
+            .count(),
+        1,
+        "Expected exact 1 BufferOverflow in bad_cpp_strcpy and 0 in good_cpp_guarded; got: {l11_cpp:?}"
+    );
+
+    // Part 1.2: C `memcpy(_out, _buf, _span)` source buffer overread (`CWE-126`).
+    let c_overread = r#"
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+void bad_memcpy_overread(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    char _buf[16] = "fixedcontent12";
+    char _out[256];
+    size_t _span = (size_t)strtoul(data, NULL, 10);
+    if (_span > sizeof(_out)) _span = sizeof(_out);
+    memcpy(_out, _buf, _span);
+    printf("%c\n", _out[0]);
+}
+void good_memcpy_clamped(int argc, char **argv) {
+    const char *data = (argc > 1) ? argv[1] : "";
+    char _buf[16] = "fixedcontent12";
+    char _out[256];
+    size_t _span = (size_t)strtoul(data, NULL, 10);
+    if (_span > sizeof(_buf)) _span = sizeof(_buf);
+    memcpy(_out, _buf, _span);
+    printf("%c\n", _out[0]);
+}
+"#;
+    let l12 = scan_one("loop26_overread.c", "c", c_overread);
+    assert_eq!(
+        l12.iter()
+            .filter(|f| f.violation() == ViolationKind::OutOfBoundsRead)
+            .count(),
+        1,
+        "Expected exact 1 OutOfBoundsRead in bad_memcpy_overread and 0 in good_memcpy_clamped; got: {l12:?}"
+    );
+
+    // Part 1.3: Dynamic-size `malloc` EAP-RP asymmetric early-return leak (`CWE-401`).
+    let c_leak = r#"
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+void bad_early_return_leak(const char *data) {
+    char *_p = malloc(strlen(data) + 1);
+    if (_p == NULL) return;
+    strcpy(_p, data);
+    if (strchr(_p, ';') != NULL) return;
+    printf("%s\n", _p);
+    free(_p);
+}
+void good_early_return_freed(const char *data) {
+    char *_p = malloc(strlen(data) + 1);
+    if (_p == NULL) return;
+    strcpy(_p, data);
+    if (strchr(_p, ';') != NULL) { free(_p); return; }
+    printf("%s\n", _p);
+    free(_p);
+}
+"#;
+    let l13 = scan_one("loop26_leak.c", "c", c_leak);
+    assert_eq!(
+        l13.iter()
+            .filter(|f| f.violation() == ViolationKind::MemoryLeak)
+            .count(),
+        1,
+        "Expected exact 1 MemoryLeak in bad_early_return_leak and 0 in good_early_return_freed; got: {l13:?}"
+    );
+
+    // Part 1.4: Missing-`else` `if ... else if` uninitialized scalar read (`CWE-457`).
+    let c_uninit = r#"
+#include <stdio.h>
+void bad_missing_else(int n) {
+    int _mode;
+    if (n > 64) _mode = 2;
+    else if (n > 0) _mode = 1;
+    printf("%d\n", _mode);
+}
+void good_complete_else(int n) {
+    int _mode;
+    if (n > 64) _mode = 2;
+    else if (n > 0) _mode = 1;
+    else _mode = 0;
+    printf("%d\n", _mode);
+}
+"#;
+    let l14 = scan_one("loop26_uninit.c", "c", c_uninit);
+    assert_eq!(
+        l14.iter()
+            .filter(|f| f.violation() == ViolationKind::UninitRead)
+            .count(),
+        1,
+        "Expected exact 1 UninitRead in bad_missing_else and 0 in good_complete_else; got: {l14:?}"
+    );
+
+    // Part 1.5: Small constant-bound loop (`N <= 4`) aliased-array double free (`CWE-415`).
+    let c_dfree = r#"
+#include <stdlib.h>
+#include <string.h>
+void bad_loop_double_free(const char *data) {
+    char *_parts[2];
+    _parts[0] = malloc(strlen(data) + 1);
+    if (_parts[0] == NULL) return;
+    _parts[1] = _parts[0];
+    for (int _k = 0; _k < 2; _k++) free(_parts[_k]);
+}
+void good_loop_distinct(const char *data) {
+    char *_parts[2];
+    _parts[0] = malloc(strlen(data) + 1);
+    _parts[1] = NULL;
+    if (_parts[0] == NULL) return;
+    for (int _k = 0; _k < 2; _k++) free(_parts[_k]);
+}
+"#;
+    let l15 = scan_one("loop26_dfree.c", "c", c_dfree);
+    assert_eq!(
+        l15.iter()
+            .filter(|f| f.violation() == ViolationKind::DoubleFree)
+            .count(),
+        1,
+        "Expected exact 1 DoubleFree in bad_loop_double_free and 0 in good_loop_distinct; got: {l15:?}"
+    );
+
+    // Part 2: RFC 6265 `Set-Cookie` missing `Secure` (`CWE-614`) across JS, Ruby, Rust, Java.
+    let js_cookie = r#"
+function badCookie(res, data) {
+    res.cookie("session", data, { httpOnly: true, sameSite: "strict" });
+}
+function goodCookie(res, data) {
+    res.cookie("session", data, { httpOnly: true, sameSite: "strict", secure: true });
+}
+"#;
+    let l2_js = scan_one("loop26_cookie.js", "javascript", js_cookie);
+    assert_eq!(
+        l2_js
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::InsecureCookie)
+            .count(),
+        1,
+        "Expected exact 1 InsecureCookie in badCookie and 0 in goodCookie; got: {l2_js:?}"
+    );
+
+    let rb_cookie = r#"
+def bad_rb_cookie(cookies, data)
+  cookies[:session] = { value: data, httponly: true, same_site: :strict }
+end
+def good_rb_cookie(cookies, data)
+  cookies[:session] = { value: data, httponly: true, same_site: :strict, secure: true }
+end
+"#;
+    let l2_rb = scan_one("loop26_cookie.rb", "ruby", rb_cookie);
+    assert_eq!(
+        l2_rb
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::InsecureCookie)
+            .count(),
+        1,
+        "Expected exact 1 InsecureCookie in bad_rb_cookie and 0 in good_rb_cookie; got: {l2_rb:?}"
+    );
+
+    let rs_cookie = r#"
+fn bad_rs_cookie(data: &str) {
+    send_cookie(&format!("session={}; HttpOnly; SameSite=Strict", data));
+}
+fn good_rs_cookie(data: &str) {
+    send_cookie(&format!("session={}; HttpOnly; SameSite=Strict; Secure", data));
+}
+"#;
+    let l2_rs = scan_one("loop26_cookie.rs", "rust", rs_cookie);
+    assert_eq!(
+        l2_rs
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::InsecureCookie)
+            .count(),
+        1,
+        "Expected exact 1 InsecureCookie in bad_rs_cookie and 0 in good_rs_cookie; got: {l2_rs:?}"
+    );
+
+    let java_cookie_append_safe = r#"
+class CookieSafe {
+    void appendAttr(Response resp) {
+        resp.setHeader("Set-Cookie", resp.getHeader("Set-Cookie") + "; SameSite=Strict");
+    }
+}
+"#;
+    let l2_java = scan_one("CookieSafe.java", "java", java_cookie_append_safe);
+    assert!(
+        l2_java.is_empty(),
+        "Appending SameSite to an existing Set-Cookie header must yield 0 InsecureCookie FP; got: {l2_java:?}"
+    );
+
+    // Part 3: NIST SP 800-131A / IANA hyphenated deprecated cipher wire identifiers (`CWE-327`).
+    let js_cipher = r#"
+function badCipher(crypto, key, iv) {
+    return crypto.createCipheriv("des-ede3-cbc", key, iv);
+}
+function goodCipher(crypto, key, iv) {
+    return crypto.createCipheriv("aes-256-gcm", key, iv);
+}
+"#;
+    let l3_js = scan_one("loop26_cipher.js", "javascript", js_cipher);
+    assert_eq!(
+        l3_js
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::WeakCipherTransform)
+            .count(),
+        1,
+        "Expected exact 1 WeakCipherTransform on des-ede3-cbc and 0 on aes-256-gcm; got: {l3_js:?}"
+    );
+
+    let py_cipher = r#"
+def bad_py_cipher(key):
+    return DES.new(key, DES.MODE_ECB)
+"#;
+    let l3_py = scan_one("loop26_cipher.py", "python", py_cipher);
+    assert_eq!(
+        l3_py
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::WeakCipherTransform)
+            .count(),
+        1,
+        "Expected exact 1 WeakCipherTransform on DES.MODE_ECB; got: {l3_py:?}"
+    );
+
+    // Part 4: Self-hosted Ironoak PHP `CWE-94` parser oracle + zero FP on `var_export` & `$redis->eval`.
+    let php_cwe94 = r#"<?php
+function bad_php_gen() {
+    $data = $_GET['expr'];
+    $code = "<?php return static fn() => " . $data . ";";
+    file_put_contents("/tmp/gen.php", $code);
+}
+function good_php_method($redis) {
+    $k = $_GET['k'];
+    return $redis->eval("return 1", [$k], 1);
+}
+function good_php_var_export() {
+    $x = $_GET['v'];
+    $safe = var_export($x, true);
+    $code = "<?php return " . $safe . ";";
+    file_put_contents("/tmp/gen.php", $code);
+}
+"#;
+    let l4_php = scan_one("loop26_cwe94.php", "php", php_cwe94);
+    assert_eq!(
+        l4_php
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::CodeInjection)
+            .count(),
+        1,
+        "Expected exact 1 CodeInjection in bad_php_gen and 0 in good_php_method / good_php_var_export; got: {l4_php:?}"
+    );
+
+    // Part 5: W3C HTML5 `dompurify_html` Wave 2 rules + 0 FP on safe HTML controls.
+    let html_comment_break = "<!-- foo --!><img src=x onerror=alert(1)>";
+    let html_noscript_break = "<noscript><p title=\"</noscript><img src=x onerror=alert(1)>\">";
+    let html_sq_evt = "<svg onload='alert(1)'></svg>";
+    let html_data_uri = "<a href=\"data:,alert(1)\">click</a>";
+    let html_safe = "<div><button onclick=\"handleClick()\">OK</button><p>Hello</p></div>";
+    for (fname, src) in [
+        ("comment_break.html", html_comment_break),
+        ("noscript_break.html", html_noscript_break),
+        ("sq_evt.html", html_sq_evt),
+        ("data_uri.html", html_data_uri),
+    ] {
+        let f = scan_one(fname, "html", src);
+        assert!(
+            f.iter()
+                .any(|x| x.violation() == ViolationKind::CrossSiteScripting),
+            "Expected W3C HTML5 XSS finding on {fname}; got: {f:?}"
+        );
+    }
+    let f_safe = scan_one("safe_btn.html", "html", html_safe);
+    assert!(
+        f_safe.is_empty(),
+        "Expected 0 XSS FP on benign button HTML; got: {f_safe:?}"
+    );
+
+    // Part 6: Top-level PHP `sprintf("$temp = '%d';", $tainted); eval($query);` must yield 0 FPs.
+    let php_eval_safe = r#"<?php
+$tainted = `cat /tmp/tainted.txt`;
+$tainted = $tainted == 'safe1' ? 'safe1' : 'safe2';
+$query = sprintf("$temp = '%d';", $tainted);
+$res = eval($query);
+?>"#;
+    let pe_safe = scan_one("php_eval_safe.php", "php", php_eval_safe);
+    assert!(
+        pe_safe.is_empty(),
+        "Expected 0 FPs on top-level PHP %d sprintf eval; got: {pe_safe:?}"
+    );
+}

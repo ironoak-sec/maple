@@ -293,10 +293,13 @@ fn check_bash_command_line(
     let cmd = tokens[0].trim_matches(['"', '\'']);
     let cmd_base = cmd.rsplit('/').next().unwrap_or(cmd);
 
-    // A. NIST broken cipher flags (`-aes-256-ecb`, `-des-ecb`, etc.).
+    // A. NIST broken cipher flags (`-aes-256-ecb`, `-des-ecb`, `-des-ede3-cbc`, etc.).
     for tok in &tokens {
         let clean = tok.trim_matches(['"', '\'']);
-        if is_nist_broken_cipher_flag_or_mode(clean) {
+        if is_nist_broken_cipher_flag_or_mode(clean)
+            || (clean.starts_with('-')
+                && crate::tier1_oracles::is_nist_broken_hyphenated_cipher(clean))
+        {
             out.push(RawFinding {
                 layer: AnalysisLayer::CsmiTier1,
                 violation: ViolationKind::WeakCipherTransform,

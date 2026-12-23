@@ -1600,6 +1600,10 @@ pub struct AbstractVal {
     pub parsed_from_var: Option<String>,
     /// ISO C §6.5(7) bit width of a single stack scalar whose address was taken (`&charBuffer` -> `Some(8)`, `&shortBuffer` -> `Some(16)`).
     pub pointee_scalar_bits: Option<u8>,
+    /// True when a local heap allocation was stored into an escaping location (struct field, global, out-param, array, or returned).
+    pub stored_to_escape: bool,
+    /// True when a local `Typestate::Uninit` primitive scalar was assigned only in a top-level `if`/`else if` chain with an empty fallthrough `else`.
+    pub may_be_uninit_missing_else: bool,
 }
 
 impl Default for AbstractVal {
@@ -1685,6 +1689,8 @@ impl AbstractVal {
             go_zero_nil_ptr: false,
             parsed_from_var: None,
             pointee_scalar_bits: None,
+            stored_to_escape: false,
+            may_be_uninit_missing_else: false,
         }
     }
 
@@ -2059,6 +2065,9 @@ impl AbstractVal {
             } else {
                 None
             },
+            stored_to_escape: self.stored_to_escape || other.stored_to_escape,
+            may_be_uninit_missing_else: self.may_be_uninit_missing_else
+                || other.may_be_uninit_missing_else,
         }
     }
 }
@@ -2118,6 +2127,12 @@ pub struct Env {
     pub break_exit_vars: Option<BTreeMap<String, AbstractVal>>,
     /// Pure syntactic canonicalize-then-prefix-check suppression for the current statement only.
     pub suppress_path_traversal_once: bool,
+    /// Local C/C++ variables directly freed via `free(v)` / `delete v` / `delete[] v` in the enclosing function (EAP-RP ownership).
+    pub fn_freed_vars: BTreeSet<String>,
+    /// Local C/C++ scalar variables whose branch writes occur in strictly one top-level `if`/`else if` chain in the function.
+    pub single_if_chain_written: BTreeSet<String>,
+    /// Nesting depth inside `HirStmt::Loop` bodies.
+    pub loop_depth: usize,
 }
 
 impl Env {
@@ -2149,6 +2164,9 @@ impl Env {
             fn_has_dealloc: false,
             break_exit_vars: None,
             suppress_path_traversal_once: false,
+            fn_freed_vars: BTreeSet::new(),
+            single_if_chain_written: BTreeSet::new(),
+            loop_depth: 0,
         }
     }
 
@@ -2290,6 +2308,17 @@ impl Env {
             fn_has_dealloc: self.fn_has_dealloc || other.fn_has_dealloc,
             break_exit_vars: merged_break,
             suppress_path_traversal_once: false,
+            fn_freed_vars: self
+                .fn_freed_vars
+                .union(&other.fn_freed_vars)
+                .cloned()
+                .collect(),
+            single_if_chain_written: self
+                .single_if_chain_written
+                .union(&other.single_if_chain_written)
+                .cloned()
+                .collect(),
+            loop_depth: self.loop_depth.min(other.loop_depth),
         }
     }
 }

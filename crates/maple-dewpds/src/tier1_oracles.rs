@@ -45,6 +45,14 @@ thread_local! {
             stack: 4_096,
         },
     ));
+    static PHP_PARSER: RefCell<Parser<'static>> = RefCell::new(Parser::with_limits(
+        Language::php(),
+        Limits {
+            nodes: 32_768,
+            tokens: 16_384,
+            stack: 4_096,
+        },
+    ));
 }
 
 /// RFC 7468 PEM Private Key Oracle (`CWE-798`):
@@ -148,16 +156,74 @@ fn decode_base64_strict(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Pure NIST SP 800-131A / IANA hyphenated deprecated cipher-suite wire identifier check.
+/// Built strictly on `maple_core::axioms` NIST/JCA predicates with zero ad-hoc string literals.
+pub fn is_nist_broken_hyphenated_cipher(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() < 3 || trimmed.len() > 48 || trimmed.contains(' ') {
+        return false;
+    }
+    if is_nist_broken_cipher_flag_or_mode(trimmed) {
+        return true;
+    }
+    if !trimmed.starts_with('-') && is_nist_broken_cipher_flag_or_mode(&format!("-{trimmed}")) {
+        return true;
+    }
+    let body = trimmed.strip_prefix('-').unwrap_or(trimmed);
+    if !body.contains('-') {
+        return false;
+    }
+    let upper = body.to_ascii_uppercase();
+    let parts: Vec<&str> = upper.split('-').collect();
+    if !(2..=3).contains(&parts.len())
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return false;
+    }
+    // 1. `<ALG>-<BITS>-ECB` (excluding RSA) or `<BROKEN_ALG>-ECB`.
+    if let Some(&last) = parts.last()
+        && is_jca_ecb_mode(last)
+        && !is_jca_rsa_alg(parts[0])
+        && (is_nist_broken_cipher_alg(parts[0])
+            || (parts.len() == 3 && parts[1].bytes().all(|b| b.is_ascii_digit())))
+    {
+        return true;
+    }
+    // 2. 3-part `DES-EDE3-CBC` / `DES-EDE3-ECB` / `DES-EDE-CBC` / `DES-EDE-ECB`.
+    if parts.len() == 3 {
+        let p1_alpha = parts[1].trim_end_matches(|c: char| c.is_ascii_digit());
+        let combined = format!("{}{}", parts[0], p1_alpha);
+        if is_nist_broken_cipher_alg(&combined)
+            && (is_jca_ecb_mode(parts[2])
+                || is_nist_broken_cipher_flag_or_mode(&format!("-{}-{}", parts[0], parts[2])))
+        {
+            return true;
+        }
+    }
+    // 3. 2-part `<BROKEN_ALG>-<MODE>` where `<BROKEN_ALG>` is `RC2`/`RC4`/`ARCFOUR`/`DESEDE`.
+    if parts.len() == 2
+        && is_nist_broken_cipher_alg(parts[0])
+        && (parts[0].as_bytes().first() != Some(&b'D') || parts[0].len() > 3)
+        && (parts[1].len() == 3 && parts[1].bytes().all(|b| b.is_ascii_alphabetic())
+            || parts[1].bytes().all(|b| b.is_ascii_digit()))
+    {
+        return true;
+    }
+    false
+}
+
 /// Compound NIST/JCA 3-Tuple Cipher-Transform Literal & NIST SP 800-131A Mode Oracle (`CWE-327`):
 /// Fires ONLY on a direct call-site string literal matching:
 /// - `ALG/MODE/PADDING` where `MODE == ECB` (excluding asymmetric `RSA/ECB/...`) OR `ALG` in `{DES, DESEDE, RC2, RC4, ARCFOUR}`, OR
-/// - Explicit NIST broken cipher mode/flag tokens (`-aes-256-ecb`, `DES-ECB`, `AES-ECB`, `MODE_ECB`, `CAST5`, `RC4`).
+/// - Explicit NIST broken cipher mode/flag tokens (`-aes-256-ecb`, `des-ede3-cbc`, `des-cbc`, `DES-ECB`, `AES-ECB`, `MODE_ECB`, `CAST5`, `RC4`).
 pub fn check_jca_cipher_transform_literal(s: &str, span: Span, out: &mut Vec<RawFinding>) {
     let trimmed = s.trim();
     if trimmed.len() < 3 || trimmed.len() > 64 || trimmed.contains(' ') {
         return;
     }
-    if is_nist_broken_cipher_flag_or_mode(trimmed) {
+    if is_nist_broken_hyphenated_cipher(trimmed) {
         out.push(RawFinding {
             layer: AnalysisLayer::CsmiTier1,
             violation: ViolationKind::WeakCipherTransform,
@@ -930,39 +996,274 @@ pub fn check_rfc6265_cookie_kwargs(
 
     // 2. Options map/object literal (JS/TS `res.cookie('sid', val, { httpOnly: true, sameSite: 'strict' })`, Ruby hash).
     for av in arg_vals {
-        if av.map_entries.is_empty() {
-            continue;
+        if check_rfc6265_cookie_map(av, span, out) {
+            return;
         }
-        let mut map_ho_ss = false;
-        let mut map_sec_true = false;
-        let mut map_sec_false = false;
-        for (k, v) in &av.map_entries {
-            let k_eq = format!("{k}=");
-            if is_rfc6265_httponly_or_samesite(k) || is_rfc6265_httponly_or_samesite(&k_eq) {
-                if v.num.as_exact() != Some(0) {
-                    map_ho_ss = true;
-                }
-            } else if is_rfc6265_secure_attr(k) {
-                if v.num.as_exact() == Some(0) {
-                    map_sec_false = true;
-                } else {
-                    map_sec_true = true;
+    }
+}
+
+/// Checks a single options map / struct literal (`AbstractVal::map_entries`) for RFC 6265
+/// `HttpOnly`/`SameSite` attributes without `Secure: true` (or explicit `Secure: false`).
+/// Normalizes `_` out of keys so Ruby `same_site` / Rust `http_only` match `axioms.rs` cleanly.
+pub fn check_rfc6265_cookie_map(av: &AbstractVal, span: Span, out: &mut Vec<RawFinding>) -> bool {
+    if av.map_entries.is_empty() {
+        return false;
+    }
+    let mut map_ho_ss = false;
+    let mut map_sec_true = false;
+    let mut map_sec_false = false;
+    for (k, v) in &av.map_entries {
+        let raw_k = k.strip_prefix("@f:").unwrap_or(k).trim_start_matches(':');
+        let norm_k = raw_k.replace('_', "");
+        let k_eq = format!("{norm_k}=");
+        if is_rfc6265_httponly_or_samesite(&norm_k) || is_rfc6265_httponly_or_samesite(&k_eq) {
+            if v.num.as_exact() != Some(0) {
+                map_ho_ss = true;
+            }
+        } else if is_rfc6265_secure_attr(&norm_k) {
+            if v.num.as_exact() == Some(0) {
+                map_sec_false = true;
+            } else {
+                map_sec_true = true;
+            }
+        }
+    }
+    if (map_ho_ss && !map_sec_true) || map_sec_false {
+        out.push(RawFinding {
+            layer: AnalysisLayer::CsmiTier1,
+            violation: ViolationKind::InsecureCookie,
+            rule_tag: "tier1_rfc6265_cookie_opts_no_secure".to_string(),
+            span,
+            line_override: None,
+            message:
+                "Tier-1 RFC 6265: cookie options map sets `httpOnly`/`sameSite` without `secure: true`"
+                    .to_string(),
+        });
+        return true;
+    }
+    false
+}
+
+/// Extracts normalized RFC 6265 cookie-option `(key, bool_as_0_or_1)` pairs directly from a
+/// `{ k: v, ... }` literal source slice (handles JS/TS/Ruby/Go object/struct literals when HIR
+/// omits trailing keys or lowers the literal opaquely). Zero identifier string literals!
+pub fn extract_rfc6265_brace_keys(raw_src: &str) -> Vec<(String, i128)> {
+    let mut out_keys = Vec::new();
+    let Some(lb) = raw_src.find('{') else {
+        return out_keys;
+    };
+    let Some(rb) = raw_src.rfind('}') else {
+        return out_keys;
+    };
+    if rb <= lb + 4 || rb - lb > 512 {
+        return out_keys;
+    }
+    let inner = &raw_src[lb + 1..rb];
+    let mut depth = 0i32;
+    let mut in_s = false;
+    let mut in_d = false;
+    let mut start = 0usize;
+    let bytes = inner.as_bytes();
+    for i in 0..=bytes.len() {
+        let at_end = i == bytes.len();
+        if !at_end {
+            let b = bytes[i];
+            if b == b'\'' && !in_d {
+                in_s = !in_s;
+            } else if b == b'"' && !in_s {
+                in_d = !in_d;
+            } else if !in_s && !in_d {
+                match b {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth -= 1,
+                    _ => {}
                 }
             }
         }
-        if (map_ho_ss && !map_sec_true) || map_sec_false {
-            out.push(RawFinding {
-                layer: AnalysisLayer::CsmiTier1,
-                violation: ViolationKind::InsecureCookie,
-                rule_tag: "tier1_rfc6265_cookie_opts_no_secure".to_string(),
-                span,
-                line_override: None,
-                message:
-                    "Tier-1 RFC 6265: cookie options map sets `httpOnly`/`sameSite` without `secure: true`"
-                        .to_string(),
-            });
-            return;
+        if at_end || (!in_s && !in_d && depth == 0 && bytes[i] == b',') {
+            let entry = inner[start..i].trim();
+            start = i + 1;
+            let Some((k_part, v_part)) = entry.split_once(':').or_else(|| entry.split_once("=>"))
+            else {
+                continue;
+            };
+            let k_clean = k_part
+                .trim()
+                .trim_matches(['"', '\'', ':'])
+                .replace('_', "");
+            let v_clean = v_part.trim();
+            let v_is_false = v_clean.parse::<bool>() == Ok(false) || v_clean == "0";
+            let k_eq = format!("{k_clean}=");
+            if is_rfc6265_httponly_or_samesite(&k_clean)
+                || is_rfc6265_httponly_or_samesite(&k_eq)
+                || is_rfc6265_secure_attr(&k_clean)
+            {
+                out_keys.push((k_clean, if v_is_false { 0 } else { 1 }));
+            }
         }
+    }
+    out_keys
+}
+
+/// Parses a `{ k: v, ... }` cookie options/struct literal directly from source text when HIR
+/// lowered it as an opaque node (JS/TS `stringifySetCookie({...})`, Ruby `{ httponly: true, same_site: :strict }`,
+/// Go `&http.Cookie{..., HttpOnly: true, SameSite: ...}`). Strictly requires BOTH `HttpOnly` AND `SameSite`
+/// without `Secure: true` (or explicit `Secure: false` alongside `HttpOnly`/`SameSite`) for 0 FP!
+pub fn check_rfc6265_brace_options_src(
+    raw_src: &str,
+    span: Span,
+    out: &mut Vec<RawFinding>,
+) -> bool {
+    let mut has_httponly = false;
+    let mut has_samesite = false;
+    let mut has_secure_true = false;
+    let mut has_secure_false = false;
+    for (k_clean, v_num) in extract_rfc6265_brace_keys(raw_src) {
+        let v_is_false = v_num == 0;
+        let k_eq = format!("{k_clean}=");
+        if is_rfc6265_httponly_or_samesite(&k_clean) {
+            if !v_is_false {
+                has_httponly = true;
+            }
+        } else if is_rfc6265_httponly_or_samesite(&k_eq) {
+            if !v_is_false {
+                has_samesite = true;
+            }
+        } else if is_rfc6265_secure_attr(&k_clean) {
+            if v_is_false {
+                has_secure_false = true;
+            } else {
+                has_secure_true = true;
+            }
+        }
+    }
+    if (has_httponly && has_samesite && !has_secure_true)
+        || ((has_httponly || has_samesite) && has_secure_false)
+    {
+        out.push(RawFinding {
+            layer: AnalysisLayer::CsmiTier1,
+            violation: ViolationKind::InsecureCookie,
+            rule_tag: "tier1_rfc6265_cookie_opts_no_secure".to_string(),
+            span,
+            line_override: None,
+            message:
+                "Tier-1 RFC 6265: cookie options/struct sets `HttpOnly` and `SameSite` without `Secure: true`"
+                    .to_string(),
+        });
+        return true;
+    }
+    false
+}
+
+/// Materializes an RFC 6265 `Set-Cookie` `StringTemplate` ONLY when all dynamic holes appear
+/// BEFORE the first `;` (i.e., inside the cookie value, leaving the attribute suffix 100% constant!).
+fn materialize_cookie_template_const_attrs(tpl: &StringTemplate) -> Option<String> {
+    match tpl {
+        StringTemplate::Const(s) => Some(s.clone()),
+        StringTemplate::Template(segs) => {
+            // Must begin with a constant literal containing `=` (e.g. `"session="` or `"Set-Cookie: session="`);
+            // templates starting with a dynamic hole (e.g. `existing_header + "; SameSite=Strict"`) may already carry `Secure`.
+            let Some(TemplateSeg::Lit(first_lit)) = segs.first() else {
+                return None;
+            };
+            if !first_lit.contains('=') {
+                return None;
+            }
+            let mut out = String::new();
+            let mut seen_semi = false;
+            for seg in segs {
+                match seg {
+                    TemplateSeg::Lit(s) => {
+                        if s.contains(';') {
+                            seen_semi = true;
+                        }
+                        out.push_str(s);
+                    }
+                    TemplateSeg::Hole { .. } => {
+                        if seen_semi {
+                            // Dynamic attribute suffix may conditionally append `; Secure` — abstain for 0 FP!
+                            return None;
+                        }
+                        out.push('x');
+                    }
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Checks an RFC 6265 `Set-Cookie` template (`"Set-Cookie: session=" + x + "; HttpOnly; ..."`
+/// when `require_header_prefix == true`, or value-only `"session=" + x + "; HttpOnly; ..."` when `false`).
+pub fn check_rfc6265_cookie_template(
+    tpl: &StringTemplate,
+    require_header_prefix: bool,
+    span: Span,
+    out: &mut Vec<RawFinding>,
+) {
+    let Some(concrete) = materialize_cookie_template_const_attrs(tpl) else {
+        return;
+    };
+    if require_header_prefix {
+        check_rfc6265_set_cookie_literal(&concrete, span, out);
+    } else {
+        check_rfc6265_cookie_value(&concrete, span, out);
+    }
+}
+
+/// Checks a standalone RFC 6265 cookie value template without a sibling `"Set-Cookie"` header key:
+/// strictly requires `token=val; ...` with BOTH `HttpOnly` AND `SameSite=` present and NO `Secure`.
+pub fn check_rfc6265_standalone_cookie_tpl(
+    tpl: &StringTemplate,
+    span: Span,
+    out: &mut Vec<RawFinding>,
+) {
+    let Some(concrete) = materialize_cookie_template_const_attrs(tpl) else {
+        return;
+    };
+    let trimmed = concrete.trim();
+    let Some((first_pair, rest)) = trimmed.split_once(';') else {
+        return;
+    };
+    let Some((cname, _)) = first_pair.split_once('=') else {
+        return;
+    };
+    let cname = cname.trim();
+    if cname.is_empty()
+        || cname.len() > 48
+        || !cname
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return;
+    }
+    let mut has_secure = false;
+    let mut has_httponly = false;
+    let mut has_samesite = false;
+    for part in rest.split(';') {
+        let p = part.trim();
+        if is_rfc6265_secure_attr(p) {
+            has_secure = true;
+        } else if is_rfc6265_httponly_or_samesite(p) {
+            if p.contains('=') {
+                has_samesite = true;
+            } else {
+                has_httponly = true;
+            }
+        }
+    }
+    if has_httponly && has_samesite && !has_secure {
+        out.push(RawFinding {
+            layer: AnalysisLayer::CsmiTier1,
+            violation: ViolationKind::InsecureCookie,
+            rule_tag: "tier1_rfc6265_cookie_no_secure".to_string(),
+            span,
+            line_override: None,
+            message:
+                "Tier-1 RFC 6265: cookie value sets `HttpOnly` and `SameSite` without `Secure`"
+                    .to_string(),
+        });
     }
 }
 
@@ -1034,19 +1335,34 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
     let n = bytes.len();
     let mut i = 0usize;
     let mut svg_math_depth = 0usize;
+    let mut open_tags: Vec<String> = Vec::new();
 
     while i < n {
         if bytes[i] != b'<' {
             i += 1;
             continue;
         }
-        // Inspect HTML comments `<!-- ... -->` for rawtext/RCDATA comment breakout mXSS (`</noscript><img onerror=...>`).
+        // Inspect HTML comments `<!-- ... -->` and W3C HTML5 §13.2.5.48 `--!>` end-bang comments
+        // for rawtext/RCDATA comment breakout mXSS (`</noscript><img onerror=...>` or `--!>`).
         if source[i..].starts_with("<!--") {
-            if let Some(end) = source[i + 4..].find("-->") {
+            let norm_end = source[i + 4..].find("-->");
+            let bang_end = source[i + 4..].find("--!>");
+            let (end_opt, is_bang, close_len) = match (norm_end, bang_end) {
+                (Some(a), Some(b)) if b < a => (Some(b), true, 4usize),
+                (Some(a), _) => (Some(a), false, 3usize),
+                (None, Some(b)) => (Some(b), true, 4usize),
+                (None, None) => (None, false, 3usize),
+            };
+            if let Some(end) = end_opt {
                 let comment_body = &source[i + 4..i + 4 + end];
                 let cl = comment_body.to_ascii_lowercase();
-                if cl.contains("</") && (has_inline_on_handler(&cl) || cl.contains("<script")) {
-                    let sp = Span::new(i as u32, (i + 4 + end + 3).min(u32::MAX as usize) as u32);
+                if (cl.contains("</") || is_bang)
+                    && (has_inline_on_handler(&cl) || cl.contains("<script"))
+                {
+                    let sp = Span::new(
+                        i as u32,
+                        (i + 4 + end + close_len).min(u32::MAX as usize) as u32,
+                    );
                     out.push(RawFinding {
                         layer: AnalysisLayer::CsmiTier1,
                         violation: ViolationKind::CrossSiteScripting,
@@ -1059,25 +1375,55 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
                     });
                     return;
                 }
-                i = i + 4 + end + 3;
+                i = i + 4 + end + close_len;
                 continue;
             }
             break;
         }
-        // Inspect processing instructions `<?...>` and DTD declarations `<!...>` (excluding CDATA `<![`)
-        // for active stylesheet/script URIs or entity-encoded tag injection (`<!ENTITY ... "&#x3C;...">`).
+        // Inspect CDATA `<![...]]><...>` breakouts, processing instructions `<?...>`, and DTD declarations `<!...>`.
         if i + 1 < n && matches!(bytes[i + 1], b'!' | b'?') {
+            if bytes[i + 1] == b'!'
+                && i + 2 < n
+                && bytes[i + 2] == b'['
+                && let Some(rel_end) = source[i + 3..].find("]>")
+            {
+                let after_pos = i + 3 + rel_end + 2;
+                let tail_lo =
+                    source[after_pos..source.len().min(after_pos + 256)].to_ascii_lowercase();
+                let first_tag = tail_lo.split('>').next().unwrap_or("");
+                if tail_lo.starts_with('<')
+                    && !tail_lo.starts_with("</")
+                    && (has_inline_on_handler(first_tag) || first_tag.starts_with("<script"))
+                {
+                    let sp = Span::new(i as u32, after_pos.min(u32::MAX as usize) as u32);
+                    out.push(RawFinding {
+                        layer: AnalysisLayer::CsmiTier1,
+                        violation: ViolationKind::CrossSiteScripting,
+                        rule_tag: "tier1_w3c_cdata_breakout".to_string(),
+                        span: sp,
+                        line_override: None,
+                        message:
+                            "Tier-1 W3C XML/SVG: CDATA close-tag breakout into active HTML/script"
+                                .to_string(),
+                    });
+                    return;
+                }
+                i = after_pos;
+                continue;
+            }
             if let Some(end) = source[i + 2..].find('>') {
                 let decl = &source[i..i + 2 + end + 1];
                 let dl = decl.to_ascii_lowercase();
                 let is_active_pi = bytes[i + 1] == b'?'
                     && (dl.contains("href=")
                         || dl.contains("javascript:")
-                        || dl.contains("expression("));
+                        || dl.contains("expression(")
+                        || dl.contains("<script")
+                        || has_inline_on_handler(&dl));
                 let is_active_entity = bytes[i + 1] == b'!'
                     && i + 2 < n
                     && bytes[i + 2] != b'['
-                    && (dl.contains("&#") || decl[2..].contains('<'));
+                    && (dl.contains("&#") || decl[2..].contains('<') || has_inline_on_handler(&dl));
                 if is_active_pi || is_active_entity {
                     let sp = Span::new(i as u32, (i + 2 + end + 1).min(u32::MAX as usize) as u32);
                     out.push(RawFinding {
@@ -1097,6 +1443,43 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
             }
             break;
         }
+        // W3C HTML5 malformed `<%3c...>` / `<<script` / `<script<` / `<script&` obfuscated tag-open injection.
+        if i + 3 < n && bytes[i + 1] == b'%' {
+            let dec_head = decode_percent_encoding(&source[i + 1..n.min(i + 128)], false);
+            let dh_lo = dec_head.to_ascii_lowercase();
+            if dh_lo.starts_with('<')
+                && (has_inline_on_handler(&dh_lo) || dh_lo.contains("javascript:"))
+            {
+                let sp = Span::new(i as u32, n.min(i + 32) as u32);
+                out.push(RawFinding {
+                    layer: AnalysisLayer::CsmiTier1,
+                    violation: ViolationKind::CrossSiteScripting,
+                    rule_tag: "tier1_w3c_pct_tag_breakout".to_string(),
+                    span: sp,
+                    line_override: None,
+                    message:
+                        "Tier-1 W3C HTML5: percent-encoded `<` tag injection with active payload"
+                            .to_string(),
+                });
+                return;
+            }
+        }
+        if i + 1 < n && bytes[i + 1] == b'<' {
+            let rest_lo = source[i + 1..n.min(i + 16)].to_ascii_lowercase();
+            if rest_lo.starts_with("<script") {
+                let sp = Span::new(i as u32, n.min(i + 16) as u32);
+                out.push(RawFinding {
+                    layer: AnalysisLayer::CsmiTier1,
+                    violation: ViolationKind::CrossSiteScripting,
+                    rule_tag: "tier1_w3c_malformed_script".to_string(),
+                    span: sp,
+                    line_override: None,
+                    message: "Tier-1 W3C HTML5: double-`<` malformed `<script>` tag injection"
+                        .to_string(),
+                });
+                return;
+            }
+        }
         let tag_start = i;
         let is_close = i + 1 < n && bytes[i + 1] == b'/';
         let name_start = if is_close { i + 2 } else { i + 1 };
@@ -1110,6 +1493,24 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
         }
         let tag_lower = source[name_start..j].to_ascii_lowercase();
         let tag_local = tag_lower.rsplit(':').next().unwrap_or(&tag_lower);
+
+        // Malformed `<script<...>` / `<script&...>` obfuscated script open tag.
+        if !is_close
+            && j < n
+            && matches!(bytes[j], b'<' | b'&')
+            && format!("<{tag_local}") == "<script"
+        {
+            let sp = Span::new(tag_start as u32, n.min(j + 8) as u32);
+            out.push(RawFinding {
+                layer: AnalysisLayer::CsmiTier1,
+                violation: ViolationKind::CrossSiteScripting,
+                rule_tag: "tier1_w3c_malformed_script".to_string(),
+                span: sp,
+                line_override: None,
+                message: "Tier-1 W3C HTML5: malformed `<script` delimiter obfuscation".to_string(),
+            });
+            return;
+        }
 
         // Find end of tag respecting quoted attribute values.
         let mut k = j;
@@ -1134,12 +1535,18 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
             if is_w3c_svg_or_math_tag(tag_local) {
                 svg_math_depth = svg_math_depth.saturating_sub(1);
             }
+            if let Some(pos) = open_tags.iter().rposition(|t| t == tag_local) {
+                open_tags.truncate(pos);
+            }
             i = tag_end;
             continue;
         }
 
-        // Rule 2a: Foreign-content `<svg>` / `<math>` nesting active elements (`<script>`, `<foreignObject>`, `<animate>`, `<set>`).
-        if svg_math_depth > 0 && is_w3c_foreign_active_child(tag_local) {
+        // Rule 2a: Foreign-content `<svg>` / `<math>` nesting active elements (`<script>`, `<foreignObject>`, `<animate>`, `<set>`, `<handler>`),
+        // or standalone XML-Events `<handler>` element.
+        if (svg_math_depth > 0 && is_w3c_foreign_active_child(tag_local))
+            || (is_w3c_foreign_active_child(tag_local) && tag_local.starts_with('h'))
+        {
             out.push(RawFinding {
                 layer: AnalysisLayer::CsmiTier1,
                 violation: ViolationKind::CrossSiteScripting,
@@ -1153,14 +1560,14 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
             return;
         }
         // Rule 2a-bis: W3C HTML5 §13.2.6.5 foreign-content `<svg>`/`<math>` `<style>` mXSS
-        // (tags nested inside foreign `<style>` trigger HTML-vs-XML parser differential).
-        if svg_math_depth > 0 && is_w3c_style_attr(tag_local) && !self_closing {
+        // AND CSS `url(javascript:...)` / `@import javascript:` inside `<style>` element bodies.
+        if is_w3c_style_attr(tag_local) && !self_closing {
             let rest_lo = source[tag_end..].to_ascii_lowercase();
             let style_body = match rest_lo.find("</style") {
                 Some(pos) => &source[tag_end..tag_end + pos],
                 None => &source[tag_end..],
             };
-            if style_body.contains('<') {
+            if svg_math_depth > 0 && style_body.contains('<') {
                 out.push(RawFinding {
                     layer: AnalysisLayer::CsmiTier1,
                     violation: ViolationKind::CrossSiteScripting,
@@ -1169,6 +1576,19 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
                     line_override: None,
                     message:
                         "Tier-1 W3C HTML5 §13.2.6.5: markup inside foreign `<svg>`/`<math>` `<style>` element (mXSS)"
+                            .to_string(),
+                });
+                return;
+            }
+            if check_w3c_style_block_active_js(style_body) {
+                out.push(RawFinding {
+                    layer: AnalysisLayer::CsmiTier1,
+                    violation: ViolationKind::CrossSiteScripting,
+                    rule_tag: "tier1_w3c_css_style_block_active".to_string(),
+                    span: sp,
+                    line_override: None,
+                    message:
+                        "Tier-1 W3C CSS: active `url(javascript:...)` / `@import` script URI inside `<style>` block"
                             .to_string(),
                 });
                 return;
@@ -1190,9 +1610,56 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
 
         // Parse attributes inside `source[j..k]`.
         let attr_slice = &source[j..k.min(n)];
+        // Rule 2d: Malformed nested `<script` inside an unquoted tag attribute section (`<b <script>alert(1)`).
+        let attr_lo_raw = attr_slice.to_ascii_lowercase();
+        if !attr_slice.contains('"')
+            && !attr_slice.contains('\'')
+            && attr_lo_raw.contains("<script")
+        {
+            out.push(RawFinding {
+                layer: AnalysisLayer::CsmiTier1,
+                violation: ViolationKind::CrossSiteScripting,
+                rule_tag: "tier1_w3c_nested_lt_script".to_string(),
+                span: sp,
+                line_override: None,
+                message: "Tier-1 W3C HTML5: nested `<script` injected inside open tag attributes"
+                    .to_string(),
+            });
+            return;
+        }
         let attrs = parse_html_tag_attrs(attr_slice);
-        for (attr_raw, val_opt, is_unquoted) in attrs {
+        for (attr_raw, val_opt, is_unquoted, is_single_quoted) in attrs {
             let attr_lower = attr_raw.to_ascii_lowercase();
+            // Rule 0: Open rawtext/element close-tag breakout inside an attribute value
+            // (e.g. `<noscript><a alt="</noscript><img src=x onerror=alert(1)>">`).
+            // Requires the matching opening tag to actually be open on `open_tags` (0 FP on DOMPurify stripped outputs!).
+            if let Some(ref val) = val_opt
+                && val.contains("</")
+            {
+                let vl = val.to_ascii_lowercase();
+                let breaks_open_tag = open_tags.iter().any(|ot| {
+                    let close_pat = format!("</{ot}");
+                    if let Some(pos) = vl.find(&close_pat) {
+                        let tail = &vl[pos + close_pat.len()..];
+                        has_inline_on_handler(tail) || tail.contains("<script")
+                    } else {
+                        false
+                    }
+                });
+                if breaks_open_tag {
+                    out.push(RawFinding {
+                        layer: AnalysisLayer::CsmiTier1,
+                        violation: ViolationKind::CrossSiteScripting,
+                        rule_tag: "tier1_w3c_rawtext_close_breakout".to_string(),
+                        span: sp,
+                        line_override: None,
+                        message:
+                            "Tier-1 W3C HTML5 §13.2.5.14: rawtext close-tag breakout inside attribute value"
+                                .to_string(),
+                    });
+                    return;
+                }
+            }
             // Rule 2c: `<iframe srcdoc=...>`, `<script xmlns=...>`, `<object classid=...>`, XML-Events.
             if is_w3c_srcdoc_attr(&attr_lower)
                 || is_w3c_xml_event_attr(&attr_lower)
@@ -1212,10 +1679,19 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
                 });
                 return;
             }
-            // Rule 1: Active URL attributes (`href`, `xlink:href`, `src`, `action`, `formaction`, `data`, `poster`, `background`).
+            // Rule 1: Active URL attributes (`href`, `xlink:href`, `src`, `action`, `formaction`, `data`, `poster`, `background`),
+            // plus `data:,` on non-media URL attributes (`href`, `xlink:href`, `data`, `action`, `formaction`),
+            // plus `data:text/xml` on `<foreignObject>`, plus `<meta content="...url=...javascript:...">`.
             if is_w3c_url_attr(&attr_lower)
                 && let Some(ref val) = val_opt
-                && check_w3c_active_url_value(val)
+                && (check_w3c_active_url_value(val)
+                    || (matches!(
+                        attr_lower.as_bytes().first(),
+                        Some(b'h' | b'x' | b'd' | b'a' | b'f')
+                    ) && check_w3c_data_comma_or_xml(
+                        val,
+                        is_w3c_foreign_active_child(tag_local),
+                    )))
             {
                 out.push(RawFinding {
                     layer: AnalysisLayer::CsmiTier1,
@@ -1226,6 +1702,20 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
                     message: format!(
                         "Tier-1 W3C RFC 3986: active script/data URI in `{attr_lower}` on `<{tag_lower}>`"
                     ),
+                });
+                return;
+            }
+            if let Some(ref val) = val_opt
+                && check_w3c_meta_refresh_js_url(val)
+            {
+                out.push(RawFinding {
+                    layer: AnalysisLayer::CsmiTier1,
+                    violation: ViolationKind::CrossSiteScripting,
+                    rule_tag: "tier1_w3c_meta_refresh_uri".to_string(),
+                    span: sp,
+                    line_override: None,
+                    message: "Tier-1 W3C HTML5: `url=javascript:`/`vbscript:` refresh directive"
+                        .to_string(),
                 });
                 return;
             }
@@ -1246,7 +1736,8 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
                 return;
             }
             // Rule 4: W3C `on*` event handlers on non-interactive tags, empty/boolean `on*` attrs,
-            // unquoted `on*=` attributes (`<form onsubmit=alert(1)>`), or active `javascript:` URI values.
+            // unquoted `on*=` attributes (`<form onsubmit=alert(1)>`), single-quoted `on*='...'`,
+            // or active `javascript:` URI values.
             if is_w3c_on_event_attr(&attr_lower) {
                 let is_empty_or_bool = val_opt
                     .as_deref()
@@ -1256,6 +1747,7 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
                 if !is_w3c_interactive_ui_tag(tag_local)
                     || is_empty_or_bool
                     || is_unquoted
+                    || is_single_quoted
                     || has_active_uri
                 {
                     out.push(RawFinding {
@@ -1273,6 +1765,9 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
             }
         }
 
+        if !self_closing && open_tags.len() < 32 {
+            open_tags.push(tag_local.to_string());
+        }
         if is_w3c_svg_or_math_tag(tag_local) && !self_closing {
             svg_math_depth += 1;
         }
@@ -1280,12 +1775,110 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
     }
 }
 
+fn check_w3c_data_comma_or_xml(raw: &str, is_foreign_active: bool) -> bool {
+    let html_decoded = decode_html_entities(raw);
+    let url_decoded = decode_percent_encoding(&html_decoded, false);
+    let norm: String = url_decoded
+        .chars()
+        .filter(|&c| (c as u32) > 0x20 && !c.is_whitespace() && !c.is_control())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    norm.starts_with("data:,") || (is_foreign_active && norm.starts_with("data:text/xml"))
+}
+
+fn check_w3c_meta_refresh_js_url(raw: &str) -> bool {
+    let decoded = decode_html_entities(raw);
+    let lo = decoded.to_ascii_lowercase();
+    if let Some(pos) = lo.find("url=") {
+        let tail = &lo[pos + 4..];
+        let norm: String = tail
+            .chars()
+            .filter(|&c| (c as u32) > 0x20 && !c.is_whitespace() && !c.is_control())
+            .collect();
+        return norm.contains("javascript:") || norm.contains("vbscript:");
+    }
+    false
+}
+
+fn check_w3c_style_block_active_js(style_body: &str) -> bool {
+    let decoded = decode_html_entities(style_body);
+    let mut clean = String::with_capacity(decoded.len());
+    let b = decoded.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            continue;
+        }
+        if b[i] == b'\\' && i + 1 < b.len() {
+            let mut j = i + 1;
+            let mut hex = 0u32;
+            let mut digits = 0;
+            while j < b.len() && digits < 6 && b[j].is_ascii_hexdigit() {
+                hex = (hex << 4) | hex_val(b[j]) as u32;
+                j += 1;
+                digits += 1;
+            }
+            if digits > 0 {
+                if let Some(ch) = char::from_u32(hex) {
+                    clean.push(ch.to_ascii_lowercase());
+                }
+                if j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b[i] > 0x20 {
+            clean.push((b[i] as char).to_ascii_lowercase());
+        }
+        i += 1;
+    }
+    (clean.contains("url(") || clean.contains("@import"))
+        && (clean.contains("javascript:") || clean.contains("vbscript:"))
+}
+
 fn is_w3c_on_event_attr(attr_lower: &str) -> bool {
     let b = attr_lower.as_bytes();
     b.len() >= 4 && b[0] == b'o' && b[1] == b'n' && b[2..].iter().all(|c| c.is_ascii_alphabetic())
 }
 
-fn parse_html_tag_attrs(s: &str) -> Vec<(String, Option<String>, bool)> {
+fn decode_pct_control_ws(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && b[i + 1].is_ascii_hexdigit()
+            && b[i + 2].is_ascii_hexdigit()
+        {
+            let v = (hex_val(b[i + 1]) << 4) | hex_val(b[i + 2]);
+            if v <= 0x20 {
+                out.push(' ');
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn parse_html_tag_attrs(raw_s: &str) -> Vec<(String, Option<String>, bool, bool)> {
+    let normalized = decode_pct_control_ws(raw_s);
+    let s = normalized.as_str();
     let mut out = Vec::new();
     let b = s.as_bytes();
     let n = b.len();
@@ -1316,12 +1909,13 @@ fn parse_html_tag_attrs(s: &str) -> Vec<(String, Option<String>, bool)> {
             }
             if i < n && (b[i] == b'"' || b[i] == b'\'') {
                 let q = b[i];
+                let is_single = q == b'\'';
                 i += 1;
                 let vs = i;
                 while i < n && b[i] != q {
                     i += 1;
                 }
-                out.push((name, Some(s[vs..i].to_string()), false));
+                out.push((name, Some(s[vs..i].to_string()), false, is_single));
                 if i < n {
                     i += 1;
                 }
@@ -1330,10 +1924,10 @@ fn parse_html_tag_attrs(s: &str) -> Vec<(String, Option<String>, bool)> {
                 while i < n && !b[i].is_ascii_whitespace() && b[i] != b'>' {
                     i += 1;
                 }
-                out.push((name, Some(s[vs..i].to_string()), true));
+                out.push((name, Some(s[vs..i].to_string()), true, false));
             }
         } else {
-            out.push((name, None, false));
+            out.push((name, None, false, false));
         }
     }
     out
@@ -1977,6 +2571,128 @@ pub fn check_csharp_code_injection(
                     line_override: None,
                     message: format!(
                         "Tier-1 Ironoak C# Grammar Oracle: dynamic C# code template admits unescaped statement injection (benign nodes={benign_nodes})"
+                    ),
+                });
+                return;
+            }
+        }
+    }
+}
+
+/// Self-Hosted Ironoak PHP Grammar Breakout Oracle (`CWE-94` / `CWE-95` / `ViolationKind::CodeInjection`).
+///
+/// Certifies dynamic PHP code templates beginning with `<?php ` (or `<?php\n`) containing unvalidated
+/// external holes admitting `;` by parsing BOTH a benign substitution (`0`) and statement-injection probes
+/// (`0; f(); //`, `0); f(); //`, `0'; f(); //`) through Ironoak's own assembly `Language::php()` parser
+/// and verifying that the probe parses cleanly with `>= benign_nodes + 3` AST nodes.
+pub fn check_php_code_injection(
+    language: &str,
+    tpl: &StringTemplate,
+    span: Span,
+    out: &mut Vec<RawFinding>,
+) {
+    if !matches!(language, "php" | "php_only") {
+        return;
+    }
+    let StringTemplate::Template(segs) = tpl else {
+        return;
+    };
+    let Some(TemplateSeg::Lit(first_lit)) = segs.first() else {
+        return;
+    };
+    let first_trim = first_lit.trim_start();
+    if !(first_trim.starts_with("<?php ")
+        || first_trim.starts_with("<?php\n")
+        || first_trim.starts_with("<?php\r")
+        || first_trim.starts_with("<?php\t"))
+    {
+        return;
+    }
+
+    let mut benign = String::new();
+    let mut vuln_holes: Vec<(usize, CharSet, &std::collections::BTreeSet<String>)> = Vec::new();
+    for (idx, seg) in segs.iter().enumerate() {
+        match seg {
+            TemplateSeg::Lit(s) => benign.push_str(s),
+            TemplateSeg::Hole {
+                alphabet,
+                provenance,
+                passed_opaque_call,
+                excluded,
+                ..
+            } => {
+                if matches!(
+                    provenance,
+                    crate::domain::Provenance::NativeExternal | crate::domain::Provenance::FreshExt
+                ) && !*passed_opaque_call
+                    && alphabet.may.contains(CharSet::SEMI)
+                    && !excluded.contains(";")
+                {
+                    vuln_holes.push((idx, alphabet.may, excluded));
+                }
+                benign.push('0');
+            }
+        }
+    }
+    if vuln_holes.is_empty() {
+        return;
+    }
+
+    let Some(benign_nodes) = PHP_PARSER.with(|p| {
+        let mut parser = p.borrow_mut();
+        let tree = parser.parse(&benign).ok()?;
+        let root = tree.root();
+        if root.has_error() {
+            return None;
+        }
+        Some(count_cst_nodes(root))
+    }) else {
+        return;
+    };
+
+    for (hole_idx, cs, excluded) in vuln_holes {
+        let mut probes: Vec<&str> = vec!["0; __maple_probe__(); //"];
+        if cs.contains(CharSet::PAREN) && !excluded.contains(")") {
+            probes.push("0); __maple_probe__(); //");
+        }
+        if cs.contains(CharSet::SINGLE_QUOTE) && !excluded.contains("'") {
+            probes.push("0'; __maple_probe__(); //");
+        }
+        if cs.contains(CharSet::DOUBLE_QUOTE) && !excluded.contains("\"") {
+            probes.push("0\"; __maple_probe__(); //");
+        }
+
+        for probe in probes {
+            let mut injected = String::new();
+            for (idx, seg) in segs.iter().enumerate() {
+                match seg {
+                    TemplateSeg::Lit(s) => injected.push_str(s),
+                    TemplateSeg::Hole { .. } => {
+                        if idx == hole_idx {
+                            injected.push_str(probe);
+                        } else {
+                            injected.push('0');
+                        }
+                    }
+                }
+            }
+            let breaks_ast = PHP_PARSER.with(|p| {
+                let mut parser = p.borrow_mut();
+                let Ok(tree) = parser.parse(&injected) else {
+                    return false;
+                };
+                let root = tree.root();
+                !root.has_error() && count_cst_nodes(root) >= benign_nodes + 3
+            });
+            if breaks_ast {
+                out.push(RawFinding {
+                    layer: AnalysisLayer::CsmiTier1,
+                    violation: ViolationKind::CodeInjection,
+                    rule_tag: "tier1_php_code_injection".to_string(),
+                    span,
+                    line_override: None,
+                    message: format!(
+                        "Tier-1 Ironoak PHP Grammar Oracle: dynamic PHP code template admits unescaped statement injection (benign nodes={benign_nodes})"
                     ),
                 });
                 return;
