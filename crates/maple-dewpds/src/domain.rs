@@ -1624,6 +1624,16 @@ pub struct AbstractVal {
     pub uninit_struct_fields: BTreeSet<String>,
     /// ISO C/C++ local pointer bound via `p = &x` while `x` is still `Typestate::Uninit`.
     pub points_to_uninit: Option<String>,
+    /// ISO C/C++ local double-pointer bound via `pp = &p` while local pointer `p` is still `Typestate::Uninit`.
+    pub points_to_uninit_ptr: Option<String>,
+    /// True when a pointer value was loaded via `*pp` from an uninitialized inner pointer (`**pp` deref -> CWE-457).
+    pub is_uninit_deref_ptr: bool,
+    /// True when a signed C/C++ local `int` came from a 0-arg unresolved external call (`rand()`).
+    pub is_c_zero_arg_int: bool,
+    /// Java 2-arg `new` cookie candidate tracking distinct 1-arg `true` boolean setter method names.
+    pub java_cookie_bool_setters: Option<BTreeSet<String>>,
+    /// Java response object that received a 2-arg `new` cookie with <= 1 boolean `true` setter (missing `Secure`).
+    pub java_resp_unsecured_cookie: bool,
     /// ISO C/C++ backing fixed-buffer byte size preserved across a struct-pointer cast (`(S *)buf`).
     pub cast_from_buf_bytes: Option<i128>,
     /// ISO C/C++ explicit function-pointer cast signature `(cast_ret_ty, cast_param_tys)` for CWE-843 checks.
@@ -1722,6 +1732,11 @@ impl AbstractVal {
             wrapped_ext_arg: None,
             uninit_struct_fields: BTreeSet::new(),
             points_to_uninit: None,
+            points_to_uninit_ptr: None,
+            is_uninit_deref_ptr: false,
+            is_c_zero_arg_int: false,
+            java_cookie_bool_setters: None,
+            java_resp_unsecured_cookie: false,
             cast_from_buf_bytes: None,
             fn_ptr_cast_sig: None,
         }
@@ -2130,6 +2145,22 @@ impl AbstractVal {
             } else {
                 None
             },
+            points_to_uninit_ptr: if self.points_to_uninit_ptr == other.points_to_uninit_ptr {
+                self.points_to_uninit_ptr.clone()
+            } else {
+                None
+            },
+            is_uninit_deref_ptr: self.is_uninit_deref_ptr && other.is_uninit_deref_ptr,
+            is_c_zero_arg_int: self.is_c_zero_arg_int || other.is_c_zero_arg_int,
+            java_cookie_bool_setters: match (
+                &self.java_cookie_bool_setters,
+                &other.java_cookie_bool_setters,
+            ) {
+                (Some(a), Some(b)) => Some(a.intersection(b).cloned().collect()),
+                _ => None,
+            },
+            java_resp_unsecured_cookie: self.java_resp_unsecured_cookie
+                && other.java_resp_unsecured_cookie,
             cast_from_buf_bytes: match (self.cast_from_buf_bytes, other.cast_from_buf_bytes) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 _ => None,
@@ -2207,6 +2238,8 @@ pub struct Env {
     /// True iff an anchored domain/host allowlist regex guard (`^(a\.b|c\.d)$` / `\A(a\.b|c\.d)\z`)
     /// dominates the current path (discharges RFC 9110 `Location` open redirect).
     pub host_allowlist_guarded: bool,
+    /// True iff the enclosing function/method carries attribute annotations (e.g. C# `[HttpGet]`).
+    pub fn_has_annotations: bool,
 }
 
 impl Env {
@@ -2242,6 +2275,7 @@ impl Env {
             single_if_chain_written: BTreeSet::new(),
             loop_depth: 0,
             host_allowlist_guarded: false,
+            fn_has_annotations: false,
         }
     }
 
@@ -2395,6 +2429,7 @@ impl Env {
                 .collect(),
             loop_depth: self.loop_depth.min(other.loop_depth),
             host_allowlist_guarded: self.host_allowlist_guarded && other.host_allowlist_guarded,
+            fn_has_annotations: self.fn_has_annotations || other.fn_has_annotations,
         }
     }
 }

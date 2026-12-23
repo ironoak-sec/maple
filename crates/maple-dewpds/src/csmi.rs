@@ -1528,6 +1528,18 @@ fn is_explicit_cmd_prefix_template(language: &str, segs: &[TemplateSeg]) -> bool
     if has_bin && has_flag {
         return true;
     }
+    if language == "csharp" {
+        let mut toks = trimmed.split_whitespace();
+        if let (Some(t0), Some(t1)) = (toks.next(), toks.next())
+            && t0.starts_with('/')
+            && maple_core::axioms::is_shell_vector_flag(t0)
+            && !t1.is_empty()
+            && t1.len() <= 24
+            && t1.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+        {
+            return true;
+        }
+    }
     // Case C (C/C++/Ruby `W2a-Offset` command buffer prefix): exact single 2–4 char lowercase POSIX command
     // followed by a single trailing space (`"ls "`, `"cat "`, `"dir "`, `"echo "`) with nothing else before the hole.
     matches!(language, "c" | "cpp" | "ruby")
@@ -1547,9 +1559,15 @@ pub fn check_shell_template_breakout(
     out: &mut Vec<RawFinding>,
 ) {
     let StringTemplate::Template(segs) = tpl else {
+        let raw_ok = if matches!(language, "c" | "cpp") {
+            tpl.is_sql_ldap_xpath_raw()
+        } else if language == "go" {
+            tpl.is_direct_raw()
+        } else {
+            false
+        };
         if is_explicit_shell_vector
-            && matches!(language, "c" | "cpp")
-            && tpl.is_sql_ldap_xpath_raw()
+            && raw_ok
             && !tpl.passed_opaque_call()
             && (tpl.charset().contains(CharSet::SEMI)
                 || tpl.charset().contains(CharSet::PIPE)

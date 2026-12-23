@@ -118,13 +118,13 @@ Before writing new analyzer code, we stepped back from benchmarks and analyzed P
 
 ---
 
-### Experiment 8 — Maple v4: DE-WPDS + Δ-WPDS + Hardened CSMI + Sealed Raw-CST Hard Gate 2 (`novel` → `main`, Loops 1–30)
+### Experiment 8 — Maple v4: DE-WPDS + Δ-WPDS + Hardened CSMI + Sealed Raw-CST Hard Gate 2 (`novel` → `main`, Loops 1–31)
 - **Hypothesis:** Break out of the `1.2%` concrete-execution recall ceiling *without* relaxing zero-whack-a-mole or introducing external runtimes / upstream stdlib HIR by combining:
   1. **Dual-Approximation Epistemic Weighted Pushdown Systems (`DE-WPDS`)** synchronizing must-reach witness cores (`I_under`) with may-safe invariants (`I_over`),
   2. **Epistemic Belief Ghost Lattice (`Ax1a`–`Ax6b`)** treating explicit partial/contradictory programmer guards as self-witnesses,
   3. **32-Bit Dual-Alphabet `CSMI` + Stateless Tier-1 Wire Oracles (`E1`–`E4`)** with **Source-vs-Sanitizer Arity Separation (`FreshExt` vs `PostExt`)**, `M1` regex DFA/deletion transducers, and Wadler parametricity `C<T>`,
   4. **Sealed Raw-CST Hard Gate 2** auditing all three crates (`maple`, `maple-core`, `maple-dewpds`) over raw Rust CST + HIR (`MAX_CORE_AXIOM_LITERALS == 20`, `MAX_TOTAL_SPEC_AXIOMS == 195`, zero `const`/`static`/`b"..."`/`from_utf8` bypasses, 9-language auto-α-renaming invariance).
-- **Measured Progression Across 30 Zero-Whack-a-Mole Loops (Official `evaluate.py`, Strict CWE, 204,626 cases & 36 Real OSS Frameworks / 40,055 files):**
+- **Measured Progression Across 31 Zero-Whack-a-Mole Loops (Official `evaluate.py`, Strict CWE, 204,626 cases & 36 Real OSS Frameworks / 40,055 files):**
 
 | Milestone | Overall TPR (TP) | Overall FPR (FP) | Precision | F1 | Overall Youden | Independent Youden | 36 OSS Frameworks |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -151,20 +151,22 @@ Before writing new analyzer code, we stepped back from benchmarks and analyzed P
 | Loop 27 (`2a5a22d`) | 62.9% (64,391) | 0.2% (232) | 99.6% | 77.1% | +62.7% | +63.2% (`99.7%` Prec, `0.2%` FPR) | 444 (`+3`, 15/36 exact-0) |
 | Loop 28 (`312b9f8`) | 63.1% (64,574) | 0.2% (173) | 99.7% | 77.3% | +62.9% | +63.4% (`99.8%` Prec, `0.1%` FPR) | 453 (`+9`, 15/36 exact-0) |
 | Loop 29 (`d1f0578`) | 63.5% (64,960) | 0.2% (169) | 99.7% | 77.6% | +63.3% | +63.8% (`99.8%` Prec, `0.1%` FPR) | 450 (`-3`, 15/36 exact-0) |
-| **Loop 30** | **63.7% (65,204)** | **0.2% (171)** | **99.7%** | **77.8%** | **+63.6%** | **+64.0% (`99.8%` Prec, `0.1%` FPR)** | **448 (`-2`, 15/36 exact-0)** |
+| Loop 30 (`10c7974`) | 63.7% (65,204) | 0.2% (171) | 99.7% | 77.8% | +63.6% | +64.0% (`99.8%` Prec, `0.1%` FPR) | 448 (`-2`, 15/36 exact-0) |
+| **Loop 31** | **63.8% (65,319)** | **0.2% (170)** | **99.7%** | **77.9%** | **+63.7%** | **+64.1% (`99.8%` Prec, `0.1%` FPR)** | **459 (`+11`, 15/36 exact-0)** |
 
-- **Loop 30 Track Highlights:**
+- **Loop 31 Track Highlights:**
   - `juliet_c_cpp` (`75,802`): **`81.4%` TPR | `0.0%` FPR (`6` FP) | `99.98%` Precision**
   - `juliet_java` (`33,054`): **`81.3%` TPR | `0.0%` FPR (`0` FP) | `100.00%` Precision**
   - `juliet_csharp_full` (`32,034`): **`78.9%` TPR | `0.0%` FPR (`0` FP) | `100.00%` Precision**
   - `compiled_asm` (`1,146`): **`69.9%` TPR (`82.3%` F1) | `0.0%` FPR (`0` FP) | `100.00%` Precision**
   - `dompurify_html` (`1,218`): **`67.5%` TPR (`80.3%` F1) | `0.5%` FPR (`3` FP) | `+67.0%` Youden**
+  - `ironoak_challenge` (`42`): **`52.4%` TPR | `0.0%` FPR (`0` FP) | `100.00%` Precision** (`cross_file_wrapper` `83.3% / 0.0%`)
   - `juliet_csharp` (`1,326`): **`51.1%` TPR | `0.0%` FPR (`0` FP) | `100.00%` Precision**
-  - `libinjection_sql` (`800`): **`+87.5%` Youden** | `benchproctor` (`15,372`): **`+40.5%` Youden** (`40.6%` TPR / `0.1%` FPR / `6` FP / `99.8%` Prec) | `ironoak_challenge` (`42`): **`+38.1%` Youden** (`0.0%` FPR) | `toyota_itc` (`1,282`): **`+32.1%` Youden** (`39.3%` TPR, `+35` TP) | `juliet_php_only` (`1,400`): **`+28.6%` Youden** (`0.4%` FPR) | `owasp_java` (`2,740`): **`+21.2%` Youden** (`21.6%` TPR / `0.3%` FPR / `4` FP / `98.7%` Prec) | `juliet_php_full` (`24,368`): **`+19.9%` Youden** (`20.2%` TPR / `0.2%` FPR) | `castle_c250`: **`+18.3%` Youden** | `sven_cve` (`1,598`): **`+17.4%` Youden** | `batou_cve`: **`+17.0%` Youden** | `owasp_python`: **`+16.0%` Youden** (`16.2%` TPR / `0.1%` FPR / `1` FP / `98.7%` Prec).
+  - `libinjection_sql` (`800`): **`+87.5%` Youden** | `benchproctor` (`15,372`): **`+41.5%` Youden** (`41.6%` TPR / `0.1%` FPR / `6` FP / `99.8%` Prec) | `toyota_itc` (`1,282`): **`+33.7%` Youden** (`40.9%` TPR, `+10` TP) | `juliet_php_only` (`1,400`): **`+28.6%` Youden** (`0.4%` FPR) | `owasp_java` (`2,740`): **`+21.2%` Youden** (`21.6%` TPR / `0.3%` FPR / `4` FP / `98.7%` Prec) | `juliet_php_full` (`24,368`): **`+19.9%` Youden** (`20.2%` TPR / `0.2%` FPR) | `castle_c250`: **`+18.3%` Youden** | `sven_cve` (`1,598`): **`+17.4%` Youden** | `batou_cve`: **`+17.0%` Youden** | `owasp_python`: **`+16.0%` Youden** (`16.2%` TPR / `0.1%` FPR / `1` FP / `98.7%` Prec) | `batou_bench` (`996`): **`+14.3%` Youden** (`17.5%` TPR, `+22` TP / `-1` FP).
 - **Falsified Approaches (Recorded So We Never Repeat Them):**
   1. **Non-asymmetric `CWE-401` local heap-leak check on exit:** Caused `619` FPs across Juliet `CWE-416`/`457`/`124`/`127`/`122` `_good` files (`-149` net Youden); reverted in favor of the `0`-FP `EAP-RP` asymmetric-exit axiom (`stmts_have_any_dealloc`).
   2. **Blocking `FreshExt` on any local `Ident` arg:** Killed `-198` PHP `system('ls', $retval)` and Go/Python/JS TPs; replaced by taint-aware `PostExt` propagation.
   3. **Flagging all `data:image/svg+xml` blindly in `.html`:** Produced `11` FPs vs `13` TPs on benign SVG data URIs in `dompurify_html`; kept active-content verification instead (`0.49%` FPR).
   4. **Narrowing `Const("")` first-arg coercion suppression to Ruby only:** Caused `+198` C# `HttpUtility.UrlEncode("", Encoding.UTF8)` FPs and `+1` Ruby FP with `0` `benchproctor` TP gain; reverted to preserve `0.0%` FPR across C#.
   5. **Naive `<script>` in `.html` (`87.5%` OSS FP), raw `"MD5"`/`"SHA1"` (`31` OSS FPs), `if (fn() == 0)` CWE-253 (`strcmp` FPs), 1-arg raw alloc CWE-690 (`3,361` `ALLOCA` FPs), KICS cloud-vendor schemas (`95%` vendor dicts), naive Wadler `C<T>` without `op3` guard (`32` OWASP FPs), constructor seeding `NullState::Null` (`django`/`tornado` FPs).**
-- **Outcome:** Promoted from `novel` to `main` with all 4 mechanical gates green (`39/39` tests, `0` clippy warnings, `0` `#[allow(`, `0` third-party deps, Sealed Hard Gate 2 untouched).
+- **Outcome:** Promoted from `novel` to `main` with all 4 mechanical gates green (`40/40` tests, `0` clippy warnings, `0` `#[allow(`, `0` third-party deps, Sealed Hard Gate 2 untouched).

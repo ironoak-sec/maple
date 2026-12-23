@@ -20,11 +20,11 @@ use maple_core::axioms::{
     is_c_union_kw, is_c_volatile_kw, is_csharp_has_value_prop, is_go_panic_kw, is_jca_ecb_mode,
     is_kotlin_early_exit_kw, is_nist_broken_cipher_flag_or_mode, is_null_ident, is_php_echo_kw,
     is_php_include_or_eval_kw, is_php_superglobal, is_py_numeric_ctor, is_py_range_builtin,
-    is_py_repr_or_str, is_receiver_ident, is_rfc6265_secure_attr, is_rfc6265_set_cookie_key,
-    is_rfc9110_location_header, is_rfc9110_text_html_mime, is_shell_vector_bin,
-    is_shell_vector_flag, is_std_program_entry, is_string_type_name, is_unsigned_type_tok,
-    parse_c_limit_const, parse_polyglot_float_limit, parse_polyglot_int_limit,
-    strip_c_type_qualifier_prefix,
+    is_py_repr_or_str, is_receiver_ident, is_rfc6265_httponly_or_samesite, is_rfc6265_secure_attr,
+    is_rfc6265_set_cookie_key, is_rfc9110_location_header, is_rfc9110_text_html_mime,
+    is_shell_vector_bin, is_shell_vector_flag, is_std_program_entry, is_string_type_name,
+    is_unsigned_type_tok, parse_c_limit_const, parse_polyglot_float_limit,
+    parse_polyglot_int_limit, strip_c_type_qualifier_prefix,
 };
 use maple_core::{AnalysisLayer, GraphFile, HeaderTable, ScanConfig, ViolationKind};
 
@@ -954,6 +954,7 @@ fn analyze_function(
     env.fn_freed_vars.clear();
     env.single_if_chain_written.clear();
     env.loop_depth = 0;
+    env.fn_has_annotations = !f.annotations.is_empty();
 
     // Strict Closed-Function C `uninit_read` Gate!
     if matches!(language, "c" | "cpp") {
@@ -4209,6 +4210,18 @@ fn bind_target(
             }
         }
         HirTarget::Destructure(items) => {
+            if matches!(ctx.language, "javascript" | "typescript")
+                && ctx.emit_findings
+                && !items.is_empty()
+            {
+                check_maybe_null_lookup_deref(
+                    &val,
+                    Span::new(span.end, span.end),
+                    span,
+                    false,
+                    ctx,
+                );
+            }
             for (i, item) in items.iter().enumerate() {
                 let item_val = if let Some(el) = val.list_elems.get(i) {
                     el.clone()
@@ -5149,7 +5162,23 @@ fn exec_if(
                             && let Some(jv) = joined.vars.get_mut(k)
                         {
                             jv.may_be_uninit = true;
-                            if !prev_cond_flag && is_else_if_chain {
+                            let is_cpp_neg_zero_arg_method_cond = ctx.language == "cpp"
+                                && else_body.is_empty()
+                                && matches!(
+                                    cond,
+                                    HirExpr::Unary {
+                                        op: UnaryOp::Not,
+                                        operand,
+                                        ..
+                                    } if matches!(
+                                        operand.as_ref(),
+                                        HirExpr::Call { callee, args, .. }
+                                            if args.is_empty() && matches!(callee.as_ref(), HirExpr::Field { .. })
+                                    )
+                                );
+                            if !prev_cond_flag
+                                && (is_else_if_chain || is_cpp_neg_zero_arg_method_cond)
+                            {
                                 jv.may_be_uninit_missing_else = true;
                             }
                         }
@@ -6668,6 +6697,9 @@ fn mark_opaque_predicate_args(
                 HirExpr::Call {
                     args: inner_args, ..
                 } if inner_args.len() == 1 => target_expr = &inner_args[0].value,
+                HirExpr::Field { base, .. } if ctx.language == "ruby" => {
+                    target_expr = base.as_ref();
+                }
                 _ => break,
             }
         }
@@ -6843,6 +6875,46 @@ fn exec_switch(
     }
     if let Some(j) = joined {
         *env = j;
+    }
+    // Pure language-spec exhaustive constant-case switch allowlist:
+    // `switch mode { case "fast", "full": ...; default: return }` proves `mode` is in the
+    // finite constant set after the `switch` whenever `default` exits unconditionally.
+    if env.reachable
+        && !arms.is_empty()
+        && !default.is_empty()
+        && stmts_end_with_return(default)
+        && let HirExpr::Ident { name, .. } = scrutinee
+    {
+        let mut allowed: BTreeSet<String> = BTreeSet::new();
+        let mut all_const = true;
+        for arm in arms {
+            if arm.patterns.is_empty() {
+                all_const = false;
+                break;
+            }
+            for pat in &arm.patterns {
+                if let HirExpr::Lit {
+                    value: HirLiteral::Str(s),
+                    ..
+                } = pat
+                {
+                    allowed.insert(s.clone());
+                } else {
+                    all_const = false;
+                    break;
+                }
+            }
+            if !all_const {
+                break;
+            }
+        }
+        if all_const
+            && !allowed.is_empty()
+            && let Some(v) = env.vars.get_mut(name)
+        {
+            v.str_val = StringTemplate::ConstSet(allowed);
+            v.opaque_guarded = true;
+        }
     }
 }
 
@@ -8032,6 +8104,7 @@ fn eval_expr_inner(
             out.is_local_fresh_ext = bv.is_local_fresh_ext;
             out.is_php_ext_handle = bv.is_php_ext_handle;
             out.param_tag = bv.param_tag;
+            out.opaque_guarded = bv.opaque_guarded;
             if ctx.language == "csharp"
                 && matches!(base.as_ref(), HirExpr::Index { .. })
                 && bv.param_tag.is_some()
@@ -8264,11 +8337,18 @@ fn eval_expr_inner(
                 && bv.list_elems.is_empty()
                 && iv.str_val.as_const().is_some_and(|s| !s.is_empty())
                 && let HirExpr::Field { base: fbase, .. } = base.as_ref()
-                && root_ident_of_expr(fbase)
+                && (root_ident_of_expr(fbase)
                     .and_then(|r| env.vars.get(r))
                     .is_some_and(|v| v.param_tag.is_some())
+                    || (env.fn_has_annotations
+                        && root_ident_of_expr(fbase).is_some_and(|r| {
+                            !is_receiver_ident(r)
+                                && !env.local_vars.contains(r)
+                                && !env.vars.contains_key(r)
+                        })))
             {
-                // C# parameter property string-key indexer (`req.QueryString["id"]` — ZERO property names!).
+                // C# parameter or attribute-annotated controller property string-key indexer
+                // (`req.QueryString["id"]` / `Request.Query["name"]` — ZERO property names!).
                 out.str_val = StringTemplate::Unknown {
                     alphabet: DualAlphabet::TOP,
                     provenance: Provenance::FreshExt,
@@ -8337,12 +8417,16 @@ fn eval_expr_inner(
                 if matches!(ctx.language, "c" | "cpp")
                     && !env.suppress_uninit
                     && !env.in_conditional_branch
-                    && pv.points_to_uninit.is_some()
+                    && (pv.points_to_uninit.is_some() || pv.is_uninit_deref_ptr)
                 {
                     ctx.findings.push(RawFinding {
                         layer: AnalysisLayer::CoreDualWpds,
                         violation: ViolationKind::UninitRead,
-                        rule_tag: "uninit_pointee_deref".to_string(),
+                        rule_tag: if pv.is_uninit_deref_ptr {
+                            "uninit_double_ptr_deref".to_string()
+                        } else {
+                            "uninit_pointee_deref".to_string()
+                        },
                         span: *span,
                         line_override: None,
                         message:
@@ -8418,9 +8502,17 @@ fn eval_expr_inner(
             } = pv.typestate
                 && let Some(val) = env.vars.get(target_var)
             {
-                return val.clone();
+                let mut res = val.clone();
+                if pv.points_to_uninit_ptr.is_some() {
+                    res.is_uninit_deref_ptr = true;
+                }
+                return res;
             }
-            AbstractVal::unknown()
+            let mut out = AbstractVal::unknown();
+            if pv.points_to_uninit_ptr.is_some() {
+                out.is_uninit_deref_ptr = true;
+            }
+            out
         }
         HirExpr::AddressOf { expr: inner, span } => {
             if ctx.language == "go"
@@ -8476,6 +8568,7 @@ fn eval_expr_inner(
             }
             av.is_pointer = true;
             let mut addr_of_uninit: Option<String> = None;
+            let mut addr_of_uninit_ptr: Option<String> = None;
             let pv = match inner.as_ref() {
                 HirExpr::Ident { name, .. } => {
                     env.invalidate_guard_var(name);
@@ -8486,16 +8579,17 @@ fn eval_expr_inner(
                     }
                     if matches!(ctx.language, "c" | "cpp")
                         && !env.written_in_any_branch.contains(name)
-                        && env.vars.get(name).is_some_and(|tv| {
-                            tv.typestate == Typestate::Uninit
-                                && !tv.is_pointer
-                                && !tv
-                                    .hir_type
-                                    .as_ref()
-                                    .is_some_and(|t| t.is_array() || t.is_pointer())
-                        })
+                        && let Some(tv) = env.vars.get(name)
+                        && tv.typestate == Typestate::Uninit
+                        && !tv.hir_type.as_ref().is_some_and(|t| t.is_array())
                     {
-                        addr_of_uninit = Some(name.clone());
+                        let is_ptr =
+                            tv.is_pointer || tv.hir_type.as_ref().is_some_and(|t| t.is_pointer());
+                        if is_ptr {
+                            addr_of_uninit_ptr = Some(name.clone());
+                        } else {
+                            addr_of_uninit = Some(name.clone());
+                        }
                     }
                     if let Some(v) = env.vars.get_mut(name) {
                         v.elements_uninit = false;
@@ -8523,6 +8617,7 @@ fn eval_expr_inner(
                 _ => None,
             };
             av.points_to_uninit = addr_of_uninit;
+            av.points_to_uninit_ptr = addr_of_uninit_ptr;
             av.alloc_origin = AllocOrigin::Stack;
             av.may_be_non_heap = true;
             if matches!(ctx.language, "c" | "cpp")
@@ -8637,7 +8732,9 @@ fn eval_expr_inner(
                         _ => None,
                     };
                     if let Some(tn) = target_ident {
-                        v.class_name = Some(tn.to_string());
+                        if v.class_name.is_none() {
+                            v.class_name = Some(tn.to_string());
+                        }
                         v.fn_ptr_cast_sig = Some((cast_ret, cast_params));
                     }
                 }
@@ -8756,7 +8853,26 @@ fn eval_expr_inner(
                 refine_env_by_cond(cond, false, &mut ee, ctx);
                 let tv = eval_expr(then_expr, &mut te, ctx);
                 let ev = eval_expr(else_expr, &mut ee, ctx);
-                tv.join(&ev)
+                let mut joined = tv.join(&ev);
+                let cond_is_dynamic_call = matches!(cond.as_ref(), HirExpr::Call { .. })
+                    || matches!(
+                        cond.as_ref(),
+                        HirExpr::Unary {
+                            op: UnaryOp::Not,
+                            operand,
+                            ..
+                        } if matches!(operand.as_ref(), HirExpr::Call { .. })
+                    );
+                if matches!(
+                    ctx.language,
+                    "java" | "csharp" | "javascript" | "typescript"
+                ) && cond_is_dynamic_call
+                    && (is_null_lit(else_expr) != is_null_lit(then_expr))
+                {
+                    joined.maybe_null_lookup = true;
+                    joined.checked_nonnull = false;
+                }
+                joined
             }
         },
         HirExpr::Template { parts, .. } => {
@@ -8789,7 +8905,13 @@ fn eval_expr_inner(
                     && elems_vals[1]
                         .str_val
                         .any_const_matches(is_shell_vector_flag);
-                if is_sh {
+                if is_sh
+                    && !elems_vals[2].opaque_guarded
+                    && (matches!(elems_vals[2].str_val, StringTemplate::Template(_))
+                        || matches!(ctx.language, "c" | "cpp")
+                        || elems_vals[2].str_val.is_direct_raw()
+                        || elems_vals[2].is_local_fresh_ext)
+                {
                     check_shell_template_breakout(
                         ctx.language,
                         &elems_vals[2].str_val,
@@ -9028,7 +9150,7 @@ fn eval_expr_inner(
                 inner_env.derefed_before_null_check.clear();
                 inner_env.go_err_pairs.clear();
                 inner_env.go_err_active_nonnull.clear();
-                let mut suppress_untyped_recovered_emit = false;
+                let mut untyped_single_js_param: Option<String> = None;
                 if params.is_empty() {
                     let recovered = recover_closure_header_params(
                         ctx.language,
@@ -9039,13 +9161,15 @@ fn eval_expr_inner(
                     eff_param_count = recovered.len();
                     let all_untyped = recovered.iter().all(|(_, pt)| pt.is_none());
                     if matches!(ctx.language, "typescript" | "javascript") && all_untyped {
-                        // Untyped recovered JS/TS callback params (e.g. `.then((content) => ...)`):
-                        // only summarize 1-arg helper closures without emitting stand-alone callback findings.
+                        // Untyped recovered JS/TS callback params (e.g. `new Promise((resolve) => ...)` or `.then((content) => ...)`):
+                        // seed the callback parameter as `Unknown` (NEVER `EntryParam`) during the emitting pass so captured
+                        // outer tainted variables fire Tier-1 wire oracles at 0 FP on callback params, then summarize 1-arg
+                        // helper closures separately with `emit_findings: false`!
+                        for (pname, _) in &recovered {
+                            inner_env.vars.insert(pname.clone(), AbstractVal::unknown());
+                        }
                         if recovered.len() == 1 {
-                            suppress_untyped_recovered_emit = true;
-                            inner_env
-                                .vars
-                                .insert(recovered[0].0.clone(), AbstractVal::entry_param(None));
+                            untyped_single_js_param = Some(recovered[0].0.clone());
                         }
                     } else {
                         for (pname, pty_str) in recovered {
@@ -9090,6 +9214,7 @@ fn eval_expr_inner(
                     }
                 }
                 let mut ret_vals = Vec::new();
+                let summary_base_env = untyped_single_js_param.as_ref().map(|_| inner_env.clone());
                 {
                     let mut sub_ctx = AnalyzeContext {
                         language: ctx.language,
@@ -9099,7 +9224,7 @@ fn eval_expr_inner(
                         summaries: ctx.summaries,
                         findings: ctx.findings,
                         return_vals: Some(&mut ret_vals),
-                        emit_findings: ctx.emit_findings && !suppress_untyped_recovered_emit,
+                        emit_findings: ctx.emit_findings,
                         strict_oom: ctx.strict_oom,
                         in_top_level: false,
                         in_repr_or_str: false,
@@ -9122,6 +9247,44 @@ fn eval_expr_inner(
                         if let Some(rvs) = sub_ctx.return_vals.as_deref_mut() {
                             rvs.push(tv);
                         }
+                    }
+                }
+                if let (Some(p0), Some(mut sum_env)) = (untyped_single_js_param, summary_base_env) {
+                    sum_env.vars.insert(p0, AbstractVal::entry_param(None));
+                    let mut sum_rets = Vec::new();
+                    let mut dummy_findings = Vec::new();
+                    let mut sum_ctx = AnalyzeContext {
+                        language: ctx.language,
+                        graph_file: ctx.graph_file,
+                        macros: ctx.macros,
+                        headers: ctx.headers,
+                        summaries: ctx.summaries,
+                        findings: &mut dummy_findings,
+                        return_vals: Some(&mut sum_rets),
+                        emit_findings: false,
+                        strict_oom: ctx.strict_oom,
+                        in_top_level: false,
+                        in_repr_or_str: false,
+                        fn_name: ctx.fn_name,
+                        fmt_witnesses: ctx.fmt_witnesses,
+                        file_fns: ctx.file_fns,
+                        external_imports: ctx.external_imports,
+                        expr_depth: ctx.expr_depth + 1,
+                    };
+                    exec_stmts(body, &mut sum_env, &mut sum_ctx);
+                    if sum_ctx
+                        .return_vals
+                        .as_deref()
+                        .is_some_and(|rvs| rvs.is_empty())
+                        && let Some(HirStmt::Expr { expr: tail, .. }) = body.last()
+                    {
+                        let tv = eval_expr(tail, &mut sum_env, &mut sum_ctx);
+                        if let Some(rvs) = sum_ctx.return_vals.as_deref_mut() {
+                            rvs.push(tv);
+                        }
+                    }
+                    if !sum_rets.is_empty() {
+                        ret_vals = sum_rets;
                     }
                 }
                 if eff_param_count <= 1 && !ret_vals.is_empty() {
@@ -11020,6 +11183,28 @@ fn eval_call(
         }
     }
 
+    // 0b-java. Java 2-arg `new` cookie boolean-flag setter tracking (runs before any early return).
+    if ctx.language == "java"
+        && args.len() == 1
+        && let Some(rk) = recv_expr.and_then(expr_key)
+    {
+        if matches!(
+            args[0].value,
+            HirExpr::Lit {
+                value: HirLiteral::Bool(true),
+                ..
+            }
+        ) && let Some(rv) = env.vars.get_mut(&rk)
+            && let Some(ref mut setters) = rv.java_cookie_bool_setters
+        {
+            setters.insert(fn_name.to_string());
+        } else if let Some(ref setters) = arg_vals[0].java_cookie_bool_setters
+            && let Some(rv) = env.vars.get_mut(&rk)
+        {
+            rv.java_resp_unsecured_cookie = setters.len() <= 1;
+        }
+    }
+
     // 0c. Go built-in `panic(...)` terminates the current path (Go Language Spec §Handling panics).
     if ctx.language == "go" && recv_expr.is_none() && is_go_panic_kw(fn_name) {
         env.reachable = false;
@@ -12003,6 +12188,37 @@ fn eval_call(
         out.checked_nonnull = true;
         out.wadler_fresh = true;
         out.is_zero_arg_new = args.is_empty();
+        if ctx.language == "java"
+            && args.len() == 2
+            && arg_vals[0]
+                .str_val
+                .as_const()
+                .is_some_and(|s| !s.is_empty())
+            && arg_vals[1].str_val.as_const().is_none()
+        {
+            out.java_cookie_bool_setters = Some(BTreeSet::new());
+        }
+        if matches!(ctx.language, "javascript" | "typescript")
+            && args.len() == 1
+            && let HirExpr::List { elements, .. } = &args[0].value
+            && !elements.is_empty()
+            && elements.iter().all(|el| {
+                matches!(
+                    el,
+                    HirExpr::List { elements: pair, .. }
+                        if pair.len() == 2
+                            && matches!(
+                                pair[0],
+                                HirExpr::Lit {
+                                    value: HirLiteral::Str(_),
+                                    ..
+                                }
+                            )
+                )
+            })
+        {
+            out.is_finite_const_map = true;
+        }
         // Empty-string-initialized local builder (`new StringBuilder("")`): seed `str_val` so
         // repeated 1-arg void appends concatenate cleanly without matching any class/method names
         // (and without tainting non-empty filename constructors like `new StreamReader("data.txt")`).
@@ -12614,6 +12830,23 @@ fn eval_call(
         return out;
     }
 
+    // JS/TS finite constant-key `new Map([["k1", v1], ...]).get(ext)` lookup: missing key returns `undefined` (`CWE-476`).
+    if matches!(ctx.language, "javascript" | "typescript")
+        && !is_void_stmt
+        && args.len() == 1
+        && recv_val.as_ref().is_some_and(|rv| rv.is_finite_const_map)
+        && arg_vals[0].str_val.provenance().is_external()
+        && !(arg_vals[0].str_val.passed_opaque_call()
+            && arg_vals[0].str_val.provenance() == Provenance::EntryParam)
+        && !arg_vals[0].opaque_guarded
+        && arg_vals[0].regex_chain_mask.is_none()
+        && arg_vals[0].str_val.as_const().is_none()
+    {
+        let mut out = AbstractVal::unknown();
+        out.maybe_null_lookup = true;
+        return out;
+    }
+
     // ECMA-262 regex capture match (`String(data).match(/...(...)/)` or `/...(...)/.exec(data)`):
     // returns `null` when unconstrained external input does not match the capturing pattern (`CWE-476`).
     if matches!(ctx.language, "javascript" | "typescript") && !is_void_stmt && args.len() == 1 {
@@ -13217,6 +13450,38 @@ fn eval_call(
             {
                 dv.missing_nul_term = true;
             }
+        }
+        // `M_C2c-param-len` (`CWE-121`): 3-arg copy into a fixed local stack buffer `buf[N]`
+        // where arg 2 is an unguarded signed entry-parameter integer (`memcpy(buf, src, user_len)`).
+        if ctx.emit_findings
+            && !env.in_conditional_branch
+            && args.len() == 3
+            && matches!(
+                arg_vals[0].typestate,
+                Typestate::Live {
+                    is_stack: true,
+                    cap_bytes: Some(cb),
+                    ..
+                } if cb.as_exact().is_some_and(|b| b > 1)
+            )
+            && is_ptr_or_arr_val(&arg_vals[1])
+            && matches!(args[2].value, HirExpr::Ident { .. })
+            && arg_vals[2].param_tag.is_some()
+            && arg_vals[2].signed_bits.is_some()
+            && !arg_vals[2].is_unsigned
+            && arg_vals[2].num.as_exact().is_none()
+            && !arg_vals[2].checked_upper
+            && !arg_vals[2].checked_lower_nonneg
+            && !arg_vals[2].opaque_guarded
+        {
+            ctx.findings.push(RawFinding {
+                layer: AnalysisLayer::CoreDualWpds,
+                violation: ViolationKind::BufferOverflow,
+                rule_tag: "mc2c_unguarded_param_len".to_string(),
+                span,
+                line_override: None,
+                message: "Layer A M_C2c: 3-arg copy into fixed stack buffer uses unguarded signed parameter length".to_string(),
+            });
         }
         // `M_C2c-overread` (`CWE-126`): 3-arg copy `memcpy(dst, src, n)` where `n` is non-exact
         // (parsed external integer or clamped to larger `sizeof(dst) > sizeof(src)`) and `n`'s
@@ -13929,6 +14194,38 @@ fn eval_call(
         {
             if is_rfc6265_set_cookie_key(hdr_key) {
                 check_rfc6265_cookie_template(&arg_vals[1].str_val, false, span, ctx.findings);
+                if ctx.language == "java"
+                    && recv_val
+                        .as_ref()
+                        .is_some_and(|rv| rv.java_resp_unsecured_cookie)
+                    && let StringTemplate::Template(segs) = &arg_vals[1].str_val
+                    && matches!(segs.first(), Some(crate::domain::TemplateSeg::Hole { .. }))
+                {
+                    let mut has_secure = false;
+                    let mut has_ho_or_ss = false;
+                    for seg in segs {
+                        if let crate::domain::TemplateSeg::Lit(s) = seg {
+                            for part in s.split(';') {
+                                if is_rfc6265_secure_attr(part) {
+                                    has_secure = true;
+                                }
+                                if is_rfc6265_httponly_or_samesite(part) {
+                                    has_ho_or_ss = true;
+                                }
+                            }
+                        }
+                    }
+                    if has_ho_or_ss && !has_secure {
+                        ctx.findings.push(RawFinding {
+                            layer: AnalysisLayer::CsmiTier1,
+                            violation: ViolationKind::InsecureCookie,
+                            rule_tag: "tier1_rfc6265_cookie_no_secure".to_string(),
+                            span,
+                            line_override: None,
+                            message: "Tier-1 RFC 6265: `Set-Cookie` appends `SameSite`/`HttpOnly` to cookie added without `Secure`".to_string(),
+                        });
+                    }
+                }
             }
             if !env.host_allowlist_guarded
                 && (arg_vals[1].is_local_fresh_ext
@@ -13963,7 +14260,20 @@ fn eval_call(
         {
             let cmd_start = bin_i + 1 + flag_rel + 1;
             for av in arg_vals.iter().skip(cmd_start) {
-                check_shell_template_breakout(ctx.language, &av.str_val, true, span, ctx.findings);
+                if !av.opaque_guarded
+                    && (matches!(av.str_val, StringTemplate::Template(_))
+                        || matches!(ctx.language, "c" | "cpp")
+                        || av.str_val.is_direct_raw()
+                        || av.is_local_fresh_ext)
+                {
+                    check_shell_template_breakout(
+                        ctx.language,
+                        &av.str_val,
+                        true,
+                        span,
+                        ctx.findings,
+                    );
+                }
             }
         }
         // JS/TS `{ shell: true, ... }` & Python `shell=True` explicit shell-execution option:
@@ -14437,6 +14747,18 @@ fn eval_call(
                             !is_receiver_ident(root)
                                 && env.vars.get(root).is_some_and(|v| v.param_tag.is_some())
                         })
+                }))
+            || (ctx.language == "go"
+                && args.len() == 1
+                && arg_vals[0]
+                    .str_val
+                    .as_const()
+                    .is_some_and(|s| !s.is_empty())
+                && recv_expr.is_some_and(|r| {
+                    matches!(r, HirExpr::Call { args: rargs, .. } if rargs.is_empty())
+                        && root_ident_through_calls(r)
+                            .and_then(|root| env.vars.get(root))
+                            .is_some_and(|v| v.param_tag.is_some() && is_typed_non_string_val(v))
                 })));
     let recv_is_dyn_str = !param_field_const_lookup
         && recv_val.as_ref().is_some_and(|rv| {
@@ -15063,7 +15385,11 @@ fn eval_call(
     {
         out.str_val = StringTemplate::Unknown {
             alphabet: DualAlphabet::TOP,
-            provenance: Provenance::FreshExt,
+            provenance: if ctx.language == "go" && param_field_const_lookup {
+                Provenance::EntryParam
+            } else {
+                Provenance::FreshExt
+            },
             excluded: BTreeSet::new(),
             passed_opaque_call: false,
             param_idx: None,
@@ -15142,7 +15468,11 @@ fn eval_call(
     {
         out.str_val = StringTemplate::Unknown {
             alphabet: DualAlphabet::TOP,
-            provenance: Provenance::FreshExt,
+            provenance: if ctx.language == "go" && param_field_const_lookup {
+                Provenance::EntryParam
+            } else {
+                Provenance::FreshExt
+            },
             excluded: BTreeSet::new(),
             passed_opaque_call: false,
             param_idx: None,
@@ -15346,17 +15676,25 @@ fn eval_call(
         // C++ external 1-arg key-lookup returning `const char *` (e.g. `std::getenv("APP_INPUT")`).
         out.str_val = StringTemplate::Unknown {
             alphabet: DualAlphabet::TOP,
-            provenance: Provenance::FreshExt,
+            provenance: if ctx.language == "go" && param_field_const_lookup {
+                Provenance::EntryParam
+            } else {
+                Provenance::FreshExt
+            },
             excluded: BTreeSet::new(),
             passed_opaque_call: false,
             param_idx: None,
         };
         out.is_local_fresh_ext = true;
     } else if !recv_is_self
-        && !recv_val
-            .as_ref()
-            .is_some_and(|rv| rv.str_val.passed_opaque_call() || rv.str_val.as_const().is_some())
+        && (param_field_const_lookup
+            || !recv_val.as_ref().is_some_and(|rv| {
+                rv.str_val.passed_opaque_call() || rv.str_val.as_const().is_some()
+            }))
         && !matches!(ctx.language, "c" | "cpp")
+        && !(matches!(ctx.language, "javascript" | "typescript")
+            && args.len() == 1
+            && matches!(args[0].value, HirExpr::Map { .. }))
         && !(ctx.in_top_level
             && matches!(ctx.language, "javascript" | "typescript")
             && recv_expr.is_none()
@@ -15410,7 +15748,11 @@ fn eval_call(
         // (cannot be a sanitizer; allowed strictly in SQL single-quoted / LDAP / XPath oracles).
         out.str_val = StringTemplate::Unknown {
             alphabet: DualAlphabet::TOP,
-            provenance: Provenance::FreshExt,
+            provenance: if ctx.language == "go" && param_field_const_lookup {
+                Provenance::EntryParam
+            } else {
+                Provenance::FreshExt
+            },
             excluded: BTreeSet::new(),
             passed_opaque_call: false,
             param_idx: None,
@@ -15578,6 +15920,17 @@ fn eval_call(
         // allocation sinks when lower-guarded or unguarded without an upper bound — zero loop-bound FPs!).
         out.is_c_zero_arg_size = true;
         out.is_unsigned = true;
+        out.checked_upper = false;
+    } else if matches!(ctx.language, "c" | "cpp")
+        && recv_expr.is_none()
+        && args.is_empty()
+        && !ctx.file_fns.contains_key(fn_name)
+        && ctx.summaries.lookup_c_sig(fn_name).is_none()
+        && !is_all_caps_c_macro(fn_name)
+        && type_hint
+            .is_some_and(|t| !t.is_pointer() && !t.is_array() && t.is_signed_int() == Some(true))
+    {
+        out.is_c_zero_arg_int = true;
         out.checked_upper = false;
     }
     // Python 1-arg template literal wrapper (`Template('<div>{{ v|safe }}</div>')`) and
@@ -16572,7 +16925,14 @@ fn check_list_shell_vector(
     {
         let cmd_start = bin_i + 1 + flag_rel + 1;
         for el in elems.iter().skip(cmd_start) {
-            check_shell_template_breakout(language, &el.str_val, true, span, findings);
+            if !el.opaque_guarded
+                && (matches!(el.str_val, StringTemplate::Template(_))
+                    || matches!(language, "c" | "cpp")
+                    || el.str_val.is_direct_raw()
+                    || el.is_local_fresh_ext)
+            {
+                check_shell_template_breakout(language, &el.str_val, true, span, findings);
+            }
         }
     }
 }
@@ -17486,6 +17846,27 @@ fn check_index_access(
             message: format!(
                 "Epistemic witness: unguarded parsed index [{}, {}] can exceed fixed array capacity {cap}",
                 fc.lo, fc.hi
+            ),
+        });
+        return;
+    }
+
+    if matches!(ctx.language, "c" | "cpp")
+        && !env.in_conditional_branch
+        && iv.is_c_zero_arg_int
+        && !iv.checked_upper
+        && !iv.opaque_guarded
+        && iv.num.as_exact().is_none()
+        && iv.num.may.hi >= cap
+    {
+        ctx.findings.push(RawFinding {
+            layer: AnalysisLayer::CoreDualWpds,
+            violation: ViolationKind::BufferOverflow,
+            rule_tag: "oob_index_zero_arg_ext".to_string(),
+            span,
+            line_override: None,
+            message: format!(
+                "Layer A CWE-121: unguarded 0-arg external integer index exceeds fixed array capacity {cap}"
             ),
         });
         return;
@@ -20042,11 +20423,14 @@ fn is_strict_echo_cmd_template(tpl: &StringTemplate) -> bool {
         })
 }
 
-/// Clears `points_to_uninit` on all pointers in `env.vars` currently pointing to `target`.
+/// Clears `points_to_uninit` and `points_to_uninit_ptr` on all pointers in `env.vars` currently pointing to `target`.
 fn clear_points_to_uninit_for(target: &str, env: &mut Env) {
     for v in env.vars.values_mut() {
         if v.points_to_uninit.as_deref() == Some(target) {
             v.points_to_uninit = None;
+        }
+        if v.points_to_uninit_ptr.as_deref() == Some(target) {
+            v.points_to_uninit_ptr = None;
         }
     }
 }
@@ -20478,7 +20862,10 @@ fn check_maybe_null_lookup_deref(
         .get(base_span.end as usize..access_span.end as usize)
     {
         let trimmed = between.trim_start();
-        if trimmed.starts_with("?.") || trimmed.starts_with("?[") || trimmed.starts_with('!') {
+        if trimmed.starts_with("?.")
+            || trimmed.starts_with("?[")
+            || (ctx.language != "typescript" && trimmed.starts_with('!'))
+        {
             return;
         }
     }

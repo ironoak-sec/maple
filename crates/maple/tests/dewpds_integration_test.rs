@@ -8346,3 +8346,361 @@ def safe_xpath(request):
         "Expected 0 FP on Python valuesList.pop(0); bar = valuesList[1] (constant 'moresafe'); got: {p5:?}"
     );
 }
+
+#[test]
+fn loop31_precision_and_recall_suite() {
+    // 1a. TypeScript non-null assertion `!` on regex match & finite Map destructuring (`CWE-476`: vuln=2, guarded=0).
+    let ts_null_bad = r#"
+export const badRegex = async (req: Request, res: Response): Promise<void> => {
+  const userInput = (await db.query("SELECT name FROM users WHERE id = $1", [1])).rows[0].name;
+  const data = Buffer.from(userInput, "hex").toString();
+  const domain = String(data).match(/@([A-Za-z0-9.-]+)$/)![1];
+  res.json({ domain });
+};
+export const badMap = async (req: Request, res: Response): Promise<void> => {
+  const userInput = (req.query.id as string) || "";
+  const planQuotas = new Map([["basic", { quota: 10 }], ["team", { quota: 50 }]]);
+  const { quota } = planQuotas.get(String(userInput))!;
+  res.json({ quota });
+};
+export const safeGuarded = async (req: Request, res: Response): Promise<void> => {
+  const userInput = (req.query.id as string) || "";
+  const planQuotas = new Map([["basic", { quota: 10 }], ["team", { quota: 50 }]]);
+  const plan = planQuotas.get(String(userInput));
+  if (!plan) { res.status(404).json({ error: "missing" }); return; }
+  const { quota } = plan;
+  const m = String(userInput).match(/@([A-Za-z0-9.-]+)$/)?.[1];
+  res.json({ quota, m });
+};
+"#;
+    let t1a = scan_one("loop31_ts_null.ts", "typescript", ts_null_bad);
+    assert_eq!(
+        t1a.iter()
+            .filter(|f| f.violation() == ViolationKind::NullDeref)
+            .count(),
+        2,
+        "Expected exact 2 TS CWE-476 findings (regex `!` + Map destructure, 0 FP on guarded); got: {t1a:?}"
+    );
+
+    // 1b. JS/TS inline callback closure (`new Promise((resolve) => { ... })`) emits on captured taint, 0 FP on callback param.
+    let ts_promise = r#"
+export const badPromise = async (req: Request, res: Response): Promise<void> => {
+  const userInput = (req.params.id as string) || "";
+  const data = `${userInput}`;
+  await new Promise<boolean>((resolve) => {
+    ldapClient.bind("uid=" + data + ",ou=people,dc=example,dc=com", "pw", (err: Error | null) => {
+      resolve(!err);
+    });
+  });
+};
+export const safeCallbackParam = async (res: Response): Promise<void> => {
+  await fetchData().then((content) => {
+    db.query("SELECT * FROM items WHERE name = '" + content + "'");
+  });
+};
+"#;
+    let t1b = scan_one("loop31_ts_promise.ts", "typescript", ts_promise);
+    assert_eq!(
+        t1b.len(),
+        1,
+        "Expected exact 1 LDAP finding inside new Promise and 0 FP on untyped callback param; got: {t1b:?}"
+    );
+    assert_eq!(t1b[0].violation(), ViolationKind::LdapInjection);
+
+    // 1c. JS/TS `createClient({ url: ... })` handle -> `(await _cache.get("user_data")) || ""` SQLi (`CWE-89`: vuln=1, param=0).
+    let ts_cache = r#"
+export const badCache = async (req: Request, res: Response): Promise<void> => {
+  const _cache = createClient({ url: "redis://cache:6379" });
+  await _cache.connect();
+  const userInput = (await _cache.get("user_data")) || "";
+  appDb.prepare("SELECT id, name FROM users WHERE name = '" + userInput + "'").all();
+};
+export const safeCache = async (req: Request, res: Response): Promise<void> => {
+  const _cache = createClient({ url: "redis://cache:6379" });
+  const userInput = (await _cache.get("user_data")) || "";
+  appDb.prepare("SELECT id, name FROM users WHERE name = ?").all(userInput);
+};
+"#;
+    let t1c = scan_one("loop31_ts_cache.ts", "typescript", ts_cache);
+    assert_eq!(
+        t1c.iter()
+            .filter(|f| f.violation() == ViolationKind::SqlInjection)
+            .count(),
+        1,
+        "Expected exact 1 TS CWE-89 from cache.get('user_data') || '' (0 FP on parameterized); got: {t1c:?}"
+    );
+
+    // 2a. Java explicit ternary `rs.next() ? rs.getString("name") : null` -> unguarded deref (`CWE-476`: vuln=1, guarded=0).
+    let java_ternary = r#"
+public class TernaryNull {
+    public int bad(ResultSet rs) throws Exception {
+        String fetched = rs.next() ? rs.getString("name") : null;
+        return fetched.length();
+    }
+    public int good(ResultSet rs) throws Exception {
+        String fetched = rs.next() ? rs.getString("name") : null;
+        if (fetched == null) { return 0; }
+        return fetched.length();
+    }
+}
+"#;
+    let j2a = scan_one("TernaryNull.java", "java", java_ternary);
+    assert_eq!(
+        j2a.iter()
+            .filter(|f| f.violation() == ViolationKind::NullDeref)
+            .count(),
+        1,
+        "Expected exact 1 Java CWE-476 on unguarded ternary null (0 FP when guarded); got: {j2a:?}"
+    );
+
+    // 2b. Java `Set-Cookie` concatenation without `setSecure(true)` (`CWE-614`: vuln=1, secure=0).
+    let java_cookie = r#"
+public class CookieConcat {
+    public void bad(HttpServletResponse response, String val) {
+        Cookie c = new Cookie("session", val);
+        c.setPath("/");
+        c.setHttpOnly(true);
+        response.addCookie(c);
+        response.setHeader("Set-Cookie", response.getHeader("Set-Cookie") + "; SameSite=Strict");
+    }
+    public void good(HttpServletResponse response, String val) {
+        Cookie c = new Cookie("session", val);
+        c.setPath("/");
+        c.setSecure(true);
+        c.setHttpOnly(true);
+        response.addCookie(c);
+        response.setHeader("Set-Cookie", response.getHeader("Set-Cookie") + "; SameSite=Strict");
+    }
+}
+"#;
+    let j2b = scan_one("CookieConcat.java", "java", java_cookie);
+    assert_eq!(
+        j2b.iter()
+            .filter(|f| f.violation() == ViolationKind::InsecureCookie)
+            .count(),
+        1,
+        "Expected exact 1 Java CWE-614 when setSecure(true) is missing (0 FP when present); got: {j2b:?}"
+    );
+
+    // 3a. Go raw shell vector `exec.Command("sh", "-c", r.URL.Query().Get("cmd")).Run()` (`CWE-78`: vuln=1, const=0).
+    let go_sh = r#"package demo
+import (
+    "net/http"
+    "os/exec"
+)
+func badCmd(w http.ResponseWriter, r *http.Request) {
+    cmd := r.URL.Query().Get("cmd")
+    exec.Command("sh", "-c", cmd).Run()
+}
+func goodCmd(w http.ResponseWriter, r *http.Request) {
+    exec.Command("sh", "-c", "ls -la").Run()
+}
+"#;
+    let g3a = scan_one("loop31_go_sh.go", "go", go_sh);
+    assert_eq!(
+        g3a.iter()
+            .filter(|f| f.violation() == ViolationKind::CommandInjection)
+            .count(),
+        1,
+        "Expected exact 1 Go CWE-78 on raw sh -c query param (0 FP on constant); got: {g3a:?}"
+    );
+
+    // 3b. C# attribute-annotated 0-param controller `Request.Query["name"]` (`CWE-89` + `CWE-78`, 0 FP on safe).
+    let cs_ctrl = r#"
+public class DemoController {
+    [HttpGet]
+    public void BadSql() {
+        string input = Request.Query["name"];
+        var cmd = new SqlCommand("SELECT * FROM users WHERE name = '" + input + "'", conn);
+    }
+    [HttpGet]
+    public void BadCmd() {
+        string host = Request.Query["host"];
+        Process.Start("cmd", "/c ping " + host);
+    }
+    [HttpGet]
+    public void SafeSql() {
+        string input = Request.Query["name"];
+        var cmd = new SqlCommand("SELECT * FROM users WHERE name = @name", conn);
+    }
+}
+"#;
+    let c3b = scan_one("DemoController.cs", "csharp", cs_ctrl);
+    assert!(
+        c3b.iter()
+            .any(|f| f.violation() == ViolationKind::SqlInjection),
+        "Expected C# CWE-89 in BadSql; got: {c3b:?}"
+    );
+    assert!(
+        c3b.iter()
+            .any(|f| f.violation() == ViolationKind::CommandInjection),
+        "Expected C# CWE-78 in BadCmd; got: {c3b:?}"
+    );
+    assert_eq!(
+        c3b.len(),
+        2,
+        "Expected exact 2 findings in DemoController (0 FP in SafeSql); got: {c3b:?}"
+    );
+
+    // 3c. C++ `memcpy(buf, src, user_len)` with unguarded signed entry-param int (`CWE-787`: vuln=1, guarded=0).
+    let cpp_memcpy = r#"
+#include <cstring>
+void bad_copy(char *dst, const char *src, int user_len) {
+    char buf[256];
+    memcpy(buf, src, user_len);
+}
+void good_copy(char *dst, const char *src, int user_len) {
+    char buf[256];
+    if (user_len > 0 && user_len < 256) {
+        memcpy(buf, src, user_len);
+    }
+}
+"#;
+    let c3c = scan_one("loop31_cpp_memcpy.cpp", "cpp", cpp_memcpy);
+    assert_eq!(
+        c3c.iter()
+            .filter(|f| f.violation() == ViolationKind::BufferOverflow)
+            .count(),
+        1,
+        "Expected exact 1 C++ CWE-787 on unguarded param memcpy (0 FP when bounded); got: {c3c:?}"
+    );
+
+    // 4a. C EAP-RP Dyck-1 `lock_never_unlock` & `unlock_without_lock` (`CWE-667`: vuln=2, balanced/branch-unlock=0).
+    let c_locks = r#"
+pthread_mutex_t g_m1;
+pthread_mutex_t g_m2;
+pthread_mutex_t g_m3;
+int g_data = 0;
+void good_balanced(void) {
+    pthread_mutex_lock(&g_m1);
+    g_data += 1;
+    pthread_mutex_unlock(&g_m1);
+}
+void good_branch_unlock(int c) {
+    pthread_mutex_lock(&g_m1);
+    if (c) {
+        pthread_mutex_unlock(&g_m1);
+        return;
+    } else {
+        pthread_mutex_unlock(&g_m1);
+    }
+}
+void bad_never_unlock(void) {
+    pthread_mutex_lock(&g_m2);
+    g_data += 1;
+}
+void bad_unlock_without_lock(void) {
+    g_data += 1;
+    pthread_mutex_unlock(&g_m3);
+}
+"#;
+    let c4a = scan_one("loop31_c_locks.c", "c", c_locks);
+    assert_eq!(
+        c4a.iter()
+            .filter(|f| f.violation() == ViolationKind::ImproperLocking)
+            .count(),
+        2,
+        "Expected exact 2 CWE-667 findings (lock_never_unlock + unlock_without_lock, 0 FP on balanced/if-else); got: {c4a:?}"
+    );
+
+    // 4b. C double-aliased function pointer cast (`CWE-843`: bad=1, matching=0).
+    let c_fp_alias = r#"
+int target_fn(const char *s) { return s ? 1 : 0; }
+void bad_fp_alias(const char *s) {
+    int (*fptr)(const char *);
+    float *(*fptr1)(const char *);
+    fptr = (int (*)(const char *))target_fn;
+    fptr1 = (float *(*)(const char *))fptr;
+    fptr1(s);
+}
+void good_fp_alias(const char *s) {
+    int (*fptr)(const char *);
+    fptr = target_fn;
+    fptr(s);
+}
+"#;
+    let c4b = scan_one("loop31_c_fp_alias.c", "c", c_fp_alias);
+    assert_eq!(
+        c4b.iter()
+            .filter(|f| f.violation() == ViolationKind::TypeConfusionFnPtr)
+            .count(),
+        1,
+        "Expected exact 1 CWE-843 on double-aliased fn ptr cast (0 FP on matching); got: {c4b:?}"
+    );
+
+    // 4c. C double dereference `**pp` of uninitialized `int *p` (`CWE-457`) vs Juliet `_32` single deref + overwrite (0 FP).
+    let c_double_deref = r#"
+int bad_double_deref(void) {
+    int **pp;
+    int *p;
+    pp = &p;
+    return **pp;
+}
+void good_juliet_32_pattern(void) {
+    char *data;
+    char **dataPtr1 = &data;
+    char buf[8] = "ok";
+    {
+        char *d = *dataPtr1;
+        d = buf;
+        d[0] = 'x';
+    }
+}
+"#;
+    let c4c = scan_one("loop31_c_double_deref.c", "c", c_double_deref);
+    assert_eq!(
+        c4c.iter()
+            .filter(|f| f.violation() == ViolationKind::UninitRead)
+            .count(),
+        1,
+        "Expected exact 1 CWE-457 on **pp (0 FP on Juliet _32 single deref + overwrite); got: {c4c:?}"
+    );
+
+    // 4d. C unguarded 0-arg external int `index = rand(); buf[index] = 1;` (`CWE-787`: bad=1, modulo=0).
+    let c_rand_idx = r#"
+int rand(void);
+void bad_rand_oob(void) {
+    int buf[5];
+    int idx;
+    idx = rand();
+    buf[idx] = 1;
+}
+void good_rand_mod(void) {
+    int buf[5];
+    int idx;
+    idx = rand() % 5;
+    buf[idx] = 1;
+}
+"#;
+    let c4d = scan_one("loop31_c_rand_idx.c", "c", c_rand_idx);
+    assert_eq!(
+        c4d.iter()
+            .filter(|f| f.violation() == ViolationKind::BufferOverflow)
+            .count(),
+        1,
+        "Expected exact 1 CWE-787/121 on unguarded rand() index (0 FP on rand() % 5); got: {c4d:?}"
+    );
+
+    // 4e. C++ single-branch `!data.empty()` partial init of uninitialized local scalar (`CWE-457`: bad=1, init=0).
+    let cpp_partial_uninit = r#"
+#include <string>
+int bad_partial(const std::string &data) {
+    int _x;
+    if (!data.empty()) _x = (int)data[0];
+    return _x + (int)data.size();
+}
+int good_init(const std::string &data) {
+    int _x = 0;
+    if (!data.empty()) _x = (int)data[0];
+    return _x + (int)data.size();
+}
+"#;
+    let c4e = scan_one("loop31_cpp_partial_uninit.cpp", "cpp", cpp_partial_uninit);
+    assert_eq!(
+        c4e.iter()
+            .filter(|f| f.violation() == ViolationKind::UninitRead)
+            .count(),
+        1,
+        "Expected exact 1 C++ CWE-457 on !data.empty() partial init (0 FP on int _x = 0); got: {c4e:?}"
+    );
+}

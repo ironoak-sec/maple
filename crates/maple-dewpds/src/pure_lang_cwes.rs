@@ -26,6 +26,8 @@ pub struct LockGraph {
     pub global_locks: BTreeSet<String>,
     /// Directed lock-nesting edges `(held_lock, acquired_lock)` with `(file_id, fn_name, span)`.
     pub order_edges: BTreeMap<(String, String), (usize, String, Span)>,
+    /// Workspace functions that acquire or release a global lock (`fn_name -> touched lock vars`).
+    pub fn_touched_locks: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Run file-level pure structural Layer A checks (`CWE-674`, `CWE-835`, `EAP-RP` double-lock).
@@ -296,8 +298,50 @@ fn expr_has_any_call_or_raw(expr: &HirExpr) -> bool {
     }
 }
 
-/// Extracts `(fn_name, lvalue_key, span)` for 1-arg `f(&m)` calls in a linear statement block.
-fn extract_addr_handle_calls(stmts: &[HirStmt]) -> Vec<(String, String, Span)> {
+/// Collects 1-arg `f(&m)` calls embedded in an expression (e.g. `int rc = lock(&m);`, `if (lock(&m) == 0)`).
+fn collect_addr_calls_in_expr(expr: &HirExpr, seq: &mut Vec<(String, String, Span)>) {
+    match expr {
+        HirExpr::Call {
+            callee, args, span, ..
+        } => {
+            if args.len() == 1
+                && let HirExpr::Ident { name: fn_name, .. } = callee.as_ref()
+                && let HirExpr::AddressOf { expr: inner, .. } = &args[0].value
+                && let Some(lval) = expr_key(inner)
+            {
+                seq.push((fn_name.clone(), lval, *span));
+            }
+            collect_addr_calls_in_expr(callee, seq);
+            for a in args {
+                collect_addr_calls_in_expr(&a.value, seq);
+            }
+        }
+        HirExpr::Binary { left, right, .. } => {
+            collect_addr_calls_in_expr(left, seq);
+            collect_addr_calls_in_expr(right, seq);
+        }
+        HirExpr::Unary { operand: inner, .. }
+        | HirExpr::Cast { expr: inner, .. }
+        | HirExpr::Deref { expr: inner, .. }
+        | HirExpr::AddressOf { expr: inner, .. } => collect_addr_calls_in_expr(inner, seq),
+        HirExpr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_addr_calls_in_expr(cond, seq);
+            collect_addr_calls_in_expr(then_expr, seq);
+            collect_addr_calls_in_expr(else_expr, seq);
+        }
+        _ => {}
+    }
+}
+
+/// Collects linear 1-arg `f(&m)` statement calls within a single statement list (WITHOUT descending into branches).
+/// Kept strictly to standalone expression statements so `build_workspace_lock_graph` only discovers
+/// true Dyck-1 `(L, U)` lock/unlock pairs and never turns status-returning helpers into false pairs.
+fn extract_linear_addr_calls(stmts: &[HirStmt]) -> Vec<(String, String, Span)> {
     let mut seq = Vec::new();
     for st in stmts {
         if let HirStmt::Expr {
@@ -315,6 +359,129 @@ fn extract_addr_handle_calls(stmts: &[HirStmt]) -> Vec<(String, String, Span)> {
         }
     }
     seq
+}
+
+/// Collects 1-arg `f(&m)` calls across BOTH statements AND expressions (`int rc = lock(&m)`, `if (lock(&m) == 0)`),
+/// used to avoid false-positive unbalanced-lock reports when an acquire/release occurs inside a condition or initializer.
+fn extract_addr_calls_with_exprs(stmts: &[HirStmt]) -> Vec<(String, String, Span)> {
+    let mut seq = Vec::new();
+    visit_linear_blocks(stmts, &mut |blk| {
+        for st in blk {
+            match st {
+                HirStmt::Expr { expr, .. }
+                | HirStmt::Assign { value: expr, .. }
+                | HirStmt::VarDecl {
+                    init: Some(expr), ..
+                }
+                | HirStmt::Return {
+                    value: Some(expr), ..
+                } => collect_addr_calls_in_expr(expr, &mut seq),
+                HirStmt::If { cond, .. } => collect_addr_calls_in_expr(cond, &mut seq),
+                HirStmt::Loop {
+                    cond: Some(cond), ..
+                } => collect_addr_calls_in_expr(cond, &mut seq),
+                _ => {}
+            }
+        }
+    });
+    seq
+}
+
+/// Visits every independent linear statement block (never flattening `then` and `else` together).
+fn visit_linear_blocks(stmts: &[HirStmt], f: &mut impl FnMut(&[HirStmt])) {
+    f(stmts);
+    for st in stmts {
+        match st {
+            HirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                visit_linear_blocks(then_body, f);
+                visit_linear_blocks(else_body, f);
+            }
+            HirStmt::Loop { body, .. } => visit_linear_blocks(body, f),
+            HirStmt::Block { stmts: inner, .. } => visit_linear_blocks(inner, f),
+            _ => {}
+        }
+    }
+}
+
+fn block_has_early_exit(stmts: &[HirStmt]) -> bool {
+    stmts.iter().any(|st| match st {
+        HirStmt::Return { .. } | HirStmt::Goto { .. } | HirStmt::Break { .. } => true,
+        HirStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => block_has_early_exit(then_body) || block_has_early_exit(else_body),
+        HirStmt::Block { stmts: inner, .. } => block_has_early_exit(inner),
+        _ => false,
+    })
+}
+
+/// Extracts `(fn_name, lvalue_key, span)` recursively across all statements of a function (for function-wide presence checks).
+fn extract_addr_handle_calls(stmts: &[HirStmt]) -> Vec<(String, String, Span)> {
+    let mut seq = Vec::new();
+    visit_linear_blocks(stmts, &mut |blk| {
+        seq.extend(extract_linear_addr_calls(blk));
+    });
+    seq
+}
+
+/// Collects all direct function call names inside `stmts` (for inter-procedural lock delegation guard).
+fn collect_direct_callees(stmts: &[HirStmt], out: &mut BTreeSet<String>) {
+    for st in stmts {
+        match st {
+            HirStmt::Expr { expr, .. }
+            | HirStmt::Assign { value: expr, .. }
+            | HirStmt::VarDecl {
+                init: Some(expr), ..
+            }
+            | HirStmt::Return {
+                value: Some(expr), ..
+            } => collect_direct_callees_expr(expr, out),
+            HirStmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_direct_callees_expr(cond, out);
+                collect_direct_callees(then_body, out);
+                collect_direct_callees(else_body, out);
+            }
+            HirStmt::Loop { cond, body, .. } => {
+                if let Some(c) = cond {
+                    collect_direct_callees_expr(c, out);
+                }
+                collect_direct_callees(body, out);
+            }
+            HirStmt::Block { stmts: inner, .. } => collect_direct_callees(inner, out),
+            _ => {}
+        }
+    }
+}
+
+fn collect_direct_callees_expr(expr: &HirExpr, out: &mut BTreeSet<String>) {
+    match expr {
+        HirExpr::Call { callee, args, .. } => {
+            if let HirExpr::Ident { name, .. } = callee.as_ref() {
+                out.insert(name.clone());
+            }
+            for a in args {
+                collect_direct_callees_expr(&a.value, out);
+            }
+        }
+        HirExpr::Binary { left, right, .. } => {
+            collect_direct_callees_expr(left, out);
+            collect_direct_callees_expr(right, out);
+        }
+        HirExpr::Unary { operand, .. } | HirExpr::Cast { expr: operand, .. } => {
+            collect_direct_callees_expr(operand, out);
+        }
+        _ => {}
+    }
 }
 
 /// Whole-workspace 4-Axiom EAP-RP Lock/Resource Pair Discovery & AB-BA Deadlock Cycle Analysis.
@@ -338,26 +505,28 @@ pub fn build_workspace_lock_graph(graph: &CodeGraph) -> (LockGraph, Vec<(usize, 
             }
         }
         for f in &gf.hir.functions {
-            let seq = extract_addr_handle_calls(&f.body);
-            let mut by_lval: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-            for (fn_name, lv, _) in &seq {
-                by_lval
-                    .entry(lv.as_str())
-                    .or_default()
-                    .push(fn_name.as_str());
-            }
-            for calls in by_lval.values() {
-                let distinct: BTreeSet<&str> = calls.iter().copied().collect();
-                if distinct.len() == 2 && calls.len() >= 2 {
-                    let first = calls[0];
-                    let last = *calls.last().unwrap_or(&first);
-                    if first != last {
-                        *pair_votes
-                            .entry((first.to_string(), last.to_string()))
-                            .or_insert(0) += 1;
+            visit_linear_blocks(&f.body, &mut |blk| {
+                let seq = extract_linear_addr_calls(blk);
+                let mut by_lval: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+                for (fn_name, lv, _) in &seq {
+                    by_lval
+                        .entry(lv.as_str())
+                        .or_default()
+                        .push(fn_name.as_str());
+                }
+                for calls in by_lval.values() {
+                    let distinct: BTreeSet<&str> = calls.iter().copied().collect();
+                    if distinct.len() == 2 && calls.len() >= 2 {
+                        let first = calls[0];
+                        let last = *calls.last().unwrap_or(&first);
+                        if first != last {
+                            *pair_votes
+                                .entry((first.to_string(), last.to_string()))
+                                .or_insert(0) += 1;
+                        }
                     }
                 }
-            }
+            });
         }
     }
 
@@ -376,7 +545,8 @@ pub fn build_workspace_lock_graph(graph: &CodeGraph) -> (LockGraph, Vec<(usize, 
         return (lg, abba_findings);
     }
 
-    // Axiom 3: Collect directed lock-nesting edges `A -> B` across distinct global/static mutexes `A != B`.
+    // Axiom 3: Collect directed lock-nesting edges `A -> B` across distinct global/static mutexes `A != B`,
+    // and record which workspace functions touch which global locks.
     for gf in &graph.files {
         if !matches!(gf.language, "c" | "cpp") {
             continue;
@@ -386,6 +556,14 @@ pub fn build_workspace_lock_graph(graph: &CodeGraph) -> (LockGraph, Vec<(usize, 
             // Track currently held locks per `(L, U)` family.
             let mut held: Vec<(String, String)> = Vec::new(); // (lock_var, release_fn)
             for (fn_name, lv, sp) in &seq {
+                if lg.global_locks.contains(lv)
+                    && lg.pairs.iter().any(|(l, u)| l == fn_name || u == fn_name)
+                {
+                    lg.fn_touched_locks
+                        .entry(f.name.clone())
+                        .or_default()
+                        .insert(lv.clone());
+                }
                 if let Some((_, rel_fn)) = lg.pairs.iter().find(|(l, _)| l == fn_name) {
                     if lg.global_locks.contains(lv) {
                         for (held_lv, held_rel) in &held {
@@ -433,26 +611,58 @@ pub fn build_workspace_lock_graph(graph: &CodeGraph) -> (LockGraph, Vec<(usize, 
     (lg, abba_findings)
 }
 
-/// EAP-RP (`CWE-667`): Intra-function Dyck-1 double-lock `L(&m); ... L(&m); ... U(&m);` (ZERO mutex names!).
+/// EAP-RP (`CWE-667`): Intra-function Dyck-1 lock/unlock balance checks (ZERO mutex names!):
+/// - Same-block double-acquire `L(&m); ... L(&m);` and double-release `U(&m); ... U(&m);`
+/// - Same-block asymmetric conditional acquire/release (`if (c) { L(&m); } U(&m);` or `if (c) { L(&m); U(&m); } U(&m);`)
+/// - Unbalanced single-function global lock/unlock (excluding 1-stmt wrappers & delegated callees).
+///
+/// Strictly never flattens mutually exclusive `then`/`else` branches!
 fn check_intra_double_lock(stmts: &[HirStmt], lock_graph: &LockGraph, out: &mut Vec<RawFinding>) {
-    let seq = extract_addr_handle_calls(stmts);
-    if seq.len() < 2 {
-        return;
-    }
-    let mut by_lval: BTreeMap<&str, Vec<(&str, Span)>> = BTreeMap::new();
-    for (f, lv, sp) in &seq {
-        by_lval
-            .entry(lv.as_str())
-            .or_default()
-            .push((f.as_str(), *sp));
-    }
-    for (lv, calls) in by_lval {
-        let distinct: BTreeSet<&str> = calls.iter().map(|(f, _)| *f).collect();
-        // Case 1: Self-witnessed inside this block (`L(&m) ... L(&m) ... U(&m)`, 2 distinct callees).
-        if distinct.len() == 2 && calls.len() >= 3 {
-            let mut emitted = false;
-            for w in calls.windows(3) {
-                if w[0].0 == w[1].0 && w[2].0 != w[0].0 {
+    let mut emitted_locks: BTreeSet<String> = BTreeSet::new();
+
+    // 1. Check each independent linear statement block (no cross-branch flattening!).
+    visit_linear_blocks(stmts, &mut |blk| {
+        let seq = extract_linear_addr_calls(blk);
+        let mut by_lval: BTreeMap<&str, Vec<(&str, Span)>> = BTreeMap::new();
+        for (f, lv, sp) in &seq {
+            by_lval
+                .entry(lv.as_str())
+                .or_default()
+                .push((f.as_str(), *sp));
+        }
+        for (lv, calls) in by_lval {
+            if emitted_locks.contains(lv) {
+                continue;
+            }
+            let distinct: BTreeSet<&str> = calls.iter().map(|(f, _)| *f).collect();
+            // Case 1: Self-witnessed inside this block (`L(&m) ... L(&m) ... U(&m)`, 2 distinct callees).
+            if distinct.len() == 2 && calls.len() >= 3 {
+                let mut emitted = false;
+                for w in calls.windows(3) {
+                    if w[0].0 == w[1].0 && w[2].0 != w[0].0 {
+                        out.push(RawFinding {
+                            layer: AnalysisLayer::CoreDualWpds,
+                            violation: ViolationKind::ImproperLocking,
+                            rule_tag: "eap_rp_double_lock".to_string(),
+                            span: w[1].1,
+                            line_override: None,
+                            message: format!(
+                                "Layer A EAP-RP double-acquire: `{}(&{lv})` called twice consecutively before `{}(&{lv})`",
+                                w[0].0, w[2].0
+                            ),
+                        });
+                        emitted_locks.insert(lv.to_string());
+                        emitted = true;
+                        break;
+                    }
+                }
+                if emitted {
+                    continue;
+                }
+            }
+            // Case 2: Workspace-witnessed `(L, U)` pair called twice consecutively in the SAME linear block.
+            for w in calls.windows(2) {
+                if w[0].0 == w[1].0 && lock_graph.pairs.iter().any(|(l, _)| l == w[0].0) {
                     out.push(RawFinding {
                         layer: AnalysisLayer::CoreDualWpds,
                         violation: ViolationKind::ImproperLocking,
@@ -460,34 +670,161 @@ fn check_intra_double_lock(stmts: &[HirStmt], lock_graph: &LockGraph, out: &mut 
                         span: w[1].1,
                         line_override: None,
                         message: format!(
-                            "Layer A EAP-RP double-acquire: `{}(&{lv})` called twice consecutively before `{}(&{lv})`",
-                            w[0].0, w[2].0
+                            "Layer A EAP-RP double-acquire: `{}(&{lv})` called twice consecutively without intervening release",
+                            w[0].0
                         ),
                     });
-                    emitted = true;
+                    emitted_locks.insert(lv.to_string());
+                    break;
+                }
+                if w[0].0 == w[1].0
+                    && lock_graph.global_locks.contains(lv)
+                    && lock_graph.pairs.iter().any(|(_, u)| u == w[0].0)
+                {
+                    out.push(RawFinding {
+                        layer: AnalysisLayer::CoreDualWpds,
+                        violation: ViolationKind::ImproperLocking,
+                        rule_tag: "eap_rp_double_unlock".to_string(),
+                        span: w[1].1,
+                        line_override: None,
+                        message: format!(
+                            "Layer A EAP-RP double-release: `{}(&{lv})` called twice consecutively without intervening acquire",
+                            w[0].0
+                        ),
+                    });
+                    emitted_locks.insert(lv.to_string());
                     break;
                 }
             }
-            if emitted {
-                continue;
+        }
+
+        // Case 3: Within a single linear block, an `if (c) { L(&m); [U(&m);] }` (empty `else`, no early exit)
+        // followed immediately/later in the SAME linear block by an unconditional `U(&m)` without an
+        // intervening unconditional `L(&m)`!
+        let mut cond_locked: BTreeSet<String> = BTreeSet::new();
+        let mut uncond_locked: BTreeSet<String> = BTreeSet::new();
+        for st in blk {
+            match st {
+                HirStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } if else_body.is_empty() && !block_has_early_exit(then_body) => {
+                    for (fn_name, lv, _) in extract_linear_addr_calls(then_body) {
+                        if lock_graph.global_locks.contains(&lv)
+                            && !uncond_locked.contains(&lv)
+                            && lock_graph.pairs.iter().any(|(l, _)| l == &fn_name)
+                        {
+                            cond_locked.insert(lv);
+                        }
+                    }
+                }
+                HirStmt::Expr {
+                    expr:
+                        HirExpr::Call {
+                            callee, args, span, ..
+                        },
+                    ..
+                } if args.len() == 1 => {
+                    if let HirExpr::Ident { name: fn_name, .. } = callee.as_ref()
+                        && let HirExpr::AddressOf { expr: inner, .. } = &args[0].value
+                        && let Some(lv) = expr_key(inner)
+                        && lock_graph.global_locks.contains(&lv)
+                    {
+                        if lock_graph.pairs.iter().any(|(l, _)| l == fn_name) {
+                            uncond_locked.insert(lv.clone());
+                            cond_locked.remove(&lv);
+                        } else if lock_graph.pairs.iter().any(|(_, u)| u == fn_name) {
+                            if cond_locked.remove(&lv) && !emitted_locks.contains(&lv) {
+                                out.push(RawFinding {
+                                    layer: AnalysisLayer::CoreDualWpds,
+                                    violation: ViolationKind::ImproperLocking,
+                                    rule_tag: "eap_rp_conditional_lock_mismatch".to_string(),
+                                    span: *span,
+                                    line_override: None,
+                                    message: format!(
+                                        "Layer A EAP-RP asymmetric locking: `{fn_name}(&{lv})` releases a conditionally acquired global lock"
+                                    ),
+                                });
+                                emitted_locks.insert(lv.clone());
+                            }
+                            uncond_locked.remove(&lv);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        // Case 2: Workspace-witnessed `(L, U)` pair called twice consecutively `L(&m); L(&m);`!
-        for w in calls.windows(2) {
-            if w[0].0 == w[1].0 && lock_graph.pairs.iter().any(|(l, _)| l == w[0].0) {
+    });
+
+    // 2. Case 4: Unbalanced single-function acquire-only or release-only on a global lock (non-wrapper function).
+    let non_return_stmts = stmts
+        .iter()
+        .filter(|st| !matches!(st, HirStmt::Return { .. }))
+        .count();
+    if non_return_stmts < 2 {
+        return;
+    }
+    let all_calls = extract_addr_calls_with_exprs(stmts);
+    if all_calls.is_empty() {
+        return;
+    }
+    let mut callees = BTreeSet::new();
+    collect_direct_callees(stmts, &mut callees);
+    let mut by_lval_all: BTreeMap<&str, Vec<(&str, Span)>> = BTreeMap::new();
+    for (f, lv, sp) in &all_calls {
+        by_lval_all
+            .entry(lv.as_str())
+            .or_default()
+            .push((f.as_str(), *sp));
+    }
+    for (lv, calls) in by_lval_all {
+        if emitted_locks.contains(lv) || !lock_graph.global_locks.contains(lv) {
+            continue;
+        }
+        let delegates_lock = callees.iter().any(|c| {
+            lock_graph
+                .fn_touched_locks
+                .get(c)
+                .is_some_and(|s| s.contains(lv))
+        });
+        if delegates_lock {
+            continue;
+        }
+        let acq_span = calls
+            .iter()
+            .find(|(f, _)| lock_graph.pairs.iter().any(|(l, _)| l == *f))
+            .copied();
+        let rel_span = calls
+            .iter()
+            .find(|(f, _)| lock_graph.pairs.iter().any(|(_, u)| u == *f))
+            .copied();
+        match (acq_span, rel_span) {
+            (Some((l_fn, sp)), None) => {
                 out.push(RawFinding {
                     layer: AnalysisLayer::CoreDualWpds,
                     violation: ViolationKind::ImproperLocking,
-                    rule_tag: "eap_rp_double_lock".to_string(),
-                    span: w[1].1,
+                    rule_tag: "eap_rp_lock_never_unlock".to_string(),
+                    span: sp,
                     line_override: None,
                     message: format!(
-                        "Layer A EAP-RP double-acquire: `{}(&{lv})` called twice consecutively without intervening release",
-                        w[0].0
+                        "Layer A EAP-RP lock-never-unlock: `{l_fn}(&{lv})` acquires global lock without matching release"
                     ),
                 });
-                break;
             }
+            (None, Some((u_fn, sp))) => {
+                out.push(RawFinding {
+                    layer: AnalysisLayer::CoreDualWpds,
+                    violation: ViolationKind::ImproperLocking,
+                    rule_tag: "eap_rp_unlock_without_lock".to_string(),
+                    span: sp,
+                    line_override: None,
+                    message: format!(
+                        "Layer A EAP-RP unlock-without-lock: `{u_fn}(&{lv})` releases global lock without matching acquire"
+                    ),
+                });
+            }
+            _ => {}
         }
     }
 }
