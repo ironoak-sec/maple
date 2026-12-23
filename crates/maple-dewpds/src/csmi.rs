@@ -805,19 +805,57 @@ fn starts_with_html_tag(s: &str) -> bool {
     j < b.len() && (b[j] == b'>' || b[j] == b'/' || b[j].is_ascii_whitespace())
 }
 
-/// Pure template-syntax oracle: extracts variable names rendered through `{{ expr | safe }}`
-/// or `{!! $var !!}` raw unescaped delimiters inside a literal HTML element so the caller can
-/// verify whether the bound value is still raw external.
+/// Pure template-syntax oracle: extracts variable names rendered through `{{ expr | safe }}`,
+/// `{!! $var !!}`, or ERB `<%== expr %>` / `<%= raw expr %>` raw unescaped delimiters inside a
+/// literal HTML element so the caller can verify whether the bound value is still raw external.
 pub fn extract_unescaped_html_template_vars(lit: &str) -> Vec<String> {
     let mut vars = Vec::new();
     let has_mustache = lit.contains("{{") && lit.contains("}}");
     let has_raw_bang = lit.contains("{!!") && lit.contains("!!}");
-    if (!has_mustache && !has_raw_bang) || !has_real_html_open_tag(lit) {
+    let has_erb = lit.contains("<%=") && lit.contains("%>");
+    if (!has_mustache && !has_raw_bang && !has_erb) || !has_real_html_open_tag(lit) {
         return vars;
     }
     let bytes = lit.as_bytes();
     let mut i = 0usize;
     while i + 1 < bytes.len() {
+        if i + 2 < bytes.len() && bytes[i] == b'<' && bytes[i + 1] == b'%' && bytes[i + 2] == b'=' {
+            let is_double_eq = bytes.get(i + 3) == Some(&b'=');
+            let start = if is_double_eq { i + 4 } else { i + 3 };
+            let mut j = start;
+            while j + 1 < bytes.len() && !(bytes[j] == b'%' && bytes[j + 1] == b'>') {
+                j += 1;
+            }
+            if j + 1 < bytes.len() {
+                let inner = std::str::from_utf8(&bytes[start..j]).unwrap_or("").trim();
+                let target_expr = if is_double_eq {
+                    Some(inner)
+                } else {
+                    let ib = inner.as_bytes();
+                    if ib.len() >= 4
+                        && ib[0] == b'r'
+                        && ib[1] == b'a'
+                        && ib[2] == b'w'
+                        && (ib[3].is_ascii_whitespace() || ib[3] == b'(')
+                    {
+                        Some(inner[3..].trim().trim_start_matches('(').trim())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(expr_s) = target_expr {
+                    let root_var = expr_s
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .next()
+                        .unwrap_or("");
+                    if !root_var.is_empty() {
+                        vars.push(root_var.to_string());
+                    }
+                }
+                i = j + 2;
+                continue;
+            }
+        }
         if i + 2 < bytes.len() && bytes[i] == b'{' && bytes[i + 1] == b'!' && bytes[i + 2] == b'!' {
             let start = i + 3;
             let mut j = start;

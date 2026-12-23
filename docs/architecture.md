@@ -42,7 +42,7 @@ flowchart TB
 | :--- | :--- |
 | `crates/maple-core` | Core findings/SARIF/severity types, sealed international standards (`axioms.rs`), and Ironoak workspace loader |
 | `crates/maple-dewpds` | Unified DE-WPDS engine (`domain.rs`, `engine.rs`, `epistemic.rs`, `csmi.rs`, `tier1_oracles.rs`, `summary.rs`, `delta.rs`, `asm_x86.rs`, `c_headers.rs`) |
-| `crates/maple` | Safe facade, `maple scan` & `maple diff` CLI, SARIF 2.1.0 serializer, Sealed Hard Gate 2 (`alpha_equivalence_test.rs`), and 35 integration suites (`dewpds_integration_test.rs`) |
+| `crates/maple` | Safe facade, `maple scan` & `maple diff` CLI, SARIF 2.1.0 serializer, Sealed Hard Gate 2 (`alpha_equivalence_test.rs`), and 36 integration suites (`dewpds_integration_test.rs`) |
 
 ---
 
@@ -82,15 +82,15 @@ Runs differential epistemic witnessing over `git diff base...head` (`Δ-Axioms 1
 
 ---
 
-## 4. Empirical Verification Summary (Loop 28)
+## 4. Empirical Verification Summary (Loop 29)
 
-- **Full 204,626-Case `ironoak-sast-bench` (Strict CWE, Official `evaluate.py`, `5m05s`):**
-  - **Overall:** **`63.1%` TPR (`64,574` TP) | `0.2%` FPR (`173` FP) | `99.7%` Precision | `77.3%` F1 | `+62.9%` Youden**
-  - **Independent Only (`203,006` cases):** **`63.5%` TPR | `0.1%` FPR (`151` FP) | `99.8%` Precision | `77.6%` F1 | `+63.4%` Youden**
-  - **All 4 NIST Juliet Suites (`142,216` cases):** `57,164` TP / `6` FP (`99.990%` Precision, `0.0%` FPR across `juliet_java` `+81.3%` at `0` FP, `juliet_c_cpp` `+81.2%` at `6` FP, `juliet_csharp_full` `+78.9%` at `0` FP, `juliet_csharp` `+51.1%` at `0` FP).
+- **Full 204,626-Case `ironoak-sast-bench` (Strict CWE, Official `evaluate.py`, `4m53s`):**
+  - **Overall:** **`63.5%` TPR (`64,960` TP) | `0.2%` FPR (`169` FP) | `99.7%` Precision | `77.6%` F1 | `+63.3%` Youden**
+  - **Independent Only (`203,006` cases):** **`63.9%` TPR | `0.1%` FPR (`147` FP) | `99.8%` Precision | `77.9%` F1 | `+63.8%` Youden**
+  - **All 4 NIST Juliet Suites (`142,216` cases):** `57,225` TP / `6` FP (`99.990%` Precision, `0.0%` FPR across `juliet_c_cpp` `+81.3%` at `6` FP, `juliet_java` `+81.3%` at `0` FP, `juliet_csharp_full` `+78.9%` at `0` FP, `juliet_csharp` `+51.1%` at `0` FP).
   - **Pure-ISA x86_64 Assembly (`compiled_asm`, `1,146` cases):** **`69.9%` TPR (`82.3%` F1) | `0.0%` FPR (`0` FP) | `100.0%` Precision | `+69.9%` Youden**.
-  - **DOMPurify HTML5 (`1,218` cases):** **`67.5%` TPR (`80.3%` F1) | `0.5%` FPR (`3` FP) | `+67.0%` Youden** | **BenchProctor (`15,372` cases):** **`34.9%` TPR | `0.2%` FPR (`13` FP) | `99.5%` Precision | `+34.7%` Youden** | **OWASP Java (`2,740` cases):** **`21.6%` TPR | `0.3%` FPR (`4` FP) | `98.7%` Precision | `+21.2%` Youden**.
-- **36 Production Open-Source Frameworks (`40,055` files / `115,868` functions across 12 languages, `2m26s`):**
-  - **`453` total alerts (`0.0113` alerts/file), `0` crashes, `0` timeouts, `15/36` frameworks at exact `0` alerts.**
+  - **DOMPurify HTML5 (`1,218` cases):** **`67.5%` TPR (`80.3%` F1) | `0.5%` FPR (`3` FP) | `+67.0%` Youden** | **BenchProctor (`15,372` cases):** **`38.1%` TPR | `0.1%` FPR (`6` FP) | `99.8%` Precision | `+38.0%` Youden** | **OWASP Java (`2,740` cases):** **`21.6%` TPR | `0.3%` FPR (`4` FP) | `98.7%` Precision | `+21.2%` Youden**.
+- **36 Production Open-Source Frameworks (`40,055` files / `115,868` functions across 12 languages, `2m24s`):**
+  - **`450` total alerts (`0.0112` alerts/file), `0` crashes, `0` timeouts, `15/36` frameworks at exact `0` alerts.**
 
 See [experiment_log.md](experiment_log.md) for the complete experiment history, loop-by-loop scorecard, and falsified hypotheses.

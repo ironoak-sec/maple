@@ -7565,3 +7565,411 @@ void good_cpp_html_esc(const Request &req) {
         "C++ char-by-char HTML escape loop must yield 0 XSS FPs; got: {ce:?}"
     );
 }
+
+#[test]
+fn loop29_precision_and_recall_suite() {
+    // 1. Algebraic Non-Metacharacter Literal-Replacement Transducer (M1) — Go, Rust, PHP (TP vs FP).
+    let go_m1 = r#"
+package testcode
+func bad_go_m1(c *gin.Context) {
+    var reqBody struct {
+        Payload string `json:"payload"`
+    }
+    if err := c.ShouldBindJSON(&reqBody); err != nil {
+        return
+    }
+    jsonValue := reqBody.Payload
+    data := strings.ReplaceAll(jsonValue, "\x00", "")
+    os.StartProcess("/bin/sh", []string{"sh", "-c", "echo " + data}, nil)
+}
+func good_go_m1_escape(c *gin.Context) {
+    v := c.Query("q")
+    safe := strings.ReplaceAll(v, "'", "''")
+    db.Query("SELECT * FROM users WHERE name = '" + safe + "'")
+}
+"#;
+    let gm1 = scan_one("loop29_go_m1.go", "go", go_m1);
+    assert_eq!(
+        gm1.iter()
+            .filter(|f| f.violation() == ViolationKind::CommandInjection)
+            .count(),
+        1,
+        "Expected 1 Go M1 NUL-replace CommandInjection; got: {gm1:?}"
+    );
+    assert!(
+        !gm1.iter()
+            .any(|f| f.violation() == ViolationKind::SqlInjection),
+        "Quote-doubling ReplaceAll must stay fail-closed (0 SQLi FP); got: {gm1:?}"
+    );
+
+    let rs_m1 = r#"
+pub async fn bad_rs_m1(req: HttpRequest) {
+    let referer = req.headers().get("referer").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let data = referer.replace("\t", " ");
+    let _ = tokio::fs::read_to_string(format!("/var/app/data/{}", data)).await;
+}
+pub async fn good_rs_m1_canon(req: HttpRequest) {
+    let field_value = req.headers().get("x-f").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let data = field_value.replace("\t", " ");
+    let base_dir = "/var/app/data";
+    let full_path = tokio::fs::canonicalize(format!("{}/{}", base_dir, data)).await.unwrap_or_default();
+    if !full_path.starts_with(base_dir) { return; }
+    let checked_path = full_path.to_string_lossy().to_string();
+    tokio::fs::remove_file(&checked_path).await.ok();
+}
+"#;
+    let rm1 = scan_one("loop29_rs_m1.rs", "rust", rs_m1);
+    assert_eq!(
+        rm1.iter()
+            .filter(|f| f.violation() == ViolationKind::PathTraversal)
+            .count(),
+        1,
+        "Expected exact 1 Rust M1 PathTraversal (bad only, 0 FP on canonicalize+starts_with); got: {rm1:?}"
+    );
+
+    // 2. Polyglot Closures & Nested Helper Functions (Rust typed-param closure, Ruby nested def + ERB raw).
+    let rs_cl = r#"
+pub async fn bad_rs_closure(req: HttpRequest) {
+    let cookie_value = req.cookie("session_token").map(|c| c.value().to_string()).unwrap_or_default();
+    let transform = |v: String| v.trim().to_string();
+    let data = transform(cookie_value.clone());
+    let _cmdline = std::ffi::CString::new(format!("grep {} /var/log/app.log", data)).unwrap_or_default();
+    unsafe { libc::system(_cmdline.as_ptr()) };
+}
+pub async fn good_rs_closure_sanitized(req: HttpRequest) {
+    let cookie_value = req.cookie("session_token").map(|c| c.value().to_string()).unwrap_or_default();
+    let transform = |v: String| escape_shell(&v);
+    let data = transform(cookie_value.clone());
+    let _cmdline = std::ffi::CString::new(format!("grep {} /var/log/app.log", data)).unwrap_or_default();
+    unsafe { libc::system(_cmdline.as_ptr()) };
+}
+"#;
+    let rcl = scan_one("loop29_rs_cl.rs", "rust", rs_cl);
+    assert_eq!(
+        rcl.iter()
+            .filter(|f| f.violation() == ViolationKind::CommandInjection)
+            .count(),
+        1,
+        "Expected exact 1 Rust typed-param closure CommandInjection (0 FP on sanitized closure); got: {rcl:?}"
+    );
+
+    let rb_def = r#"
+class TestController
+  def bad_rb_nested
+    user_input = params.require(:request_data).permit(:payload)[:payload].to_s
+    def _normalize_local(v)
+      v.to_s.strip
+    end
+    data = _normalize_local(user_input)
+    render inline: "<p><%= raw comment %></p>", locals: { comment: data }
+  end
+  def good_rb_escaped_erb
+    user_input = params.require(:request_data).permit(:payload)[:payload].to_s
+    def _safe_num(v)
+      Integer(v)
+    end
+    data = _safe_num(user_input)
+    render inline: "<p><%= raw comment %></p>", locals: { comment: data }
+  end
+end
+"#;
+    let rbd = scan_one("loop29_rb_def.rb", "ruby", rb_def);
+    assert_eq!(
+        rbd.iter()
+            .filter(|f| f.violation() == ViolationKind::CrossSiteScripting)
+            .count(),
+        1,
+        "Expected exact 1 Ruby nested def + ERB raw XSS (0 FP on Integer-cast nested def); got: {rbd:?}"
+    );
+
+    // 3. Delimiter-Split Iteration, Container Pop, Go range + int32 CWE-190, Python or b'{}' + nested json.loads.get.
+    let php_split = r#"<?php
+class SplitController {
+    public function badForeach($request) {
+        $userInput = $request->header('Referer', '');
+        $data = '';
+        foreach (explode(',', $userInput) as $token) { $data = $token; }
+        DB::select("SELECT * FROM users WHERE id = '" . $data . "'");
+    }
+    public function badShift($request) {
+        $userInput = $request->header('Authorization', '');
+        $pending = explode(',', $userInput);
+        $data = '';
+        while (count($pending)) { $data = array_shift($pending); }
+        $xpath->query("//user[@id='" . $data . "']");
+    }
+}
+"#;
+    let ps = scan_one("loop29_php_split.php", "php", php_split);
+    assert!(
+        ps.iter()
+            .any(|f| f.violation() == ViolationKind::SqlInjection),
+        "Expected PHP foreach(explode) SQLi; got: {ps:?}"
+    );
+    assert!(
+        ps.iter()
+            .any(|f| f.violation() == ViolationKind::XPathInjection),
+        "Expected PHP explode + array_shift XPathInjection; got: {ps:?}"
+    );
+
+    let go_range_i32 = r#"
+package testcode
+func bad_go_range(c *gin.Context) {
+    fieldValue := c.PostForm("field")
+    var data string
+    for _, token := range strings.Split(fieldValue, ",") {
+        data = token
+    }
+    requested, _ := strconv.Atoi(data)
+    wrapped := int32(requested + 1)
+    c.Header("X-Wrapped", strconv.Itoa(int(wrapped)))
+}
+func good_go_range_guarded(c *gin.Context) {
+    fieldValue := c.PostForm("field")
+    requested, _ := strconv.Atoi(fieldValue)
+    if requested < 0 || requested >= 2147483647 {
+        return
+    }
+    wrapped := int32(requested + 1)
+    c.Header("X-Wrapped", strconv.Itoa(int(wrapped)))
+}
+"#;
+    let gr = scan_one("loop29_go_range.go", "go", go_range_i32);
+    assert_eq!(
+        gr.iter()
+            .filter(|f| f.violation() == ViolationKind::SignedIntOverflow)
+            .count(),
+        1,
+        "Expected exact 1 Go range + int32(requested + 1) CWE-190 (0 FP on guarded); got: {gr:?}"
+    );
+
+    let py_json = r#"
+def bad_py_nested_json(request):
+    json_value = json.loads(request.body or b'{}').get('payload', '')
+    data = json.loads(json_value).get('value', '')
+    resp = HttpResponse(content_type='text/html')
+    resp.write('<div>' + str(data) + '</div>')
+    return resp
+"#;
+    let pj = scan_one("loop29_py_json.py", "python", py_json);
+    assert!(
+        pj.iter()
+            .any(|f| f.violation() == ViolationKind::CrossSiteScripting),
+        "Expected Python nested json.loads().get() XSS; got: {pj:?}"
+    );
+
+    // 4. Rust (LOCATION, val) tuple + host allowlist negative, JS Map LDAP, Go DB.QueryRow.Scan RFC 4514 DN,
+    //    Rust serde_json::from_str::<Value> + RFC 4514 DN, Rust .unwrap_or_else(|_| fallback) XPath.
+    let rs_loc = r#"
+pub async fn bad_rs_loc() -> HttpResponse {
+    let env_value = std::env::var("APP_SETTING").unwrap_or_default();
+    let data = if env_value.len() <= 4096 { env_value.clone() } else { env_value.chars().take(4096).collect() };
+    HttpResponse::build(actix_web::http::StatusCode::SEE_OTHER).insert_header((actix_web::http::header::LOCATION, data.as_str())).finish()
+}
+pub async fn good_rs_loc_allowlisted(req: HttpRequest) -> HttpResponse {
+    let data = req.headers().get("x-next").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let parsed = Url::parse(&data).unwrap_or_else(|_| Url::parse("http://invalid").unwrap());
+    static _RE_HOST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new("^(api\\.priv\\.local|cdn\\.edgecdn\\.io)$").unwrap());
+    if !_RE_HOST.is_match(parsed.host_str().unwrap_or("")) { return HttpResponse::Forbidden().finish(); }
+    HttpResponse::build(actix_web::http::StatusCode::SEE_OTHER).insert_header((actix_web::http::header::LOCATION, data.as_str())).finish()
+}
+"#;
+    let rloc = scan_one("loop29_rs_loc.rs", "rust", rs_loc);
+    assert_eq!(
+        rloc.iter()
+            .filter(|f| f.violation() == ViolationKind::OpenRedirect)
+            .count(),
+        1,
+        "Expected exact 1 Rust (LOCATION, val) OpenRedirect (0 FP on LazyLock host allowlist); got: {rloc:?}"
+    );
+
+    let js_ldap = r#"
+function bad_js_map_ldap(req) {
+    const userInput = req.body?.multipart_field || "";
+    ldapClient.search("ou=people,dc=example,dc=com", { filter: "(uid=" + userInput + ")", scope: "sub" });
+}
+"#;
+    let jl = scan_one("loop29_js_ldap.js", "javascript", js_ldap);
+    assert!(
+        jl.iter()
+            .any(|f| f.violation() == ViolationKind::LdapInjection),
+        "Expected JS Map literal LDAP filter injection; got: {jl:?}"
+    );
+
+    let go_dn = r#"
+package testcode
+func bad_go_dn(c *gin.Context) {
+    var dbValue string
+    DB.QueryRow("SELECT name FROM users LIMIT 1").Scan(&dbValue)
+    data := fmt.Sprintf("%s", dbValue)
+    ldapConn.Compare("uid="+data+",ou=people,dc=example,dc=com", "employeeType", "admin")
+}
+"#;
+    let gdn = scan_one("loop29_go_dn.go", "go", go_dn);
+    assert!(
+        gdn.iter()
+            .any(|f| f.violation() == ViolationKind::LdapInjection),
+        "Expected Go DB.QueryRow.Scan + RFC 4514 DN LdapInjection; got: {gdn:?}"
+    );
+
+    let rs_dn_xpath = r#"
+pub async fn bad_rs_dn_and_xpath(req: HttpRequest, body: web::Bytes) {
+    let graphql_var = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v.get("variables").and_then(|i| i.as_str()).map(|s| s.to_string())).unwrap_or_default();
+    let d1 = serde_json::from_str::<serde_json::Value>(&graphql_var).ok().and_then(|v| v["value"].as_str().map(|s| s.to_string())).unwrap_or_default();
+    let _ = _ldap.compare(&format!("uid={},ou=people,dc=example,dc=com", d1), "employeeType", "manager").await;
+
+    let ua = req.headers().get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let d2: String = ua.parse::<i64>().map(|n| n.to_string()).unwrap_or_else(|_| ua.clone());
+    let _ = sxd_xpath::evaluate_xpath(&doc, &format!("count(//user[@role='{}'])", d2));
+
+    let safe_d: String = ua.parse::<i64>().map(|n| n.to_string()).unwrap_or_else(|_| "0".to_string());
+    let _ = sxd_xpath::evaluate_xpath(&doc, &format!("count(//user[@role='{}'])", safe_d));
+}
+"#;
+    let rdx = scan_one("loop29_rs_dn_xpath.rs", "rust", rs_dn_xpath);
+    assert_eq!(
+        rdx.iter()
+            .filter(|f| f.violation() == ViolationKind::LdapInjection)
+            .count(),
+        1,
+        "Expected 1 Rust serde_json + RFC 4514 DN LdapInjection; got: {rdx:?}"
+    );
+    assert_eq!(
+        rdx.iter()
+            .filter(|f| f.violation() == ViolationKind::XPathInjection)
+            .count(),
+        1,
+        "Expected exact 1 Rust .unwrap_or_else fallback XPathInjection (0 FP on const fallback); got: {rdx:?}"
+    );
+
+    // 5. Ruby Hash + begin..rescue + ActiveModel validator guard, C++ concrete ref dispatch,
+    //    C++ namespace static-ptr _45 CWE-762, PHP system() unquoted SQLi.
+    let rb_hash_rescue = r#"
+class RubyController
+  def bad_hash_and_rescue
+    user_input = request.headers["X-Custom-Header"].to_s
+    attrs = { value: user_input.to_s }
+    data = attrs[:value]
+    File.write("/var/uploads/" + data, "data")
+    begin
+      x = JSON.parse(user_input)['value'] || user_input
+    rescue JSON::ParserError
+      x = user_input
+    end
+    Nokogiri::XML("<root/>").xpath("/root/item[@id='" + x + "']")
+  end
+  def good_validator_guard
+    user_input = request.headers["X-Custom-Header"].to_s
+    data = user_input.gsub("\u0000", "")
+    validator = Object.new
+    validator.value = data.to_s
+    unless validator.valid?
+      return
+    end
+    Nokogiri::XML("<root/>").xpath("//user[@name='" + data.to_s + "']")
+  end
+end
+"#;
+    let rhr = scan_one("loop29_rb_hr.rb", "ruby", rb_hash_rescue);
+    assert_eq!(
+        rhr.iter()
+            .filter(|f| f.violation() == ViolationKind::PathTraversal)
+            .count(),
+        1,
+        "Expected 1 Ruby Hash PathTraversal; got: {rhr:?}"
+    );
+    assert_eq!(
+        rhr.iter()
+            .filter(|f| f.violation() == ViolationKind::XPathInjection)
+            .count(),
+        1,
+        "Expected exact 1 Ruby begin..rescue XPathInjection (0 FP on validator guard); got: {rhr:?}"
+    );
+
+    let cpp_ref = r#"
+#include <string>
+#include <cstdio>
+struct Request { std::string get_header_value(const std::string &k) const; };
+struct ValueSource { virtual std::string get() const = 0; virtual ~ValueSource() = default; };
+struct HeldValue : ValueSource { std::string v; explicit HeldValue(const std::string &s) : v(s) {} std::string get() const override { return v; } };
+void bad_cpp_ref(const Request &req) {
+    std::string user_input = req.get_header_value("X-Custom");
+    HeldValue _held(user_input);
+    const ValueSource &_vs = _held;
+    std::string data = _vs.get();
+    std::string _path = std::string("/var/app/data/") + data;
+    std::remove(_path.c_str());
+}
+"#;
+    let cref = scan_one("loop29_cpp_ref.cpp", "cpp", cpp_ref);
+    assert!(
+        cref.iter()
+            .any(|f| f.violation() == ViolationKind::PathTraversal),
+        "Expected C++ concrete reference dispatch PathTraversal; got: {cref:?}"
+    );
+
+    let cpp_45_bad = r#"
+namespace Ns762_45
+{
+static int64_t * badData;
+static void badSink()
+{
+    int64_t * data = badData;
+    delete data;
+}
+void bad()
+{
+    int64_t * data = NULL;
+    data = new int64_t[100];
+    badData = data;
+    badSink();
+}
+}
+"#;
+    let cpp_45_good = r#"
+namespace Ns762_45_good
+{
+static int64_t * goodData;
+static void goodSink()
+{
+    int64_t * data = goodData;
+    delete [] data;
+}
+void good()
+{
+    int64_t * data = NULL;
+    data = new int64_t[100];
+    goodData = data;
+    goodSink();
+}
+}
+"#;
+    let c45b = scan_one("loop29_c762_45_bad.cpp", "cpp", cpp_45_bad);
+    let c45g = scan_one("loop29_c762_45_good.cpp", "cpp", cpp_45_good);
+    assert!(
+        c45b.iter()
+            .any(|f| f.violation() == ViolationKind::MismatchedAllocFree),
+        "Expected C++ namespace static-ptr _45 CWE-762; got: {c45b:?}"
+    );
+    assert!(
+        c45g.is_empty(),
+        "Matched new[]/delete[] in namespace static-ptr _45 must yield 0 FP; got: {c45g:?}"
+    );
+
+    let php_sys = r#"<?php
+$tainted = system('ls', $retval);
+$query = "SELECT * FROM student where id=" . $tainted;
+$res = mysql_query($query);
+$safe = (int) $tainted;
+$q2 = "SELECT * FROM student where id=" . $safe;
+mysql_query($q2);
+?>"#;
+    let psys = scan_one("loop29_php_sys.php", "php", php_sys);
+    assert_eq!(
+        psys.iter()
+            .filter(|f| f.violation() == ViolationKind::SqlInjection)
+            .count(),
+        1,
+        "Expected exact 1 PHP system() unquoted SQLi (0 FP on (int) cast); got: {psys:?}"
+    );
+}

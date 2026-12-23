@@ -21,9 +21,10 @@ use maple_core::axioms::{
     is_kotlin_early_exit_kw, is_nist_broken_cipher_flag_or_mode, is_null_ident, is_php_echo_kw,
     is_php_include_or_eval_kw, is_php_superglobal, is_py_numeric_ctor, is_py_range_builtin,
     is_py_repr_or_str, is_receiver_ident, is_rfc6265_secure_attr, is_rfc6265_set_cookie_key,
-    is_rfc9110_text_html_mime, is_shell_vector_bin, is_shell_vector_flag, is_std_program_entry,
-    is_string_type_name, is_unsigned_type_tok, parse_c_limit_const, parse_polyglot_float_limit,
-    parse_polyglot_int_limit, strip_c_type_qualifier_prefix,
+    is_rfc9110_location_header, is_rfc9110_text_html_mime, is_shell_vector_bin,
+    is_shell_vector_flag, is_std_program_entry, is_string_type_name, is_unsigned_type_tok,
+    parse_c_limit_const, parse_polyglot_float_limit, parse_polyglot_int_limit,
+    strip_c_type_qualifier_prefix,
 };
 use maple_core::{AnalysisLayer, GraphFile, HeaderTable, ScanConfig, ViolationKind};
 
@@ -2088,6 +2089,43 @@ pub fn exec_stmts(stmts: &[HirStmt], env: &mut Env, ctx: &mut AnalyzeContext<'_>
             continue;
         }
 
+        // PHP flat-lowered `foreach (EXPR as $var)` pair: bind `$var` to the split/container element.
+        if matches!(ctx.language, "php" | "php_only")
+            && let HirStmt::Expr {
+                expr: src_expr,
+                span: s1,
+            } = st
+            && let Some(HirStmt::Expr {
+                expr: HirExpr::Ident { name: iv, .. },
+                span: s2,
+            }) = stmts.get(idx + 1)
+            && s1.end <= s2.start
+            && ctx
+                .graph_file
+                .source
+                .get(s1.end as usize..s2.start as usize)
+                .is_some_and(|gap| gap.contains(" as "))
+        {
+            let ev = eval_expr(src_expr, env, ctx);
+            let elem_opt = if let Some(first) = ev.list_elems.first()
+                && first.str_val.is_sql_ldap_xpath_raw()
+                && !first.str_val.passed_opaque_call()
+            {
+                Some(first.clone())
+            } else if ev.str_val.is_sql_ldap_xpath_raw() && !ev.str_val.passed_opaque_call() {
+                Some(ev)
+            } else {
+                None
+            };
+            if let Some(elem_val) = elem_opt {
+                let bare = iv.trim_start_matches('$');
+                env.vars.insert(bare.to_string(), elem_val.clone());
+                env.vars.insert(format!("${bare}"), elem_val);
+            }
+            idx += 2;
+            continue;
+        }
+
         // Pure syntactic C macro-header loop detection.
         if matches!(ctx.language, "c" | "cpp") {
             if let HirStmt::Expr {
@@ -2181,7 +2219,7 @@ pub fn exec_stmts(stmts: &[HirStmt], env: &mut Env, ctx: &mut AnalyzeContext<'_>
         }
         // Pure canonicalize-then-prefix-check guard (`$r = f('/prefix/' . $x); if (... $r ... '/prefix/' ...) return;`):
         // suppress PathTraversal ONLY on the canonicalization call `$r = f(...)` itself!
-        let canon_guarded = stmt_is_prefix_confined_canonicalizer(st, &stmts[idx + 1..]);
+        let canon_guarded = stmt_is_prefix_confined_canonicalizer(st, &stmts[idx + 1..], env);
         if canon_guarded {
             env.suppress_path_traversal_once = true;
         }
@@ -2191,26 +2229,50 @@ pub fn exec_stmts(stmts: &[HirStmt], env: &mut Env, ctx: &mut AnalyzeContext<'_>
     }
 }
 
-fn stmt_is_prefix_confined_canonicalizer(st: &HirStmt, rest: &[HirStmt]) -> bool {
-    let (res_var, call_args) = match st {
+fn stmt_is_prefix_confined_canonicalizer(st: &HirStmt, rest: &[HirStmt], env: &Env) -> bool {
+    let (res_var, mut init_expr) = match st {
         HirStmt::VarDecl {
             target: HirTarget::Ident(name),
-            init: Some(HirExpr::Call { args, .. }),
+            init: Some(expr),
             ..
         }
         | HirStmt::Assign {
             target: HirTarget::Ident(name),
             op: AssignOp::Assign,
-            value: HirExpr::Call { args, .. },
+            value: expr,
             ..
-        } if !args.is_empty() && args.len() <= 2 => (name.as_str(), args.as_slice()),
+        } => (name.as_str(), expr),
         _ => return false,
     };
-    let mut prefixes: Vec<String> = Vec::new();
-    for a in call_args {
-        collect_root_dir_prefixes(&a.value, &mut prefixes);
+    // Unwrap `.await` and 0-arg adapter chains (e.g. `canonicalize(...).await.unwrap_or_default()`).
+    for _ in 0..4 {
+        match init_expr {
+            HirExpr::Await { expr, .. } => init_expr = expr.as_ref(),
+            HirExpr::Call { callee, args, .. } if args.is_empty() => {
+                if let HirExpr::Field { base, .. } = callee.as_ref() {
+                    init_expr = base.as_ref();
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
     }
-    if prefixes.is_empty() {
+    let HirExpr::Call {
+        args: call_args, ..
+    } = init_expr
+    else {
+        return false;
+    };
+    if call_args.is_empty() || call_args.len() > 2 {
+        return false;
+    }
+    let mut prefixes: Vec<String> = Vec::new();
+    let mut prefix_vars: Vec<String> = Vec::new();
+    for a in call_args {
+        collect_root_dir_prefixes(&a.value, env, &mut prefixes, &mut prefix_vars);
+    }
+    if prefixes.is_empty() && prefix_vars.is_empty() {
         return false;
     }
     for next in rest.iter().take(2) {
@@ -2227,7 +2289,8 @@ fn stmt_is_prefix_confined_canonicalizer(st: &HirStmt, rest: &[HirStmt]) -> bool
             };
             if (branch_exits(then_body) || branch_exits(else_body))
                 && expr_mentions_ident(cond, res_var)
-                && prefixes.iter().any(|p| expr_contains_str_lit(cond, p))
+                && (prefixes.iter().any(|p| expr_contains_str_lit(cond, p))
+                    || prefix_vars.iter().any(|pv| expr_mentions_ident(cond, pv)))
             {
                 return true;
             }
@@ -2236,8 +2299,26 @@ fn stmt_is_prefix_confined_canonicalizer(st: &HirStmt, rest: &[HirStmt]) -> bool
     false
 }
 
-fn collect_root_dir_prefixes(e: &HirExpr, out: &mut Vec<String>) {
+fn collect_root_dir_prefixes(
+    e: &HirExpr,
+    env: &Env,
+    out: &mut Vec<String>,
+    out_vars: &mut Vec<String>,
+) {
     match e {
+        HirExpr::Ident { name, .. } => {
+            if let Some(s) = env.vars.get(name).and_then(|v| v.str_val.as_const()) {
+                let pb = s.as_bytes();
+                if pb.len() >= 4
+                    && ((pb[0] == b'/' && pb[1] != b'/')
+                        || (pb[0].is_ascii_alphabetic() && pb[1] == b':' && pb[2] == b'\\'))
+                    && !s.contains("://")
+                {
+                    out.push(s.to_string());
+                    out_vars.push(name.clone());
+                }
+            }
+        }
         HirExpr::Lit {
             value: HirLiteral::Str(s),
             ..
@@ -2255,8 +2336,8 @@ fn collect_root_dir_prefixes(e: &HirExpr, out: &mut Vec<String>) {
             }
         }
         HirExpr::Binary { left, right, .. } => {
-            collect_root_dir_prefixes(left, out);
-            collect_root_dir_prefixes(right, out);
+            collect_root_dir_prefixes(left, env, out, out_vars);
+            collect_root_dir_prefixes(right, env, out, out_vars);
         }
         HirExpr::Template { parts, .. } => {
             for p in parts {
@@ -2270,7 +2351,7 @@ fn collect_root_dir_prefixes(e: &HirExpr, out: &mut Vec<String>) {
         }
         HirExpr::Call { args, .. } => {
             for a in args {
-                collect_root_dir_prefixes(&a.value, out);
+                collect_root_dir_prefixes(&a.value, env, out, out_vars);
             }
         }
         _ => {}
@@ -2697,6 +2778,11 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                 let init_is_nonnull = !v.maybe_null_lookup
                     && !matches!(v.typestate, Typestate::Null | Typestate::MaybeNull { .. })
                     && !v.hir_type.as_ref().is_some_and(|t| t.is_nullable);
+                let init_concrete_cls = if is_cpp_ref_alias {
+                    v.class_name.clone()
+                } else {
+                    None
+                };
                 apply_decl_type(
                     ctx,
                     parsed_ty.as_ref(),
@@ -2704,6 +2790,9 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                     Some(init_expr),
                     &mut v,
                 );
+                if let Some(cc) = init_concrete_cls {
+                    v.class_name = Some(cc);
+                }
                 if init_is_nonnull && parsed_ty.as_ref().is_some_and(|t| t.is_nullable) {
                     v.checked_nonnull = true;
                 }
@@ -3047,6 +3136,14 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                     ctx,
                 );
             } else {
+                if ctx.language == "ruby"
+                    && let HirExpr::Ident { name, .. } = expr
+                    && name.contains('\n')
+                    && ctx.expr_depth < MAX_EXPR_DEPTH / 2
+                    && try_exec_ruby_compound_ident(name, *span, env, ctx)
+                {
+                    return;
+                }
                 if matches!(ctx.language, "php" | "php_only")
                     && let Some((php_iv, elem_val)) =
                         eval_php_foreach_source(expr.span(), None, env, ctx)
@@ -3268,7 +3365,7 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
             env.reachable = false;
         }
         HirStmt::LocalFn(local_fn) => {
-            if ctx.emit_findings {
+            if ctx.expr_depth < MAX_EXPR_DEPTH / 2 {
                 let mut inner_env = env.clone();
                 // Captured outer variables initialized to `null` (e.g. `let sub = null; onEvent(() => sub.retry)`)
                 // may be assigned before the callback executes asynchronously.
@@ -3294,25 +3391,56 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                         .vars
                         .insert(p.name.clone(), AbstractVal::entry_param(ty));
                 }
-                let mut sub_ctx = AnalyzeContext {
-                    language: ctx.language,
-                    graph_file: ctx.graph_file,
-                    macros: ctx.macros,
-                    headers: ctx.headers,
-                    summaries: ctx.summaries,
-                    findings: ctx.findings,
-                    return_vals: None,
-                    emit_findings: true,
-                    strict_oom: ctx.strict_oom,
-                    in_top_level: false,
-                    in_repr_or_str: is_py_repr_or_str(&local_fn.name),
-                    fn_name: &local_fn.name,
-                    fmt_witnesses: ctx.fmt_witnesses,
-                    file_fns: ctx.file_fns,
-                    external_imports: ctx.external_imports,
-                    expr_depth: 0,
-                };
-                exec_stmts(&local_fn.body, &mut inner_env, &mut sub_ctx);
+                let mut ret_vals = Vec::new();
+                {
+                    let mut sub_ctx = AnalyzeContext {
+                        language: ctx.language,
+                        graph_file: ctx.graph_file,
+                        macros: ctx.macros,
+                        headers: ctx.headers,
+                        summaries: ctx.summaries,
+                        findings: ctx.findings,
+                        return_vals: Some(&mut ret_vals),
+                        emit_findings: ctx.emit_findings,
+                        strict_oom: ctx.strict_oom,
+                        in_top_level: false,
+                        in_repr_or_str: is_py_repr_or_str(&local_fn.name),
+                        fn_name: &local_fn.name,
+                        fmt_witnesses: ctx.fmt_witnesses,
+                        file_fns: ctx.file_fns,
+                        external_imports: ctx.external_imports,
+                        expr_depth: ctx.expr_depth + 1,
+                    };
+                    exec_stmts(&local_fn.body, &mut inner_env, &mut sub_ctx);
+                    if sub_ctx
+                        .return_vals
+                        .as_deref()
+                        .is_some_and(|rvs| rvs.is_empty())
+                        && local_fn.params.len() <= 1
+                        && matches!(ctx.language, "ruby" | "rust")
+                        && let Some(HirStmt::Expr { expr: tail, .. }) = local_fn.body.last()
+                    {
+                        sub_ctx.emit_findings = false;
+                        let tv = eval_expr(tail, &mut inner_env, &mut sub_ctx);
+                        if let Some(rvs) = sub_ctx.return_vals.as_deref_mut() {
+                            rvs.push(tv);
+                        }
+                    }
+                }
+                if local_fn.params.len() <= 1 && !ret_vals.is_empty() && !local_fn.name.is_empty() {
+                    let mut joined = ret_vals[0].clone();
+                    for rv in &ret_vals[1..] {
+                        joined = joined.join(rv);
+                    }
+                    let mut fn_val = AbstractVal::unknown();
+                    let key = if local_fn.params.is_empty() {
+                        "@c"
+                    } else {
+                        "@c1"
+                    };
+                    fn_val.map_entries.insert(key.to_string(), Box::new(joined));
+                    env.vars.insert(local_fn.name.clone(), fn_val);
+                }
             }
         }
     }
@@ -4257,6 +4385,22 @@ fn exec_assign(
     };
 
     bind_target(target, final_val, span, env, ctx);
+    if !matches!(ctx.language, "c" | "cpp")
+        && let HirTarget::Field { base, .. } = target
+        && let HirExpr::Ident { name: obj_name, .. } = base.as_ref()
+        && !is_receiver_ident(obj_name)
+    {
+        let mut ext_vars = BTreeSet::new();
+        collect_ext_arg_var_keys(value, env, &mut ext_vars);
+        if !ext_vars.is_empty() {
+            let entry = env.vars.entry(obj_name.clone()).or_default();
+            for vk in ext_vars {
+                if !entry.err_checked_args.contains(&vk) {
+                    entry.err_checked_args.push(vk);
+                }
+            }
+        }
+    }
 }
 
 fn apply_compound_op(
@@ -4594,46 +4738,65 @@ fn exec_if(
     if ctx.language == "kotlin" && then_body.is_empty() && else_body.is_empty() {
         apply_kotlin_braceless_early_exit_guards(stmt_span, cond, env, ctx);
     }
-    // Go `if err := opaque_fn(data, ...); err != nil { ... return }` init-clause binding (Go Spec §If statements).
+    // Go `if err := opaque_fn(data, ...); err != nil { ... return }` init-clause execution & binding (Go Spec §If statements).
     if ctx.language == "go"
         && stmt_span.start < cond.span().start
         && let Some(init_src) = ctx
             .graph_file
             .source
             .get(stmt_span.start as usize..cond.span().start as usize)
-        && let Some((lhs_part, rhs_part)) = init_src.split_once(":=")
-        && let Some(call_part) = rhs_part.split(';').next()
-        && let Some(lp) = call_part.find('(')
-        && let Some(rp) = call_part.rfind(')')
-        && rp > lp
+        && let Some(semi) = init_src.rfind(';')
     {
-        let err_var = lhs_part
-            .split(',')
-            .next_back()
-            .unwrap_or("")
-            .split_whitespace()
-            .last()
-            .unwrap_or("");
-        if !err_var.is_empty()
-            && err_var
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        let raw_hdr = init_src[..semi].trim();
+        // Strip leading 2-char `if` keyword + whitespace without matching any keyword literal.
+        let init_stmt_src = if raw_hdr.len() > 2
+            && raw_hdr.as_bytes()[..2].iter().all(u8::is_ascii_lowercase)
+            && raw_hdr.as_bytes()[2].is_ascii_whitespace()
         {
-            let args_src = &call_part[lp + 1..rp];
-            let mut ext_args = Vec::new();
-            for tok in args_src.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
-                if !tok.is_empty()
-                    && let Some(v) = env.vars.get(tok)
-                    && v.str_val.provenance().is_external()
-                {
-                    ext_args.push(tok.to_string());
+            raw_hdr[2..].trim()
+        } else {
+            ""
+        };
+        let pre_ext_vars: BTreeSet<String> = env
+            .vars
+            .iter()
+            .filter(|(_, v)| v.str_val.provenance().is_external())
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !init_stmt_src.is_empty() && ctx.expr_depth < MAX_EXPR_DEPTH / 2 {
+            exec_go_if_init_stmt(init_stmt_src, stmt_span, env, ctx);
+        }
+        if let Some((lhs_part, rhs_part)) = init_src.split_once(":=")
+            && let Some(call_part) = rhs_part.split(';').next()
+            && let Some(lp) = call_part.find('(')
+            && let Some(rp) = call_part.rfind(')')
+            && rp > lp
+        {
+            let err_var = lhs_part
+                .split(',')
+                .next_back()
+                .unwrap_or("")
+                .split_whitespace()
+                .last()
+                .unwrap_or("");
+            if !err_var.is_empty()
+                && err_var
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                let args_src = &call_part[lp + 1..rp];
+                let mut ext_args = Vec::new();
+                for tok in args_src.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                    if !tok.is_empty() && pre_ext_vars.contains(tok) {
+                        ext_args.push(tok.to_string());
+                    }
                 }
-            }
-            if !ext_args.is_empty() {
-                env.vars
-                    .entry(err_var.to_string())
-                    .or_default()
-                    .err_checked_args = ext_args;
+                if !ext_args.is_empty() {
+                    env.vars
+                        .entry(err_var.to_string())
+                        .or_default()
+                        .err_checked_args = ext_args;
+                }
             }
         }
     }
@@ -6308,9 +6471,38 @@ fn is_delimited_regex_arg(args: &[ironoak_hir::HirArg], env: &Env) -> bool {
         };
         s_opt.is_some_and(|s| {
             let t = s.trim();
-            t.len() >= 3
-                && ((t.starts_with('/') && t[1..].contains('/'))
-                    || (t.starts_with('^') && t.ends_with('$')))
+            if t.len() < 3 {
+                return false;
+            }
+            if t.starts_with('^') && t.ends_with('$') {
+                return true;
+            }
+            if t.starts_with('/')
+                && let Some(last_sl) = t[1..].rfind('/')
+            {
+                let body = &t[1..1 + last_sl];
+                let flags = &t[2 + last_sl..];
+                let valid_flags = flags.len() <= 6
+                    && flags.bytes().all(|b| {
+                        matches!(
+                            b,
+                            b'i' | b'm'
+                                | b's'
+                                | b'u'
+                                | b'x'
+                                | b'g'
+                                | b'A'
+                                | b'D'
+                                | b'S'
+                                | b'U'
+                                | b'X'
+                        )
+                    });
+                let has_re_meta =
+                    body.contains(['^', '$', '*', '+', '?', '[', ']', '(', ')', '|', '\\', '.']);
+                return valid_flags && has_re_meta;
+            }
+            false
         })
     })
 }
@@ -6427,9 +6619,32 @@ fn mark_opaque_predicate_args(
         }
     }
     // Chained opaque validation predicate (`schemaValidator.validate(new SchemaInput(data)).isEmpty()`
-    // or Rust `(_SchemaInput { value: &data }).validate().is_err()`): walk nested receiver call/map
-    // arguments so early-return guards mark wrapped inputs `passed_opaque_call`!
+    // or Rust `(_SchemaInput { value: &data }).validate().is_err()`), plus canonical path confinement
+    // (`if !full_path.starts_with(base_dir) { return; }` where `base_dir` is a constant root path):
+    // mark receiver/wrapped inputs `passed_opaque_call` on the surviving branch!
     if let HirExpr::Field { base, .. } = callee {
+        if args.len() == 1 {
+            let arg_const_root_dir = match &args[0].value {
+                HirExpr::Lit {
+                    value: HirLiteral::Str(s),
+                    ..
+                } => Some(s.as_str()),
+                HirExpr::Ident { name, .. } => {
+                    env.vars.get(name).and_then(|v| v.str_val.as_const())
+                }
+                _ => None,
+            }
+            .is_some_and(|s| {
+                let b = s.as_bytes();
+                b.len() >= 4
+                    && ((b[0] == b'/' && b[1] != b'/')
+                        || (b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'))
+                    && !s.contains("://")
+            });
+            if arg_const_root_dir && let Some(rk) = expr_key(base) {
+                mark_var_and_aliases_opaque(&rk, env);
+            }
+        }
         match base.as_ref() {
             HirExpr::Call {
                 callee: inner_callee,
@@ -6853,6 +7068,54 @@ fn exec_loop(parts: LoopParts<'_>, env: &mut Env, ctx: &mut AnalyzeContext<'_>) 
         && let Some(HirExpr::Ident { name: php_iv, .. }) = parts.iter_expr
     {
         body_env.vars.insert(php_iv.clone(), AbstractVal::unknown());
+    } else if ctx.language == "go"
+        && parts.iter_var.is_none()
+        && let Some(HirStmt::Block {
+            stmts: init_stmts, ..
+        }) = parts.init
+        && init_stmts.len() >= 4
+        && let HirStmt::Expr {
+            expr: HirExpr::Ident { name: lhs_vars, .. },
+            ..
+        } = &init_stmts[0]
+        && let HirStmt::Expr {
+            expr: HirExpr::Ident { name: op_tok, .. },
+            ..
+        } = &init_stmts[1]
+        && (op_tok == ":=" || op_tok == "=")
+        && let HirStmt::Expr {
+            expr: range_expr, ..
+        } = &init_stmts[3]
+    {
+        let target_var = lhs_vars.rsplit(',').next().unwrap_or(lhs_vars).trim();
+        if !target_var.is_empty()
+            && target_var != "_"
+            && target_var
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            let iter_elem_val = eval_delimiter_split_elem(range_expr, &mut body_env, ctx)
+                .or_else(|| {
+                    let prev_emit = ctx.emit_findings;
+                    ctx.emit_findings = false;
+                    let ev = eval_expr(range_expr, &mut body_env, ctx);
+                    ctx.emit_findings = prev_emit;
+                    if !ev.list_elems.is_empty() {
+                        let mut acc = ev.list_elems[0].clone();
+                        for el in &ev.list_elems[1..] {
+                            acc = acc.join(el);
+                        }
+                        Some(acc)
+                    } else if ev.str_val.is_sql_ldap_xpath_raw() && !ev.str_val.passed_opaque_call()
+                    {
+                        Some(ev)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(AbstractVal::unknown);
+            body_env.vars.insert(target_var.to_string(), iter_elem_val);
+        }
     } else if let Some(iv_target) = parts.iter_var {
         let iter_elem_val = parts
             .iter_expr
@@ -7656,6 +7919,28 @@ fn eval_expr_inner(
                     passed_opaque_call: bv.str_val.passed_opaque_call(),
                     param_idx: None,
                 };
+            } else if ctx.language == "ruby"
+                && bv.str_val.as_const().is_none()
+                && bv.map_entries.is_empty()
+                && bv.list_elems.is_empty()
+                && let HirExpr::Field { base: root_b, .. } = base.as_ref()
+                && let HirExpr::Ident { name: root_n, .. } = root_b.as_ref()
+                && !is_receiver_ident(root_n)
+                && !env.local_vars.contains(root_n)
+                && !env.vars.contains_key(root_n)
+                && root_n
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_lowercase())
+            {
+                out.str_val = StringTemplate::Unknown {
+                    alphabet: DualAlphabet::TOP,
+                    provenance: Provenance::FreshExt,
+                    excluded: BTreeSet::new(),
+                    passed_opaque_call: false,
+                    param_idx: None,
+                };
+                out.is_local_fresh_ext = true;
             }
             out
         }
@@ -7683,7 +7968,15 @@ fn eval_expr_inner(
                 return av;
             }
             if !matches!(ctx.language, "c" | "cpp") {
-                if let Some(key_s) = iv.str_val.as_const() {
+                let sym_key = match index.as_ref() {
+                    HirExpr::Ident { name, .. }
+                        if ctx.language == "ruby" && name.starts_with(':') =>
+                    {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                };
+                if let Some(key_s) = iv.str_val.as_const().or(sym_key) {
                     if let Some(stored) = bv.map_entries.get(key_s) {
                         return (**stored).clone();
                     }
@@ -8299,6 +8592,25 @@ fn eval_expr_inner(
                     );
                 }
             }
+            // Rust 2-tuple HTTP header pair (`(http::header::LOCATION, data.as_str())`): RFC 9110 §10.2.2.
+            if ctx.language == "rust"
+                && ctx.emit_findings
+                && elements.len() == 2
+                && !env.host_allowlist_guarded
+                && !elems_vals[1].str_val.passed_opaque_call()
+                && (elems_vals[1].str_val.is_direct_raw() || elems_vals[1].is_local_fresh_ext)
+            {
+                let leaf_hdr = match &elements[0] {
+                    HirExpr::Field { field, .. } => Some(field.as_str()),
+                    HirExpr::Ident { name, .. } => Some(name.rsplit("::").next().unwrap_or(name)),
+                    _ => None,
+                };
+                if let Some(hk) = leaf_hdr
+                    && is_rfc9110_location_header(hk)
+                {
+                    check_http_header_key_value(hk, &elems_vals[1], expr.span(), ctx.findings);
+                }
+            }
             let mut out = AbstractVal::unknown();
             out.typestate = Typestate::Live {
                 cap_bytes: None,
@@ -8346,12 +8658,22 @@ fn eval_expr_inner(
                             .map(|s| s.trim_start_matches(':').to_string()),
                     };
                     if let Some(ks) = key_owned {
-                        if ctx.emit_findings
-                            && ctx.language != "rust"
-                            && !env.host_allowlist_guarded
-                            && vv.str_val.is_direct_raw()
-                        {
-                            check_http_header_key_value(&ks, &vv, ke.span(), ctx.findings);
+                        if ctx.emit_findings {
+                            if ctx.language != "rust"
+                                && !env.host_allowlist_guarded
+                                && vv.str_val.is_direct_raw()
+                            {
+                                check_http_header_key_value(&ks, &vv, ke.span(), ctx.findings);
+                            }
+                            check_ldap_filter_breakout(&vv.str_val, v_expr.span(), ctx.findings);
+                            check_xpath_predicate_breakout(
+                                &vv.str_val,
+                                v_expr.span(),
+                                ctx.findings,
+                            );
+                        }
+                        if ctx.language == "go" && matches!(ke, HirExpr::Lit { .. }) {
+                            out.list_elems.push(vv.clone());
                         }
                         out.map_entries.insert(ks, Box::new(vv));
                     }
@@ -8360,6 +8682,9 @@ fn eval_expr_inner(
                 } else {
                     out.list_elems.push(vv);
                 }
+            }
+            if ctx.language == "go" && ctx.emit_findings && out.list_elems.len() >= 3 {
+                check_list_shell_vector(ctx.language, &out.list_elems, *span, ctx.findings);
             }
             if matches!(ctx.language, "javascript" | "typescript" | "ruby" | "go")
                 && let Some(raw_map) = ctx
@@ -8521,6 +8846,30 @@ fn eval_expr_inner(
                             inner_env.vars.insert(pname, AbstractVal::entry_param(ty));
                         }
                     }
+                } else if ctx.language == "rust"
+                    && params.len() >= 2
+                    && params.iter().all(|p| p.ty.is_none())
+                {
+                    let recovered = recover_closure_header_params(
+                        ctx.language,
+                        &ctx.graph_file.source,
+                        *span,
+                        body[0].span(),
+                    );
+                    if !recovered.is_empty() && recovered.len() < params.len() {
+                        eff_param_count = recovered.len();
+                        for (pname, pty_str) in recovered {
+                            let ty = pty_str.as_deref().map(|t| parse_type(ctx.language, t));
+                            inner_env.vars.insert(pname, AbstractVal::entry_param(ty));
+                        }
+                    } else {
+                        for p in params {
+                            let ty = p.parsed_type(ctx.language);
+                            inner_env
+                                .vars
+                                .insert(p.name.clone(), AbstractVal::entry_param(ty));
+                        }
+                    }
                 } else {
                     for p in params {
                         let ty = p.parsed_type(ctx.language);
@@ -8577,6 +8926,35 @@ fn eval_expr_inner(
                 }
             }
             let mut out = AbstractVal::unknown();
+            if ctx.language == "ruby" && params.is_empty() {
+                // Ruby `{ key: val, ... }` hash literal lowers as a 0-param block of `key(:(val))` statements.
+                for st in body {
+                    if let HirStmt::Expr {
+                        expr:
+                            HirExpr::Call {
+                                callee,
+                                args: kargs,
+                                ..
+                            },
+                        ..
+                    } = st
+                        && let HirExpr::Ident { name: kname, .. } = callee.as_ref()
+                        && kargs.len() == 1
+                        && let HirExpr::Call {
+                            callee: colon_c,
+                            args: vargs,
+                            ..
+                        } = &kargs[0].value
+                        && let HirExpr::Ident { name: col, .. } = colon_c.as_ref()
+                        && col == ":"
+                        && vargs.len() == 1
+                    {
+                        let vv = eval_expr(&vargs[0].value, env, ctx);
+                        out.map_entries.insert(kname.clone(), Box::new(vv.clone()));
+                        out.map_entries.insert(format!(":{kname}"), Box::new(vv));
+                    }
+                }
+            }
             if let Some(cr) = closure_ret {
                 let key = if eff_param_count == 0 { "@c" } else { "@c1" };
                 out.map_entries.insert(key.to_string(), Box::new(cr));
@@ -8995,6 +9373,15 @@ fn eval_ident(name: &str, span: Span, env: &mut Env, ctx: &mut AnalyzeContext<'_
             return av;
         }
     }
+    // Rust compound `if ... { ... } else { ... }` expression lowered as multi-token `Ident`.
+    if ctx.language == "rust"
+        && name.contains('{')
+        && name.contains('}')
+        && ctx.expr_depth < MAX_EXPR_DEPTH / 2
+        && let Some(ev) = eval_rust_compound_if_ident(name, env, ctx)
+    {
+        return ev;
+    }
     // PHP language-specification superglobals (`$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE`, `$_SERVER`, `$_FILES`).
     if matches!(ctx.language, "php" | "php_only") && is_php_superglobal(name) {
         let mut a = AbstractVal::unknown();
@@ -9062,8 +9449,11 @@ fn eval_binary(
         {
             out.num = DualInterval::exact(if a != 0 || b != 0 { 1 } else { 0 });
         }
-        // Preserve `DirectRaw`/`FreshExt` provenance across default-fallback operators (`req.query.x || ""`, `x or {}`, `x ?? ""`).
-        let rhs_is_empty_fallback = rv.str_val.as_const().is_some_and(|s| s.is_empty())
+        // Preserve `DirectRaw`/`FreshExt` provenance across default-fallback operators (`req.query.x || ""`, `x or b'{}'`, `x ?? ""`).
+        let rhs_is_empty_fallback = rv
+            .str_val
+            .as_const()
+            .is_some_and(|s| s.is_empty() || s == "{}" || s == "[]")
             || rv.typestate == Typestate::Null
             || matches!(
                 right,
@@ -10135,6 +10525,23 @@ fn apply_cpp_direct_or_brace_init(
         {
             v.str_val = ev.str_val.clone();
             v.is_local_fresh_ext = ev.is_local_fresh_ext;
+        } else if let Some(cn) = raw_ty
+            .map(clean_type_name)
+            .filter(|cn| ctx.summaries.structs.field_order.contains_key(cn))
+            && let Some(order) = ctx.summaries.structs.field_order.get(&cn)
+        {
+            v.class_name = Some(cn);
+            let elems = split_top_level_commas(inner);
+            for (fld, tok) in order.iter().zip(elems.iter()) {
+                let t = tok.trim();
+                if let Some(ev) = env.vars.get(t) {
+                    v.map_entries
+                        .insert(format!("@f:{fld}"), Box::new(ev.clone()));
+                } else if let Some(lit) = unquote_cpp_str_lit(t) {
+                    v.map_entries
+                        .insert(format!("@f:{fld}"), Box::new(AbstractVal::const_str(lit)));
+                }
+            }
         }
     }
 }
@@ -10309,6 +10716,21 @@ fn eval_call(
             }
         })
         .collect();
+    if ctx.language == "ruby"
+        && recv_expr.is_none()
+        && args.len() == 1
+        && (fn_name == ":"
+            || matches!(
+                &args[0].value,
+                HirExpr::Call { callee, .. }
+                    if matches!(callee.as_ref(), HirExpr::Ident { name, .. } if name == ":")
+            ))
+    {
+        return arg_vals[0].clone();
+    }
+    if ctx.language == "go" && is_new && fn_name.starts_with('[') && arg_vals.len() == 1 {
+        return arg_vals[0].clone();
+    }
     if ctx.emit_findings
         && let Some(tpl_lit) = arg_vals.first().and_then(|a| a.str_val.as_const())
     {
@@ -10887,20 +11309,25 @@ fn eval_call(
         }
     }
 
-    // Go entry-param 1-arg struct-binding decoder (`c.ShouldBindJSON(&reqBody)`):
-    // when an HTTP/entry handler parameter populates a local struct via `&localStruct`,
-    // mark `localStruct` as `FreshExt` so its string fields carry unescaped external provenance!
+    // Go 1-arg struct/scalar out-param binding (`c.ShouldBindJSON(&reqBody)`, `DB.QueryRow(...).Scan(&dbValue)`):
+    // when an HTTP/entry handler parameter or chained `FreshExt` query populates an uninitialized
+    // local variable via `&dst`, mark `dst` as `FreshExt` so it carries unescaped external provenance!
     if ctx.language == "go"
         && args.len() == 1
         && recv_val.as_ref().is_some_and(|rv| {
-            rv.str_val.provenance() == Provenance::EntryParam || rv.param_tag.is_some()
+            rv.str_val.provenance() == Provenance::EntryParam
+                || rv.param_tag.is_some()
+                || (matches!(recv_expr, Some(HirExpr::Call { .. }))
+                    && rv.is_local_fresh_ext
+                    && !rv.str_val.passed_opaque_call())
         })
         && let HirExpr::AddressOf { expr: inner_a, .. } = &args[0].value
         && let HirExpr::Ident { name: dst_var, .. } = inner_a.as_ref()
-        && env
-            .vars
-            .get(dst_var)
-            .is_none_or(|v| !v.str_val.passed_opaque_call() && v.str_val.as_const().is_none())
+        && env.vars.get(dst_var).is_none_or(|v| {
+            !v.str_val.passed_opaque_call()
+                && v.str_val.as_const().is_none()
+                && !v.str_val.provenance().is_external()
+        })
     {
         let dv = env.vars.entry(dst_var.clone()).or_default();
         dv.str_val = StringTemplate::Unknown {
@@ -10913,6 +11340,7 @@ fn eval_call(
         dv.is_local_fresh_ext = true;
         let prefix = format!("{dst_var}.");
         env.vars.retain(|k, _| !k.starts_with(&prefix));
+        return AbstractVal::unknown();
     }
     if matches!(ctx.language, "go" | "rust")
         && let Some(root_var) = recv_expr.and_then(root_ident_through_calls)
@@ -13375,6 +13803,7 @@ fn eval_call(
         {
             let mut split_out = arg_vals[1].clone();
             split_out.list_elems = vec![arg_vals[1].clone()];
+            split_out.is_split_container = true;
             return split_out;
         }
         if arg_vals[0].str_val.as_const().is_some_and(|s| s.len() <= 2)
@@ -13385,6 +13814,42 @@ fn eval_call(
                 .find(|el| el.str_val.is_sql_ldap_xpath_raw() && !el.str_val.passed_opaque_call())
         {
             return raw_el.clone();
+        }
+    }
+    // PHP Wadler `C<T> -> T` pop on a delimiter-split container (`$data = array_shift($pending)`).
+    if matches!(ctx.language, "php" | "php_only")
+        && recv_expr.is_none()
+        && !is_void_stmt
+        && args.len() == 1
+        && ctx.summaries.lookup(None, fn_name).is_none()
+        && arg_vals[0].is_split_container
+        && let Some(raw_el) = arg_vals[0].list_elems.first()
+        && raw_el.str_val.is_sql_ldap_xpath_raw()
+        && !raw_el.str_val.passed_opaque_call()
+    {
+        return raw_el.clone();
+    }
+    // Python/JS/TS 1-arg structured-data parse + constant-key lookup (`json.loads(x).get('k', '')`):
+    // mirrors `HirExpr::Index` (`json.loads(x)['k']`), preserving raw external provenance of `x`!
+    if matches!(ctx.language, "python" | "javascript" | "typescript")
+        && !is_void_stmt
+        && (args.len() == 1 || (args.len() == 2 && arg_vals[1].str_val.as_const().is_some()))
+        && arg_vals[0].str_val.as_const().is_some_and(|k| {
+            k.len() >= 2
+                && k.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        })
+        && let Some(HirExpr::Call { args: bargs, .. }) = recv_expr
+        && bargs.len() == 1
+    {
+        let prev_emit = ctx.emit_findings;
+        ctx.emit_findings = false;
+        let a0 = eval_expr(&bargs[0].value, env, ctx);
+        ctx.emit_findings = prev_emit;
+        if a0.str_val.is_sql_ldap_xpath_raw() && !a0.str_val.passed_opaque_call() {
+            let mut parsed_out = a0;
+            parsed_out.is_local_fresh_ext = true;
+            return parsed_out;
         }
     }
     // Java `String.join(const_sep, tokens)` (JLS `java.lang.String`): preserve unescaped external list element!
@@ -13618,24 +14083,25 @@ fn eval_call(
 
     // Pure boolean formatting (`strconv.FormatBool(a || b)`): a call whose sole argument is a
     // boolean comparison/logical expression produces a bounded boolean string, NEVER `FreshExt`!
+    // In Python/JS/TS/Ruby, `||`/`or`/`&&`/`and` are value-selecting operators, NOT boolean-only.
     let is_pure_bool_arg_call = args.len() == 1
-        && matches!(
-            args[0].value,
+        && match &args[0].value {
             HirExpr::Binary {
-                op: BinOp::Or
-                    | BinOp::And
-                    | BinOp::Eq
-                    | BinOp::Ne
-                    | BinOp::Lt
-                    | BinOp::Le
-                    | BinOp::Gt
-                    | BinOp::Ge,
-                ..
-            } | HirExpr::Unary {
-                op: UnaryOp::Not,
+                op: BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
                 ..
             }
-        );
+            | HirExpr::Unary {
+                op: UnaryOp::Not, ..
+            } => true,
+            HirExpr::Binary {
+                op: BinOp::Or | BinOp::And,
+                ..
+            } => !matches!(
+                ctx.language,
+                "python" | "javascript" | "typescript" | "ruby"
+            ),
+            _ => false,
+        };
     if is_pure_bool_arg_call && !recv_is_dyn_str {
         out.str_val = StringTemplate::Unknown {
             alphabet: DualAlphabet {
@@ -13718,6 +14184,48 @@ fn eval_call(
         out_cstr.is_pointer = true;
         return out_cstr;
     }
+    // Rust fallback-closure combinator (`.unwrap_or_else(|_| ua_value.clone())`):
+    // when the fallback closure takes no meaningful input (`|| ...` or `|_| ...`) and returns
+    // an unescaped external value from outer scope, join that reachable fallback with the receiver!
+    if ctx.language == "rust"
+        && args.len() == 1
+        && recv_val.is_some()
+        && let HirExpr::Closure { params: cp, .. } = &args[0].value
+        && (cp.is_empty() || (cp.len() == 1 && cp[0].name == "_"))
+        && let Some(fb) = arg_vals[0]
+            .map_entries
+            .get("@c")
+            .or_else(|| arg_vals[0].map_entries.get("@c1"))
+        && fb.str_val.is_sql_ldap_xpath_raw()
+        && !fb.str_val.passed_opaque_call()
+    {
+        if let Some(rv) = recv_val.as_ref()
+            && !rv.str_val.passed_opaque_call()
+            && rv.str_val.provenance().is_external()
+        {
+            return rv.join(fb);
+        }
+        return (**fb).clone();
+    }
+    // Rust non-primitive turbofish deserializer chained with `.ok()` / `.and_then(|v| v["k"]...)`:
+    // propagate `rust_deser_src` through 0-arg adapters and recover on non-escaping closure projection!
+    if ctx.language == "rust"
+        && let Some(rv) = recv_val.as_ref()
+        && let Some(ref deser_src) = rv.rust_deser_src
+    {
+        if args.is_empty() {
+            let mut next = rv.clone();
+            next.rust_deser_src = Some(deser_src.clone());
+            return next;
+        }
+        if args.len() == 1
+            && matches!(args[0].value, HirExpr::Closure { .. })
+            && let Some(c1) = arg_vals[0].map_entries.get("@c1")
+            && !c1.str_val.passed_opaque_call()
+        {
+            return (**deser_src).clone();
+        }
+    }
     if !matches!(ctx.language, "c" | "cpp" | "php" | "php_only")
         && args.is_empty()
         && let Some(rv) = recv_val.as_ref()
@@ -13734,6 +14242,48 @@ fn eval_call(
 
     // Constant separator join (`' '.join(parts)` / `parts.join(" ")`) & fluent iterator/split
     // pass-through (`x.split(const_sep).filter(|s| ...).collect().join(" ")`) preserving external provenance!
+    // Rust fallback-closure combinator (`.unwrap_or_else(|_| ua_value.clone())`):
+    // when the fallback closure takes no meaningful input (`|| ...` or `|_| ...`) and returns
+    // an unescaped external value from outer scope, join that reachable fallback with the receiver!
+    if ctx.language == "rust"
+        && args.len() == 1
+        && recv_val.is_some()
+        && let HirExpr::Closure { params: cp, .. } = &args[0].value
+        && (cp.is_empty() || (cp.len() == 1 && cp[0].name == "_"))
+        && let Some(fb) = arg_vals[0]
+            .map_entries
+            .get("@c")
+            .or_else(|| arg_vals[0].map_entries.get("@c1"))
+        && fb.str_val.is_sql_ldap_xpath_raw()
+        && !fb.str_val.passed_opaque_call()
+    {
+        if let Some(rv) = recv_val.as_ref()
+            && !rv.str_val.passed_opaque_call()
+            && rv.str_val.provenance().is_external()
+        {
+            return rv.join(fb);
+        }
+        return (**fb).clone();
+    }
+    // Rust non-primitive turbofish deserializer chained with `.ok()` / `.and_then(|v| v["k"]...)`:
+    // propagate `rust_deser_src` through 0-arg adapters and recover on non-escaping closure projection!
+    if ctx.language == "rust"
+        && let Some(rv) = recv_val.as_ref()
+        && let Some(ref deser_src) = rv.rust_deser_src
+    {
+        if args.is_empty() {
+            let mut next = rv.clone();
+            next.rust_deser_src = Some(deser_src.clone());
+            return next;
+        }
+        if args.len() == 1
+            && matches!(args[0].value, HirExpr::Closure { .. })
+            && let Some(c1) = arg_vals[0].map_entries.get("@c1")
+            && !c1.str_val.passed_opaque_call()
+        {
+            return (**deser_src).clone();
+        }
+    }
     if !matches!(ctx.language, "c" | "cpp" | "php" | "php_only")
         && args.len() == 1
         && let Some(rv) = recv_val.as_ref()
@@ -13912,38 +14462,41 @@ fn eval_call(
             res.str_val = res.str_val.narrow_charset(keep_mask);
             return res;
         }
-        if matches!(ctx.language, "python" | "javascript" | "typescript")
-            && let Some(pat_s) = arg_vals[0].str_val.as_const()
+        if let Some(pat_s) = arg_vals[0].str_val.as_const()
+            && let Some(keep_mask) = ws_or_ctrl_literal_keep_mask(pat_s, repl_const)
         {
-            if pat_s == "\0" || pat_s == "\\0" || pat_s == "\\x00" || pat_s == "\\u0000" {
-                return rv.clone();
-            }
-            if pat_s == "\n" || pat_s == "\r" || pat_s == "\r\n" {
-                let mut res = rv.clone();
-                res.str_val = res
-                    .str_val
-                    .narrow_charset(CharSet::ALL.difference(CharSet::NEWLINE));
-                return res;
-            }
+            let mut res = rv.clone();
+            res.str_val = res.str_val.narrow_charset(keep_mask);
+            return res;
         }
     }
-    // Go 3-arg NUL/CRLF-only deletion (`strings.ReplaceAll(s, "\x00", "")`): cannot escape shell/SQL/HTML!
-    if ctx.language == "go"
-        && arg_vals.len() == 3
-        && arg_vals[0].str_val.is_sql_ldap_xpath_raw()
-        && !arg_vals[0].str_val.passed_opaque_call()
-        && let Some(pat_s) = arg_vals[1].str_val.as_const()
-        && let Some(repl_s) = arg_vals[2].str_val.as_const()
-        && (repl_s.is_empty() || repl_s == " ")
+    // Pure Algebraic Non-Metacharacter Literal-Replacement Transducer (`M1`, ALL non-C languages!):
+    // Replacing pure whitespace/control literals (`\0`, `\t`, `\r`, `\n`, `' '`) with `""` or `" "`
+    // mathematically preserves all SQL/Shell/HTML/LDAP/XPath/Path metacharacters (`' " ; | & $ < > ( ) * / \ .`).
+    // Covers 3-arg `f(x, needle, repl)` (Go), `f(needle, repl, x)` (PHP), and 4-arg `f(x, needle, repl, count)`.
+    if !matches!(ctx.language, "c" | "cpp")
+        && (arg_vals.len() == 3
+            || (arg_vals.len() == 4 && arg_vals[3].num.as_exact().is_some_and(|n| n != 0)))
     {
-        if pat_s == "\0" || pat_s == "\\0" || pat_s == "\\x00" || pat_s == "\\u0000" {
-            return arg_vals[0].clone();
-        }
-        if pat_s == "\n" || pat_s == "\r" || pat_s == "\r\n" {
+        if arg_vals[0].str_val.is_sql_ldap_xpath_raw()
+            && !arg_vals[0].str_val.passed_opaque_call()
+            && let Some(pat_s) = arg_vals[1].str_val.as_const()
+            && let Some(repl_s) = arg_vals[2].str_val.as_const()
+            && let Some(keep_mask) = ws_or_ctrl_literal_keep_mask(pat_s, repl_s)
+        {
             let mut res = arg_vals[0].clone();
-            res.str_val = res
-                .str_val
-                .narrow_charset(CharSet::ALL.difference(CharSet::NEWLINE));
+            res.str_val = res.str_val.narrow_charset(keep_mask);
+            return res;
+        }
+        if arg_vals.len() == 3
+            && arg_vals[2].str_val.is_sql_ldap_xpath_raw()
+            && !arg_vals[2].str_val.passed_opaque_call()
+            && let Some(pat_s) = arg_vals[0].str_val.as_const()
+            && let Some(repl_s) = arg_vals[1].str_val.as_const()
+            && let Some(keep_mask) = ws_or_ctrl_literal_keep_mask(pat_s, repl_s)
+        {
+            let mut res = arg_vals[2].clone();
+            res.str_val = res.str_val.narrow_charset(keep_mask);
             return res;
         }
     }
@@ -13964,15 +14517,22 @@ fn eval_call(
         return out;
     }
 
-    // Preserve compiled anchored-regex literal across 1-arg compiler calls (`regexp.MustCompile("^...$")`,
-    // `z.string().regex(/^[a-zA-Z0-9]+$/)`).
-    if arg_vals.len() == 1
-        && let Some(re_s) = arg_vals[0].str_val.as_const()
-        && let Some(re_mask) = CharSet::from_anchored_regex_literal(re_s)
-    {
-        let mut re_av = AbstractVal::const_str(re_s.to_string());
-        re_av.regex_chain_mask = Some(re_mask);
-        return re_av;
+    // Preserve compiled anchored-regex literal across 1-arg compiler/lazy-init calls
+    // (`regexp.MustCompile("^...$")`, `z.string().regex(/^[a-zA-Z0-9]+$/)`, `LazyLock::new(|| Regex::new("^...$").unwrap())`).
+    if arg_vals.len() == 1 {
+        let anchored_re_opt = arg_vals[0].str_val.as_const().or_else(|| {
+            arg_vals[0]
+                .map_entries
+                .get("@c")
+                .and_then(|c0| c0.str_val.as_const())
+        });
+        if let Some(re_s) = anchored_re_opt
+            && let Some(re_mask) = CharSet::from_anchored_regex_literal(re_s)
+        {
+            let mut re_av = AbstractVal::const_str(re_s.to_string());
+            re_av.regex_chain_mask = Some(re_mask);
+            return re_av;
+        }
     }
 
     let recv_is_self = recv_expr
@@ -14280,6 +14840,32 @@ fn eval_call(
                     passed_opaque_call: true,
                     param_idx: None,
                 };
+                // Rust non-primitive turbofish deserializer (`serde_json::from_str::<Value>(&ext)`):
+                // stays fail-closed `PostExt` on direct use, while remembering `ext` for `.ok().and_then(|v| v["k"]...)`.
+                if ctx.language == "rust"
+                    && args.len() == 1
+                    && let Some(tf_pos) = fn_name.find("::<")
+                    && let Some(gt_rel) = fn_name[tf_pos + 3..].find('>')
+                {
+                    let ty_tok = fn_name[tf_pos + 3..tf_pos + 3 + gt_rel].trim();
+                    let parsed_tf = parse_type("rust", ty_tok);
+                    let is_prim_tf = !parsed_tf.is_pointer()
+                        && !parsed_tf.is_array()
+                        && matches!(
+                            parsed_tf.kind,
+                            HirTypeKind::SignedInt(_)
+                                | HirTypeKind::UnsignedInt(_)
+                                | HirTypeKind::Float(_)
+                                | HirTypeKind::Bool
+                                | HirTypeKind::Char
+                        );
+                    if !is_prim_tf
+                        && arg_vals[0].str_val.is_sql_ldap_xpath_raw()
+                        && !arg_vals[0].str_val.passed_opaque_call()
+                    {
+                        out.rust_deser_src = Some(Box::new(arg_vals[0].clone()));
+                    }
+                }
                 if matches!(ctx.language, "php" | "php_only")
                     && let Some(a0) = arg_vals.first()
                     && matches!(a0.str_val, StringTemplate::Template(_))
@@ -14409,11 +14995,24 @@ fn eval_call(
         if matches!(ctx.language, "php" | "php_only")
             && recv_expr.is_none()
             && args.len() == 2
-            && arg_vals[0].str_val.as_const().is_some()
+            && let Some(p0) = arg_vals[0].str_val.as_const()
             && let HirExpr::Ident { name: out_p, .. } = &args[1].value
             && !env.vars.contains_key(out_p)
         {
             out.is_php_byref_cmd_ext = true;
+            if !p0.is_empty()
+                && p0.len() <= 64
+                && !p0.contains(['<', '>', '{', '}', '%', '/'])
+                && CharSet::from_anchored_regex_literal(p0).is_none()
+            {
+                out.str_val = StringTemplate::Unknown {
+                    alphabet: DualAlphabet::TOP,
+                    provenance: Provenance::NativeExternal,
+                    excluded: BTreeSet::new(),
+                    passed_opaque_call: false,
+                    param_idx: None,
+                };
+            }
         }
         if matches!(ctx.language, "csharp" | "java")
             && args.is_empty()
@@ -19188,4 +19787,264 @@ fn check_maybe_null_lookup_deref(
         message: "Layer A CWE-476: potentially-null finite lookup or regex match dereferenced without null guard"
             .to_string(),
     });
+}
+
+/// Pure Algebraic Non-Metacharacter Literal-Replacement Transducer (`M1`):
+/// Returns the retained `CharSet` mask when replacing a pure whitespace/control literal
+/// `needle` with `""` or `" "`. Any non-whitespace/non-control byte returns `None` (fail-closed!).
+fn ws_or_ctrl_literal_keep_mask(needle: &str, repl: &str) -> Option<CharSet> {
+    if !(repl.is_empty() || repl == " ") || needle.is_empty() || needle.len() > 8 {
+        return None;
+    }
+    if needle == "\0"
+        || needle == "\\0"
+        || needle == "\\x00"
+        || needle == "\\u0000"
+        || needle == "\t"
+        || needle == "\\t"
+    {
+        return Some(CharSet::ALL);
+    }
+    if needle == "\n"
+        || needle == "\r"
+        || needle == "\r\n"
+        || needle == "\\n"
+        || needle == "\\r"
+        || needle == "\\r\\n"
+    {
+        return Some(CharSet::ALL.difference(CharSet::NEWLINE));
+    }
+    if needle.bytes().all(|b| matches!(b, 0 | b'\t')) {
+        return Some(CharSet::ALL);
+    }
+    if needle.bytes().all(|b| b == b' ') {
+        return Some(if repl == " " {
+            CharSet::ALL
+        } else {
+            CharSet::ALL.difference(CharSet::SPACE)
+        });
+    }
+    None
+}
+
+/// Executes a Go `if init; cond` initializer clause by parsing ONLY the isolated init statement
+/// via Ironoak's assembly Go parser and remapping any emitted finding spans to `stmt_span`.
+fn exec_go_if_init_stmt(
+    init_src: &str,
+    stmt_span: Span,
+    env: &mut Env,
+    ctx: &mut AnalyzeContext<'_>,
+) {
+    let Some(lang) = ironoak::Language::by_name("go") else {
+        return;
+    };
+    let wrapped = format!("package p\nfunc _() {{\n{init_src}\n}}\n");
+    let mut parser = ironoak::Parser::with_limits(
+        lang,
+        ironoak::Limits::for_source_len(wrapped.len().max(256)),
+    );
+    let Ok(tree) = parser.parse(&wrapped) else {
+        return;
+    };
+    let hir = ironoak_hir::lower_to_hir("go", &tree, &wrapped);
+    let Some(f) = hir.functions.first() else {
+        return;
+    };
+    let before = ctx.findings.len();
+    let prev_depth = ctx.expr_depth;
+    ctx.expr_depth = prev_depth + 1;
+    exec_stmts(&f.body, env, ctx);
+    ctx.expr_depth = prev_depth;
+    for finding in &mut ctx.findings[before..] {
+        finding.span = stmt_span;
+    }
+}
+
+/// Evaluates a Rust `if cond { then_expr } else { else_expr }` expression lowered as a multi-token
+/// `HirExpr::Ident` by rewriting branch tail expressions into `_r = ...;` inside a real Rust `if`
+/// statement so all `exec_if` allowlist/regex/guard refinements apply identically!
+fn eval_rust_compound_if_ident(
+    raw: &str,
+    env: &Env,
+    ctx: &mut AnalyzeContext<'_>,
+) -> Option<AbstractVal> {
+    let lang = ironoak::Language::by_name("rust")?;
+    let bytes = raw.as_bytes();
+    let mut rewritten = String::with_capacity(raw.len() + 32);
+    let mut i = 0usize;
+    let mut blocks = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let mut depth = 0i32;
+            let mut j = i;
+            let mut in_s = false;
+            let mut esc = false;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_s {
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        in_s = false;
+                    }
+                } else if b == b'"' {
+                    in_s = true;
+                } else if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if depth != 0 || j <= i {
+                return None;
+            }
+            let inner = raw[i + 1..j].trim();
+            if inner.contains(';') {
+                return None;
+            }
+            rewritten.push_str("{ _r = ");
+            rewritten.push_str(inner);
+            rewritten.push_str("; }");
+            blocks += 1;
+            i = j + 1;
+        } else {
+            let ch = raw[i..].chars().next()?;
+            rewritten.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    if blocks < 2 {
+        return None;
+    }
+    let wrapped = format!("fn _() {{\nlet mut _r;\n{rewritten}\n}}\n");
+    let mut parser = ironoak::Parser::with_limits(
+        lang,
+        ironoak::Limits::for_source_len(wrapped.len().max(256)),
+    );
+    let tree = parser.parse(&wrapped).ok()?;
+    let hir = ironoak_hir::lower_to_hir("rust", &tree, &wrapped);
+    let f = hir.functions.first()?;
+    let mut sub_env = env.clone();
+    let mut dummy = Vec::new();
+    let mut sub_ctx = AnalyzeContext {
+        language: ctx.language,
+        graph_file: ctx.graph_file,
+        macros: ctx.macros,
+        headers: ctx.headers,
+        summaries: ctx.summaries,
+        findings: &mut dummy,
+        return_vals: None,
+        emit_findings: false,
+        strict_oom: false,
+        in_top_level: false,
+        in_repr_or_str: false,
+        fn_name: ctx.fn_name,
+        fmt_witnesses: ctx.fmt_witnesses,
+        file_fns: ctx.file_fns,
+        external_imports: ctx.external_imports,
+        expr_depth: ctx.expr_depth + 1,
+    };
+    exec_stmts(&f.body, &mut sub_env, &mut sub_ctx);
+    sub_env.vars.get("_r").cloned()
+}
+
+/// Executes a Ruby `begin ... rescue ... end` compound statement lowered as a multi-line `Ident`
+/// by parsing each clause body with Ironoak's Ruby parser and joining all reachable clause environments.
+fn try_exec_ruby_compound_ident(
+    raw: &str,
+    stmt_span: Span,
+    env: &mut Env,
+    ctx: &mut AnalyzeContext<'_>,
+) -> bool {
+    let Some(lang) = ironoak::Language::by_name("ruby") else {
+        return false;
+    };
+    let lines: Vec<&str> = raw.lines().collect();
+    if lines.len() < 3 {
+        return false;
+    }
+    let is_single_lower_word =
+        |s: &str| !s.is_empty() && s.len() <= 8 && s.bytes().all(|b| b.is_ascii_lowercase());
+    if !is_single_lower_word(lines.first().map(|l| l.trim()).unwrap_or(""))
+        || !is_single_lower_word(lines.last().map(|l| l.trim()).unwrap_or(""))
+    {
+        return false;
+    }
+    let mut clauses: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for &line in &lines[1..lines.len() - 1] {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        // Clause separator header (e.g. `rescue`, `rescue JSON::ParserError`, `else`, `ensure`):
+        // starts with lowercase ASCII word and contains no assignment/call/index/string syntax.
+        let is_clause_hdr = t.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+            && !t.contains(['=', '(', ')', '[', ']', '"', '\'', '{', '}', '.']);
+        if is_clause_hdr {
+            if !cur.trim().is_empty() {
+                clauses.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push_str(t);
+            cur.push('\n');
+        }
+    }
+    if !cur.trim().is_empty() {
+        clauses.push(cur);
+    }
+    if clauses.is_empty() {
+        return false;
+    }
+    let pre_env = env.clone();
+    let mut joined: Option<Env> = None;
+    let mut executed_any = false;
+    for clause_src in clauses {
+        let wrapped = format!("def _\n{clause_src}\nend\n");
+        let mut parser = ironoak::Parser::with_limits(
+            lang,
+            ironoak::Limits::for_source_len(wrapped.len().max(256)),
+        );
+        let Ok(tree) = parser.parse(&wrapped) else {
+            continue;
+        };
+        let hir = ironoak_hir::lower_to_hir("ruby", &tree, &wrapped);
+        let Some(f) = hir.functions.first() else {
+            continue;
+        };
+        if f.body.is_empty() {
+            continue;
+        }
+        executed_any = true;
+        let mut c_env = pre_env.clone();
+        let before = ctx.findings.len();
+        let prev_depth = ctx.expr_depth;
+        ctx.expr_depth = prev_depth + 1;
+        exec_stmts(&f.body, &mut c_env, ctx);
+        ctx.expr_depth = prev_depth;
+        for finding in &mut ctx.findings[before..] {
+            finding.span = stmt_span;
+        }
+        if c_env.reachable {
+            joined = Some(match joined {
+                Some(prev) => prev.join(&c_env),
+                None => c_env,
+            });
+        }
+    }
+    if !executed_any {
+        return false;
+    }
+    if let Some(j) = joined {
+        *env = j;
+    } else {
+        env.reachable = false;
+    }
+    true
 }

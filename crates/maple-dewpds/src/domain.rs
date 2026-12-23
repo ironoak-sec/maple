@@ -1612,6 +1612,10 @@ pub struct AbstractVal {
     pub is_finite_const_map: bool,
     /// True when a value came from a potentially-missing finite lookup or regex capture (`map[ext]`, `finiteMap.get(ext)`, `str.match(/...(...)/)`).
     pub maybe_null_lookup: bool,
+    /// True when a container was produced by a pure delimiter split (`explode(',', x)`, `strings.Split(x, ",")`) so Wadler `C<T> -> T` pop preserves element provenance.
+    pub is_split_container: bool,
+    /// Raw external source passed into a Rust non-primitive turbofish deserializer (`deser::<Value>(&ext)`), recoverable on constant-key field extraction.
+    pub rust_deser_src: Option<Box<AbstractVal>>,
 }
 
 impl Default for AbstractVal {
@@ -1701,6 +1705,8 @@ impl AbstractVal {
             may_be_uninit_missing_else: false,
             is_finite_const_map: false,
             maybe_null_lookup: false,
+            is_split_container: false,
+            rust_deser_src: None,
         }
     }
 
@@ -2084,6 +2090,13 @@ impl AbstractVal {
                 || other.may_be_uninit_missing_else,
             is_finite_const_map: self.is_finite_const_map && other.is_finite_const_map,
             maybe_null_lookup: self.maybe_null_lookup || other.maybe_null_lookup,
+            is_split_container: self.is_split_container || other.is_split_container,
+            rust_deser_src: match (&self.rust_deser_src, &other.rust_deser_src) {
+                (Some(a), Some(b)) => Some(Box::new(a.join(b))),
+                (Some(a), None) => Some(a.clone()),
+                (None, Some(b)) => Some(b.clone()),
+                (None, None) => None,
+            },
         }
     }
 }

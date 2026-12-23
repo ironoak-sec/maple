@@ -448,7 +448,14 @@ pub fn build_from_memory(
             let (ref path, lang_name, ref src, _, _) = prepared[idx];
             match tree_res {
                 Ok(tree) => {
-                    let hir = lower_to_hir(lang_name, &tree, src);
+                    let mut hir = lower_to_hir(lang_name, &tree, src);
+                    if lang_name == "cpp"
+                        && hir.functions.is_empty()
+                        && hir.classes.is_empty()
+                        && let Some(recovered) = recover_cpp_namespace_hir(src)
+                    {
+                        hir = recovered;
+                    }
                     let ir = lower_tree(FileId(idx as u32), path.clone(), lang_name, &tree);
                     (hir, ir)
                 }
@@ -588,4 +595,179 @@ fn compute_line_offsets(src: &str) -> Vec<u32> {
         }
     }
     out
+}
+
+/// Byte-offset-preserving ISO C++ namespace/static-pointer recovery when uninitialized `static T * g;`
+/// declarations inside a `namespace <id> { ... }` block trigger CST error recovery and drop all
+/// enclosed functions. Replaces ONLY the `static` storage qualifier (and namespace wrapper if needed)
+/// with ASCII spaces so every byte offset and 1-based line number remains exact.
+fn recover_cpp_namespace_hir(src: &str) -> Option<HirFile> {
+    let lang = Language::by_name("cpp")?;
+    let bytes = src.as_bytes();
+    // Pass 1: rewrite uninitialized file/namespace-scope `static T * var;` (removing 7-byte `static `
+    // and appending 7-byte ` = NULL` right before `;`) so byte length and every line/offset stay 100% exact!
+    let mut masked_static = bytes.to_vec();
+    let mut stripped_static = false;
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let line_end = bytes[offset..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|p| offset + p)
+            .unwrap_or(bytes.len());
+        let line = std::str::from_utf8(&bytes[offset..line_end]).unwrap_or("");
+        let trimmed = line.trim();
+        let first_tok = trimmed.split_whitespace().next().unwrap_or("");
+        if crate::axioms::is_c_static_or_extern_kw(first_tok)
+            && first_tok.len() == 6
+            && trimmed.ends_with(';')
+            && trimmed.contains('*')
+            && !trimmed.contains('(')
+            && !trimmed.contains('{')
+            && !trimmed.contains('=')
+            && let Some(kw_pos) = line.find(first_tok)
+            && line.as_bytes().get(kw_pos + 6) == Some(&b' ')
+            && let Some(semi_pos) = line.rfind(';')
+            && semi_pos > kw_pos + 7
+        {
+            let middle = &bytes[offset + kw_pos + 7..offset + semi_pos];
+            let mut repl = Vec::with_capacity(semi_pos - kw_pos + 1);
+            repl.extend_from_slice(middle);
+            repl.extend_from_slice(b" = 0   ;");
+            if repl.len() == semi_pos - kw_pos + 1 {
+                masked_static[offset + kw_pos..=offset + semi_pos].copy_from_slice(&repl);
+                stripped_static = true;
+            }
+        }
+        offset = (line_end + 1).min(bytes.len());
+    }
+    if stripped_static && let Ok(ms) = String::from_utf8(masked_static.clone()) {
+        let mut parser = ironoak::Parser::with_limits(lang, Limits::for_source_len(ms.len()));
+        if let Ok(tree2) = parser.parse(&ms) {
+            let hir2 = lower_to_hir("cpp", &tree2, &ms);
+            if !hir2.functions.is_empty() || !hir2.classes.is_empty() {
+                return Some(hir2);
+            }
+        }
+    }
+    // Pass 2: also unwrap top-level `<9-char-kw> <Ident> { ... }` namespace wrapper on the static-cleaned buffer.
+    let mut masked = masked_static;
+    offset = 0usize;
+    let mut unwrapped_any = false;
+    while offset < bytes.len() {
+        let line_end = bytes[offset..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|p| offset + p)
+            .unwrap_or(bytes.len());
+        let line = std::str::from_utf8(&bytes[offset..line_end]).unwrap_or("");
+        let trimmed = line.trim();
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        let is_ns_hdr = (parts.len() == 2 || (parts.len() == 3 && parts[2] == "{"))
+            && parts[0].len() == 9
+            && parts[0].bytes().all(|b| b.is_ascii_lowercase())
+            && parts[1]
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && parts[1]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if is_ns_hdr {
+            let mut search_pos = if parts.len() == 3 {
+                offset + line.find('{').unwrap_or(line.len())
+            } else {
+                line_end
+            };
+            while search_pos < bytes.len()
+                && matches!(bytes[search_pos], b' ' | b'\t' | b'\r' | b'\n')
+            {
+                search_pos += 1;
+            }
+            if search_pos < bytes.len() && bytes[search_pos] == b'{' {
+                let mut depth = 0i32;
+                let mut close_pos = None;
+                let mut i = search_pos;
+                let mut in_line_c = false;
+                let mut in_block_c = false;
+                let mut in_str = false;
+                let mut esc = false;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if in_line_c {
+                        if b == b'\n' {
+                            in_line_c = false;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if in_block_c {
+                        if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                            in_block_c = false;
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if in_str {
+                        if esc {
+                            esc = false;
+                        } else if b == b'\\' {
+                            esc = true;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        in_line_c = true;
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                        in_block_c = true;
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_str = true;
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'{' {
+                        depth += 1;
+                    } else if b == b'}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            close_pos = Some(i);
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                if let Some(cp) = close_pos {
+                    for slot in &mut masked[offset..=search_pos] {
+                        if *slot != b'\n' && *slot != b'\r' {
+                            *slot = b' ';
+                        }
+                    }
+                    masked[cp] = b' ';
+                    unwrapped_any = true;
+                    offset = cp + 1;
+                    continue;
+                }
+            }
+        }
+        offset = (line_end + 1).min(bytes.len());
+    }
+    if !unwrapped_any {
+        return None;
+    }
+    let masked_str = String::from_utf8(masked).ok()?;
+    let mut parser = ironoak::Parser::with_limits(lang, Limits::for_source_len(masked_str.len()));
+    let tree2 = parser.parse(&masked_str).ok()?;
+    let hir2 = lower_to_hir("cpp", &tree2, &masked_str);
+    (!hir2.functions.is_empty() || !hir2.classes.is_empty()).then_some(hir2)
 }

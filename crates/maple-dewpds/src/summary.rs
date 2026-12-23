@@ -151,6 +151,63 @@ impl StructSchema {
         }
     }
 
+    /// Fallback C++ struct/class data-member recovery when a class definition with inheritance
+    /// or inline methods lowers with empty `cls.fields` (e.g. `struct HeldValue : Base { std::string v; ... };`).
+    pub fn record_cpp_class_fields_from_src(&mut self, classes: &[HirClass], source: &str) {
+        for cls in classes {
+            if cls.name.is_empty() || !cls.fields.is_empty() {
+                continue;
+            }
+            let start = (cls.span.start as usize).min(source.len());
+            let end = (cls.span.end as usize).min(source.len());
+            let Some(raw) = source.get(start..end) else {
+                continue;
+            };
+            let Some(lb) = raw.find('{') else {
+                continue;
+            };
+            let Some(rb) = raw.rfind('}') else {
+                continue;
+            };
+            if rb <= lb {
+                continue;
+            }
+            let inner = &raw[lb + 1..rb];
+            let order_entry = self.field_order.entry(cls.name.clone()).or_default();
+            // Walk top-level `;`-terminated member declarations inside `{ ... }` (ignoring method bodies).
+            let mut depth_brace = 0i32;
+            let mut depth_paren = 0i32;
+            let mut seg_start = 0usize;
+            for (i, ch) in inner.char_indices() {
+                match ch {
+                    '{' => depth_brace += 1,
+                    '}' => {
+                        depth_brace = (depth_brace - 1).max(0);
+                        if depth_brace == 0 {
+                            seg_start = i + 1;
+                        }
+                    }
+                    '(' => depth_paren += 1,
+                    ')' => depth_paren = (depth_paren - 1).max(0),
+                    ';' if depth_brace == 0 && depth_paren == 0 => {
+                        let decl = inner[seg_start..i].trim();
+                        seg_start = i + 1;
+                        if decl.is_empty() || decl.contains('(') || decl.contains('{') {
+                            continue;
+                        }
+                        let clean = decl.split('=').next().unwrap_or(decl).trim();
+                        if let Some((_ty_s, fname)) = split_c_field_decl(clean)
+                            && !order_entry.contains(&fname)
+                        {
+                            order_entry.push(fname);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     pub fn record_c_typedef_structs(&mut self, language: &str, top_stmts: &[HirStmt]) {
         if !matches!(language, "c" | "cpp") {
             return;
@@ -552,6 +609,9 @@ pub fn build_workspace_summary(graph: &CodeGraph, workers: usize) -> WorkspaceSu
         }
         let mut structs = StructSchema::default();
         structs.record_classes(gf.language, &gf.hir.classes);
+        if gf.language == "cpp" {
+            structs.record_cpp_class_fields_from_src(&gf.hir.classes, &gf.source);
+        }
         structs.record_c_typedef_structs(gf.language, &gf.hir.top_stmts);
         structs.record_c_union_types(gf.language, &gf.source);
         let fmt_witnesses = if matches!(gf.language, "c" | "cpp") {
@@ -845,9 +905,14 @@ fn summarize_fn(
     let gf = sctx.gf;
     let language = gf.language;
     let source = gf.source.as_str();
+    let recovered_name = if language == "cpp" && f.name.is_empty() && class_name.is_some() {
+        recover_cpp_method_name(source, f.span)
+    } else {
+        None
+    };
     let mut sum = FnSummary {
         file_id: gf.file_id,
-        name: f.name.clone(),
+        name: recovered_name.unwrap_or_else(|| f.name.clone()),
         class_name,
         ..FnSummary::default()
     };
@@ -987,6 +1052,12 @@ fn summarize_fn(
     if let Some((ret_field, ret_key)) = detect_simple_receiver_field_return(&f.body) {
         sum.returns_field = Some(ret_field);
         sum.returns_field_key = ret_key;
+    } else if language == "cpp"
+        && let Some(ref cn) = sum.class_name
+        && let Some(order) = sctx.existing.structs.field_order.get(cn)
+        && let Some(ret_field) = detect_cpp_implicit_this_field_return(&f.body, order)
+    {
+        sum.returns_field = Some(ret_field);
     }
 
     // Record C++ reference-parameter out-values (`_43` flow variant: `goodG2BSource(int &data)` / `badSource(int &data)`).
@@ -2103,6 +2174,47 @@ fn detect_simple_receiver_field_return(stmts: &[HirStmt]) -> Option<(String, Opt
             }
             HirStmt::Block { stmts: inner, .. } => {
                 if let Some(f) = detect_simple_receiver_field_return(inner) {
+                    return Some(f);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn recover_cpp_method_name(source: &str, span: ironoak_hir::Span) -> Option<String> {
+    let start = (span.start as usize).min(source.len());
+    let end = (span.end as usize).min(source.len());
+    let mut seg = source.get(start..end).unwrap_or("");
+    if !seg.contains('(') {
+        let lb = start.saturating_sub(96);
+        seg = source.get(lb..end)?;
+    }
+    let brace = seg.find('{').unwrap_or(seg.len());
+    let header = &seg[..brace];
+    let lp = header.find('(')?;
+    let before = header[..lp].trim();
+    let tok = before
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .find(|t| !t.is_empty())?;
+    (tok.bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_'))
+    .then(|| tok.to_string())
+}
+
+fn detect_cpp_implicit_this_field_return(stmts: &[HirStmt], fields: &[String]) -> Option<String> {
+    for st in stmts {
+        match st {
+            HirStmt::Return {
+                value: Some(HirExpr::Ident { name, .. }),
+                ..
+            } if fields.iter().any(|f| f == name) => {
+                return Some(name.clone());
+            }
+            HirStmt::Block { stmts: inner, .. } => {
+                if let Some(f) = detect_cpp_implicit_this_field_return(inner, fields) {
                     return Some(f);
                 }
             }
