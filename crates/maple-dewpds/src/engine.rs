@@ -971,10 +971,26 @@ fn analyze_function(
         }
         let has_pp = fn_src.contains("#if") || fn_src.contains("#else") || fn_src.contains("#elif");
         env.suppress_uninit = has_pp || stmts_have_allcaps_macro(&f.body, &fae.ws.summaries);
+        let mut local_shadowed = BTreeSet::new();
+        for p in &f.params {
+            local_shadowed.insert(p.name.clone());
+        }
+        collect_local_decls_and_writes(&f.body, &mut local_shadowed);
         collect_addr_cond_and_for_assigned(&f.body, &mut env.addr_or_cond_assigned);
-        collect_branch_written_vars(&f.body, false, &mut env.written_in_any_branch);
+        collect_branch_written_vars(
+            &f.body,
+            false,
+            base_env,
+            &local_shadowed,
+            &mut env.written_in_any_branch,
+        );
         collect_freed_vars(&f.body, &mut env.fn_freed_vars);
-        collect_single_if_chain_written(&f.body, &mut env.single_if_chain_written);
+        collect_single_if_chain_written(
+            &f.body,
+            base_env,
+            &local_shadowed,
+            &mut env.single_if_chain_written,
+        );
         collect_index_written_bases(&f.body, &mut env.index_written_in_fn);
         collect_field_written_bases(&f.body, &mut env.field_written_in_fn);
         collect_unresolved_call_arg_vars(
@@ -1568,8 +1584,214 @@ fn collect_expr_addr_or_assign(expr: &HirExpr, in_cond: bool, out: &mut BTreeSet
     }
 }
 
-/// Collects variables written inside any `if` / `switch` / `for` / `while` branch (strict closed-function `uninit_read` gate).
-fn collect_branch_written_vars(stmts: &[HirStmt], in_branch: bool, out: &mut BTreeSet<String>) {
+/// Collects all local variable declarations and assignments in `stmts` so dead-branch
+/// folding in `collect_branch_written_vars` never mistakes a shadowed or mutated local
+/// for an immutable file-scope `static const` scalar.
+fn collect_local_decls_and_writes(stmts: &[HirStmt], out: &mut BTreeSet<String>) {
+    for st in stmts {
+        match st {
+            HirStmt::VarDecl {
+                target: HirTarget::Ident(n),
+                init,
+                ..
+            } => {
+                out.insert(n.clone());
+                if let Some(e) = init {
+                    collect_expr_writes(e, out);
+                }
+            }
+            HirStmt::Assign { target, value, .. } => {
+                if let HirTarget::Ident(n) = target {
+                    out.insert(n.clone());
+                }
+                collect_expr_writes(value, out);
+            }
+            HirStmt::Expr { expr, .. } => collect_expr_writes(expr, out),
+            HirStmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_expr_writes(cond, out);
+                collect_local_decls_and_writes(then_body, out);
+                collect_local_decls_and_writes(else_body, out);
+            }
+            HirStmt::Switch {
+                scrutinee,
+                arms,
+                default,
+                ..
+            } => {
+                collect_expr_writes(scrutinee, out);
+                for a in arms {
+                    collect_local_decls_and_writes(&a.body, out);
+                }
+                collect_local_decls_and_writes(default, out);
+            }
+            HirStmt::Loop {
+                init,
+                cond,
+                update,
+                body,
+                ..
+            } => {
+                if let Some(i) = init {
+                    collect_local_decls_and_writes(std::slice::from_ref(i.as_ref()), out);
+                }
+                if let Some(c) = cond {
+                    collect_expr_writes(c, out);
+                }
+                if let Some(u) = update {
+                    collect_local_decls_and_writes(std::slice::from_ref(u.as_ref()), out);
+                }
+                collect_local_decls_and_writes(body, out);
+            }
+            HirStmt::Block { stmts: body, .. } => {
+                collect_local_decls_and_writes(body, out);
+            }
+            HirStmt::Label {
+                stmt: Some(inner), ..
+            } => {
+                collect_local_decls_and_writes(std::slice::from_ref(inner.as_ref()), out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Evaluates an integer expression strictly from literals and immutable, non-shadowed
+/// file-scope constants in `base_env` (zero mutable globals, zero local variables).
+fn eval_immutable_base_const_num(
+    expr: &HirExpr,
+    base_env: &Env,
+    local_shadowed: &BTreeSet<String>,
+) -> Option<i128> {
+    match expr {
+        HirExpr::Lit {
+            value: HirLiteral::Int(n),
+            ..
+        } => Some(*n as i128),
+        HirExpr::Lit {
+            value: HirLiteral::Bool(b),
+            ..
+        } => Some(if *b { 1 } else { 0 }),
+        HirExpr::Ident { name, .. } if !local_shadowed.contains(name) => {
+            base_env.vars.get(name).and_then(|v| v.num.as_exact())
+        }
+        HirExpr::Unary {
+            op: UnaryOp::Neg,
+            operand,
+            ..
+        } => eval_immutable_base_const_num(operand, base_env, local_shadowed)
+            .and_then(i128::checked_neg),
+        HirExpr::Binary {
+            op, left, right, ..
+        } => {
+            let l = eval_immutable_base_const_num(left, base_env, local_shadowed)?;
+            let r = eval_immutable_base_const_num(right, base_env, local_shadowed)?;
+            match op {
+                BinOp::Add => l.checked_add(r),
+                BinOp::Sub => l.checked_sub(r),
+                BinOp::Mul => l.checked_mul(r),
+                BinOp::Div if r != 0 => l.checked_div(r),
+                BinOp::Mod if r != 0 => l.checked_rem(r),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Evaluates a branch condition strictly from literals and immutable file-scope constants
+/// in `base_env` so statically dead branches never pollute `written_in_any_branch`.
+fn eval_immutable_base_const_cond(
+    cond: &HirExpr,
+    base_env: &Env,
+    local_shadowed: &BTreeSet<String>,
+) -> Option<bool> {
+    match cond {
+        HirExpr::Lit {
+            value: HirLiteral::Bool(b),
+            ..
+        } => Some(*b),
+        HirExpr::Lit {
+            value: HirLiteral::Int(n),
+            ..
+        } => Some(*n != 0),
+        HirExpr::Ident { name, .. } if !local_shadowed.contains(name) => base_env
+            .vars
+            .get(name)
+            .and_then(|v| v.num.as_exact())
+            .map(|n| n != 0),
+        HirExpr::Unary {
+            op: UnaryOp::Not,
+            operand,
+            ..
+        } => eval_immutable_base_const_cond(operand, base_env, local_shadowed).map(|b| !b),
+        HirExpr::Binary {
+            op: BinOp::And,
+            left,
+            right,
+            ..
+        } => {
+            let l = eval_immutable_base_const_cond(left, base_env, local_shadowed);
+            if l == Some(false) {
+                return Some(false);
+            }
+            let r = eval_immutable_base_const_cond(right, base_env, local_shadowed);
+            match (l, r) {
+                (Some(true), Some(b)) => Some(b),
+                (_, Some(false)) => Some(false),
+                _ => None,
+            }
+        }
+        HirExpr::Binary {
+            op: BinOp::Or,
+            left,
+            right,
+            ..
+        } => {
+            let l = eval_immutable_base_const_cond(left, base_env, local_shadowed);
+            if l == Some(true) {
+                return Some(true);
+            }
+            let r = eval_immutable_base_const_cond(right, base_env, local_shadowed);
+            match (l, r) {
+                (Some(false), Some(b)) => Some(b),
+                (_, Some(true)) => Some(true),
+                _ => None,
+            }
+        }
+        HirExpr::Binary {
+            op, left, right, ..
+        } => {
+            let l = eval_immutable_base_const_num(left, base_env, local_shadowed)?;
+            let r = eval_immutable_base_const_num(right, base_env, local_shadowed)?;
+            match op {
+                BinOp::Eq => Some(l == r),
+                BinOp::Ne => Some(l != r),
+                BinOp::Lt => Some(l < r),
+                BinOp::Le => Some(l <= r),
+                BinOp::Gt => Some(l > r),
+                BinOp::Ge => Some(l >= r),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Collects variables written inside any reachable `if` / `switch` / `for` / `while` branch
+/// (strict closed-function `uninit_read` gate), pruning branches statically proved dead
+/// by immutable file-scope `const` / `static const` scalars in `base_env`.
+fn collect_branch_written_vars(
+    stmts: &[HirStmt],
+    in_branch: bool,
+    base_env: &Env,
+    local_shadowed: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
     for st in stmts {
         match st {
             HirStmt::Assign {
@@ -1589,32 +1811,65 @@ fn collect_branch_written_vars(stmts: &[HirStmt], in_branch: bool, out: &mut BTr
                 out.insert(n.clone());
             }
             HirStmt::If {
+                cond,
                 then_body,
                 else_body,
                 ..
-            } => {
-                collect_branch_written_vars(then_body, true, out);
-                collect_branch_written_vars(else_body, true, out);
-            }
+            } => match eval_immutable_base_const_cond(cond, base_env, local_shadowed) {
+                Some(true) => {
+                    collect_branch_written_vars(
+                        then_body,
+                        in_branch,
+                        base_env,
+                        local_shadowed,
+                        out,
+                    );
+                }
+                Some(false) => {
+                    collect_branch_written_vars(
+                        else_body,
+                        in_branch,
+                        base_env,
+                        local_shadowed,
+                        out,
+                    );
+                }
+                None => {
+                    collect_branch_written_vars(then_body, true, base_env, local_shadowed, out);
+                    collect_branch_written_vars(else_body, true, base_env, local_shadowed, out);
+                }
+            },
             HirStmt::Switch { arms, default, .. } => {
                 for a in arms {
-                    collect_branch_written_vars(&a.body, true, out);
+                    collect_branch_written_vars(&a.body, true, base_env, local_shadowed, out);
                 }
-                collect_branch_written_vars(default, true, out);
+                collect_branch_written_vars(default, true, base_env, local_shadowed, out);
             }
             HirStmt::Loop {
                 init, update, body, ..
             } => {
                 if let Some(i) = init {
-                    collect_branch_written_vars(std::slice::from_ref(i.as_ref()), true, out);
+                    collect_branch_written_vars(
+                        std::slice::from_ref(i.as_ref()),
+                        true,
+                        base_env,
+                        local_shadowed,
+                        out,
+                    );
                 }
                 if let Some(u) = update {
-                    collect_branch_written_vars(std::slice::from_ref(u.as_ref()), true, out);
+                    collect_branch_written_vars(
+                        std::slice::from_ref(u.as_ref()),
+                        true,
+                        base_env,
+                        local_shadowed,
+                        out,
+                    );
                 }
-                collect_branch_written_vars(body, true, out);
+                collect_branch_written_vars(body, true, base_env, local_shadowed, out);
             }
             HirStmt::Block { stmts: body, .. } => {
-                collect_branch_written_vars(body, in_branch, out);
+                collect_branch_written_vars(body, in_branch, base_env, local_shadowed, out);
             }
             _ => {}
         }
@@ -1677,28 +1932,80 @@ fn collect_freed_vars_expr(expr: &HirExpr, out: &mut BTreeSet<String>) {
 /// Collects variables whose conditional writes in the function occur inside strictly ONE
 /// top-level `if` / `if ... else if` chain (and zero loops or switches), guaranteeing 0 FP
 /// on correlated sequential `if (a) x = 1; if (!a) x = 2; use(x);` guards.
-fn collect_single_if_chain_written(stmts: &[HirStmt], out: &mut BTreeSet<String>) {
+fn collect_single_if_chain_written(
+    stmts: &[HirStmt],
+    base_env: &Env,
+    local_shadowed: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
     let mut if_chain_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut non_if_written: BTreeSet<String> = BTreeSet::new();
     for st in stmts {
         match st {
             HirStmt::If {
+                cond,
                 then_body,
                 else_body,
                 ..
             } => {
                 let mut w = BTreeSet::new();
-                collect_branch_written_vars(then_body, true, &mut w);
-                collect_branch_written_vars(else_body, true, &mut w);
+                match eval_immutable_base_const_cond(cond, base_env, local_shadowed) {
+                    Some(true) => {
+                        collect_branch_written_vars(
+                            then_body,
+                            true,
+                            base_env,
+                            local_shadowed,
+                            &mut w,
+                        );
+                    }
+                    Some(false) => {
+                        collect_branch_written_vars(
+                            else_body,
+                            true,
+                            base_env,
+                            local_shadowed,
+                            &mut w,
+                        );
+                    }
+                    None => {
+                        collect_branch_written_vars(
+                            then_body,
+                            true,
+                            base_env,
+                            local_shadowed,
+                            &mut w,
+                        );
+                        collect_branch_written_vars(
+                            else_body,
+                            true,
+                            base_env,
+                            local_shadowed,
+                            &mut w,
+                        );
+                    }
+                }
                 for name in w {
                     *if_chain_counts.entry(name).or_insert(0) += 1;
                 }
             }
             HirStmt::Switch { arms, default, .. } => {
                 for a in arms {
-                    collect_branch_written_vars(&a.body, true, &mut non_if_written);
+                    collect_branch_written_vars(
+                        &a.body,
+                        true,
+                        base_env,
+                        local_shadowed,
+                        &mut non_if_written,
+                    );
                 }
-                collect_branch_written_vars(default, true, &mut non_if_written);
+                collect_branch_written_vars(
+                    default,
+                    true,
+                    base_env,
+                    local_shadowed,
+                    &mut non_if_written,
+                );
             }
             HirStmt::Loop {
                 init, update, body, ..
@@ -1707,6 +2014,8 @@ fn collect_single_if_chain_written(stmts: &[HirStmt], out: &mut BTreeSet<String>
                     collect_branch_written_vars(
                         std::slice::from_ref(i.as_ref()),
                         true,
+                        base_env,
+                        local_shadowed,
                         &mut non_if_written,
                     );
                 }
@@ -1714,13 +2023,27 @@ fn collect_single_if_chain_written(stmts: &[HirStmt], out: &mut BTreeSet<String>
                     collect_branch_written_vars(
                         std::slice::from_ref(u.as_ref()),
                         true,
+                        base_env,
+                        local_shadowed,
                         &mut non_if_written,
                     );
                 }
-                collect_branch_written_vars(body, true, &mut non_if_written);
+                collect_branch_written_vars(
+                    body,
+                    true,
+                    base_env,
+                    local_shadowed,
+                    &mut non_if_written,
+                );
             }
             HirStmt::Block { stmts: inner, .. } => {
-                collect_branch_written_vars(inner, true, &mut non_if_written);
+                collect_branch_written_vars(
+                    inner,
+                    true,
+                    base_env,
+                    local_shadowed,
+                    &mut non_if_written,
+                );
             }
             _ => {}
         }
@@ -2027,6 +2350,108 @@ fn expr_has_neg_check(expr: &HirExpr) -> bool {
     }
 }
 
+/// Parses the source gap between two adjacent Python `HirStmt::Expr` statements when a
+/// parenthesized or multiline augmented assignment (`target += (\n expr \n)`) splits into
+/// `(lhs, rhs)`. Accepts only an augmented-assignment operator followed by whitespace,
+/// opening parens, line continuations, or `# ...` comments.
+fn parse_python_aug_assign_gap(gap: &str) -> Option<AssignOp> {
+    let trimmed = gap.trim_start_matches([' ', '\t']);
+    let (op, rest) = if let Some(r) = trimmed.strip_prefix("+=") {
+        (AssignOp::AddAssign, r)
+    } else if let Some(r) = trimmed.strip_prefix("-=") {
+        (AssignOp::SubAssign, r)
+    } else if let Some(r) = trimmed.strip_prefix("*=") {
+        (AssignOp::MulAssign, r)
+    } else if let Some(r) = trimmed.strip_prefix("//=") {
+        (AssignOp::DivAssign, r)
+    } else if let Some(r) = trimmed.strip_prefix("/=") {
+        (AssignOp::DivAssign, r)
+    } else {
+        let r = trimmed.strip_prefix("%=")?;
+        (AssignOp::ModAssign, r)
+    };
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' | b'(' | b'\\' => i += 1,
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(op)
+}
+
+/// Converts a pure-syntax lvalue expression into its corresponding `HirTarget`.
+fn expr_to_hir_target(expr: &HirExpr) -> Option<HirTarget> {
+    match expr {
+        HirExpr::Ident { name, .. } => Some(HirTarget::Ident(name.clone())),
+        HirExpr::Field { base, field, .. } => Some(HirTarget::Field {
+            base: base.clone(),
+            field: field.clone(),
+        }),
+        HirExpr::Index { base, index, .. } => Some(HirTarget::Index {
+            base: base.clone(),
+            index: index.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// Returns `true` iff `gap` between a type identifier and variable identifier in C/C++
+/// consists exclusively of pointer/reference declarators (`*`, `**`, `* &`) and C/C++
+/// cv-qualifiers (`const`/`volatile`), with at least one `*` and no statement delimiters.
+fn is_c_ptr_decl_gap(gap: &str) -> bool {
+    if gap.contains('\n') || gap.contains('\r') || !gap.contains('*') {
+        return false;
+    }
+    let mut saw_star = false;
+    let mut saw_any = false;
+    for tok in gap.split_whitespace() {
+        saw_any = true;
+        if tok.bytes().all(|b| b == b'*' || b == b'&') {
+            if tok.contains('*') {
+                saw_star = true;
+            }
+        } else if !is_c_const_or_static_kw(tok) && !is_c_volatile_kw(tok) {
+            return false;
+        }
+    }
+    saw_any && saw_star
+}
+
+/// Verifies that nothing on the same statement before `start` looks like an expression operator,
+/// permitting only whitespace, leading C/C++ type/storage keywords, and `::` scope prefixes.
+fn is_c_decl_line_prefix_clean(source: &str, start: usize) -> bool {
+    let bytes = source.as_bytes();
+    let end = start.min(bytes.len());
+    let mut p = end;
+    while p > 0 {
+        let b = bytes[p - 1];
+        if matches!(b, b'\n' | b';' | b'{') {
+            break;
+        }
+        p -= 1;
+    }
+    let prefix = &bytes[p..end];
+    let mut i = 0usize;
+    while i < prefix.len() {
+        let b = prefix[i];
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b' ' | b'\t' | b'\r') {
+            i += 1;
+        } else if b == b':' && i + 1 < prefix.len() && prefix[i + 1] == b':' {
+            i += 2;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn exec_stmts(stmts: &[HirStmt], env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
     let has_goto = stmts.iter().any(|s| matches!(s, HirStmt::Goto { .. }));
     let label_pos: BTreeMap<&str, usize> = if has_goto {
@@ -2128,8 +2553,91 @@ pub fn exec_stmts(stmts: &[HirStmt], env: &mut Env, ctx: &mut AnalyzeContext<'_>
             continue;
         }
 
-        // Pure syntactic C macro-header loop detection.
+        // Python parenthesized augmented assignment (`target += (\n expr \n)`, `obj.f += (...)`,
+        // `d[k] += (...)`, including nested parens/comments) lowers as two consecutive `HirStmt::Expr`s.
+        if ctx.language == "python"
+            && let HirStmt::Expr {
+                expr: lhs_expr,
+                span: s1,
+            } = st
+            && let Some(HirStmt::Expr {
+                expr: rhs_expr,
+                span: s2,
+            }) = stmts.get(idx + 1)
+            && s1.end <= s2.start
+            && let Some(gap) = ctx
+                .graph_file
+                .source
+                .get(s1.end as usize..s2.start as usize)
+            && let Some(aug_op) = parse_python_aug_assign_gap(gap)
+            && let Some(target) = expr_to_hir_target(lhs_expr)
+        {
+            exec_assign(
+                &target,
+                aug_op,
+                rhs_expr,
+                Span {
+                    start: s1.start,
+                    end: s2.end,
+                },
+                env,
+                ctx,
+            );
+            idx += 2;
+            continue;
+        }
+
+        // Pure syntactic C macro-header loop detection & C/C++ pointer-declaration recovery.
         if matches!(ctx.language, "c" | "cpp") {
+            // ISO C/C++ pointer declaration lowered as 3 consecutive `HirStmt::Expr` statements
+            // (`FILE *pFile = NULL;`, `int64_t * &dataRef = data;`, `MyType *p = alloc(...);`).
+            // In ISO C/C++, `A * B = C` is never a valid multiplication expression (prvalue LHS).
+            if let HirStmt::Expr {
+                expr: lhs_ty_expr,
+                span: s1,
+            } = st
+                && matches!(lhs_ty_expr, HirExpr::Ident { .. } | HirExpr::Field { .. })
+                && let Some(HirStmt::Expr {
+                    expr: HirExpr::Ident { name: var_name, .. },
+                    span: s2,
+                }) = stmts.get(idx + 1)
+                && let Some(HirStmt::Expr {
+                    expr: init_expr,
+                    span: s3,
+                }) = stmts.get(idx + 2)
+                && s1.end <= s2.start
+                && s2.end <= s3.start
+                && let Some(ty_src) = ctx
+                    .graph_file
+                    .source
+                    .get(s1.start as usize..s1.end as usize)
+                && let Some(gap1) = ctx
+                    .graph_file
+                    .source
+                    .get(s1.end as usize..s2.start as usize)
+                && let Some(gap2) = ctx
+                    .graph_file
+                    .source
+                    .get(s2.end as usize..s3.start as usize)
+                && is_c_ptr_decl_gap(gap1)
+                && gap2.trim() == "="
+                && is_c_decl_line_prefix_clean(&ctx.graph_file.source, s1.start as usize)
+            {
+                let ty_str = format!("{} {}", ty_src.trim(), gap1.trim());
+                let synth = HirStmt::VarDecl {
+                    target: HirTarget::Ident(var_name.clone()),
+                    ty: Some(ty_str),
+                    init: Some(init_expr.clone()),
+                    is_const: false,
+                    span: Span {
+                        start: s1.start,
+                        end: s3.end,
+                    },
+                };
+                exec_stmt(&synth, env, ctx);
+                idx += 3;
+                continue;
+            }
             if let HirStmt::Expr {
                 expr: HirExpr::Call { args, .. },
                 ..
@@ -3569,6 +4077,17 @@ fn exec_go_tuple_bind(
                 v0.checked_lower_nonneg = false;
                 v0.checked_upper = false;
                 v0.checked_nonzero = false;
+                // Go `(T, error)` fallible-decoder law:
+                // Total sanitizers in Go return a single `string`, whereas 1-arg qualified
+                // `(T, error)` calls with explicitly discarded error (`v, _ := pkg.Fn(fresh_ext)`)
+                // are fallible decoders/parsers — preserve raw `FreshExt` string provenance.
+                if err_is_blank
+                    && a0.is_local_fresh_ext
+                    && matches!(callee.as_ref(), HirExpr::Field { .. })
+                {
+                    v0.str_val = a0.str_val;
+                    v0.is_local_fresh_ext = true;
+                }
             }
         }
     }
