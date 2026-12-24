@@ -1654,18 +1654,6 @@ fn run_flow_pass(
 ) -> (ContractValue, FlowPassMeta) {
     let u = ctx.unit;
     let mut env: BTreeMap<String, FlowVal> = BTreeMap::new();
-    if let Some(consts) = ctx.str_consts {
-        for (k, v) in consts {
-            env.insert(k.clone(), FlowVal::from_const(v.clone()));
-        }
-    }
-    if let Some(repls) = ctx.replacers {
-        for (k, r) in repls {
-            let mut fv = FlowVal::unknown();
-            fv.replacer = Some(*r);
-            env.insert(k.clone(), fv);
-        }
-    }
     for (idx, p) in u.params.iter().enumerate() {
         let mut fv = FlowVal::from_param(idx);
         if let Some(ds) = u.default_str_params.get(&idx) {
@@ -1948,7 +1936,20 @@ fn eval_flow_expr(
             value: HirLiteral::Regex { pattern, .. },
             ..
         } => FlowVal::from_regex(pattern.clone()),
-        HirExpr::Ident { name, .. } => env.get(name).cloned().unwrap_or_else(FlowVal::unknown),
+        HirExpr::Ident { name, .. } => {
+            if let Some(v) = env.get(name) {
+                return v.clone();
+            }
+            if let Some(s) = ctx.str_consts.and_then(|m| m.get(name)) {
+                return FlowVal::from_const(s.clone());
+            }
+            if let Some(r) = ctx.replacers.and_then(|m| m.get(name)) {
+                let mut fv = FlowVal::unknown();
+                fv.replacer = Some(*r);
+                return fv;
+            }
+            FlowVal::unknown()
+        }
         HirExpr::Cast { expr: inner, .. }
         | HirExpr::Deref { expr: inner, .. }
         | HirExpr::AddressOf { expr: inner, .. }
@@ -2668,8 +2669,15 @@ fn bind_flow_target(
     }
 }
 
+/// DoS cap on constant-string folding inside the offline contract compiler
+/// (prevents exponential `b = a + a; ...` constant-doubling bombs like Go `issue78346.go`).
+const MAX_CONTRACT_CONST_STR_BYTES: usize = 4_096;
+
 fn concat_flow(a: &FlowVal, b: &FlowVal) -> FlowVal {
     if let (Some(sa), Some(sb)) = (&a.const_str, &b.const_str) {
+        if sa.len().saturating_add(sb.len()) > MAX_CONTRACT_CONST_STR_BYTES {
+            return FlowVal::unknown();
+        }
         return FlowVal::from_const(format!("{sa}{sb}"));
     }
     if a.param_mask == 0 && a.recv_field.is_none() {
@@ -4450,6 +4458,9 @@ fn eval_const_str_concat(expr: &HirExpr, consts: &BTreeMap<String, String>) -> O
         } => {
             let mut l = eval_const_str_concat(left, consts)?;
             let r = eval_const_str_concat(right, consts)?;
+            if l.len().saturating_add(r.len()) > MAX_CONTRACT_CONST_STR_BYTES {
+                return None;
+            }
             l.push_str(&r);
             Some(l)
         }

@@ -9015,3 +9015,80 @@ class Wave2CsEscaped {
         "Expected 0 FP when only escaped '{{0}}' literal appears (not a real format witness); got: {ce:?}"
     );
 }
+
+#[test]
+fn loop32_placement_new_zero_leak_and_string_concat_dos_cap() {
+    // 1. ISO C++ [expr.new]: heap-backed placement `new(data) Class` constructs in-place inside
+    //    existing `malloc` storage `data` and must NEVER emit a false `CWE-401` memory leak.
+    let cpp_placement = r#"
+class OneIntClass { public: int intOne; };
+void goodB2G() {
+    char * data = (char *)malloc(sizeof(OneIntClass));
+    if (data == NULL) { exit(-1); }
+    {
+        OneIntClass * classOne = new(data) OneIntClass;
+        classOne->intOne = 5;
+        printIntLine(classOne->intOne);
+        free(data);
+    }
+}
+"#;
+    let cp = scan_one("placement_new_heap_good.cpp", "cpp", cpp_placement);
+    assert!(
+        cp.is_empty(),
+        "Heap-backed C++ placement new(data) must yield 0 CWE-401 FPs; got: {cp:?}"
+    );
+
+    // 2. Exponential string-concatenation DoS bomb (`issue78346`-style 31-doubling const chain +
+    //    tainted template doubling) must finish in milliseconds with bounded memory!
+    let go_bomb = r#"
+package p
+const (
+    a = "x"
+    b = a + a
+    c = b + b
+    d = c + c
+    e = d + d
+    f = e + e
+    g = f + f
+    h = g + g
+    i = h + h
+    j = i + i
+    k = j + j
+    l = k + k
+    m = l + l
+    n = m + m
+    o = n + n
+    p = o + o
+    q = p + p
+    r = q + q
+    s = r + r
+    t = s + s
+    u = t + t
+    v = u + u
+    w = v + v
+    x = w + w
+    y = x + x
+    z = y + y
+    A = z + z
+    B = A + A
+    C = B + B
+    D = C + C
+    E = D + D
+)
+func handler(req string) string {
+    t0 := "prefix:" + req
+    t1 := t0 + t0
+    t2 := t1 + t1
+    t3 := t2 + t2
+    t4 := t3 + t3
+    t5 := t4 + t4
+    t6 := t5 + t5
+    t7 := t6 + t6
+    t8 := t7 + t7
+    return E + t8
+}
+"#;
+    let gb = scan_one("issue78346_bomb.go", "go", go_bomb);
+    assert!(gb.is_empty());
+}

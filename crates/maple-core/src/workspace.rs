@@ -436,57 +436,94 @@ pub fn build_from_memory(
         };
     }
 
-    let parse_inputs: Vec<(Language<'static>, &str)> = prepared
-        .iter()
-        .map(|(_, _, s, _, l)| (*l, s.as_str()))
-        .collect();
-    let max_len = parse_inputs.iter().map(|(_, s)| s.len()).max().unwrap_or(0);
-    let pcfg = ParallelConfig {
-        max_workers: cfg.max_workers,
-        limits: Limits::for_source_len(max_len),
-        ..ParallelConfig::default()
+    // Partition oversized outlier files (> 256 KiB, e.g. multi-MB generated tables) from normal
+    // source files so `Limits::for_source_len(max_len)` does not multiply a 400 MB parser arena
+    // across every worker thread when 99.9% of files are tiny.
+    const LARGE_FILE_SPLIT_BYTES: usize = 256 * 1024;
+    let lower_one = |orig_idx: usize, tree_res: Result<ironoak::Tree, ironoak::Error>| {
+        let (ref path, lang_name, ref src, _, _) = prepared[orig_idx];
+        match tree_res {
+            Ok(tree) => {
+                let mut hir = lower_to_hir(lang_name, &tree, src);
+                if lang_name == "c"
+                    && hir.functions.is_empty()
+                    && let Some(recovered) = recover_c_hir(src)
+                {
+                    hir = recovered;
+                } else if lang_name == "cpp"
+                    && hir.functions.is_empty()
+                    && hir.classes.is_empty()
+                    && let Some(recovered) = recover_cpp_namespace_hir(src)
+                {
+                    hir = recovered;
+                }
+                let ir = lower_tree(FileId(orig_idx as u32), path.clone(), lang_name, &tree);
+                (hir, ir)
+            }
+            Err(_) => (
+                HirFile::new(lang_name),
+                FileIr {
+                    file: FileId(orig_idx as u32),
+                    path: path.clone(),
+                    language: lang_name,
+                    byte_len: src.len(),
+                    parse_errors: 1,
+                    scopes: Vec::new(),
+                    symbols: Vec::new(),
+                    imports: Vec::new(),
+                    calls: Vec::new(),
+                    bindings: Vec::new(),
+                    strings: Vec::new(),
+                    cfgs: Vec::new(),
+                },
+            ),
+        }
     };
 
-    let lowered: Vec<(HirFile, FileIr)> =
-        parse_polyglot_map(&parse_inputs, pcfg, |idx, tree_res| {
-            let (ref path, lang_name, ref src, _, _) = prepared[idx];
-            match tree_res {
-                Ok(tree) => {
-                    let mut hir = lower_to_hir(lang_name, &tree, src);
-                    if lang_name == "c"
-                        && hir.functions.is_empty()
-                        && let Some(recovered) = recover_c_hir(src)
-                    {
-                        hir = recovered;
-                    } else if lang_name == "cpp"
-                        && hir.functions.is_empty()
-                        && hir.classes.is_empty()
-                        && let Some(recovered) = recover_cpp_namespace_hir(src)
-                    {
-                        hir = recovered;
-                    }
-                    let ir = lower_tree(FileId(idx as u32), path.clone(), lang_name, &tree);
-                    (hir, ir)
-                }
-                Err(_) => (
-                    HirFile::new(lang_name),
-                    FileIr {
-                        file: FileId(idx as u32),
-                        path: path.clone(),
-                        language: lang_name,
-                        byte_len: src.len(),
-                        parse_errors: 1,
-                        scopes: Vec::new(),
-                        symbols: Vec::new(),
-                        imports: Vec::new(),
-                        calls: Vec::new(),
-                        bindings: Vec::new(),
-                        strings: Vec::new(),
-                        cfgs: Vec::new(),
-                    },
-                ),
-            }
+    let mut normal_indices: Vec<usize> = Vec::with_capacity(prepared.len());
+    let mut large_indices: Vec<usize> = Vec::new();
+    let mut normal_max_len = 0usize;
+    for (idx, (_, _, src, _, _)) in prepared.iter().enumerate() {
+        if src.len() > LARGE_FILE_SPLIT_BYTES {
+            large_indices.push(idx);
+        } else {
+            normal_max_len = normal_max_len.max(src.len());
+            normal_indices.push(idx);
+        }
+    }
+
+    let mut lowered_slots: Vec<Option<(HirFile, FileIr)>> =
+        (0..prepared.len()).map(|_| None).collect();
+
+    if !normal_indices.is_empty() {
+        let normal_inputs: Vec<(Language<'static>, &str)> = normal_indices
+            .iter()
+            .map(|&idx| (prepared[idx].4, prepared[idx].2.as_str()))
+            .collect();
+        let pcfg = ParallelConfig {
+            max_workers: cfg.max_workers,
+            limits: Limits::for_source_len(normal_max_len),
+            ..ParallelConfig::default()
+        };
+        let normal_out = parse_polyglot_map(&normal_inputs, pcfg, |local_idx, tree_res| {
+            lower_one(normal_indices[local_idx], tree_res)
         });
+        for (orig_idx, item) in normal_indices.into_iter().zip(normal_out) {
+            lowered_slots[orig_idx] = Some(item);
+        }
+    }
+
+    for orig_idx in large_indices {
+        let (_, _, ref src, _, lang) = prepared[orig_idx];
+        let mut parser = ironoak::Parser::with_limits(lang, Limits::for_source_len(src.len()));
+        let tree_res = parser.parse(src);
+        lowered_slots[orig_idx] = Some(lower_one(orig_idx, tree_res));
+    }
+
+    let lowered: Vec<(HirFile, FileIr)> = lowered_slots
+        .into_iter()
+        .map(|slot| slot.expect("every prepared file lowered"))
+        .collect();
 
     let mut files = Vec::with_capacity(prepared.len());
     let mut ir_files = Vec::with_capacity(prepared.len());

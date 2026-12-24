@@ -1368,21 +1368,62 @@ impl StringTemplate {
     }
 
     pub fn concat(&self, other: &Self) -> Self {
+        /// Soundness & DoS cap: prevents exponential string-doubling bombs (`b = a + a; ...`)
+        /// from exhausting gigabytes of RAM by widening oversized constants/templates soundly
+        /// to `Self::Unknown` while preserving exact `DualAlphabet` and `Provenance`.
+        const MAX_CONST_STR_BYTES: usize = 16_384;
+        const MAX_TEMPLATE_SEGS: usize = 64;
+
         if let (Self::Const(a), Self::Const(b)) = (self, other) {
+            if a.len().saturating_add(b.len()) > MAX_CONST_STR_BYTES {
+                return Self::Unknown {
+                    alphabet: DualAlphabet::from_literal(a).join(DualAlphabet::from_literal(b)),
+                    provenance: Provenance::Const,
+                    excluded: BTreeSet::new(),
+                    passed_opaque_call: false,
+                    param_idx: None,
+                };
+            }
             return Self::Const(format!("{a}{b}"));
         }
         let mut segs = Vec::new();
         self.push_segs(&mut segs);
         other.push_segs(&mut segs);
         let mut merged: Vec<TemplateSeg> = Vec::with_capacity(segs.len());
+        let mut total_lit_bytes = 0usize;
         for seg in segs {
             if let (Some(TemplateSeg::Lit(prev)), TemplateSeg::Lit(next)) =
                 (merged.last_mut(), &seg)
             {
-                prev.push_str(next);
+                if prev.len().saturating_add(next.len()) <= MAX_CONST_STR_BYTES {
+                    prev.push_str(next);
+                    total_lit_bytes = total_lit_bytes.saturating_add(next.len());
+                } else {
+                    total_lit_bytes = MAX_CONST_STR_BYTES.saturating_add(1);
+                }
             } else {
+                if let TemplateSeg::Lit(ref s) = seg {
+                    total_lit_bytes = total_lit_bytes.saturating_add(s.len());
+                }
                 merged.push(seg);
             }
+        }
+        if merged.len() > MAX_TEMPLATE_SEGS || total_lit_bytes > MAX_CONST_STR_BYTES {
+            let self_const = matches!(self, Self::Const(_) | Self::ConstSet(_));
+            let other_const = matches!(other, Self::Const(_) | Self::ConstSet(_));
+            let passed_opaque_call = match (self_const, other_const) {
+                (false, true) => self.passed_opaque_call(),
+                (true, false) => other.passed_opaque_call(),
+                (false, false) => self.passed_opaque_call() && other.passed_opaque_call(),
+                (true, true) => false,
+            };
+            return Self::Unknown {
+                alphabet: self.alphabet().join(other.alphabet()),
+                provenance: self.provenance().join(other.provenance()),
+                excluded: BTreeSet::new(),
+                passed_opaque_call,
+                param_idx: None,
+            };
         }
         if merged.len() == 1
             && let TemplateSeg::Lit(s) = &merged[0]

@@ -942,4 +942,68 @@ def safe_plain(req):
             .is_some(),
         "embedded archive must contain Laravel Redirector::away"
     );
+
+    // Exponential constant-doubling DoS bomb (`issue78346`-style) must compile in milliseconds
+    // with bounded memory (no OOM in `eval_const_str_concat` or `concat_flow`).
+    let go_bomb = r#"
+package bomb
+const (
+    a = "x"
+    b = a + a
+    c = b + b
+    d = c + c
+    e = d + d
+    f = e + e
+    g = f + f
+    h = g + g
+    i = h + h
+    j = i + i
+    k = j + j
+    l = k + k
+    m = l + l
+    n = m + m
+    o = n + n
+    p = o + o
+    q = p + p
+    r = q + q
+    s = r + r
+    t = s + s
+    u = t + t
+    v = u + u
+    w = v + v
+    x = w + w
+    y = x + x
+    z = y + y
+    A = z + z
+    B = A + A
+    C = B + B
+    D = C + C
+    E = D + D
+)
+func Exported() string {
+    s0 := "y"
+    s1 := s0 + s0
+    s2 := s1 + s1
+    s3 := s2 + s2
+    s4 := s3 + s3
+    s5 := s4 + s4
+    s6 := s5 + s5
+    s7 := s6 + s6
+    s8 := s7 + s7
+    s9 := s8 + s8
+    s10 := s9 + s9
+    s11 := s10 + s10
+    s12 := s11 + s11
+    s13 := s12 + s12
+    s14 := s13 + s13
+    s15 := s14 + s14
+    return E + s15
+}
+"#;
+    let bomb_graph = build_from_memory(
+        vec![("bomb/bomb.go".to_string(), "go", go_bomb.to_string())],
+        &ScanConfig::default(),
+    );
+    let bomb_arc = compile_graph(&bomb_graph, None, Some("example/bomb"), None, "bomb");
+    assert!(bomb_arc.records.is_empty());
 }

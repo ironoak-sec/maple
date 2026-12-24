@@ -12960,14 +12960,25 @@ fn eval_call(
         } else {
             None
         };
-        let is_stack_placement_new =
-            matches!(ctx.language, "c" | "cpp") && is_cpp_stack_placement_new_src(raw_src, env);
+        let placement_buf = if matches!(ctx.language, "c" | "cpp") {
+            cpp_placement_new_buf_ident(raw_src)
+        } else {
+            None
+        };
+        let is_stack_placement_new = placement_buf
+            .and_then(|buf| env.vars.get(buf))
+            .is_some_and(|bv| bv.alloc_origin == AllocOrigin::Stack || bv.may_be_non_heap);
         if matches!(ctx.language, "c" | "cpp") {
             out.is_pointer = true;
             if is_stack_placement_new {
                 out.is_heap_alloc = false;
                 out.alloc_origin = AllocOrigin::Stack;
                 out.may_be_non_heap = true;
+            } else if placement_buf.is_some() {
+                // ISO C++ [expr.new]: placement `new(buf) Type` constructs in-place inside
+                // existing storage `buf` and never creates an independently owned heap allocation.
+                out.is_heap_alloc = false;
+                out.live_heap_on_feasible_path = false;
             } else {
                 out.is_heap_alloc = true;
                 out.live_heap_on_feasible_path = true;
@@ -16992,33 +17003,37 @@ fn try_exec_cpp_ref_alias_stmt(raw: &str, env: &mut Env) -> bool {
     true
 }
 
-/// Detects ISO C++ §5.3.4 placement-new expression `new(buf) Type` backed by a local stack/non-heap
-/// buffer (pure syntax: `<kw>(<buf_ident>) <Type>`, zero keyword string literals).
-fn is_cpp_stack_placement_new_src(raw_expr: &str, env: &Env) -> bool {
+/// Extracts the placement-buffer identifier `<buf_ident>` from an ISO C++ `[expr.new]`
+/// placement-new expression `<kw>(<buf_ident>) <Type>` (pure syntax, zero keyword literals).
+fn cpp_placement_new_buf_ident(raw_expr: &str) -> Option<&str> {
     let trimmed = raw_expr.trim().trim_end_matches(';').trim();
     let after_kw = trimmed
         .trim_start_matches(|c: char| c.is_ascii_alphabetic())
         .trim_start();
     if after_kw.len() == trimmed.len() || !after_kw.starts_with('(') {
-        return false;
+        return None;
     }
-    let Some(rp) = after_kw.find(')') else {
-        return false;
-    };
+    let rp = after_kw.find(')')?;
     let buf_tok = after_kw[1..rp].trim();
     let tail = after_kw[rp + 1..].trim();
     if buf_tok.is_empty() || tail.is_empty() {
-        return false;
+        return None;
     }
     let first_tail_tok = tail
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .next()
         .unwrap_or("");
     if first_tail_tok.is_empty() {
-        return false;
+        return None;
     }
-    env.vars
-        .get(buf_tok)
+    Some(buf_tok)
+}
+
+/// Detects ISO C++ §5.3.4 placement-new expression `new(buf) Type` backed by a local stack/non-heap
+/// buffer (pure syntax: `<kw>(<buf_ident>) <Type>`, zero keyword string literals).
+fn is_cpp_stack_placement_new_src(raw_expr: &str, env: &Env) -> bool {
+    cpp_placement_new_buf_ident(raw_expr)
+        .and_then(|buf_tok| env.vars.get(buf_tok))
         .is_some_and(|bv| bv.alloc_origin == AllocOrigin::Stack || bv.may_be_non_heap)
 }
 
