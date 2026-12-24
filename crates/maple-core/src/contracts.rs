@@ -8,6 +8,7 @@
 //! - Optional deterministic relative-path symbol table for human/auditor inspection (`--dump`).
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 
 /// Numeric binary header magic (`'M' 'A' 'P' 'C'`).
 pub const MAPC_MAGIC: u32 = 0x4D41_5043;
@@ -699,6 +700,17 @@ impl ContractArchive {
         }
         out
     }
+}
+
+/// Loads the single-binary embedded `MAPC1` archive compiled offline from real open-source
+/// standard libraries and web frameworks (`crates/maple-core/data/stdlib_frameworks.mapc`).
+/// Decoded once lazily via `OnceLock` (`#![forbid(unsafe_code)]`, zero third-party deps).
+pub fn default_embedded_contracts() -> Arc<ContractArchive> {
+    static EMBEDDED: OnceLock<Arc<ContractArchive>> = OnceLock::new();
+    Arc::clone(EMBEDDED.get_or_init(|| {
+        let bytes = include_bytes!("../data/stdlib_frameworks.mapc");
+        Arc::new(ContractArchive::from_bytes(bytes).unwrap_or_else(|_| ContractArchive::default()))
+    }))
 }
 
 fn write_str_u16(dst: &mut Vec<u8>, s: &str) {

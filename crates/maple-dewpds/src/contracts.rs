@@ -17,13 +17,16 @@ use ironoak_hir::{
 use ironoak_ir::{FileId, ImportTarget};
 use maple_core::axioms::{
     is_class_ctor_name, is_go_error_ty, is_null_ident, is_receiver_ident,
-    is_rfc9110_location_header, is_shell_vector_bin, is_shell_vector_flag,
+    is_rfc6265_httponly_or_samesite, is_rfc6265_secure_attr, is_rfc6265_set_cookie_key,
+    is_rfc9110_location_header, is_rfc9110_text_html_mime, is_shell_vector_bin,
+    is_shell_vector_flag,
 };
 use maple_core::{
     CONTRACT_KIND_CLASS_CTOR, CONTRACT_KIND_MODULE_FN, CONTRACT_KIND_TYPE_METHOD, CodeGraph,
     ContractArchive, ContractKey, ContractSymbolMeta, ContractValue, FLAG_PROVEN_PASSTHROUGH,
     FLAG_PROVEN_SANITIZER, FLAG_PROVEN_SINK, FLAG_RETURNS_ERR_TUPLE, FLAG_STRIP_SLASH, GraphFile,
-    SINK_CMDI, SINK_OPEN_REDIRECT, ScanConfig, build_from_paths, collect_paths, contract_lang_id,
+    SINK_CMDI, SINK_INSECURE_COOKIE, SINK_OPEN_REDIRECT, SINK_XSS_HTML, ScanConfig,
+    build_from_paths, collect_paths, contract_lang_id,
 };
 
 use crate::domain::{AbstractVal, CharSet};
@@ -224,8 +227,33 @@ impl FileImportMap {
                         continue;
                     }
                     if orig.is_empty() || orig == raw_mod || lang == "go" {
-                        out.module_aliases
-                            .insert(local.to_string(), raw_mod.to_string());
+                        if matches!(lang, "php" | "php_only") {
+                            let clean = raw_mod.trim_start_matches('\\');
+                            if let Some((ns, leaf)) = clean.rsplit_once('\\') {
+                                out.symbol_aliases
+                                    .insert(local.to_string(), (ns.to_string(), leaf.to_string()));
+                            }
+                        } else {
+                            out.module_aliases
+                                .insert(local.to_string(), raw_mod.to_string());
+                        }
+                    } else if matches!(lang, "php" | "php_only") {
+                        let clean_mod = raw_mod.trim_start_matches('\\');
+                        let clean_orig = orig.trim_start_matches('\\');
+                        if let Some((ns, leaf)) = clean_orig.rsplit_once('\\') {
+                            out.symbol_aliases
+                                .insert(local.to_string(), (ns.to_string(), leaf.to_string()));
+                        } else if let Some((ns, leaf)) = clean_mod.rsplit_once('\\')
+                            && leaf == clean_orig
+                        {
+                            out.symbol_aliases
+                                .insert(local.to_string(), (ns.to_string(), leaf.to_string()));
+                        } else {
+                            out.symbol_aliases.insert(
+                                local.to_string(),
+                                (clean_mod.to_string(), clean_orig.to_string()),
+                            );
+                        }
                     } else {
                         out.symbol_aliases
                             .insert(local.to_string(), (raw_mod.to_string(), orig.to_string()));
@@ -444,6 +472,10 @@ fn extract_qual_chain(expr: &HirExpr) -> Option<String> {
             let prefix = extract_qual_chain(base)?;
             Some(format!("{prefix}.{field}"))
         }
+        HirExpr::Call { callee, args, .. } if args.is_empty() => {
+            let prefix = extract_qual_chain(callee)?;
+            Some(format!("{prefix}()"))
+        }
         _ => None,
     }
 }
@@ -587,6 +619,12 @@ struct UnitSummary {
     /// Optional arity-specialized summaries (e.g. `html.escape(s)` arity 1 vs `html.escape(s, q)` arity 2,
     /// or `res.redirect(url)` arity 1 vs `res.redirect(status, url)` arity 2).
     variants: Vec<(u8, u8, ContractValue)>,
+    /// Out-buffer passthrough `(dst_param_idx, src_param_idx, hops)` proven by bit-packing decoder algebra.
+    outbuf_dst_src: Option<(u8, u8, u16)>,
+    /// Parametric regex-substitution helper `(regex_param_idx, str_param_idx)` (e.g. Ruby `_decode_uri_component`).
+    regex_sub_params: Option<(u8, u8)>,
+    /// True iff this constructor stores param 0 onto a receiver field (`self.body`/`self.content`).
+    stores_param0_on_recv: bool,
 }
 
 /// Compiles a pre-parsed `CodeGraph` into a `ContractArchive` using 5 fixed-point passes.
@@ -609,6 +647,15 @@ pub fn compile_graph(
     let mut pkg_replacers: BTreeMap<(u8, String), BTreeMap<String, ReplacerEndo>> = BTreeMap::new();
     let mut py_reexports: Vec<(String, String, String, String, String)> = Vec::new();
     let mut class_bases: BTreeMap<(u8, String, String), Vec<String>> = BTreeMap::new();
+    let mut class_file_id: BTreeMap<(u8, String, String), usize> = BTreeMap::new();
+    let mut class_rel_path: BTreeMap<(u8, String, String), String> = BTreeMap::new();
+    let mut html_mime_classes: BTreeSet<(u8, String, String)> = BTreeSet::new();
+    let mut direct_html_mime_classes: BTreeSet<(u8, String, String)> = BTreeSet::new();
+    let mut non_html_mime_classes: BTreeSet<(u8, String, String)> = BTreeSet::new();
+    let mut go_interfaces: BTreeMap<(u8, String, String), BTreeSet<String>> = BTreeMap::new();
+    // Raw Go top-level exported singleton initializers: `(cmod, var_name) -> (init_kind, target_name)`
+    // where `init_kind == 0`: `Fn(...)` same-pkg fn call; `init_kind == 1`: `Var.Method(...)` chain.
+    let mut go_raw_singletons: Vec<(u8, String, String, Option<String>, String)> = Vec::new();
 
     for gf in &graph.files {
         let Some(lid) = contract_lang_id(gf.language) else {
@@ -618,6 +665,7 @@ pub fn compile_graph(
         };
         let cmod = compute_canonical_module(gf, go_mod_path, npm_pkg_name);
         let fmap = FileImportMap::from_graph_all(graph, gf.file_id);
+        let rel_p = make_rel_provenance(tree_label, &gf.path);
 
         // Harvest package/file-level string constants & 2k-arg pair-replacer constructors.
         let const_slot = pkg_str_consts.entry((lid, cmod.clone())).or_default();
@@ -629,8 +677,15 @@ pub fn compile_graph(
         let repl_slot = pkg_replacers.entry((lid, cmod.clone())).or_default();
         harvest_top_level_consts_and_replacers(&gf.hir.top_stmts, const_slot, repl_slot);
 
-        // Harvest Python `__init__.py` mechanical package re-exports.
-        if gf.language == "python" && is_py_pkg_init_path(&gf.path) {
+        // Harvest Go exported package-level singletons & exported interfaces (`type Context interface`).
+        if gf.language == "go" && !cmod.is_empty() {
+            harvest_go_top_singletons(lid, &cmod, &gf.hir.top_stmts, &mut go_raw_singletons);
+            harvest_go_exported_interfaces(lid, &cmod, &gf.source, &mut go_interfaces);
+        }
+
+        // Harvest Python `__init__.py` AND PEP 484 `from mod import Sym as Sym` explicit re-exports.
+        if gf.language == "python" {
+            let is_init = is_py_pkg_init_path(&gf.path);
             let fid = FileId(gf.file_id as u32);
             if let Some(ir_file) = graph.workspace.file(fid) {
                 for imp in &ir_file.imports {
@@ -639,15 +694,18 @@ pub fn compile_graph(
                         continue;
                     }
                     for n in &imp.names {
-                        if !n.is_wildcard && !n.name.is_empty() {
+                        if n.is_wildcard || n.name.is_empty() {
+                            continue;
+                        }
+                        let is_pep484_reexport = n.alias.as_deref() == Some(n.name.as_str());
+                        if is_init || is_pep484_reexport {
                             let exported = n.alias.as_deref().unwrap_or(&n.name).to_string();
-                            let rel_p = make_rel_provenance(tree_label, &gf.path);
                             py_reexports.push((
                                 cmod.clone(),
                                 exported,
                                 submod.clone(),
                                 n.name.clone(),
-                                rel_p,
+                                rel_p.clone(),
                             ));
                         }
                     }
@@ -655,15 +713,43 @@ pub fn compile_graph(
             }
         }
 
-        // Record class inheritance edges for CHA constructor propagation.
+        // Record class inheritance edges & class-body MIME attributes for CHA propagation.
         for cls in &gf.hir.classes {
-            if !cls.name.is_empty() && !cls.bases.is_empty() {
-                class_bases.insert((lid, cmod.clone(), cls.name.clone()), cls.bases.clone());
+            if !cls.name.is_empty() {
+                let ckey = (lid, cmod.clone(), cls.name.clone());
+                class_file_id.insert(ckey.clone(), gf.file_id);
+                class_rel_path.insert(ckey.clone(), rel_p.clone());
+                if !cls.bases.is_empty() {
+                    class_bases.insert(ckey.clone(), cls.bases.clone());
+                }
+                if gf.language == "python" {
+                    let (has_html, has_non_html) = detect_py_class_mime_attrs(gf, cls.span);
+                    if has_html {
+                        html_mime_classes.insert(ckey.clone());
+                        direct_html_mime_classes.insert(ckey.clone());
+                    }
+                    if has_non_html {
+                        non_html_mime_classes.insert(ckey);
+                    }
+                }
             }
         }
 
         file_mods.push(cmod);
         file_imports.push(fmap);
+    }
+    // Second pass over top-level statements to fold package-level string-concat constants
+    // (e.g. Go `MIMETextHTMLCharsetUTF8 = MIMETextHTML + "; " + charsetUTF8` across files in a package).
+    for gf in &graph.files {
+        let Some(lid) = contract_lang_id(gf.language) else {
+            continue;
+        };
+        let cmod = &file_mods[gf.file_id];
+        if cmod.is_empty() {
+            continue;
+        }
+        let const_slot = pkg_str_consts.entry((lid, cmod.clone())).or_default();
+        fold_top_level_concat_consts(&gf.hir.top_stmts, const_slot);
     }
 
     // Step 2: Collect all analyzable functions, methods, constructors, and JS CommonJS closures.
@@ -798,15 +884,80 @@ pub fn compile_graph(
         }
     }
 
-    // Step 3: 5-pass bottom-up fixed-point extraction over all units + struct-field sinks.
+    // Step 2.5: Pre-seed Cross-Repo CHA Constructor Inheritance from `prior` BEFORE Step 3
+    // (e.g. PHP Laravel `Illuminate\Http\RedirectResponse extends Symfony\...\RedirectResponse`)
+    // so intra-tree callers (`Redirector::createRedirect`) resolve inherited constructors in Step 3!
+    let mut inherited_prior_ctors: BTreeMap<(u8, String, String), (u8, u8, ContractValue)> =
+        BTreeMap::new();
+    if let Some(prior_arc) = prior {
+        for ((lid, cmod, sub_cls), bases) in &class_bases {
+            let Some(&fid) = class_file_id.get(&(*lid, cmod.clone(), sub_cls.clone())) else {
+                continue;
+            };
+            let lang = graph.files[fid].language;
+            let fmap = &file_imports[fid];
+            for base in bases {
+                if let Some((lo, hi, mut val)) = lookup_prior_base_ctor(prior_arc, lang, fmap, base)
+                {
+                    val.provenance_hops = val.provenance_hops.saturating_add(1);
+                    inherited_prior_ctors
+                        .insert((*lid, cmod.clone(), sub_cls.clone()), (lo, hi, val));
+                    break;
+                }
+            }
+        }
+    }
+
+    // Step 3: 5-pass bottom-up fixed-point extraction over all units + struct-field sinks + cookie secure fields.
     let mut summaries: Vec<UnitSummary> = vec![UnitSummary::default(); units.len()];
     // `(lang_id, canonical_mod, struct_name, field_name) -> (sink_effects, hops)`
     let mut struct_field_sinks: BTreeMap<(u8, String, String, String), (u32, u16)> =
         BTreeMap::new();
+    // `(lang_id, canonical_mod, struct_name)` -> field name gating RFC 6265 `; Secure` attribute
+    let mut struct_cookie_secure_fields: BTreeMap<(u8, String, String), String> = BTreeMap::new();
+    // Detect ctor bodies that assign default `text/html` MIME or non-HTML MIME literals.
+    for u in &units {
+        if u.kind == CONTRACT_KIND_CLASS_CTOR
+            && let Some(ref cn) = u.class_name
+        {
+            let ckey = (u.lang_id, u.canonical_mod.clone(), cn.clone());
+            let (has_html, has_non_html) = detect_stmts_mime_literals(u.body);
+            if has_html && !non_html_mime_classes.contains(&ckey) {
+                html_mime_classes.insert(ckey.clone());
+            }
+            if has_non_html {
+                non_html_mime_classes.insert(ckey);
+            }
+        }
+    }
+    // Propagate `html_mime_classes` to subclasses that do NOT override with a non-HTML MIME.
+    for _ in 0..3 {
+        let mut newly_html = Vec::new();
+        for ((lid, cmod, sub_cls), bases) in &class_bases {
+            let ckey = (*lid, cmod.clone(), sub_cls.clone());
+            if html_mime_classes.contains(&ckey) || non_html_mime_classes.contains(&ckey) {
+                continue;
+            }
+            for base in bases {
+                let base_leaf = base.rsplit(['.', '\\', ':']).next().unwrap_or(base);
+                if html_mime_classes.contains(&(*lid, cmod.clone(), base_leaf.to_string())) {
+                    newly_html.push(ckey.clone());
+                    break;
+                }
+            }
+        }
+        if newly_html.is_empty() {
+            break;
+        }
+        for k in newly_html {
+            html_mime_classes.insert(k);
+        }
+    }
 
     for _pass in 0..5 {
         let prev_summaries = summaries.clone();
         let prev_field_sinks = struct_field_sinks.clone();
+        let prev_cookie_fields = struct_cookie_secure_fields.clone();
         let mut changed = false;
 
         for (idx, u) in units.iter().enumerate() {
@@ -824,16 +975,31 @@ pub fn compile_graph(
                 by_pkg_fn: &by_pkg_fn,
                 by_class_method: &by_class_method,
                 by_ctor: &by_ctor,
+                inherited_prior_ctors: &inherited_prior_ctors,
                 struct_field_sinks: &prev_field_sinks,
+                struct_cookie_secure_fields: &prev_cookie_fields,
             };
 
-            let (new_sum, new_field_sinks) = analyze_unit(&eval_ctx);
-            if new_sum.value != summaries[idx].value || new_sum.variants != summaries[idx].variants
+            let (new_sum, new_field_sinks, cookie_sec_fld) = analyze_unit(&eval_ctx);
+            if new_sum.value != summaries[idx].value
+                || new_sum.variants != summaries[idx].variants
+                || new_sum.outbuf_dst_src != summaries[idx].outbuf_dst_src
+                || new_sum.regex_sub_params != summaries[idx].regex_sub_params
+                || new_sum.stores_param0_on_recv != summaries[idx].stores_param0_on_recv
             {
                 summaries[idx] = new_sum;
                 changed = true;
             }
             if let Some(ref cn) = u.class_name {
+                if let Some(sf) = cookie_sec_fld {
+                    let ckey = (u.lang_id, u.canonical_mod.clone(), cn.clone());
+                    if let std::collections::btree_map::Entry::Vacant(e) =
+                        struct_cookie_secure_fields.entry(ckey)
+                    {
+                        e.insert(sf);
+                        changed = true;
+                    }
+                }
                 for (fld, (seff, hops)) in new_field_sinks {
                     let key = (u.lang_id, u.canonical_mod.clone(), cn.clone(), fld);
                     let entry = struct_field_sinks.entry(key).or_insert((0, hops));
@@ -851,11 +1017,18 @@ pub fn compile_graph(
         }
     }
 
-    // Step 4: Emit strictly qualified records for exported units + CHA subclass ctors + Python re-exports.
+    // Step 4: Emit strictly qualified records for exported units + HTML-MIME ctors + CHA + Go singletons/interfaces + Python re-exports.
     let mut entries: Vec<(ContractKey, ContractValue, Option<ContractSymbolMeta>)> = Vec::new();
     let mut exported_index: ExportedIndex = BTreeMap::new();
+    let mut content_ctor_classes: BTreeSet<(u8, String, String)> = BTreeSet::new();
 
     for (idx, u) in units.iter().enumerate() {
+        if u.kind == CONTRACT_KIND_CLASS_CTOR
+            && summaries[idx].stores_param0_on_recv
+            && let Some(ref cn) = u.class_name
+        {
+            content_ctor_classes.insert((u.lang_id, u.canonical_mod.clone(), cn.clone()));
+        }
         if !u.is_exported {
             continue;
         }
@@ -890,6 +1063,92 @@ pub fn compile_graph(
         }
     }
 
+    // Emit HTML-MIME Class Constructors (`HTMLResponse`, `HttpResponse`):
+    // ONLY when:
+    // - class is in `html_mime_classes` AND NOT in `non_html_mime_classes`, AND
+    // - class does NOT already have `SINK_OPEN_REDIRECT` (e.g. `HttpResponseRedirect`), AND
+    // - EITHER class directly sets `text/html` MIME (`Starlette.HTMLResponse`) with a content-storing
+    //   base ctor, OR class's OWN `__init__` stores param 0 onto `self.<field>` (`Django.HttpResponse`).
+    for ckey in &html_mime_classes {
+        if non_html_mime_classes.contains(ckey) {
+            continue;
+        }
+        let (lid, cmod, cls_name) = ckey;
+        if exported_index
+            .get(&(*lid, cmod.clone(), cls_name.clone()))
+            .is_some_and(|list| {
+                list.iter()
+                    .any(|&(_, _, _, v)| (v.sink_effects & SINK_OPEN_REDIRECT) != 0)
+            })
+        {
+            continue;
+        }
+        let own_content_ctor = content_ctor_classes.contains(ckey);
+        let direct_html_sub = direct_html_mime_classes.contains(ckey)
+            && class_bases.get(ckey).is_some_and(|bases| {
+                bases.iter().any(|b| {
+                    let leaf = b.rsplit(['.', '\\', ':']).next().unwrap_or(b);
+                    content_ctor_classes.contains(&(*lid, cmod.clone(), leaf.to_string()))
+                })
+            });
+        if !own_content_ctor && !direct_html_sub {
+            continue;
+        }
+        let val = ContractValue {
+            ret_param_mask: 0,
+            sink_param_mask: 1u8 << 0,
+            source_effects: 0,
+            reserved: 0,
+            keep_mask: 0,
+            sink_effects: SINK_XSS_HTML,
+            flags: FLAG_PROVEN_SINK,
+            provenance_hops: if own_content_ctor { 0 } else { 1 },
+        };
+        if let Some(key) = ContractKey::new(*lid, CONTRACT_KIND_CLASS_CTOR, cmod, cls_name, 1, 255)
+        {
+            let rel_p = class_rel_path.get(ckey).cloned().unwrap_or_default();
+            entries.push((
+                key,
+                val,
+                Some(ContractSymbolMeta {
+                    qualifier: cmod.clone(),
+                    name: cls_name.clone(),
+                    source_rel_path: rel_p,
+                }),
+            ));
+            exported_index
+                .entry((*lid, cmod.clone(), cls_name.clone()))
+                .or_default()
+                .push((CONTRACT_KIND_CLASS_CTOR, 1, 255, val));
+        }
+    }
+
+    // Emit cross-repo inherited constructors (`Illuminate\Http::RedirectResponse` from Symfony).
+    for ((lid, cmod, sub_cls), &(lo, hi, val)) in &inherited_prior_ctors {
+        if exported_index.contains_key(&(*lid, cmod.clone(), sub_cls.clone())) {
+            continue;
+        }
+        if let Some(key) = ContractKey::new(*lid, CONTRACT_KIND_CLASS_CTOR, cmod, sub_cls, lo, hi) {
+            let rel_p = class_rel_path
+                .get(&(*lid, cmod.clone(), sub_cls.clone()))
+                .cloned()
+                .unwrap_or_default();
+            entries.push((
+                key,
+                val,
+                Some(ContractSymbolMeta {
+                    qualifier: cmod.clone(),
+                    name: sub_cls.clone(),
+                    source_rel_path: rel_p,
+                }),
+            ));
+            exported_index
+                .entry((*lid, cmod.clone(), sub_cls.clone()))
+                .or_default()
+                .push((CONTRACT_KIND_CLASS_CTOR, lo, hi, val));
+        }
+    }
+
     // CHA Subclass Constructor Inheritance (up to 3 hops, e.g. `HttpResponseRedirect : HttpResponseRedirectBase`).
     for _ in 0..3 {
         let mut added = Vec::new();
@@ -907,11 +1166,13 @@ pub fn compile_graph(
                         if kind != CONTRACT_KIND_CLASS_CTOR {
                             continue;
                         }
+                        if (val.sink_effects & SINK_XSS_HTML) != 0 {
+                            continue;
+                        }
                         val.provenance_hops = val.provenance_hops.saturating_add(1);
-                        let rel_p = units
-                            .iter()
-                            .find(|u| u.lang_id == *lid && u.canonical_mod == *cmod)
-                            .map(|u| u.rel_source_path.clone())
+                        let rel_p = class_rel_path
+                            .get(&(*lid, cmod.clone(), sub_cls.clone()))
+                            .cloned()
                             .unwrap_or_default();
                         added.push((
                             *lid,
@@ -950,7 +1211,83 @@ pub fn compile_graph(
         }
     }
 
-    // Python `__init__.py` package re-export propagation (2 passes for nested packages).
+    // Go Interface Satisfaction Propagation (same-package concrete struct -> exported interface,
+    // e.g. `echo.context::Redirect/HTML` -> `echo.Context::Redirect/HTML`).
+    if let Some(go_lid) = contract_lang_id("go") {
+        let mut iface_added = Vec::new();
+        for ((lid, cmod, iface_name), iface_methods) in &go_interfaces {
+            if *lid != go_lid || iface_methods.is_empty() {
+                continue;
+            }
+            let iface_qual = join_qual("go", cmod, iface_name);
+            for (idx, u) in units.iter().enumerate() {
+                if u.lang_id != go_lid
+                    || u.canonical_mod != *cmod
+                    || u.kind != CONTRACT_KIND_TYPE_METHOD
+                    || !u.is_exported
+                    || !iface_methods.contains(&u.name)
+                {
+                    continue;
+                }
+                if u.class_name.as_deref() == Some(iface_name.as_str()) {
+                    continue;
+                }
+                let us = &summaries[idx];
+                let mut vlist = Vec::new();
+                if !us.variants.is_empty() {
+                    for &(lo, hi, v) in &us.variants {
+                        if v.is_nontrivial() {
+                            vlist.push((lo, hi, v));
+                        }
+                    }
+                } else if us.value.is_nontrivial() {
+                    vlist.push((u.min_arity, u.max_arity, us.value));
+                }
+                for (lo, hi, mut val) in vlist {
+                    val.provenance_hops = val.provenance_hops.saturating_add(1);
+                    iface_added.push((
+                        iface_qual.clone(),
+                        u.name.clone(),
+                        lo,
+                        hi,
+                        val,
+                        u.rel_source_path.clone(),
+                    ));
+                }
+            }
+        }
+        for (iq, mname, lo, hi, val, rel_p) in iface_added {
+            if let Some(key) =
+                ContractKey::new(go_lid, CONTRACT_KIND_TYPE_METHOD, &iq, &mname, lo, hi)
+            {
+                entries.push((
+                    key,
+                    val,
+                    Some(ContractSymbolMeta {
+                        qualifier: iq.clone(),
+                        name: mname.clone(),
+                        source_rel_path: rel_p,
+                    }),
+                ));
+                exported_index
+                    .entry((go_lid, iq, mname))
+                    .or_default()
+                    .push((CONTRACT_KIND_TYPE_METHOD, lo, hi, val));
+            }
+        }
+    }
+
+    // Go Exported Package-Level Singleton Var Aliases (`var StdEncoding = NewEncoding(...)` ->
+    // `encoding/base64.StdEncoding::DecodeString`) & 0-Arg Factory Method Aliases
+    // (`java.util.Base64.getDecoder()::decode`).
+    emit_singleton_and_factory_aliases(
+        &units,
+        &go_raw_singletons,
+        &mut exported_index,
+        &mut entries,
+    );
+
+    // Python `__init__.py` & PEP 484 package re-export propagation (2 passes + cross-repo `prior`).
     if let Some(py_lid) = contract_lang_id("python") {
         for _ in 0..2 {
             let mut added = Vec::new();
@@ -972,6 +1309,23 @@ pub fn compile_graph(
                             val,
                             rel_p.clone(),
                         ));
+                    }
+                } else if let Some(prior_arc) = prior {
+                    for kind in [CONTRACT_KIND_CLASS_CTOR, CONTRACT_KIND_MODULE_FN] {
+                        for (lo, hi, mut val) in
+                            lookup_prior_all_arities(prior_arc, py_lid, kind, src_mod, src_sym)
+                        {
+                            val.provenance_hops = val.provenance_hops.saturating_add(1);
+                            added.push((
+                                pkg_mod.clone(),
+                                exported_sym.clone(),
+                                kind,
+                                lo,
+                                hi,
+                                val,
+                                rel_p.clone(),
+                            ));
+                        }
                     }
                 }
             }
@@ -1011,14 +1365,18 @@ struct CompileEvalCtx<'a> {
     by_pkg_fn: &'a BTreeMap<(u8, String, String), Vec<usize>>,
     by_class_method: &'a BTreeMap<(u8, String, String, String), Vec<usize>>,
     by_ctor: &'a BTreeMap<(u8, String, String), Vec<usize>>,
+    inherited_prior_ctors: &'a BTreeMap<(u8, String, String), (u8, u8, ContractValue)>,
     struct_field_sinks: &'a BTreeMap<(u8, String, String, String), (u32, u16)>,
+    struct_cookie_secure_fields: &'a BTreeMap<(u8, String, String), String>,
 }
 
 /// Flow state tracked per local variable during algebraic morphism extraction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FlowVal {
-    /// Bitmask of formal user parameters (`0..8`) flowing into this value.
+    /// Bitmask of formal string-compatible user parameters (`0..8`) flowing into this value.
     param_mask: u8,
+    /// Bitmask of formal boolean/untyped user parameters (`0..8`) for RFC 6265 `Secure` gate tracking.
+    bool_param_mask: u8,
     /// Single characters provably stripped from all flowing parameters on this path.
     stripped_chars: BTreeSet<char>,
     /// Upper-bound survival `CharSet` from composed replacers / callees / slices.
@@ -1027,6 +1385,8 @@ struct FlowVal {
     gen_may: CharSet,
     /// Exact constant string value if known.
     const_str: Option<String>,
+    /// Regular-expression literal pattern if known (Ruby/JS regex substitution algebra).
+    regex_pattern: Option<String>,
     /// True iff this variable was explicitly modified by a replacement or callee transformation.
     transformed: bool,
     /// True iff this value represents a receiver field (`self.Field` / `r.Location`).
@@ -1043,10 +1403,12 @@ impl FlowVal {
     fn from_param(idx: usize) -> Self {
         Self {
             param_mask: if idx < 8 { 1u8 << idx } else { 0 },
+            bool_param_mask: if idx < 8 { 1u8 << idx } else { 0 },
             stripped_chars: BTreeSet::new(),
             keep_may: CharSet::ALL,
             gen_may: CharSet::EMPTY,
             const_str: None,
+            regex_pattern: None,
             transformed: false,
             recv_field: None,
             replacer: None,
@@ -1058,10 +1420,29 @@ impl FlowVal {
     fn from_const(s: String) -> Self {
         Self {
             param_mask: 0,
+            bool_param_mask: 0,
             stripped_chars: BTreeSet::new(),
             keep_may: CharSet::from_literal(&s),
             gen_may: CharSet::EMPTY,
             const_str: Some(s),
+            regex_pattern: None,
+            transformed: false,
+            recv_field: None,
+            replacer: None,
+            struct_fields: BTreeMap::new(),
+            hops: 0,
+        }
+    }
+
+    fn from_regex(pat: String) -> Self {
+        Self {
+            param_mask: 0,
+            bool_param_mask: 0,
+            stripped_chars: BTreeSet::new(),
+            keep_may: CharSet::ALL,
+            gen_may: CharSet::EMPTY,
+            const_str: None,
+            regex_pattern: Some(pat),
             transformed: false,
             recv_field: None,
             replacer: None,
@@ -1073,10 +1454,12 @@ impl FlowVal {
     fn unknown() -> Self {
         Self {
             param_mask: 0,
+            bool_param_mask: 0,
             stripped_chars: BTreeSet::new(),
             keep_may: CharSet::ALL,
             gen_may: CharSet::EMPTY,
             const_str: None,
+            regex_pattern: None,
             transformed: false,
             recv_field: None,
             replacer: None,
@@ -1091,10 +1474,10 @@ impl FlowVal {
     }
 
     fn join(&self, other: &Self) -> Self {
-        if self.param_mask == 0 && self.recv_field.is_none() {
+        if self.param_mask == 0 && self.bool_param_mask == 0 && self.recv_field.is_none() {
             return other.clone();
         }
-        if other.param_mask == 0 && other.recv_field.is_none() {
+        if other.param_mask == 0 && other.bool_param_mask == 0 && other.recv_field.is_none() {
             return self.clone();
         }
         let stripped_chars: BTreeSet<char> = self
@@ -1104,11 +1487,17 @@ impl FlowVal {
             .collect();
         Self {
             param_mask: self.param_mask | other.param_mask,
+            bool_param_mask: self.bool_param_mask | other.bool_param_mask,
             stripped_chars,
             keep_may: self.keep_may.union(other.keep_may),
             gen_may: self.gen_may.union(other.gen_may),
             const_str: if self.const_str == other.const_str {
                 self.const_str.clone()
+            } else {
+                None
+            },
+            regex_pattern: if self.regex_pattern == other.regex_pattern {
+                self.regex_pattern.clone()
             } else {
                 None
             },
@@ -1132,20 +1521,46 @@ impl FlowVal {
 #[derive(Default)]
 struct FlowCollector {
     returns: Vec<FlowVal>,
+    last_expr_val: Option<FlowVal>,
     sink_effects: u32,
     sink_param_mask: u8,
     sink_hops: u16,
     /// Arity-2 JS `arguments[1]` sink mask (e.g. `res.redirect(status, url)`).
     js_arg1_sink_effects: u32,
     recv_field_sinks: BTreeMap<String, (u32, u16)>,
+    /// Proven out-buffer `(dst_param, src_param, hops)` propagated from callees.
+    outbuf_dst_src: Option<(u8, u8, u16)>,
+    /// Parametric regex-substitution helper `(regex_param_idx, str_param_idx)`.
+    regex_sub_params: Option<(u8, u8)>,
+    /// Observed RFC 6265 cookie-secure guard field on receiver (`if c.Secure { WriteString("; Secure") }`).
+    cookie_secure_recv_field: Option<String>,
+    /// Observed RFC 6265 cookie-secure boolean parameter mask (`if secure: cookie[k]["secure"] = True`).
+    cookie_secure_bool_mask: u8,
+    /// Observed RFC 6265 `Set-Cookie` header or `HttpOnly`/`SameSite` attribute in this unit.
+    saw_set_cookie_or_attr: bool,
+    /// Observed `Set-Cookie` header call directly in this unit (`w.Header().Add("Set-Cookie", ...)`).
+    saw_direct_set_cookie_hdr: bool,
+    /// True iff this constructor stores param 0 onto a receiver field (`self.body`/`self.content`).
+    stores_param0_on_recv: bool,
 }
 
-fn analyze_unit(ctx: &CompileEvalCtx<'_>) -> (UnitSummary, BTreeMap<String, (u32, u16)>) {
+fn analyze_unit(
+    ctx: &CompileEvalCtx<'_>,
+) -> (UnitSummary, BTreeMap<String, (u32, u16)>, Option<String>) {
     let u = ctx.unit;
     let is_err_tuple = u.language == "go" && go_returns_error_tuple(u.return_ty.as_deref());
 
     // 1. Run default-free symbolic pass over `u.body`.
-    let (mut val_general, field_sinks, js_arg1_sinks) = run_flow_pass(ctx, None, is_err_tuple);
+    let (mut val_general, pass_meta) = run_flow_pass(ctx, None, is_err_tuple);
+
+    // 1b. Bit-Packing Byte-Decoder Algebra (Base64 `{6,12,18}` + `BitOr`, Hex `{4}` + `BitOr`):
+    //     proves `(dst_param, src_param)` arbitrary-byte reconstruction (`keep_mask = CharSet::ALL`).
+    let mut outbuf_dst_src = pass_meta.outbuf_dst_src;
+    if outbuf_dst_src.is_none()
+        && let Some((dst_i, src_i)) = detect_bitpack_outbuf_decoder(u.body, &u.params)
+    {
+        outbuf_dst_src = Some((dst_i as u8, src_i as u8, 0));
+    }
 
     // 2. Identity Fast-Path Theorem (URL/HTML decoders & unescapers: Go `unescape`/`UnescapeString`,
     //    Python `unquote`/`unescape`, Java `URLDecoder.decode`, Go `hexEscapeNonASCII`).
@@ -1183,7 +1598,7 @@ fn analyze_unit(ctx: &CompileEvalCtx<'_>) -> (UnitSummary, BTreeMap<String, (u32
         && first_true_idx > 0
         && first_true_idx <= 7
     {
-        let (val_default_true, _, _) = run_flow_pass(ctx, Some(first_true_idx), is_err_tuple);
+        let (val_default_true, _) = run_flow_pass(ctx, Some(first_true_idx), is_err_tuple);
         if val_default_true != val_general && val_default_true.is_nontrivial() {
             let split = first_true_idx as u8;
             variants.push((
@@ -1195,7 +1610,7 @@ fn analyze_unit(ctx: &CompileEvalCtx<'_>) -> (UnitSummary, BTreeMap<String, (u32
                 variants.push((split, u.max_arity.max(split), val_general));
             }
         }
-    } else if js_arg1_sinks != 0 && u.language == "javascript" {
+    } else if pass_meta.js_arg1_sinks != 0 && u.language == "javascript" {
         if val_general.is_nontrivial() {
             let mut v1 = val_general;
             v1.sink_param_mask &= 0x01;
@@ -1204,7 +1619,7 @@ fn analyze_unit(ctx: &CompileEvalCtx<'_>) -> (UnitSummary, BTreeMap<String, (u32
             }
         }
         let mut v2 = val_general;
-        v2.sink_effects |= js_arg1_sinks;
+        v2.sink_effects |= pass_meta.js_arg1_sinks;
         v2.sink_param_mask = 1u8 << 1;
         v2.flags |= FLAG_PROVEN_SINK;
         variants.push((2, 2, v2));
@@ -1214,16 +1629,29 @@ fn analyze_unit(ctx: &CompileEvalCtx<'_>) -> (UnitSummary, BTreeMap<String, (u32
         UnitSummary {
             value: val_general,
             variants,
+            outbuf_dst_src,
+            regex_sub_params: pass_meta.regex_sub_params,
+            stores_param0_on_recv: pass_meta.stores_param0_on_recv,
         },
-        field_sinks,
+        pass_meta.recv_field_sinks,
+        pass_meta.cookie_secure_recv_field,
     )
+}
+
+struct FlowPassMeta {
+    recv_field_sinks: BTreeMap<String, (u32, u16)>,
+    js_arg1_sinks: u32,
+    outbuf_dst_src: Option<(u8, u8, u16)>,
+    regex_sub_params: Option<(u8, u8)>,
+    cookie_secure_recv_field: Option<String>,
+    stores_param0_on_recv: bool,
 }
 
 fn run_flow_pass(
     ctx: &CompileEvalCtx<'_>,
     force_true_param: Option<usize>,
     is_err_tuple: bool,
-) -> (ContractValue, BTreeMap<String, (u32, u16)>, u32) {
+) -> (ContractValue, FlowPassMeta) {
     let u = ctx.unit;
     let mut env: BTreeMap<String, FlowVal> = BTreeMap::new();
     if let Some(consts) = ctx.str_consts {
@@ -1244,16 +1672,53 @@ fn run_flow_pass(
             fv.const_str = Some(ds.clone());
         }
         // Only tag string-compatible or untyped parameters as string-flow carriers so
-        // non-string struct/pointer parameters (e.g. Go `*http.Request`, `ResponseWriter`)
-        // never falsely acquire string sink effects.
+        // non-string struct/pointer/bool parameters never falsely acquire string sink effects.
         if !param_can_carry_string(u.language, p) {
             fv.param_mask = 0;
+        }
+        if !param_can_carry_bool(u.language, p) {
+            fv.bool_param_mask = 0;
         }
         env.insert(p.name.clone(), fv);
     }
 
     let mut collector = FlowCollector::default();
     walk_stmts(u.body, &mut env, force_true_param, ctx, &mut collector);
+
+    // Ruby implicit last-expression return!
+    if u.language == "ruby"
+        && collector.returns.is_empty()
+        && let Some(last_v) = collector.last_expr_val.take()
+    {
+        collector.returns.push(last_v);
+    }
+
+    // RFC 6265 Set-Cookie Sink Derivation:
+    // (a) Direct `Set-Cookie` header call in a Go function taking a `*Cookie` param whose struct
+    //     gates `; Secure` (e.g. `net/http.SetCookie(w, cookie)` -> `SINK_INSECURE_COOKIE` on param 1).
+    if collector.saw_direct_set_cookie_hdr {
+        for (idx, p) in u.params.iter().enumerate() {
+            if idx < 8
+                && let Some(ref raw_ty) = p.ty
+            {
+                let clean = clean_type_name(raw_ty);
+                let leaf = clean.rsplit(['.', '\\', ':']).next().unwrap_or(&clean);
+                if ctx.struct_cookie_secure_fields.contains_key(&(
+                    u.lang_id,
+                    u.canonical_mod.clone(),
+                    leaf.to_string(),
+                )) {
+                    collector.sink_effects |= SINK_INSECURE_COOKIE;
+                    collector.sink_param_mask |= 1u8 << idx;
+                }
+            }
+        }
+    }
+    // (b) Python `set_cookie`: `if secure: cookie[k]["secure"] = True` alongside `set-cookie` or `httponly`!
+    if collector.cookie_secure_bool_mask != 0 && collector.saw_set_cookie_or_attr {
+        collector.sink_effects |= SINK_INSECURE_COOKIE;
+        collector.sink_param_mask |= collector.cookie_secure_bool_mask;
+    }
 
     let mut val = ContractValue::default();
     if collector.sink_effects != 0 && collector.sink_param_mask != 0 {
@@ -1267,7 +1732,7 @@ fn run_flow_pass(
     // Soundness guard: a bare literal-replacement chain that leaves `eff_keep == CharSet::ALL`
     // (e.g. `shlex.quote` doing `s.replace("'", "'\"'\"'")` or `addslashes`) is a contextual
     // escaper, NOT a passthrough decoder — only emit `FLAG_PROVEN_PASSTHROUGH` when proven via
-    // an identity fast-path or a transitive proven passthrough callee (`hops > 0`)!
+    // an identity fast-path, regex disjointness, or a transitive proven passthrough callee (`hops > 0`)!
     let param_rets: Vec<&FlowVal> = collector
         .returns
         .iter()
@@ -1305,8 +1770,14 @@ fn run_flow_pass(
 
     (
         val,
-        collector.recv_field_sinks,
-        collector.js_arg1_sink_effects,
+        FlowPassMeta {
+            recv_field_sinks: collector.recv_field_sinks,
+            js_arg1_sinks: collector.js_arg1_sink_effects,
+            outbuf_dst_src: collector.outbuf_dst_src,
+            regex_sub_params: collector.regex_sub_params,
+            cookie_secure_recv_field: collector.cookie_secure_recv_field,
+            stores_param0_on_recv: collector.stores_param0_on_recv,
+        },
     )
 }
 
@@ -1337,11 +1808,23 @@ fn walk_stmts(
                 // Direct RFC 9110 `Location` index assignment: `self["Location"] = v` or `self.headers["location"] = v`
                 if let HirTarget::Index { index, .. } = target {
                     let kv = eval_flow_expr(index, env, ctx, out);
-                    if let Some(ref kstr) = kv.const_str
-                        && is_rfc9110_location_header(kstr)
-                    {
-                        record_sink_flow(SINK_OPEN_REDIRECT, &v, 0, out);
+                    if let Some(ref kstr) = kv.const_str {
+                        if is_rfc9110_location_header(kstr) {
+                            record_sink_flow(SINK_OPEN_REDIRECT, &v, 0, out);
+                        }
+                        if is_rfc6265_httponly_or_samesite(kstr) {
+                            out.saw_set_cookie_or_attr = true;
+                        }
                     }
+                }
+                // Track constructor storing param 0 onto a receiver field (`self.body`/`self.content`).
+                if ctx.unit.kind == CONTRACT_KIND_CLASS_CTOR
+                    && (v.param_mask & 1) != 0
+                    && let HirTarget::Field { base, .. } = target
+                    && let HirExpr::Ident { name, .. } = base.as_ref()
+                    && is_receiver_ident(name.trim_start_matches('$'))
+                {
+                    out.stores_param0_on_recv = true;
                 }
                 bind_flow_target(target, v, env, out);
             }
@@ -1357,7 +1840,8 @@ fn walk_stmts(
                 env.insert(name.clone(), joined);
             }
             HirStmt::Expr { expr, .. } => {
-                let _ = eval_flow_expr(expr, env, ctx, out);
+                let v = eval_flow_expr(expr, env, ctx, out);
+                out.last_expr_val = Some(v);
             }
             HirStmt::Return { value: Some(e), .. } => {
                 let v = eval_flow_expr(e, env, ctx, out);
@@ -1369,7 +1853,18 @@ fn walk_stmts(
                 else_body,
                 ..
             } => {
-                let _ = eval_flow_expr(cond, env, ctx, out);
+                let cond_v = eval_flow_expr(cond, env, ctx, out);
+                // RFC 6265 Cookie Secure-flag gate detection:
+                // (a) `if c.Secure { b.WriteString("; Secure") }` -> record struct Secure field!
+                if let Some(ref rf) = cond_v.recv_field
+                    && stmts_emit_rfc6265_secure_attr(then_body)
+                {
+                    out.cookie_secure_recv_field = Some(rf.clone());
+                }
+                // (b) `if secure { cookie[k]["secure"] = True }` -> record bool param mask!
+                if cond_v.bool_param_mask != 0 && stmts_assign_rfc6265_secure_index(then_body) {
+                    out.cookie_secure_bool_mask |= cond_v.bool_param_mask;
+                }
                 // Check if `cond` is a parameter forced `true` for the default-arg arity variant.
                 let forced_true = force_true_param.is_some_and(|fp| {
                     matches!(cond, HirExpr::Ident { name, .. }
@@ -1449,10 +1944,15 @@ fn eval_flow_expr(
             value: HirLiteral::Str(s),
             ..
         } => FlowVal::from_const(s.clone()),
+        HirExpr::Lit {
+            value: HirLiteral::Regex { pattern, .. },
+            ..
+        } => FlowVal::from_regex(pattern.clone()),
         HirExpr::Ident { name, .. } => env.get(name).cloned().unwrap_or_else(FlowVal::unknown),
-        HirExpr::Cast { expr: inner, .. } | HirExpr::Deref { expr: inner, .. } => {
-            eval_flow_expr(inner, env, ctx, out)
-        }
+        HirExpr::Cast { expr: inner, .. }
+        | HirExpr::Deref { expr: inner, .. }
+        | HirExpr::AddressOf { expr: inner, .. }
+        | HirExpr::Slice { base: inner, .. } => eval_flow_expr(inner, env, ctx, out),
         HirExpr::Unary { operand, .. } => eval_flow_expr(operand, env, ctx, out),
         HirExpr::Binary {
             op: BinOp::Add | BinOp::Concat,
@@ -1584,7 +2084,17 @@ fn eval_flow_call(
     ctx: &CompileEvalCtx<'_>,
     out: &mut FlowCollector,
 ) -> FlowVal {
-    let (recv_expr, fn_name) = match callee {
+    // Unwrap PHP HIR double-call constructor: `Call { callee: Call { callee: Ident(C), args: [], is_new: true }, args }`
+    let (eff_callee, eff_is_new) = match callee {
+        HirExpr::Call {
+            callee: inner_c,
+            args: inner_args,
+            is_new: true,
+            ..
+        } if inner_args.is_empty() => (inner_c.as_ref(), true),
+        other => (other, is_new),
+    };
+    let (recv_expr, fn_name) = match eff_callee {
         HirExpr::Ident { name, .. } => (None, name.as_str()),
         HirExpr::Field { base, field, .. } => (Some(base.as_ref()), field.as_str()),
         _ => (None, ""),
@@ -1597,7 +2107,7 @@ fn eval_flow_call(
 
     // 1. Go/polyglot struct-literal construction (`new render.Redirect({Code: code, Location: location})`):
     //    check if any struct field has a proven method-sink in `ctx.struct_field_sinks`!
-    if is_new && arg_vals.len() == 1 && !arg_vals[0].struct_fields.is_empty() {
+    if eff_is_new && arg_vals.len() == 1 && !arg_vals[0].struct_fields.is_empty() {
         let mut target_mods: Vec<String> = vec![ctx.unit.canonical_mod.clone()];
         if let Some(re) = recv_expr
             && let Some(chain) = extract_qual_chain(re)
@@ -1626,12 +2136,44 @@ fn eval_flow_call(
         return arg_vals[0].clone();
     }
 
-    // 2. Direct RFC 9110 `Location` header call: `h.Set("Location", val)` / `this.set('Location', val)`!
+    // 2. Direct RFC 9110 `Location` & RFC 6265 `Set-Cookie` header call:
+    //    `h.Set("Location", val)`, `w.Header().Add("Set-Cookie", v)`, `raw_headers.append((b"set-cookie", ...))`
     if arg_vals.len() >= 2
         && let Some(ref kstr) = arg_vals[0].const_str
-        && is_rfc9110_location_header(kstr)
     {
-        record_sink_flow(SINK_OPEN_REDIRECT, &arg_vals[1], 0, out);
+        if is_rfc9110_location_header(kstr) {
+            record_sink_flow(SINK_OPEN_REDIRECT, &arg_vals[1], 0, out);
+        } else if is_rfc6265_set_cookie_key(kstr) {
+            out.saw_direct_set_cookie_hdr = true;
+            out.saw_set_cookie_or_attr = true;
+        }
+    }
+    if arg_vals.len() == 1
+        && arg_vals[0]
+            .const_str
+            .as_deref()
+            .is_some_and(is_rfc6265_set_cookie_key)
+    {
+        out.saw_set_cookie_or_attr = true;
+    }
+
+    // 2b. Direct RFC 9110 `text/html` MIME paired with a string/byte body param in the same call
+    //     (e.g. `echo` `c.Blob(code, MIMETextHTMLCharsetUTF8, b)` -> `SINK_XSS_HTML` on `b`,
+    //     never matching `text/plain` or dynamic `contentType`!).
+    if arg_vals.len() >= 2
+        && let Some(mime_i) = args.iter().zip(arg_vals.iter()).position(|(a, av)| {
+            a.name.is_none()
+                && av
+                    .const_str
+                    .as_deref()
+                    .is_some_and(is_rfc9110_text_html_mime)
+        })
+    {
+        for (j, av) in arg_vals.iter().enumerate() {
+            if j != mime_i && av.param_mask != 0 {
+                record_sink_flow(SINK_XSS_HTML, av, 0, out);
+            }
+        }
     }
 
     // 3. Direct POSIX shell command vector `[sh/bash, -c, arg]`.
@@ -1726,14 +2268,129 @@ fn eval_flow_call(
         return res;
     }
 
+    // 6b. Pure Regular-Expression Substitution Algebra (`str.gsub(regex, ...)` in Ruby `uri/common.rb`):
+    //     - Non-meta trigger alternation (e.g. `\+|%\h\h`) leaves all injection metacharacters intact (`ALL`).
+    //     - Negated char class (`[^*\-.0-9A-Z_a-z]`) keeps ONLY the characters in the class!
+    //     - Also records parametric `(regex_param, str_param)` helpers (`_decode_uri_component(regexp, str, enc)`).
+    if let Some(ref rv) = recv_val
+        && rv.param_mask != 0
+        && !arg_vals.is_empty()
+    {
+        if let Some(ref pat) = arg_vals[0].regex_pattern {
+            if is_non_meta_trigger_regex(pat) {
+                let mut res = rv.clone();
+                res.keep_may = CharSet::ALL;
+                res.transformed = true;
+                res.hops = res.hops.max(1);
+                return res;
+            }
+            if let Some(allowed) = charset_from_negated_regex_class(pat) {
+                let mut res = rv.clone();
+                res.keep_may = res.keep_may.intersect(allowed);
+                res.transformed = true;
+                return res;
+            }
+        } else if ctx.unit.language == "ruby"
+            && arg_vals.len() == 2
+            && arg_vals[0].param_mask.count_ones() == 1
+            && rv.param_mask.count_ones() == 1
+        {
+            let rx_p = arg_vals[0].param_mask.trailing_zeros() as u8;
+            let str_p = rv.param_mask.trailing_zeros() as u8;
+            if rx_p != str_p {
+                out.regex_sub_params = Some((rx_p, str_p));
+            }
+        }
+    }
+
     // 7. Lookup callee in intra-tree `prev_summaries` OR cross-tree `ctx.prior`!
-    let callee_val_opt = lookup_callee_summary(ctx, recv_expr, fn_name, arg_vals.len());
+    let (callee_val_opt, callee_outbuf_opt, callee_rxsub_opt) =
+        lookup_callee_summary_full(ctx, recv_expr, fn_name, arg_vals.len());
+    // 7a0. Parametric regex-substitution helper (`_decode_uri_component(/\+|%\h\h/, str, enc)`):
+    if let Some((rx_i, str_i)) = callee_rxsub_opt
+        && let (Some(rx_v), Some(str_v)) =
+            (arg_vals.get(rx_i as usize), arg_vals.get(str_i as usize))
+        && str_v.param_mask != 0
+        && let Some(ref pat) = rx_v.regex_pattern
+    {
+        if is_non_meta_trigger_regex(pat) {
+            let mut res = str_v.clone();
+            res.keep_may = CharSet::ALL;
+            res.transformed = true;
+            res.hops = res.hops.max(1);
+            return res;
+        }
+        if let Some(allowed) = charset_from_negated_regex_class(pat) {
+            let mut res = str_v.clone();
+            res.keep_may = res.keep_may.intersect(allowed);
+            res.transformed = true;
+            res.hops = res.hops.max(1);
+            return res;
+        }
+    }
+    // 7a. Out-buffer bit-packing decoder propagation (`enc.Decode(dbuf, []byte(s))`, `decode0(src, ..., dst)`):
+    if let Some((dst_i, src_i, c_hops)) = callee_outbuf_opt
+        && let (Some(dst_arg), Some(src_val)) =
+            (args.get(dst_i as usize), arg_vals.get(src_i as usize))
+        && src_val.param_mask != 0
+        && let Some(dst_var) = extract_base_ident(&dst_arg.value)
+    {
+        let next_hops = c_hops.saturating_add(1);
+        let mut decoded = FlowVal::unknown();
+        decoded.param_mask = src_val.param_mask;
+        decoded.keep_may = CharSet::ALL;
+        decoded.transformed = true;
+        decoded.hops = next_hops;
+        env.entry(dst_var.to_string())
+            .and_modify(|prev| {
+                prev.param_mask |= decoded.param_mask;
+                prev.keep_may = CharSet::ALL;
+                prev.transformed = true;
+                prev.hops = prev.hops.max(next_hops);
+            })
+            .or_insert(decoded);
+        if let Some(p_dst) = ctx.unit.params.iter().position(|p| p.name == dst_var)
+            && p_dst < 8
+            && src_val.param_mask.count_ones() == 1
+        {
+            let p_src = src_val.param_mask.trailing_zeros() as u8;
+            if (p_dst as u8) != p_src {
+                out.outbuf_dst_src = Some((p_dst as u8, p_src, next_hops));
+            }
+        }
+    }
     if let Some(callee_val) = callee_val_opt {
         let next_hops = callee_val.provenance_hops.saturating_add(1);
         if callee_val.sink_effects != 0 {
             for (i, av) in arg_vals.iter().enumerate() {
                 if i < 8 && (callee_val.sink_param_mask & (1u8 << i)) != 0 {
-                    record_sink_flow(callee_val.sink_effects, av, next_hops, out);
+                    if (callee_val.sink_effects & SINK_INSECURE_COOKIE) != 0 {
+                        if av.bool_param_mask != 0 {
+                            out.sink_effects |= SINK_INSECURE_COOKIE;
+                            out.sink_param_mask |= av.bool_param_mask;
+                            out.sink_hops = if out.sink_hops == 0 {
+                                next_hops
+                            } else {
+                                out.sink_hops.min(next_hops)
+                            };
+                        } else {
+                            for (fld, fval) in &av.struct_fields {
+                                if is_rfc6265_secure_attr(fld) && fval.bool_param_mask != 0 {
+                                    out.sink_effects |= SINK_INSECURE_COOKIE;
+                                    out.sink_param_mask |= fval.bool_param_mask;
+                                    out.sink_hops = if out.sink_hops == 0 {
+                                        next_hops
+                                    } else {
+                                        out.sink_hops.min(next_hops)
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    let non_cookie_sinks = callee_val.sink_effects & !SINK_INSECURE_COOKIE;
+                    if non_cookie_sinks != 0 {
+                        record_sink_flow(non_cookie_sinks, av, next_hops, out);
+                    }
                 }
             }
         }
@@ -1776,10 +2433,11 @@ fn eval_flow_call(
         return passthru;
     }
 
-    // Chained fluent call returning receiver (`this.location(address).get('Location')`):
+    // Chained fluent call / charset-encoding method returning receiver (`this.location(x).get(...)`,
+    // `src.getBytes(ISO_8859_1.INSTANCE)`): preserves `param_mask` with `transformed = false`!
     if let Some(rv) = recv_val
         && rv.param_mask != 0
-        && args.is_empty()
+        && (args.is_empty() || (arg_vals.len() == 1 && arg_vals[0].param_mask == 0))
     {
         let mut p = rv;
         p.transformed = false;
@@ -1789,20 +2447,34 @@ fn eval_flow_call(
     FlowVal::unknown()
 }
 
-fn lookup_callee_summary(
+type CalleeSummaryFull = (
+    Option<ContractValue>,
+    Option<(u8, u8, u16)>,
+    Option<(u8, u8)>,
+);
+
+fn lookup_callee_summary_full(
     ctx: &CompileEvalCtx<'_>,
     recv_expr: Option<&HirExpr>,
     fn_name: &str,
     arity: usize,
-) -> Option<ContractValue> {
+) -> CalleeSummaryFull {
     if fn_name.is_empty() {
-        return None;
+        return (None, None, None);
     }
     let lid = ctx.unit.lang_id;
-    let pick_unit_val = |indices: &[usize]| -> Option<ContractValue> {
+    let pick_unit_full = |indices: &[usize]| -> CalleeSummaryFull {
         let mut best: Option<ContractValue> = None;
+        let mut best_outbuf: Option<(u8, u8, u16)> = None;
+        let mut best_rxsub: Option<(u8, u8)> = None;
         for &idx in indices {
             let us = &ctx.prev_summaries[idx];
+            if best_outbuf.is_none() && us.outbuf_dst_src.is_some() {
+                best_outbuf = us.outbuf_dst_src;
+            }
+            if best_rxsub.is_none() && us.regex_sub_params.is_some() {
+                best_rxsub = us.regex_sub_params;
+            }
             let candidate = if !us.variants.is_empty() {
                 let a8 = arity.min(255) as u8;
                 us.variants
@@ -1820,12 +2492,15 @@ fn lookup_callee_summary(
                 });
             }
         }
-        best
+        (best, best_outbuf, best_rxsub)
     };
 
-    // 1. Same-class method call (`this.location(address)`, `self.setTargetUrl(url)`).
+    // 1. Same-class/struct method call (`this.location(address)`, `self.setTargetUrl(url)`, Go `enc.Decode(...)`).
     if let Some(HirExpr::Ident { name, .. }) = recv_expr
-        && is_receiver_ident(name.trim_start_matches('$'))
+        && (is_receiver_ident(name.trim_start_matches('$'))
+            || (ctx.unit.language == "go"
+                && ctx.unit.class_name.is_some()
+                && !ctx.unit.params.iter().any(|p| p.name == *name)))
         && let Some(ref cn) = ctx.unit.class_name
         && let Some(indices) = ctx.by_class_method.get(&(
             lid,
@@ -1833,9 +2508,11 @@ fn lookup_callee_summary(
             cn.clone(),
             fn_name.to_string(),
         ))
-        && let Some(v) = pick_unit_val(indices)
     {
-        return Some(v);
+        let res = pick_unit_full(indices);
+        if res.0.is_some() || res.1.is_some() || res.2.is_some() {
+            return res;
+        }
     }
 
     // 2. Same-class static call OR same-package function/constructor call (`decode(s, enc)`, `unescape(s, ...)`).
@@ -1847,35 +2524,57 @@ fn lookup_callee_summary(
                 cn.clone(),
                 fn_name.to_string(),
             ))
-            && let Some(v) = pick_unit_val(indices)
         {
-            return Some(v);
+            let res = pick_unit_full(indices);
+            if res.0.is_some() || res.1.is_some() || res.2.is_some() {
+                return res;
+            }
         }
         if let Some(indices) =
             ctx.by_pkg_fn
                 .get(&(lid, ctx.unit.canonical_mod.clone(), fn_name.to_string()))
-            && let Some(v) = pick_unit_val(indices)
         {
-            return Some(v);
+            let res = pick_unit_full(indices);
+            if res.0.is_some() || res.1.is_some() || res.2.is_some() {
+                return res;
+            }
         }
         if let Some(indices) =
             ctx.by_ctor
                 .get(&(lid, ctx.unit.canonical_mod.clone(), fn_name.to_string()))
-            && let Some(v) = pick_unit_val(indices)
         {
-            return Some(v);
-        }
-        // Check imported symbols within the same tree (e.g. `from django.utils.encoding import iri_to_uri`).
-        if let Some((imp_mod, orig_sym)) = ctx.import_map.symbol_aliases.get(fn_name) {
-            if let Some(indices) = ctx.by_pkg_fn.get(&(lid, imp_mod.clone(), orig_sym.clone()))
-                && let Some(v) = pick_unit_val(indices)
-            {
-                return Some(v);
+            let res = pick_unit_full(indices);
+            if res.0.is_some() || res.1.is_some() || res.2.is_some() {
+                return res;
             }
-            if let Some(indices) = ctx.by_ctor.get(&(lid, imp_mod.clone(), orig_sym.clone()))
-                && let Some(v) = pick_unit_val(indices)
+        }
+        if let Some(&(_, _, val)) = ctx.inherited_prior_ctors.get(&(
+            lid,
+            ctx.unit.canonical_mod.clone(),
+            fn_name.to_string(),
+        )) {
+            return (Some(val), None, None);
+        }
+        // Check imported symbols within the same tree (e.g. `from django.utils.encoding import iri_to_uri`,
+        // PHP `use Illuminate\Http\RedirectResponse;`).
+        if let Some((imp_mod, orig_sym)) = ctx.import_map.symbol_aliases.get(fn_name) {
+            if let Some(indices) = ctx.by_pkg_fn.get(&(lid, imp_mod.clone(), orig_sym.clone())) {
+                let res = pick_unit_full(indices);
+                if res.0.is_some() || res.1.is_some() || res.2.is_some() {
+                    return res;
+                }
+            }
+            if let Some(indices) = ctx.by_ctor.get(&(lid, imp_mod.clone(), orig_sym.clone())) {
+                let res = pick_unit_full(indices);
+                if res.0.is_some() || res.1.is_some() || res.2.is_some() {
+                    return res;
+                }
+            }
+            if let Some(&(_, _, val)) =
+                ctx.inherited_prior_ctors
+                    .get(&(lid, imp_mod.clone(), orig_sym.clone()))
             {
-                return Some(v);
+                return (Some(val), None, None);
             }
         }
     }
@@ -1891,9 +2590,11 @@ fn lookup_callee_summary(
             if let Some(indices) = ctx
                 .by_pkg_fn
                 .get(&(lid, canon.clone(), fn_name.to_string()))
-                && let Some(v) = pick_unit_val(indices)
             {
-                return Some(v);
+                let res = pick_unit_full(indices);
+                if res.0.is_some() || res.1.is_some() || res.2.is_some() {
+                    return res;
+                }
             }
         }
     }
@@ -1910,9 +2611,9 @@ fn lookup_callee_summary(
             arity,
         )
     {
-        return Some(*v);
+        return (Some(*v), None, None);
     }
-    None
+    (None, None, None)
 }
 
 fn record_sink_flow(sink_bit: u32, v: &FlowVal, hops: u16, out: &mut FlowCollector) {
@@ -2995,8 +3696,8 @@ fn split_top_level_commas(sig: &str) -> Vec<&str> {
     out
 }
 
-/// Returns `true` iff parameter `p` is untyped or can carry a string/path/URL value
-/// (rejecting non-string struct/pointer/int parameters like Go `*http.Request` or `int`).
+/// Returns `true` iff parameter `p` is untyped or can carry a string/byte-slice/path/URL value
+/// (rejecting non-string struct/pointer/int/bool parameters like Go `*http.Request` or `int`).
 fn param_can_carry_string(lang: &str, p: &HirParam) -> bool {
     let Some(ref raw_ty) = p.ty else {
         return true;
@@ -3005,6 +3706,13 @@ fn param_can_carry_string(lang: &str, p: &HirParam) -> bool {
     let Some(pt) = parsed else {
         return true;
     };
+    // Byte arrays/slices (`byte[]` in Java, `[]byte` in Go lowered as `byte`) carry byte strings!
+    if pt.is_array() || raw_ty.contains("[]") {
+        return true;
+    }
+    if lang == "go" && pt.kind == ironoak_hir::HirTypeKind::UnsignedInt(8) {
+        return true;
+    }
     if matches!(
         pt.kind,
         ironoak_hir::HirTypeKind::SignedInt(_)
@@ -3223,4 +3931,859 @@ fn capitalize_first(s: &str) -> String {
 /// Helper to check whether an `HirType` is present on an expression when resolving receiver types.
 pub fn hir_type_raw(ty: Option<&HirType>) -> Option<&str> {
     ty.map(|t| t.raw.as_str()).filter(|s| !s.is_empty())
+}
+
+// ============================================================================
+// Wave 2 Pure-Language Algebraic Helpers (Zero Hardcoded Library/Framework Names!)
+// ============================================================================
+
+fn extract_base_ident(expr: &HirExpr) -> Option<&str> {
+    match expr {
+        HirExpr::Ident { name, .. } => Some(name.as_str()),
+        HirExpr::Slice { base, .. }
+        | HirExpr::Cast { expr: base, .. }
+        | HirExpr::Deref { expr: base, .. } => extract_base_ident(base),
+        _ => None,
+    }
+}
+
+/// Returns `true` iff parameter `p` is untyped or typed as boolean (`bool` / `boolean`).
+fn param_can_carry_bool(lang: &str, p: &HirParam) -> bool {
+    if p.ty.is_none() {
+        return true;
+    }
+    let Some(pt) = p.parsed_type(lang) else {
+        return true;
+    };
+    matches!(pt.kind, ironoak_hir::HirTypeKind::Bool)
+}
+
+/// Bit-Packing Byte-Decoder Algebra (100% pure bitwise arithmetic, ZERO function names):
+/// Detects functions that reconstruct arbitrary 8-bit bytes into an output buffer parameter `dst_i`
+/// from an indexed input buffer parameter `src_i` via EITHER:
+/// - 6-bit Base64 packing: `<< 18`, `<< 12`, `<< 6` combined with `BitOr` (Go `encoding/base64`, OpenJDK `Base64.Decoder`), OR
+/// - 4-bit Hex nibble packing: `(a << 4) | b` written directly to `dst[i]` from indexed table lookups of `src` (Go `encoding/hex`).
+fn detect_bitpack_outbuf_decoder(stmts: &[HirStmt], params: &[HirParam]) -> Option<(usize, usize)> {
+    if params.len() < 2 {
+        return None;
+    }
+    let pnames: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+    let mut read_params: BTreeSet<usize> = BTreeSet::new();
+    let mut written_params: BTreeSet<usize> = BTreeSet::new();
+    let mut shifts_with_bitor: BTreeSet<i64> = BTreeSet::new();
+    let mut has_direct_nibble_dst_write = false;
+
+    scan_bitpack_stmts(
+        stmts,
+        &pnames,
+        &mut read_params,
+        &mut written_params,
+        &mut shifts_with_bitor,
+        &mut has_direct_nibble_dst_write,
+    );
+
+    let is_base64_pack = shifts_with_bitor.contains(&6)
+        && shifts_with_bitor.contains(&12)
+        && shifts_with_bitor.contains(&18);
+    let is_hex_pack = has_direct_nibble_dst_write && shifts_with_bitor.contains(&4);
+    if !is_base64_pack && !is_hex_pack {
+        return None;
+    }
+
+    let dst_i = written_params.iter().copied().next()?;
+    let src_i = read_params.iter().copied().find(|&r| r != dst_i)?;
+    Some((dst_i, src_i))
+}
+
+fn scan_bitpack_stmts(
+    stmts: &[HirStmt],
+    pnames: &[&str],
+    read_params: &mut BTreeSet<usize>,
+    written_params: &mut BTreeSet<usize>,
+    shifts_with_bitor: &mut BTreeSet<i64>,
+    has_direct_nibble_dst_write: &mut bool,
+) {
+    for st in stmts {
+        match st {
+            HirStmt::VarDecl {
+                init: Some(expr), ..
+            } => {
+                scan_bitpack_expr(expr, pnames, read_params, shifts_with_bitor, false);
+            }
+            HirStmt::Assign { target, value, .. } => {
+                let mut wrote_param_idx = false;
+                if let HirTarget::Index { base, index } = target {
+                    if let HirExpr::Ident { name, .. } = base.as_ref()
+                        && let Some(idx) = pnames.iter().position(|p| p == name)
+                    {
+                        written_params.insert(idx);
+                        wrote_param_idx = true;
+                    }
+                    scan_bitpack_expr(index, pnames, read_params, shifts_with_bitor, false);
+                }
+                if wrote_param_idx && expr_is_nibble_or(value) {
+                    *has_direct_nibble_dst_write = true;
+                }
+                scan_bitpack_expr(value, pnames, read_params, shifts_with_bitor, false);
+            }
+            HirStmt::Expr { expr, .. }
+            | HirStmt::Return {
+                value: Some(expr), ..
+            } => {
+                scan_bitpack_expr(expr, pnames, read_params, shifts_with_bitor, false);
+            }
+            HirStmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                scan_bitpack_expr(cond, pnames, read_params, shifts_with_bitor, false);
+                scan_bitpack_stmts(
+                    then_body,
+                    pnames,
+                    read_params,
+                    written_params,
+                    shifts_with_bitor,
+                    has_direct_nibble_dst_write,
+                );
+                scan_bitpack_stmts(
+                    else_body,
+                    pnames,
+                    read_params,
+                    written_params,
+                    shifts_with_bitor,
+                    has_direct_nibble_dst_write,
+                );
+            }
+            HirStmt::Loop { cond, body, .. } => {
+                if let Some(c) = cond {
+                    scan_bitpack_expr(c, pnames, read_params, shifts_with_bitor, false);
+                }
+                scan_bitpack_stmts(
+                    body,
+                    pnames,
+                    read_params,
+                    written_params,
+                    shifts_with_bitor,
+                    has_direct_nibble_dst_write,
+                );
+            }
+            HirStmt::Block { stmts: inner, .. } => {
+                scan_bitpack_stmts(
+                    inner,
+                    pnames,
+                    read_params,
+                    written_params,
+                    shifts_with_bitor,
+                    has_direct_nibble_dst_write,
+                );
+            }
+            HirStmt::Switch {
+                scrutinee,
+                arms,
+                default,
+                ..
+            } => {
+                scan_bitpack_expr(scrutinee, pnames, read_params, shifts_with_bitor, false);
+                for arm in arms {
+                    scan_bitpack_stmts(
+                        &arm.body,
+                        pnames,
+                        read_params,
+                        written_params,
+                        shifts_with_bitor,
+                        has_direct_nibble_dst_write,
+                    );
+                }
+                scan_bitpack_stmts(
+                    default,
+                    pnames,
+                    read_params,
+                    written_params,
+                    shifts_with_bitor,
+                    has_direct_nibble_dst_write,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scan_bitpack_expr(
+    expr: &HirExpr,
+    pnames: &[&str],
+    read_params: &mut BTreeSet<usize>,
+    shifts_with_bitor: &mut BTreeSet<i64>,
+    under_bitor: bool,
+) {
+    match expr {
+        HirExpr::Index { base, index, .. } => {
+            if let HirExpr::Ident { name, .. } = base.as_ref()
+                && let Some(idx) = pnames.iter().position(|p| p == name)
+            {
+                read_params.insert(idx);
+            }
+            scan_bitpack_expr(base, pnames, read_params, shifts_with_bitor, under_bitor);
+            scan_bitpack_expr(index, pnames, read_params, shifts_with_bitor, under_bitor);
+        }
+        HirExpr::Binary {
+            op: BinOp::BitOr,
+            left,
+            right,
+            ..
+        } => {
+            scan_bitpack_expr(left, pnames, read_params, shifts_with_bitor, true);
+            scan_bitpack_expr(right, pnames, read_params, shifts_with_bitor, true);
+        }
+        HirExpr::Binary {
+            op: BinOp::Shl,
+            left,
+            right,
+            ..
+        } => {
+            if under_bitor
+                && let HirExpr::Lit {
+                    value: HirLiteral::Int(n),
+                    ..
+                } = right.as_ref()
+            {
+                shifts_with_bitor.insert(*n);
+            }
+            scan_bitpack_expr(left, pnames, read_params, shifts_with_bitor, under_bitor);
+            scan_bitpack_expr(right, pnames, read_params, shifts_with_bitor, under_bitor);
+        }
+        HirExpr::Binary { left, right, .. } => {
+            scan_bitpack_expr(left, pnames, read_params, shifts_with_bitor, under_bitor);
+            scan_bitpack_expr(right, pnames, read_params, shifts_with_bitor, under_bitor);
+        }
+        HirExpr::Cast { expr: inner, .. }
+        | HirExpr::Unary { operand: inner, .. }
+        | HirExpr::Deref { expr: inner, .. }
+        | HirExpr::Slice { base: inner, .. } => {
+            scan_bitpack_expr(inner, pnames, read_params, shifts_with_bitor, under_bitor);
+        }
+        HirExpr::Call { callee, args, .. } => {
+            scan_bitpack_expr(callee, pnames, read_params, shifts_with_bitor, under_bitor);
+            for a in args {
+                scan_bitpack_expr(
+                    &a.value,
+                    pnames,
+                    read_params,
+                    shifts_with_bitor,
+                    under_bitor,
+                );
+            }
+        }
+        HirExpr::AssignExpr { value, .. } => {
+            scan_bitpack_expr(value, pnames, read_params, shifts_with_bitor, under_bitor);
+        }
+        _ => {}
+    }
+}
+
+fn expr_is_nibble_or(expr: &HirExpr) -> bool {
+    let HirExpr::Binary {
+        op: BinOp::BitOr,
+        left,
+        right,
+        ..
+    } = expr
+    else {
+        return false;
+    };
+    let is_shl4 = |e: &HirExpr| {
+        matches!(
+            e,
+            HirExpr::Binary {
+                op: BinOp::Shl,
+                right,
+                ..
+            } if matches!(
+                right.as_ref(),
+                HirExpr::Lit {
+                    value: HirLiteral::Int(4),
+                    ..
+                }
+            )
+        )
+    };
+    is_shl4(left) || is_shl4(right)
+}
+
+/// Returns `true` iff a regex pattern consists strictly of alternation branches triggered by
+/// non-metacharacter escape prefixes (`%`, `+`) that match ZERO SQL/XSS/Cmd/Path metacharacters.
+fn is_non_meta_trigger_regex(pat: &str) -> bool {
+    if pat.is_empty() || pat.contains('[') {
+        return false;
+    }
+    let branches: Vec<&str> = pat.split('|').collect();
+    if branches.is_empty() || branches.len() > 3 {
+        return false;
+    }
+    for b in branches {
+        let trimmed = b.strip_prefix('\\').unwrap_or(b);
+        let Some(first) = trimmed.chars().next() else {
+            return false;
+        };
+        if !matches!(first, '%' | '+') {
+            return false;
+        }
+    }
+    true
+}
+
+/// Computes the exact surviving `CharSet` for a negated character-class regex `[^...]`
+/// (e.g. Ruby `URI.encode_www_form_component`: `/[^*\-.0-9A-Z_a-z]/`).
+fn charset_from_negated_regex_class(pat: &str) -> Option<CharSet> {
+    let inner = pat.strip_prefix("[^")?.strip_suffix(']')?;
+    if inner.is_empty() || inner.contains('[') || inner.contains(']') {
+        return None;
+    }
+    let mut allowed = CharSet::EMPTY;
+    let chars: Vec<char> = inner.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = if chars[i] == '\\' && i + 1 < chars.len() {
+            i += 1;
+            chars[i]
+        } else {
+            chars[i]
+        };
+        if i + 2 < chars.len() && chars[i + 1] == '-' {
+            let end_c = if chars[i + 2] == '\\' && i + 3 < chars.len() {
+                i += 1;
+                chars[i + 2]
+            } else {
+                chars[i + 2]
+            };
+            if c.is_ascii() && end_c.is_ascii() && c <= end_c {
+                for b in (c as u8)..=(end_c as u8) {
+                    allowed = allowed.union(CharSet::from_char(b as char));
+                }
+            }
+            i += 3;
+        } else {
+            allowed = allowed.union(CharSet::from_char(c));
+            i += 1;
+        }
+    }
+    (allowed != CharSet::EMPTY && allowed != CharSet::ALL).then_some(allowed)
+}
+
+/// Detects `b.WriteString("; Secure")` (any string literal whose `;`-delimited tokens match
+/// `is_rfc6265_secure_attr`) inside an `If` branch guarded by a struct field (`if c.Secure`).
+fn stmts_emit_rfc6265_secure_attr(stmts: &[HirStmt]) -> bool {
+    for st in stmts {
+        if let HirStmt::Expr {
+            expr: HirExpr::Call { args, .. },
+            ..
+        } = st
+        {
+            for a in args {
+                if let HirExpr::Lit {
+                    value: HirLiteral::Str(s),
+                    ..
+                } = &a.value
+                    && s.split(';').any(is_rfc6265_secure_attr)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Detects `cookie[key]["secure"] = True` inside an `If` branch guarded by a boolean parameter.
+fn stmts_assign_rfc6265_secure_index(stmts: &[HirStmt]) -> bool {
+    for st in stmts {
+        if let HirStmt::Assign {
+            target: HirTarget::Index { index, .. },
+            ..
+        } = st
+            && let HirExpr::Lit {
+                value: HirLiteral::Str(s),
+                ..
+            } = index.as_ref()
+            && is_rfc6265_secure_attr(s)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scans a Python class's top-level body lines for class-attribute MIME assignments (`attr = "text/html"`
+/// vs non-HTML MIME like `"text/plain"` / `"application/json"`).
+fn detect_py_class_mime_attrs(gf: &GraphFile, span: ironoak_hir::Span) -> (bool, bool) {
+    let start = (span.start as usize).min(gf.source.len());
+    let end = (span.end as usize).min(gf.source.len());
+    let Some(raw) = gf.source.get(start..end) else {
+        return (false, false);
+    };
+    let mut has_html = false;
+    let mut has_non_html = false;
+    for line in raw.lines().skip(1).take(15) {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with('"') || t.starts_with('\'') {
+            continue;
+        }
+        if t.starts_with("def ") || t.starts_with("async ") || t.starts_with('@') {
+            break;
+        }
+        if let Some((_, rhs)) = t.split_once('=') {
+            let v = rhs.trim();
+            if ((v.starts_with('"') && v.ends_with('"'))
+                || (v.starts_with('\'') && v.ends_with('\'')))
+                && v.len() >= 4
+            {
+                let lit = &v[1..v.len() - 1];
+                if is_rfc9110_text_html_mime(lit) {
+                    has_html = true;
+                } else if lit.contains('/') && !lit.contains(' ') {
+                    has_non_html = true;
+                }
+            }
+        }
+    }
+    (has_html, has_non_html)
+}
+
+/// Scans constructor statements for default `text/html` vs non-HTML MIME string/template literals.
+fn detect_stmts_mime_literals(stmts: &[HirStmt]) -> (bool, bool) {
+    let mut has_html = false;
+    let mut has_non_html = false;
+    for st in stmts {
+        match st {
+            HirStmt::Assign { value, .. }
+            | HirStmt::VarDecl {
+                init: Some(value), ..
+            }
+            | HirStmt::Expr { expr: value, .. } => {
+                check_expr_mime_lit(value, &mut has_html, &mut has_non_html);
+            }
+            HirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                let (h1, n1) = detect_stmts_mime_literals(then_body);
+                let (h2, n2) = detect_stmts_mime_literals(else_body);
+                has_html |= h1 || h2;
+                has_non_html |= n1 || n2;
+            }
+            _ => {}
+        }
+    }
+    (has_html, has_non_html)
+}
+
+fn check_expr_mime_lit(expr: &HirExpr, has_html: &mut bool, has_non_html: &mut bool) {
+    match expr {
+        HirExpr::Lit {
+            value: HirLiteral::Str(s),
+            ..
+        } => {
+            if is_rfc9110_text_html_mime(s) {
+                *has_html = true;
+            } else if s.contains('/') && !s.contains(' ') && s.len() >= 5 {
+                *has_non_html = true;
+            }
+        }
+        HirExpr::Template { parts, .. } => {
+            if let Some(HirTemplatePart::Literal(s)) = parts.first()
+                && is_rfc9110_text_html_mime(s)
+            {
+                *has_html = true;
+            }
+        }
+        HirExpr::Call { args, .. } => {
+            for a in args {
+                check_expr_mime_lit(&a.value, has_html, has_non_html);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Evaluates package-level constant string concatenations (`MIMETextHTMLCharsetUTF8 = MIMETextHTML + "; " + charsetUTF8`).
+fn fold_top_level_concat_consts(top_stmts: &[HirStmt], consts: &mut BTreeMap<String, String>) {
+    for _ in 0..2 {
+        for st in top_stmts {
+            let (name_opt, rhs_opt) = match st {
+                HirStmt::VarDecl {
+                    target: HirTarget::Ident(n),
+                    init,
+                    ..
+                } => (Some(n.as_str()), init.as_ref()),
+                HirStmt::Assign {
+                    target: HirTarget::Ident(n),
+                    op: AssignOp::Assign,
+                    value,
+                    ..
+                } => (Some(n.as_str()), Some(value)),
+                _ => (None, None),
+            };
+            if let (Some(name), Some(rhs)) = (name_opt, rhs_opt)
+                && !consts.contains_key(name)
+                && let Some(val) = eval_const_str_concat(rhs, consts)
+            {
+                consts.insert(name.to_string(), val);
+            }
+        }
+    }
+}
+
+fn eval_const_str_concat(expr: &HirExpr, consts: &BTreeMap<String, String>) -> Option<String> {
+    match expr {
+        HirExpr::Lit {
+            value: HirLiteral::Str(s),
+            ..
+        } => Some(s.clone()),
+        HirExpr::Ident { name, .. } => consts.get(name).cloned(),
+        HirExpr::Binary {
+            op: BinOp::Add | BinOp::Concat,
+            left,
+            right,
+            ..
+        } => {
+            let mut l = eval_const_str_concat(left, consts)?;
+            let r = eval_const_str_concat(right, consts)?;
+            l.push_str(&r);
+            Some(l)
+        }
+        _ => None,
+    }
+}
+
+/// Harvests Go top-level exported singleton initializers:
+/// - `var StdEncoding = NewEncoding(...)` -> `(lid, cmod, "StdEncoding", None, "NewEncoding")`
+/// - `var RawStdEncoding = StdEncoding.WithPadding(...)` -> `(lid, cmod, "RawStdEncoding", Some("StdEncoding"), "WithPadding")`
+fn harvest_go_top_singletons(
+    lid: u8,
+    cmod: &str,
+    top_stmts: &[HirStmt],
+    out: &mut Vec<(u8, String, String, Option<String>, String)>,
+) {
+    for st in top_stmts {
+        let (vname, rhs) = match st {
+            HirStmt::VarDecl {
+                target: HirTarget::Ident(n),
+                init: Some(e),
+                ..
+            } => (n.as_str(), e),
+            HirStmt::Assign {
+                target: HirTarget::Ident(n),
+                op: AssignOp::Assign,
+                value: e,
+                ..
+            } => (n.as_str(), e),
+            _ => continue,
+        };
+        if vname.is_empty() || !vname.as_bytes()[0].is_ascii_uppercase() {
+            continue;
+        }
+        if let HirExpr::Call { callee, .. } = rhs {
+            match callee.as_ref() {
+                HirExpr::Ident { name, .. } if !name.is_empty() => {
+                    out.push((lid, cmod.to_string(), vname.to_string(), None, name.clone()));
+                }
+                HirExpr::Field { base, field, .. } if !field.is_empty() => {
+                    if let HirExpr::Ident { name: bname, .. } = base.as_ref() {
+                        out.push((
+                            lid,
+                            cmod.to_string(),
+                            vname.to_string(),
+                            Some(bname.clone()),
+                            field.clone(),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Harvests Go exported `type Name interface { Method(...) ... }` method sets directly from source.
+fn harvest_go_exported_interfaces(
+    lid: u8,
+    cmod: &str,
+    source: &str,
+    out: &mut BTreeMap<(u8, String, String), BTreeSet<String>>,
+) {
+    let mut cur_iface: Option<String> = None;
+    let mut brace_depth = 0i32;
+    for line in source.lines() {
+        let no_comment = line.split("//").next().unwrap_or(line).trim();
+        if cur_iface.is_none() {
+            if let Some(rest) = no_comment.strip_prefix("type ")
+                && let Some((name_part, after)) = rest.split_once(" interface")
+            {
+                let iname = name_part.trim();
+                let after_t = after.trim();
+                if !iname.is_empty()
+                    && iname.as_bytes()[0].is_ascii_uppercase()
+                    && !iname.contains(' ')
+                    && after_t.starts_with('{')
+                    && !after_t.contains('}')
+                {
+                    cur_iface = Some(iname.to_string());
+                    brace_depth = 1;
+                }
+            }
+            continue;
+        }
+        let Some(ref iname) = cur_iface else {
+            continue;
+        };
+        for ch in no_comment.chars() {
+            match ch {
+                '{' => brace_depth += 1,
+                '}' => brace_depth -= 1,
+                _ => {}
+            }
+        }
+        if brace_depth <= 0 {
+            cur_iface = None;
+            continue;
+        }
+        if let Some((mname, _)) = no_comment.split_once('(') {
+            let m = mname.trim();
+            if !m.is_empty()
+                && m.as_bytes()[0].is_ascii_uppercase()
+                && m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                out.entry((lid, cmod.to_string(), iname.clone()))
+                    .or_default()
+                    .insert(m.to_string());
+            }
+        }
+    }
+}
+
+/// Emits method aliases for:
+/// 1. Go exported package-level singletons (`var StdEncoding = NewEncoding(...)` -> `encoding/base64.StdEncoding::DecodeString`), AND
+/// 2. Exported 0-arg factory methods/functions returning a same-package class (`java.util.Base64.getDecoder()::decode`).
+fn emit_singleton_and_factory_aliases(
+    units: &[CompiledUnit<'_>],
+    go_raw_singletons: &[(u8, String, String, Option<String>, String)],
+    exported_index: &mut ExportedIndex,
+    entries: &mut Vec<(ContractKey, ContractValue, Option<ContractSymbolMeta>)>,
+) {
+    // Index same-package function/method return types: `(lid, cmod, class_opt, fn_name) -> return_type_leaf`
+    let mut fn_ret_type: BTreeMap<(u8, String, Option<String>, String), String> = BTreeMap::new();
+    for u in units {
+        if let Some(ref rt) = u.return_ty {
+            let cleaned = clean_type_name(rt);
+            if !cleaned.is_empty() && !cleaned.contains(['(', ',', ' ']) {
+                let leaf = cleaned.rsplit(['.', '\\', ':']).next().unwrap_or(&cleaned);
+                if !leaf.is_empty() {
+                    fn_ret_type.insert(
+                        (
+                            u.lang_id,
+                            u.canonical_mod.clone(),
+                            u.class_name.clone(),
+                            u.name.clone(),
+                        ),
+                        leaf.to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    // Resolve Go exported singleton vars to their concrete struct type (2 passes for `RawStdEncoding = StdEncoding.WithPadding(...)`).
+    let mut resolved_singletons: BTreeMap<(u8, String, String), String> = BTreeMap::new();
+    for _ in 0..2 {
+        for (lid, cmod, vname, base_opt, call_name) in go_raw_singletons {
+            if resolved_singletons.contains_key(&(*lid, cmod.clone(), vname.clone())) {
+                continue;
+            }
+            let ty_opt = match base_opt {
+                None => fn_ret_type
+                    .get(&(*lid, cmod.clone(), None, call_name.clone()))
+                    .cloned(),
+                Some(bvar) => resolved_singletons
+                    .get(&(*lid, cmod.clone(), bvar.clone()))
+                    .and_then(|bty| {
+                        fn_ret_type
+                            .get(&(*lid, cmod.clone(), Some(bty.clone()), call_name.clone()))
+                            .cloned()
+                    }),
+            };
+            if let Some(ty) = ty_opt {
+                resolved_singletons.insert((*lid, cmod.clone(), vname.clone()), ty);
+            }
+        }
+    }
+
+    // Collect all exported methods grouped by `(lid, type_qualifier)` for fast alias emission.
+    type MethodAliasEntry = (String, u8, u8, ContractValue, String);
+    let mut methods_by_type_qual: BTreeMap<(u8, String), Vec<MethodAliasEntry>> = BTreeMap::new();
+    for ((lid, qual, mname), list) in exported_index.iter() {
+        for &(kind, lo, hi, val) in list {
+            if kind == CONTRACT_KIND_TYPE_METHOD {
+                let rel_p = units
+                    .iter()
+                    .find(|u| u.lang_id == *lid && u.qualifier == *qual && u.name == *mname)
+                    .map(|u| u.rel_source_path.clone())
+                    .unwrap_or_default();
+                methods_by_type_qual
+                    .entry((*lid, qual.clone()))
+                    .or_default()
+                    .push((mname.clone(), lo, hi, val, rel_p));
+            }
+        }
+    }
+
+    let mut added: Vec<(u8, String, String, u8, u8, ContractValue, String)> = Vec::new();
+
+    // 1. Emit Go exported singleton aliases (`encoding/base64.StdEncoding::DecodeString`).
+    for ((lid, cmod, vname), ty_name) in &resolved_singletons {
+        let src_qual = join_qual("go", cmod, ty_name);
+        let dst_qual = join_qual("go", cmod, vname);
+        if let Some(m_list) = methods_by_type_qual.get(&(*lid, src_qual)) {
+            for (mname, lo, hi, val, rel_p) in m_list {
+                let mut v2 = *val;
+                v2.provenance_hops = v2.provenance_hops.saturating_add(1);
+                added.push((
+                    *lid,
+                    dst_qual.clone(),
+                    mname.clone(),
+                    *lo,
+                    *hi,
+                    v2,
+                    rel_p.clone(),
+                ));
+            }
+        }
+    }
+
+    // 2. Emit 0-arg exported factory method aliases (`java.util.Base64.getDecoder()::decode`).
+    for u in units {
+        if !u.is_exported || u.min_arity != 0 || !u.params.is_empty() {
+            continue;
+        }
+        let Some(ref rt) = u.return_ty else {
+            continue;
+        };
+        let cleaned = clean_type_name(rt);
+        if cleaned.is_empty() || cleaned.contains(['(', ',', ' ']) {
+            continue;
+        }
+        let ret_leaf = cleaned.rsplit(['.', '\\', ':']).next().unwrap_or(&cleaned);
+        if ret_leaf.is_empty() || u.class_name.as_deref() == Some(ret_leaf) {
+            continue;
+        }
+        let target_qual = join_qual(u.language, &u.canonical_mod, ret_leaf);
+        if let Some(m_list) = methods_by_type_qual.get(&(u.lang_id, target_qual)) {
+            let factory_qual = format!("{}.{}()", u.qualifier, u.name);
+            for (mname, lo, hi, val, _) in m_list {
+                let mut v2 = *val;
+                v2.provenance_hops = v2.provenance_hops.saturating_add(1);
+                added.push((
+                    u.lang_id,
+                    factory_qual.clone(),
+                    mname.clone(),
+                    *lo,
+                    *hi,
+                    v2,
+                    u.rel_source_path.clone(),
+                ));
+            }
+        }
+    }
+
+    for (lid, qual, mname, lo, hi, val, rel_p) in added {
+        if let Some(key) = ContractKey::new(lid, CONTRACT_KIND_TYPE_METHOD, &qual, &mname, lo, hi) {
+            entries.push((
+                key,
+                val,
+                Some(ContractSymbolMeta {
+                    qualifier: qual.clone(),
+                    name: mname.clone(),
+                    source_rel_path: rel_p,
+                }),
+            ));
+            exported_index.entry((lid, qual, mname)).or_default().push((
+                CONTRACT_KIND_TYPE_METHOD,
+                lo,
+                hi,
+                val,
+            ));
+        }
+    }
+}
+
+/// Looks up a base class constructor in `prior` using the current file's import aliases
+/// (e.g. PHP `use Symfony\Component\HttpFoundation\RedirectResponse as BaseRedirectResponse`).
+fn lookup_prior_base_ctor(
+    prior: &ContractArchive,
+    lang: &str,
+    import_map: &FileImportMap,
+    raw_base: &str,
+) -> Option<(u8, u8, ContractValue)> {
+    let lid = contract_lang_id(lang)?;
+    let clean = raw_base.trim().trim_start_matches('\\');
+    if clean.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    if let Some((mod_p, orig_sym)) = import_map.symbol_aliases.get(clean) {
+        candidates.push((mod_p.clone(), orig_sym.clone()));
+    }
+    if let Some((ns, sym)) = clean.rsplit_once('\\') {
+        candidates.push((ns.to_string(), sym.to_string()));
+    } else if let Some((pkg, sym)) = clean.rsplit_once('.') {
+        candidates.push((pkg.to_string(), sym.to_string()));
+    }
+    for (q, sym) in candidates {
+        let all = lookup_prior_all_arities(prior, lid, CONTRACT_KIND_CLASS_CTOR, &q, &sym);
+        if let Some(first) = all.into_iter().next() {
+            return Some(first);
+        }
+    }
+    None
+}
+
+fn lookup_prior_all_arities(
+    prior: &ContractArchive,
+    lang_id: u8,
+    kind: u8,
+    qualifier: &str,
+    name: &str,
+) -> Vec<(u8, u8, ContractValue)> {
+    let mut out = Vec::new();
+    if prior.records.is_empty() || qualifier.is_empty() || name.is_empty() {
+        return out;
+    }
+    let qh = maple_core::contract_hash64(qualifier);
+    let nh = maple_core::contract_hash64(name);
+    let ch = maple_core::contract_check_hash32(qualifier, name);
+    let target = (lang_id, kind, qh, nh, ch);
+    let idx = prior.records.partition_point(|r| {
+        (
+            r.key.lang_id,
+            r.key.kind,
+            r.key.qual_hash,
+            r.key.name_hash,
+            r.key.check_hash32,
+        ) < target
+    });
+    for rec in &prior.records[idx..] {
+        let id = (
+            rec.key.lang_id,
+            rec.key.kind,
+            rec.key.qual_hash,
+            rec.key.name_hash,
+            rec.key.check_hash32,
+        );
+        if id != target {
+            break;
+        }
+        out.push((rec.key.min_arity, rec.key.max_arity, rec.value));
+    }
+    out
 }

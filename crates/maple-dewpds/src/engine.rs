@@ -28,8 +28,8 @@ use maple_core::axioms::{
 };
 use maple_core::{
     AnalysisLayer, ContractArchive, FLAG_PROVEN_SOURCE, GraphFile, HeaderTable, SINK_CMDI,
-    SINK_CRLF, SINK_OPEN_REDIRECT, SINK_PATH_TRAVERSAL, SINK_SQLI, SINK_XSS_HTML, ScanConfig,
-    ViolationKind,
+    SINK_CRLF, SINK_INSECURE_COOKIE, SINK_OPEN_REDIRECT, SINK_PATH_TRAVERSAL, SINK_SQLI,
+    SINK_XSS_HTML, ScanConfig, ViolationKind,
 };
 
 use crate::contracts::{FileImportMap, resolve_external_contract};
@@ -13832,12 +13832,69 @@ fn eval_call(
                             check_open_redirect_value(av, span, ctx.findings);
                         }
                         if (contract.sink_effects & SINK_XSS_HTML) != 0 {
-                            check_html_template_breakout_explicit_html(
-                                ctx.language,
-                                &av.str_val,
+                            let has_non_html_mime_kwarg =
+                                args.iter().zip(arg_vals.iter()).any(|(a, a_val)| {
+                                    a.name.is_some()
+                                        && a_val.str_val.as_const().is_some_and(|s| {
+                                            s.contains('/')
+                                                && !s.contains(' ')
+                                                && !is_rfc9110_text_html_mime(s)
+                                        })
+                                });
+                            if !has_non_html_mime_kwarg {
+                                let before_n = ctx.findings.len();
+                                check_html_template_breakout_explicit_html(
+                                    ctx.language,
+                                    &av.str_val,
+                                    span,
+                                    ctx.findings,
+                                );
+                                if ctx.findings.len() == before_n
+                                    && !av.from_zero_arg_method
+                                    && av.str_val.as_const().is_none()
+                                    && has_unescaped_html_lt_flow(av)
+                                {
+                                    ctx.findings.push(RawFinding {
+                                        layer: AnalysisLayer::CsmiTier1,
+                                        violation: ViolationKind::CrossSiteScripting,
+                                        rule_tag: "tier1_explicit_html_mime_xss".to_string(),
+                                        span,
+                                        line_override: None,
+                                        message: "Tier-1 RFC 9110: unescaped external input written to proven `text/html` response"
+                                            .to_string(),
+                                    });
+                                }
+                            }
+                        }
+                        if (contract.sink_effects & SINK_INSECURE_COOKIE) != 0
+                            && !args
+                                .iter()
+                                .any(|a| a.name.as_deref().is_some_and(is_rfc6265_secure_attr))
+                            && args.get(i).is_some_and(|a| {
+                                a.name.is_none()
+                                    && (av.num.as_exact() == Some(0)
+                                        || match &a.value {
+                                            HirExpr::Lit {
+                                                value: HirLiteral::Bool(false),
+                                                ..
+                                            } => true,
+                                            HirExpr::Ident { name, .. } => {
+                                                name.to_ascii_lowercase().parse::<bool>()
+                                                    == Ok(false)
+                                            }
+                                            _ => false,
+                                        })
+                            })
+                        {
+                            ctx.findings.push(RawFinding {
+                                layer: AnalysisLayer::CsmiTier1,
+                                violation: ViolationKind::InsecureCookie,
+                                rule_tag: "tier1_rfc6265_cookie_secure_false".to_string(),
                                 span,
-                                ctx.findings,
-                            );
+                                line_override: None,
+                                message: "Tier-1 RFC 6265: cookie helper invoked with explicit `Secure=false`"
+                                    .to_string(),
+                            });
                         }
                         if (contract.sink_effects & SINK_SQLI) != 0 {
                             check_sql_template_breakout(&av.str_val, span, ctx.findings);
@@ -15108,8 +15165,12 @@ fn eval_call(
         return (**inner).clone();
     }
     // 10. Source-vs-Sanitizer Arity Separation (`FreshExt` vs `PostExt`) + PHP const-array literal tracking.
-    // Pure language-spec string type conversion (`str(x)` in Python, `string(x)` in Go, `std::string(x)` in C++) preserves provenance!
-    if recv_expr.is_none() && arg_vals.len() == 1 && is_string_type_name(fn_name) {
+    // Pure language-spec string type conversion (`str(x)` in Python, `string(x)` in Go,
+    // `new String(bytes, charset)` in Java, `std::string(x)` in C++) preserves provenance!
+    if recv_expr.is_none()
+        && (arg_vals.len() == 1 || (ctx.language == "java" && is_new && arg_vals.len() == 2))
+        && is_string_type_name(fn_name)
+    {
         return arg_vals[0].clone();
     }
     if ctx.language == "cpp" && !ctx.file_fns.contains_key(fn_name) {
@@ -17610,6 +17671,33 @@ fn check_list_shell_vector(
                 check_shell_template_breakout(language, &el.str_val, true, span, findings);
             }
         }
+    }
+}
+
+fn has_unescaped_html_lt_flow(av: &AbstractVal) -> bool {
+    match &av.str_val {
+        StringTemplate::Unknown {
+            alphabet,
+            provenance,
+            passed_opaque_call,
+            ..
+        } => {
+            av.is_local_fresh_ext
+                && !passed_opaque_call
+                && matches!(
+                    provenance,
+                    Provenance::FreshExt | Provenance::NativeExternal
+                )
+                && alphabet.may.contains(CharSet::LT)
+        }
+        StringTemplate::Template(segs) => segs.iter().any(|seg| {
+            matches!(
+                seg,
+                crate::domain::TemplateSeg::Hole { alphabet, .. }
+                    if seg.is_sql_ldap_xpath_raw() && alphabet.may.contains(CharSet::LT)
+            )
+        }),
+        _ => false,
     }
 }
 
