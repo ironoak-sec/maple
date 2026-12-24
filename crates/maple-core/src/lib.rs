@@ -20,7 +20,7 @@ pub use contracts::{
     MAPC_COMPILER_VERSION, MAPC_MAGIC, MAPC_VERSION, SINK_CMDI, SINK_CODE_EVAL, SINK_CRLF,
     SINK_INSECURE_COOKIE, SINK_OPEN_REDIRECT, SINK_PATH_TRAVERSAL, SINK_SQLI, SINK_XSS_HTML,
     SOURCE_ENV_INPUT, SOURCE_HTTP_INPUT, SOURCE_NET_INPUT, contract_check_hash32, contract_hash64,
-    contract_lang_id, contract_lang_name,
+    contract_lang_id, contract_lang_name, default_embedded_contracts,
 };
 pub use headers::{HeaderTable, MacroBound};
 pub use sarif::{format_json, format_sarif, format_text};

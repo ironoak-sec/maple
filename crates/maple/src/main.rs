@@ -9,8 +9,8 @@ use std::process;
 use std::sync::Arc;
 
 use maple::{
-    ContractArchive, ScanConfig, ScanReport, diff_repo, format_json, format_sarif, format_text,
-    scan_path,
+    ContractArchive, ScanConfig, ScanReport, default_embedded_contracts, diff_repo, format_json,
+    format_sarif, format_text, scan_path,
 };
 
 fn main() {
@@ -195,7 +195,12 @@ fn run_diff(args: &[String]) {
 }
 
 fn load_env_contracts() -> Option<Arc<ContractArchive>> {
-    let raw = env::var_os("MAPLE_CONTRACTS")?;
+    let Some(raw) = env::var_os("MAPLE_CONTRACTS") else {
+        return Some(default_embedded_contracts());
+    };
+    if raw.is_empty() {
+        return None;
+    }
     let mut combined: Option<ContractArchive> = None;
     for path in env::split_paths(&raw) {
         if path.as_os_str().is_empty() {

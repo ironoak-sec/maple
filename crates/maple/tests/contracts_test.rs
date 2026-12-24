@@ -12,7 +12,8 @@ use std::sync::Arc;
 use maple::{
     CONTRACT_KIND_CLASS_CTOR, CONTRACT_KIND_MODULE_FN, CONTRACT_KIND_TYPE_METHOD, ContractArchive,
     ContractKey, ContractValue, FLAG_PROVEN_PASSTHROUGH, FLAG_PROVEN_SANITIZER, FLAG_PROVEN_SINK,
-    FLAG_STRIP_SLASH, SINK_OPEN_REDIRECT, ScanConfig, ViolationKind, build_from_memory,
+    FLAG_RETURNS_ERR_TUPLE, FLAG_STRIP_SLASH, SINK_INSECURE_COOKIE, SINK_OPEN_REDIRECT,
+    SINK_XSS_HTML, ScanConfig, ViolationKind, build_from_memory, default_embedded_contracts,
     scan_memory,
 };
 use maple_dewpds::contracts::compile_graph;
@@ -590,4 +591,355 @@ def vuln_direct(request):
     );
     assert_eq!(rep.findings[0].violation(), ViolationKind::OpenRedirect);
     assert_eq!(rep.findings[0].line, 15);
+}
+
+#[test]
+fn wave2_bitpack_decoders_cookie_secure_html_mime_cross_repo_cha_and_embedded() {
+    let base_cfg = ScanConfig::default();
+
+    // 1. Go bit-packing Base64/Hex decoders + exported singleton var alias + RFC 6265 SetCookie.
+    let go_std = build_from_memory(
+        vec![
+            (
+                "encoding/myb64/b64.go".to_string(),
+                "go",
+                r#"package myb64
+type Codec struct { decMap [256]byte }
+func NewCodec(alpha string) *Codec { return &Codec{} }
+var StdCodec = NewCodec("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+func (c *Codec) decodeQuantum(dst, src []byte, si int) (int, int, error) {
+    var dbuf [4]byte
+    dbuf[0] = c.decMap[src[si]]
+    val := uint(dbuf[0])<<18 | uint(dbuf[1])<<12 | uint(dbuf[2])<<6 | uint(dbuf[3])
+    dst[0] = byte(val >> 16)
+    return si + 4, 3, nil
+}
+func (c *Codec) Decode(dst, src []byte) (int, error) {
+    n, _, err := c.decodeQuantum(dst, src, 0)
+    return n, err
+}
+func (c *Codec) DecodeString(s string) ([]byte, error) {
+    buf := make([]byte, len(s))
+    n, err := c.Decode(buf, []byte(s))
+    return buf[:n], err
+}
+"#
+                .to_string(),
+            ),
+            (
+                "encoding/myhex/hex.go".to_string(),
+                "go",
+                r#"package myhex
+var rev [256]byte
+func Decode(dst, src []byte) (int, error) {
+    i := 0
+    for j := 0; j < len(src)-1; j += 2 {
+        a := rev[src[j]]
+        b := rev[src[j+1]]
+        dst[i] = (a << 4) | b
+        i++
+    }
+    return i, nil
+}
+func DecodeString(s string) ([]byte, error) {
+    src := []byte(s)
+    n, err := Decode(src, src)
+    return src[:n], err
+}
+"#
+                .to_string(),
+            ),
+            (
+                "net/myhttp/cookie.go".to_string(),
+                "go",
+                r#"package myhttp
+type Cookie struct { Name string; Value string; Secure bool }
+func (c *Cookie) String() string {
+    var b Builder
+    if c.Secure {
+        b.WriteString("; Secure")
+    }
+    return b.String()
+}
+func SetCookie(w ResponseWriter, cookie *Cookie) {
+    if v := cookie.String(); v != "" {
+        w.Header().Add("Set-Cookie", v)
+    }
+}
+"#
+                .to_string(),
+            ),
+        ],
+        &base_cfg,
+    );
+    let mut combined = compile_graph(&go_std, None, None, None, "gostd");
+
+    // Verify Go bit-packing decoders + singleton var alias + SetCookie.
+    let b64_v = combined
+        .lookup(
+            "go",
+            CONTRACT_KIND_TYPE_METHOD,
+            "encoding/myb64.StdCodec",
+            "DecodeString",
+            1,
+        )
+        .expect("StdCodec.DecodeString compiled");
+    assert_ne!(b64_v.flags & FLAG_PROVEN_PASSTHROUGH, 0);
+    assert_ne!(b64_v.flags & FLAG_RETURNS_ERR_TUPLE, 0);
+    assert_eq!(b64_v.keep_may_bits(), 0xFFFF);
+
+    let hex_v = combined
+        .lookup(
+            "go",
+            CONTRACT_KIND_MODULE_FN,
+            "encoding/myhex",
+            "DecodeString",
+            1,
+        )
+        .expect("myhex.DecodeString compiled");
+    assert_ne!(hex_v.flags & FLAG_PROVEN_PASSTHROUGH, 0);
+    assert_eq!(hex_v.keep_may_bits(), 0xFFFF);
+
+    // 2. Downstream Go framework wrapping `myhttp.SetCookie` -> positional `secure: bool` param 5!
+    let go_fw = build_from_memory(
+        vec![(
+            "ctx.go".to_string(),
+            "go",
+            r#"package webx
+import "net/myhttp"
+type Context struct { Writer any }
+func (c *Context) SetCookie(name, val string, maxAge int, path, domain string, secure, httpOnly bool) {
+    myhttp.SetCookie(c.Writer, &myhttp.Cookie{
+        Name: name, Value: val, Secure: secure,
+    })
+}
+"#
+            .to_string(),
+        )],
+        &base_cfg,
+    );
+    let go_fw_arch = compile_graph(
+        &go_fw,
+        Some(&combined),
+        Some("example.org/webx"),
+        None,
+        "webx",
+    );
+    combined.merge(&go_fw_arch);
+
+    let sc_v = combined
+        .lookup(
+            "go",
+            CONTRACT_KIND_TYPE_METHOD,
+            "example.org/webx.Context",
+            "SetCookie",
+            7,
+        )
+        .expect("webx.Context::SetCookie compiled");
+    assert_ne!(sc_v.sink_effects & SINK_INSECURE_COOKIE, 0);
+    assert_eq!(sc_v.sink_param_mask, 1 << 5);
+
+    // 3. Python HTML-MIME Response vs PlainTextResponse (strict `is_rfc9110_text_html_mime`).
+    let py_fw = build_from_memory(
+        vec![(
+            "miniweb/responses.py".to_string(),
+            "python",
+            r#"
+class Response:
+    media_type = None
+    def __init__(self, content=None, status_code=200):
+        self.body = content
+
+class HtmlResp(Response):
+    media_type = "text/html"
+
+class TextResp(Response):
+    media_type = "text/plain"
+"#
+            .to_string(),
+        )],
+        &base_cfg,
+    );
+    let py_arch = compile_graph(&py_fw, None, None, None, "miniweb");
+    let html_v = py_arch
+        .lookup(
+            "python",
+            CONTRACT_KIND_CLASS_CTOR,
+            "miniweb.responses",
+            "HtmlResp",
+            1,
+        )
+        .expect("HtmlResp compiled");
+    assert_ne!(html_v.sink_effects & SINK_XSS_HTML, 0);
+    assert!(
+        py_arch
+            .lookup(
+                "python",
+                CONTRACT_KIND_CLASS_CTOR,
+                "miniweb.responses",
+                "TextResp",
+                1
+            )
+            .is_none(),
+        "PlainTextResponse must NOT get SINK_XSS_HTML"
+    );
+    combined.merge(&py_arch);
+
+    // 4. End-to-end scan checks: Go Base64 + Hex SQLi, positional SetCookie false vs true/var, Python HtmlResp vs content_type="text/plain".
+    let cfg_with = ScanConfig {
+        contracts: Some(Arc::new(combined)),
+        ..ScanConfig::default()
+    };
+
+    let go_app = r#"package app
+import (
+    "encoding/myb64"
+    "encoding/myhex"
+    "fmt"
+    "example.org/webx"
+)
+func VulnB64Sql(c *webx.Context) {
+    raw := c.Query("id")
+    dec, _ := myb64.StdCodec.DecodeString(raw)
+    DB.Query(fmt.Sprintf("SELECT * FROM u WHERE id = '%s'", string(dec)))
+}
+func VulnHexSql(c *webx.Context) {
+    raw := c.Query("k")
+    dec, _ := myhex.DecodeString(raw)
+    DB.Query(fmt.Sprintf("SELECT * FROM u WHERE k = '%s'", string(dec)))
+}
+func VulnCookieFalse(c *webx.Context) {
+    c.SetCookie("sid", "v", 3600, "/", "", false, true)
+}
+func SafeCookieTrueAndVar(c *webx.Context, isSec bool) {
+    c.SetCookie("sid", "v", 3600, "/", "", true, true)
+    c.SetCookie("sid", "v", 3600, "/", "", isSec, true)
+}
+"#;
+    let rep_go = scan_memory(
+        vec![("app.go".to_string(), "go", go_app.to_string())],
+        &cfg_with,
+    );
+    let mut go_kinds: Vec<ViolationKind> = rep_go.findings.iter().map(|f| f.violation()).collect();
+    go_kinds.sort();
+    assert_eq!(
+        go_kinds,
+        vec![
+            ViolationKind::SqlInjection,
+            ViolationKind::SqlInjection,
+            ViolationKind::InsecureCookie,
+        ],
+        "expected 2 SQLi (b64+hex) + 1 InsecureCookie (false only), got: {:?}",
+        rep_go.findings
+    );
+
+    let py_app = r#"
+from miniweb.responses import HtmlResp, TextResp
+
+def vuln_html(req):
+    q = req.params["q"]
+    return HtmlResp("Hello " + q)
+
+def safe_override_mime(req):
+    q = req.params["q"]
+    return HtmlResp("Hello " + q, content_type="text/plain")
+
+def safe_plain(req):
+    q = req.params["q"]
+    return TextResp("Hello " + q)
+"#;
+    let rep_py = scan_memory(
+        vec![("views.py".to_string(), "python", py_app.to_string())],
+        &cfg_with,
+    );
+    assert_eq!(
+        rep_py.findings.len(),
+        1,
+        "expected exactly 1 XSS (vuln_html only), got: {:?}",
+        rep_py.findings
+    );
+    assert_eq!(
+        rep_py.findings[0].violation(),
+        ViolationKind::CrossSiteScripting
+    );
+
+    // 5. Verify the single-binary embedded `stdlib_frameworks.mapc` archive loads cleanly & covers key contracts!
+    let embedded = default_embedded_contracts();
+    assert!(
+        embedded.records.len() >= 100,
+        "embedded archive should have >= 100 compiled contracts, got {}",
+        embedded.records.len()
+    );
+    assert!(
+        embedded
+            .lookup(
+                "go",
+                CONTRACT_KIND_TYPE_METHOD,
+                "encoding/base64.StdEncoding",
+                "DecodeString",
+                1
+            )
+            .is_some(),
+        "embedded archive must contain Go base64.StdEncoding.DecodeString"
+    );
+    assert!(
+        embedded
+            .lookup(
+                "go",
+                CONTRACT_KIND_MODULE_FN,
+                "encoding/hex",
+                "DecodeString",
+                1
+            )
+            .is_some(),
+        "embedded archive must contain Go hex.DecodeString"
+    );
+    assert!(
+        embedded
+            .lookup(
+                "java",
+                CONTRACT_KIND_TYPE_METHOD,
+                "java.util.Base64.getDecoder()",
+                "decode",
+                1
+            )
+            .is_some(),
+        "embedded archive must contain Java Base64.getDecoder().decode"
+    );
+    assert!(
+        embedded
+            .lookup(
+                "go",
+                CONTRACT_KIND_TYPE_METHOD,
+                "github.com/gin-gonic/gin.Context",
+                "SetCookie",
+                7
+            )
+            .is_some(),
+        "embedded archive must contain gin.Context.SetCookie"
+    );
+    assert!(
+        embedded
+            .lookup(
+                "python",
+                CONTRACT_KIND_CLASS_CTOR,
+                "starlette.responses",
+                "HTMLResponse",
+                1
+            )
+            .is_some(),
+        "embedded archive must contain starlette.responses.HTMLResponse"
+    );
+    assert!(
+        embedded
+            .lookup(
+                "php",
+                CONTRACT_KIND_TYPE_METHOD,
+                "Illuminate\\Routing\\Redirector",
+                "away",
+                1
+            )
+            .is_some(),
+        "embedded archive must contain Laravel Redirector::away"
+    );
 }
