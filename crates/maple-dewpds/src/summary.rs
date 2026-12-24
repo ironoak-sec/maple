@@ -22,7 +22,7 @@ use maple_core::axioms::{
 };
 use maple_core::{CodeGraph, ContractArchive, GraphFile, HeaderTable};
 
-use crate::contracts::FileImportMap;
+use crate::contracts::{FileImportMap, InRepoModIndex};
 use crate::domain::{
     AbstractVal, AlphabetEndomorphism, CharSet, DualAlphabet, Env, Provenance, StringTemplate,
 };
@@ -657,6 +657,7 @@ pub fn build_workspace_summary_with_contracts(
     }
 
     let worker_count = effective_workers(workers, n_files);
+    let in_repo_index = InRepoModIndex::from_graph(graph);
 
     // Phase 1a (parallel): per-file MacroTable, StructSchema, CWE-134 format witnesses, written globals.
     struct FileMeta {
@@ -705,7 +706,7 @@ pub fn build_workspace_summary_with_contracts(
                 }
             }
         }
-        let import_map = FileImportMap::from_graph(graph, gf.file_id);
+        let import_map = FileImportMap::from_graph_with_index(graph, gf.file_id, &in_repo_index);
         let mut structs = StructSchema::default();
         structs.record_classes(gf.language, &gf.hir.classes);
         if gf.language == "cpp" {

@@ -492,3 +492,102 @@ def safe_bare_no_import(req):
         rep_bare.findings
     );
 }
+
+#[test]
+fn subdirectory_self_shadowing_and_redirect_precision_controls() {
+    let base_cfg = ScanConfig::default();
+
+    // Compile `myfw.http::RedirResp` (Location sink).
+    let fw_graph = build_from_memory(
+        vec![
+            (
+                "myfw/http/resp.py".to_string(),
+                "python",
+                r#"
+class RedirResp:
+    def __init__(self, target, *args, **kwargs):
+        self["Location"] = target
+"#
+                .to_string(),
+            ),
+            (
+                "myfw/http/__init__.py".to_string(),
+                "python",
+                "from .resp import RedirResp\n".to_string(),
+            ),
+        ],
+        &base_cfg,
+    );
+    let arch = Arc::new(compile_graph(&fw_graph, None, None, None, "myfw"));
+    let cfg_with = ScanConfig {
+        contracts: Some(arch),
+        ..ScanConfig::default()
+    };
+
+    // 1. Subdirectory scan of `myfw/myfw/` itself: paths are `http/resp.py` + `views/edit.py`
+    //    (missing outer `myfw/` prefix), yet `from myfw.http import RedirResp` MUST be recognized
+    //    as an in-repo self-import so `.mapc` never fires inside the framework's own internals!
+    let inner_scan = scan_memory(
+        vec![
+            (
+                "http/resp.py".to_string(),
+                "python",
+                "class RedirResp:\n    def __init__(self, target):\n        pass\n".to_string(),
+            ),
+            (
+                "http/__init__.py".to_string(),
+                "python",
+                "from .resp import RedirResp\n".to_string(),
+            ),
+            (
+                "views/edit.py".to_string(),
+                "python",
+                r#"
+from myfw.http import RedirResp
+def internal_redirect(self, url):
+    return RedirResp(url)
+"#
+                .to_string(),
+            ),
+        ],
+        &cfg_with,
+    );
+    assert!(
+        inner_scan.findings.is_empty(),
+        "subdirectory self-import must shadow .mapc: {:?}",
+        inner_scan.findings
+    );
+
+    // 2. External user app using `myfw.http::RedirResp`:
+    //    - 0-arg getter (`request.get_full_path()`) -> SAFE (0 alerts)
+    //    - negated predicate fallback (`if next_url and not check_host(url=next_url): next_url = "/"`) -> SAFE (0 alerts)
+    //    - direct raw `request.GET.get("next")` -> VULNERABLE (`OpenRedirect` on line 18 only!)
+    let ext_app = r#"
+from myfw.http import RedirResp
+
+def safe_zero_arg(request):
+    return RedirResp(request.get_full_path())
+
+def safe_fallback(request):
+    next_url = request.GET.get("next")
+    if next_url and not check_host(url=next_url, allowed={request.get_host()}):
+        next_url = "/"
+    return RedirResp(next_url)
+
+def vuln_direct(request):
+    next_url = request.GET.get("next")
+    return RedirResp(next_url)
+"#;
+    let rep = scan_memory(
+        vec![("app_views.py".to_string(), "python", ext_app.to_string())],
+        &cfg_with,
+    );
+    assert_eq!(
+        rep.findings.len(),
+        1,
+        "expected exactly 1 finding (vuln_direct only), got: {:?}",
+        rep.findings
+    );
+    assert_eq!(rep.findings[0].violation(), ViolationKind::OpenRedirect);
+    assert_eq!(rep.findings[0].line, 15);
+}

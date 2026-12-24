@@ -41,21 +41,91 @@ pub struct FileImportMap {
     pub wildcard_modules: Vec<String>,
 }
 
+/// Whole-graph index of in-repo relative module paths and defined top-level symbols.
+/// Used by `FileImportMap::from_graph_with_index` to recognize subdirectory self-imports
+/// (e.g., scanning `pkg/pkg/` where `from pkg.sub import Cls` resolves to local `sub/file.py`)
+/// so `.mapc` never fires on a framework's own implementation.
+#[derive(Clone, Debug, Default)]
+pub struct InRepoModIndex {
+    pub rel_mods: BTreeSet<String>,
+    pub defined_syms: BTreeSet<String>,
+}
+
+impl InRepoModIndex {
+    pub fn from_graph(graph: &CodeGraph) -> Self {
+        let mut out = Self::default();
+        for gf in &graph.files {
+            let no_ext = strip_file_ext(&gf.path);
+            let mut segs: Vec<&str> = no_ext.split('/').filter(|s| !s.is_empty()).collect();
+            if segs.last().is_some_and(|last| is_class_ctor_name("", last)) {
+                segs.pop();
+            }
+            if !segs.is_empty() {
+                out.rel_mods.insert(segs.join("."));
+                out.rel_mods.insert(segs.join("/"));
+                for len in 1..segs.len() {
+                    out.rel_mods.insert(segs[..len].join("."));
+                    out.rel_mods.insert(segs[..len].join("/"));
+                }
+            }
+            for f in &gf.hir.functions {
+                if !f.name.is_empty() {
+                    out.defined_syms.insert(f.name.clone());
+                }
+            }
+            for c in &gf.hir.classes {
+                if !c.name.is_empty() {
+                    out.defined_syms.insert(c.name.clone());
+                }
+            }
+        }
+        out
+    }
+
+    fn matches_module_suffix(&self, raw_mod: &str) -> bool {
+        let norm_dot = raw_mod.trim_matches(['/', '.']).replace(['/', '\\'], ".");
+        if self.rel_mods.contains(&norm_dot) {
+            return true;
+        }
+        if let Some((_, tail)) = norm_dot.split_once('.')
+            && !tail.is_empty()
+            && self.rel_mods.contains(tail)
+        {
+            return true;
+        }
+        false
+    }
+}
+
 impl FileImportMap {
     /// Builds the external-only import map for `file_id` from `CodeGraph`'s `WorkspaceIr`
     /// (used at scan time so in-repo definitions can never be shadowed by `.mapc`).
     pub fn from_graph(graph: &CodeGraph, file_id: usize) -> Self {
-        Self::from_graph_filtered(graph, file_id, true)
+        let idx = InRepoModIndex::from_graph(graph);
+        Self::from_graph_with_index(graph, file_id, &idx)
+    }
+
+    /// Fast variant reusing a precomputed [`InRepoModIndex`] across all files in a `CodeGraph`.
+    pub fn from_graph_with_index(
+        graph: &CodeGraph,
+        file_id: usize,
+        in_repo: &InRepoModIndex,
+    ) -> Self {
+        Self::from_graph_filtered(graph, file_id, Some(in_repo))
     }
 
     /// Builds the full import map (internal + external) for `file_id` (used strictly inside the
     /// offline contract compiler so intra-tree cross-package calls like `filepath -> filepathlite`
     /// and `gin -> gin/render` resolve transitively).
     fn from_graph_all(graph: &CodeGraph, file_id: usize) -> Self {
-        Self::from_graph_filtered(graph, file_id, false)
+        Self::from_graph_filtered(graph, file_id, None)
     }
 
-    fn from_graph_filtered(graph: &CodeGraph, file_id: usize, external_only: bool) -> Self {
+    fn from_graph_filtered(
+        graph: &CodeGraph,
+        file_id: usize,
+        external_in_repo: Option<&InRepoModIndex>,
+    ) -> Self {
         let mut out = Self::default();
         let fid = FileId(file_id as u32);
         let Some(ir_file) = graph.workspace.file(fid) else {
@@ -67,7 +137,8 @@ impl FileImportMap {
             .map(|gf| gf.language)
             .unwrap_or("other");
         for imp in &ir_file.imports {
-            if external_only && graph.workspace.import_target(fid, imp.id) != ImportTarget::External
+            if external_in_repo.is_some()
+                && graph.workspace.import_target(fid, imp.id) != ImportTarget::External
             {
                 continue;
             }
@@ -79,9 +150,15 @@ impl FileImportMap {
             if raw_mod.is_empty() {
                 continue;
             }
+            let mod_matches_in_repo =
+                external_in_repo.is_some_and(|idx| idx.matches_module_suffix(raw_mod));
             if imp.names.is_empty() {
-                // Whole-module or FQN import (Go `import "net/url"`, Python `import urllib.parse`,
-                // Java `import java.net.URLDecoder`, PHP `use Symfony\...\RedirectResponse`).
+                if mod_matches_in_repo
+                    && graph.files.len() > 1
+                    && (raw_mod.contains('.') || raw_mod.contains('/'))
+                {
+                    continue;
+                }
                 if lang == "java" || lang == "kotlin" {
                     if let Some((pkg, sym)) = raw_mod.rsplit_once('.') {
                         if sym == "*" {
@@ -96,6 +173,11 @@ impl FileImportMap {
                 } else if lang == "php" || lang == "php_only" {
                     let clean = raw_mod.trim_start_matches('\\');
                     if let Some((ns, sym)) = clean.rsplit_once('\\') {
+                        if external_in_repo.is_some_and(|idx| {
+                            idx.matches_module_suffix(ns) && idx.defined_syms.contains(sym)
+                        }) {
+                            continue;
+                        }
                         out.symbol_aliases
                             .insert(sym.to_string(), (ns.to_string(), sym.to_string()));
                     }
@@ -118,7 +200,9 @@ impl FileImportMap {
             } else {
                 for n in &imp.names {
                     if n.is_wildcard {
-                        out.wildcard_modules.push(raw_mod.to_string());
+                        if !mod_matches_in_repo {
+                            out.wildcard_modules.push(raw_mod.to_string());
+                        }
                         continue;
                     }
                     let orig = n.name.trim().trim_matches(['"', '\'']);
@@ -131,13 +215,20 @@ impl FileImportMap {
                     if local.is_empty() {
                         continue;
                     }
+                    if mod_matches_in_repo
+                        && external_in_repo.is_some_and(|idx| {
+                            idx.defined_syms.contains(orig)
+                                || idx.matches_module_suffix(&format!("{raw_mod}.{orig}"))
+                        })
+                    {
+                        continue;
+                    }
                     if orig.is_empty() || orig == raw_mod || lang == "go" {
                         out.module_aliases
                             .insert(local.to_string(), raw_mod.to_string());
                     } else {
                         out.symbol_aliases
                             .insert(local.to_string(), (raw_mod.to_string(), orig.to_string()));
-                        // Python `from urllib import parse` also binds `parse` as module `urllib.parse`.
                         if lang == "python" {
                             out.module_aliases
                                 .entry(local.to_string())

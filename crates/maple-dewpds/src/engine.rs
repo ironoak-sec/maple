@@ -5123,27 +5123,30 @@ fn exec_if(
                     mark_opaque_predicate_args(callee, args, &mut else_env, ctx);
                 }
             } else if then_env.reachable && else_env.reachable && else_body.is_empty() {
-                // Fallback-sanitize validator branch (`if err != nil || parsed.Host != "" { target = "/" }`):
-                // when `then_body` overwrites a validator-checked variable `ak` with a constant literal,
-                // mark `ak` as validated on the surviving `else_env` (where the predicate was false!).
+                // Fallback-sanitize validator branch:
+                // 1) `if err != nil || parsed.Host != "" { target = "/" }` (validator variable `err_checked_args`)
+                // 2) `if next_url and not is_safe_url(url=next_url, ...): next_url = "/"` (predicate call arg)
+                // When `then_body` overwrites the checked variable `ak` with a constant literal,
+                // mark `ak` as validated on the surviving `else_env` (where the failure predicate was false!).
                 let mut cond_roots = BTreeSet::new();
                 collect_cond_root_vars(cond, &mut cond_roots);
-                let mut to_mark = Vec::new();
+                let mut candidates = BTreeSet::new();
                 for rk in &cond_roots {
                     if let Some(rv) = else_env.vars.get(rk) {
                         for ak in &rv.err_checked_args {
-                            if then_env
-                                .vars
-                                .get(ak)
-                                .is_some_and(|tv| tv.str_val.as_const().is_some())
-                            {
-                                to_mark.push(ak.clone());
-                            }
+                            candidates.insert(ak.clone());
                         }
                     }
                 }
-                for ak in to_mark {
-                    mark_var_and_aliases_opaque(&ak, &mut else_env);
+                collect_cond_predicate_call_arg_vars(cond, &else_env, &mut candidates);
+                for ak in candidates {
+                    if then_env
+                        .vars
+                        .get(&ak)
+                        .is_some_and(|tv| tv.str_val.as_const().is_some())
+                    {
+                        mark_var_and_aliases_opaque(&ak, &mut else_env);
+                    }
                 }
             }
 
@@ -15085,7 +15088,7 @@ fn eval_call(
         if is_typed_non_string_val(rv) {
             out_rv.hir_type = type_hint.cloned();
         }
-        if ctx.language == "go" {
+        if recv_expr.is_some() && args.is_empty() {
             out_rv.from_zero_arg_method = true;
         }
         return out_rv;
@@ -15908,7 +15911,7 @@ fn eval_call(
             param_idx: None,
         };
         out.is_local_fresh_ext = true;
-        if ctx.language == "go" && recv_expr.is_some() && args.is_empty() {
+        if recv_expr.is_some() && args.is_empty() {
             out.from_zero_arg_method = true;
         }
         if matches!(ctx.language, "php" | "php_only")
@@ -19770,6 +19773,44 @@ fn collect_try_validated_vars(stmts: &[HirStmt], env: &Env, out: &mut BTreeSet<S
             }
             _ => {}
         }
+    }
+}
+
+fn collect_cond_predicate_call_arg_vars(expr: &HirExpr, env: &Env, out: &mut BTreeSet<String>) {
+    match expr {
+        HirExpr::Binary {
+            op: BinOp::And | BinOp::Or,
+            left,
+            right,
+            ..
+        } => {
+            collect_cond_predicate_call_arg_vars(left, env, out);
+            collect_cond_predicate_call_arg_vars(right, env, out);
+        }
+        HirExpr::Unary {
+            op: UnaryOp::Not,
+            operand,
+            ..
+        } => {
+            collect_cond_predicate_call_arg_vars(operand, env, out);
+        }
+        HirExpr::Call { args, .. }
+            if !args.is_empty()
+                && !has_anchored_regex_arg(args, env)
+                && !is_delimited_regex_arg(args, env) =>
+        {
+            for a in args {
+                if let Some(k) = expr_key(&a.value)
+                    && env
+                        .vars
+                        .get(&k)
+                        .is_some_and(|v| v.str_val.provenance().is_external())
+                {
+                    out.insert(k);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
