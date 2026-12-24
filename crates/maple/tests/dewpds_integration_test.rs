@@ -8769,25 +8769,26 @@ float good_mutated_static(void) {
         "Expected exact 1 UninitRead in bad_dead_branch_uninit and 0 FP in live/shadowed/mutated controls; got: {sc_findings:?}"
     );
 
-    // 2. Go `(T, error)` discarded-error fallible-decoder law:
-    //    positive: 1-arg qualified `(v, _ := pkg.Op(fresh_ext))` preserves raw taint into SQL/CMDi;
-    //    negative: 1-return total sanitizer (`v := pkg.Clean(x)`), checked-error call (`v, err := ...`),
-    //    and post-decode regex allowlist guard all yield 0 FP.
-    let go_fallible = r#"package p
+    // 2. Go `(T, error)` discarded-error precision guard (fail-closed `PostExt` without `.mapc`):
+    //    opaque 1-arg qualified `(v, _ := pkg.Op(fresh_ext))` calls (such as `strconv.Atoi` or
+    //    `json.Marshal`) MUST remain fail-closed so integer parsers and HTML-escaping encoders
+    //    never produce SQLi/XSS false positives; Path 2 `.mapc` resolves decoders from real stdlib source.
+    let go_fail_closed = r#"package p
 import (
-    "os/exec"
-    "regexp"
+    "encoding/json"
+    "fmt"
+    "net/http"
+    "strconv"
 )
-func BadGoDecoderSql(c *Ctx, db *Db) {
-    userID := c.Param("id")
-    data, _ := codec.Unwrap(userID)
-    db.Raw("SELECT id FROM items WHERE name = '" + data + "'")
+func GoodGoAtoiBlankErr(c *Ctx, db *Db) {
+    idStr := c.Query("id")
+    id, _ := strconv.Atoi(idStr)
+    db.Raw(fmt.Sprintf("SELECT * FROM users WHERE id = '%s'", id))
 }
-func BadGoDecoderCmd(c *Ctx) {
-    userID := c.Query("id")
-    raw, _ := codec.DecodeBytes(userID)
-    data := string(raw)
-    _ = exec.Command("sh", "-c", "echo " + data)
+func GoodGoJsonMarshalBlankErr(c *Ctx, w http.ResponseWriter) {
+    name := c.Query("name")
+    safe, _ := json.Marshal(name)
+    w.Write([]byte("<div>" + string(safe) + "</div>"))
 }
 func GoodGoTotalSanitizer(c *Ctx, db *Db) {
     userID := c.Query("id")
@@ -8800,29 +8801,11 @@ func GoodGoCheckedErr(c *Ctx, db *Db) {
     if err != nil { return }
     db.Raw("SELECT id FROM items WHERE name = '" + data + "'")
 }
-func GoodGoRegexGuarded(c *Ctx, db *Db) {
-    userID := c.Query("id")
-    data, _ := codec.Unwrap(userID)
-    if !regexp.MustCompile("^[a-z0-9]+$").MatchString(data) { return }
-    db.Raw("SELECT id FROM items WHERE name = '" + data + "'")
-}
 "#;
-    let go_findings = scan_one("path1_go_fallible.go", "go", go_fallible);
-    assert_eq!(
-        go_findings
-            .iter()
-            .filter(|f| f.violation() == ViolationKind::SqlInjection)
-            .count(),
-        1,
-        "Expected exact 1 Go SQLi from BadGoDecoderSql and 0 FP on controls; got: {go_findings:?}"
-    );
-    assert_eq!(
-        go_findings
-            .iter()
-            .filter(|f| f.violation() == ViolationKind::CommandInjection)
-            .count(),
-        1,
-        "Expected exact 1 Go CMDi from BadGoDecoderCmd; got: {go_findings:?}"
+    let go_findings = scan_one("path1_go_fail_closed.go", "go", go_fail_closed);
+    assert!(
+        go_findings.is_empty(),
+        "Expected 0 FPs on fail-closed Go (T, error) blank-error calls (strconv.Atoi, json.Marshal, total sanitizer, checked err); got: {go_findings:?}"
     );
 
     // 3. Python parenthesized / multiline / commented augmented assignment (`target += (\n (expr) \n)`):

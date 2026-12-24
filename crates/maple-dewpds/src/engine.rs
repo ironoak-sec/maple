@@ -4077,17 +4077,6 @@ fn exec_go_tuple_bind(
                 v0.checked_lower_nonneg = false;
                 v0.checked_upper = false;
                 v0.checked_nonzero = false;
-                // Go `(T, error)` fallible-decoder law:
-                // Total sanitizers in Go return a single `string`, whereas 1-arg qualified
-                // `(T, error)` calls with explicitly discarded error (`v, _ := pkg.Fn(fresh_ext)`)
-                // are fallible decoders/parsers — preserve raw `FreshExt` string provenance.
-                if err_is_blank
-                    && a0.is_local_fresh_ext
-                    && matches!(callee.as_ref(), HirExpr::Field { .. })
-                {
-                    v0.str_val = a0.str_val;
-                    v0.is_local_fresh_ext = true;
-                }
             }
         }
     }
