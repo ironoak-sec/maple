@@ -54,7 +54,7 @@ use crate::preproc::{MacroTable, MacroVal};
 use crate::pure_lang_cwes::{
     FnPtrCastCheck, check_fn_ptr_cast_mismatch, check_fn_ptr_type_mismatch,
     check_unconditional_assert_zero, check_variadic_format_polymorphism,
-    run_structural_layer_a_checks,
+    check_variadic_format_polymorphism_strict_ext, fmt_callee_key, run_structural_layer_a_checks,
 };
 use crate::summary::{CondReturnKind, SummaryTable, WorkspaceSummary};
 use crate::tier1_oracles::{
@@ -12258,6 +12258,18 @@ fn eval_call(
     if matches!(ctx.language, "c" | "cpp") && recv_expr.is_none() && ctx.emit_findings {
         check_variadic_format_polymorphism(
             fn_name,
+            args,
+            &arg_vals,
+            ctx.fmt_witnesses,
+            span,
+            ctx.findings,
+        );
+    } else if matches!(ctx.language, "java" | "csharp")
+        && ctx.emit_findings
+        && let Some(key) = fmt_callee_key(ctx.language, callee)
+    {
+        check_variadic_format_polymorphism_strict_ext(
+            &key,
             args,
             &arg_vals,
             ctx.fmt_witnesses,
