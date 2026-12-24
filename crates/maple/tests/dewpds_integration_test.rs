@@ -8704,3 +8704,199 @@ int good_init(const std::string &data) {
         "Expected exact 1 C++ CWE-457 on !data.empty() partial init (0 FP on int _x = 0); got: {c4e:?}"
     );
 }
+
+#[test]
+fn path1_pure_spec_sealed_core_suite() {
+    // 1. File-scope `static const` scalar dead-branch pruning for C `uninit_read`
+    //    (positive: dead branch cannot initialize `dvar`; negative: live branch initializes `dvar`,
+    //     local shadowing and mutated `static` globals never fold unsoundly).
+    let c_static_const = r#"
+static const int FLAG_TRUE = 1;
+static const int FLAG_FALSE = 0;
+static int mutable_flag = 1;
+
+void mutate_flag(int v) {
+    mutable_flag = v;
+}
+
+void bad_dead_branch_uninit(void) {
+    float dvar, dvar1, ret;
+    if (FLAG_TRUE == 0)
+        dvar = 10.0f;
+    else if (FLAG_FALSE != 0)
+        dvar1 = 25.8f;
+    else
+        ;
+    ret = dvar;
+}
+
+float good_live_branch_init(void) {
+    float dvar, ret;
+    if (FLAG_TRUE)
+        dvar = 10.0f;
+    else
+        ;
+    ret = dvar;
+    return ret;
+}
+
+float good_shadowed_local(int cond) {
+    int FLAG_TRUE = cond;
+    float dvar;
+    if (FLAG_TRUE == 0)
+        dvar = 10.0f;
+    if (FLAG_TRUE != 0)
+        dvar = 20.0f;
+    return dvar;
+}
+
+float good_mutated_static(void) {
+    float dvar;
+    if (mutable_flag == 0)
+        dvar = 10.0f;
+    if (mutable_flag != 0)
+        dvar = 20.0f;
+    return dvar;
+}
+"#;
+    let sc_findings = scan_one("path1_static_const.c", "c", c_static_const);
+    assert_eq!(
+        sc_findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::UninitRead)
+            .count(),
+        1,
+        "Expected exact 1 UninitRead in bad_dead_branch_uninit and 0 FP in live/shadowed/mutated controls; got: {sc_findings:?}"
+    );
+
+    // 2. Go `(T, error)` discarded-error precision guard (fail-closed `PostExt` without `.mapc`):
+    //    opaque 1-arg qualified `(v, _ := pkg.Op(fresh_ext))` calls (such as `strconv.Atoi` or
+    //    `json.Marshal`) MUST remain fail-closed so integer parsers and HTML-escaping encoders
+    //    never produce SQLi/XSS false positives; Path 2 `.mapc` resolves decoders from real stdlib source.
+    let go_fail_closed = r#"package p
+import (
+    "encoding/json"
+    "fmt"
+    "net/http"
+    "strconv"
+)
+func GoodGoAtoiBlankErr(c *Ctx, db *Db) {
+    idStr := c.Query("id")
+    id, _ := strconv.Atoi(idStr)
+    db.Raw(fmt.Sprintf("SELECT * FROM users WHERE id = '%s'", id))
+}
+func GoodGoJsonMarshalBlankErr(c *Ctx, w http.ResponseWriter) {
+    name := c.Query("name")
+    safe, _ := json.Marshal(name)
+    w.Write([]byte("<div>" + string(safe) + "</div>"))
+}
+func GoodGoTotalSanitizer(c *Ctx, db *Db) {
+    userID := c.Query("id")
+    safe := codec.Escape(userID)
+    db.Raw("SELECT id FROM items WHERE name = '" + safe + "'")
+}
+func GoodGoCheckedErr(c *Ctx, db *Db) {
+    userID := c.Query("id")
+    data, err := codec.Validate(userID)
+    if err != nil { return }
+    db.Raw("SELECT id FROM items WHERE name = '" + data + "'")
+}
+"#;
+    let go_findings = scan_one("path1_go_fail_closed.go", "go", go_fail_closed);
+    assert!(
+        go_findings.is_empty(),
+        "Expected 0 FPs on fail-closed Go (T, error) blank-error calls (strconv.Atoi, json.Marshal, total sanitizer, checked err); got: {go_findings:?}"
+    );
+
+    // 3. Python parenthesized / multiline / commented augmented assignment (`target += (\n (expr) \n)`):
+    //    positive: nested parens + comment + attribute target flow into SQL sink;
+    //    negative: constant parenthesized augmented assignment yields 0 FP.
+    let py_aug = r#"
+def bad_py_paren_aug(req, cur):
+    param = req.args.get("id")
+    sql = "SELECT * FROM users WHERE name = '"
+    sql += ( # comment inside parens
+        (f"{param}'")
+    )
+    cur.execute(sql)
+
+def good_py_paren_aug(cur):
+    sql = "SELECT * FROM users WHERE name = '"
+    sql += (
+        ("safe'")
+    )
+    cur.execute(sql)
+"#;
+    let py_findings = scan_one("path1_py_aug.py", "python", py_aug);
+    assert!(
+        py_findings
+            .iter()
+            .any(|f| f.violation() == ViolationKind::SqlInjection && f.line <= 9),
+        "Expected Python SQLi from bad_py_paren_aug; got: {py_findings:?}"
+    );
+    assert!(
+        py_findings.iter().all(|f| f.line <= 9),
+        "Expected 0 FP in good_py_paren_aug (lines >= 10); got: {py_findings:?}"
+    );
+
+    // 4. C/C++ 3-statement pointer-declaration recovery (`CustomNode *p = NULL;`, `int64_t * &ref = data;`):
+    //    positive: deref of `NULL`-initialized typedef pointer (`NullDeref`) + double-free via `T * &ref = data`;
+    //    negative: null-checked pointer and single-free control yield 0 FP.
+    let cpp_ptr_decl = r#"
+#include <stdlib.h>
+typedef struct { int val; } CustomNode;
+
+int bad_null_typedef_ptr(void) {
+    CustomNode *node = NULL;
+    return node->val;
+}
+
+int good_null_typedef_ptr(void) {
+    CustomNode *node = NULL;
+    if (node != NULL) {
+        return node->val;
+    }
+    return 0;
+}
+
+void bad_ref_ptr_double_free(void) {
+    int64_t * data;
+    int64_t * &dataRef = data;
+    data = (int64_t *)malloc(16);
+    if (data == NULL) { return; }
+    free(data);
+    {
+        int64_t * copy = dataRef;
+        free(copy);
+    }
+}
+
+void good_ref_ptr_single_free(void) {
+    int64_t * data;
+    int64_t * &dataRef = data;
+    data = (int64_t *)malloc(16);
+    if (data == NULL) { return; }
+    {
+        int64_t * copy = dataRef;
+        free(copy);
+    }
+}
+"#;
+    let cpp_findings = scan_one("path1_cpp_ptr_decl.cpp", "cpp", cpp_ptr_decl);
+    assert_eq!(
+        cpp_findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::NullDeref)
+            .count(),
+        1,
+        "Expected exact 1 NullDeref from bad_null_typedef_ptr and 0 FP on guarded control; got: {cpp_findings:?}"
+    );
+    assert_eq!(
+        cpp_findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::DoubleFree)
+            .count(),
+        1,
+        "Expected exact 1 DoubleFree from bad_ref_ptr_double_free and 0 FP on single-free control; got: {cpp_findings:?}"
+    );
+}
