@@ -10,11 +10,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ironoak_hir::{BinOp, HirExpr, HirFile, HirFn, HirLiteral, HirStmt, HirType, Span};
-use maple_core::axioms::{is_assert_kw, is_receiver_ident};
+use maple_core::axioms::{is_assert_kw, is_receiver_ident, is_string_type_name};
 use maple_core::{AnalysisLayer, CodeGraph, ViolationKind};
 
 use crate::csmi::parse_format_literal;
-use crate::domain::AbstractVal;
+use crate::domain::{AbstractVal, Provenance};
 use crate::epistemic::{RawFinding, expr_key};
 
 /// Workspace-wide 4-axiom EAP-RP lock/unlock pairs and lock-order edges.
@@ -829,23 +829,101 @@ fn check_intra_double_lock(stmts: &[HirStmt], lock_graph: &LockGraph, out: &mut 
     }
 }
 
-/// Self-Witnessing Variadic Format Polymorphism (`CWE-134`, ZERO `"printf"` names!).
-/// Collects all `(callee_name -> witnessed_fmt_arg_index)` across a single file or whole workspace.
+/// Canonical callee key for self-witnessing format polymorphism across C/C++, Java, and C#.
+/// - C/C++: bare identifier (`f(fmt, ...)`).
+/// - Java: qualified method (`recv.method(fmt, ...)` or `outer.inner.method(fmt, ...)`).
+/// - C#: static method strictly on the language primitive string type (`string`/`String`,
+///   per ECMA-334 §8.2.3), excluding 1-arg verbatim writers such as `Console.Write(s)`.
+pub fn fmt_callee_key(language: &str, callee: &HirExpr) -> Option<String> {
+    match language {
+        "c" | "cpp" => match callee {
+            HirExpr::Ident { name, .. } => Some(name.clone()),
+            _ => None,
+        },
+        "java" => {
+            let HirExpr::Field { base, field, .. } = callee else {
+                return None;
+            };
+            let recv = match base.as_ref() {
+                HirExpr::Ident { name, .. } => name.clone(),
+                HirExpr::Field {
+                    base: outer,
+                    field: inner,
+                    ..
+                } => match outer.as_ref() {
+                    HirExpr::Ident { name, .. } => format!("{name}.{inner}"),
+                    _ => inner.clone(),
+                },
+                _ => return None,
+            };
+            Some(format!("java::{recv}::{field}"))
+        }
+        "csharp" => match callee {
+            HirExpr::Field { base, field, .. } => {
+                let recv = match base.as_ref() {
+                    HirExpr::Ident { name, .. } => name.as_str(),
+                    HirExpr::Raw { text, .. } => text.trim(),
+                    _ => return None,
+                };
+                if !is_string_type_name(recv) {
+                    return None;
+                }
+                Some(format!("csharp::@str::{field}"))
+            }
+            HirExpr::Ident { name, .. } => {
+                let (recv, field) = name.split_once('.')?;
+                if !is_string_type_name(recv) || field.is_empty() || field.contains('.') {
+                    return None;
+                }
+                Some(format!("csharp::@str::{field}"))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Returns `true` iff `s` contains an unescaped ECMA-334 composite format item (`{0}`, `{0:x}`, `{0,4}`).
+fn has_csharp_brace_fmt_literal(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'{' {
+            if i + 1 < b.len() && b[i + 1] == b'{' {
+                i += 2;
+                continue;
+            }
+            let mut j = i + 1;
+            let digit_start = j;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > digit_start && j < b.len() && matches!(b[j], b'}' | b':' | b',') {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Self-Witnessing Variadic Format Polymorphism (`CWE-134`, ZERO `"printf"`/`"format"` names!).
+/// Collects all `(callee_key -> witnessed_fmt_arg_index)` across a single file or whole workspace.
 pub fn collect_format_polymorphism_witnesses(hir: &HirFile) -> BTreeMap<String, usize> {
     let mut witnesses: BTreeMap<String, usize> = BTreeMap::new();
-    scan_fmt_witnesses_stmts(&hir.top_stmts, &mut witnesses);
+    scan_fmt_witnesses_stmts(hir.language, &hir.top_stmts, &mut witnesses);
     for f in &hir.functions {
-        scan_fmt_witnesses_stmts(&f.body, &mut witnesses);
+        scan_fmt_witnesses_stmts(hir.language, &f.body, &mut witnesses);
     }
     for cls in &hir.classes {
         for m in &cls.methods {
-            scan_fmt_witnesses_stmts(&m.body, &mut witnesses);
+            scan_fmt_witnesses_stmts(hir.language, &m.body, &mut witnesses);
         }
     }
     witnesses
 }
 
-fn scan_fmt_witnesses_stmts(stmts: &[HirStmt], out: &mut BTreeMap<String, usize>) {
+fn scan_fmt_witnesses_stmts(language: &str, stmts: &[HirStmt], out: &mut BTreeMap<String, usize>) {
     for st in stmts {
         match st {
             HirStmt::Expr { expr, .. }
@@ -855,22 +933,22 @@ fn scan_fmt_witnesses_stmts(stmts: &[HirStmt], out: &mut BTreeMap<String, usize>
             }
             | HirStmt::Return {
                 value: Some(expr), ..
-            } => scan_fmt_witnesses_expr(expr, out),
+            } => scan_fmt_witnesses_expr(language, expr, out),
             HirStmt::If {
                 cond,
                 then_body,
                 else_body,
                 ..
             } => {
-                scan_fmt_witnesses_expr(cond, out);
-                scan_fmt_witnesses_stmts(then_body, out);
-                scan_fmt_witnesses_stmts(else_body, out);
+                scan_fmt_witnesses_expr(language, cond, out);
+                scan_fmt_witnesses_stmts(language, then_body, out);
+                scan_fmt_witnesses_stmts(language, else_body, out);
             }
             HirStmt::Loop { cond, body, .. } => {
                 if let Some(c) = cond {
-                    scan_fmt_witnesses_expr(c, out);
+                    scan_fmt_witnesses_expr(language, c, out);
                 }
-                scan_fmt_witnesses_stmts(body, out);
+                scan_fmt_witnesses_stmts(language, body, out);
             }
             HirStmt::Switch {
                 scrutinee,
@@ -878,22 +956,47 @@ fn scan_fmt_witnesses_stmts(stmts: &[HirStmt], out: &mut BTreeMap<String, usize>
                 default,
                 ..
             } => {
-                scan_fmt_witnesses_expr(scrutinee, out);
+                scan_fmt_witnesses_expr(language, scrutinee, out);
                 for a in arms {
-                    scan_fmt_witnesses_stmts(&a.body, out);
+                    scan_fmt_witnesses_stmts(language, &a.body, out);
                 }
-                scan_fmt_witnesses_stmts(default, out);
+                scan_fmt_witnesses_stmts(language, default, out);
             }
-            HirStmt::Block { stmts: b, .. } => scan_fmt_witnesses_stmts(b, out),
+            HirStmt::Try {
+                resources,
+                body,
+                catches,
+                finally,
+                ..
+            } => {
+                scan_fmt_witnesses_stmts(language, resources, out);
+                scan_fmt_witnesses_stmts(language, body, out);
+                for c in catches {
+                    scan_fmt_witnesses_stmts(language, &c.body, out);
+                }
+                scan_fmt_witnesses_stmts(language, finally, out);
+            }
+            HirStmt::ScopedResource {
+                resources, body, ..
+            } => {
+                scan_fmt_witnesses_stmts(language, resources, out);
+                scan_fmt_witnesses_stmts(language, body, out);
+            }
+            HirStmt::Block { stmts: b, .. } | HirStmt::Defer { body: b, .. } => {
+                scan_fmt_witnesses_stmts(language, b, out);
+            }
+            HirStmt::Label {
+                stmt: Some(inner), ..
+            } => scan_fmt_witnesses_stmts(language, std::slice::from_ref(inner.as_ref()), out),
             _ => {}
         }
     }
 }
 
-fn scan_fmt_witnesses_expr(expr: &HirExpr, out: &mut BTreeMap<String, usize>) {
+fn scan_fmt_witnesses_expr(language: &str, expr: &HirExpr, out: &mut BTreeMap<String, usize>) {
     match expr {
         HirExpr::Call { callee, args, .. } => {
-            if let HirExpr::Ident { name, .. } = callee.as_ref()
+            if let Some(key) = fmt_callee_key(language, callee)
                 && args.len() >= 2
             {
                 for (fidx, a) in args.iter().enumerate() {
@@ -902,23 +1005,44 @@ fn scan_fmt_witnesses_expr(expr: &HirExpr, out: &mut BTreeMap<String, usize>) {
                             value: HirLiteral::Str(s),
                             ..
                         } = &a.value
-                        && parse_format_literal(s).is_some()
                     {
-                        out.entry(name.clone()).or_insert(fidx);
-                        break;
+                        let is_fmt_lit = if language == "csharp" {
+                            has_csharp_brace_fmt_literal(s)
+                        } else {
+                            parse_format_literal(s).is_some()
+                        };
+                        if is_fmt_lit {
+                            out.entry(key).or_insert(fidx);
+                            break;
+                        }
                     }
                 }
             }
+            if let HirExpr::Field { base, .. } = callee.as_ref() {
+                scan_fmt_witnesses_expr(language, base, out);
+            }
             for a in args {
-                scan_fmt_witnesses_expr(&a.value, out);
+                scan_fmt_witnesses_expr(language, &a.value, out);
             }
         }
         HirExpr::Binary { left, right, .. } => {
-            scan_fmt_witnesses_expr(left, out);
-            scan_fmt_witnesses_expr(right, out);
+            scan_fmt_witnesses_expr(language, left, out);
+            scan_fmt_witnesses_expr(language, right, out);
         }
-        HirExpr::Unary { operand, .. } | HirExpr::Cast { expr: operand, .. } => {
-            scan_fmt_witnesses_expr(operand, out);
+        HirExpr::Unary { operand, .. }
+        | HirExpr::Cast { expr: operand, .. }
+        | HirExpr::AssignExpr { value: operand, .. } => {
+            scan_fmt_witnesses_expr(language, operand, out);
+        }
+        HirExpr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            scan_fmt_witnesses_expr(language, cond, out);
+            scan_fmt_witnesses_expr(language, then_expr, out);
+            scan_fmt_witnesses_expr(language, else_expr, out);
         }
         _ => {}
     }
@@ -953,6 +1077,49 @@ pub fn check_variadic_format_polymorphism(
             line_override: None,
             message: format!(
                 "Layer A CWE-134: variadic callee `{fn_name}` (witnessed with format literal at arg {fidx}) called with non-constant string at arg {fidx}"
+            ),
+        });
+    }
+}
+
+/// Strict-external CWE-134 format-polymorphism check for Java/C# qualified format callees:
+/// requires concrete external origin (`FreshExt` / `NativeExternal` / `OpaqueExternal`, never
+/// generic `EntryParam`) and `!passed_opaque_call()` for 0 FP on library/framework helpers.
+pub fn check_variadic_format_polymorphism_strict_ext(
+    callee_key: &str,
+    args: &[ironoak_hir::HirArg],
+    arg_vals: &[AbstractVal],
+    witnesses: &BTreeMap<String, usize>,
+    span: Span,
+    out: &mut Vec<RawFinding>,
+) {
+    let Some(&fidx) = witnesses.get(callee_key) else {
+        return;
+    };
+    if args.len() != fidx + 1 {
+        return;
+    }
+    let arg_expr = &args[fidx].value;
+    if matches!(arg_expr, HirExpr::Lit { .. } | HirExpr::Field { .. }) {
+        return;
+    }
+    let av = &arg_vals[fidx];
+    if av.str_val.as_const().is_none()
+        && av.num.as_exact().is_none()
+        && !av.str_val.passed_opaque_call()
+        && matches!(
+            av.str_val.provenance(),
+            Provenance::FreshExt | Provenance::NativeExternal | Provenance::OpaqueExternal
+        )
+    {
+        out.push(RawFinding {
+            layer: AnalysisLayer::CoreDualWpds,
+            violation: ViolationKind::FormatString,
+            rule_tag: "self_witnessed_format_string".to_string(),
+            span,
+            line_override: None,
+            message: format!(
+                "Layer A CWE-134: format callee `{callee_key}` (witnessed with format literal at arg {fidx}) called with external non-constant string at arg {fidx}"
             ),
         });
     }

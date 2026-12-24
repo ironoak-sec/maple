@@ -714,7 +714,7 @@ pub fn build_workspace_summary_with_contracts(
         }
         structs.record_c_typedef_structs(gf.language, &gf.hir.top_stmts);
         structs.record_c_union_types(gf.language, &gf.source);
-        let fmt_witnesses = if matches!(gf.language, "c" | "cpp") {
+        let fmt_witnesses = if matches!(gf.language, "c" | "cpp" | "java" | "csharp") {
             collect_format_polymorphism_witnesses(&gf.hir)
         } else {
             BTreeMap::new()

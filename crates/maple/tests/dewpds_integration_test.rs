@@ -8900,3 +8900,118 @@ void good_ref_ptr_single_free(void) {
         "Expected exact 1 DoubleFree from bad_ref_ptr_double_free and 0 FP on single-free control; got: {cpp_findings:?}"
     );
 }
+
+#[test]
+fn wave2_java_csharp_format_polymorphism_suite() {
+    // 1. Java self-witnessing variadic format polymorphism (`CWE-134`):
+    //    positive: witnessed `System.out.format("%s%n", x)` + `System.out.printf("%s%n", x)`
+    //    followed by 1-arg FreshExt calls fire `FormatString`;
+    //    negative: constant string, explicit format literal, generic `EntryParam` helper, and
+    //    post-opaque transformed string all yield 0 FP.
+    let java_src = r#"
+class Wave2JavaFmt {
+    void badFormat() {
+        String data = System.getenv("ADD");
+        if (data != null) {
+            System.out.format(data);
+        }
+    }
+    void badPrintf() {
+        String data = System.getenv("ADD");
+        if (data != null) {
+            System.out.printf(data);
+        }
+    }
+    void goodConst() {
+        String data = "fixed";
+        System.out.format(data);
+        System.out.printf(data);
+    }
+    void goodExplicitSpec() {
+        String data = System.getenv("ADD");
+        if (data != null) {
+            System.out.format("%s%n", data);
+            System.out.printf("%s%n", data);
+        }
+    }
+    void goodHelperParam(String msg) {
+        System.out.format(msg);
+        System.out.printf(msg);
+    }
+    void goodPostOpaque() {
+        String data = System.getenv("ADD");
+        String safe = sanitize(data);
+        System.out.format(safe);
+    }
+}
+"#;
+    let jf = scan_one("Wave2JavaFmt.java", "java", java_src);
+    assert_eq!(
+        jf.iter()
+            .filter(|f| f.violation() == ViolationKind::FormatString)
+            .count(),
+        2,
+        "Expected exact 2 Java CWE-134 findings (badFormat + badPrintf) and 0 FP on all controls; got: {jf:?}"
+    );
+
+    // 2. C# self-witnessing primitive `string`/`String` composite format polymorphism (`CWE-134`):
+    //    positive: witnessed `string.Format("{0}{1}", data, nl)` followed by 1-arg `string.Format(data)`
+    //    and `String.Format(data)` on FreshExt fire `FormatString`;
+    //    negative: 1-arg `Console.Write(data)` (verbatim overload, NOT `string`/`String`), constant
+    //    string, explicit composite format literal, and generic `EntryParam` helper all yield 0 FP.
+    let cs_src = r#"
+class Wave2CsFmt {
+    void BadLower() {
+        string data = Environment.GetEnvironmentVariable("ADD");
+        if (data != null) {
+            Console.Write(string.Format(data));
+        }
+    }
+    void BadUpper() {
+        string data = Environment.GetEnvironmentVariable("ADD");
+        if (data != null) {
+            Console.Write(String.Format(data));
+        }
+    }
+    void GoodExplicitAndVerbatimConsole() {
+        string data = Environment.GetEnvironmentVariable("ADD");
+        if (data != null) {
+            Console.Write(string.Format("{0}{1}", data, Environment.NewLine));
+            Console.Write("{0}", data);
+            Console.Write(data);
+        }
+    }
+    void GoodConst() {
+        string data = "fixed";
+        Console.Write(string.Format(data));
+    }
+    void GoodHelperParam(string msg) {
+        Console.Write(string.Format(msg));
+    }
+}
+"#;
+    let cf = scan_one("Wave2CsFmt.cs", "csharp", cs_src);
+    assert_eq!(
+        cf.iter()
+            .filter(|f| f.violation() == ViolationKind::FormatString)
+            .count(),
+        2,
+        "Expected exact 2 C# CWE-134 findings (BadLower + BadUpper) and 0 FP on Console.Write/const/explicit/param controls; got: {cf:?}"
+    );
+
+    // 3. C# escaped-brace negative control: `"{{0}}"` is literal braces, NOT a format specifier witness.
+    let cs_escaped = r#"
+class Wave2CsEscaped {
+    void SafeOnly() {
+        string data = Environment.GetEnvironmentVariable("ADD");
+        Console.Write(string.Format("{{0}}", data));
+        Console.Write(string.Format(data));
+    }
+}
+"#;
+    let ce = scan_one("Wave2CsEscaped.cs", "csharp", cs_escaped);
+    assert!(
+        ce.is_empty(),
+        "Expected 0 FP when only escaped '{{0}}' literal appears (not a real format witness); got: {ce:?}"
+    );
+}
