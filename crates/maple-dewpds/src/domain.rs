@@ -1545,6 +1545,8 @@ pub struct AbstractVal {
     pub from_calloc_unchecked: bool,
     /// True iff value originates from a local `FreshExt` source (NOT an entry param — R4 `L7` gate).
     pub is_local_fresh_ext: bool,
+    /// True iff value came from a 0-arg method call on a struct receiver (e.g. `u.String()`).
+    pub from_zero_arg_method: bool,
     /// True if `new T[sz]` had feasible `sz == 0` under `W1`/`W2` (`L3` `CWE-129` `array_size` boundary).
     pub min_cap_zero_witness: bool,
     /// True if at least one feasible branch allocated this pointer from non-heap (`Stack`/`Global`/`CppNonNewCall`).
@@ -1693,6 +1695,7 @@ impl AbstractVal {
             max_str_len_feasible: None,
             from_calloc_unchecked: false,
             is_local_fresh_ext: false,
+            from_zero_arg_method: false,
             min_cap_zero_witness: false,
             may_be_non_heap: false,
             float_const: None,
@@ -1989,6 +1992,7 @@ impl AbstractVal {
             },
             from_calloc_unchecked: self.from_calloc_unchecked || other.from_calloc_unchecked,
             is_local_fresh_ext: self.is_local_fresh_ext || other.is_local_fresh_ext,
+            from_zero_arg_method: self.from_zero_arg_method && other.from_zero_arg_method,
             min_cap_zero_witness: self.min_cap_zero_witness || other.min_cap_zero_witness,
             may_be_non_heap: self.may_be_non_heap || other.may_be_non_heap,
             float_const: match (self.float_const, other.float_const) {

@@ -6,11 +6,22 @@
 #![forbid(unsafe_code)]
 
 pub mod axioms;
+pub mod contracts;
 pub mod headers;
 pub mod preproc;
 pub mod sarif;
 pub mod workspace;
 
+pub use contracts::{
+    CONTRACT_KIND_CLASS_CTOR, CONTRACT_KIND_MODULE_FN, CONTRACT_KIND_TYPE_METHOD, ContractArchive,
+    ContractHeader, ContractKey, ContractRecord, ContractSymbolMeta, ContractValue,
+    FLAG_PROVEN_PASSTHROUGH, FLAG_PROVEN_SANITIZER, FLAG_PROVEN_SINK, FLAG_PROVEN_SOURCE,
+    FLAG_RETURNS_ERR_TUPLE, FLAG_STRIP_SLASH, FLAG_TOTAL_SAFE_INT, HEADER_FLAG_HAS_SYMTAB,
+    MAPC_COMPILER_VERSION, MAPC_MAGIC, MAPC_VERSION, SINK_CMDI, SINK_CODE_EVAL, SINK_CRLF,
+    SINK_INSECURE_COOKIE, SINK_OPEN_REDIRECT, SINK_PATH_TRAVERSAL, SINK_SQLI, SINK_XSS_HTML,
+    SOURCE_ENV_INPUT, SOURCE_HTTP_INPUT, SOURCE_NET_INPUT, contract_check_hash32, contract_hash64,
+    contract_lang_id, contract_lang_name,
+};
 pub use headers::{HeaderTable, MacroBound};
 pub use sarif::{format_json, format_sarif, format_text};
 pub use workspace::{

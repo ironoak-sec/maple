@@ -26,8 +26,13 @@ use maple_core::axioms::{
     is_unsigned_type_tok, parse_c_limit_const, parse_polyglot_float_limit,
     parse_polyglot_int_limit, strip_c_type_qualifier_prefix,
 };
-use maple_core::{AnalysisLayer, GraphFile, HeaderTable, ScanConfig, ViolationKind};
+use maple_core::{
+    AnalysisLayer, ContractArchive, FLAG_PROVEN_SOURCE, GraphFile, HeaderTable, SINK_CMDI,
+    SINK_CRLF, SINK_OPEN_REDIRECT, SINK_PATH_TRAVERSAL, SINK_SQLI, SINK_XSS_HTML, ScanConfig,
+    ViolationKind,
+};
 
+use crate::contracts::{FileImportMap, resolve_external_contract};
 use crate::csmi::{
     FmtSlotKind, apply_brace_template, apply_format_dict, apply_format_template,
     check_html_template_breakout, check_html_template_breakout_explicit_html, check_php_html_echo,
@@ -36,8 +41,9 @@ use crate::csmi::{
     extract_unescaped_html_template_vars, looks_like_sql_dml_prefix, parse_format_literal,
 };
 use crate::domain::{
-    AbstractVal, AllocOrigin, CharSet, DualAlphabet, DualInterval, Env, GuardWorld, INF, Interval,
-    MAX_GUARD_WORLDS, NEG_INF, Provenance, StringTemplate, Typestate, join_var_maps,
+    AbstractVal, AllocOrigin, AlphabetEndomorphism, CharSet, DualAlphabet, DualInterval, Env,
+    GuardWorld, INF, Interval, MAX_GUARD_WORLDS, NEG_INF, Provenance, StringTemplate, Typestate,
+    join_var_maps,
 };
 use crate::epistemic::{
     RawFinding, check_ax1_partial_index_guard, check_ax2_bitwise_null_guard,
@@ -53,10 +59,10 @@ use crate::pure_lang_cwes::{
 use crate::summary::{CondReturnKind, SummaryTable, WorkspaceSummary};
 use crate::tier1_oracles::{
     check_csharp_code_injection, check_http_header_key_value, check_http_header_template,
-    check_jca_cipher_transform_literal, check_ldap_filter_breakout, check_pem_private_key_literal,
-    check_php_code_injection, check_rfc3986_query_splitting, check_rfc4514_ldap_sibling_args,
-    check_rfc6265_brace_options_src, check_rfc6265_cookie_kwargs, check_rfc6265_cookie_map,
-    check_rfc6265_cookie_template, check_rfc6265_standalone_cookie_tpl,
+    check_jca_cipher_transform_literal, check_ldap_filter_breakout, check_open_redirect_value,
+    check_pem_private_key_literal, check_php_code_injection, check_rfc3986_query_splitting,
+    check_rfc4514_ldap_sibling_args, check_rfc6265_brace_options_src, check_rfc6265_cookie_kwargs,
+    check_rfc6265_cookie_map, check_rfc6265_cookie_template, check_rfc6265_standalone_cookie_tpl,
     check_root_anchored_path_traversal, check_xpath_predicate_breakout, extract_rfc6265_brace_keys,
 };
 
@@ -86,6 +92,8 @@ pub struct AnalyzeContext<'a> {
     pub fmt_witnesses: &'a BTreeMap<String, usize>,
     pub file_fns: &'a BTreeMap<String, &'a HirFn>,
     pub external_imports: &'a BTreeSet<String>,
+    pub import_map: Option<&'a FileImportMap>,
+    pub contracts: Option<&'a ContractArchive>,
     pub expr_depth: usize,
 }
 
@@ -161,6 +169,8 @@ pub fn analyze_graph_file(
             fmt_witnesses: &ws.fmt_witnesses,
             file_fns: &file_fns,
             external_imports: ext_imports,
+            import_map: ws.file_import_maps.get(gf.file_id),
+            contracts: cfg.contracts.as_deref(),
             expr_depth: 0,
         };
         exec_stmts(&hir.top_stmts, &mut global_env, &mut ctx);
@@ -275,6 +285,8 @@ pub fn analyze_graph_file(
                     fmt_witnesses: &ws.fmt_witnesses,
                     file_fns: &file_fns,
                     external_imports: ext_imports,
+                    import_map: ws.file_import_maps.get(gf.file_id),
+                    contracts: cfg.contracts.as_deref(),
                     expr_depth: 0,
                 };
                 let mut val = eval_expr(init, &mut cls_env, &mut ctx);
@@ -556,6 +568,8 @@ fn run_caller_collector(
             .file_external_imports
             .get(fae.gf.file_id)
             .unwrap_or(&empty_ext),
+        import_map: fae.ws.file_import_maps.get(fae.gf.file_id),
+        contracts: fae.cfg.contracts.as_deref(),
         expr_depth: 0,
     };
     if matches!(hir.language, "c" | "cpp")
@@ -1221,6 +1235,8 @@ fn analyze_function(
             .file_external_imports
             .get(fae.gf.file_id)
             .unwrap_or(&empty_ext),
+        import_map: fae.ws.file_import_maps.get(fae.gf.file_id),
+        contracts: fae.cfg.contracts.as_deref(),
         expr_depth: 0,
     };
     // Pre-seed ISO C/C++ local `static T arr[N];` declarations, unresolved-type `T * p = (T *)ALLOCA(...)`,
@@ -3950,6 +3966,8 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
                         fmt_witnesses: ctx.fmt_witnesses,
                         file_fns: ctx.file_fns,
                         external_imports: ctx.external_imports,
+                        import_map: ctx.import_map,
+                        contracts: ctx.contracts,
                         expr_depth: ctx.expr_depth + 1,
                     };
                     exec_stmts(&local_fn.body, &mut inner_env, &mut sub_ctx);
@@ -4091,8 +4109,11 @@ fn exec_go_tuple_bind(
         v0.go_err_maybe_nil_ptr = true;
     }
 
+    v0.err_checked_args = rhs_val.err_checked_args.clone();
+    let mut v1 = AbstractVal::unknown();
+    v1.err_checked_args = rhs_val.err_checked_args;
     bind_target(&items[0], v0, span, env, ctx);
-    bind_target(&items[1], AbstractVal::unknown(), span, env, ctx);
+    bind_target(&items[1], v1, span, env, ctx);
 
     if !is_non_error_tuple
         && !is_non_ptr_first
@@ -5609,6 +5630,32 @@ fn exec_if(
                 {
                     mark_opaque_predicate_args(callee, args, &mut else_env, ctx);
                 }
+            } else if then_env.reachable && else_env.reachable && else_body.is_empty() {
+                // Fallback-sanitize validator branch:
+                // 1) `if err != nil || parsed.Host != "" { target = "/" }` (validator variable `err_checked_args`)
+                // 2) `if next_url and not is_safe_url(url=next_url, ...): next_url = "/"` (predicate call arg)
+                // When `then_body` overwrites the checked variable `ak` with a constant literal,
+                // mark `ak` as validated on the surviving `else_env` (where the failure predicate was false!).
+                let mut cond_roots = BTreeSet::new();
+                collect_cond_root_vars(cond, &mut cond_roots);
+                let mut candidates = BTreeSet::new();
+                for rk in &cond_roots {
+                    if let Some(rv) = else_env.vars.get(rk) {
+                        for ak in &rv.err_checked_args {
+                            candidates.insert(ak.clone());
+                        }
+                    }
+                }
+                collect_cond_predicate_call_arg_vars(cond, &else_env, &mut candidates);
+                for ak in candidates {
+                    if then_env
+                        .vars
+                        .get(&ak)
+                        .is_some_and(|tv| tv.str_val.as_const().is_some())
+                    {
+                        mark_var_and_aliases_opaque(&ak, &mut else_env);
+                    }
+                }
             }
 
             let mut joined = then_env.join(&else_env);
@@ -6004,6 +6051,8 @@ fn eval_cond_static(cond: &HirExpr, env: &Env, ctx: &mut AnalyzeContext<'_>) -> 
                     fmt_witnesses: ctx.fmt_witnesses,
                     file_fns: ctx.file_fns,
                     external_imports: ctx.external_imports,
+                    import_map: ctx.import_map,
+                    contracts: ctx.contracts,
                     expr_depth: ctx.expr_depth,
                 };
                 let lv = eval_expr(left, &mut e2, &mut sub_ctx);
@@ -8527,6 +8576,8 @@ fn eval_expr_inner(
                     fmt_witnesses: ctx.fmt_witnesses,
                     file_fns: ctx.file_fns,
                     external_imports: ctx.external_imports,
+                    import_map: ctx.import_map,
+                    contracts: ctx.contracts,
                     expr_depth: ctx.expr_depth + 1,
                 };
                 exec_stmts(&prop_fn.body, &mut prop_env, &mut sub_ctx);
@@ -9740,6 +9791,8 @@ fn eval_expr_inner(
                         fmt_witnesses: ctx.fmt_witnesses,
                         file_fns: ctx.file_fns,
                         external_imports: ctx.external_imports,
+                        import_map: ctx.import_map,
+                        contracts: ctx.contracts,
                         expr_depth: ctx.expr_depth + 1,
                     };
                     exec_stmts(body, &mut inner_env, &mut sub_ctx);
@@ -9777,6 +9830,8 @@ fn eval_expr_inner(
                         fmt_witnesses: ctx.fmt_witnesses,
                         file_fns: ctx.file_fns,
                         external_imports: ctx.external_imports,
+                        import_map: ctx.import_map,
+                        contracts: ctx.contracts,
                         expr_depth: ctx.expr_depth + 1,
                     };
                     exec_stmts(body, &mut sum_env, &mut sum_ctx);
@@ -13224,6 +13279,8 @@ fn eval_call(
                 fmt_witnesses: ctx.fmt_witnesses,
                 file_fns: ctx.file_fns,
                 external_imports: ctx.external_imports,
+                import_map: ctx.import_map,
+                contracts: ctx.contracts,
                 expr_depth: ctx.expr_depth + 1,
             };
             exec_stmts(body, &mut inner_env, &mut sub_ctx);
@@ -13734,6 +13791,99 @@ fn eval_call(
         }
     }
     havoc_address_of_args(args, env);
+
+    // 7a2. Offline-Compiled `MAPC1` Algebraic Morphism Summary Lookup (strictly import/type-qualified!).
+    // In-repo definitions above ALWAYS shadow `.mapc`. When no `.mapc` archive is loaded (`ctx.contracts.is_none()`),
+    // this block is a zero-cost no-op preserving bit-for-bit identical baseline behavior.
+    if let (Some(archive), Some(import_map)) = (ctx.contracts, ctx.import_map)
+        && let Some(contract) = resolve_external_contract(
+            archive,
+            ctx.language,
+            import_map,
+            recv_expr,
+            recv_val.as_ref(),
+            eff_fn_name,
+            arg_vals.len(),
+        )
+    {
+        if ctx.emit_findings {
+            for av in &arg_vals {
+                check_call_arg_templates(av, span, !env.suppress_path_traversal_once, ctx);
+            }
+            if contract.sink_effects != 0 {
+                for (i, av) in arg_vals.iter().enumerate() {
+                    if i < 8 && (contract.sink_param_mask & (1u8 << i)) != 0 {
+                        if (contract.sink_effects & SINK_OPEN_REDIRECT) != 0
+                            && !env.host_allowlist_guarded
+                            && !av.from_zero_arg_method
+                        {
+                            check_open_redirect_value(av, span, ctx.findings);
+                        }
+                        if (contract.sink_effects & SINK_XSS_HTML) != 0 {
+                            check_html_template_breakout_explicit_html(
+                                ctx.language,
+                                &av.str_val,
+                                span,
+                                ctx.findings,
+                            );
+                        }
+                        if (contract.sink_effects & SINK_SQLI) != 0 {
+                            check_sql_template_breakout(&av.str_val, span, ctx.findings);
+                        }
+                        if (contract.sink_effects & SINK_CMDI) != 0 {
+                            check_shell_template_breakout(
+                                ctx.language,
+                                &av.str_val,
+                                true,
+                                span,
+                                ctx.findings,
+                            );
+                        }
+                        if (contract.sink_effects & SINK_PATH_TRAVERSAL) != 0 {
+                            check_root_anchored_path_traversal(&av.str_val, span, ctx.findings);
+                        }
+                        if (contract.sink_effects & SINK_CRLF) != 0 {
+                            check_http_header_template(&av.str_val, span, ctx.findings);
+                        }
+                    }
+                }
+            }
+        }
+        if contract.ret_param_mask != 0 {
+            let mut acc: Option<AbstractVal> = None;
+            for (i, av) in arg_vals.iter().enumerate() {
+                if i < 8 && (contract.ret_param_mask & (1u8 << i)) != 0 {
+                    acc = Some(match acc {
+                        None => av.clone(),
+                        Some(prev) => prev.join(av),
+                    });
+                }
+            }
+            if let Some(mut out_v) = acc {
+                let keep_may = CharSet(contract.keep_may_bits());
+                let gen_may = CharSet(contract.gen_may_bits());
+                let endo = AlphabetEndomorphism {
+                    mask_must: keep_may,
+                    gen_must: CharSet::EMPTY,
+                    mask_may: keep_may,
+                    gen_may,
+                };
+                out_v.str_val = out_v.str_val.apply_endomorphism(endo);
+                return out_v;
+            }
+        } else if (contract.flags & FLAG_PROVEN_SOURCE) != 0 {
+            let mut src_v = AbstractVal::unknown();
+            src_v.str_val = StringTemplate::Unknown {
+                alphabet: DualAlphabet::TOP,
+                provenance: Provenance::FreshExt,
+                excluded: BTreeSet::new(),
+                passed_opaque_call: false,
+                param_idx: None,
+            };
+            src_v.is_local_fresh_ext = true;
+            return src_v;
+        }
+    }
 
     // 7b. Round 9/10/11 C/C++ Pure-PL External Call Laws (ZERO stdlib/macro names!):
     // - `(T*)fn(sz)` non-`new` 1-arg allocation (`M_C1`/`M_C3` stack/alloca capacity & origin)
@@ -15446,6 +15596,9 @@ fn eval_call(
         if is_typed_non_string_val(rv) {
             out_rv.hir_type = type_hint.cloned();
         }
+        if recv_expr.is_some() && args.is_empty() {
+            out_rv.from_zero_arg_method = true;
+        }
         return out_rv;
     }
 
@@ -16266,6 +16419,9 @@ fn eval_call(
             param_idx: None,
         };
         out.is_local_fresh_ext = true;
+        if recv_expr.is_some() && args.is_empty() {
+            out.from_zero_arg_method = true;
+        }
         if matches!(ctx.language, "php" | "php_only")
             && recv_expr.is_none()
             && args.len() == 2
@@ -20128,6 +20284,44 @@ fn collect_try_validated_vars(stmts: &[HirStmt], env: &Env, out: &mut BTreeSet<S
     }
 }
 
+fn collect_cond_predicate_call_arg_vars(expr: &HirExpr, env: &Env, out: &mut BTreeSet<String>) {
+    match expr {
+        HirExpr::Binary {
+            op: BinOp::And | BinOp::Or,
+            left,
+            right,
+            ..
+        } => {
+            collect_cond_predicate_call_arg_vars(left, env, out);
+            collect_cond_predicate_call_arg_vars(right, env, out);
+        }
+        HirExpr::Unary {
+            op: UnaryOp::Not,
+            operand,
+            ..
+        } => {
+            collect_cond_predicate_call_arg_vars(operand, env, out);
+        }
+        HirExpr::Call { args, .. }
+            if !args.is_empty()
+                && !has_anchored_regex_arg(args, env)
+                && !is_delimited_regex_arg(args, env) =>
+        {
+            for a in args {
+                if let Some(k) = expr_key(&a.value)
+                    && env
+                        .vars
+                        .get(&k)
+                        .is_some_and(|v| v.str_val.provenance().is_external())
+                {
+                    out.insert(k);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_cond_root_vars(cond: &HirExpr, out: &mut BTreeSet<String>) {
     match cond {
         HirExpr::Ident { name, .. } => {
@@ -20460,6 +20654,8 @@ fn eval_same_file_flag_helper(
         fmt_witnesses: ctx.fmt_witnesses,
         file_fns: ctx.file_fns,
         external_imports: ctx.external_imports,
+        import_map: ctx.import_map,
+        contracts: ctx.contracts,
         expr_depth: if ctx.expr_depth <= 1 && is_void_stmt && matches!(ctx.language, "c" | "cpp") {
             2
         } else {
@@ -21547,6 +21743,8 @@ fn eval_rust_compound_if_ident(
         fmt_witnesses: ctx.fmt_witnesses,
         file_fns: ctx.file_fns,
         external_imports: ctx.external_imports,
+        import_map: ctx.import_map,
+        contracts: ctx.contracts,
         expr_depth: ctx.expr_depth + 1,
     };
     exec_stmts(&f.body, &mut sub_env, &mut sub_ctx);

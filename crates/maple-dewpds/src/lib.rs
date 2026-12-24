@@ -5,6 +5,7 @@
 
 pub mod asm_isa;
 pub mod bash_ast;
+pub mod contracts;
 pub mod csmi;
 pub mod diff;
 pub mod domain;
@@ -30,7 +31,7 @@ use crate::asm_isa::analyze_asm_doc;
 use crate::bash_ast::analyze_bash_doc;
 use crate::engine::analyze_graph_file;
 use crate::epistemic::RawFinding;
-use crate::summary::{build_workspace_summary, effective_workers, run_parallel};
+use crate::summary::{build_workspace_summary_with_contracts, effective_workers, run_parallel};
 use crate::tier1_oracles::analyze_raw_doc;
 
 /// Analyzes an already-loaded [`CodeGraph`] in parallel using Maple v4 (`DE-WPDS + CSMI + Tier-1`).
@@ -40,7 +41,8 @@ pub fn analyze_graph(graph: &CodeGraph, cfg: &ScanConfig) -> ScanReport {
     let workers = effective_workers(cfg.max_workers, n_files.max(1));
 
     // Phase 1 + Phase 2: Whole-workspace compositional summaries, global constants, CWE-134 & EAP-RP.
-    let ws = build_workspace_summary(graph, cfg.max_workers);
+    let ws =
+        build_workspace_summary_with_contracts(graph, cfg.max_workers, cfg.contracts.as_deref());
 
     // Phase 3 (parallel): Analyze every HIR GraphFile using the shared read-only WorkspaceSummary.
     let per_file_results: Vec<(Vec<Finding>, usize)> = run_parallel(n_files, workers, |idx| {

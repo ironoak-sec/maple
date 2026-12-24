@@ -1,0 +1,593 @@
+//! Integration & Adversarial Red-Team Tests for Path 2 (`MAPC1` Offline Contract Compiler).
+//!
+//! Verifies 100% mechanical extraction, exact `CSMI` metacharacter survival masks (`keep_mask`),
+//! transitive multi-hop RFC 9110 `Location` sink propagation, CHA subclass constructor inheritance,
+//! Python `__init__.py` re-exports, binary round-trip determinism, and strict qualification
+//! invariants (zero bare-name collisions, in-repo shadowing, and exact baseline parity without `.mapc`).
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use maple::{
+    CONTRACT_KIND_CLASS_CTOR, CONTRACT_KIND_MODULE_FN, CONTRACT_KIND_TYPE_METHOD, ContractArchive,
+    ContractKey, ContractValue, FLAG_PROVEN_PASSTHROUGH, FLAG_PROVEN_SANITIZER, FLAG_PROVEN_SINK,
+    FLAG_STRIP_SLASH, SINK_OPEN_REDIRECT, ScanConfig, ViolationKind, build_from_memory,
+    scan_memory,
+};
+use maple_dewpds::contracts::compile_graph;
+
+#[test]
+fn mapc1_binary_roundtrip_determinism_and_zero_qualifier_rejection() {
+    // Reject empty qualifier at construction time.
+    assert!(ContractKey::new(1, CONTRACT_KIND_MODULE_FN, "", "fn_a", 1, 1).is_none());
+    assert!(ContractKey::new(1, CONTRACT_KIND_MODULE_FN, "mod_a", "", 1, 1).is_none());
+
+    let k1 = ContractKey::new(1, CONTRACT_KIND_MODULE_FN, "pkg.alpha", "decode_a", 1, 2).unwrap();
+    let k2 = ContractKey::new(2, CONTRACT_KIND_MODULE_FN, "pkg/beta", "clean_b", 1, 1).unwrap();
+    let v1 = ContractValue {
+        ret_param_mask: 0x01,
+        keep_mask: 0xFFFF,
+        flags: FLAG_PROVEN_PASSTHROUGH,
+        ..ContractValue::default()
+    };
+    let v2 = ContractValue {
+        ret_param_mask: 0x01,
+        keep_mask: 0xFF93,
+        flags: FLAG_PROVEN_SANITIZER,
+        ..ContractValue::default()
+    };
+
+    // Deterministic regardless of input insertion order.
+    let arch_a = ContractArchive::build(1, 2, vec![(k1, v1, None), (k2, v2, None)]);
+    let arch_b = ContractArchive::build(1, 2, vec![(k2, v2, None), (k1, v1, None)]);
+    let bytes_a = arch_a.to_bytes(false);
+    let bytes_b = arch_b.to_bytes(false);
+    assert_eq!(
+        bytes_a, bytes_b,
+        "MAPC1 serialization must be deterministic"
+    );
+
+    let decoded = ContractArchive::from_bytes(&bytes_a).expect("valid MAPC1 bytes");
+    assert_eq!(decoded, arch_a);
+    assert!(
+        decoded
+            .lookup("python", CONTRACT_KIND_MODULE_FN, "", "decode_a", 1)
+            .is_none()
+    );
+    assert_eq!(
+        decoded
+            .lookup(
+                "python",
+                CONTRACT_KIND_MODULE_FN,
+                "pkg.alpha",
+                "decode_a",
+                1
+            )
+            .copied(),
+        Some(v1)
+    );
+    // Out-of-range arity must not match.
+    assert!(
+        decoded
+            .lookup(
+                "python",
+                CONTRACT_KIND_MODULE_FN,
+                "pkg.alpha",
+                "decode_a",
+                3
+            )
+            .is_none()
+    );
+}
+
+#[test]
+fn mechanical_go_replacer_decoder_and_cross_repo_redirect_sink() {
+    let base_cfg = ScanConfig::default();
+
+    // 1. Compile a synthetic Go standard library (pair-replacer escaper, fast-path decoder, RFC 9110 redirect).
+    let stdlib_graph = build_from_memory(
+        vec![
+            (
+                "markup/esc.go".to_string(),
+                "go",
+                r#"package markup
+import "strings"
+var tagReplacer = strings.NewReplacer(
+    "&", "&amp;",
+    "'", "&#39;",
+    "<", "&lt;",
+    ">", "&gt;",
+    "\"", "&#34;",
+)
+func CleanMarkup(s string) string {
+    return tagReplacer.Replace(s)
+}
+"#
+                .to_string(),
+            ),
+            (
+                "codec/urlc.go".to_string(),
+                "go",
+                r#"package codec
+func DecodeQuery(s string) (string, error) {
+    return decodeImpl(s)
+}
+func decodeImpl(s string) (string, error) {
+    n := 0
+    for i := 0; i < len(s); i++ {
+        switch s[i] {
+        case '%':
+            n++
+        case '+':
+            n++
+        }
+    }
+    if n == 0 {
+        return s, nil
+    }
+    return s, nil
+}
+"#
+                .to_string(),
+            ),
+            (
+                "web/resp.go".to_string(),
+                "go",
+                r#"package web
+func SendRedirect(w any, r any, target string, code int) {
+    h := w.Header()
+    h.Set("Location", target)
+}
+"#
+                .to_string(),
+            ),
+        ],
+        &base_cfg,
+    );
+    let stdlib_arch = compile_graph(&stdlib_graph, None, None, None, "stdlib");
+
+    // Verify exact mechanically compiled contracts.
+    let clean_v = stdlib_arch
+        .lookup("go", CONTRACT_KIND_MODULE_FN, "markup", "CleanMarkup", 1)
+        .expect("CleanMarkup compiled");
+    assert_ne!(clean_v.flags & FLAG_PROVEN_SANITIZER, 0);
+    // Strips `< > ' "` (`0x006C`), preserves `; | ( ) /`.
+    assert_eq!(clean_v.keep_may_bits() & (1 << 5), 0, "LT must be cleared");
+    assert_eq!(clean_v.keep_may_bits() & (1 << 6), 0, "GT must be cleared");
+    assert_ne!(clean_v.keep_may_bits() & (1 << 8), 0, "SEMI must survive");
+
+    let dec_v = stdlib_arch
+        .lookup("go", CONTRACT_KIND_MODULE_FN, "codec", "DecodeQuery", 1)
+        .expect("DecodeQuery compiled");
+    assert_ne!(dec_v.flags & FLAG_PROVEN_PASSTHROUGH, 0);
+    assert_eq!(dec_v.keep_may_bits(), 0xFFFF);
+
+    let redir_v = stdlib_arch
+        .lookup("go", CONTRACT_KIND_MODULE_FN, "web", "SendRedirect", 4)
+        .expect("SendRedirect compiled");
+    assert_ne!(redir_v.sink_effects & SINK_OPEN_REDIRECT, 0);
+    assert_eq!(redir_v.sink_param_mask, 1 << 2);
+
+    // 2. Compile a separate Go web framework that wraps `web.SendRedirect` through a struct + Render method.
+    let fw_graph = build_from_memory(
+        vec![
+            (
+                "render/redir.go".to_string(),
+                "go",
+                r#"package render
+import "web"
+type Redir struct {
+    Code int
+    Dest string
+}
+func (r Redir) Render(w any) error {
+    web.SendRedirect(w, nil, r.Dest, r.Code)
+    return nil
+}
+"#
+                .to_string(),
+            ),
+            (
+                "ctx.go".to_string(),
+                "go",
+                r#"package miniweb
+import "example.org/miniweb/render"
+type Ctx struct {}
+func (c *Ctx) GoTo(code int, dest string) {
+    c.Render(code, render.Redir{Code: code, Dest: dest})
+}
+"#
+                .to_string(),
+            ),
+        ],
+        &base_cfg,
+    );
+    let mut combined = stdlib_arch;
+    let fw_arch = compile_graph(
+        &fw_graph,
+        Some(&combined),
+        Some("example.org/miniweb"),
+        None,
+        "miniweb",
+    );
+    combined.merge(&fw_arch);
+
+    let goto_v = combined
+        .lookup(
+            "go",
+            CONTRACT_KIND_TYPE_METHOD,
+            "example.org/miniweb.Ctx",
+            "GoTo",
+            2,
+        )
+        .expect("transitive GoTo compiled across repos");
+    assert_ne!(goto_v.sink_effects & SINK_OPEN_REDIRECT, 0);
+    assert_eq!(goto_v.sink_param_mask, 1 << 1);
+    assert!(goto_v.provenance_hops >= 2);
+
+    // 3. Scan a Go application using those libraries with the compiled `.mapc` archive!
+    let app_src = r#"package app
+import (
+    "fmt"
+    "codec"
+    "markup"
+    "os/exec"
+    "example.org/miniweb"
+)
+
+func VulnDecodedXss(c *miniweb.Ctx) {
+    raw := c.Query("q")
+    dec, _ := codec.DecodeQuery(raw)
+    fmt.Fprintf(c.Writer, "<p>%s</p>", dec)
+}
+
+func SafeEscapedXss(c *miniweb.Ctx) {
+    raw := c.Query("q")
+    safe := markup.CleanMarkup(raw)
+    fmt.Fprintf(c.Writer, "<p>%s</p>", safe)
+}
+
+func VulnMismatchedSanitizerCmd(c *miniweb.Ctx) {
+    raw := c.Query("q")
+    htmlOnly := markup.CleanMarkup(raw)
+    exec.Command("sh", "-c", "echo " + htmlOnly)
+}
+
+func VulnRedirect(c *miniweb.Ctx) {
+    dest := c.Query("next")
+    c.GoTo(302, dest)
+}
+
+// Strict qualification negative control: unrelated type with same method name MUST NOT fire!
+type LocalRouter struct{}
+func SafeUnrelatedReceiver(r *LocalRouter, x string) {
+    r.GoTo(302, x)
+}
+"#;
+
+    let cfg_with = ScanConfig {
+        contracts: Some(Arc::new(combined)),
+        ..ScanConfig::default()
+    };
+
+    let rep_base = scan_memory(
+        vec![("app.go".to_string(), "go", app_src.to_string())],
+        &base_cfg,
+    );
+    let rep_mapc = scan_memory(
+        vec![("app.go".to_string(), "go", app_src.to_string())],
+        &cfg_with,
+    );
+
+    // Without `.mapc`, PostExt blocks decoded XSS & mismatched sanitizer & framework redirect.
+    assert!(
+        rep_base.findings.is_empty(),
+        "baseline without .mapc should be unchanged: {:?}",
+        rep_base.findings
+    );
+
+    // With `.mapc`:
+    // - VulnDecodedXss -> XSS
+    // - SafeEscapedXss -> 0 findings!
+    // - VulnMismatchedSanitizerCmd -> CMDi (proves HTML escaper preserves shell metachars!)
+    // - VulnRedirect -> OpenRedirect
+    // - SafeUnrelatedReceiver -> 0 findings!
+    let mut kinds: Vec<ViolationKind> = rep_mapc.findings.iter().map(|f| f.violation()).collect();
+    kinds.sort();
+    assert_eq!(
+        kinds,
+        vec![
+            ViolationKind::CommandInjection,
+            ViolationKind::CrossSiteScripting,
+            ViolationKind::OpenRedirect,
+        ],
+        "unexpected findings with .mapc: {:?}",
+        rep_mapc.findings
+    );
+}
+
+#[test]
+fn mechanical_python_chained_replace_basename_cha_reexport_and_strict_qualification() {
+    let base_cfg = ScanConfig::default();
+
+    let lib_graph = build_from_memory(
+        vec![
+            (
+                "mylib/esc.py".to_string(),
+                "python",
+                r#"
+def clean_html(s, quote=True):
+    s = s.replace("&", "&amp;")
+    s = s.replace("<", "&lt;")
+    s = s.replace(">", "&gt;")
+    if quote:
+        s = s.replace('"', "&quot;")
+        s = s.replace("'", "&#x27;")
+    return s
+
+def decode_pct(s):
+    if '%' not in s:
+        return s
+    return s
+
+def tail_name(p):
+    sep = '/'
+    i = p.rfind(sep) + 1
+    return p[i:]
+
+# Negative control: quote-doubling escaper MUST NOT become a passthrough!
+def shell_quote_like(s):
+    return "'" + s.replace("'", "'\"'\"'") + "'"
+"#
+                .to_string(),
+            ),
+            (
+                "mylib/http/resp.py".to_string(),
+                "python",
+                r#"
+class BaseRedir:
+    def __init__(self, target, status=302, *args, **kwargs):
+        self["Location"] = target
+
+class TempRedir(BaseRedir):
+    code = 302
+"#
+                .to_string(),
+            ),
+            (
+                "mylib/http/__init__.py".to_string(),
+                "python",
+                "from .resp import TempRedir\n".to_string(),
+            ),
+        ],
+        &base_cfg,
+    );
+    let arch = compile_graph(&lib_graph, None, None, None, "mylib");
+
+    // 1. Arity-specialized `clean_html(s)` vs `clean_html(s, quote=False)`.
+    let esc1 = arch
+        .lookup(
+            "python",
+            CONTRACT_KIND_MODULE_FN,
+            "mylib.esc",
+            "clean_html",
+            1,
+        )
+        .expect("clean_html/1");
+    assert_eq!(
+        esc1.keep_may_bits() & (1 << 2),
+        0,
+        "SINGLE_QUOTE stripped at arity 1"
+    );
+    assert_eq!(esc1.keep_may_bits() & (1 << 5), 0, "LT stripped at arity 1");
+    let esc2 = arch
+        .lookup(
+            "python",
+            CONTRACT_KIND_MODULE_FN,
+            "mylib.esc",
+            "clean_html",
+            2,
+        )
+        .expect("clean_html/2");
+    assert_ne!(
+        esc2.keep_may_bits() & (1 << 2),
+        0,
+        "SINGLE_QUOTE kept when quote unknown"
+    );
+    assert_eq!(esc2.keep_may_bits() & (1 << 5), 0, "LT stripped at arity 2");
+
+    // 2. `tail_name` strips SLASH.
+    let bn = arch
+        .lookup(
+            "python",
+            CONTRACT_KIND_MODULE_FN,
+            "mylib.esc",
+            "tail_name",
+            1,
+        )
+        .expect("tail_name");
+    assert_ne!(bn.flags & FLAG_STRIP_SLASH, 0);
+    assert_eq!(bn.keep_may_bits() & (1 << 14), 0);
+
+    // 3. `shell_quote_like` MUST NOT be classified as a passthrough!
+    assert!(
+        arch.lookup(
+            "python",
+            CONTRACT_KIND_MODULE_FN,
+            "mylib.esc",
+            "shell_quote_like",
+            1
+        )
+        .is_none(),
+        "contextual quote escaper must not become a passthrough"
+    );
+
+    // 4. CHA subclass + `__init__.py` re-export of `TempRedir`!
+    let redir = arch
+        .lookup(
+            "python",
+            CONTRACT_KIND_CLASS_CTOR,
+            "mylib.http",
+            "TempRedir",
+            1,
+        )
+        .expect("re-exported CHA TempRedir");
+    assert_ne!(redir.flags & FLAG_PROVEN_SINK, 0);
+    assert_ne!(redir.sink_effects & SINK_OPEN_REDIRECT, 0);
+
+    // 5. Strict qualification & in-repo shadowing test!
+    let app_src = r#"
+from mylib.http import TempRedir
+from mylib.esc import decode_pct, tail_name
+
+def vuln_imported_redir(req):
+    u = req.params["next"]
+    return TempRedir(u)
+
+def vuln_decoded_sql(req):
+    q = decode_pct(req.params["q"])
+    db.run("SELECT * FROM t WHERE a = '" + q + "'")
+
+def safe_basename_path(req):
+    f = tail_name(req.params["f"])
+    open("/var/data/" + f)
+"#;
+    let bare_unimported_src = r#"
+def safe_bare_no_import(req):
+    u = req.params["next"]
+    return TempRedir(u)
+"#;
+
+    let cfg_with = ScanConfig {
+        contracts: Some(Arc::new(arch)),
+        ..ScanConfig::default()
+    };
+
+    let rep_app = scan_memory(
+        vec![("views.py".to_string(), "python", app_src.to_string())],
+        &cfg_with,
+    );
+    let mut kinds: Vec<ViolationKind> = rep_app.findings.iter().map(|f| f.violation()).collect();
+    kinds.sort();
+    assert_eq!(
+        kinds,
+        vec![ViolationKind::SqlInjection, ViolationKind::OpenRedirect],
+        "expected SQLi + OpenRedirect (and 0 PathTraversal after tail_name): {:?}",
+        rep_app.findings
+    );
+
+    // Bare unimported `TempRedir(u)` MUST NOT fire!
+    let rep_bare = scan_memory(
+        vec![(
+            "bare.py".to_string(),
+            "python",
+            bare_unimported_src.to_string(),
+        )],
+        &cfg_with,
+    );
+    assert!(
+        rep_bare.findings.is_empty(),
+        "bare unimported call must NEVER match .mapc: {:?}",
+        rep_bare.findings
+    );
+}
+
+#[test]
+fn subdirectory_self_shadowing_and_redirect_precision_controls() {
+    let base_cfg = ScanConfig::default();
+
+    // Compile `myfw.http::RedirResp` (Location sink).
+    let fw_graph = build_from_memory(
+        vec![
+            (
+                "myfw/http/resp.py".to_string(),
+                "python",
+                r#"
+class RedirResp:
+    def __init__(self, target, *args, **kwargs):
+        self["Location"] = target
+"#
+                .to_string(),
+            ),
+            (
+                "myfw/http/__init__.py".to_string(),
+                "python",
+                "from .resp import RedirResp\n".to_string(),
+            ),
+        ],
+        &base_cfg,
+    );
+    let arch = Arc::new(compile_graph(&fw_graph, None, None, None, "myfw"));
+    let cfg_with = ScanConfig {
+        contracts: Some(arch),
+        ..ScanConfig::default()
+    };
+
+    // 1. Subdirectory scan of `myfw/myfw/` itself: paths are `http/resp.py` + `views/edit.py`
+    //    (missing outer `myfw/` prefix), yet `from myfw.http import RedirResp` MUST be recognized
+    //    as an in-repo self-import so `.mapc` never fires inside the framework's own internals!
+    let inner_scan = scan_memory(
+        vec![
+            (
+                "http/resp.py".to_string(),
+                "python",
+                "class RedirResp:\n    def __init__(self, target):\n        pass\n".to_string(),
+            ),
+            (
+                "http/__init__.py".to_string(),
+                "python",
+                "from .resp import RedirResp\n".to_string(),
+            ),
+            (
+                "views/edit.py".to_string(),
+                "python",
+                r#"
+from myfw.http import RedirResp
+def internal_redirect(self, url):
+    return RedirResp(url)
+"#
+                .to_string(),
+            ),
+        ],
+        &cfg_with,
+    );
+    assert!(
+        inner_scan.findings.is_empty(),
+        "subdirectory self-import must shadow .mapc: {:?}",
+        inner_scan.findings
+    );
+
+    // 2. External user app using `myfw.http::RedirResp`:
+    //    - 0-arg getter (`request.get_full_path()`) -> SAFE (0 alerts)
+    //    - negated predicate fallback (`if next_url and not check_host(url=next_url): next_url = "/"`) -> SAFE (0 alerts)
+    //    - direct raw `request.GET.get("next")` -> VULNERABLE (`OpenRedirect` on line 18 only!)
+    let ext_app = r#"
+from myfw.http import RedirResp
+
+def safe_zero_arg(request):
+    return RedirResp(request.get_full_path())
+
+def safe_fallback(request):
+    next_url = request.GET.get("next")
+    if next_url and not check_host(url=next_url, allowed={request.get_host()}):
+        next_url = "/"
+    return RedirResp(next_url)
+
+def vuln_direct(request):
+    next_url = request.GET.get("next")
+    return RedirResp(next_url)
+"#;
+    let rep = scan_memory(
+        vec![("app_views.py".to_string(), "python", ext_app.to_string())],
+        &cfg_with,
+    );
+    assert_eq!(
+        rep.findings.len(),
+        1,
+        "expected exactly 1 finding (vuln_direct only), got: {:?}",
+        rep.findings
+    );
+    assert_eq!(rep.findings[0].violation(), ViolationKind::OpenRedirect);
+    assert_eq!(rep.findings[0].line, 15);
+}
