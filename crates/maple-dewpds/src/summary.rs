@@ -20,8 +20,9 @@ use maple_core::axioms::{
     is_c_free, is_c_noreturn, is_c_struct_kw, is_c_union_kw, is_c_volatile_kw, is_class_ctor_name,
     is_go_error_ty, is_go_panic_kw, is_null_ident, is_receiver_ident,
 };
-use maple_core::{CodeGraph, GraphFile, HeaderTable};
+use maple_core::{CodeGraph, ContractArchive, GraphFile, HeaderTable};
 
+use crate::contracts::FileImportMap;
 use crate::domain::{
     AbstractVal, AlphabetEndomorphism, CharSet, DualAlphabet, Env, Provenance, StringTemplate,
 };
@@ -635,10 +636,21 @@ pub struct WorkspaceSummary {
     pub abba_findings: Vec<(usize, RawFinding)>,
     pub file_macros: Vec<MacroTable>,
     pub file_external_imports: Vec<BTreeSet<String>>,
+    pub file_import_maps: Vec<FileImportMap>,
 }
 
 /// Runs parallel Phase 1 + Whole-Workspace Phase 2 compositional bi-abduction over `graph`.
 pub fn build_workspace_summary(graph: &CodeGraph, workers: usize) -> WorkspaceSummary {
+    build_workspace_summary_with_contracts(graph, workers, None)
+}
+
+/// Runs parallel Phase 1 + Whole-Workspace Phase 2 compositional bi-abduction over `graph`,
+/// optionally consulting an offline-compiled `MAPC1` contract archive during summary extraction.
+pub fn build_workspace_summary_with_contracts(
+    graph: &CodeGraph,
+    workers: usize,
+    contracts: Option<&ContractArchive>,
+) -> WorkspaceSummary {
     let n_files = graph.files.len();
     if n_files == 0 {
         return WorkspaceSummary::default();
@@ -654,6 +666,7 @@ pub fn build_workspace_summary(graph: &CodeGraph, workers: usize) -> WorkspaceSu
         written_globals: BTreeSet<String>,
         const_candidates: BTreeMap<String, AbstractVal>,
         external_imports: BTreeSet<String>,
+        import_map: FileImportMap,
     }
 
     let metas: Vec<FileMeta> = run_parallel(n_files, worker_count, |idx| {
@@ -692,6 +705,7 @@ pub fn build_workspace_summary(graph: &CodeGraph, workers: usize) -> WorkspaceSu
                 }
             }
         }
+        let import_map = FileImportMap::from_graph(graph, gf.file_id);
         let mut structs = StructSchema::default();
         structs.record_classes(gf.language, &gf.hir.classes);
         if gf.language == "cpp" {
@@ -751,6 +765,7 @@ pub fn build_workspace_summary(graph: &CodeGraph, workers: usize) -> WorkspaceSu
             written_globals,
             const_candidates,
             external_imports,
+            import_map,
         }
     });
 
@@ -760,9 +775,11 @@ pub fn build_workspace_summary(graph: &CodeGraph, workers: usize) -> WorkspaceSu
 
     ws.file_macros.reserve(n_files);
     ws.file_external_imports.reserve(n_files);
+    ws.file_import_maps.reserve(n_files);
     for meta in metas {
         ws.file_macros.push(meta.macros);
         ws.file_external_imports.push(meta.external_imports);
+        ws.file_import_maps.push(meta.import_map);
         ws.summaries.structs.merge_from(&meta.structs);
         for (k, fidx) in meta.fmt_witnesses {
             ws.fmt_witnesses.entry(k).or_insert(fidx);
@@ -801,17 +818,17 @@ pub fn build_workspace_summary(graph: &CodeGraph, workers: usize) -> WorkspaceSu
     for _pass in 0..2 {
         let snapshot = ws.summaries.clone();
         let per_file_sums: Vec<Vec<FnSummary>> = run_parallel(n_files, worker_count, |idx| {
-            let gf = &graph.files[idx];
-            let macros = &ws.file_macros[idx];
-            let ext_imports = &ws.file_external_imports[idx];
-            summarize_file_fns(
-                gf,
-                macros,
-                &graph.headers,
-                &snapshot,
-                &ws.global_consts,
-                ext_imports,
-            )
+            let sctx = SummarizeFileCtx {
+                gf: &graph.files[idx],
+                macros: &ws.file_macros[idx],
+                headers: &graph.headers,
+                existing: &snapshot,
+                global_consts: &ws.global_consts,
+                external_imports: &ws.file_external_imports[idx],
+                import_map: ws.file_import_maps.get(idx),
+                contracts,
+            };
+            summarize_file_fns(&sctx)
         });
         for sums in per_file_sums {
             for s in sums {
@@ -830,24 +847,12 @@ struct SummarizeFileCtx<'a> {
     existing: &'a SummaryTable,
     global_consts: &'a BTreeMap<String, AbstractVal>,
     external_imports: &'a BTreeSet<String>,
+    import_map: Option<&'a FileImportMap>,
+    contracts: Option<&'a ContractArchive>,
 }
 
-fn summarize_file_fns(
-    gf: &GraphFile,
-    macros: &MacroTable,
-    headers: &HeaderTable,
-    existing: &SummaryTable,
-    global_consts: &BTreeMap<String, AbstractVal>,
-    external_imports: &BTreeSet<String>,
-) -> Vec<FnSummary> {
-    let sctx = SummarizeFileCtx {
-        gf,
-        macros,
-        headers,
-        existing,
-        global_consts,
-        external_imports,
-    };
+fn summarize_file_fns(sctx: &SummarizeFileCtx<'_>) -> Vec<FnSummary> {
+    let gf = sctx.gf;
     let mut ctor_fields_by_class: BTreeMap<String, BTreeMap<String, AbstractVal>> = BTreeMap::new();
     for cls in &gf.hir.classes {
         if let Some(ctor) = cls
@@ -855,7 +860,7 @@ fn summarize_file_fns(
             .iter()
             .find(|m| is_class_ctor_name(&cls.name, &m.name))
         {
-            let fields = extract_ctor_receiver_fields(&sctx, ctor);
+            let fields = extract_ctor_receiver_fields(sctx, ctor);
             if !fields.is_empty() {
                 ctor_fields_by_class.insert(cls.name.clone(), fields);
             }
@@ -881,7 +886,7 @@ fn summarize_file_fns(
             .as_deref()
             .filter(|cn| !is_class_ctor_name(cn, &f.name))
             .and_then(|cn| ctor_fields_by_class.get(cn));
-        out.push(summarize_fn(&sctx, cls_name, f, ctor_fields));
+        out.push(summarize_fn(sctx, cls_name, f, ctor_fields));
     }
     out
 }
@@ -923,6 +928,8 @@ fn extract_ctor_receiver_fields(
         fmt_witnesses: &empty_witnesses,
         file_fns: &file_fns,
         external_imports: sctx.external_imports,
+        import_map: sctx.import_map,
+        contracts: sctx.contracts,
         expr_depth: 0,
     };
     exec_stmts(&ctor.body, &mut env, &mut ctx);
@@ -1132,6 +1139,8 @@ fn summarize_fn(
         fmt_witnesses: &empty_witnesses,
         file_fns: &file_fns,
         external_imports: sctx.external_imports,
+        import_map: sctx.import_map,
+        contracts: sctx.contracts,
         expr_depth: 0,
     };
     exec_stmts(&f.body, &mut env, &mut ctx);
@@ -1983,6 +1992,8 @@ fn detect_param_null_cond_return(
         fmt_witnesses: &empty_witnesses,
         file_fns: &empty_fns,
         external_imports: sctx.external_imports,
+        import_map: sctx.import_map,
+        contracts: sctx.contracts,
         expr_depth: 0,
     };
     let v_then = eval_expr(then_ret, &mut env, &mut ctx);

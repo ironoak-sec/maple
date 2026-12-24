@@ -6,8 +6,12 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process;
+use std::sync::Arc;
 
-use maple::{ScanConfig, ScanReport, diff_repo, format_json, format_sarif, format_text, scan_path};
+use maple::{
+    ContractArchive, ScanConfig, ScanReport, diff_repo, format_json, format_sarif, format_text,
+    scan_path,
+};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -85,6 +89,8 @@ fn run_scan(args: &[String]) {
         print_usage();
         process::exit(2);
     };
+
+    cfg.contracts = load_env_contracts();
 
     match scan_path(&root, &cfg) {
         Ok(report) => emit_report(&report, &format, output_file.as_deref()),
@@ -177,6 +183,8 @@ fn run_diff(args: &[String]) {
         process::exit(2);
     };
 
+    cfg.contracts = load_env_contracts();
+
     match diff_repo(&root, &base, head_ref.as_deref(), &cfg) {
         Ok(report) => emit_report(&report, &format, output_file.as_deref()),
         Err(err) => {
@@ -184,6 +192,38 @@ fn run_diff(args: &[String]) {
             process::exit(1);
         }
     }
+}
+
+fn load_env_contracts() -> Option<Arc<ContractArchive>> {
+    let raw = env::var_os("MAPLE_CONTRACTS")?;
+    let mut combined: Option<ContractArchive> = None;
+    for path in env::split_paths(&raw) {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "error: failed to read contract archive {}: {e}",
+                    path.display()
+                );
+                process::exit(1);
+            }
+        };
+        let archive = match ContractArchive::from_bytes(&bytes) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("error: invalid contract archive {}: {e}", path.display());
+                process::exit(1);
+            }
+        };
+        match &mut combined {
+            None => combined = Some(archive),
+            Some(acc) => acc.merge(&archive),
+        }
+    }
+    combined.map(Arc::new)
 }
 
 fn emit_report(report: &ScanReport, format: &str, output_file: Option<&std::path::Path>) {

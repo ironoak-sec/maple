@@ -6,12 +6,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ironoak::{Language, Limits, ParallelConfig, parse_polyglot_map};
 use ironoak_hir::{HirClass, HirFile, HirFn, lower_to_hir};
 use ironoak_ir::{FileId, FileIr, WorkspaceIr, lower_tree};
 
-use crate::{headers::HeaderTable, preproc};
+use crate::{contracts::ContractArchive, headers::HeaderTable, preproc};
 
 /// Default directory basenames skipped during recursive repository walks.
 pub const DEFAULT_SKIP_DIRS: &[&str] = &[
@@ -38,6 +39,8 @@ pub struct ScanConfig {
     /// stream directory-grouped chunks of `chunk_size` files to bound peak RSS.
     pub chunk_threshold: usize,
     pub chunk_size: usize,
+    /// Optional offline-compiled `MAPC1` algebraic morphism contract archive.
+    pub contracts: Option<Arc<ContractArchive>>,
 }
 
 impl Default for ScanConfig {
@@ -49,6 +52,7 @@ impl Default for ScanConfig {
             strict_oom: false,
             chunk_threshold: 4_000,
             chunk_size: 1_500,
+            contracts: None,
         }
     }
 }

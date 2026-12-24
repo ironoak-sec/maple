@@ -459,10 +459,14 @@ pub fn check_xpath_predicate_breakout(tpl: &StringTemplate, span: Span, out: &mu
             } => {
                 if bracket_depth > 0 && seg.is_sql_ldap_xpath_raw() {
                     let cs = alphabet.may;
-                    let in_single =
-                        count_unescaped(&benign, '\'') % 2 == 1 || benign.ends_with("\\'");
-                    let in_double =
-                        count_unescaped(&benign, '"') % 2 == 1 || benign.ends_with("\\\"");
+                    let in_single = count_unescaped(&benign, '\'') % 2 == 1
+                        || benign.ends_with("\\'")
+                        || (benign.contains("\\'")
+                            && benign.bytes().filter(|&b| b == b'\'').count() % 2 == 1);
+                    let in_double = count_unescaped(&benign, '"') % 2 == 1
+                        || benign.ends_with("\\\"")
+                        || (benign.contains("\\\"")
+                            && benign.bytes().filter(|&b| b == b'"').count() % 2 == 1);
                     let can_break = if in_single {
                         cs.contains(CharSet::SINGLE_QUOTE) && !excluded.contains("'")
                     } else if in_double {
@@ -615,6 +619,12 @@ pub fn check_http_header_key_value(
     if !is_rfc9110_location_header(key) {
         return;
     }
+    check_open_redirect_value(val, span, out);
+}
+
+/// Certifies an RFC 9110 `Location` open redirect (`CWE-601`) when `val` is an unvalidated
+/// external string (or origin-controlling template) whose CSMI alphabet retains `/`.
+pub fn check_open_redirect_value(val: &AbstractVal, span: Span, out: &mut Vec<RawFinding>) {
     let redirectable = match &val.str_val {
         StringTemplate::Unknown { .. } => {
             (val.str_val.is_direct_raw()
