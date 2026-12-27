@@ -42,7 +42,7 @@ flowchart TB
 | :--- | :--- |
 | `crates/maple-core` | Core findings/SARIF/severity types, sealed international standards (`axioms.rs`), `MAPC1` binary contract archive (`contracts.rs`, embedded `data/stdlib_frameworks.mapc`), and Ironoak workspace loader (with 2-bucket outlier parser isolation) |
 | `crates/maple-dewpds` | Unified DE-WPDS engine (`domain.rs` with bounded string-concat widening, `engine.rs`, `epistemic.rs`, `csmi.rs`, `tier1_oracles.rs`, `summary.rs`, `contracts.rs` mechanical offline compiler, `pure_lang_cwes.rs`, `diff.rs`, `asm_isa.rs`) |
-| `crates/maple` | Safe facade, `maple scan` & `maple diff` CLI, offline `compile_contracts` example, SARIF 2.1.0 serializer, Sealed Hard Gate 2 (`alpha_equivalence_test.rs`), `contracts_test.rs` (5 suites), and `dewpds_integration_test.rs` (41 suites) |
+| `crates/maple` | Safe facade, `maple scan` & `maple diff` CLI, offline `compile_contracts` example, SARIF 2.1.0 serializer, Sealed Hard Gate 2 (`alpha_equivalence_test.rs`), `contracts_test.rs` (5 suites), and `dewpds_integration_test.rs` (42 suites) |
 
 ---
 
@@ -82,15 +82,15 @@ Runs differential epistemic witnessing over `git diff base...head` (`Δ-Axioms 1
 
 ---
 
-## 4. Empirical Verification Summary (Loop 32)
+## 4. Empirical Verification Summary (Loop 33)
 
-- **Full 204,626-Case `ironoak-sast-bench` (Strict CWE, Official `evaluate.py`, `5m26s`):**
-  - **Overall:** **`64.8%` TPR (`66,237` TP) | `0.2%` FPR (`170` FP) | `99.7%` Precision | `78.5%` F1 | `+64.6%` Youden** (`+918` TP / `+0` FP vs Loop 31!)
-  - **Independent Only (`202,384` cases):** **`65.3%` TPR | `0.1%` FPR | `99.8%` Precision | `78.9%` F1 | `+65.1%` Youden**
-  - **All 4 NIST Juliet Suites (`142,216` cases):** `57,940` TP / `6` FP (`99.990%` Precision, `0.0%` FPR across `juliet_java` `+83.7%` at `0` FP, `juliet_c_cpp` `+81.4%` at `6` FP, `juliet_csharp_full` `+80.6%` at `0` FP, `juliet_csharp` `+57.9%` at `0` FP).
+- **Full 204,626-Case `ironoak-sast-bench` (Strict CWE, Official `evaluate.py`, `6m21s`):**
+  - **Overall:** **`65.1%` TPR (`66,553` TP) | `0.2%` FPR (`171` FP) | `99.7%` Precision | `78.8%` F1 | `+64.9%` Youden** (`+316` TP / `+1` FP vs Loop 32!)
+  - **Independent Only (`202,384` cases):** **`65.6%` TPR | `0.1%` FPR | `99.8%` Precision | `79.2%` F1 | `+65.5%` Youden**
+  - **All 4 NIST Juliet Suites (`142,216` cases):** `58,210` TP / `6` FP (`99.990%` Precision, `0.0%` FPR across `juliet_java` `+83.7%` at `0` FP, `juliet_c_cpp` `+82.1%` at `6` FP, `juliet_csharp_full` `+80.6%` at `0` FP, `juliet_csharp` `+57.9%` at `0` FP).
   - **Pure-ISA x86_64 Assembly (`compiled_asm`, `1,146` cases):** **`69.9%` TPR (`82.3%` F1) | `0.0%` FPR (`0` FP) | `100.0%` Precision | `+69.9%` Youden**.
-  - **DOMPurify HTML5 (`1,218` cases):** **`67.5%` TPR (`80.3%` F1) | `0.5%` FPR (`3` FP) | `+67.0%` Youden** | **`ironoak_challenge` (`42` cases):** **`57.1%` TPR | `0.0%` FPR (`0` FP) | `+57.1%` Youden** | **BenchProctor (`15,372` cases):** **`42.2%` TPR | `0.1%` FPR (`6` FP) | `99.8%` Precision | `+42.1%` Youden** | **Toyota ITC (`1,282` cases):** **`41.2%` TPR | `+34.0%` Youden** | **OWASP Java (`2,740` cases):** **`31.4%` TPR | `0.3%` FPR (`4` FP) | `99.1%` Precision | `+31.1%` Youden**.
-- **36 Production Open-Source Frameworks (`40,055` files / `115,868` functions across 12 languages, `3m25s`):**
-  - **`459` total alerts (`0.0115` alerts/file, `+0` delta from Loop 31), `0` crashes, `0` timeouts, `15/36` frameworks at exact `0` alerts.**
+  - **DOMPurify HTML5 (`1,218` cases):** **`67.5%` TPR (`80.3%` F1) | `0.5%` FPR (`3` FP) | `+67.0%` Youden** | **`ironoak_challenge` (`42` cases):** **`57.1%` TPR | `0.0%` FPR (`0` FP) | `+57.1%` Youden** | **BenchProctor (`15,372` cases):** **`42.4%` TPR | `0.1%` FPR (`6` FP) | `99.8%` Precision | `+42.3%` Youden** | **Toyota ITC (`1,282` cases):** **`41.2%` TPR | `+34.0%` Youden** | **OWASP Java (`2,740` cases):** **`31.4%` TPR | `0.3%` FPR (`4` FP) | `99.1%` Precision | `+31.1%` Youden** | **OWASP Python (`1,230` cases):** **`22.1%` TPR | `0.3%` FPR (`2` FP) | `98.0%` Precision | `+21.8%` Youden**.
+- **36 Production Open-Source Frameworks (`40,055` files / `115,868` functions across 12 languages, `4m13s`):**
+  - **`455` total alerts (`0.0114` alerts/file, `-4` vs Loop 32), `0` crashes, `0` timeouts, `15/36` frameworks at exact `0` alerts.**
 
 See [experiment_log.md](experiment_log.md) for the complete experiment history, loop-by-loop scorecard, and falsified hypotheses.

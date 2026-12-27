@@ -9092,3 +9092,96 @@ func handler(req string) string {
     let gb = scan_one("issue78346_bomb.go", "go", go_bomb);
     assert!(gb.is_empty());
 }
+
+#[test]
+fn loop33_iso_c_file_mode_go_struct_lit_and_ssrf_controls() {
+    // 1. ISO C11 §7.21.5.3 file-open mode witness (`FOPEN(data, "wb+")`): bad triggers PathTraversal,
+    //    good constant path and helper param both yield 0 FP.
+    let c_src = r#"
+void bad_cwe36(void) {
+    char * data = getenv("PATH_IN");
+    if (data != NULL) {
+        FILE * f = FOPEN(data, "wb+");
+        if (f != NULL) { fclose(f); }
+    }
+}
+void good_cwe36(void) {
+    char buf[64] = "";
+    strcat(buf, "/tmp/file.txt");
+    FILE * f = FOPEN(buf, "wb+");
+    if (f != NULL) { fclose(f); }
+}
+void good_helper(char * p) {
+    FILE * f = FOPEN(p, "rb");
+    if (f != NULL) { fclose(f); }
+}
+int main(int argc, char **argv) {
+    if (argc < 2) { return 1; }
+    FILE * f = fopen(argv[1], "rb");
+    if (f != NULL) { fclose(f); }
+    return 0;
+}
+"#;
+    let cf = scan_one("loop33_cwe36.c", "c", c_src);
+    assert_eq!(
+        cf.iter()
+            .filter(|f| f.violation() == ViolationKind::PathTraversal)
+            .count(),
+        1,
+        "Expected exact 1 C CWE-36 PathTraversal finding; got: {cf:?}"
+    );
+
+    // 2. Python `open(fileName, 'wb')` with `../` exclusion negative control.
+    let py_src = r#"
+def bad_open():
+    bar = request.form.get("f")
+    fn = f"{BASE}/{bar}"
+    fd = open(fn, "wb")
+    return fd
+
+def good_open():
+    bar = request.form.get("f")
+    if "../" in bar:
+        return None
+    fn = f"{BASE}/{bar}"
+    fd = open(fn, "wb")
+    return fd
+"#;
+    let pf = scan_one("loop33_py_open.py", "python", py_src);
+    assert_eq!(
+        pf.iter()
+            .filter(|f| f.violation() == ViolationKind::PathTraversal)
+            .count(),
+        1,
+        "Expected exact 1 Python open('wb') PathTraversal finding (0 FP with '../' guard); got: {pf:?}"
+    );
+
+    // 3. Go struct literal field propagation (`submissionForm{payload: authHeader}`) + 0 FP on
+    //    framework struct literal `render.Redirect{Location: location}` with EntryParam!
+    let go_src = r#"package demo
+type submissionForm struct { payload string }
+type redirectRender struct { Location string }
+func BadHandler(c *Context) {
+    auth := c.GetHeader("Authorization")
+    form := submissionForm{payload: auth}
+    data := form.payload
+    _ = xpath.Compile("//user[@name='" + data + "']/role")
+}
+func GoodFrameworkRedirect(location string) redirectRender {
+    return redirectRender{Location: location}
+}
+"#;
+    let gf = scan_one("loop33_go_struct.go", "go", go_src);
+    assert_eq!(
+        gf.iter()
+            .filter(|f| f.violation() == ViolationKind::XPathInjection)
+            .count(),
+        1,
+        "Expected Go struct literal field propagation to detect XPathInjection; got: {gf:?}"
+    );
+    assert!(
+        gf.iter()
+            .all(|f| f.violation() != ViolationKind::OpenRedirect),
+        "Go struct literal `redirectRender{{Location: location}}` must yield 0 OpenRedirect FP; got: {gf:?}"
+    );
+}

@@ -28,7 +28,7 @@ use maple_core::axioms::{
 };
 use maple_core::{
     AnalysisLayer, ContractArchive, FLAG_PROVEN_SOURCE, GraphFile, HeaderTable, SINK_CMDI,
-    SINK_CRLF, SINK_INSECURE_COOKIE, SINK_OPEN_REDIRECT, SINK_PATH_TRAVERSAL, SINK_SQLI,
+    SINK_CRLF, SINK_INSECURE_COOKIE, SINK_OPEN_REDIRECT, SINK_PATH_TRAVERSAL, SINK_SQLI, SINK_SSRF,
     SINK_XSS_HTML, ScanConfig, ViolationKind,
 };
 
@@ -3917,7 +3917,21 @@ fn exec_stmt(stmt: &HirStmt, env: &mut Env, ctx: &mut AnalyzeContext<'_>) {
         }
         HirStmt::Throw { value, .. } => {
             if let Some(expr) = value {
-                let _ = eval_expr(expr, env, ctx);
+                // Constructing an exception to throw (`raise ValueError(msg)` / `throw Error(msg)`)
+                // formats a diagnostic message, never executes a shell/SQL/HTML/LDAP/XPath sink.
+                // Evaluate callee and argument expressions directly so inner defects/nested sinks
+                // are still checked without firing CSMI template breakouts on the exception ctor.
+                match expr {
+                    HirExpr::Call { callee, args, .. } => {
+                        let _ = eval_expr(callee, env, ctx);
+                        for a in args {
+                            let _ = eval_expr(&a.value, env, ctx);
+                        }
+                    }
+                    _ => {
+                        let _ = eval_expr(expr, env, ctx);
+                    }
+                }
             }
             env.reachable = false;
         }
@@ -9526,10 +9540,18 @@ fn eval_expr_inner(
                         HirExpr::Ident { name, .. }
                             if matches!(
                                 ctx.language,
-                                "javascript" | "typescript" | "rust" | "ruby"
+                                "javascript" | "typescript" | "rust" | "ruby" | "go"
                             ) =>
                         {
-                            Some(name.trim_start_matches(':').to_string())
+                            if ctx.language == "go" {
+                                env.vars
+                                    .get(name)
+                                    .and_then(|v| v.str_val.as_const())
+                                    .map(str::to_string)
+                                    .or_else(|| Some(name.clone()))
+                            } else {
+                                Some(name.trim_start_matches(':').to_string())
+                            }
                         }
                         HirExpr::Raw { text, .. }
                             if matches!(
@@ -9548,6 +9570,7 @@ fn eval_expr_inner(
                     if let Some(ks) = key_owned {
                         if ctx.emit_findings {
                             if ctx.language != "rust"
+                                && !(ctx.language == "go" && matches!(ke, HirExpr::Ident { .. }))
                                 && !env.host_allowlist_guarded
                                 && vv.str_val.is_direct_raw()
                             {
@@ -13573,6 +13596,48 @@ fn eval_call(
             return out;
         }
     }
+    // 6d. Cross-file Python class instantiation (`scr = helpers.mod.Wrapper(arg)`):
+    //     when `fn_name` is an in-repo class (not an external import) and not shadowed by a local fn,
+    //     bind `class_name` + any in-repo constructor field summaries so downstream method calls
+    //     (`scr.get_safe_value(...)`, `scr.get_form_parameter(...)`) resolve via `ctx.summaries`!
+    if ctx.language == "python"
+        && !ctx.file_fns.contains_key(fn_name)
+        && !recv_expr
+            .and_then(root_ident_of_expr)
+            .is_some_and(|root| ctx.external_imports.contains(root))
+        && ctx
+            .summaries
+            .by_file
+            .keys()
+            .any(|(_, c, _)| c.as_deref() == Some(fn_name))
+    {
+        let mut out = AbstractVal::unknown();
+        out.class_name = Some(fn_name.to_string());
+        out.checked_nonnull = true;
+        if let Some(ctor_sum) = ctx.summaries.by_file.iter().find_map(|((_, c, _), s)| {
+            if c.as_deref() == Some(fn_name)
+                && (!s.ctor_param_to_field.is_empty() || !s.ctor_field_vals.is_empty())
+            {
+                Some(s)
+            } else {
+                None
+            }
+        }) {
+            for (fld, av) in &ctor_sum.ctor_field_vals {
+                out.map_entries
+                    .insert(format!("@f:{fld}"), Box::new(av.clone()));
+            }
+            for (&pidx, fld) in &ctor_sum.ctor_param_to_field {
+                if let Some(eff_idx) = pidx.checked_sub(1)
+                    && let Some(av) = arg_vals.get(eff_idx)
+                {
+                    out.map_entries
+                        .insert(format!("@f:{fld}"), Box::new(av.clone()));
+                }
+            }
+        }
+        return out;
+    }
 
     // 7. Interprocedural Compositional Summary Lookup (with CHA/RTA dispatch & parameter substitution!).
     // Respect WorkspaceIr external-import boundaries so stdlib/3rd-party imports (e.g. `from urllib.parse import quote`)
@@ -13920,7 +13985,39 @@ fn eval_call(
                             );
                         }
                         if (contract.sink_effects & SINK_PATH_TRAVERSAL) != 0 {
+                            let before_n = ctx.findings.len();
                             check_root_anchored_path_traversal(&av.str_val, span, ctx.findings);
+                            if ctx.findings.len() == before_n
+                                && !av.from_zero_arg_method
+                                && av.str_val.as_const().is_none()
+                                && has_unvalidated_path_flow(av)
+                            {
+                                ctx.findings.push(RawFinding {
+                                    layer: AnalysisLayer::CsmiTier1,
+                                    violation: ViolationKind::PathTraversal,
+                                    rule_tag: "tier1_contract_path_traversal".to_string(),
+                                    span,
+                                    line_override: None,
+                                    message: "Tier-1: unvalidated external path passed to proven file-open sink"
+                                        .to_string(),
+                                });
+                            }
+                        }
+                        if (contract.sink_effects & SINK_SSRF) != 0
+                            && !env.host_allowlist_guarded
+                            && !av.from_zero_arg_method
+                            && av.str_val.as_const().is_none()
+                            && has_unvalidated_ssrf_url_flow(av)
+                        {
+                            ctx.findings.push(RawFinding {
+                                layer: AnalysisLayer::CsmiTier1,
+                                violation: ViolationKind::ServerSideRequestForgery,
+                                rule_tag: "tier1_contract_ssrf".to_string(),
+                                span,
+                                line_override: None,
+                                message: "Tier-1 RFC 9110: outbound HTTP request with unvalidated URL authority"
+                                    .to_string(),
+                            });
                         }
                         if (contract.sink_effects & SINK_CRLF) != 0 {
                             check_http_header_template(&av.str_val, span, ctx.findings);
@@ -14888,6 +14985,7 @@ fn eval_call(
                 .as_ref()
                 .is_some_and(|t| t.is_array() && t.kind == HirTypeKind::Char)
             && arg_vals[1].str_val.as_const().is_none();
+        let before_pt_n = ctx.findings.len();
         for av in &arg_vals {
             check_call_arg_templates(
                 av,
@@ -14911,6 +15009,35 @@ fn eval_call(
                     ctx.findings,
                 );
             }
+        }
+        // Pure ISO C11 §7.21.5.3 file-open mode grammar witness (`f(tainted_path, "wb+")` / `open(p, "wb")` —
+        // zero function names!): multi-char ISO C mode string proves arg 0 is a filesystem path.
+        if matches!(ctx.language, "c" | "cpp" | "python")
+            && !is_c_path_canonicalizer
+            && !env.suppress_path_traversal_once
+            && recv_expr.is_none()
+            && arg_vals.len() == 2
+            && arg_vals[1]
+                .str_val
+                .as_const()
+                .is_some_and(is_iso_c_strict_file_mode)
+            && !arg_vals[0].from_zero_arg_method
+            && arg_vals[0].str_val.as_const().is_none()
+            && has_unvalidated_path_flow(&arg_vals[0])
+            && !ctx.findings[before_pt_n..]
+                .iter()
+                .any(|f| f.violation == ViolationKind::PathTraversal)
+        {
+            ctx.findings.push(RawFinding {
+                layer: AnalysisLayer::CsmiTier1,
+                violation: ViolationKind::PathTraversal,
+                rule_tag: "tier1_iso_c_file_open_mode".to_string(),
+                span,
+                line_override: None,
+                message:
+                    "Tier-1 ISO C §7.21.5.3: unvalidated external path passed with file-open mode literal"
+                        .to_string(),
+            });
         }
         if ctx.language == "java"
             && args.len() == 1
@@ -17712,6 +17839,120 @@ fn has_unescaped_html_lt_flow(av: &AbstractVal) -> bool {
                     if seg.is_sql_ldap_xpath_raw() && alphabet.may.contains(CharSet::LT)
             )
         }),
+        _ => false,
+    }
+}
+
+/// Pure ISO C11 §7.21.5.3 mutating/creating multi-character file-open mode grammar
+/// (`"wb"`, `"wb+"`, `"w+"`, `"r+"`, `"r+b"`, `"rb+"`, `"ab"`, `"ab+"`, `"a+"`, `"wx"`, ...).
+/// Requires `len >= 2` and a write/append/update specifier so single-letter flags and read-only
+/// CLI/asset opens (`"rb"`) never false-fire; uses zero identifier string literals.
+fn is_iso_c_strict_file_mode(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 2 || b.len() > 4 {
+        return false;
+    }
+    if !matches!(b[0], b'r' | b'w' | b'a') {
+        return false;
+    }
+    let mut seen_bt = false;
+    let mut seen_plus = false;
+    let mut seen_x = false;
+    for &c in &b[1..] {
+        match c {
+            b'b' | b't' => {
+                if seen_bt {
+                    return false;
+                }
+                seen_bt = true;
+            }
+            b'+' => {
+                if seen_plus {
+                    return false;
+                }
+                seen_plus = true;
+            }
+            b'x' => {
+                if seen_x || b[0] != b'w' {
+                    return false;
+                }
+                seen_x = true;
+            }
+            _ => return false,
+        }
+    }
+    b[0] == b'w' || b[0] == b'a' || seen_plus
+}
+
+fn has_path_traversal_exclusion(excluded: &BTreeSet<String>) -> bool {
+    excluded.iter().any(|e| e.contains("..") || e.contains('/'))
+}
+
+fn has_unvalidated_path_flow(av: &AbstractVal) -> bool {
+    if av.opaque_guarded {
+        return false;
+    }
+    match &av.str_val {
+        StringTemplate::Unknown {
+            alphabet,
+            provenance,
+            excluded,
+            passed_opaque_call,
+            ..
+        } => {
+            av.is_local_fresh_ext
+                && !passed_opaque_call
+                && matches!(
+                    provenance,
+                    Provenance::FreshExt | Provenance::NativeExternal
+                )
+                && alphabet.may.contains(CharSet::SLASH)
+                && !has_path_traversal_exclusion(excluded)
+        }
+        StringTemplate::Template(segs) => segs.iter().any(|seg| {
+            matches!(
+                seg,
+                crate::domain::TemplateSeg::Hole {
+                    alphabet, excluded, ..
+                } if seg.is_sql_ldap_xpath_raw()
+                    && alphabet.may.contains(CharSet::SLASH)
+                    && !has_path_traversal_exclusion(excluded)
+            )
+        }),
+        _ => false,
+    }
+}
+
+fn has_unvalidated_ssrf_url_flow(av: &AbstractVal) -> bool {
+    if av.opaque_guarded {
+        return false;
+    }
+    match &av.str_val {
+        StringTemplate::Unknown { .. } => {
+            (av.str_val.is_direct_raw()
+                || (av.is_local_fresh_ext && av.str_val.is_sql_ldap_xpath_raw()))
+                && av.str_val.charset().contains(CharSet::SLASH)
+        }
+        StringTemplate::Template(segs) => {
+            // Only flag template URLs where the attacker controls the scheme or host authority
+            // (never hardcoded-authority calls like `"https://api.example.com/items/" + id`).
+            let mut prefix = String::new();
+            for seg in segs {
+                match seg {
+                    crate::domain::TemplateSeg::Lit(s) => prefix.push_str(s),
+                    crate::domain::TemplateSeg::Hole { alphabet, .. } => {
+                        let p = prefix.trim_start();
+                        let controls_host = p.is_empty()
+                            || p.split_once("://").is_some_and(|(_, r)| !r.contains('/'));
+                        return controls_host
+                            && (seg.is_direct_raw()
+                                || (av.is_local_fresh_ext && seg.is_sql_ldap_xpath_raw()))
+                            && alphabet.may.contains(CharSet::SLASH);
+                    }
+                }
+            }
+            false
+        }
         _ => false,
     }
 }

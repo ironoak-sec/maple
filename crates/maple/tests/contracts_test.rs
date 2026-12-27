@@ -13,8 +13,8 @@ use maple::{
     CONTRACT_KIND_CLASS_CTOR, CONTRACT_KIND_MODULE_FN, CONTRACT_KIND_TYPE_METHOD, ContractArchive,
     ContractKey, ContractValue, FLAG_PROVEN_PASSTHROUGH, FLAG_PROVEN_SANITIZER, FLAG_PROVEN_SINK,
     FLAG_RETURNS_ERR_TUPLE, FLAG_STRIP_SLASH, SINK_INSECURE_COOKIE, SINK_OPEN_REDIRECT,
-    SINK_XSS_HTML, ScanConfig, ViolationKind, build_from_memory, default_embedded_contracts,
-    scan_memory,
+    SINK_PATH_TRAVERSAL, SINK_SSRF, SINK_XSS_HTML, ScanConfig, ViolationKind, build_from_memory,
+    default_embedded_contracts, scan_memory,
 };
 use maple_dewpds::contracts::compile_graph;
 
@@ -1006,4 +1006,50 @@ func Exported() string {
     );
     let bomb_arc = compile_graph(&bomb_graph, None, Some("example/bomb"), None, "bomb");
     assert!(bomb_arc.records.is_empty());
+
+    // Loop 33 embedded archive assertions: Python `codecs::open` (`SINK_PATH_TRAVERSAL`) and
+    // Go `net/http::{Get,Post,PostForm,Head}` (`SINK_SSRF`) + positive & negative controls.
+    let codecs_v = embedded
+        .lookup("python", CONTRACT_KIND_MODULE_FN, "codecs", "open", 3)
+        .expect("embedded archive must contain codecs.open");
+    assert_ne!(codecs_v.sink_effects & SINK_PATH_TRAVERSAL, 0);
+    assert_eq!(codecs_v.sink_param_mask, 1);
+
+    for fn_name in ["Get", "Head"] {
+        let v = embedded
+            .lookup("go", CONTRACT_KIND_MODULE_FN, "net/http", fn_name, 1)
+            .expect("embedded archive must contain net/http SSRF contract");
+        assert_ne!(v.sink_effects & SINK_SSRF, 0);
+        assert_eq!(v.sink_param_mask, 1);
+    }
+
+    let ssrf_go = r#"package demo
+import "net/http"
+func BadSsrf(r *http.Request) {
+    u := r.URL.Query().Get("target")
+    _, _ = http.Get(u)
+}
+func GoodFixedHost(r *http.Request) {
+    id := r.URL.Query().Get("id")
+    _, _ = http.Get("https://api.example.com/items/" + id)
+}
+"#;
+    let ssrf_cfg = ScanConfig {
+        contracts: Some(embedded),
+        ..ScanConfig::default()
+    };
+    let ssrf_rep = scan_memory(
+        vec![("ssrf_demo.go".to_string(), "go", ssrf_go.to_string())],
+        &ssrf_cfg,
+    );
+    assert_eq!(
+        ssrf_rep
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::ServerSideRequestForgery)
+            .count(),
+        1,
+        "Expected exact 1 Go net/http SSRF finding (0 FP on fixed-host URL); got: {:?}",
+        ssrf_rep.findings
+    );
 }

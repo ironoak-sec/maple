@@ -118,7 +118,7 @@ Before writing new analyzer code, we stepped back from benchmarks and analyzed P
 
 ---
 
-### Experiment 8 — Maple v4: DE-WPDS + Δ-WPDS + Hardened CSMI + Offline `MAPC1` Morphisms + Sealed Raw-CST Hard Gate 2 (`novel` → `main`, Loops 1–32)
+### Experiment 8 — Maple v4: DE-WPDS + Δ-WPDS + Hardened CSMI + Offline `MAPC1` Morphisms + Sealed Raw-CST Hard Gate 2 (`novel` → `main`, Loops 1–33)
 - **Hypothesis:** Break out of the `1.2%` concrete-execution recall ceiling *without* relaxing zero-whack-a-mole or introducing external runtimes / upstream stdlib HIR by combining:
   1. **Dual-Approximation Epistemic Weighted Pushdown Systems (`DE-WPDS`)** synchronizing must-reach witness cores (`I_under`) with may-safe invariants (`I_over`),
   2. **Epistemic Belief Ghost Lattice (`Ax1a`–`Ax6b`)** treating explicit partial/contradictory programmer guards as self-witnesses,
@@ -153,7 +153,14 @@ Before writing new analyzer code, we stepped back from benchmarks and analyzed P
 | Loop 29 (`d1f0578`) | 63.5% (64,960) | 0.2% (169) | 99.7% | 77.6% | +63.3% | +63.8% (`99.8%` Prec, `0.1%` FPR) | 450 (`-3`, 15/36 exact-0) |
 | Loop 30 (`10c7974`) | 63.7% (65,204) | 0.2% (171) | 99.7% | 77.8% | +63.6% | +64.0% (`99.8%` Prec, `0.1%` FPR) | 448 (`-2`, 15/36 exact-0) |
 | Loop 31 (`3fef30a`) | 63.8% (65,319) | 0.2% (170) | 99.7% | 77.9% | +63.7% | +64.1% (`99.8%` Prec, `0.1%` FPR) | 459 (`+11`, 15/36 exact-0) |
-| **Loop 32 (Path 1 + `MAPC1`)** | **64.8% (66,237)** | **0.2% (170)** | **99.7%** | **78.5%** | **+64.6%** | **+65.1% (`99.8%` Prec, `0.1%` FPR)** | **459 (`+0`, 15/36 exact-0)** |
+| Loop 32 (`c4feee0`, Path 1 + `MAPC1`) | 64.8% (66,237) | 0.2% (170) | 99.7% | 78.5% | +64.6% | +65.1% (`99.8%` Prec, `0.1%` FPR) | 459 (`+0`, 15/36 exact-0) |
+| **Loop 33 (ISO C Mode, Go Structs, `MAPC1` SSRF)** | **65.1% (66,553)** | **0.2% (171)** | **99.7%** | **78.8%** | **+64.9%** | **+65.5% (`99.8%` Prec, `0.1%` FPR)** | **455 (`-4`, 15/36 exact-0)** |
+
+- **Loop 33 Highlights (`+316 TP, +1 FP` across 204,626 cases & `-4` alerts across all 36 OSS frameworks / 40,055 files):**
+  - **Mechanical `MAPC1` `SINK_SSRF` (`CWE-918`) & `SINK_PATH_TRAVERSAL` (`5,752 B`, `143` summaries):** Derived Go `net/http` `Get`/`Post`/`PostForm`/`Head` & `(*Client).Do` SSRF contracts mechanically from the already-sealed RFC 9110 `Location` header read in `(*Client).do` (`DefaultClient` struct-literal singleton resolution + internal param-mask hops) and Python `codecs::open` / `tarfile.TarFile::gzopen` from ISO C §7.21.5.3 binary-mode coercion — unlocking our first `15` zero-whack-a-mole `CWE-918` SSRF TPs at `0` FP (`benchproctor` Go `38.2%` @ `0` FP, `batou_bench +6 TP / 0 FP`).
+  - **Pure ISO C11 §7.21.5.3 Mutating File-Open Mode Witness:** Multi-char write/append/update mode literals (`"wb"`, `"wb+"`, `"w+"`, `"r+"`, `"ab"`, `"wx"`) on unvalidated external paths unlocked `juliet_c_cpp +270 TP / 0 FP` (`81.4% -> 82.1%`, `90.2%` F1!) and `owasp_python +25 TP` (`16.6% -> 22.1%`, `+5.3pp` Youden). Read-only `"rb"` was explicitly excluded after the 36-OSS sweep caught 3 legitimate CLI/asset reads (`cjson`, `libevent`, `tornado`).
+  - **Go Struct-Literal Field Propagation, Cross-File Python Class Instantiation & Exception-Ctor Hygiene:** Propagated `HirExpr::Ident` field keys in Go struct literals (suppressing false header checks on `render.Redirect{Location: location}`), added cross-file Python class instantiation (`step 6d`, killing `1` FP in `django`), and excluded top-level exception constructors in `HirStmt::Throw` from CSMI template checks (killing `1` FP in `struts` and `2` FPs in `javalin`, driving 36-OSS total alerts down `459 -> 455`).
+  - **Falsified in Loop 33:** Blanket `recv_val.as_const().is_some() => LocalDerived` broke `-270` TPs in `juliet_csharp` (`new StreamReader("file").ReadLine()`) and `benchproctor` C++ and was immediately reverted.
 
 - **Loop 32 Highlights (`+918 TP, +0 FP` across 204,626 cases & `+0` delta across all 36 OSS frameworks / 40,055 files):**
   - **Path 1 (Pure-Spec Sealed-Core):** File-scope `static const` dead-branch pruning (`toyota_itc +2 TP / 0 FP`), Python parenthesized aug-assign normalization, C/C++ 3-statement pointer-decl recovery (`+11 TP`), ISO C++ `[expr.new]` heap-backed placement-`new` non-ownership (`0` `CWE-401` FPs), and Java/C# zero-dictionary self-witnessing format polymorphism (`CWE-134`: `juliet_java +396 TP / 0 FP` -> `83.7%`, `juliet_csharp_full +263 TP / 0 FP` -> `80.6%`, `juliet_csharp +45 TP / 0 FP` -> `57.9%`).
@@ -175,4 +182,4 @@ Before writing new analyzer code, we stepped back from benchmarks and analyzed P
   3. **Flagging all `data:image/svg+xml` blindly in `.html`:** Produced `11` FPs vs `13` TPs on benign SVG data URIs in `dompurify_html`; kept active-content verification instead (`0.49%` FPR).
   4. **Narrowing `Const("")` first-arg coercion suppression to Ruby only:** Caused `+198` C# `HttpUtility.UrlEncode("", Encoding.UTF8)` FPs and `+1` Ruby FP with `0` `benchproctor` TP gain; reverted to preserve `0.0%` FPR across C#.
   5. **Naive `<script>` in `.html` (`87.5%` OSS FP), raw `"MD5"`/`"SHA1"` (`31` OSS FPs), `if (fn() == 0)` CWE-253 (`strcmp` FPs), 1-arg raw alloc CWE-690 (`3,361` `ALLOCA` FPs), KICS cloud-vendor schemas (`95%` vendor dicts), naive Wadler `C<T>` without `op3` guard (`32` OWASP FPs), constructor seeding `NullState::Null` (`django`/`tornado` FPs).**
-- **Outcome:** Promoted from `novel` to `main` with all 4 mechanical gates green (`48/48` tests, `0` clippy warnings, `0` `#[allow(`, `0` third-party deps, Sealed Hard Gate 2 & `axioms.rs` untouched).
+- **Outcome:** Promoted from `novel` to `main` with all 4 mechanical gates green (`49/49` tests, `0` clippy warnings, `0` `#[allow(`, `0` third-party deps, Sealed Hard Gate 2 & `axioms.rs` untouched).

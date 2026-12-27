@@ -29,6 +29,7 @@ pub const SINK_CMDI: u32 = 1 << 4;
 pub const SINK_PATH_TRAVERSAL: u32 = 1 << 5;
 pub const SINK_CRLF: u32 = 1 << 6;
 pub const SINK_CODE_EVAL: u32 = 1 << 7;
+pub const SINK_SSRF: u32 = 1 << 8;
 
 pub const SOURCE_HTTP_INPUT: u8 = 1 << 0;
 pub const SOURCE_ENV_INPUT: u8 = 1 << 1;

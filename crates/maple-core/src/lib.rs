@@ -18,9 +18,9 @@ pub use contracts::{
     FLAG_PROVEN_PASSTHROUGH, FLAG_PROVEN_SANITIZER, FLAG_PROVEN_SINK, FLAG_PROVEN_SOURCE,
     FLAG_RETURNS_ERR_TUPLE, FLAG_STRIP_SLASH, FLAG_TOTAL_SAFE_INT, HEADER_FLAG_HAS_SYMTAB,
     MAPC_COMPILER_VERSION, MAPC_MAGIC, MAPC_VERSION, SINK_CMDI, SINK_CODE_EVAL, SINK_CRLF,
-    SINK_INSECURE_COOKIE, SINK_OPEN_REDIRECT, SINK_PATH_TRAVERSAL, SINK_SQLI, SINK_XSS_HTML,
-    SOURCE_ENV_INPUT, SOURCE_HTTP_INPUT, SOURCE_NET_INPUT, contract_check_hash32, contract_hash64,
-    contract_lang_id, contract_lang_name, default_embedded_contracts,
+    SINK_INSECURE_COOKIE, SINK_OPEN_REDIRECT, SINK_PATH_TRAVERSAL, SINK_SQLI, SINK_SSRF,
+    SINK_XSS_HTML, SOURCE_ENV_INPUT, SOURCE_HTTP_INPUT, SOURCE_NET_INPUT, contract_check_hash32,
+    contract_hash64, contract_lang_id, contract_lang_name, default_embedded_contracts,
 };
 pub use headers::{HeaderTable, MacroBound};
 pub use sarif::{format_json, format_sarif, format_text};
@@ -67,6 +67,7 @@ pub enum ViolationKind {
     PathTraversal,
     HttpHeaderInjection,
     OpenRedirect,
+    ServerSideRequestForgery,
     FormatString,
     // Tier-1 Unconditional Wire-Format Oracles
     PemPrivateKey,
@@ -116,6 +117,7 @@ impl ViolationKind {
             Self::PathTraversal => "maple/path-traversal",
             Self::HttpHeaderInjection => "maple/crlf-injection",
             Self::OpenRedirect => "maple/open-redirect",
+            Self::ServerSideRequestForgery => "maple/ssrf",
             Self::FormatString => "maple/format-string",
             Self::PemPrivateKey => "maple/pem-private-key",
             Self::WeakCipherTransform => "maple/weak-cipher-transform",
@@ -162,6 +164,7 @@ impl ViolationKind {
             Self::PathTraversal => "CWE-22",
             Self::HttpHeaderInjection => "CWE-113",
             Self::OpenRedirect => "CWE-601",
+            Self::ServerSideRequestForgery => "CWE-918",
             Self::FormatString => "CWE-134",
             Self::PemPrivateKey => "CWE-798",
             Self::WeakCipherTransform => "CWE-327",
@@ -216,6 +219,7 @@ impl ViolationKind {
             | Self::PathTraversal
             | Self::HttpHeaderInjection
             | Self::OpenRedirect
+            | Self::ServerSideRequestForgery
             | Self::WeakCipherTransform
             | Self::DockerfileUnsafeRun
             | Self::NullDeref
@@ -256,6 +260,9 @@ impl ViolationKind {
             Self::PathTraversal => "Root-anchored path prefix concatenated with unvalidated input",
             Self::HttpHeaderInjection => "RFC 9110 HTTP header CRLF framing injection",
             Self::OpenRedirect => "RFC 9110 Location header open redirect",
+            Self::ServerSideRequestForgery => {
+                "RFC 9110 outbound HTTP request with unvalidated URL authority"
+            }
             Self::FormatString => "Self-witnessed variadic format-string injection",
             Self::PemPrivateKey => "RFC 7468 PEM private key literal with valid ASN.1 DER body",
             Self::WeakCipherTransform => "Broken NIST/JCA 3-tuple cipher transform literal",

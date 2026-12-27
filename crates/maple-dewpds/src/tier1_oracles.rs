@@ -787,8 +787,7 @@ pub fn check_root_anchored_path_traversal(
         } = seg
             && seg.is_sql_ldap_xpath_raw()
             && alphabet.may.contains(CharSet::SLASH)
-            && !excluded.contains("..")
-            && !excluded.contains("/")
+            && !excluded.iter().any(|e| e.contains("..") || e.contains('/'))
         {
             true
         } else {
