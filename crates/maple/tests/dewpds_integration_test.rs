@@ -9185,3 +9185,112 @@ func GoodFrameworkRedirect(location string) redirectRender {
         "Go struct literal `redirectRender{{Location: location}}` must yield 0 OpenRedirect FP; got: {gf:?}"
     );
 }
+
+#[test]
+fn loop34_php_c_extension_transducers_posix_printf_and_event_attr_controls() {
+    let embedded = maple::default_embedded_contracts();
+    let cfg = ScanConfig {
+        contracts: Some(embedded),
+        ..ScanConfig::default()
+    };
+
+    // 1. PHP `htmlspecialchars` escapes `< > " '` (0 FP in double-quoted attr),
+    //    but preserves `; & | $` (TP in shell `system(...)`) and `SPACE` (TP in unquoted attr).
+    let php_html_mismatch = r#"<?php
+$tainted = $_GET['q'];
+$esc = htmlspecialchars($tainted, ENT_QUOTES);
+echo "<div id=\"" . $esc . "\">ok</div>";
+$cmd = "ls " . $esc;
+system($cmd);
+?>"#;
+    let r1 = scan_memory(
+        vec![(
+            "php_html_mismatch.php".to_string(),
+            "php",
+            php_html_mismatch.to_string(),
+        )],
+        &cfg,
+    );
+    assert!(
+        r1.findings
+            .iter()
+            .any(|f| f.violation() == ViolationKind::CommandInjection),
+        "htmlspecialchars does NOT neutralize shell metachars; got: {:?}",
+        r1.findings
+    );
+    assert!(
+        r1.findings
+            .iter()
+            .all(|f| f.violation() != ViolationKind::CrossSiteScripting),
+        "htmlspecialchars in double-quoted HTML attr must yield 0 XSS FP; got: {:?}",
+        r1.findings
+    );
+
+    // 2. PHP `FILTER_SANITIZE_EMAIL` + `if (filter_var($sanitized, FILTER_VALIDATE_EMAIL))`:
+    //    strips `"` (0 FP in double-quoted attr), keeps `'` (TP in SQL single-quoted query)!
+    let php_email_filter = r#"<?php
+$tainted = $_GET['email'];
+$sanitized = filter_var($tainted, FILTER_SANITIZE_EMAIL);
+if (filter_var($sanitized, FILTER_VALIDATE_EMAIL)) {
+    $tainted = $sanitized;
+} else {
+    $tainted = "";
+}
+echo "<div id=\"" . $tainted . "\">ok</div>";
+$q = "SELECT * FROM users WHERE email='" . $tainted . "'";
+mysqli_query($conn, $q);
+?>"#;
+    let r2 = scan_memory(
+        vec![(
+            "php_email_filter.php".to_string(),
+            "php",
+            php_email_filter.to_string(),
+        )],
+        &cfg,
+    );
+    assert!(
+        r2.findings
+            .iter()
+            .any(|f| f.violation() == ViolationKind::SqlInjection),
+        "FILTER_SANITIZE_EMAIL + FILTER_VALIDATE_EMAIL preserves single quote -> SQLi TP; got: {:?}",
+        r2.findings
+    );
+    assert!(
+        r2.findings
+            .iter()
+            .all(|f| f.violation() != ViolationKind::CrossSiteScripting),
+        "FILTER_SANITIZE_EMAIL strips double quote -> 0 XSS FP in double-quoted attr; got: {:?}",
+        r2.findings
+    );
+
+    // 3. POSIX.1-2008 `%1$s` positional printf + nested double-quoted event handler (`0` FP when `"` escaped).
+    let php_event_and_posix = r#"<?php
+$tainted = $_GET['x'];
+$esc = htmlspecialchars($tainted, ENT_QUOTES);
+echo "<div onmouseover=\"x=\"" . $esc . "\"\">hover</div>";
+$sql = sprintf('SELECT * FROM t WHERE a=\'%1$s\' OR b=\'%1$s\'', $tainted);
+mysqli_query($conn, $sql);
+?>"#;
+    let r3 = scan_memory(
+        vec![(
+            "php_event_posix.php".to_string(),
+            "php",
+            php_event_and_posix.to_string(),
+        )],
+        &cfg,
+    );
+    assert!(
+        r3.findings
+            .iter()
+            .any(|f| f.violation() == ViolationKind::SqlInjection),
+        "POSIX %1$s positional printf must bind arg 0 cleanly -> SQLi TP; got: {:?}",
+        r3.findings
+    );
+    assert!(
+        r3.findings
+            .iter()
+            .all(|f| f.violation() != ViolationKind::CrossSiteScripting),
+        "htmlspecialchars inside nested double-quoted event attr must yield 0 XSS FP; got: {:?}",
+        r3.findings
+    );
+}

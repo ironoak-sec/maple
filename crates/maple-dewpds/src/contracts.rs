@@ -459,6 +459,27 @@ pub fn resolve_external_contract<'a>(
     None
 }
 
+/// Looks up a mechanically compiled PHP C-extension builtin (strictly qualified by either the
+/// compile-time dispatch constant `const_arg1` or the `"php"` namespace; in-repo definitions
+/// always shadow this via `eval_call`).
+pub fn resolve_php_builtin_contract<'a>(
+    archive: &'a ContractArchive,
+    language: &str,
+    fn_name: &str,
+    arity: usize,
+    const_arg1: Option<&str>,
+) -> Option<&'a ContractValue> {
+    if fn_name.is_empty() || archive.records.is_empty() || !matches!(language, "php" | "php_only") {
+        return None;
+    }
+    if let Some(const_id) = const_arg1
+        && let Some(v) = archive.lookup(language, CONTRACT_KIND_MODULE_FN, const_id, fn_name, arity)
+    {
+        return Some(v);
+    }
+    archive.lookup(language, CONTRACT_KIND_MODULE_FN, "php", fn_name, arity)
+}
+
 fn extract_qual_chain(expr: &HirExpr) -> Option<String> {
     match expr {
         HirExpr::Ident { name, .. } => {
@@ -521,6 +542,7 @@ fn join_qual(lang: &str, base: &str, sym: &str) -> String {
 /// automatically without hardcoding a single library or framework name.
 pub fn compile_directories(dirs: &[PathBuf], workers: usize) -> Result<ContractArchive, String> {
     let mut combined = ContractArchive::default();
+    let mut c_transducers: BTreeMap<String, CCharTransducer> = BTreeMap::new();
     let mut cfg = ScanConfig {
         max_workers: workers,
         include_tests: false,
@@ -528,7 +550,8 @@ pub fn compile_directories(dirs: &[PathBuf], workers: usize) -> Result<ContractA
     };
 
     for dir in dirs {
-        let tree_archive = compile_single_directory(dir, &cfg, Some(&combined))?;
+        let tree_archive =
+            compile_single_directory_with_c(dir, &cfg, Some(&combined), &mut c_transducers)?;
         combined.merge(&tree_archive);
         cfg.contracts = None;
     }
@@ -541,6 +564,16 @@ pub fn compile_single_directory(
     cfg: &ScanConfig,
     prior: Option<&ContractArchive>,
 ) -> Result<ContractArchive, String> {
+    let mut c_transducers: BTreeMap<String, CCharTransducer> = BTreeMap::new();
+    compile_single_directory_with_c(root, cfg, prior, &mut c_transducers)
+}
+
+fn compile_single_directory_with_c(
+    root: &Path,
+    cfg: &ScanConfig,
+    prior: Option<&ContractArchive>,
+    c_transducers: &mut BTreeMap<String, CCharTransducer>,
+) -> Result<ContractArchive, String> {
     let paths = collect_paths(root, cfg)?;
     if paths.is_empty() {
         return Ok(ContractArchive::default());
@@ -552,12 +585,14 @@ pub fn compile_single_directory(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let graph = build_from_paths(&paths, cfg);
-    Ok(compile_graph(
+    Ok(compile_graph_with_c(
         &graph,
         prior,
         go_mod_path.as_deref(),
         npm_pkg_name.as_deref(),
         &tree_label,
+        Some(root),
+        c_transducers,
     ))
 }
 
@@ -640,6 +675,27 @@ pub fn compile_graph(
     go_mod_path: Option<&str>,
     npm_pkg_name: Option<&str>,
     tree_label: &str,
+) -> ContractArchive {
+    let mut c_transducers: BTreeMap<String, CCharTransducer> = BTreeMap::new();
+    compile_graph_with_c(
+        graph,
+        prior,
+        go_mod_path,
+        npm_pkg_name,
+        tree_label,
+        None,
+        &mut c_transducers,
+    )
+}
+
+fn compile_graph_with_c(
+    graph: &CodeGraph,
+    prior: Option<&ContractArchive>,
+    go_mod_path: Option<&str>,
+    npm_pkg_name: Option<&str>,
+    tree_label: &str,
+    source_root: Option<&Path>,
+    c_transducers: &mut BTreeMap<String, CCharTransducer>,
 ) -> ContractArchive {
     let n_files = graph.files.len();
     if n_files == 0 {
@@ -919,8 +975,34 @@ pub fn compile_graph(
     // resolve directly to `(*Client).Get`.
     let go_singletons = resolve_go_singletons(&units, &go_raw_singletons);
 
+    // Step 2c: Mechanical Python RFC 9110 Redirect-Handler -> Opener Factory SSRF derivation
+    // (e.g. `HTTPRedirectHandler` reading `"location"` -> `build_opener` -> `OpenerDirector.open` -> `urlopen`).
+    let (py_ssrf_opener_classes, py_factory_ret_class) =
+        detect_py_redirect_opener_factories(&units);
+
     // Step 3: 6-pass bottom-up fixed-point extraction over all units + struct-field sinks + cookie secure fields.
     let mut summaries: Vec<UnitSummary> = vec![UnitSummary::default(); units.len()];
+    for (idx, u) in units.iter().enumerate() {
+        if u.language == "python"
+            && u.kind == CONTRACT_KIND_TYPE_METHOD
+            && u.is_exported
+            && let Some(ref cn) = u.class_name
+            && py_ssrf_opener_classes.contains(&(u.canonical_mod.clone(), cn.clone()))
+            && !u.params.is_empty()
+            && py_opener_method_dispatches_param0(u.body, &u.params[0].name)
+        {
+            summaries[idx].value = ContractValue {
+                ret_param_mask: 0,
+                sink_param_mask: 1u8 << 0,
+                source_effects: 0,
+                reserved: 0,
+                keep_mask: 0,
+                sink_effects: SINK_SSRF,
+                flags: FLAG_PROVEN_SINK,
+                provenance_hops: 1,
+            };
+        }
+    }
     // `(lang_id, canonical_mod, struct_name, field_name) -> (sink_effects, hops)`
     let mut struct_field_sinks: BTreeMap<(u8, String, String, String), (u32, u16)> =
         BTreeMap::new();
@@ -990,6 +1072,8 @@ pub fn compile_graph(
                 struct_field_sinks: &prev_field_sinks,
                 struct_cookie_secure_fields: &prev_cookie_fields,
                 go_singletons: &go_singletons,
+                py_factory_ret_class: &py_factory_ret_class,
+                py_ssrf_opener_classes: &py_ssrf_opener_classes,
             };
 
             let (new_sum, new_field_sinks, cookie_sec_fld) = analyze_unit(&eval_ctx);
@@ -1366,6 +1450,10 @@ pub fn compile_graph(
         }
     }
 
+    // Step 5: Mechanical C-Extension `MAPC1` Compiler (pure C AST switch/table/allowlist/range
+    // extraction from C extension sources such as `php-src/ext/{standard,filter}` -> PHP morphisms).
+    compile_c_extension_contracts(graph, tree_label, source_root, c_transducers, &mut entries);
+
     ContractArchive::build(1, graph.files.len() as u32, entries)
 }
 
@@ -1383,6 +1471,8 @@ struct CompileEvalCtx<'a> {
     struct_field_sinks: &'a BTreeMap<(u8, String, String, String), (u32, u16)>,
     struct_cookie_secure_fields: &'a BTreeMap<(u8, String, String), String>,
     go_singletons: &'a BTreeMap<(u8, String, String), String>,
+    py_factory_ret_class: &'a BTreeMap<(String, String), String>,
+    py_ssrf_opener_classes: &'a BTreeSet<(String, String)>,
 }
 
 /// Flow state tracked per local variable during algebraic morphism extraction.
@@ -1414,6 +1504,8 @@ struct FlowVal {
     replacer: Option<ReplacerEndo>,
     /// Struct-literal field bindings (`field_name -> FlowVal`) for struct-sink propagation.
     struct_fields: BTreeMap<String, FlowVal>,
+    /// Same-module class name returned by a factory function (e.g. `opener = build_opener()`).
+    var_class: Option<String>,
     /// Maximum interprocedural hop count contributing to this value.
     hops: u16,
 }
@@ -1434,6 +1526,7 @@ impl FlowVal {
             recv_field: None,
             replacer: None,
             struct_fields: BTreeMap::new(),
+            var_class: None,
             hops: 0,
         }
     }
@@ -1453,6 +1546,7 @@ impl FlowVal {
             recv_field: None,
             replacer: None,
             struct_fields: BTreeMap::new(),
+            var_class: None,
             hops: 0,
         }
     }
@@ -1472,6 +1566,7 @@ impl FlowVal {
             recv_field: None,
             replacer: None,
             struct_fields: BTreeMap::new(),
+            var_class: None,
             hops: 0,
         }
     }
@@ -1491,6 +1586,7 @@ impl FlowVal {
             recv_field: None,
             replacer: None,
             struct_fields: BTreeMap::new(),
+            var_class: None,
             hops: 0,
         }
     }
@@ -1506,6 +1602,7 @@ impl FlowVal {
             && self.obj_param_mask == 0
             && !self.coerced_iso_c_file_mode
             && self.recv_field.is_none()
+            && self.var_class.is_none()
         {
             return other.clone();
         }
@@ -1514,6 +1611,7 @@ impl FlowVal {
             && other.obj_param_mask == 0
             && !other.coerced_iso_c_file_mode
             && other.recv_field.is_none()
+            && other.var_class.is_none()
         {
             return self.clone();
         }
@@ -1552,6 +1650,7 @@ impl FlowVal {
                 None
             },
             struct_fields: BTreeMap::new(),
+            var_class: self.var_class.clone().or_else(|| other.var_class.clone()),
             hops: self.hops.max(other.hops),
         }
     }
@@ -1780,6 +1879,22 @@ fn run_flow_pass(
     let mut obj_ret_param_mask = 0u8;
     for rv in &collector.returns {
         obj_ret_param_mask |= rv.obj_param_mask;
+    }
+
+    // (d) Python RFC 9110 Redirect-Handler Opener Method (`OpenerDirector.open(self, fullurl)`):
+    if u.language == "python"
+        && u.kind == CONTRACT_KIND_TYPE_METHOD
+        && u.is_exported
+        && let Some(ref cn) = u.class_name
+        && ctx
+            .py_ssrf_opener_classes
+            .contains(&(u.canonical_mod.clone(), cn.clone()))
+        && !u.params.is_empty()
+        && py_opener_method_dispatches_param0(u.body, &u.params[0].name)
+    {
+        collector.sink_effects |= SINK_SSRF;
+        collector.sink_param_mask |= 1u8 << 0;
+        collector.sink_hops = collector.sink_hops.max(1);
     }
 
     let mut val = ContractValue::default();
@@ -2397,13 +2512,14 @@ fn eval_flow_call(
     }
 
     // 7. Lookup callee in intra-tree `prev_summaries` OR cross-tree `ctx.prior`!
+    let recv_var_cls = recv_val.as_ref().and_then(|rv| rv.var_class.as_deref());
     let (
         callee_val_opt,
         callee_outbuf_opt,
         callee_rxsub_opt,
         callee_obj_ret_mask,
         callee_obj_ssrf_mask,
-    ) = lookup_callee_summary_full(ctx, recv_expr, fn_name, arg_vals.len());
+    ) = lookup_callee_summary_full(ctx, recv_expr, recv_var_cls, fn_name, arg_vals.len());
     // 7a00. Propagate Go internal `*Request` SSRF sink (`c.do(req)` / `c.Do(req)`):
     if callee_obj_ssrf_mask != 0 {
         for (i, av) in arg_vals.iter().enumerate() {
@@ -2558,6 +2674,18 @@ fn eval_flow_call(
         }
     }
 
+    // 7c. Python same-module factory returning a tracked redirect-opener class (`opener = build_opener()`):
+    if ctx.unit.language == "python"
+        && recv_expr.is_none()
+        && let Some(ret_cls) = ctx
+            .py_factory_ret_class
+            .get(&(ctx.unit.canonical_mod.clone(), fn_name.to_string()))
+    {
+        let mut res = FlowVal::unknown();
+        res.var_class = Some(ret_cls.clone());
+        return res;
+    }
+
     // 8. Single-arg pure type-conversion or opaque-encoder preservation inside a library function
     //    when passed directly into a same-statement RFC 9110 `Location` header
     //    (e.g. `str(url)` in Starlette, `encodeUrl(url)` in Express `res.location` — ONLY preserves
@@ -2600,6 +2728,7 @@ type CalleeSummaryFull = (
 fn lookup_callee_summary_full(
     ctx: &CompileEvalCtx<'_>,
     recv_expr: Option<&HirExpr>,
+    recv_var_cls: Option<&str>,
     fn_name: &str,
     arity: usize,
 ) -> CalleeSummaryFull {
@@ -2672,6 +2801,19 @@ fn lookup_callee_summary_full(
                 lid,
                 ctx.unit.canonical_mod.clone(),
                 st_ty.clone(),
+                fn_name.to_string(),
+            ))
+        {
+            let res = pick_unit_full(indices);
+            if res.0.is_some() || res.1.is_some() || res.2.is_some() || res.3 != 0 || res.4 != 0 {
+                return res;
+            }
+        }
+        if let Some(var_cls) = recv_var_cls
+            && let Some(indices) = ctx.by_class_method.get(&(
+                lid,
+                ctx.unit.canonical_mod.clone(),
+                var_cls.to_string(),
                 fn_name.to_string(),
             ))
         {
@@ -5001,6 +5143,2474 @@ fn lookup_prior_all_arities(
             break;
         }
         out.push((rec.key.min_arity, rec.key.max_arity, rec.value));
+    }
+    out
+}
+
+// ============================================================================
+// Mechanical Python RFC 9110 Redirect-Handler -> Opener Factory SSRF Derivation
+// ============================================================================
+
+type PyRedirectFactoryResult = (
+    BTreeSet<(String, String)>,
+    BTreeMap<(String, String), String>,
+);
+
+fn detect_py_redirect_opener_factories(units: &[CompiledUnit<'_>]) -> PyRedirectFactoryResult {
+    let mut redirect_handlers: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut module_classes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for u in units {
+        if u.language != "python" {
+            continue;
+        }
+        if let Some(ref cn) = u.class_name {
+            module_classes
+                .entry(u.canonical_mod.clone())
+                .or_default()
+                .insert(cn.clone());
+            if stmts_read_rfc9110_location(u.body) {
+                redirect_handlers.insert((u.canonical_mod.clone(), cn.clone()));
+            }
+        }
+    }
+
+    let mut opener_classes: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut factory_ret_class: BTreeMap<(String, String), String> = BTreeMap::new();
+
+    if redirect_handlers.is_empty() {
+        return (opener_classes, factory_ret_class);
+    }
+
+    for u in units {
+        if u.language != "python" || u.class_name.is_some() {
+            continue;
+        }
+        let Some(classes) = module_classes.get(&u.canonical_mod) else {
+            continue;
+        };
+        let mut refs_redirect_handler = false;
+        let mut local_cls: BTreeMap<String, String> = BTreeMap::new();
+        let mut ret_cls: Option<String> = None;
+
+        collect_py_factory_info(
+            u.body,
+            &u.canonical_mod,
+            classes,
+            &redirect_handlers,
+            &mut refs_redirect_handler,
+            &mut local_cls,
+            &mut ret_cls,
+        );
+
+        if refs_redirect_handler && let Some(cls) = ret_cls {
+            opener_classes.insert((u.canonical_mod.clone(), cls.clone()));
+            factory_ret_class.insert((u.canonical_mod.clone(), u.name.clone()), cls);
+        }
+    }
+
+    (opener_classes, factory_ret_class)
+}
+
+fn stmts_read_rfc9110_location(stmts: &[HirStmt]) -> bool {
+    for st in stmts {
+        match st {
+            HirStmt::VarDecl { init: Some(e), .. }
+            | HirStmt::Assign { value: e, .. }
+            | HirStmt::Expr { expr: e, .. }
+            | HirStmt::Return { value: Some(e), .. } => {
+                if expr_reads_rfc9110_location(e) {
+                    return true;
+                }
+            }
+            HirStmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                if expr_reads_rfc9110_location(cond)
+                    || stmts_read_rfc9110_location(then_body)
+                    || stmts_read_rfc9110_location(else_body)
+                {
+                    return true;
+                }
+            }
+            HirStmt::Loop {
+                cond, body, init, ..
+            } => {
+                if cond.as_ref().is_some_and(expr_reads_rfc9110_location)
+                    || init
+                        .as_deref()
+                        .is_some_and(|s| stmts_read_rfc9110_location(std::slice::from_ref(s)))
+                    || stmts_read_rfc9110_location(body)
+                {
+                    return true;
+                }
+            }
+            HirStmt::Try {
+                body,
+                catches,
+                finally,
+                ..
+            } => {
+                if stmts_read_rfc9110_location(body)
+                    || catches.iter().any(|c| stmts_read_rfc9110_location(&c.body))
+                    || stmts_read_rfc9110_location(finally)
+                {
+                    return true;
+                }
+            }
+            HirStmt::Block { stmts: inner, .. } if stmts_read_rfc9110_location(inner) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn expr_reads_rfc9110_location(expr: &HirExpr) -> bool {
+    match expr {
+        HirExpr::Index { index, base, .. } => {
+            matches!(
+                index.as_ref(),
+                HirExpr::Lit { value: HirLiteral::Str(s), .. } if is_rfc9110_location_header(s)
+            ) || expr_reads_rfc9110_location(base)
+        }
+        HirExpr::Binary { left, right, .. } => {
+            matches!(
+                left.as_ref(),
+                HirExpr::Lit { value: HirLiteral::Str(s), .. } if is_rfc9110_location_header(s)
+            ) || expr_reads_rfc9110_location(left)
+                || expr_reads_rfc9110_location(right)
+        }
+        HirExpr::Call { callee, args, .. } => {
+            if args.len() == 1
+                && matches!(
+                    &args[0].value,
+                    HirExpr::Lit { value: HirLiteral::Str(s), .. } if is_rfc9110_location_header(s)
+                )
+            {
+                return true;
+            }
+            expr_reads_rfc9110_location(callee)
+                || args.iter().any(|a| expr_reads_rfc9110_location(&a.value))
+        }
+        HirExpr::Unary { operand: inner, .. }
+        | HirExpr::Cast { expr: inner, .. }
+        | HirExpr::Await { expr: inner, .. } => expr_reads_rfc9110_location(inner),
+        HirExpr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            expr_reads_rfc9110_location(cond)
+                || expr_reads_rfc9110_location(then_expr)
+                || expr_reads_rfc9110_location(else_expr)
+        }
+        _ => false,
+    }
+}
+
+fn collect_py_factory_info(
+    stmts: &[HirStmt],
+    cmod: &str,
+    classes: &BTreeSet<String>,
+    redirect_handlers: &BTreeSet<(String, String)>,
+    refs_redirect_handler: &mut bool,
+    local_cls: &mut BTreeMap<String, String>,
+    ret_cls: &mut Option<String>,
+) {
+    for st in stmts {
+        match st {
+            HirStmt::VarDecl {
+                target: HirTarget::Ident(name),
+                init: Some(val),
+                ..
+            }
+            | HirStmt::Assign {
+                target: HirTarget::Ident(name),
+                value: val,
+                ..
+            } => {
+                if expr_refs_any_class(val, cmod, redirect_handlers) {
+                    *refs_redirect_handler = true;
+                }
+                if let HirExpr::Call { callee, .. } = val
+                    && let HirExpr::Ident { name: cn, .. } = callee.as_ref()
+                    && classes.contains(cn)
+                {
+                    local_cls.insert(name.clone(), cn.clone());
+                }
+            }
+            HirStmt::Return {
+                value: Some(HirExpr::Ident { name, .. }),
+                ..
+            } => {
+                if let Some(cn) = local_cls.get(name) {
+                    *ret_cls = Some(cn.clone());
+                }
+            }
+            HirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_py_factory_info(
+                    then_body,
+                    cmod,
+                    classes,
+                    redirect_handlers,
+                    refs_redirect_handler,
+                    local_cls,
+                    ret_cls,
+                );
+                collect_py_factory_info(
+                    else_body,
+                    cmod,
+                    classes,
+                    redirect_handlers,
+                    refs_redirect_handler,
+                    local_cls,
+                    ret_cls,
+                );
+            }
+            HirStmt::Expr { expr, .. } => {
+                if expr_refs_any_class(expr, cmod, redirect_handlers) {
+                    *refs_redirect_handler = true;
+                }
+            }
+            HirStmt::Loop {
+                iter_expr, body, ..
+            } => {
+                if let Some(it) = iter_expr
+                    && expr_refs_any_class(it, cmod, redirect_handlers)
+                {
+                    *refs_redirect_handler = true;
+                }
+                collect_py_factory_info(
+                    body,
+                    cmod,
+                    classes,
+                    redirect_handlers,
+                    refs_redirect_handler,
+                    local_cls,
+                    ret_cls,
+                );
+            }
+            HirStmt::Block { stmts: body, .. } => {
+                collect_py_factory_info(
+                    body,
+                    cmod,
+                    classes,
+                    redirect_handlers,
+                    refs_redirect_handler,
+                    local_cls,
+                    ret_cls,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn expr_refs_any_class(expr: &HirExpr, cmod: &str, targets: &BTreeSet<(String, String)>) -> bool {
+    match expr {
+        HirExpr::Ident { name, .. } => targets.contains(&(cmod.to_string(), name.clone())),
+        HirExpr::List { elements, .. } => elements
+            .iter()
+            .any(|e| expr_refs_any_class(e, cmod, targets)),
+        HirExpr::Call { callee, args, .. } => {
+            expr_refs_any_class(callee, cmod, targets)
+                || args
+                    .iter()
+                    .any(|a| expr_refs_any_class(&a.value, cmod, targets))
+        }
+        _ => false,
+    }
+}
+
+fn py_opener_method_dispatches_param0(stmts: &[HirStmt], param0: &str) -> bool {
+    let mut carriers: BTreeSet<String> = BTreeSet::new();
+    carriers.insert(param0.to_string());
+    let mut dispatched = false;
+    scan_py_opener_dispatch(stmts, &mut carriers, &mut dispatched);
+    dispatched
+}
+
+fn scan_py_opener_dispatch(
+    stmts: &[HirStmt],
+    carriers: &mut BTreeSet<String>,
+    dispatched: &mut bool,
+) {
+    for st in stmts {
+        match st {
+            HirStmt::VarDecl {
+                target: HirTarget::Ident(name),
+                init: Some(val),
+                ..
+            }
+            | HirStmt::Assign {
+                target: HirTarget::Ident(name),
+                value: val,
+                ..
+            } => {
+                if expr_is_self_call_carrying(val, carriers) {
+                    *dispatched = true;
+                }
+                if expr_carries_ident(val, carriers) {
+                    carriers.insert(name.clone());
+                }
+            }
+            HirStmt::Expr { expr, .. }
+            | HirStmt::Return {
+                value: Some(expr), ..
+            } => {
+                if expr_is_self_call_carrying(expr, carriers) {
+                    *dispatched = true;
+                }
+            }
+            HirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                scan_py_opener_dispatch(then_body, carriers, dispatched);
+                scan_py_opener_dispatch(else_body, carriers, dispatched);
+            }
+            HirStmt::Loop { body, .. } | HirStmt::Block { stmts: body, .. } => {
+                scan_py_opener_dispatch(body, carriers, dispatched);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn expr_carries_ident(expr: &HirExpr, carriers: &BTreeSet<String>) -> bool {
+    match expr {
+        HirExpr::Ident { name, .. } => carriers.contains(name),
+        HirExpr::Call { args, .. } => args
+            .first()
+            .is_some_and(|a| expr_carries_ident(&a.value, carriers)),
+        _ => false,
+    }
+}
+
+fn expr_is_self_call_carrying(expr: &HirExpr, carriers: &BTreeSet<String>) -> bool {
+    if let HirExpr::Call { callee, args, .. } = expr
+        && let HirExpr::Field { base, .. } = callee.as_ref()
+        && let HirExpr::Ident { name: recv, .. } = base.as_ref()
+        && is_receiver_ident(recv)
+    {
+        return args.iter().any(|a| match &a.value {
+            HirExpr::Ident { name, .. } => carriers.contains(name),
+            _ => false,
+        });
+    }
+    false
+}
+
+// ============================================================================
+// Mechanical C-Extension `MAPC1` Compiler (Zero Hardcoded Names)
+// ============================================================================
+//
+// Extracts exact 32-bit `CSMI` metacharacter survival masks (`keep_mask`) from real C
+// extension source trees (e.g. `php-src/ext/{standard,filter}`) using pure C syntax:
+// - Rule C1: Char-escape `switch` inside a byte-scanning loop (`case '\'': case '"': case '\\':`)
+// - Rule C2: Unconditional 256-byte escape table (`arr['<'] = arr['>'] = ... = 1` + `memset(arr, 1, 32)`)
+// - Rule C3: Constant byte/char allowlist array (`const unsigned char a[] = MACRO "...";`)
+// - Rule C4: ASCII range percent-encoding loop (`if ((c < '0' && ...) || ...) { out[0] = '%'; }`)
+// - Rule C5: Static 64-entry ASCII basic-entity table (`{"quot",4}`, `{"lt",2}`, ...) wrapped in `&...;`
+// Followed by 6-pass interprocedural C call & function-pointer propagation and strictly qualified
+// emission for host-exported C bindings (`PHP_FUNCTION(name)`) and static 3-tuple dispatch tables.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CCharTransducer {
+    keep_may: CharSet,
+    hops: u16,
+}
+
+struct CDispatchTable {
+    name: String,
+    rows: Vec<(String, String)>,
+    _rel_path: String,
+}
+
+fn compile_c_extension_contracts(
+    graph: &CodeGraph,
+    tree_label: &str,
+    source_root: Option<&Path>,
+    prior_c_transducers: &mut BTreeMap<String, CCharTransducer>,
+    entries: &mut Vec<(ContractKey, ContractValue, Option<ContractSymbolMeta>)>,
+) {
+    let Some(php_lid) = contract_lang_id("php") else {
+        return;
+    };
+    let c_files: Vec<&GraphFile> = graph
+        .files
+        .iter()
+        .filter(|gf| gf.language == "c" || gf.language == "cpp")
+        .collect();
+    if c_files.is_empty() {
+        return;
+    }
+
+    // 1. Harvest C `#define` string macros, C parameter-list `#define` macros (e.g.
+    //    `#define PHP_INPUT_FILTER_PARAM_DECL zval *value, zend_long flags, ...`), and 64-entry
+    //    basic HTML entity tables from all `.c` files & sibling `.h` files under `source_root`.
+    let mut raw_macros: BTreeMap<String, String> = BTreeMap::new();
+    let mut param_macros: BTreeMap<String, String> = BTreeMap::new();
+    let mut entity64_escaped: Option<CharSet> = None;
+    let mut header_paths: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for gf in &c_files {
+        harvest_c_define_macros(&gf.source, &mut raw_macros);
+        harvest_c_param_macros(&gf.source, &mut param_macros);
+        if let Some(esc) = extract_c_64entry_entity_table_escaped(&gf.source) {
+            entity64_escaped = Some(match entity64_escaped {
+                None => esc,
+                Some(prev) => prev.union(esc),
+            });
+        }
+        if let Some(root) = source_root {
+            let full = root.join(&gf.path);
+            if let Some(dir) = full.parent()
+                && let Ok(rd) = fs::read_dir(dir)
+            {
+                for ent in rd.flatten() {
+                    let hp = ent.path();
+                    if hp
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| ext == "h")
+                    {
+                        header_paths.insert(hp);
+                    }
+                }
+            }
+        }
+    }
+    for hp in &header_paths {
+        if let Ok(src) = fs::read_to_string(hp) {
+            harvest_c_define_macros(&src, &mut raw_macros);
+            harvest_c_param_macros(&src, &mut param_macros);
+            if let Some(esc) = extract_c_64entry_entity_table_escaped(&src) {
+                entity64_escaped = Some(match entity64_escaped {
+                    None => esc,
+                    Some(prev) => prev.union(esc),
+                });
+            }
+        }
+    }
+    let c_str_macros = resolve_c_string_macros(&raw_macros);
+
+    // 2. Collect all C functions, direct transducers (Rules C1-C5), return-flowing callees,
+    //    host-exported PHP bindings (`PHP_FUNCTION(name)`), and 3-tuple static dispatch tables.
+    let mut direct_transducers: BTreeMap<String, CCharTransducer> = prior_c_transducers.clone();
+    let mut flag_dependent_c_fns: BTreeSet<String> = BTreeSet::new();
+    let mut c_ret_calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut c_all_calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut fn_ptr_targets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut exported_php_fns: Vec<(String, String)> = Vec::new();
+    let mut dispatch_tables: Vec<CDispatchTable> = Vec::new();
+    let mut fn_refs_table: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for gf in &c_files {
+        let rel_p = make_rel_provenance(tree_label, &gf.path);
+
+        // Harvest static 3-tuple dispatch tables (`static const T tbl[] = { { "str", CONST, fn }, ... }`).
+        harvest_c_dispatch_tables(&gf.source, &rel_p, &mut dispatch_tables);
+
+        // Also extract portable `#else` C switch-escape functions whose headers were split across
+        // `#ifdef ... #else ... #endif` preprocessor conditionals (e.g. `php_addslashes`).
+        for (fn_name, keep_may) in extract_c_else_header_switch_transducers(&gf.source) {
+            let tr = CCharTransducer { keep_may, hops: 0 };
+            direct_transducers
+                .entry(fn_name)
+                .and_modify(|prev| prev.keep_may = prev.keep_may.union(tr.keep_may))
+                .or_insert(tr);
+        }
+
+        // Collect all functions from `gf.hir.functions`, AND if the file has top-level column-0
+        // C function blocks that failed whole-file parsing due to earlier preprocessor/macro
+        // constructs (e.g. `sanitizing_filters.c`, `string.c`), expand `#define` parameter &
+        // string macros and parse each missed function individually with Ironoak's real C parser!
+        let existing_fn_names: BTreeSet<String> = gf
+            .hir
+            .functions
+            .iter()
+            .filter(|f| !f.name.is_empty() && !f.body.is_empty())
+            .map(|f| f.name.clone())
+            .collect();
+        let mut owned_sources_and_fns: Vec<(String, Vec<ironoak_hir::HirFn>)> = Vec::new();
+        let block_chunks = extract_c_top_level_fn_chunks(
+            &gf.source,
+            &existing_fn_names,
+            &param_macros,
+            &c_str_macros,
+        );
+        if !block_chunks.is_empty() {
+            let mut parser = ironoak::Parser::with_limits(
+                ironoak::Language::c(),
+                ironoak::Limits::for_source_len(64 * 1024),
+            );
+            for chunk in block_chunks {
+                if let Ok(tree) = parser.parse(&chunk) {
+                    let hir = ironoak_hir::lower_to_hir("c", &tree, &chunk);
+                    if !hir.functions.is_empty() {
+                        owned_sources_and_fns.push((chunk, hir.functions));
+                    }
+                }
+            }
+        }
+
+        let mut fn_batches: Vec<(&str, &[ironoak_hir::HirFn])> = Vec::new();
+        fn_batches.push((gf.source.as_str(), gf.hir.functions.as_slice()));
+        for (src_chunk, fns) in &owned_sources_and_fns {
+            fn_batches.push((src_chunk.as_str(), fns.as_slice()));
+        }
+
+        for (eff_src, eff_fns) in fn_batches {
+            for f in eff_fns {
+                if f.name.is_empty() || f.body.is_empty() {
+                    continue;
+                }
+                let is_php_export = f.return_ty.as_deref().is_some_and(is_php_c_export_macro);
+                let key_name = if is_php_export {
+                    exported_php_fns.push((f.name.clone(), rel_p.clone()));
+                    format!("@php_export:{}", f.name)
+                } else {
+                    f.name.clone()
+                };
+
+                let mut all_callees: BTreeSet<String> = BTreeSet::new();
+                let mut idents_used: BTreeSet<String> = BTreeSet::new();
+                collect_c_calls_and_fnptrs(
+                    &f.body,
+                    &mut all_callees,
+                    &mut idents_used,
+                    &mut fn_ptr_targets,
+                );
+                let ret_callees = collect_c_returning_callees(&f.body);
+                c_all_calls
+                    .entry(key_name.clone())
+                    .or_default()
+                    .extend(all_callees);
+                c_ret_calls
+                    .entry(key_name.clone())
+                    .or_default()
+                    .extend(ret_callees);
+                fn_refs_table
+                    .entry(key_name.clone())
+                    .or_default()
+                    .extend(idents_used);
+
+                let extracted =
+                    extract_c_fn_transducer(&f.body, eff_src, &c_str_macros, entity64_escaped);
+                let is_flag_sound = extracted.is_some_and(|(_, fs)| fs);
+                if !is_flag_sound && c_body_has_flag_bitand_branch(&f.body) {
+                    flag_dependent_c_fns.insert(key_name.clone());
+                }
+                if let Some((keep_may, _)) = extracted {
+                    let tr = CCharTransducer { keep_may, hops: 0 };
+                    direct_transducers
+                        .entry(key_name)
+                        .and_modify(|prev| prev.keep_may = prev.keep_may.union(tr.keep_may))
+                        .or_insert(tr);
+                }
+            }
+        }
+    }
+
+    if exported_php_fns.is_empty() {
+        return;
+    }
+
+    // 3. 6-pass interprocedural C propagation strictly along return-value-flowing calls
+    //    (prevents bool/side-effecting functions like `setcookie`/`mail`/`phpinfo` from inheriting
+    //    internal encoding helper transducers).
+    let mut transducers = direct_transducers.clone();
+    for _ in 0..6 {
+        let prev = transducers.clone();
+        let mut changed = false;
+        for (caller, callees) in &c_ret_calls {
+            if direct_transducers.contains_key(caller) {
+                continue;
+            }
+            let mut derived: Option<CCharTransducer> = None;
+            for callee in callees {
+                if let Some(&tr) = prev.get(callee) {
+                    let cand = CCharTransducer {
+                        keep_may: tr.keep_may,
+                        hops: tr.hops.saturating_add(1),
+                    };
+                    derived = Some(match derived {
+                        None => cand,
+                        Some(d) => CCharTransducer {
+                            keep_may: d.keep_may.union(cand.keep_may),
+                            hops: d.hops.min(cand.hops),
+                        },
+                    });
+                } else if let Some(targets) = fn_ptr_targets.get(callee) {
+                    for tgt in targets {
+                        if let Some(&tr) = prev.get(tgt) {
+                            let cand = CCharTransducer {
+                                keep_may: tr.keep_may,
+                                hops: tr.hops.saturating_add(1),
+                            };
+                            derived = Some(match derived {
+                                None => cand,
+                                Some(d) => CCharTransducer {
+                                    keep_may: d.keep_may.union(cand.keep_may),
+                                    hops: d.hops.min(cand.hops),
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(d) = derived
+                && transducers.get(caller) != Some(&d)
+            {
+                transducers.insert(caller.clone(), d);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Export derived internal C transducers into `prior_c_transducers` so subsequent extension
+    // directories (e.g. `ext/filter` calling `ext/standard`'s `php_addslashes` / `php_escape_html_entities_ex`)
+    // compose automatically without compiling unrelated extensions.
+    for (k, &v) in &transducers {
+        if !k.starts_with('@') {
+            prior_c_transducers
+                .entry(k.clone())
+                .and_modify(|prev| prev.keep_may = prev.keep_may.union(v.keep_may))
+                .or_insert(v);
+        }
+    }
+
+    // 4. Compute transitive table reachability for each `PHP_FUNCTION(name)`.
+    let mut emitted_keys: BTreeSet<(String, String)> = BTreeSet::new();
+
+    // 4a. Direct PHP C-extension builtins (`addslashes`, `htmlspecialchars`, `htmlentities`, `urlencode`, ...).
+    for (php_fn, rel_p) in &exported_php_fns {
+        let key_name = format!("@php_export:{php_fn}");
+        if let Some(&tr) = transducers.get(&key_name)
+            && tr.keep_may != CharSet::ALL
+            && emitted_keys.insert(("php".to_string(), php_fn.clone()))
+        {
+            let mut flags = FLAG_PROVEN_SANITIZER;
+            if !tr.keep_may.contains(CharSet::SLASH) {
+                flags |= FLAG_STRIP_SLASH;
+            }
+            let val = ContractValue {
+                ret_param_mask: 1u8 << 0,
+                sink_param_mask: 0,
+                source_effects: 0,
+                reserved: 0,
+                keep_mask: tr.keep_may.0 as u32,
+                sink_effects: 0,
+                flags,
+                provenance_hops: tr.hops,
+            };
+            if let Some(key) =
+                ContractKey::new(php_lid, CONTRACT_KIND_MODULE_FN, "php", php_fn, 1, 4)
+            {
+                entries.push((
+                    key,
+                    val,
+                    Some(ContractSymbolMeta {
+                        qualifier: "php".to_string(),
+                        name: php_fn.clone(),
+                        source_rel_path: rel_p.clone(),
+                    }),
+                ));
+            }
+        }
+    }
+
+    // 4b. Constant-keyed dispatch-table PHP builtins (`filter_var($x, FILTER_SANITIZE_*)`).
+    if !dispatch_tables.is_empty() {
+        for (php_fn, rel_p) in &exported_php_fns {
+            let root = format!("@php_export:{php_fn}");
+            // BFS up to depth 4 over `c_all_calls` to find which static dispatch tables `php_fn` reaches.
+            let mut visited: BTreeSet<String> = BTreeSet::new();
+            let mut frontier: Vec<String> = vec![root];
+            let mut reachable_idents: BTreeSet<String> = BTreeSet::new();
+            for _depth in 0..4 {
+                let mut next = Vec::new();
+                for cur in frontier {
+                    if !visited.insert(cur.clone()) {
+                        continue;
+                    }
+                    if let Some(ids) = fn_refs_table.get(&cur) {
+                        reachable_idents.extend(ids.iter().cloned());
+                    }
+                    if let Some(cs) = c_all_calls.get(&cur) {
+                        for c in cs {
+                            if !visited.contains(c) {
+                                next.push(c.clone());
+                            }
+                        }
+                    }
+                }
+                frontier = next;
+                if frontier.is_empty() {
+                    break;
+                }
+            }
+            for tbl in &dispatch_tables {
+                let tbl_name = &tbl.name;
+                let rows = &tbl.rows;
+                if !reachable_idents.contains(tbl_name) {
+                    continue;
+                }
+                // Only emit for 2+-arg filter dispatchers whose body delegates through a helper
+                // (avoid emitting for metadata helpers like `filter_list()`/`filter_id()` that
+                // directly index `tbl_name`).
+                if fn_refs_table
+                    .get(&format!("@php_export:{php_fn}"))
+                    .is_some_and(|s| s.contains(tbl_name))
+                {
+                    continue;
+                }
+                for (const_id, c_fn) in rows {
+                    if flag_dependent_c_fns.contains(c_fn) {
+                        continue;
+                    }
+                    if let Some(&tr) = transducers.get(c_fn)
+                        && emitted_keys.insert((const_id.clone(), php_fn.clone()))
+                    {
+                        let mut flags = if tr.keep_may == CharSet::ALL {
+                            FLAG_PROVEN_PASSTHROUGH
+                        } else {
+                            FLAG_PROVEN_SANITIZER
+                        };
+                        if !tr.keep_may.contains(CharSet::SLASH) {
+                            flags |= FLAG_STRIP_SLASH;
+                        }
+                        let val = ContractValue {
+                            ret_param_mask: 1u8 << 0,
+                            sink_param_mask: 0,
+                            source_effects: 0,
+                            reserved: 0,
+                            keep_mask: tr.keep_may.0 as u32,
+                            sink_effects: 0,
+                            flags,
+                            provenance_hops: tr.hops.saturating_add(1),
+                        };
+                        if let Some(key) = ContractKey::new(
+                            php_lid,
+                            CONTRACT_KIND_MODULE_FN,
+                            const_id,
+                            php_fn,
+                            2,
+                            3,
+                        ) {
+                            entries.push((
+                                key,
+                                val,
+                                Some(ContractSymbolMeta {
+                                    qualifier: const_id.clone(),
+                                    name: php_fn.clone(),
+                                    source_rel_path: rel_p.clone(),
+                                }),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_c_returning_callees(body: &[HirStmt]) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    let mut var_callees: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if body.len() == 1
+        && let HirStmt::Expr {
+            expr: HirExpr::Call { callee, .. },
+            ..
+        } = &body[0]
+        && let HirExpr::Ident { name, .. } = callee.as_ref()
+    {
+        out.insert(name.clone());
+        return out;
+    }
+    scan_c_returning_callees(body, &mut var_callees, &mut out);
+    out
+}
+
+fn scan_c_returning_callees(
+    stmts: &[HirStmt],
+    var_callees: &mut BTreeMap<String, BTreeSet<String>>,
+    out: &mut BTreeSet<String>,
+) {
+    for st in stmts {
+        match st {
+            HirStmt::VarDecl {
+                target: HirTarget::Ident(lhs),
+                init: Some(rhs),
+                ..
+            }
+            | HirStmt::Assign {
+                target: HirTarget::Ident(lhs),
+                value: rhs,
+                ..
+            } => {
+                let mut cs = BTreeSet::new();
+                collect_direct_expr_call_names(rhs, &mut cs);
+                if !cs.is_empty() {
+                    var_callees.entry(lhs.clone()).or_default().extend(cs);
+                }
+                if let HirExpr::Call { callee, args, .. } = rhs
+                    && let HirExpr::Ident { name: cname, .. } = callee.as_ref()
+                    && let Some(arg0) = args.first()
+                {
+                    let mut buf_ids = BTreeSet::new();
+                    collect_expr_idents_shallow(&arg0.value, &mut buf_ids);
+                    for b in buf_ids {
+                        var_callees.entry(b).or_default().insert(cname.clone());
+                    }
+                }
+            }
+            HirStmt::Return { value: Some(e), .. } => {
+                collect_returning_expr_callees(e, var_callees, out);
+            }
+            HirStmt::Expr {
+                expr: HirExpr::Call { callee, args, .. },
+                ..
+            } => {
+                if let HirExpr::Ident { name: mname, .. } = callee.as_ref()
+                    && mname.len() >= 6
+                    && mname.contains('_')
+                    && mname
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                    && (1..=2).contains(&args.len())
+                    && let Some(last_arg) = args.last()
+                {
+                    collect_returning_expr_callees(&last_arg.value, var_callees, out);
+                }
+            }
+            HirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                scan_c_returning_callees(then_body, var_callees, out);
+                scan_c_returning_callees(else_body, var_callees, out);
+            }
+            HirStmt::Loop { body, .. } | HirStmt::Block { stmts: body, .. } => {
+                scan_c_returning_callees(body, var_callees, out);
+            }
+            HirStmt::Switch { arms, default, .. } => {
+                for a in arms {
+                    scan_c_returning_callees(&a.body, var_callees, out);
+                }
+                scan_c_returning_callees(default, var_callees, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_direct_expr_call_names(expr: &HirExpr, out: &mut BTreeSet<String>) {
+    match expr {
+        HirExpr::Call { callee, .. } => {
+            if let HirExpr::Ident { name, .. } = callee.as_ref() {
+                out.insert(name.clone());
+            }
+        }
+        HirExpr::Cast { expr: inner, .. } => collect_direct_expr_call_names(inner, out),
+        _ => {}
+    }
+}
+
+fn collect_returning_expr_callees(
+    expr: &HirExpr,
+    var_callees: &BTreeMap<String, BTreeSet<String>>,
+    out: &mut BTreeSet<String>,
+) {
+    match expr {
+        HirExpr::Call { callee, args, .. } => {
+            if let HirExpr::Ident { name, .. } = callee.as_ref() {
+                out.insert(name.clone());
+            }
+            if let Some(arg0) = args.first() {
+                collect_returning_expr_callees(&arg0.value, var_callees, out);
+            }
+        }
+        HirExpr::Ident { name, .. } => {
+            if let Some(cs) = var_callees.get(name) {
+                out.extend(cs.iter().cloned());
+            }
+        }
+        HirExpr::Cast { expr: inner, .. } => {
+            collect_returning_expr_callees(inner, var_callees, out)
+        }
+        _ => {}
+    }
+}
+
+fn collect_expr_idents_shallow(expr: &HirExpr, out: &mut BTreeSet<String>) {
+    match expr {
+        HirExpr::Ident { name, .. } => {
+            out.insert(name.clone());
+        }
+        HirExpr::Cast { expr: inner, .. }
+        | HirExpr::Unary { operand: inner, .. }
+        | HirExpr::AddressOf { expr: inner, .. }
+        | HirExpr::Deref { expr: inner, .. } => collect_expr_idents_shallow(inner, out),
+        HirExpr::Call { args, .. } => {
+            if let Some(a0) = args.first() {
+                collect_expr_idents_shallow(&a0.value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn harvest_c_param_macros(src: &str, out: &mut BTreeMap<String, String>) {
+    for line in src.lines() {
+        let t = line.trim_start();
+        let Some(after_hash) = t.strip_prefix('#') else {
+            continue;
+        };
+        let after_ws = after_hash.trim_start();
+        let Some(rest) = after_ws.strip_prefix("define") else {
+            continue;
+        };
+        if !rest.starts_with([' ', '\t']) {
+            continue;
+        }
+        let rest = rest.trim_start();
+        let name_end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let name = &rest[..name_end];
+        if name.len() < 8
+            || !name.contains('_')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            || rest.as_bytes().get(name_end) == Some(&b'(')
+        {
+            continue;
+        }
+        let val = rest[name_end..].trim();
+        let val = val.split_once("/*").map(|(l, _)| l.trim()).unwrap_or(val);
+        let val = val.split_once("//").map(|(l, _)| l.trim()).unwrap_or(val);
+        if val.contains(',')
+            && val.contains('*')
+            && !val.contains('"')
+            && !val.contains('{')
+            && !val.contains(';')
+            && !val.contains('\\')
+        {
+            out.entry(name.to_string())
+                .or_insert_with(|| val.to_string());
+        }
+    }
+}
+
+fn extract_c_else_header_switch_transducers(src: &str) -> Vec<(String, CharSet)> {
+    let mut out = Vec::new();
+    let lines: Vec<&str> = src.lines().collect();
+    for i in 0..lines.len() {
+        let t = lines[i].trim_start();
+        let Some(after_h) = t.strip_prefix('#') else {
+            continue;
+        };
+        if after_h.trim() != "else" {
+            continue;
+        }
+        let mut j = i + 1;
+        while j < lines.len() && lines[j].trim().is_empty() {
+            j += 1;
+        }
+        if j + 2 >= lines.len() {
+            continue;
+        }
+        let hdr = lines[j].trim();
+        let mut k = j + 1;
+        while k < lines.len() && lines[k].trim().is_empty() {
+            k += 1;
+        }
+        if k + 1 >= lines.len() {
+            continue;
+        }
+        let maybe_endif = lines[k].trim_start();
+        if !maybe_endif
+            .strip_prefix('#')
+            .is_some_and(|r| r.trim().starts_with("endif"))
+        {
+            continue;
+        }
+        let mut b_idx = k + 1;
+        while b_idx < lines.len() && lines[b_idx].trim().is_empty() {
+            b_idx += 1;
+        }
+        if b_idx >= lines.len() || lines[b_idx].trim() != "{" {
+            continue;
+        }
+        let Some(lp) = hdr.find('(') else {
+            continue;
+        };
+        let before_lp = hdr[..lp].trim_end();
+        let name_start = before_lp
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        let fn_name = &before_lp[name_start..];
+        if fn_name.is_empty() {
+            continue;
+        }
+        let mut escaped = CharSet::EMPTY;
+        let mut case_n = 0usize;
+        let end_line = (b_idx + 80).min(lines.len());
+        for line in &lines[b_idx..end_line] {
+            let lt = line.trim();
+            if lt == "}" && !line.starts_with([' ', '\t']) {
+                break;
+            }
+            if let Some(after_q) = lt.find('\'')
+                && lt.ends_with(':')
+            {
+                let rest = lt[after_q..lt.len() - 1].trim();
+                if let Some(ch) = parse_c_single_char_literal(rest) {
+                    case_n += 1;
+                    if ch != '\0' {
+                        escaped = escaped.union(CharSet::from_char(ch));
+                    }
+                }
+            }
+        }
+        if case_n >= 3
+            && escaped.0 != 0
+            && (escaped.contains(CharSet::SINGLE_QUOTE)
+                || escaped.contains(CharSet::DOUBLE_QUOTE)
+                || escaped.contains(CharSet::LT))
+        {
+            out.push((fn_name.to_string(), CharSet::ALL.difference(escaped)));
+        }
+    }
+    out
+}
+
+fn parse_c_single_char_literal(s: &str) -> Option<char> {
+    if !s.starts_with('\'') || !s.ends_with('\'') || s.len() < 3 {
+        return None;
+    }
+    let inner = &s[1..s.len() - 1];
+    if inner.len() == 1 {
+        inner.chars().next()
+    } else if let Some(esc) = inner.strip_prefix('\\')
+        && esc.len() == 1
+    {
+        match esc.as_bytes()[0] {
+            b'0' => Some('\0'),
+            b'n' => Some('\n'),
+            b'r' => Some('\r'),
+            b't' => Some('\t'),
+            c => Some(c as char),
+        }
+    } else {
+        None
+    }
+}
+
+fn is_php_c_export_macro(ret_ty: &str) -> bool {
+    let t = ret_ty.trim();
+    t.len() >= 6
+        && t.contains('_')
+        && t.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+        && t.split('_')
+            .next()
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("php"))
+}
+
+fn harvest_c_define_macros(src: &str, out: &mut BTreeMap<String, String>) {
+    for line in src.lines() {
+        let t = line.trim_start();
+        let Some(after_hash) = t.strip_prefix('#') else {
+            continue;
+        };
+        let after_ws = after_hash.trim_start();
+        let Some(rest) = after_ws.strip_prefix("define") else {
+            continue;
+        };
+        if !rest.starts_with([' ', '\t']) {
+            continue;
+        }
+        let rest = rest.trim_start();
+        let name_end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let name = &rest[..name_end];
+        if name.is_empty() || rest.as_bytes().get(name_end) == Some(&b'(') {
+            continue;
+        }
+        let val = rest[name_end..].trim();
+        let val = val.split_once("/*").map(|(l, _)| l.trim()).unwrap_or(val);
+        let val = val.split_once("//").map(|(l, _)| l.trim()).unwrap_or(val);
+        if !val.is_empty()
+            && (val.contains('"')
+                || val.bytes().all(|b| {
+                    b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_' || b == b' '
+                }))
+        {
+            out.entry(name.to_string())
+                .or_insert_with(|| val.to_string());
+        }
+    }
+}
+
+fn resolve_c_string_macros(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut resolved: BTreeMap<String, String> = BTreeMap::new();
+    for _ in 0..5 {
+        let mut changed = false;
+        for (name, rhs) in raw {
+            if resolved.contains_key(name) {
+                continue;
+            }
+            if let Some(s) = eval_c_string_concat_tokens(rhs, &resolved) {
+                resolved.insert(name.clone(), s);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    resolved
+}
+
+fn eval_c_string_concat_tokens(rhs: &str, macros: &BTreeMap<String, String>) -> Option<String> {
+    let b = rhs.as_bytes();
+    let mut i = 0usize;
+    let mut out = String::new();
+    let mut count = 0usize;
+    while i < b.len() {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        if b[i] == b'"' {
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 1;
+                    let ch = match b[i] {
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'0' => '\0',
+                        c => c as char,
+                    };
+                    out.push(ch);
+                } else {
+                    out.push(b[i] as char);
+                }
+                i += 1;
+            }
+            if i >= b.len() || b[i] != b'"' {
+                return None;
+            }
+            i += 1;
+            count += 1;
+        } else if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let ident = &rhs[start..i];
+            let expanded = macros.get(ident)?;
+            out.push_str(expanded);
+            count += 1;
+        } else {
+            return None;
+        }
+    }
+    if count > 0 { Some(out) } else { None }
+}
+
+fn extract_c_64entry_entity_table_escaped(src: &str) -> Option<CharSet> {
+    // Look for a static C array table of exactly 64 entries mapping ASCII `0..64` -> `{"...", len}`
+    // (skipping NULL entries via `is_null_ident`). Pure C syntax, zero hardcoded table/entity names!
+    let mut best: Option<CharSet> = None;
+    let bytes = src.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = src[pos..].find('[') {
+        let lb = pos + rel;
+        pos = lb + 1;
+        let tail = &src[lb..];
+        if !tail.starts_with("[]") {
+            continue;
+        }
+        let after_br = tail[2..].trim_start();
+        let Some(after_eq) = after_br.strip_prefix('=') else {
+            continue;
+        };
+        let after_eq_ws = after_eq.trim_start();
+        if !after_eq_ws.starts_with('{') {
+            continue;
+        }
+        // Locate matching closing brace `}` of this initializer.
+        let init_start = lb + 2 + (tail.len() - 2 - after_eq_ws.len());
+        let mut depth = 0usize;
+        let mut i = init_start;
+        let mut init_end = None;
+        let mut elem_spans: Vec<(usize, usize)> = Vec::new();
+        let mut cur_elem_start: Option<usize> = None;
+        let mut in_str = false;
+        while i < bytes.len() && i - init_start < 12_000 {
+            let c = bytes[i];
+            if in_str {
+                if c == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            match c {
+                b'"' => in_str = true,
+                b'{' => {
+                    depth += 1;
+                    if depth == 2 {
+                        cur_elem_start = Some(i);
+                    }
+                }
+                b'}' => {
+                    if depth == 2
+                        && let Some(es) = cur_elem_start.take()
+                    {
+                        elem_spans.push((es, i + 1));
+                    }
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        init_end = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if init_end.is_none() || elem_spans.len() != 64 {
+            continue;
+        }
+        let mut esc = CharSet::EMPTY;
+        let mut non_null_count = 0usize;
+        for (idx, &(es, ee)) in elem_spans.iter().enumerate() {
+            let slice = &src[es..ee];
+            if slice.contains('"') {
+                non_null_count += 1;
+                if idx > 0 && idx < 128 {
+                    esc = esc.union(CharSet::from_char(idx as u8 as char));
+                }
+            }
+        }
+        if (3..=10).contains(&non_null_count)
+            && esc.contains(CharSet::LT)
+            && esc.contains(CharSet::GT)
+        {
+            best = Some(match best {
+                None => esc,
+                Some(prev) => prev.union(esc),
+            });
+        }
+    }
+    best
+}
+
+fn harvest_c_dispatch_tables(src: &str, rel_p: &str, out: &mut Vec<CDispatchTable>) {
+    // Parse static C struct-array initializers of the shape:
+    //   `... tbl_name[] = { { "str", CONST_ID, fn_ident }, ... };`
+    let bytes = src.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = src[pos..].find("[]") {
+        let lb = pos + rel;
+        pos = lb + 2;
+        // Extract table identifier immediately before `[]`.
+        let before = src[..lb].trim_end();
+        let id_start = before
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map(|k| k + 1)
+            .unwrap_or(0);
+        let tbl_name = &before[id_start..];
+        if tbl_name.is_empty() {
+            continue;
+        }
+        let after_br = src[lb + 2..].trim_start();
+        let Some(after_eq) = after_br.strip_prefix('=') else {
+            continue;
+        };
+        let after_eq_ws = after_eq.trim_start();
+        if !after_eq_ws.starts_with('{') {
+            continue;
+        }
+        let init_start = lb + 2 + (src.len() - (lb + 2) - after_eq_ws.len());
+        let mut depth = 0usize;
+        let mut i = init_start;
+        let mut rows: Vec<(String, String)> = Vec::new();
+        let mut cur_start: Option<usize> = None;
+        let mut in_str = false;
+        while i < bytes.len() && i - init_start < 16_000 {
+            let c = bytes[i];
+            if in_str {
+                if c == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            match c {
+                b'"' => in_str = true,
+                b'{' => {
+                    depth += 1;
+                    if depth == 2 {
+                        cur_start = Some(i + 1);
+                    }
+                }
+                b'}' => {
+                    if depth == 2
+                        && let Some(rs) = cur_start.take()
+                    {
+                        let inner = &src[rs..i];
+                        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+                        if parts.len() == 3
+                            && parts[0].starts_with('"')
+                            && parts[0].ends_with('"')
+                            && parts[1].len() >= 4
+                            && parts[1].contains('_')
+                            && parts[1]
+                                .bytes()
+                                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                            && !parts[2].is_empty()
+                            && parts[2]
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        {
+                            rows.push((parts[1].to_string(), parts[2].to_string()));
+                        }
+                    }
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if rows.len() >= 3 {
+            out.push(CDispatchTable {
+                name: tbl_name.to_string(),
+                rows,
+                _rel_path: rel_p.to_string(),
+            });
+        }
+    }
+}
+
+fn collect_c_calls_and_fnptrs(
+    stmts: &[HirStmt],
+    callees: &mut BTreeSet<String>,
+    idents: &mut BTreeSet<String>,
+    fn_ptrs: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    for st in stmts {
+        match st {
+            HirStmt::VarDecl { init: Some(e), .. }
+            | HirStmt::Expr { expr: e, .. }
+            | HirStmt::Return { value: Some(e), .. } => {
+                collect_c_expr_calls(e, callees, idents);
+            }
+            HirStmt::Assign { target, value, .. } => {
+                if let HirTarget::Ident(lhs) = target
+                    && let HirExpr::Ident { name: rhs, .. } = value
+                {
+                    fn_ptrs.entry(lhs.clone()).or_default().insert(rhs.clone());
+                }
+                collect_c_expr_calls(value, callees, idents);
+            }
+            HirStmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_c_expr_calls(cond, callees, idents);
+                collect_c_calls_and_fnptrs(then_body, callees, idents, fn_ptrs);
+                collect_c_calls_and_fnptrs(else_body, callees, idents, fn_ptrs);
+            }
+            HirStmt::Loop {
+                init,
+                cond,
+                update,
+                body,
+                ..
+            } => {
+                if let Some(i) = init.as_deref() {
+                    collect_c_calls_and_fnptrs(std::slice::from_ref(i), callees, idents, fn_ptrs);
+                }
+                if let Some(c) = cond {
+                    collect_c_expr_calls(c, callees, idents);
+                }
+                if let Some(u) = update.as_deref() {
+                    collect_c_calls_and_fnptrs(std::slice::from_ref(u), callees, idents, fn_ptrs);
+                }
+                collect_c_calls_and_fnptrs(body, callees, idents, fn_ptrs);
+            }
+            HirStmt::Switch {
+                scrutinee,
+                arms,
+                default,
+                ..
+            } => {
+                collect_c_expr_calls(scrutinee, callees, idents);
+                for c in arms {
+                    collect_c_calls_and_fnptrs(&c.body, callees, idents, fn_ptrs);
+                }
+                collect_c_calls_and_fnptrs(default, callees, idents, fn_ptrs);
+            }
+            HirStmt::Block { stmts: inner, .. } => {
+                collect_c_calls_and_fnptrs(inner, callees, idents, fn_ptrs);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_c_expr_calls(
+    expr: &HirExpr,
+    callees: &mut BTreeSet<String>,
+    idents: &mut BTreeSet<String>,
+) {
+    match expr {
+        HirExpr::Ident { name, .. } => {
+            idents.insert(name.clone());
+        }
+        HirExpr::Call { callee, args, .. } => {
+            if let HirExpr::Ident { name, .. } = callee.as_ref() {
+                callees.insert(name.clone());
+            } else {
+                collect_c_expr_calls(callee, callees, idents);
+            }
+            for a in args {
+                collect_c_expr_calls(&a.value, callees, idents);
+            }
+        }
+        HirExpr::Binary { left, right, .. } => {
+            collect_c_expr_calls(left, callees, idents);
+            collect_c_expr_calls(right, callees, idents);
+        }
+        HirExpr::Unary { operand: inner, .. }
+        | HirExpr::Cast { expr: inner, .. }
+        | HirExpr::Deref { expr: inner, .. }
+        | HirExpr::AddressOf { expr: inner, .. } => {
+            collect_c_expr_calls(inner, callees, idents);
+        }
+        HirExpr::Index { base, index, .. } => {
+            collect_c_expr_calls(base, callees, idents);
+            collect_c_expr_calls(index, callees, idents);
+        }
+        HirExpr::Field { base, .. } => {
+            collect_c_expr_calls(base, callees, idents);
+        }
+        HirExpr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_c_expr_calls(cond, callees, idents);
+            collect_c_expr_calls(then_expr, callees, idents);
+            collect_c_expr_calls(else_expr, callees, idents);
+        }
+        _ => {}
+    }
+}
+
+fn extract_c_fn_transducer(
+    body: &[HirStmt],
+    source: &str,
+    c_str_macros: &BTreeMap<String, String>,
+    dir_esc64: Option<CharSet>,
+) -> Option<(CharSet, bool)> {
+    // Rule C1: Char-escape `switch` inside a byte-scanning loop (`php_addslashes_default`),
+    // excluding quote-wrapping escapers (`php_escape_shell_arg`) that surround output in `'...'`.
+    if !c_body_wraps_output_in_single_quotes(body)
+        && let Some(keep) = extract_c_switch_escape_keep(body, false)
+    {
+        return Some((keep, false));
+    }
+    // Rule C2: Unconditional 256-byte escape table (`php_filter_special_chars`).
+    if let Some(keep) = extract_c_256_escape_table_keep(body, source) {
+        return Some((keep, false));
+    }
+    // Rule C3: Constant char-allowlist array or anchored PCRE regex array
+    // (`php_filter_email`, `php_filter_url`, `number_int/float`, `php_filter_validate_email`).
+    // Soundly unions across all `const char[]` arrays and conditional flag branches in the body.
+    if let Some(keep) = extract_c_allowlist_array_keep(body, source, c_str_macros) {
+        return Some((keep, true));
+    }
+    // Rule C4: ASCII range percent-encoding loop (`php_url_encode_impl`).
+    if let Some(keep) = extract_c_ascii_percent_encode_keep(body, false) {
+        return Some((keep, false));
+    }
+    // Rule C5: 64-entry basic HTML entity table lookup (`php_escape_html_entities_ex`).
+    if let Some(esc64) = dir_esc64
+        && c_body_wraps_entity_amp_semi(body)
+    {
+        return Some((CharSet::ALL.difference(esc64), false));
+    }
+    None
+}
+
+fn extract_c_char_lit(expr: &HirExpr) -> Option<char> {
+    match expr {
+        HirExpr::Lit {
+            value: HirLiteral::Int(n),
+            ..
+        } if (0..=127).contains(n) => Some(*n as u8 as char),
+        HirExpr::Lit {
+            value: HirLiteral::Str(s),
+            ..
+        } => {
+            if s.len() == 1 {
+                s.chars().next()
+            } else {
+                parse_c_single_char_literal(s)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_c_switch_escape_keep(stmts: &[HirStmt], in_loop: bool) -> Option<CharSet> {
+    for st in stmts {
+        match st {
+            HirStmt::Loop { body, .. } => {
+                if let Some(k) = extract_c_switch_escape_keep(body, true) {
+                    return Some(k);
+                }
+            }
+            HirStmt::Switch { arms, .. } if in_loop => {
+                let mut escaped = CharSet::EMPTY;
+                let mut char_case_count = 0usize;
+                for c in arms {
+                    for pat in &c.patterns {
+                        if let Some(ch) = extract_c_char_lit(pat) {
+                            char_case_count += 1;
+                            if ch != '\0' {
+                                escaped = escaped.union(CharSet::from_char(ch));
+                            }
+                        }
+                    }
+                }
+                if char_case_count >= 3
+                    && escaped.0 != 0
+                    && (escaped.contains(CharSet::SINGLE_QUOTE)
+                        || escaped.contains(CharSet::DOUBLE_QUOTE)
+                        || escaped.contains(CharSet::LT))
+                {
+                    return Some(CharSet::ALL.difference(escaped));
+                }
+            }
+            HirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if let Some(k) = extract_c_switch_escape_keep(then_body, in_loop) {
+                    return Some(k);
+                }
+                if let Some(k) = extract_c_switch_escape_keep(else_body, in_loop) {
+                    return Some(k);
+                }
+            }
+            HirStmt::Block { stmts: inner, .. } => {
+                if let Some(k) = extract_c_switch_escape_keep(inner, in_loop) {
+                    return Some(k);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_c_256_escape_table_keep(stmts: &[HirStmt], source: &str) -> Option<CharSet> {
+    let mut table_name: Option<String> = None;
+    for st in stmts {
+        if let HirStmt::VarDecl {
+            target: HirTarget::Ident(name),
+            ty: Some(ty_s),
+            span,
+            ..
+        } = st
+        {
+            let parsed = ironoak_hir::parse_type("c", ty_s);
+            let lo = (span.start as usize).min(source.len());
+            let hi = (span.end as usize).min(source.len());
+            let has_256 = parsed.array_dims.as_slice() == [Some(256)]
+                || (lo < hi && source[lo..hi].contains("[256]"));
+            if has_256 {
+                table_name = Some(name.clone());
+                break;
+            }
+        }
+    }
+    let tbl = table_name?;
+    let mut escaped = CharSet::EMPTY;
+    let mut mark_count = 0usize;
+    for st in stmts {
+        match st {
+            HirStmt::Assign {
+                target,
+                value,
+                span,
+                ..
+            } => {
+                let before = mark_count;
+                if let HirTarget::Index { base, index, .. } = target
+                    && let HirExpr::Ident { name, .. } = base.as_ref()
+                    && name == &tbl
+                    && let Some(ch) = extract_c_char_lit(index)
+                {
+                    mark_count += 1;
+                    if ch != '\0' {
+                        escaped = escaped.union(CharSet::from_char(ch));
+                    }
+                }
+                let _ = value;
+                // Also handle chained C assignments `enc['\''] = enc['"'] = enc['<'] = enc['>'] = enc['&'] = enc[0] = 1;`
+                let lo = (span.start as usize).min(source.len());
+                let hi = (span.end as usize).min(source.len());
+                if lo < hi {
+                    let slice = &source[lo..hi];
+                    if slice.contains('=') {
+                        let (extra_cs, extra_n) = scan_c_chained_table_marks(&tbl, slice);
+                        if extra_n > mark_count - before {
+                            escaped = escaped.union(extra_cs);
+                            mark_count = before + extra_n;
+                        }
+                    }
+                }
+            }
+            HirStmt::Expr { expr, span } => {
+                if let HirExpr::Call { args, .. } = expr
+                    && args.len() == 3
+                    && matches!(&args[0].value, HirExpr::Ident { name, .. } if name == &tbl)
+                    && matches!(
+                        &args[1].value,
+                        HirExpr::Lit {
+                            value: HirLiteral::Int(1),
+                            ..
+                        }
+                    )
+                    && matches!(
+                        &args[2].value,
+                        HirExpr::Lit {
+                            value: HirLiteral::Int(32),
+                            ..
+                        }
+                    )
+                {
+                    escaped = escaped.union(CharSet::NEWLINE);
+                } else {
+                    let lo = (span.start as usize).min(source.len());
+                    let hi = (span.end as usize).min(source.len());
+                    if lo < hi {
+                        let slice = &source[lo..hi];
+                        let (extra_cs, extra_n) = scan_c_chained_table_marks(&tbl, slice);
+                        if extra_n > 0 {
+                            escaped = escaped.union(extra_cs);
+                            mark_count += extra_n;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if mark_count >= 4 && escaped.0 != 0 {
+        Some(CharSet::ALL.difference(escaped))
+    } else {
+        None
+    }
+}
+
+fn scan_c_chained_table_marks(tbl: &str, slice: &str) -> (CharSet, usize) {
+    let mut esc = CharSet::EMPTY;
+    let mut n = 0usize;
+    let pat = format!("{tbl}[");
+    let mut pos = 0usize;
+    while let Some(rel) = slice[pos..].find(&pat) {
+        let start = pos + rel + pat.len();
+        pos = start;
+        let rest = &slice[start..];
+        let Some(end) = rest.find(']') else {
+            break;
+        };
+        let idx = rest[..end].trim();
+        let ch_opt = if idx.starts_with('\'') && idx.ends_with('\'') && idx.len() >= 3 {
+            let inner = &idx[1..idx.len() - 1];
+            if inner.len() == 1 {
+                inner.chars().next()
+            } else if let Some(esc_c) = inner.strip_prefix('\\')
+                && esc_c.len() == 1
+            {
+                match esc_c.as_bytes()[0] {
+                    b'0' => Some('\0'),
+                    b'n' => Some('\n'),
+                    b'r' => Some('\r'),
+                    b't' => Some('\t'),
+                    c => Some(c as char),
+                }
+            } else {
+                None
+            }
+        } else if idx == "0" {
+            Some('\0')
+        } else {
+            None
+        };
+        if let Some(ch) = ch_opt {
+            n += 1;
+            if ch != '\0' {
+                esc = esc.union(CharSet::from_char(ch));
+            }
+        }
+    }
+    (esc, n)
+}
+
+fn extract_c_allowlist_array_keep(
+    stmts: &[HirStmt],
+    source: &str,
+    c_str_macros: &BTreeMap<String, String>,
+) -> Option<CharSet> {
+    let mut pcre_union: Option<CharSet> = None;
+    let mut raw_allowed = String::new();
+    for st in stmts {
+        if let HirStmt::VarDecl {
+            ty: Some(ty_s),
+            is_const,
+            span,
+            ..
+        } = st
+        {
+            let parsed = ironoak_hir::parse_type("c", ty_s);
+            let lo = (span.start as usize).min(source.len());
+            let hi = (span.end as usize).min(source.len());
+            if (*is_const || parsed.is_const)
+                && matches!(
+                    parsed.kind,
+                    ironoak_hir::HirTypeKind::Char
+                        | ironoak_hir::HirTypeKind::UnsignedInt(8)
+                        | ironoak_hir::HirTypeKind::SignedInt(8)
+                )
+                && lo < hi
+            {
+                let slice = &source[lo..hi];
+                if (parsed.is_array() || slice.contains("[]"))
+                    && let Some((_, rhs)) = slice.split_once('=')
+                {
+                    let rhs = rhs.trim_end_matches(';').trim();
+                    if let Some(s) = eval_c_string_concat_tokens(rhs, c_str_macros)
+                        && !s.is_empty()
+                    {
+                        if let Some(re_cs) = c_pcre_anchored_regex_keep(&s) {
+                            pcre_union = Some(match pcre_union {
+                                None => re_cs,
+                                Some(prev) => prev.union(re_cs),
+                            });
+                        } else {
+                            raw_allowed.push_str(&s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(re_cs) = pcre_union {
+        return Some(re_cs);
+    }
+    if raw_allowed.is_empty() {
+        return None;
+    }
+    // Soundly union any short constant string literals added in conditional flag branches
+    // (e.g. `php_filter_number_float` optionally permitting `.`, `,`, `eE`).
+    collect_c_short_str_args(stmts, &mut raw_allowed);
+    Some(CharSet::from_literal(&raw_allowed))
+}
+
+/// Computes the sound upper-bound `CharSet` admitted by a delimited anchored PCRE regex
+/// (`/^...$/flags`, e.g. RFC 5322 email regexes with `\xHH` escapes and `(?!...)` lookaheads).
+fn c_pcre_anchored_regex_keep(raw: &str) -> Option<CharSet> {
+    let pat = raw.trim();
+    if pat.len() < 4 {
+        return None;
+    }
+    let delim = pat.as_bytes()[0];
+    if !matches!(delim, b'/' | b'#' | b'~') {
+        return None;
+    }
+    let last_pos = pat[1..].rfind(delim as char)?;
+    let flags = &pat[1 + last_pos + 1..];
+    if !flags
+        .chars()
+        .all(|c| matches!(c, 'i' | 'm' | 's' | 'u' | 'x' | 'g' | 'D' | 'A' | 'U' | 'S'))
+    {
+        return None;
+    }
+    let inner = &pat[1..1 + last_pos];
+    let after_prefix = inner
+        .strip_prefix('^')
+        .or_else(|| inner.strip_prefix("\\A"))?;
+    let body = after_prefix
+        .strip_suffix('$')
+        .or_else(|| after_prefix.strip_suffix("\\z"))?;
+
+    let b = body.as_bytes();
+    let mut i = 0usize;
+    let mut allowed = CharSet::EMPTY;
+    while i < b.len() {
+        // Skip zero-width lookahead/lookbehind assertions `(?!...)`, `(?=...)`.
+        if i + 2 < b.len() && b[i] == b'(' && b[i + 1] == b'?' && matches!(b[i + 2], b'!' | b'=') {
+            let mut depth = 1usize;
+            i += 3;
+            let mut in_cls = false;
+            while i < b.len() && depth > 0 {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if in_cls {
+                    if b[i] == b']' {
+                        in_cls = false;
+                    }
+                } else {
+                    match b[i] {
+                        b'[' => in_cls = true,
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Skip non-capturing group prefix `(?:`.
+        if i + 2 < b.len() && b[i] == b'(' && b[i + 1] == b'?' && b[i + 2] == b':' {
+            i += 3;
+            continue;
+        }
+        match b[i] {
+            b'.' => return Some(CharSet::ALL),
+            b'\\' => {
+                let (cs, next_i) = parse_pcre_escape(b, i);
+                allowed = allowed.union(cs);
+                i = next_i;
+            }
+            b'[' => {
+                i += 1;
+                let negated = i < b.len() && b[i] == b'^';
+                if negated {
+                    i += 1;
+                }
+                let mut cls = CharSet::EMPTY;
+                while i < b.len() && b[i] != b']' {
+                    if let Some((start_b, after_start)) = parse_pcre_class_atom(b, i) {
+                        if after_start + 1 < b.len()
+                            && b[after_start] == b'-'
+                            && b[after_start + 1] != b']'
+                            && let Some((end_b, after_end)) =
+                                parse_pcre_class_atom(b, after_start + 1)
+                        {
+                            if start_b <= end_b {
+                                for byte in start_b..=end_b {
+                                    if byte > 0 && byte < 128 {
+                                        cls = cls.union(CharSet::from_char(byte as char));
+                                    }
+                                }
+                            } else {
+                                cls = CharSet::ALL;
+                            }
+                            i = after_end;
+                            continue;
+                        }
+                        if start_b > 0 && start_b < 128 {
+                            cls = cls.union(CharSet::from_char(start_b as char));
+                        }
+                        i = after_start;
+                    } else if b[i] == b'\\' {
+                        let (cs, next_i) = parse_pcre_escape(b, i);
+                        cls = cls.union(cs);
+                        i = next_i;
+                    } else {
+                        cls = cls.union(CharSet::from_char(b[i] as char));
+                        i += 1;
+                    }
+                }
+                if i < b.len() && b[i] == b']' {
+                    i += 1;
+                } else {
+                    return Some(CharSet::ALL);
+                }
+                if negated {
+                    allowed = allowed.union(CharSet::ALL.difference(cls));
+                } else {
+                    allowed = allowed.union(cls);
+                }
+            }
+            b'*' | b'+' | b'?' | b'(' | b')' | b'|' | b'^' | b'$' => i += 1,
+            b'{' => {
+                while i < b.len() && b[i] != b'}' {
+                    i += 1;
+                }
+                if i < b.len() {
+                    i += 1;
+                }
+            }
+            c => {
+                allowed = allowed.union(CharSet::from_char(c as char));
+                i += 1;
+            }
+        }
+    }
+    Some(allowed)
+}
+
+fn parse_pcre_hex_byte(b: &[u8], i: usize) -> Option<(u8, usize)> {
+    if i + 3 < b.len() && b[i] == b'\\' && b[i + 1] == b'x' {
+        let hi = (b[i + 2] as char).to_digit(16)?;
+        let lo = (b[i + 3] as char).to_digit(16)?;
+        return Some((((hi << 4) | lo) as u8, i + 4));
+    }
+    None
+}
+
+fn parse_pcre_class_atom(b: &[u8], i: usize) -> Option<(u8, usize)> {
+    if let Some(hex) = parse_pcre_hex_byte(b, i) {
+        return Some(hex);
+    }
+    if b[i] == b'\\' && i + 1 < b.len() {
+        return match b[i + 1] {
+            b'd' | b'w' | b's' | b'D' | b'W' | b'S' | b'p' | b'P' => None,
+            b'n' => Some((b'\n', i + 2)),
+            b'r' => Some((b'\r', i + 2)),
+            b't' => Some((b'\t', i + 2)),
+            c => Some((c, i + 2)),
+        };
+    }
+    Some((b[i], i + 1))
+}
+
+fn parse_pcre_escape(b: &[u8], i: usize) -> (CharSet, usize) {
+    if let Some((byte, next_i)) = parse_pcre_hex_byte(b, i) {
+        let cs = if byte > 0 && byte < 128 {
+            CharSet::from_char(byte as char)
+        } else {
+            CharSet::EMPTY
+        };
+        return (cs, next_i);
+    }
+    if i + 1 >= b.len() {
+        return (CharSet::ALL, b.len());
+    }
+    match b[i + 1] {
+        b'd' => (CharSet::DIGIT, i + 2),
+        b'w' => (CharSet::ALNUM.union(CharSet::PUNCT_SAFE), i + 2),
+        b's' => (CharSet::SPACE.union(CharSet::NEWLINE), i + 2),
+        b'D' | b'W' | b'S' => (CharSet::ALL, i + 2),
+        b'n' | b'r' => (CharSet::NEWLINE, i + 2),
+        b't' => (CharSet::SPACE, i + 2),
+        b'p' if i + 2 < b.len() => match b[i + 2] {
+            b'L' | b'N' => (CharSet::ALNUM, i + 3),
+            _ => (CharSet::ALL, i + 3),
+        },
+        c => (CharSet::from_char(c as char), i + 2),
+    }
+}
+
+fn collect_c_short_str_args(stmts: &[HirStmt], out: &mut String) {
+    for st in stmts {
+        match st {
+            HirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_c_short_str_args(then_body, out);
+                collect_c_short_str_args(else_body, out);
+            }
+            HirStmt::Expr {
+                expr: HirExpr::Call { args, .. },
+                ..
+            } => {
+                for a in args {
+                    if let HirExpr::Lit {
+                        value: HirLiteral::Str(s),
+                        ..
+                    } = &a.value
+                        && s.len() <= 4
+                    {
+                        out.push_str(s);
+                    }
+                }
+            }
+            HirStmt::Block { stmts: inner, .. } => collect_c_short_str_args(inner, out),
+            _ => {}
+        }
+    }
+}
+
+fn extract_c_ascii_percent_encode_keep(stmts: &[HirStmt], in_loop: bool) -> Option<CharSet> {
+    for st in stmts {
+        match st {
+            HirStmt::Loop { body, .. } => {
+                if let Some(k) = extract_c_ascii_percent_encode_keep(body, true) {
+                    return Some(k);
+                }
+            }
+            HirStmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } if in_loop => {
+                if stmts_write_char_lit(then_body, '%')
+                    && let Some(c_var) = find_c_char_cmp_var(cond)
+                {
+                    let mut keep = CharSet::EMPTY;
+                    for b in 1u8..128 {
+                        let enc_t = eval_c_char_pred(cond, &c_var, b, true);
+                        let enc_f = eval_c_char_pred(cond, &c_var, b, false);
+                        if enc_t == Some(false) || enc_f == Some(false) {
+                            keep = keep.union(CharSet::from_char(b as char));
+                        }
+                    }
+                    return Some(keep);
+                }
+                if let Some(k) = extract_c_ascii_percent_encode_keep(else_body, in_loop) {
+                    return Some(k);
+                }
+            }
+            HirStmt::Block { stmts: inner, .. } => {
+                if let Some(k) = extract_c_ascii_percent_encode_keep(inner, in_loop) {
+                    return Some(k);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn stmts_write_char_lit(stmts: &[HirStmt], ch: char) -> bool {
+    for st in stmts {
+        match st {
+            HirStmt::Assign { value, .. } => {
+                if extract_c_char_lit(value) == Some(ch) {
+                    return true;
+                }
+            }
+            HirStmt::Block { stmts: inner, .. } if stmts_write_char_lit(inner, ch) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn find_c_char_cmp_var(expr: &HirExpr) -> Option<String> {
+    match expr {
+        HirExpr::Binary {
+            op: BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge | BinOp::Eq | BinOp::Ne,
+            left,
+            right,
+            ..
+        } => {
+            if let HirExpr::Ident { name, .. } = left.as_ref()
+                && extract_c_char_lit(right).is_some()
+            {
+                return Some(name.clone());
+            }
+            None
+        }
+        HirExpr::Binary {
+            op: BinOp::And | BinOp::Or,
+            left,
+            right,
+            ..
+        } => find_c_char_cmp_var(left).or_else(|| find_c_char_cmp_var(right)),
+        HirExpr::Unary { operand: inner, .. } => find_c_char_cmp_var(inner),
+        _ => None,
+    }
+}
+
+fn eval_c_char_pred(expr: &HirExpr, c_var: &str, byte: u8, aux_bool: bool) -> Option<bool> {
+    match expr {
+        HirExpr::Binary {
+            op: BinOp::And,
+            left,
+            right,
+            ..
+        } => Some(
+            eval_c_char_pred(left, c_var, byte, aux_bool)?
+                && eval_c_char_pred(right, c_var, byte, aux_bool)?,
+        ),
+        HirExpr::Binary {
+            op: BinOp::Or,
+            left,
+            right,
+            ..
+        } => Some(
+            eval_c_char_pred(left, c_var, byte, aux_bool)?
+                || eval_c_char_pred(right, c_var, byte, aux_bool)?,
+        ),
+        HirExpr::Unary {
+            op: UnaryOp::Not,
+            operand: inner,
+            ..
+        } => Some(!eval_c_char_pred(inner, c_var, byte, aux_bool)?),
+        HirExpr::Ident { name, .. } if name != c_var => Some(aux_bool),
+        HirExpr::Binary {
+            op, left, right, ..
+        } => {
+            if let HirExpr::Ident { name, .. } = left.as_ref()
+                && name == c_var
+                && let Some(ch) = extract_c_char_lit(right)
+            {
+                let rhs = ch as u8;
+                return match op {
+                    BinOp::Lt => Some(byte < rhs),
+                    BinOp::Le => Some(byte <= rhs),
+                    BinOp::Gt => Some(byte > rhs),
+                    BinOp::Ge => Some(byte >= rhs),
+                    BinOp::Eq => Some(byte == rhs),
+                    BinOp::Ne => Some(byte != rhs),
+                    _ => None,
+                };
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn c_body_wraps_entity_amp_semi(stmts: &[HirStmt]) -> bool {
+    let mut saw_amp = false;
+    let mut saw_semi = false;
+    scan_c_amp_semi_writes(stmts, &mut saw_amp, &mut saw_semi);
+    saw_amp && saw_semi
+}
+
+fn scan_c_amp_semi_writes(stmts: &[HirStmt], saw_amp: &mut bool, saw_semi: &mut bool) {
+    for st in stmts {
+        match st {
+            HirStmt::Assign { value, .. }
+            | HirStmt::VarDecl {
+                init: Some(value), ..
+            } => {
+                if extract_c_char_lit(value) == Some('&') {
+                    *saw_amp = true;
+                } else if extract_c_char_lit(value) == Some(';') {
+                    *saw_semi = true;
+                }
+            }
+            HirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                scan_c_amp_semi_writes(then_body, saw_amp, saw_semi);
+                scan_c_amp_semi_writes(else_body, saw_amp, saw_semi);
+            }
+            HirStmt::Loop { body, .. } | HirStmt::Block { stmts: body, .. } => {
+                scan_c_amp_semi_writes(body, saw_amp, saw_semi);
+            }
+            HirStmt::Switch { arms, default, .. } => {
+                for c in arms {
+                    scan_c_amp_semi_writes(&c.body, saw_amp, saw_semi);
+                }
+                scan_c_amp_semi_writes(default, saw_amp, saw_semi);
+            }
+            HirStmt::Label {
+                stmt: Some(inner), ..
+            } => {
+                scan_c_amp_semi_writes(std::slice::from_ref(inner.as_ref()), saw_amp, saw_semi);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Returns `true` iff a C function body explicitly writes `'\''` outside loops (e.g. `php_escape_shell_arg`
+/// wrapping the entire output string in opening and closing single quotes, which makes it a shell
+/// quoting escaper rather than an unquoted metacharacter stripper).
+fn c_body_wraps_output_in_single_quotes(stmts: &[HirStmt]) -> bool {
+    let mut sq_writes = 0usize;
+    for st in stmts {
+        match st {
+            HirStmt::Assign { value, .. }
+            | HirStmt::VarDecl {
+                init: Some(value), ..
+            } => {
+                if extract_c_char_lit(value) == Some('\'') {
+                    sq_writes += 1;
+                }
+            }
+            HirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } if c_body_wraps_output_in_single_quotes(then_body)
+                || c_body_wraps_output_in_single_quotes(else_body) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    sq_writes >= 2
+}
+
+/// Returns `true` iff a C filter handler branches on a bitwise-AND flag mask (`if (flags & MASK)`),
+/// meaning its runtime character-escaping set varies dynamically with the caller's optional flags
+/// argument and cannot be summarized as a single flag-independent constant mask.
+fn c_body_has_flag_bitand_branch(stmts: &[HirStmt]) -> bool {
+    for st in stmts {
+        match st {
+            HirStmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                if expr_has_bitand_ident(cond) {
+                    return true;
+                }
+                if c_body_has_flag_bitand_branch(then_body)
+                    || c_body_has_flag_bitand_branch(else_body)
+                {
+                    return true;
+                }
+            }
+            HirStmt::Block { stmts: inner, .. } | HirStmt::Loop { body: inner, .. }
+                if c_body_has_flag_bitand_branch(inner) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn expr_has_bitand_ident(expr: &HirExpr) -> bool {
+    match expr {
+        HirExpr::Binary {
+            op: BinOp::BitAnd,
+            left,
+            right,
+            ..
+        } => {
+            matches!(left.as_ref(), HirExpr::Ident { .. })
+                && matches!(right.as_ref(), HirExpr::Ident { .. })
+        }
+        HirExpr::Unary { operand, .. } => expr_has_bitand_ident(operand),
+        HirExpr::Binary { left, right, .. } => {
+            expr_has_bitand_ident(left) || expr_has_bitand_ident(right)
+        }
+        _ => false,
+    }
+}
+
+/// Splits top-level column-0 `{ ... }` C function blocks that were skipped by whole-file parsing
+/// (e.g. due to earlier macro syntax), expands `#define` parameter & string macros, and returns
+/// standalone C function chunks ready for Ironoak's real C parser.
+fn extract_c_top_level_fn_chunks(
+    src: &str,
+    existing_fns: &BTreeSet<String>,
+    param_macros: &BTreeMap<String, String>,
+    str_macros: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut chunks = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i] == "{" {
+            // Find the non-empty, non-preprocessor header line immediately preceding `{`.
+            let mut h = i;
+            let mut hdr_line: Option<usize> = None;
+            while h > 0 {
+                h -= 1;
+                let lt = lines[h].trim();
+                if lt.is_empty()
+                    || lt.starts_with('#')
+                    || lt.starts_with("/*")
+                    || lt.starts_with('*')
+                    || lt.starts_with("//")
+                {
+                    continue;
+                }
+                hdr_line = Some(h);
+                break;
+            }
+            // Find matching column-0 `}`.
+            let mut end = i + 1;
+            while end < lines.len() && lines[end] != "}" {
+                end += 1;
+            }
+            if let Some(hl) = hdr_line
+                && end < lines.len()
+                && end - i <= 200
+            {
+                let hdr = lines[hl].trim();
+                if hdr.contains('(') && !hdr.ends_with(';') && !hdr.contains('=') {
+                    let fname = extract_c_header_fn_name(hdr);
+                    if !fname.is_empty() && !existing_fns.contains(&fname) {
+                        let mut raw = String::new();
+                        raw.push_str(hdr);
+                        raw.push('\n');
+                        for line in &lines[i..=end] {
+                            raw.push_str(line);
+                            raw.push('\n');
+                        }
+                        let mut expanded = raw;
+                        for (k, v) in param_macros {
+                            if expanded.contains(k.as_str()) {
+                                expanded = expanded.replace(k.as_str(), v.as_str());
+                            }
+                        }
+                        for (k, v) in str_macros {
+                            if k.len() >= 4
+                                && k.bytes().all(|b| {
+                                    b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'
+                                })
+                                && expanded.contains(k.as_str())
+                            {
+                                let escaped = escape_c_str_literal(v);
+                                expanded = replace_whole_c_ident(&expanded, k, &escaped);
+                            }
+                        }
+                        chunks.push(expanded);
+                    }
+                }
+            }
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    chunks
+}
+
+fn extract_c_header_fn_name(hdr: &str) -> String {
+    let Some(lp) = hdr.find('(') else {
+        return String::new();
+    };
+    let before = hdr[..lp].trim_end();
+    let ns = before
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map(|p| p + 1)
+        .unwrap_or(0);
+    let cand = &before[ns..];
+    // Handle `PHP_FUNCTION(name)` macro headers where `name` is inside `(...)`.
+    if is_php_c_export_macro(cand) {
+        let after = &hdr[lp + 1..];
+        if let Some(rp) = after.find(')') {
+            let inner = after[..rp].trim();
+            if !inner.is_empty()
+                && inner
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return inner.to_string();
+            }
+        }
+    }
+    cand.to_string()
+}
+
+fn escape_c_str_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn replace_whole_c_ident(src: &str, ident: &str, repl: &str) -> String {
+    let bytes = src.as_bytes();
+    let ib = ident.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if in_str {
+            let c = bytes[i];
+            out.push(c as char);
+            if c == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                out.push(bytes[i] as char);
+            } else if c == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(ib) {
+            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let next_i = i + ib.len();
+            let next_ok = next_i >= bytes.len()
+                || !(bytes[next_i].is_ascii_alphanumeric() || bytes[next_i] == b'_');
+            if prev_ok && next_ok {
+                out.push_str(repl);
+                i = next_i;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
     }
     out
 }

@@ -50,10 +50,16 @@ pub enum FmtSlotKind {
 }
 
 /// M2a: Parse a printf/Python-style format string literal into literal segments and `%` slots.
-pub fn parse_format_literal(fmt: &str) -> Option<(Vec<String>, Vec<FmtSlotKind>)> {
+/// Parse a `%` format literal into `(literal_parts, slot_kinds, arg_indices)`, honoring POSIX.1-2008
+/// positional specifiers (`%1$s`, `%2$d`) so argument slots never misalign.
+pub fn parse_format_literal_indexed(
+    fmt: &str,
+) -> Option<(Vec<String>, Vec<FmtSlotKind>, Vec<usize>)> {
     let bytes = fmt.as_bytes();
     let mut lits = Vec::new();
     let mut slots = Vec::new();
+    let mut arg_indices = Vec::new();
+    let mut seq_idx = 0usize;
     let mut cur = String::new();
     let mut i = 0;
 
@@ -66,13 +72,25 @@ pub fn parse_format_literal(fmt: &str) -> Option<(Vec<String>, Vec<FmtSlotKind>)
             }
             let start = i;
             i += 1;
+            let mut explicit_arg: Option<usize> = None;
+            let pos_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i > pos_start && i < bytes.len() && bytes[i] == b'$' {
+                if let Ok(n) = fmt[pos_start..i].parse::<usize>()
+                    && n >= 1
+                {
+                    explicit_arg = Some(n - 1);
+                }
+                i += 1;
+            } else {
+                i = pos_start;
+            }
             while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0') {
                 i += 1;
             }
             while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i < bytes.len() && bytes[i] == b'$' {
                 i += 1;
             }
             if i < bytes.len() && bytes[i] == b'.' {
@@ -102,6 +120,15 @@ pub fn parse_format_literal(fmt: &str) -> Option<(Vec<String>, Vec<FmtSlotKind>)
                 if let Some(k) = kind {
                     lits.push(std::mem::take(&mut cur));
                     slots.push(k);
+                    let a_idx = match explicit_arg {
+                        Some(p) => p,
+                        None => {
+                            let cur_seq = seq_idx;
+                            seq_idx += 1;
+                            cur_seq
+                        }
+                    };
+                    arg_indices.push(a_idx);
                     i += 1;
                     continue;
                 }
@@ -117,6 +144,11 @@ pub fn parse_format_literal(fmt: &str) -> Option<(Vec<String>, Vec<FmtSlotKind>)
         return None;
     }
     lits.push(cur);
+    Some((lits, slots, arg_indices))
+}
+
+pub fn parse_format_literal(fmt: &str) -> Option<(Vec<String>, Vec<FmtSlotKind>)> {
+    let (lits, slots, _) = parse_format_literal_indexed(fmt)?;
     Some((lits, slots))
 }
 
@@ -284,7 +316,7 @@ pub fn apply_format_dict(
 
 /// Apply M2a format-string literal algebra to produce a `StringTemplate` from `(fmt, args)`.
 pub fn apply_format_template(fmt: &str, args: &[AbstractVal]) -> Option<StringTemplate> {
-    let (lits, slots) = parse_format_literal(fmt)?;
+    let (lits, slots, arg_indices) = parse_format_literal_indexed(fmt)?;
     if args.is_empty() {
         return None;
     }
@@ -293,7 +325,8 @@ pub fn apply_format_template(fmt: &str, args: &[AbstractVal]) -> Option<StringTe
         if !lits[idx].is_empty() {
             segs.push(TemplateSeg::Lit(lits[idx].clone()));
         }
-        let arg = args.get(idx).or_else(|| args.last())?;
+        let a_idx = arg_indices.get(idx).copied().unwrap_or(idx);
+        let arg = args.get(a_idx).or_else(|| args.last())?;
         match slot {
             FmtSlotKind::Numeric => {
                 if let Some(n) = arg.num.as_exact() {
@@ -568,14 +601,17 @@ pub fn check_sql_template_breakout(tpl: &StringTemplate, span: Span, out: &mut V
         let cs = alpha.may;
         let probe = match qctx {
             QuoteCtx::SingleQuoted => {
-                if cs.contains(CharSet::SINGLE_QUOTE)
-                    && cs.contains(CharSet::SPACE)
-                    && !excluded.contains("'")
-                {
-                    if quoted_table_slot {
-                        Some("tbl WHERE '1'='1")
+                if cs.contains(CharSet::SINGLE_QUOTE) && !excluded.contains("'") {
+                    if cs.contains(CharSet::SPACE) {
+                        if quoted_table_slot {
+                            Some("tbl WHERE '1'='1")
+                        } else {
+                            Some("x' OR '1'='1")
+                        }
+                    } else if !quoted_table_slot && cs.contains(CharSet::PIPE) {
+                        Some("x'||'1")
                     } else {
-                        Some("x' OR '1'='1")
+                        None
                     }
                 } else {
                     None
@@ -1206,6 +1242,7 @@ pub fn check_php_html_echo(val: &AbstractVal, span: Span, source: &str, out: &mu
     // Compute charset strictly from unescaped external holes (NEVER union constant HTML
     // literals like `"<div "` into the hole charset, so `(int)`/`(float)` casts stay `NUMERIC`!).
     let mut echo_lit_before_hole = String::new();
+    let mut echo_lit_after_hole = String::new();
     let cs = match &val.str_val {
         StringTemplate::Template(segs) => {
             let mut acc = CharSet::EMPTY;
@@ -1213,6 +1250,9 @@ pub fn check_php_html_echo(val: &AbstractVal, span: Span, source: &str, out: &mu
             for seg in segs {
                 match seg {
                     TemplateSeg::Lit(s) if !seen_hole => echo_lit_before_hole.push_str(s),
+                    TemplateSeg::Lit(s) if echo_lit_after_hole.is_empty() => {
+                        echo_lit_after_hole.push_str(s)
+                    }
                     TemplateSeg::Hole {
                         alphabet,
                         provenance,
@@ -1352,7 +1392,14 @@ pub fn check_php_html_echo(val: &AbstractVal, span: Span, source: &str, out: &mu
             }
             QuoteCtx::SingleQuoted => cs.contains(CharSet::SINGLE_QUOTE),
             QuoteCtx::Unquoted => {
-                cs.intersects(CharSet::SPACE.union(CharSet::GT).union(CharSet::LT))
+                // Handle nested double-quoted JS inside double-quoted event handler
+                // (`<div onmouseover="x="` . $tainted . `">`) where even quote count made
+                // `quote_context_before` see `Unquoted` even though `"` directly brackets the hole.
+                if tag_tail.ends_with('"') && echo_lit_after_hole.starts_with('"') {
+                    cs.contains(CharSet::DOUBLE_QUOTE)
+                } else {
+                    cs.intersects(CharSet::SPACE.union(CharSet::GT).union(CharSet::LT))
+                }
             }
         }
     } else {

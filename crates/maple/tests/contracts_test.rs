@@ -1053,3 +1053,243 @@ func GoodFixedHost(r *http.Request) {
         ssrf_rep.findings
     );
 }
+
+#[test]
+fn loop34_c_extension_compiler_and_python_redirect_opener_ssrf() {
+    let base_cfg = ScanConfig::default();
+
+    // 1. Synthetic PHP C extension exercising Rules C1 (switch), C3 (allowlist + anchored PCRE),
+    //    C4 (percent-encoding), quote-wrapping exclusion, flag-dependent exclusion, and 3-tuple
+    //    dispatch tables — using synthetic C function names (zero hardcoded stdlib names!).
+    let c_ext_graph = build_from_memory(
+        vec![
+            (
+                "ext/demo/escapers.c".to_string(),
+                "c",
+                r#"
+static char *demo_slash_impl(const char *s, int len) {
+    char *out = 0;
+    int i;
+    for (i = 0; i < len; i++) {
+        switch (s[i]) {
+            case '\'':
+            case '\"':
+            case '\\':
+            case '\0':
+                out[i] = '\\';
+                break;
+        }
+    }
+    return out;
+}
+
+static char *demo_wrap_single_quote(const char *s, int len) {
+    char *out = 0;
+    int i = 0;
+    out[i++] = '\'';
+    while (i < len) {
+        switch (s[i]) {
+            case '\'':
+            case '\"':
+            case '\\':
+                out[i++] = '\\';
+                break;
+        }
+    }
+    out[i++] = '\'';
+    return out;
+}
+
+static void demo_allow_email_chars(char *val) {
+    const unsigned char allowed[] = "abcdefghijklmnopqrstuvwxyz0123456789'!#$%&*+=@.-";
+    (void)allowed;
+}
+
+static void demo_validate_email_pcre(char *val, int flags) {
+    const char re0[] = "/^(?!.*foo)(?:[\\x21\\x23-\\x27a-z0-9]+|(?:\\x22(?:\\x5C[\\x00-\\x7F])*\\x22))@[a-z0-9.]+$/iDu";
+    const char re1[] = "/^(?!.*foo)(?:[\\x21\\x23-\\x27a-z0-9]+|(?:\\x22(?:\\x5C[\\x00-\\x7F])*\\x22))@[a-z0-9.]+$/iD";
+    const char *re = (flags & 1) ? re0 : re1;
+    (void)re;
+}
+
+static void demo_flag_dependent_table(char *val, int flags) {
+    unsigned char enc[256] = {0};
+    enc['<'] = enc['>'] = enc['&'] = enc['\''] = enc['"'] = 1;
+    if (flags & FLAG_NO_QUOTES) {
+        enc['\''] = enc['"'] = 0;
+    }
+}
+
+typedef struct { const char *name; int id; void (*fn)(char *, int); } demo_entry;
+static const demo_entry demo_tbl[] = {
+    { "email", DEMO_CLEAN_EMAIL, demo_allow_email_chars },
+    { "vemail", DEMO_CHECK_EMAIL, demo_validate_email_pcre },
+    { "spec", DEMO_FLAG_SPEC, demo_flag_dependent_table },
+};
+
+static void demo_dispatch_helper(char *val, int id) {
+    (void)demo_tbl;
+    (void)val;
+    (void)id;
+}
+
+PHP_FUNCTION(demo_slashes) {
+    char *r = demo_slash_impl(s, n);
+    RETURN_STR(r);
+}
+
+PHP_FUNCTION(demo_shell_wrap) {
+    char *r = demo_wrap_single_quote(s, n);
+    RETURN_STR(r);
+}
+
+PHP_FUNCTION(demo_filter) {
+    demo_dispatch_helper(val, id);
+}
+"#
+                .to_string(),
+            ),
+            (
+                "pylib/fetcher.py".to_string(),
+                "python",
+                r#"
+class RedirFollow:
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return newurl
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        if "location" in headers:
+            newurl = headers["location"]
+        return self.redirect_request(req, fp, code, msg, headers, newurl)
+
+class NetDirector:
+    def add_handler(self, handler):
+        self.handlers.append(handler)
+    def open(self, fullurl, data=None):
+        return self._open(fullurl)
+
+def make_director():
+    opener = NetDirector()
+    for klass in [RedirFollow]:
+        opener.add_handler(klass())
+    return opener
+
+def fetch_url(url, data=None):
+    opener = make_director()
+    return opener.open(url, data)
+"#
+                .to_string(),
+            ),
+        ],
+        &base_cfg,
+    );
+    let arch = compile_graph(&c_ext_graph, None, None, None, "demo");
+
+    // Rule C1: `php::demo_slashes` escapes `'`, `"`, `\` and keeps `<`, `>`, `;`.
+    let sl = arch
+        .lookup("php", CONTRACT_KIND_MODULE_FN, "php", "demo_slashes", 1)
+        .expect("demo_slashes compiled from C switch loop");
+    assert_ne!(sl.flags & FLAG_PROVEN_SANITIZER, 0);
+    assert_eq!(sl.keep_may_bits() & (1 << 2), 0, "SINGLE_QUOTE escaped");
+    assert_eq!(sl.keep_may_bits() & (1 << 3), 0, "DOUBLE_QUOTE escaped");
+    assert_ne!(sl.keep_may_bits() & (1 << 5), 0, "LT survives");
+
+    // Quote-wrapping escaper MUST be excluded (no false positive on single-quoted shell wrapper).
+    assert!(
+        arch.lookup("php", CONTRACT_KIND_MODULE_FN, "php", "demo_shell_wrap", 1)
+            .is_none(),
+        "quote-wrapping C escaper must not emit raw char mask"
+    );
+
+    // Rule C3 dispatch table: allowlist & PCRE validator emitted, flag-dependent table excluded!
+    let em = arch
+        .lookup(
+            "php",
+            CONTRACT_KIND_MODULE_FN,
+            "DEMO_CLEAN_EMAIL",
+            "demo_filter",
+            2,
+        )
+        .expect("DEMO_CLEAN_EMAIL dispatch entry compiled");
+    assert_ne!(em.keep_may_bits() & (1 << 2), 0, "email keeps SINGLE_QUOTE");
+    assert_eq!(
+        em.keep_may_bits() & (1 << 3),
+        0,
+        "email strips DOUBLE_QUOTE"
+    );
+    assert_eq!(em.keep_may_bits() & (1 << 5), 0, "email strips LT");
+
+    let vem = arch
+        .lookup(
+            "php",
+            CONTRACT_KIND_MODULE_FN,
+            "DEMO_CHECK_EMAIL",
+            "demo_filter",
+            2,
+        )
+        .expect("DEMO_CHECK_EMAIL PCRE validator compiled");
+    assert_ne!(vem.flags & FLAG_PROVEN_PASSTHROUGH, 0);
+    assert_eq!(vem.keep_may_bits(), 0xFFFF);
+
+    assert!(
+        arch.lookup(
+            "php",
+            CONTRACT_KIND_MODULE_FN,
+            "DEMO_FLAG_SPEC",
+            "demo_filter",
+            2
+        )
+        .is_none(),
+        "flag-dependent C 256-table handler must be excluded"
+    );
+
+    // Mechanical Python RFC 9110 RedirectHandler -> OpenerFactory -> fetch_url SSRF.
+    let f_ssrf = arch
+        .lookup(
+            "python",
+            CONTRACT_KIND_MODULE_FN,
+            "pylib.fetcher",
+            "fetch_url",
+            1,
+        )
+        .expect("fetch_url SSRF compiled mechanically from RFC 9110 location redirect handler");
+    assert_ne!(f_ssrf.sink_effects & SINK_SSRF, 0);
+    assert_eq!(f_ssrf.sink_param_mask, 1);
+
+    // 2. Embedded `stdlib_frameworks.mapc` Loop 34 assertions.
+    let embedded = default_embedded_contracts();
+    for (qual, name, arity) in [
+        ("php", "addslashes", 1),
+        ("php", "htmlspecialchars", 1),
+        ("php", "htmlentities", 1),
+        ("php", "urlencode", 1),
+        ("php", "escapeshellcmd", 1),
+        ("FILTER_SANITIZE_EMAIL", "filter_var", 2),
+        ("FILTER_SANITIZE_NUMBER_INT", "filter_var", 2),
+        ("FILTER_SANITIZE_NUMBER_FLOAT", "filter_var", 2),
+        ("FILTER_VALIDATE_EMAIL", "filter_var", 2),
+    ] {
+        assert!(
+            embedded
+                .lookup("php", CONTRACT_KIND_MODULE_FN, qual, name, arity)
+                .is_some(),
+            "embedded archive must contain PHP {qual}::{name}/{arity}"
+        );
+    }
+    assert!(
+        embedded
+            .lookup("php", CONTRACT_KIND_MODULE_FN, "php", "escapeshellarg", 1)
+            .is_none(),
+        "embedded archive must exclude quote-wrapping escapeshellarg"
+    );
+    let py_urlopen = embedded
+        .lookup(
+            "python",
+            CONTRACT_KIND_MODULE_FN,
+            "urllib.request",
+            "urlopen",
+            1,
+        )
+        .expect("embedded archive must contain urllib.request.urlopen");
+    assert_ne!(py_urlopen.sink_effects & SINK_SSRF, 0);
+}

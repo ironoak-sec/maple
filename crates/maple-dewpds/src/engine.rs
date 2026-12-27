@@ -32,7 +32,7 @@ use maple_core::{
     SINK_XSS_HTML, ScanConfig, ViolationKind,
 };
 
-use crate::contracts::{FileImportMap, resolve_external_contract};
+use crate::contracts::{FileImportMap, resolve_external_contract, resolve_php_builtin_contract};
 use crate::csmi::{
     FmtSlotKind, apply_brace_template, apply_format_dict, apply_format_template,
     check_html_template_breakout, check_html_template_breakout_explicit_html, check_php_html_echo,
@@ -7283,8 +7283,37 @@ fn mark_opaque_predicate_args(
                     .any(|a2| matches!(a2.value, HirExpr::SizeOf { .. })))
             && let Some(v) = env.vars.get_mut(&k)
         {
-            v.str_val = v.str_val.mark_passed_opaque_call();
-            v.opaque_guarded = true;
+            // If this predicate is a mechanically compiled PHP `MAPC1` validator
+            // (e.g. `if (filter_var($x, FILTER_VALIDATE_EMAIL))`), narrow `$x` by its exact
+            // proven `keep_mask` instead of marking `$x` opaquely sanitized!
+            let proven_keep = if let Some(archive) = ctx.contracts
+                && let HirExpr::Ident { name: fn_name, .. } = callee
+            {
+                let const_arg1 = args.get(1).and_then(|a| match &a.value {
+                    HirExpr::Ident { name, .. }
+                        if name.len() >= 4
+                            && !name.starts_with('$')
+                            && name.contains('_')
+                            && name.bytes().all(|b| {
+                                b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'
+                            }) =>
+                    {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                });
+                resolve_php_builtin_contract(archive, ctx.language, fn_name, args.len(), const_arg1)
+                    .filter(|c| c.ret_param_mask != 0)
+                    .map(|c| CharSet(c.keep_may_bits()))
+            } else {
+                None
+            };
+            if let Some(km) = proven_keep {
+                v.str_val = v.str_val.narrow_charset(km);
+            } else {
+                v.str_val = v.str_val.mark_passed_opaque_call();
+                v.opaque_guarded = true;
+            }
         }
     }
     // Chained opaque validation predicate (`schemaValidator.validate(new SchemaInput(data)).isEmpty()`
@@ -13893,6 +13922,32 @@ fn eval_call(
             eff_fn_name,
             arg_vals.len(),
         )
+        .or_else(|| {
+            if recv_expr.is_none() {
+                let const_arg1 = args.get(1).and_then(|a| match &a.value {
+                    HirExpr::Ident { name, .. }
+                        if name.len() >= 4
+                            && !name.starts_with('$')
+                            && name.contains('_')
+                            && name.bytes().all(|b| {
+                                b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'
+                            }) =>
+                    {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                });
+                resolve_php_builtin_contract(
+                    archive,
+                    ctx.language,
+                    eff_fn_name,
+                    arg_vals.len(),
+                    const_arg1,
+                )
+            } else {
+                None
+            }
+        })
     {
         if ctx.emit_findings {
             for av in &arg_vals {
