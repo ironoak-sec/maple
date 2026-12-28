@@ -1728,6 +1728,8 @@ pub fn check_shell_template_breakout(
             QuoteCtx::SingleQuoted => {
                 if cs.contains(CharSet::SINGLE_QUOTE) && cs.contains(CharSet::SEMI) {
                     Some("foo'; id; '")
+                } else if cs.contains(CharSet::SINGLE_QUOTE) && cs.contains(CharSet::PIPE) {
+                    Some("foo'|id|'")
                 } else {
                     None
                 }

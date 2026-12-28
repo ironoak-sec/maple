@@ -9294,3 +9294,115 @@ mysqli_query($conn, $sql);
         r3.findings
     );
 }
+
+#[test]
+fn loop35_servlet_cookie_crlf_requests_ssrf_and_posix_pipe_breakout_controls() {
+    let embedded = maple::default_embedded_contracts();
+    let cfg = ScanConfig {
+        contracts: Some(embedded),
+        ..ScanConfig::default()
+    };
+
+    // 1. Java wildcard `import javax.servlet.http.*;` + `new Cookie("lang", data)` -> `response.addCookie`
+    //    fires CWE-113 on raw external `System.getenv`, 0 FP on constant and URLEncoder.encode!
+    let java_cookie = r#"
+import javax.servlet.http.*;
+import java.net.URLEncoder;
+public class CookieDemo {
+    public void bad(HttpServletResponse response) throws Exception {
+        String data = System.getenv("ADD");
+        Cookie c = new Cookie("lang", data);
+        response.addCookie(c);
+    }
+    public void goodConst(HttpServletResponse response) throws Exception {
+        Cookie c = new Cookie("lang", "en");
+        response.addCookie(c);
+    }
+    public void goodEncoded(HttpServletResponse response) throws Exception {
+        String data = System.getenv("ADD");
+        Cookie c = new Cookie("lang", URLEncoder.encode(data, "UTF-8"));
+        response.addCookie(c);
+    }
+}
+"#;
+    let rj = scan_memory(
+        vec![(
+            "CookieDemo.java".to_string(),
+            "java",
+            java_cookie.to_string(),
+        )],
+        &cfg,
+    );
+    assert_eq!(
+        rj.findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::HttpHeaderInjection)
+            .count(),
+        1,
+        "Expected exact 1 Java Cookie CRLF finding (0 FP on const/URLEncoder); got: {:?}",
+        rj.findings
+    );
+
+    // 2. Python `requests.get(str(data))` SSRF TP + 0 FP on fixed-host URL!
+    let py_ssrf = r#"
+import requests
+def bad_req(request):
+    target = request.GET.get("url", "")
+    requests.get(str(target))
+def good_fixed_host(request):
+    item_id = request.GET.get("id", "")
+    requests.get("https://api.example.com/items/" + str(item_id))
+"#;
+    let rp = scan_memory(
+        vec![("py_ssrf_demo.py".to_string(), "python", py_ssrf.to_string())],
+        &cfg,
+    );
+    assert_eq!(
+        rp.findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::ServerSideRequestForgery)
+            .count(),
+        1,
+        "Expected exact 1 Python requests.get SSRF finding (0 FP on fixed host); got: {:?}",
+        rp.findings
+    );
+
+    // 3. PHP `FILTER_SANITIZE_EMAIL` + `FILTER_VALIDATE_EMAIL` into single-quoted shell `system("ls '$tainted'")`
+    //    breaks out via POSIX zero-space pipe `'|id|'` (CWE-78 TP!), while `addslashes` keeps `/` for `Location:`!
+    let php_shell_and_redir = r#"<?php
+$tainted = $_GET['q'];
+$sanitized = filter_var($tainted, FILTER_SANITIZE_EMAIL);
+if (filter_var($sanitized, FILTER_VALIDATE_EMAIL)) {
+    $tainted = $sanitized;
+} else {
+    $tainted = "";
+}
+$cmd = "ls '" . $tainted . "'";
+system($cmd);
+
+$u = addslashes($_GET['next']);
+header("Location: " . $u);
+?>"#;
+    let rphp = scan_memory(
+        vec![(
+            "php_l35.php".to_string(),
+            "php",
+            php_shell_and_redir.to_string(),
+        )],
+        &cfg,
+    );
+    assert!(
+        rphp.findings
+            .iter()
+            .any(|f| f.violation() == ViolationKind::CommandInjection),
+        "FILTER_SANITIZE_EMAIL retains single quote + pipe -> POSIX CWE-78 TP; got: {:?}",
+        rphp.findings
+    );
+    assert!(
+        rphp.findings
+            .iter()
+            .any(|f| f.violation() == ViolationKind::OpenRedirect),
+        "addslashes preserves forward slash -> CWE-601 OpenRedirect TP; got: {:?}",
+        rphp.findings
+    );
+}

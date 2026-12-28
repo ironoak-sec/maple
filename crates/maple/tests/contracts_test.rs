@@ -12,7 +12,7 @@ use std::sync::Arc;
 use maple::{
     CONTRACT_KIND_CLASS_CTOR, CONTRACT_KIND_MODULE_FN, CONTRACT_KIND_TYPE_METHOD, ContractArchive,
     ContractKey, ContractValue, FLAG_PROVEN_PASSTHROUGH, FLAG_PROVEN_SANITIZER, FLAG_PROVEN_SINK,
-    FLAG_RETURNS_ERR_TUPLE, FLAG_STRIP_SLASH, SINK_INSECURE_COOKIE, SINK_OPEN_REDIRECT,
+    FLAG_RETURNS_ERR_TUPLE, FLAG_STRIP_SLASH, SINK_CRLF, SINK_INSECURE_COOKIE, SINK_OPEN_REDIRECT,
     SINK_PATH_TRAVERSAL, SINK_SSRF, SINK_XSS_HTML, ScanConfig, ViolationKind, build_from_memory,
     default_embedded_contracts, scan_memory,
 };
@@ -1292,4 +1292,190 @@ def fetch_url(url, data=None):
         )
         .expect("embedded archive must contain urllib.request.urlopen");
     assert_ne!(py_urlopen.sink_effects & SINK_SSRF, 0);
+}
+
+#[test]
+fn loop35_java_interface_cha_cookie_crlf_and_python_requests_ssrf() {
+    let base_cfg = ScanConfig::default();
+
+    // 1. Synthetic Java servlet interface + concrete implementation + value-carrier Cookie class,
+    //    plus synthetic Python RedirectMixin subclass + `with` context-manager `api.get(url)` wrapper.
+    let lib_graph = build_from_memory(
+        vec![
+            (
+                "org/example/web/HttpResp.java".to_string(),
+                "java",
+                r#"package org.example.web;
+public interface HttpResp {
+    void addCookie(DemoCookie c);
+    void sendRedirect(String location, int status);
+    default void sendRedirect(String location) {
+        sendRedirect(location, 302);
+    }
+}
+"#
+                .to_string(),
+            ),
+            (
+                "org/example/web/DemoCookie.java".to_string(),
+                "java",
+                r#"package org.example.web;
+public class DemoCookie {
+    private String name;
+    private String value;
+    public DemoCookie(String name, String value) {
+        validate(name);
+        this.name = name;
+        this.value = value;
+    }
+    public String getValue() {
+        return value;
+    }
+}
+"#
+                .to_string(),
+            ),
+            (
+                "org/example/impl/RespImpl.java".to_string(),
+                "java",
+                r#"package org.example.impl;
+import org.example.web.HttpResp;
+import org.example.web.DemoCookie;
+public class RespImpl implements HttpResp {
+    public void addCookie(DemoCookie cookie) {
+        String header = formatCookie(cookie);
+        addHeader("Set-Cookie", header);
+    }
+    public void sendRedirect(String location, int status) {
+        setHeader("Location", location);
+    }
+}
+"#
+                .to_string(),
+            ),
+            (
+                "netpkg/sessions.py".to_string(),
+                "python",
+                r#"
+class RedirectMixin:
+    def get_redirect_target(self, resp):
+        return resp.headers["location"]
+
+class ClientSession(RedirectMixin):
+    def request(self, method, url, **kwargs):
+        req = OutReq(method=method.upper(), url=url)
+        prep = self.prepare(req)
+        return self.send(prep)
+    def get(self, url, **kwargs):
+        return self.request("GET", url, **kwargs)
+"#
+                .to_string(),
+            ),
+            (
+                "netpkg/api.py".to_string(),
+                "python",
+                r#"
+from . import sessions
+
+def request(method, url, **kwargs):
+    with sessions.ClientSession() as s:
+        return s.request(method=method, url=url, **kwargs)
+
+def get(url, **kwargs):
+    return request("get", url, **kwargs)
+"#
+                .to_string(),
+            ),
+            (
+                "netpkg/__init__.py".to_string(),
+                "python",
+                "from .api import get, request\n".to_string(),
+            ),
+        ],
+        &base_cfg,
+    );
+    let arch = compile_graph(&lib_graph, None, None, None, "demo35");
+
+    // Java interface methods compiled mechanically from RespImpl + default overload.
+    let redir1 = arch
+        .lookup(
+            "java",
+            CONTRACT_KIND_TYPE_METHOD,
+            "org.example.web.HttpResp",
+            "sendRedirect",
+            1,
+        )
+        .expect("HttpResp::sendRedirect/1 compiled from default delegation");
+    assert_ne!(redir1.sink_effects & SINK_OPEN_REDIRECT, 0);
+    let cookie_sink = arch
+        .lookup(
+            "java",
+            CONTRACT_KIND_TYPE_METHOD,
+            "org.example.web.HttpResp",
+            "addCookie",
+            1,
+        )
+        .expect("HttpResp::addCookie/1 compiled from RFC 6265 Set-Cookie");
+    assert_ne!(cookie_sink.sink_effects & SINK_CRLF, 0);
+    let cookie_ctor = arch
+        .lookup(
+            "java",
+            CONTRACT_KIND_CLASS_CTOR,
+            "org.example.web",
+            "DemoCookie",
+            2,
+        )
+        .expect("DemoCookie/2 compiled as unvalidated value carrier");
+    assert_eq!(
+        cookie_ctor.ret_param_mask, 0x02,
+        "only unvalidated param 1 (value) must be carried"
+    );
+
+    // Python `netpkg::get` compiled mechanically from RedirectMixin + `with` ScopedResource.
+    let py_get = arch
+        .lookup("python", CONTRACT_KIND_MODULE_FN, "netpkg", "get", 1)
+        .expect("netpkg::get compiled mechanically as SINK_SSRF");
+    assert_ne!(py_get.sink_effects & SINK_SSRF, 0);
+    assert_eq!(py_get.sink_param_mask, 1);
+
+    // 2. Embedded `stdlib_frameworks.mapc` Loop 35 assertions.
+    let embedded = default_embedded_contracts();
+    for pkg in ["javax.servlet.http", "jakarta.servlet.http"] {
+        let iface = format!("{pkg}.HttpServletResponse");
+        assert!(
+            embedded
+                .lookup("java", CONTRACT_KIND_TYPE_METHOD, &iface, "sendRedirect", 1)
+                .is_some_and(|v| (v.sink_effects & SINK_OPEN_REDIRECT) != 0),
+            "embedded archive must contain {iface}::sendRedirect/1"
+        );
+        assert!(
+            embedded
+                .lookup("java", CONTRACT_KIND_TYPE_METHOD, &iface, "addCookie", 1)
+                .is_some_and(|v| (v.sink_effects & SINK_CRLF) != 0),
+            "embedded archive must contain {iface}::addCookie/1"
+        );
+        assert!(
+            embedded
+                .lookup("java", CONTRACT_KIND_CLASS_CTOR, pkg, "Cookie", 2)
+                .is_some_and(|v| v.ret_param_mask == 0x02),
+            "embedded archive must contain {pkg}::Cookie/2 carrying param 1"
+        );
+    }
+    for fn_name in ["get", "post", "put", "delete", "head", "patch"] {
+        assert!(
+            embedded
+                .lookup("python", CONTRACT_KIND_MODULE_FN, "requests", fn_name, 1)
+                .is_some_and(|v| (v.sink_effects & SINK_SSRF) != 0 && v.sink_param_mask == 1),
+            "embedded archive must contain requests::{fn_name} SINK_SSRF"
+        );
+    }
+    // Sound CharSet::SLASH preservation on backslash-only escapers (`addslashes` preserves `/`).
+    let addslashes_v = embedded
+        .lookup("php", CONTRACT_KIND_MODULE_FN, "php", "addslashes", 1)
+        .expect("embedded archive must contain php::addslashes");
+    assert_ne!(
+        addslashes_v.keep_may_bits() & (1 << 14),
+        0,
+        "addslashes escapes backslash only and MUST preserve CharSet::SLASH"
+    );
 }

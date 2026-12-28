@@ -19,13 +19,13 @@ use maple_core::axioms::{
     is_class_ctor_name, is_go_error_ty, is_null_ident, is_receiver_ident,
     is_rfc6265_httponly_or_samesite, is_rfc6265_secure_attr, is_rfc6265_set_cookie_key,
     is_rfc9110_location_header, is_rfc9110_text_html_mime, is_shell_vector_bin,
-    is_shell_vector_flag,
+    is_shell_vector_flag, is_string_type_name,
 };
 use maple_core::{
     CONTRACT_KIND_CLASS_CTOR, CONTRACT_KIND_MODULE_FN, CONTRACT_KIND_TYPE_METHOD, CodeGraph,
     ContractArchive, ContractKey, ContractSymbolMeta, ContractValue, FLAG_PROVEN_PASSTHROUGH,
     FLAG_PROVEN_SANITIZER, FLAG_PROVEN_SINK, FLAG_RETURNS_ERR_TUPLE, FLAG_STRIP_SLASH, GraphFile,
-    SINK_CMDI, SINK_INSECURE_COOKIE, SINK_OPEN_REDIRECT, SINK_PATH_TRAVERSAL, SINK_SSRF,
+    SINK_CMDI, SINK_CRLF, SINK_INSECURE_COOKIE, SINK_OPEN_REDIRECT, SINK_PATH_TRAVERSAL, SINK_SSRF,
     SINK_XSS_HTML, ScanConfig, build_from_paths, collect_paths, contract_lang_id,
 };
 
@@ -203,8 +203,9 @@ impl FileImportMap {
             } else {
                 for n in &imp.names {
                     if n.is_wildcard {
-                        if !mod_matches_in_repo {
-                            out.wildcard_modules.push(raw_mod.to_string());
+                        let clean_wm = raw_mod.trim_end_matches(".*");
+                        if !mod_matches_in_repo && !clean_wm.is_empty() {
+                            out.wildcard_modules.push(clean_wm.to_string());
                         }
                         continue;
                     }
@@ -253,6 +254,16 @@ impl FileImportMap {
                                 local.to_string(),
                                 (clean_mod.to_string(), clean_orig.to_string()),
                             );
+                        }
+                    } else if matches!(lang, "java" | "kotlin") {
+                        if let Some((pkg, leaf)) = raw_mod.rsplit_once('.')
+                            && leaf == orig
+                        {
+                            out.symbol_aliases
+                                .insert(local.to_string(), (pkg.to_string(), leaf.to_string()));
+                        } else {
+                            out.symbol_aliases
+                                .insert(local.to_string(), (raw_mod.to_string(), orig.to_string()));
                         }
                     } else {
                         out.symbol_aliases
@@ -715,6 +726,7 @@ fn compile_graph_with_c(
     let mut direct_html_mime_classes: BTreeSet<(u8, String, String)> = BTreeSet::new();
     let mut non_html_mime_classes: BTreeSet<(u8, String, String)> = BTreeSet::new();
     let mut go_interfaces: BTreeMap<(u8, String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut java_interfaces: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     // Raw Go top-level exported singleton initializers: `(cmod, var_name) -> (init_kind, target_name)`
     // where `init_kind == 0`: `Fn(...)` same-pkg fn call; `init_kind == 1`: `Var.Method(...)` chain.
     let mut go_raw_singletons: Vec<(u8, String, String, Option<String>, String)> = Vec::new();
@@ -792,6 +804,14 @@ fn compile_graph_with_c(
                     }
                     if has_non_html {
                         non_html_mime_classes.insert(ckey);
+                    }
+                } else if gf.language == "java" && cls.methods.iter().any(|m| m.body.is_empty()) {
+                    let iq = join_qual("java", &cmod, &cls.name);
+                    let mset = java_interfaces.entry(iq).or_default();
+                    for m in &cls.methods {
+                        if !m.name.is_empty() {
+                            mset.insert(m.name.clone());
+                        }
                     }
                 }
             }
@@ -976,9 +996,10 @@ fn compile_graph_with_c(
     let go_singletons = resolve_go_singletons(&units, &go_raw_singletons);
 
     // Step 2c: Mechanical Python RFC 9110 Redirect-Handler -> Opener Factory SSRF derivation
-    // (e.g. `HTTPRedirectHandler` reading `"location"` -> `build_opener` -> `OpenerDirector.open` -> `urlopen`).
+    // (e.g. `HTTPRedirectHandler` -> `build_opener` -> `OpenerDirector.open` -> `urlopen`, and
+    // `SessionRedirectMixin` -> `Session(SessionRedirectMixin).request` -> `requests.get`).
     let (py_ssrf_opener_classes, py_factory_ret_class) =
-        detect_py_redirect_opener_factories(&units);
+        detect_py_redirect_opener_factories(&units, &class_bases);
 
     // Step 3: 6-pass bottom-up fixed-point extraction over all units + struct-field sinks + cookie secure fields.
     let mut summaries: Vec<UnitSummary> = vec![UnitSummary::default(); units.len()];
@@ -988,12 +1009,13 @@ fn compile_graph_with_c(
             && u.is_exported
             && let Some(ref cn) = u.class_name
             && py_ssrf_opener_classes.contains(&(u.canonical_mod.clone(), cn.clone()))
-            && !u.params.is_empty()
-            && py_opener_method_dispatches_param0(u.body, &u.params[0].name)
+            && let Some(pidx) =
+                py_opener_method_dispatches_param(u.body, &u.params, u.min_arity as usize)
+            && pidx < 8
         {
             summaries[idx].value = ContractValue {
                 ret_param_mask: 0,
-                sink_param_mask: 1u8 << 0,
+                sink_param_mask: 1u8 << pidx,
                 source_effects: 0,
                 reserved: 0,
                 keep_mask: 0,
@@ -1115,6 +1137,151 @@ fn compile_graph_with_c(
         }
     }
 
+    // Step 3b: Java Interface-to-Implementation Sink Propagation (including `default` interface
+    // methods delegating to abstract interface methods, e.g. Apache Tomcat `Response implements
+    // HttpServletResponse` -> `javax/jakarta.servlet.http.HttpServletResponse::{sendRedirect,addCookie}`).
+    let mut java_iface_entries: Vec<(String, String, u8, u8, ContractValue, String)> = Vec::new();
+    if let Some(java_lid) = contract_lang_id("java") {
+        let mut java_iface_sink_map: BTreeMap<(String, String, u8, u8), (ContractValue, String)> =
+            BTreeMap::new();
+        for (idx, u) in units.iter().enumerate() {
+            if u.lang_id != java_lid
+                || u.kind != CONTRACT_KIND_TYPE_METHOD
+                || !u.is_exported
+                || (summaries[idx].value.sink_effects & (SINK_OPEN_REDIRECT | SINK_CRLF)) == 0
+            {
+                continue;
+            }
+            let Some(ref cn) = u.class_name else {
+                continue;
+            };
+            let ckey = (java_lid, u.canonical_mod.clone(), cn.clone());
+            let Some(bases) = class_bases.get(&ckey) else {
+                continue;
+            };
+            let Some(&fid) = class_file_id.get(&ckey) else {
+                continue;
+            };
+            let imp = &file_imports[fid];
+            let mut val = summaries[idx].value;
+            val.sink_effects &= SINK_OPEN_REDIRECT | SINK_CRLF;
+            if val.sink_effects == 0 || val.sink_param_mask == 0 {
+                continue;
+            }
+            val.provenance_hops = val.provenance_hops.saturating_add(1);
+            for base in bases {
+                let clean = clean_type_name(base);
+                let mut targets = imp.resolve_module_qualifier("java", &clean);
+                if targets.is_empty() && clean.contains('.') {
+                    targets.push(clean.clone());
+                } else if targets.is_empty() && !u.canonical_mod.is_empty() {
+                    targets.push(join_qual("java", &u.canonical_mod, &clean));
+                }
+                for iface_qual in targets {
+                    if let Some(declared) = java_interfaces.get(&iface_qual)
+                        && !declared.contains(&u.name)
+                    {
+                        continue;
+                    }
+                    java_iface_sink_map
+                        .entry((iface_qual, u.name.clone(), u.min_arity, u.max_arity))
+                        .and_modify(|(prev, _)| *prev = prev.join(val))
+                        .or_insert((val, u.rel_source_path.clone()));
+                }
+            }
+        }
+        // Propagate 1 hop across Java `default` interface methods that delegate to another
+        // overload of the same interface (`default void sendRedirect(String l) { sendRedirect(l, SC_FOUND, true); }`).
+        if !java_iface_sink_map.is_empty() {
+            let base_map = java_iface_sink_map.clone();
+            for u in &units {
+                if u.lang_id != java_lid || u.kind != CONTRACT_KIND_TYPE_METHOD || !u.is_exported {
+                    continue;
+                }
+                let Some(ref cn) = u.class_name else {
+                    continue;
+                };
+                let iface_qual = join_qual("java", &u.canonical_mod, cn);
+                if let Some((mut val, rel_p)) =
+                    find_java_default_delegated_sink(u, &iface_qual, &base_map)
+                {
+                    val.provenance_hops = val.provenance_hops.saturating_add(1);
+                    java_iface_sink_map
+                        .entry((iface_qual, u.name.clone(), u.min_arity, u.max_arity))
+                        .and_modify(|(prev, _)| *prev = prev.join(val))
+                        .or_insert((val, rel_p));
+                }
+            }
+            for ((iq, mname, lo, hi), (val, rel_p)) in java_iface_sink_map {
+                java_iface_entries.push((iq, mname, lo, hi, val, rel_p));
+            }
+        }
+    }
+
+    // Step 3c: Java Value-Carrier Constructors (`Cookie(String name, String value)` -> `this.value = value;`
+    // paired with a 0-arg getter returning `value`, with zero validation calls on that parameter before store).
+    let mut java_carrier_ctors: Vec<(String, String, u8, u8, ContractValue, String)> = Vec::new();
+    if let Some(java_lid) = contract_lang_id("java") {
+        let mut class_getter_fields: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        for u in &units {
+            if u.lang_id == java_lid
+                && u.kind == CONTRACT_KIND_TYPE_METHOD
+                && u.is_exported
+                && u.params.is_empty()
+                && u.return_ty.as_deref().is_some_and(|t| {
+                    clean_type_name(t)
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(is_string_type_name)
+                })
+                && let Some(ref cn) = u.class_name
+                && let Some(fld) = extract_java_simple_getter_field(u.body)
+            {
+                class_getter_fields
+                    .entry((u.canonical_mod.clone(), cn.clone()))
+                    .or_default()
+                    .insert(fld);
+            }
+        }
+        for u in &units {
+            if u.lang_id != java_lid
+                || u.kind != CONTRACT_KIND_CLASS_CTOR
+                || !u.is_exported
+                || u.params.is_empty()
+            {
+                continue;
+            }
+            let Some(ref cn) = u.class_name else {
+                continue;
+            };
+            let Some(getters) = class_getter_fields.get(&(u.canonical_mod.clone(), cn.clone()))
+            else {
+                continue;
+            };
+            let mask = extract_java_ctor_unvalidated_carrier_mask(u.body, &u.params, getters);
+            if mask != 0 {
+                let val = ContractValue {
+                    ret_param_mask: mask,
+                    sink_param_mask: 0,
+                    source_effects: 0,
+                    reserved: 0,
+                    keep_mask: CharSet::ALL.0 as u32,
+                    sink_effects: 0,
+                    flags: FLAG_PROVEN_PASSTHROUGH,
+                    provenance_hops: 0,
+                };
+                java_carrier_ctors.push((
+                    u.canonical_mod.clone(),
+                    cn.clone(),
+                    u.min_arity,
+                    u.max_arity,
+                    val,
+                    u.rel_source_path.clone(),
+                ));
+            }
+        }
+    }
+
     // Step 4: Emit strictly qualified records for exported units + HTML-MIME ctors + CHA + Go singletons/interfaces + Python re-exports.
     let mut entries: Vec<(ContractKey, ContractValue, Option<ContractSymbolMeta>)> = Vec::new();
     let mut exported_index: ExportedIndex = BTreeMap::new();
@@ -1157,6 +1324,55 @@ fn compile_graph_with_c(
                     .entry((u.lang_id, u.qualifier.clone(), u.name.clone()))
                     .or_default()
                     .push((u.kind, lo, hi, val));
+            }
+        }
+    }
+
+    // Emit Python HTTP request-wrapper constructors (`urllib.request::Request(url, ...)`)
+    // in modules that own a redirect-following opener class and store param 0 onto `self.<f>`.
+    if let Some(py_lid) = contract_lang_id("python") {
+        let opener_mods: BTreeSet<String> = py_ssrf_opener_classes
+            .iter()
+            .map(|(m, _)| m.clone())
+            .collect();
+        for (lid, cmod, cls_name) in &content_ctor_classes {
+            if *lid != py_lid
+                || !opener_mods.contains(cmod)
+                || py_ssrf_opener_classes.contains(&(cmod.clone(), cls_name.clone()))
+                || exported_index.contains_key(&(*lid, cmod.clone(), cls_name.clone()))
+            {
+                continue;
+            }
+            let val = ContractValue {
+                ret_param_mask: 1u8 << 0,
+                sink_param_mask: 0,
+                source_effects: 0,
+                reserved: 0,
+                keep_mask: CharSet::ALL.0 as u32,
+                sink_effects: 0,
+                flags: FLAG_PROVEN_PASSTHROUGH,
+                provenance_hops: 0,
+            };
+            if let Some(key) =
+                ContractKey::new(*lid, CONTRACT_KIND_CLASS_CTOR, cmod, cls_name, 1, 255)
+            {
+                let rel_p = class_rel_path
+                    .get(&(*lid, cmod.clone(), cls_name.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                entries.push((
+                    key,
+                    val,
+                    Some(ContractSymbolMeta {
+                        qualifier: cmod.clone(),
+                        name: cls_name.clone(),
+                        source_rel_path: rel_p,
+                    }),
+                ));
+                exported_index
+                    .entry((*lid, cmod.clone(), cls_name.clone()))
+                    .or_default()
+                    .push((CONTRACT_KIND_CLASS_CTOR, 1, 255, val));
             }
         }
     }
@@ -1305,6 +1521,48 @@ fn compile_graph_with_c(
                     .entry((lid, cmod, sub_cls))
                     .or_default()
                     .push((kind, lo, hi, val));
+            }
+        }
+    }
+
+    // Emit Java interface sink methods and value-carrier constructors.
+    if let Some(java_lid) = contract_lang_id("java") {
+        for (iq, mname, lo, hi, val, rel_p) in java_iface_entries {
+            if let Some(key) =
+                ContractKey::new(java_lid, CONTRACT_KIND_TYPE_METHOD, &iq, &mname, lo, hi)
+            {
+                entries.push((
+                    key,
+                    val,
+                    Some(ContractSymbolMeta {
+                        qualifier: iq.clone(),
+                        name: mname.clone(),
+                        source_rel_path: rel_p,
+                    }),
+                ));
+                exported_index
+                    .entry((java_lid, iq, mname))
+                    .or_default()
+                    .push((CONTRACT_KIND_TYPE_METHOD, lo, hi, val));
+            }
+        }
+        for (cmod, cn, lo, hi, val, rel_p) in java_carrier_ctors {
+            if let Some(key) =
+                ContractKey::new(java_lid, CONTRACT_KIND_CLASS_CTOR, &cmod, &cn, lo, hi)
+            {
+                entries.push((
+                    key,
+                    val,
+                    Some(ContractSymbolMeta {
+                        qualifier: cmod.clone(),
+                        name: cn.clone(),
+                        source_rel_path: rel_p,
+                    }),
+                ));
+                exported_index
+                    .entry((java_lid, cmod, cn))
+                    .or_default()
+                    .push((CONTRACT_KIND_CLASS_CTOR, lo, hi, val));
             }
         }
     }
@@ -1810,10 +2068,16 @@ fn run_flow_pass(
         if !param_can_carry_string(u.language, p) {
             fv.param_mask = 0;
             if idx < 8
-                && u.language == "go"
-                && p.ty
-                    .as_deref()
-                    .is_some_and(|t| t.trim_start().starts_with('*'))
+                && ((u.language == "go"
+                    && p.ty
+                        .as_deref()
+                        .is_some_and(|t| t.trim_start().starts_with('*')))
+                    || (u.language == "java"
+                        && p.ty.as_deref().is_some_and(|t| {
+                            let clean = clean_type_name(t);
+                            let leaf = clean.rsplit('.').next().unwrap_or(&clean);
+                            leaf.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+                        })))
             {
                 fv.obj_param_mask = 1u8 << idx;
             }
@@ -1881,7 +2145,7 @@ fn run_flow_pass(
         obj_ret_param_mask |= rv.obj_param_mask;
     }
 
-    // (d) Python RFC 9110 Redirect-Handler Opener Method (`OpenerDirector.open(self, fullurl)`):
+    // (d) Python RFC 9110 Redirect-Handler Opener Method (`OpenerDirector.open`, `Session.request`):
     if u.language == "python"
         && u.kind == CONTRACT_KIND_TYPE_METHOD
         && u.is_exported
@@ -1889,11 +2153,12 @@ fn run_flow_pass(
         && ctx
             .py_ssrf_opener_classes
             .contains(&(u.canonical_mod.clone(), cn.clone()))
-        && !u.params.is_empty()
-        && py_opener_method_dispatches_param0(u.body, &u.params[0].name)
+        && let Some(pidx) =
+            py_opener_method_dispatches_param(u.body, &u.params, u.min_arity as usize)
+        && pidx < 8
     {
         collector.sink_effects |= SINK_SSRF;
-        collector.sink_param_mask |= 1u8 << 0;
+        collector.sink_param_mask |= 1u8 << pidx;
         collector.sink_hops = collector.sink_hops.max(1);
     }
 
@@ -2073,9 +2338,16 @@ fn walk_stmts(
                     *env = join_flow_envs(&then_env, &else_env);
                 }
             }
+            HirStmt::ScopedResource {
+                resources,
+                body: inner,
+                ..
+            } => {
+                walk_stmts(resources, env, force_true_param, ctx, out);
+                walk_stmts(inner, env, force_true_param, ctx, out);
+            }
             HirStmt::Block { stmts: inner, .. }
             | HirStmt::Loop { body: inner, .. }
-            | HirStmt::ScopedResource { body: inner, .. }
             | HirStmt::Defer { body: inner, .. } => {
                 walk_stmts(inner, env, force_true_param, ctx, out);
             }
@@ -2344,6 +2616,13 @@ fn eval_flow_call(
         } else if is_rfc6265_set_cookie_key(kstr) {
             out.saw_direct_set_cookie_hdr = true;
             out.saw_set_cookie_or_attr = true;
+            if ctx.unit.language == "java"
+                && (arg_vals[1].param_mask != 0 || arg_vals[1].obj_param_mask != 0)
+            {
+                let mut sv = arg_vals[1].clone();
+                sv.param_mask |= sv.obj_param_mask;
+                record_sink_flow(SINK_CRLF, &sv, 0, out);
+            }
         }
     }
     if arg_vals.len() == 1
@@ -2674,25 +2953,61 @@ fn eval_flow_call(
         }
     }
 
-    // 7c. Python same-module factory returning a tracked redirect-opener class (`opener = build_opener()`):
-    if ctx.unit.language == "python"
-        && recv_expr.is_none()
-        && let Some(ret_cls) = ctx
-            .py_factory_ret_class
-            .get(&(ctx.unit.canonical_mod.clone(), fn_name.to_string()))
-    {
-        let mut res = FlowVal::unknown();
-        res.var_class = Some(ret_cls.clone());
-        return res;
+    // 7c. Python same-module factory OR cross-module constructor returning a tracked redirect-opener class
+    //     (`opener = build_opener()`, `with sessions.Session() as session:`):
+    if ctx.unit.language == "python" {
+        if recv_expr.is_none()
+            && let Some(ret_cls) = ctx
+                .py_factory_ret_class
+                .get(&(ctx.unit.canonical_mod.clone(), fn_name.to_string()))
+        {
+            let mut res = FlowVal::unknown();
+            res.var_class = Some(ret_cls.clone());
+            return res;
+        }
+        if recv_expr.is_none()
+            && ctx
+                .py_ssrf_opener_classes
+                .contains(&(ctx.unit.canonical_mod.clone(), fn_name.to_string()))
+        {
+            let mut res = FlowVal::unknown();
+            res.var_class = Some(fn_name.to_string());
+            return res;
+        }
+        if let Some(re) = recv_expr
+            && let Some(chain) = extract_qual_chain(re)
+        {
+            let mut mods = ctx.import_map.resolve_module_qualifier("python", &chain);
+            let sib = match ctx.unit.canonical_mod.rsplit_once('.') {
+                Some((parent, _)) => format!("{parent}.{chain}"),
+                None => chain.clone(),
+            };
+            if !mods.contains(&sib) {
+                mods.push(sib);
+            }
+            for canon_mod in mods {
+                if ctx
+                    .py_ssrf_opener_classes
+                    .contains(&(canon_mod.clone(), fn_name.to_string()))
+                {
+                    let mut res = FlowVal::unknown();
+                    res.var_class = Some(format!("{canon_mod}::{fn_name}"));
+                    return res;
+                }
+            }
+        }
     }
 
     // 8. Single-arg pure type-conversion or opaque-encoder preservation inside a library function
-    //    when passed directly into a same-statement RFC 9110 `Location` header
-    //    (e.g. `str(url)` in Starlette, `encodeUrl(url)` in Express `res.location` — ONLY preserves
-    //    param_mask with `transformed = false` so it NEVER invents a return contract on its own,
-    //    while allowing `this.set('Location', encodeUrl(url))` to prove the `Location` sink!).
+    //    when passed directly into a same-statement RFC 9110 `Location` or RFC 6265 `Set-Cookie` header
+    //    (e.g. `str(url)` in Starlette, `encodeUrl(url)` in Express `res.location`,
+    //    `generateCookieString(cookie)` in Tomcat `Response.addCookie` — ONLY preserves
+    //    param_mask/obj_param_mask with `transformed = false` so it NEVER invents a return contract
+    //    on its own!).
     if arg_vals.len() == 1
-        && (arg_vals[0].param_mask != 0 || arg_vals[0].recv_field.is_some())
+        && (arg_vals[0].param_mask != 0
+            || arg_vals[0].obj_param_mask != 0
+            || arg_vals[0].recv_field.is_some())
         && (recv_expr.is_none()
             || recv_val
                 .as_ref()
@@ -2809,17 +3124,20 @@ fn lookup_callee_summary_full(
                 return res;
             }
         }
-        if let Some(var_cls) = recv_var_cls
-            && let Some(indices) = ctx.by_class_method.get(&(
-                lid,
-                ctx.unit.canonical_mod.clone(),
-                var_cls.to_string(),
-                fn_name.to_string(),
-            ))
-        {
-            let res = pick_unit_full(indices);
-            if res.0.is_some() || res.1.is_some() || res.2.is_some() || res.3 != 0 || res.4 != 0 {
-                return res;
+        if let Some(var_cls) = recv_var_cls {
+            let (cls_mod, cls_leaf) = match var_cls.split_once("::") {
+                Some((m, c)) => (m.to_string(), c.to_string()),
+                None => (ctx.unit.canonical_mod.clone(), var_cls.to_string()),
+            };
+            if let Some(indices) =
+                ctx.by_class_method
+                    .get(&(lid, cls_mod, cls_leaf, fn_name.to_string()))
+            {
+                let res = pick_unit_full(indices);
+                if res.0.is_some() || res.1.is_some() || res.2.is_some() || res.3 != 0 || res.4 != 0
+                {
+                    return res;
+                }
             }
         }
     }
@@ -5156,7 +5474,10 @@ type PyRedirectFactoryResult = (
     BTreeMap<(String, String), String>,
 );
 
-fn detect_py_redirect_opener_factories(units: &[CompiledUnit<'_>]) -> PyRedirectFactoryResult {
+fn detect_py_redirect_opener_factories(
+    units: &[CompiledUnit<'_>],
+    class_bases: &BTreeMap<(u8, String, String), Vec<String>>,
+) -> PyRedirectFactoryResult {
     let mut redirect_handlers: BTreeSet<(String, String)> = BTreeSet::new();
     let mut module_classes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
@@ -5180,6 +5501,22 @@ fn detect_py_redirect_opener_factories(units: &[CompiledUnit<'_>]) -> PyRedirect
 
     if redirect_handlers.is_empty() {
         return (opener_classes, factory_ret_class);
+    }
+
+    // Any Python class inheriting from a redirect-handler mixin (e.g. `class Session(SessionRedirectMixin):`)
+    // is itself a redirect-following HTTP opener class.
+    if let Some(py_lid) = contract_lang_id("python") {
+        for ((lid, cmod, cls), bases) in class_bases {
+            if *lid != py_lid {
+                continue;
+            }
+            if bases.iter().any(|b| {
+                let leaf = b.rsplit('.').next().unwrap_or(b);
+                redirect_handlers.contains(&(cmod.clone(), leaf.to_string()))
+            }) {
+                opener_classes.insert((cmod.clone(), cls.clone()));
+            }
+        }
     }
 
     for u in units {
@@ -5432,12 +5769,22 @@ fn expr_refs_any_class(expr: &HirExpr, cmod: &str, targets: &BTreeSet<(String, S
     }
 }
 
-fn py_opener_method_dispatches_param0(stmts: &[HirStmt], param0: &str) -> bool {
-    let mut carriers: BTreeSet<String> = BTreeSet::new();
-    carriers.insert(param0.to_string());
-    let mut dispatched = false;
-    scan_py_opener_dispatch(stmts, &mut carriers, &mut dispatched);
-    dispatched
+fn py_opener_method_dispatches_param(
+    stmts: &[HirStmt],
+    params: &[HirParam],
+    min_arity: usize,
+) -> Option<usize> {
+    let check_n = min_arity.min(params.len()).min(2);
+    for (idx, p) in params.iter().take(check_n).enumerate() {
+        let mut carriers: BTreeSet<String> = BTreeSet::new();
+        carriers.insert(p.name.clone());
+        let mut dispatched = false;
+        scan_py_opener_dispatch(stmts, &mut carriers, &mut dispatched);
+        if dispatched {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 fn scan_py_opener_dispatch(
@@ -5492,8 +5839,8 @@ fn expr_carries_ident(expr: &HirExpr, carriers: &BTreeSet<String>) -> bool {
     match expr {
         HirExpr::Ident { name, .. } => carriers.contains(name),
         HirExpr::Call { args, .. } => args
-            .first()
-            .is_some_and(|a| expr_carries_ident(&a.value, carriers)),
+            .iter()
+            .any(|a| matches!(&a.value, HirExpr::Ident { name, .. } if carriers.contains(name))),
         _ => false,
     }
 }
@@ -6720,7 +7067,9 @@ fn extract_c_switch_escape_keep(stmts: &[HirStmt], in_loop: bool) -> Option<Char
                     for pat in &c.patterns {
                         if let Some(ch) = extract_c_char_lit(pat) {
                             char_case_count += 1;
-                            if ch != '\0' {
+                            // Soundness: `CharSet::SLASH` abstracts `{'/', '\\'}`; escaping only `'\\'`
+                            // does NOT strip forward slash `'/'` (URLs, POSIX paths, `</script>`).
+                            if ch != '\0' && ch != '\\' {
                                 escaped = escaped.union(CharSet::from_char(ch));
                             }
                         }
@@ -6797,7 +7146,7 @@ fn extract_c_256_escape_table_keep(stmts: &[HirStmt], source: &str) -> Option<Ch
                     && let Some(ch) = extract_c_char_lit(index)
                 {
                     mark_count += 1;
-                    if ch != '\0' {
+                    if ch != '\0' && ch != '\\' {
                         escaped = escaped.union(CharSet::from_char(ch));
                     }
                 }
@@ -6896,7 +7245,7 @@ fn scan_c_chained_table_marks(tbl: &str, slice: &str) -> (CharSet, usize) {
         };
         if let Some(ch) = ch_opt {
             n += 1;
-            if ch != '\0' {
+            if ch != '\0' && ch != '\\' {
                 esc = esc.union(CharSet::from_char(ch));
             }
         }
@@ -7613,4 +7962,119 @@ fn replace_whole_c_ident(src: &str, ident: &str, repl: &str) -> String {
         i += 1;
     }
     out
+}
+
+/// Checks if a Java `default` interface method delegates directly to another method overload
+/// of the same interface already proven as a sink (e.g. Tomcat 11 `HttpServletResponse.sendRedirect(location)`
+/// calling `sendRedirect(location, SC_FOUND, true)`).
+fn find_java_default_delegated_sink(
+    u: &CompiledUnit<'_>,
+    iface_qual: &str,
+    sink_map: &BTreeMap<(String, String, u8, u8), (ContractValue, String)>,
+) -> Option<(ContractValue, String)> {
+    for st in u.body {
+        let expr = match st {
+            HirStmt::Expr { expr, .. }
+            | HirStmt::Return {
+                value: Some(expr), ..
+            } => expr,
+            _ => continue,
+        };
+        let HirExpr::Call { callee, args, .. } = expr else {
+            continue;
+        };
+        let callee_name = match callee.as_ref() {
+            HirExpr::Ident { name, .. } => name.as_str(),
+            HirExpr::Field { base, field, .. } if matches!(base.as_ref(), HirExpr::Ident { name, .. } if is_receiver_ident(name)) => {
+                field.as_str()
+            }
+            _ => continue,
+        };
+        let arity = args.len().min(255) as u8;
+        for ((iq, mname, lo, hi), (sval, rel_p)) in sink_map {
+            if iq == iface_qual && mname == callee_name && arity >= *lo && arity <= *hi {
+                let mut caller_sink_mask = 0u8;
+                for (ai, a) in args.iter().enumerate() {
+                    if ai < 8
+                        && (sval.sink_param_mask & (1u8 << ai)) != 0
+                        && let HirExpr::Ident { name: aname, .. } = &a.value
+                        && let Some(pidx) = u.params.iter().position(|p| p.name == *aname)
+                        && pidx < 8
+                    {
+                        caller_sink_mask |= 1u8 << pidx;
+                    }
+                }
+                if caller_sink_mask != 0 {
+                    let mut out_v = *sval;
+                    out_v.sink_param_mask = caller_sink_mask;
+                    return Some((out_v, rel_p.clone()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extracts the returned field name from a 0-arg Java getter (`return value;` or `return this.value;`).
+fn extract_java_simple_getter_field(body: &[HirStmt]) -> Option<String> {
+    if body.len() != 1 {
+        return None;
+    }
+    let HirStmt::Return {
+        value: Some(expr), ..
+    } = &body[0]
+    else {
+        return None;
+    };
+    match expr {
+        HirExpr::Ident { name, .. } => Some(name.clone()),
+        HirExpr::Field { base, field, .. } if matches!(base.as_ref(), HirExpr::Ident { name, .. } if is_receiver_ident(name)) => {
+            Some(field.clone())
+        }
+        _ => None,
+    }
+}
+
+/// Returns the bitmask of Java constructor `String` parameters stored directly onto `this.<f>`
+/// (where `<f>` is exposed by a 0-arg getter in the same class) without first passing that
+/// parameter into any validation call.
+fn extract_java_ctor_unvalidated_carrier_mask(
+    body: &[HirStmt],
+    params: &[HirParam],
+    getter_fields: &BTreeSet<String>,
+) -> u8 {
+    let mut validated_params: BTreeSet<String> = BTreeSet::new();
+    let mut mask = 0u8;
+    for st in body {
+        match st {
+            HirStmt::Expr {
+                expr: HirExpr::Call { args, .. },
+                ..
+            } => {
+                for a in args {
+                    if let HirExpr::Ident { name, .. } = &a.value {
+                        validated_params.insert(name.clone());
+                    }
+                }
+            }
+            HirStmt::Assign {
+                target: HirTarget::Field { base, field, .. },
+                op: AssignOp::Assign,
+                value: HirExpr::Ident { name: vname, .. },
+                ..
+            } if matches!(base.as_ref(), HirExpr::Ident { name, .. } if is_receiver_ident(name))
+                && getter_fields.contains(field)
+                && !validated_params.contains(vname) =>
+            {
+                if let Some(pidx) = params.iter().position(|p| p.name == *vname)
+                    && pidx < 8
+                    && param_can_carry_string("java", &params[pidx])
+                {
+                    mask |= 1u8 << pidx;
+                }
+            }
+            _ => {}
+        }
+    }
+    mask
 }

@@ -13075,6 +13075,48 @@ fn eval_call(
             pointee_var: None,
             offset_elems: DualInterval::exact(0),
         };
+        if let (Some(archive), Some(import_map)) = (ctx.contracts, ctx.import_map)
+            && !ctx
+                .graph_file
+                .hir
+                .classes
+                .iter()
+                .any(|c| c.name == cls_clean)
+            && let Some(contract) = resolve_external_contract(
+                archive,
+                ctx.language,
+                import_map,
+                recv_expr,
+                recv_val.as_ref(),
+                &cls_clean,
+                arg_vals.len(),
+            )
+            && contract.ret_param_mask != 0
+        {
+            let mut acc: Option<AbstractVal> = None;
+            for (i, av) in arg_vals.iter().enumerate() {
+                if i < 8 && (contract.ret_param_mask & (1u8 << i)) != 0 {
+                    acc = Some(match acc {
+                        None => av.clone(),
+                        Some(prev) => prev.join(av),
+                    });
+                }
+            }
+            if let Some(src_v) = acc {
+                let keep_may = CharSet(contract.keep_may_bits());
+                let gen_may = CharSet(contract.gen_may_bits());
+                let endo = AlphabetEndomorphism {
+                    mask_must: keep_may,
+                    gen_must: CharSet::EMPTY,
+                    mask_may: keep_may,
+                    gen_may,
+                };
+                out.str_val = src_v.str_val.apply_endomorphism(endo);
+                out.is_local_fresh_ext = src_v.is_local_fresh_ext;
+                out.from_zero_arg_method = src_v.from_zero_arg_method;
+                out.opaque_guarded = src_v.opaque_guarded;
+            }
+        }
         if ctx.emit_findings {
             for av in &arg_vals {
                 check_call_arg_templates(av, span, true, ctx);
@@ -14075,7 +14117,27 @@ fn eval_call(
                             });
                         }
                         if (contract.sink_effects & SINK_CRLF) != 0 {
+                            let before_n = ctx.findings.len();
                             check_http_header_template(&av.str_val, span, ctx.findings);
+                            if ctx.findings.len() == before_n
+                                && !av.opaque_guarded
+                                && !av.from_zero_arg_method
+                                && av.str_val.as_const().is_none()
+                                && (av.str_val.is_direct_raw()
+                                    || (av.is_local_fresh_ext
+                                        && av.str_val.is_sql_ldap_xpath_raw()))
+                                && av.str_val.charset().contains(CharSet::NEWLINE)
+                            {
+                                ctx.findings.push(RawFinding {
+                                    layer: AnalysisLayer::CsmiTier1,
+                                    violation: ViolationKind::HttpHeaderInjection,
+                                    rule_tag: "tier1_contract_http_crlf".to_string(),
+                                    span,
+                                    line_override: None,
+                                    message: "Tier-1 RFC 6265/9110: unvalidated external CRLF passed to HTTP header/cookie sink"
+                                        .to_string(),
+                                });
+                            }
                         }
                     }
                 }
