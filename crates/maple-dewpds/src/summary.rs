@@ -18,7 +18,7 @@ use ironoak_hir::{
 use ironoak_ir::{FileId, ImportTarget};
 use maple_core::axioms::{
     is_c_free, is_c_noreturn, is_c_struct_kw, is_c_union_kw, is_c_volatile_kw, is_class_ctor_name,
-    is_go_error_ty, is_go_panic_kw, is_null_ident, is_receiver_ident,
+    is_go_error_ty, is_go_panic_kw, is_null_ident, is_receiver_ident, is_unsigned_type_tok,
 };
 use maple_core::{CodeGraph, ContractArchive, GraphFile, HeaderTable};
 
@@ -32,7 +32,8 @@ use crate::engine::{
 use crate::epistemic::RawFinding;
 use crate::preproc::MacroTable;
 use crate::pure_lang_cwes::{
-    LockGraph, build_workspace_lock_graph, collect_format_polymorphism_witnesses,
+    LockGraph, ResourceGraph, build_workspace_lock_graph, build_workspace_resource_graph,
+    collect_format_polymorphism_witnesses,
 };
 
 #[derive(Clone, Debug)]
@@ -633,6 +634,9 @@ pub struct WorkspaceSummary {
     pub global_consts: BTreeMap<String, AbstractVal>,
     pub fmt_witnesses: BTreeMap<String, usize>,
     pub lock_graph: LockGraph,
+    pub resource_graph: ResourceGraph,
+    pub fn_returns_pointer: BTreeSet<String>,
+    pub fn_returns_unsigned: BTreeSet<String>,
     pub abba_findings: Vec<(usize, RawFinding)>,
     pub file_macros: Vec<MacroTable>,
     pub file_external_imports: Vec<BTreeSet<String>>,
@@ -810,10 +814,14 @@ pub fn build_workspace_summary_with_contracts(
         }
     }
 
-    // Phase 2a: Whole-workspace 4-axiom EAP-RP lock pairs & AB-BA deadlock cycles.
+    // Phase 2a: Whole-workspace 4-axiom EAP-RP lock pairs, resource families, & type-domain returns.
     let (lock_graph, abba_findings) = build_workspace_lock_graph(graph);
     ws.lock_graph = lock_graph;
     ws.abba_findings = abba_findings;
+    ws.resource_graph = build_workspace_resource_graph(graph);
+    let (fn_returns_pointer, fn_returns_unsigned) = infer_workspace_c_return_domains(graph);
+    ws.fn_returns_pointer = fn_returns_pointer;
+    ws.fn_returns_unsigned = fn_returns_unsigned;
 
     // Phase 2b: Bottom-up whole-workspace summary propagation (2 parallel rounds across all files).
     for _pass in 0..2 {
@@ -2440,5 +2448,359 @@ fn extract_c_fn_ret_ty(source: &str, f: &HirFn) -> Option<String> {
         None
     } else {
         Some(cleaned.join(" "))
+    }
+}
+
+fn c_type_is_unsigned(raw: &str, parsed: &HirType) -> bool {
+    !parsed.is_pointer()
+        && (parsed.is_signed_int() == Some(false)
+            || raw
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(is_unsigned_type_tok))
+}
+
+fn is_explicit_null_tok_or_lit(expr: &HirExpr) -> bool {
+    match expr {
+        HirExpr::Lit {
+            value: HirLiteral::Null,
+            ..
+        } => true,
+        HirExpr::Ident { name, .. } => is_null_ident(name),
+        HirExpr::Cast { expr: inner, .. } => is_explicit_null_tok_or_lit(inner),
+        _ => false,
+    }
+}
+
+fn unwrap_direct_call_name(mut expr: &HirExpr) -> Option<&str> {
+    loop {
+        match expr {
+            HirExpr::Cast { expr: inner, .. } => expr = inner,
+            HirExpr::AssignExpr { value, .. } => expr = value,
+            HirExpr::Call {
+                callee,
+                is_new: false,
+                ..
+            } => {
+                if let HirExpr::Ident { name, .. } = callee.as_ref() {
+                    return Some(name.as_str());
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ReturnDomainVotes {
+    ptr_votes: BTreeMap<String, usize>,
+    scalar_int_votes: BTreeMap<String, usize>,
+    unsigned_votes: BTreeMap<String, usize>,
+    signed_votes: BTreeMap<String, usize>,
+}
+
+fn collect_return_domain_expr(expr: &HirExpr, votes: &mut ReturnDomainVotes) {
+    match expr {
+        HirExpr::Binary {
+            op: BinOp::Eq | BinOp::Ne,
+            left,
+            right,
+            ..
+        } => {
+            if is_explicit_null_tok_or_lit(right)
+                && let Some(fname) = unwrap_direct_call_name(left)
+            {
+                *votes.ptr_votes.entry(fname.to_string()).or_insert(0) += 1;
+            } else if is_explicit_null_tok_or_lit(left)
+                && let Some(fname) = unwrap_direct_call_name(right)
+            {
+                *votes.ptr_votes.entry(fname.to_string()).or_insert(0) += 1;
+            }
+            collect_return_domain_expr(left, votes);
+            collect_return_domain_expr(right, votes);
+        }
+        HirExpr::Binary { left, right, .. } => {
+            collect_return_domain_expr(left, votes);
+            collect_return_domain_expr(right, votes);
+        }
+        HirExpr::Unary { operand, .. }
+        | HirExpr::Cast { expr: operand, .. }
+        | HirExpr::Deref { expr: operand, .. }
+        | HirExpr::AddressOf { expr: operand, .. } => collect_return_domain_expr(operand, votes),
+        HirExpr::Field { base, .. } => collect_return_domain_expr(base, votes),
+        HirExpr::Index { base, index, .. } => {
+            collect_return_domain_expr(base, votes);
+            collect_return_domain_expr(index, votes);
+        }
+        HirExpr::Call { callee, args, .. } => {
+            collect_return_domain_expr(callee, votes);
+            for a in args {
+                collect_return_domain_expr(&a.value, votes);
+            }
+        }
+        HirExpr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_return_domain_expr(cond, votes);
+            collect_return_domain_expr(then_expr, votes);
+            collect_return_domain_expr(else_expr, votes);
+        }
+        HirExpr::AssignExpr { value, .. } => collect_return_domain_expr(value, votes),
+        HirExpr::Comma { exprs, .. }
+        | HirExpr::List {
+            elements: exprs, ..
+        } => {
+            for e in exprs {
+                collect_return_domain_expr(e, votes);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_return_domain_stmts(
+    language: &str,
+    stmts: &[HirStmt],
+    var_types: &mut BTreeMap<String, (bool, bool, bool)>,
+    votes: &mut ReturnDomainVotes,
+) {
+    for st in stmts {
+        match st {
+            HirStmt::VarDecl {
+                target: HirTarget::Ident(v),
+                ty,
+                init,
+                ..
+            } => {
+                if let Some(ty_str) = ty {
+                    let parsed = parse_type(language, ty_str);
+                    let is_ptr = parsed.pointer_depth > 0;
+                    let is_uns = c_type_is_unsigned(ty_str, &parsed);
+                    let is_sint = !is_ptr
+                        && parsed.is_primitive_scalar()
+                        && !matches!(parsed.kind, ironoak_hir::HirTypeKind::Void);
+                    var_types.insert(v.clone(), (is_ptr, is_uns, is_sint));
+                    if let Some(init_e) = init
+                        && let Some(fname) = unwrap_direct_call_name(init_e)
+                    {
+                        if is_ptr {
+                            *votes.ptr_votes.entry(fname.to_string()).or_insert(0) += 1;
+                        } else if is_uns {
+                            *votes.unsigned_votes.entry(fname.to_string()).or_insert(0) += 1;
+                            *votes.scalar_int_votes.entry(fname.to_string()).or_insert(0) += 1;
+                        } else if is_sint {
+                            *votes.signed_votes.entry(fname.to_string()).or_insert(0) += 1;
+                            *votes.scalar_int_votes.entry(fname.to_string()).or_insert(0) += 1;
+                        }
+                    }
+                }
+                if let Some(init_e) = init {
+                    collect_return_domain_expr(init_e, votes);
+                }
+            }
+            HirStmt::Assign {
+                target: HirTarget::Ident(v),
+                op: AssignOp::Assign,
+                value,
+                ..
+            } => {
+                if let Some(&(is_ptr, is_uns, is_sint)) = var_types.get(v)
+                    && let Some(fname) = unwrap_direct_call_name(value)
+                {
+                    if is_ptr {
+                        *votes.ptr_votes.entry(fname.to_string()).or_insert(0) += 1;
+                    } else if is_uns {
+                        *votes.unsigned_votes.entry(fname.to_string()).or_insert(0) += 1;
+                        *votes.scalar_int_votes.entry(fname.to_string()).or_insert(0) += 1;
+                    } else if is_sint {
+                        *votes.signed_votes.entry(fname.to_string()).or_insert(0) += 1;
+                        *votes.scalar_int_votes.entry(fname.to_string()).or_insert(0) += 1;
+                    }
+                }
+                collect_return_domain_expr(value, votes);
+            }
+            HirStmt::Assign { value, .. }
+            | HirStmt::Expr { expr: value, .. }
+            | HirStmt::Return {
+                value: Some(value), ..
+            } => collect_return_domain_expr(value, votes),
+            HirStmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_return_domain_expr(cond, votes);
+                collect_return_domain_stmts(language, then_body, var_types, votes);
+                collect_return_domain_stmts(language, else_body, var_types, votes);
+            }
+            HirStmt::Loop {
+                init,
+                cond,
+                update,
+                body,
+                ..
+            } => {
+                if let Some(s) = init.as_deref() {
+                    collect_return_domain_stmts(
+                        language,
+                        std::slice::from_ref(s),
+                        var_types,
+                        votes,
+                    );
+                }
+                if let Some(c) = cond {
+                    collect_return_domain_expr(c, votes);
+                }
+                if let Some(s) = update.as_deref() {
+                    collect_return_domain_stmts(
+                        language,
+                        std::slice::from_ref(s),
+                        var_types,
+                        votes,
+                    );
+                }
+                collect_return_domain_stmts(language, body, var_types, votes);
+            }
+            HirStmt::Switch {
+                scrutinee,
+                arms,
+                default,
+                ..
+            } => {
+                collect_return_domain_expr(scrutinee, votes);
+                for a in arms {
+                    collect_return_domain_stmts(language, &a.body, var_types, votes);
+                }
+                collect_return_domain_stmts(language, default, var_types, votes);
+            }
+            HirStmt::Block { stmts: inner, .. } => {
+                collect_return_domain_stmts(language, inner, var_types, votes);
+            }
+            HirStmt::Label {
+                stmt: Some(inner), ..
+            } => {
+                collect_return_domain_stmts(
+                    language,
+                    std::slice::from_ref(inner.as_ref()),
+                    var_types,
+                    votes,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn infer_workspace_c_return_domains(graph: &CodeGraph) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut votes = ReturnDomainVotes::default();
+    for gf in &graph.files {
+        if !matches!(gf.language, "c" | "cpp") {
+            continue;
+        }
+        for f in &gf.hir.functions {
+            if !f.name.is_empty()
+                && let Some(ret_ty) =
+                    extract_c_fn_ret_ty(&gf.source, f).or_else(|| f.return_ty.clone())
+            {
+                let parsed = parse_type(gf.language, &ret_ty);
+                if parsed.pointer_depth > 0 {
+                    *votes.ptr_votes.entry(f.name.clone()).or_insert(0) += 2;
+                } else if c_type_is_unsigned(&ret_ty, &parsed) {
+                    *votes.unsigned_votes.entry(f.name.clone()).or_insert(0) += 2;
+                    *votes.scalar_int_votes.entry(f.name.clone()).or_insert(0) += 2;
+                } else if parsed.is_primitive_scalar()
+                    && !matches!(parsed.kind, ironoak_hir::HirTypeKind::Void)
+                {
+                    *votes.signed_votes.entry(f.name.clone()).or_insert(0) += 2;
+                    *votes.scalar_int_votes.entry(f.name.clone()).or_insert(0) += 2;
+                }
+            }
+            let mut var_types = BTreeMap::new();
+            for p in &f.params {
+                if let Some(ty_str) = p.ty.as_deref() {
+                    let parsed = parse_type(gf.language, ty_str);
+                    let is_ptr = parsed.pointer_depth > 0;
+                    let is_uns = c_type_is_unsigned(ty_str, &parsed);
+                    let is_sint = !is_ptr
+                        && parsed.is_primitive_scalar()
+                        && !matches!(parsed.kind, ironoak_hir::HirTypeKind::Void);
+                    var_types.insert(p.name.clone(), (is_ptr, is_uns, is_sint));
+                }
+            }
+            collect_return_domain_stmts(gf.language, &f.body, &mut var_types, &mut votes);
+        }
+        for cls in &gf.hir.classes {
+            for m in &cls.methods {
+                let mut var_types = BTreeMap::new();
+                collect_return_domain_stmts(gf.language, &m.body, &mut var_types, &mut votes);
+            }
+        }
+    }
+
+    let mut fn_returns_pointer = BTreeSet::new();
+    for (fname, &p_cnt) in &votes.ptr_votes {
+        let s_cnt = votes.scalar_int_votes.get(fname).copied().unwrap_or(0);
+        if p_cnt >= 2 && p_cnt > s_cnt {
+            fn_returns_pointer.insert(fname.clone());
+        }
+    }
+
+    let mut fn_returns_unsigned = BTreeSet::new();
+    for (fname, &u_cnt) in &votes.unsigned_votes {
+        let s_cnt = votes.signed_votes.get(fname).copied().unwrap_or(0);
+        let p_cnt = votes.ptr_votes.get(fname).copied().unwrap_or(0);
+        if u_cnt >= 2 && u_cnt > s_cnt && u_cnt > p_cnt {
+            fn_returns_unsigned.insert(fname.clone());
+        }
+    }
+
+    (fn_returns_pointer, fn_returns_unsigned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maple_core::{ScanConfig, build_from_memory};
+
+    #[test]
+    fn infers_pointer_and_unsigned_return_domains_without_eq_zero() {
+        let corpus = vec![
+            (
+                "a.c".to_string(),
+                "c",
+                r#"
+                unsigned int get_len(void) { return 4; }
+                void f1(char *buf) {
+                    if (fgets(buf, 10, stdin) == NULL) return;
+                    char *p = fopen("x", "r");
+                    if (p == NULL) return;
+                    int r = strcmp(buf, "a");
+                    if (r == 0) return;
+                }
+                "#
+                .to_string(),
+            ),
+            (
+                "b.c".to_string(),
+                "c",
+                r#"
+                void f2(char *buf) {
+                    if (fgets(buf, 10, stdin) != NULL) return;
+                    if (fopen("y", "r") != NULL) return;
+                    if (strcmp(buf, "b") == 0) return;
+                }
+                "#
+                .to_string(),
+            ),
+        ];
+        let graph = build_from_memory(corpus, &ScanConfig::default());
+        let ws = build_workspace_summary(&graph, 1);
+        assert_eq!(ws.fn_returns_pointer.len(), 2);
+        assert_eq!(ws.fn_returns_unsigned.len(), 1);
+        assert!(!ws.resource_graph.acquire_family.is_empty() || ws.resource_graph.votes.is_empty());
     }
 }

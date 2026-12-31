@@ -15,12 +15,13 @@ pub mod workspace;
 pub use contracts::{
     CONTRACT_KIND_CLASS_CTOR, CONTRACT_KIND_MODULE_FN, CONTRACT_KIND_TYPE_METHOD, ContractArchive,
     ContractHeader, ContractKey, ContractRecord, ContractSymbolMeta, ContractValue,
-    FLAG_PROVEN_PASSTHROUGH, FLAG_PROVEN_SANITIZER, FLAG_PROVEN_SINK, FLAG_PROVEN_SOURCE,
-    FLAG_RETURNS_ERR_TUPLE, FLAG_STRIP_SLASH, FLAG_TOTAL_SAFE_INT, HEADER_FLAG_HAS_SYMTAB,
-    MAPC_COMPILER_VERSION, MAPC_MAGIC, MAPC_VERSION, SINK_CMDI, SINK_CODE_EVAL, SINK_CRLF,
-    SINK_INSECURE_COOKIE, SINK_OPEN_REDIRECT, SINK_PATH_TRAVERSAL, SINK_SQLI, SINK_SSRF,
-    SINK_XSS_HTML, SOURCE_ENV_INPUT, SOURCE_HTTP_INPUT, SOURCE_NET_INPUT, contract_check_hash32,
-    contract_hash64, contract_lang_id, contract_lang_name, default_embedded_contracts,
+    FLAG_BACKSLASH_ESCAPES_QUOTES, FLAG_PROVEN_PASSTHROUGH, FLAG_PROVEN_SANITIZER,
+    FLAG_PROVEN_SINK, FLAG_PROVEN_SOURCE, FLAG_RETURNS_ERR_TUPLE, FLAG_STRIP_SLASH,
+    FLAG_TOTAL_SAFE_INT, HEADER_FLAG_HAS_SYMTAB, MAPC_COMPILER_VERSION, MAPC_MAGIC, MAPC_VERSION,
+    SINK_CMDI, SINK_CODE_EVAL, SINK_CRLF, SINK_INSECURE_COOKIE, SINK_OPEN_REDIRECT,
+    SINK_PATH_TRAVERSAL, SINK_SQLI, SINK_SSRF, SINK_XSS_HTML, SOURCE_ENV_INPUT, SOURCE_HTTP_INPUT,
+    SOURCE_NET_INPUT, contract_check_hash32, contract_hash64, contract_lang_id, contract_lang_name,
+    default_embedded_contracts,
 };
 pub use headers::{HeaderTable, MacroBound};
 pub use sarif::{format_json, format_sarif, format_text};
@@ -98,6 +99,8 @@ pub enum ViolationKind {
     ReachableAssert,
     VacuousReturnCheck,
     ImproperLocking,
+    MismatchedResourceRelease,
+    DoubleResourceRelease,
     // Differential PR-Mode Regressions (Delta-WPDS)
     GuardRegression,
     WrapperRegression,
@@ -146,6 +149,8 @@ impl ViolationKind {
             Self::ReachableAssert => "maple/reachable-assert",
             Self::VacuousReturnCheck => "maple/vacuous-return-check",
             Self::ImproperLocking => "maple/improper-locking",
+            Self::MismatchedResourceRelease => "maple/mismatched-resource-release",
+            Self::DoubleResourceRelease => "maple/double-resource-release",
             Self::GuardRegression => "maple/delta-guard-regression",
             Self::WrapperRegression => "maple/delta-wrapper-regression",
             Self::UnanimousCallOutlier => "maple/delta-unanimous-outlier",
@@ -193,6 +198,8 @@ impl ViolationKind {
             Self::ReachableAssert => "CWE-617",
             Self::VacuousReturnCheck => "CWE-253",
             Self::ImproperLocking => "CWE-667",
+            Self::MismatchedResourceRelease => "CWE-404",
+            Self::DoubleResourceRelease => "CWE-675",
             Self::GuardRegression => "CWE-20",
             Self::WrapperRegression => "CWE-20",
             Self::UnanimousCallOutlier => "CWE-20",
@@ -230,6 +237,8 @@ impl ViolationKind {
             | Self::UninitRead
             | Self::TypeConfusionFnPtr
             | Self::ImproperLocking
+            | Self::MismatchedResourceRelease
+            | Self::DoubleResourceRelease
             | Self::GuardRegression
             | Self::WrapperRegression => Severity::High,
             Self::DockerfileRootUser
@@ -309,6 +318,12 @@ impl ViolationKind {
                 "Type-domain vacuous return check (pointer/unsigned < 0 or == -1)"
             }
             Self::ImproperLocking => "Dyck-1 double-lock or AB-BA lock-order deadlock cycle",
+            Self::MismatchedResourceRelease => {
+                "Resource released by a routine from a disjoint acquisition/release family"
+            }
+            Self::DoubleResourceRelease => {
+                "Resource released multiple times without intervening re-acquisition or guard"
+            }
             Self::GuardRegression => "PR diff weakened or deleted a dominating safety guard",
             Self::WrapperRegression => "PR diff stripped all wrappers from an external sink flow",
             Self::UnanimousCallOutlier => {

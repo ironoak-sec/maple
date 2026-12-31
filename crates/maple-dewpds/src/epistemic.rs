@@ -355,12 +355,71 @@ fn collect_indexed_field_derefs(expr: &HirExpr, out: &mut Vec<(String, i64, Span
     }
 }
 
+fn expr_call_name_no_cast(mut expr: &HirExpr) -> Option<&str> {
+    loop {
+        match expr {
+            HirExpr::AssignExpr { value, .. } => expr = value,
+            HirExpr::Call {
+                callee,
+                is_new: false,
+                ..
+            } => {
+                if let HirExpr::Ident { name, .. } = callee.as_ref() {
+                    return Some(name.as_str());
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn classify_ax4_no_cast(
+    expr: &HirExpr,
+    env: &Env,
+    fn_returns_pointer: &BTreeSet<String>,
+    fn_returns_unsigned: &BTreeSet<String>,
+) -> Option<(String, bool, bool)> {
+    if let Some(k) = expr_key_no_cast(expr)
+        && let Some(v) = env.vars.get(&k)
+        && (v.is_pointer || v.is_unsigned)
+    {
+        return Some((k, v.is_pointer, v.is_unsigned));
+    }
+    if let HirExpr::AssignExpr { value, .. } = expr {
+        return classify_ax4_no_cast(value, env, fn_returns_pointer, fn_returns_unsigned);
+    }
+    if let Some(fname) = expr_call_name_no_cast(expr) {
+        let is_ptr = fn_returns_pointer.contains(fname);
+        let is_uns = !is_ptr && fn_returns_unsigned.contains(fname);
+        if is_ptr || is_uns {
+            return Some((format!("{fname}(...)"), is_ptr, is_uns));
+        }
+    }
+    None
+}
+
 /// Ax4: Cast-aware zero-entropy / vacuous guard & post-overflow check.
 pub fn check_ax4_vacuous_guard(
     cond: &HirExpr,
     env: &Env,
     eval_num: &dyn Fn(&HirExpr, &Env) -> Option<i128>,
     language: &str,
+    out: &mut Vec<RawFinding>,
+) {
+    let empty = BTreeSet::new();
+    check_ax4_vacuous_guard_with_ws(cond, env, eval_num, language, &empty, &empty, out);
+}
+
+/// Workspace-aware Ax4: extends [`check_ax4_vacuous_guard`] to direct `HirExpr::Call` expressions
+/// whose callees belong to `fn_returns_pointer` or `fn_returns_unsigned` (`CWE-253`).
+pub fn check_ax4_vacuous_guard_with_ws(
+    cond: &HirExpr,
+    env: &Env,
+    eval_num: &dyn Fn(&HirExpr, &Env) -> Option<i128>,
+    language: &str,
+    fn_returns_pointer: &BTreeSet<String>,
+    fn_returns_unsigned: &BTreeSet<String>,
     out: &mut Vec<RawFinding>,
 ) {
     if !matches!(language, "c" | "cpp") {
@@ -377,10 +436,10 @@ pub fn check_ax4_vacuous_guard(
                 && let Some(rhs_val) = literal_int_exact(right)
                 && ((matches!(op, BinOp::Lt) && rhs_val == 0)
                     || (matches!(op, BinOp::Le) && rhs_val == -1))
-                && let Some(k) = expr_key_no_cast(left)
-                && let Some(v) = env.vars.get(&k)
+                && let Some((k, is_ptr, is_uns)) =
+                    classify_ax4_no_cast(left, env, fn_returns_pointer, fn_returns_unsigned)
             {
-                if v.is_pointer {
+                if is_ptr {
                     out.push(RawFinding {
                         layer: AnalysisLayer::Epistemic,
                         violation: ViolationKind::VacuousReturnCheck,
@@ -391,7 +450,7 @@ pub fn check_ax4_vacuous_guard(
                             "Ax4 zero-entropy guard: pointer `{k}` compared `< 0` (always false; NULL check fails)"
                         ),
                     });
-                } else if v.is_unsigned {
+                } else if is_uns {
                     out.push(RawFinding {
                         layer: AnalysisLayer::Epistemic,
                         violation: ViolationKind::VacuousReturnCheck,
@@ -408,10 +467,10 @@ pub fn check_ax4_vacuous_guard(
                 && let Some(lhs_val) = literal_int_exact(left)
                 && ((matches!(op, BinOp::Gt) && lhs_val == 0)
                     || (matches!(op, BinOp::Ge) && lhs_val == -1))
-                && let Some(k) = expr_key_no_cast(right)
-                && let Some(v) = env.vars.get(&k)
+                && let Some((k, is_ptr, is_uns)) =
+                    classify_ax4_no_cast(right, env, fn_returns_pointer, fn_returns_unsigned)
             {
-                if v.is_pointer {
+                if is_ptr {
                     out.push(RawFinding {
                         layer: AnalysisLayer::Epistemic,
                         violation: ViolationKind::VacuousReturnCheck,
@@ -422,7 +481,7 @@ pub fn check_ax4_vacuous_guard(
                             "Ax4 zero-entropy guard: pointer `{k}` compared `< 0` (always false)"
                         ),
                     });
-                } else if v.is_unsigned {
+                } else if is_uns {
                     out.push(RawFinding {
                         layer: AnalysisLayer::Epistemic,
                         violation: ViolationKind::VacuousReturnCheck,
@@ -436,22 +495,26 @@ pub fn check_ax4_vacuous_guard(
                 }
             }
             // CWE-253: `p == -1` on pointer without `(void*)-1` cast (`literal_int_exact` rejects casts!).
-            if matches!(op, BinOp::Eq | BinOp::Ne)
-                && literal_int_exact(right) == Some(-1)
-                && let Some(k) = expr_key_no_cast(left)
-                && let Some(v) = env.vars.get(&k)
-                && v.is_pointer
-            {
-                out.push(RawFinding {
-                    layer: AnalysisLayer::Epistemic,
-                    violation: ViolationKind::VacuousReturnCheck,
-                    rule_tag: "ax4_pointer_eq_neg_one".to_string(),
-                    span: *span,
-                    line_override: None,
-                    message: format!(
-                        "Ax4 CWE-253: pointer `{k}` compared directly to integer `-1` without pointer cast"
-                    ),
-                });
+            if matches!(op, BinOp::Eq | BinOp::Ne) {
+                let ptr_target = if literal_int_exact(right) == Some(-1) {
+                    classify_ax4_no_cast(left, env, fn_returns_pointer, fn_returns_unsigned)
+                } else if literal_int_exact(left) == Some(-1) {
+                    classify_ax4_no_cast(right, env, fn_returns_pointer, fn_returns_unsigned)
+                } else {
+                    None
+                };
+                if let Some((k, true, _)) = ptr_target {
+                    out.push(RawFinding {
+                        layer: AnalysisLayer::Epistemic,
+                        violation: ViolationKind::VacuousReturnCheck,
+                        rule_tag: "ax4_pointer_eq_neg_one".to_string(),
+                        span: *span,
+                        line_override: None,
+                        message: format!(
+                            "Ax4 CWE-253: pointer `{k}` compared directly to integer `-1` without pointer cast"
+                        ),
+                    });
+                }
             }
             // Ax4c: Post-multiplication vacuous overflow check (`var > INT_MAX - 1`).
             if matches!(op, BinOp::Gt | BinOp::Ge)
@@ -481,11 +544,35 @@ pub fn check_ax4_vacuous_guard(
                     });
                 }
             }
-            check_ax4_vacuous_guard(left, env, eval_num, language, out);
-            check_ax4_vacuous_guard(right, env, eval_num, language, out);
+            check_ax4_vacuous_guard_with_ws(
+                left,
+                env,
+                eval_num,
+                language,
+                fn_returns_pointer,
+                fn_returns_unsigned,
+                out,
+            );
+            check_ax4_vacuous_guard_with_ws(
+                right,
+                env,
+                eval_num,
+                language,
+                fn_returns_pointer,
+                fn_returns_unsigned,
+                out,
+            );
         }
         HirExpr::Unary { operand, .. } => {
-            check_ax4_vacuous_guard(operand, env, eval_num, language, out);
+            check_ax4_vacuous_guard_with_ws(
+                operand,
+                env,
+                eval_num,
+                language,
+                fn_returns_pointer,
+                fn_returns_unsigned,
+                out,
+            );
         }
         _ => {}
     }
@@ -712,5 +799,140 @@ pub fn check_ax6_div_zero(
             line_override: None,
             message: "Ax6b epistemic contradiction: literal zero initialization can fall through to division without `!= 0` guard".to_string(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ironoak_hir::HirArg;
+
+    #[test]
+    fn ax4_with_ws_detects_direct_call_and_respects_casts() {
+        let mut ptrs = BTreeSet::new();
+        ptrs.insert(String::from("my_ptr_fn"));
+        let mut uns = BTreeSet::new();
+        uns.insert(String::from("my_len_fn"));
+
+        let sp = Span::new(0, 10);
+        let call_ptr = HirExpr::Call {
+            callee: Box::new(HirExpr::Ident {
+                name: String::from("my_ptr_fn"),
+                span: sp,
+            }),
+            args: Vec::<HirArg>::new(),
+            is_new: false,
+            optional: false,
+            span: sp,
+        };
+        let cond_ptr_lt_zero = HirExpr::Binary {
+            op: BinOp::Lt,
+            left: Box::new(call_ptr),
+            right: Box::new(HirExpr::Lit {
+                value: HirLiteral::Int(0),
+                span: sp,
+            }),
+            span: sp,
+        };
+
+        let env = Env::new_reachable();
+        let eval_zero = |_: &HirExpr, _: &Env| -> Option<i128> { None };
+        let mut out = Vec::new();
+        check_ax4_vacuous_guard_with_ws(
+            &cond_ptr_lt_zero,
+            &env,
+            &eval_zero,
+            "c",
+            &ptrs,
+            &uns,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].violation, ViolationKind::VacuousReturnCheck);
+
+        // Casted call `(long)my_len_fn() < 0` MUST NOT fire!
+        let call_uns = HirExpr::Call {
+            callee: Box::new(HirExpr::Ident {
+                name: String::from("my_len_fn"),
+                span: sp,
+            }),
+            args: Vec::<HirArg>::new(),
+            is_new: false,
+            optional: false,
+            span: sp,
+        };
+        let casted = HirExpr::Cast {
+            ty: String::from("long"),
+            expr: Box::new(call_uns.clone()),
+            span: sp,
+        };
+        let cond_cast = HirExpr::Binary {
+            op: BinOp::Lt,
+            left: Box::new(casted),
+            right: Box::new(HirExpr::Lit {
+                value: HirLiteral::Int(0),
+                span: sp,
+            }),
+            span: sp,
+        };
+        out.clear();
+        check_ax4_vacuous_guard_with_ws(&cond_cast, &env, &eval_zero, "c", &ptrs, &uns, &mut out);
+        assert!(out.is_empty());
+
+        // Uncasted `my_len_fn() <= -1` MUST fire!
+        let cond_uns_le = HirExpr::Binary {
+            op: BinOp::Le,
+            left: Box::new(call_uns),
+            right: Box::new(HirExpr::Lit {
+                value: HirLiteral::Int(-1),
+                span: sp,
+            }),
+            span: sp,
+        };
+        check_ax4_vacuous_guard_with_ws(&cond_uns_le, &env, &eval_zero, "c", &ptrs, &uns, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].violation, ViolationKind::VacuousReturnCheck);
+
+        // Dereferenced pointer write `(*fd_ptr = int_fn()) < 0` MUST NOT fire even when `fd_ptr` is a pointer in `env.vars`!
+        let mut env_ptr = Env::new_reachable();
+        let mut ptr_av = AbstractVal::unknown();
+        ptr_av.is_pointer = true;
+        env_ptr.vars.insert(String::from("fd_ptr"), ptr_av);
+        let call_int = HirExpr::Call {
+            callee: Box::new(HirExpr::Ident {
+                name: String::from("my_int_fn"),
+                span: sp,
+            }),
+            args: Vec::<HirArg>::new(),
+            is_new: false,
+            optional: false,
+            span: sp,
+        };
+        let assign_deref = HirExpr::AssignExpr {
+            target: ironoak_hir::HirTarget::Ident(String::from("fd_ptr")),
+            op: ironoak_hir::AssignOp::Assign,
+            value: Box::new(call_int),
+            span: sp,
+        };
+        let cond_deref = HirExpr::Binary {
+            op: BinOp::Lt,
+            left: Box::new(assign_deref),
+            right: Box::new(HirExpr::Lit {
+                value: HirLiteral::Int(0),
+                span: sp,
+            }),
+            span: sp,
+        };
+        out.clear();
+        check_ax4_vacuous_guard_with_ws(
+            &cond_deref,
+            &env_ptr,
+            &eval_zero,
+            "c",
+            &ptrs,
+            &uns,
+            &mut out,
+        );
+        assert!(out.is_empty());
     }
 }

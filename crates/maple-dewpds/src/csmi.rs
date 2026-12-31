@@ -359,6 +359,29 @@ pub fn apply_format_template(fmt: &str, args: &[AbstractVal]) -> Option<StringTe
                                 segs.push(s2);
                             }
                         }
+                        StringTemplate::TemplateSet(variants) => {
+                            if variants.len() == 1 {
+                                for s in &variants[0] {
+                                    let mut s2 = s.clone();
+                                    if let TemplateSeg::Hole {
+                                        from_format_spec, ..
+                                    } = &mut s2
+                                    {
+                                        *from_format_spec = true;
+                                    }
+                                    segs.push(s2);
+                                }
+                            } else {
+                                segs.push(TemplateSeg::Hole {
+                                    alphabet: arg.str_val.alphabet(),
+                                    provenance: arg.str_val.provenance(),
+                                    excluded: Default::default(),
+                                    from_format_spec: true,
+                                    passed_opaque_call: arg.str_val.passed_opaque_call(),
+                                    param_idx: arg.param_tag,
+                                });
+                            }
+                        }
                         StringTemplate::Unknown {
                             alphabet,
                             provenance,
@@ -504,12 +527,129 @@ fn count_ast_nodes(root: NodeRef<'_, '_>) -> usize {
     count
 }
 
+/// Symmetrically normalizes standalone unquoted SQL bind placeholders (`?`, `$[1-9][0-9]*`,
+/// `:[a-zA-Z_][a-zA-Z0-9_]*`) outside single/double quotes to `1` so Ironoak's SQL parser
+/// does not confuse JDBC/ODBC `?` with PostgreSQL's JSONB `?` operator.
+fn normalize_sql_bind_placeholders(sql: &str) -> String {
+    let b = sql.as_bytes();
+    let n = b.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < n {
+        let c = b[i];
+        if in_single {
+            out.push(c as char);
+            if c == b'\\' && i + 1 < n {
+                i += 1;
+                out.push(b[i] as char);
+            } else if c == b'\'' {
+                if i + 1 < n && b[i + 1] == b'\'' {
+                    i += 1;
+                    out.push('\'');
+                } else {
+                    in_single = false;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            out.push(c as char);
+            if c == b'\\' && i + 1 < n {
+                i += 1;
+                out.push(b[i] as char);
+            } else if c == b'"' {
+                if i + 1 < n && b[i + 1] == b'"' {
+                    i += 1;
+                    out.push('"');
+                } else {
+                    in_double = false;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        if c == b'\'' {
+            in_single = true;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            in_double = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+
+        if c == b'?' {
+            let prev_ok =
+                i > 0 && (matches!(b[i - 1], b'=' | b'(' | b',') || b[i - 1].is_ascii_whitespace());
+            let next_ok = i + 1 == n
+                || b[i + 1].is_ascii_whitespace()
+                || matches!(b[i + 1], b',' | b')' | b';');
+            if prev_ok && next_ok {
+                out.push('1');
+                i += 1;
+                continue;
+            }
+        }
+
+        if c == b'$'
+            && i + 1 < n
+            && matches!(b[i + 1], b'1'..=b'9')
+            && (i == 0 || (!b[i - 1].is_ascii_alphanumeric() && b[i - 1] != b'_'))
+        {
+            let mut j = i + 2;
+            while j < n && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j == n || (!b[j].is_ascii_alphanumeric() && b[j] != b'_') {
+                out.push('1');
+                i = j;
+                continue;
+            }
+        }
+
+        if c == b':'
+            && i + 1 < n
+            && (b[i + 1].is_ascii_alphabetic() || b[i + 1] == b'_')
+            && (i == 0
+                || (b[i - 1] != b':' && !b[i - 1].is_ascii_alphanumeric() && b[i - 1] != b'_'))
+        {
+            let mut j = i + 2;
+            while j < n && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                j += 1;
+            }
+            out.push('1');
+            i = j;
+            continue;
+        }
+
+        let ch = sql[i..].chars().next().unwrap_or(c as char);
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Gated M3-SQL: Verify whether a `StringTemplate` parses cleanly as SQL DML via Ironoak's
 /// assembly SQL parser and admits a verified AST-breaking probe within hole `DualAlphabet`.
 pub fn check_sql_template_breakout(tpl: &StringTemplate, span: Span, out: &mut Vec<RawFinding>) {
-    let StringTemplate::Template(segs) = tpl else {
-        return;
-    };
+    for segs in tpl.iter_templates() {
+        let before = out.len();
+        check_sql_template_breakout_segs(segs, span, out);
+        if out.len() > before {
+            return;
+        }
+    }
+}
+
+fn check_sql_template_breakout_segs(segs: &[TemplateSeg], span: Span, out: &mut Vec<RawFinding>) {
     let mut benign = String::new();
     let mut has_external_hole = false;
     let mut hole_positions: Vec<(
@@ -549,7 +689,7 @@ pub fn check_sql_template_breakout(tpl: &StringTemplate, span: Span, out: &mut V
         return;
     }
 
-    let mut benign_for_parse = benign.clone();
+    let mut benign_for_parse = normalize_sql_bind_placeholders(&benign);
     let benign_info = SQL_PARSER.with(|p| {
         let mut parser = p.borrow_mut();
         if let Ok(tree) = parser.parse(&benign_for_parse) {
@@ -583,7 +723,8 @@ pub fn check_sql_template_breakout(tpl: &StringTemplate, span: Span, out: &mut V
                 .iter()
                 .any(|&(_, qctx, _, _)| matches!(qctx, QuoteCtx::SingleQuoted | QuoteCtx::Unquoted))
         {
-            let synthetic_benign = format!("SELECT 1 {}", &benign[where_pos..]);
+            let synthetic_benign =
+                normalize_sql_bind_placeholders(&format!("SELECT 1 {}", &benign[where_pos..]));
             if let Ok(tree) = parser.parse(&synthetic_benign) {
                 let root = tree.root();
                 if !root.has_error() && has_sql_dml_root(root) {
@@ -601,7 +742,10 @@ pub fn check_sql_template_breakout(tpl: &StringTemplate, span: Span, out: &mut V
         let cs = alpha.may;
         let probe = match qctx {
             QuoteCtx::SingleQuoted => {
-                if cs.contains(CharSet::SINGLE_QUOTE) && !excluded.contains("'") {
+                if cs.contains(CharSet::SINGLE_QUOTE)
+                    && !excluded.contains("'")
+                    && !excluded.contains("\\'")
+                {
                     if cs.contains(CharSet::SPACE) {
                         if quoted_table_slot {
                             Some("tbl WHERE '1'='1")
@@ -621,6 +765,7 @@ pub fn check_sql_template_breakout(tpl: &StringTemplate, span: Span, out: &mut V
                 if cs.contains(CharSet::DOUBLE_QUOTE)
                     && cs.contains(CharSet::SPACE)
                     && !excluded.contains("\"")
+                    && !excluded.contains("\\\"")
                 {
                     Some("x\" OR \"1\"=\"1")
                 } else {
@@ -658,7 +803,7 @@ pub fn check_sql_template_breakout(tpl: &StringTemplate, span: Span, out: &mut V
                 }
             }
         }
-        let injected_for_parse = if let Some(wp) = where_fallback {
+        let injected_raw = if let Some(wp) = where_fallback {
             if let Some(iwp) = find_ascii_where_clause(&injected) {
                 format!("SELECT 1 {}", &injected[iwp..])
             } else if wp < injected.len() {
@@ -673,6 +818,7 @@ pub fn check_sql_template_breakout(tpl: &StringTemplate, span: Span, out: &mut V
         } else {
             injected
         };
+        let injected_for_parse = normalize_sql_bind_placeholders(&injected_raw);
 
         let breaks_ast = SQL_PARSER.with(|p| {
             let mut parser = p.borrow_mut();
@@ -1073,9 +1219,22 @@ fn check_html_template_breakout_impl(
     if in_repr_or_str {
         return;
     }
-    let StringTemplate::Template(segs) = tpl else {
-        return;
-    };
+    for segs in tpl.iter_templates() {
+        let before = out.len();
+        check_html_template_breakout_segs(language, segs, explicit_html_sink, span, out);
+        if out.len() > before {
+            return;
+        }
+    }
+}
+
+fn check_html_template_breakout_segs(
+    language: &str,
+    segs: &[TemplateSeg],
+    explicit_html_sink: bool,
+    span: Span,
+    out: &mut Vec<RawFinding>,
+) {
     let mut benign = String::new();
     let mut has_direct_hole = false;
     let mut has_fresh_hole = false;
@@ -1214,20 +1373,35 @@ fn check_html_template_breakout_impl(
     }
 }
 
+fn strip_php_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("<?") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        if let Some(end) = after_open.find("?>") {
+            rest = &after_open[end + 2..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Gated M3-HTML for PHP mixed-mode `echo $x` / `print $x` inside HTML markup or `<script>` tags.
 pub fn check_php_html_echo(val: &AbstractVal, span: Span, source: &str, out: &mut Vec<RawFinding>) {
     let prefix = &source[..(span.start as usize).min(source.len())];
     if !prefix.contains("<?") {
         return;
     }
-    // Extract the HTML markup immediately preceding the enclosing `<?` block (supports multiple PHP blocks
-    // like `<?php $t = $_GET['x']; ?> <script><?php echo $t; ?></script>`!).
     let before_open = prefix.rsplit_once("<?").map(|(l, _)| l).unwrap_or("");
-    let html_ctx = before_open
-        .rsplit_once("?>")
-        .map(|(_, r)| r)
-        .unwrap_or(before_open);
-    let any_html = before_open.contains('<') && before_open.contains('>');
+    let after_raw = source
+        .get((span.end as usize).min(source.len())..)
+        .unwrap_or("");
+    let any_html =
+        before_open.contains('<') && (before_open.contains('>') || after_raw.contains('>'));
     if !any_html {
         return;
     }
@@ -1239,71 +1413,102 @@ pub fn check_php_html_echo(val: &AbstractVal, span: Span, source: &str, out: &mu
     if !allow_native && !allow_byref_cmd {
         return;
     }
+
+    let templates = val.str_val.iter_templates();
+    if !templates.is_empty() {
+        for segs in templates {
+            if check_php_html_echo_variant(
+                Some(segs),
+                val,
+                allow_byref_cmd,
+                before_open,
+                after_raw,
+                span,
+                out,
+            ) {
+                return;
+            }
+        }
+    } else {
+        check_php_html_echo_variant(
+            None,
+            val,
+            allow_byref_cmd,
+            before_open,
+            after_raw,
+            span,
+            out,
+        );
+    }
+}
+
+fn check_php_html_echo_variant(
+    segs_opt: Option<&[TemplateSeg]>,
+    val: &AbstractVal,
+    allow_byref_cmd: bool,
+    before_open: &str,
+    after_raw: &str,
+    span: Span,
+    out: &mut Vec<RawFinding>,
+) -> bool {
     // Compute charset strictly from unescaped external holes (NEVER union constant HTML
     // literals like `"<div "` into the hole charset, so `(int)`/`(float)` casts stay `NUMERIC`!).
     let mut echo_lit_before_hole = String::new();
     let mut echo_lit_after_hole = String::new();
-    let cs = match &val.str_val {
-        StringTemplate::Template(segs) => {
-            let mut acc = CharSet::EMPTY;
-            let mut seen_hole = false;
-            for seg in segs {
-                match seg {
-                    TemplateSeg::Lit(s) if !seen_hole => echo_lit_before_hole.push_str(s),
-                    TemplateSeg::Lit(s) if echo_lit_after_hole.is_empty() => {
-                        echo_lit_after_hole.push_str(s)
-                    }
-                    TemplateSeg::Hole {
-                        alphabet,
-                        provenance,
-                        passed_opaque_call,
-                        ..
-                    } if !*passed_opaque_call
+    let cs = if let Some(segs) = segs_opt {
+        let mut acc = CharSet::EMPTY;
+        let mut seen_hole = false;
+        let mut saw_target_hole = false;
+        for seg in segs {
+            match seg {
+                TemplateSeg::Lit(s) if !seen_hole => echo_lit_before_hole.push_str(s),
+                TemplateSeg::Lit(s) => echo_lit_after_hole.push_str(s),
+                TemplateSeg::Hole {
+                    alphabet,
+                    provenance,
+                    passed_opaque_call,
+                    ..
+                } => {
+                    if !*passed_opaque_call
                         && (*provenance == Provenance::NativeExternal
-                            || (allow_byref_cmd && *provenance == Provenance::FreshExt)) =>
+                            || (allow_byref_cmd && *provenance == Provenance::FreshExt))
                     {
                         seen_hole = true;
+                        saw_target_hole = true;
                         acc = acc.union(alphabet.may);
+                    } else if seen_hole {
+                        echo_lit_after_hole.push('x');
                     }
-                    _ => {}
                 }
             }
-            acc
         }
-        other => other.charset(),
-    };
-    let before_php = if html_ctx.contains('<') {
-        html_ctx
+        if !saw_target_hole {
+            return false;
+        }
+        acc
     } else {
-        before_open
+        val.str_val.charset()
     };
+
+    let clean_before_open = strip_php_tags(before_open);
     let combined_before = if echo_lit_before_hole.is_empty() {
-        before_php.to_string()
+        clean_before_open
     } else {
-        format!("{before_php}{echo_lit_before_hole}")
+        format!("{clean_before_open}{echo_lit_before_hole}")
     };
     let lower_before = combined_before.to_ascii_lowercase();
-    let lower_all = before_open.to_ascii_lowercase();
     let in_script = match (
         lower_before.rfind("<script"),
         lower_before.rfind("</script"),
     ) {
         (Some(open), Some(close)) => open > close,
         (Some(_), None) => true,
-        _ => match (lower_all.rfind("<script"), lower_all.rfind("</script")) {
-            (Some(open), Some(close)) => open > close,
-            (Some(_), None) => true,
-            _ => false,
-        },
+        _ => false,
     };
     let in_style = match (lower_before.rfind("<style"), lower_before.rfind("</style")) {
         (Some(open), Some(close)) => open > close,
         (Some(_), None) => true,
-        _ => match (lower_all.rfind("<style"), lower_all.rfind("</style")) {
-            (Some(open), Some(close)) => open > close,
-            (Some(_), None) => true,
-            _ => false,
-        },
+        _ => false,
     };
     let in_open_tag = match (combined_before.rfind('<'), combined_before.rfind('>')) {
         (Some(lt), Some(gt)) => lt > gt,
@@ -1315,60 +1520,86 @@ pub fn check_php_html_echo(val: &AbstractVal, span: Span, source: &str, out: &mu
         (Some(_), None) => true,
         _ => false,
     };
-    let vulnerable = if in_script {
-        // Inside `<script>`, if the echo template places the hole inside a single-quoted JS string
-        // (e.g. `echo "alert('" . $tainted . "')"`), breaking out of `'...'` requires `SINGLE_QUOTE`.
-        let (in_single_quoted_js, in_double_quoted_js) = match &val.str_val {
-            StringTemplate::Template(segs) => {
-                let mut sq = 0usize;
-                let mut dq = 0usize;
-                let mut found_hole = false;
-                for seg in segs {
-                    match seg {
-                        TemplateSeg::Lit(s) => {
-                            for b in s.bytes() {
-                                if b == b'\'' {
-                                    sq += 1;
-                                } else if b == b'"' {
-                                    dq += 1;
-                                }
+
+    let after_php_stripped = strip_php_tags(
+        after_raw
+            .split_once("?>")
+            .map(|(_, r)| r)
+            .unwrap_or("</body></html>"),
+    );
+    let after_full = if echo_lit_after_hole.is_empty() {
+        after_php_stripped
+    } else {
+        format!("{echo_lit_after_hole}{after_php_stripped}")
+    };
+
+    let mut require_node_growth = true;
+    let probe_pair: Option<(&str, &str)> = if in_script {
+        let (in_single_quoted_js, in_double_quoted_js) = if let Some(segs) = segs_opt {
+            let mut sq = 0usize;
+            let mut dq = 0usize;
+            let mut found_hole = false;
+            for seg in segs {
+                match seg {
+                    TemplateSeg::Lit(s) => {
+                        for b in s.bytes() {
+                            if b == b'\'' {
+                                sq += 1;
+                            } else if b == b'"' {
+                                dq += 1;
                             }
                         }
-                        TemplateSeg::Hole { .. } => {
-                            found_hole = true;
-                            break;
-                        }
+                    }
+                    TemplateSeg::Hole { .. } => {
+                        found_hole = true;
+                        break;
                     }
                 }
-                (
-                    found_hole && sq % 2 == 1 && dq.is_multiple_of(2),
-                    found_hole && dq % 2 == 1 && sq.is_multiple_of(2),
-                )
             }
-            _ => (false, false),
+            (
+                found_hole && sq % 2 == 1 && dq.is_multiple_of(2),
+                found_hole && dq % 2 == 1 && sq.is_multiple_of(2),
+            )
+        } else {
+            (false, false)
         };
         if in_single_quoted_js {
-            cs.contains(CharSet::SINGLE_QUOTE)
+            if cs.contains(CharSet::SINGLE_QUOTE) {
+                Some(("x", "';alert(1);//"))
+            } else {
+                None
+            }
         } else if in_double_quoted_js {
-            cs.contains(CharSet::DOUBLE_QUOTE)
-        } else {
-            cs.intersects(
-                CharSet::SEMI
-                    .union(CharSet::PAREN)
-                    .union(CharSet::LT)
-                    .union(CharSet::SINGLE_QUOTE)
-                    .union(CharSet::DOUBLE_QUOTE),
-            )
-        }
-    } else if in_style {
-        cs.intersects(
+            if cs.contains(CharSet::DOUBLE_QUOTE) {
+                Some(("x", "\";alert(1);//"))
+            } else {
+                None
+            }
+        } else if cs.intersects(
             CharSet::SEMI
                 .union(CharSet::PAREN)
                 .union(CharSet::LT)
-                .union(CharSet::from_char('}')),
-        )
+                .union(CharSet::SINGLE_QUOTE)
+                .union(CharSet::DOUBLE_QUOTE),
+        ) {
+            Some(("1;", "alert(1);"))
+        } else {
+            None
+        }
+    } else if in_style {
+        if cs.intersects(CharSet::SEMI.union(CharSet::PAREN)) {
+            Some(("color:blue;", "color:red;background:url(x)"))
+        } else if cs.contains(CharSet::LT) && cs.contains(CharSet::GT) {
+            Some(("color:blue;", "</style><script>x</script><style>"))
+        } else {
+            None
+        }
     } else if in_comment {
-        cs.contains(CharSet::GT) || cs.contains(CharSet::LT)
+        if cs.contains(CharSet::GT) && cs.contains(CharSet::LT) {
+            Some(("x", "--><script>x</script><!--"))
+        } else {
+            None
+        }
     } else if in_open_tag {
         let tag_tail = combined_before
             .rfind('<')
@@ -1376,59 +1607,161 @@ pub fn check_php_html_echo(val: &AbstractVal, span: Span, source: &str, out: &mu
             .unwrap_or("");
         match quote_context_before(tag_tail) {
             QuoteCtx::DoubleQuoted => {
-                // Inside double-quoted attribute value (e.g. `onmouseover="x='HOLE'"` or `id="HOLE"`):
-                // if an inner single-quoted JS string was opened inside the double-quoted attr,
-                // require `SINGLE_QUOTE` (or `DOUBLE_QUOTE` only if not inner single-quoted).
                 let after_dq = tag_tail
                     .rfind('"')
                     .map(|p| &tag_tail[p + 1..])
                     .unwrap_or("");
                 let inner_sq_odd = after_dq.bytes().filter(|&b| b == b'\'').count() % 2 == 1;
                 if inner_sq_odd {
-                    cs.contains(CharSet::SINGLE_QUOTE)
+                    if cs.contains(CharSet::SINGLE_QUOTE) {
+                        require_node_growth = false;
+                        Some(("x", "';alert(1);//"))
+                    } else {
+                        None
+                    }
+                } else if cs.contains(CharSet::DOUBLE_QUOTE) {
+                    Some(("x", "\" onclick=\"alert(1)\" data-y=\""))
                 } else {
-                    cs.contains(CharSet::DOUBLE_QUOTE)
+                    None
                 }
             }
-            QuoteCtx::SingleQuoted => cs.contains(CharSet::SINGLE_QUOTE),
+            QuoteCtx::SingleQuoted => {
+                if cs.contains(CharSet::SINGLE_QUOTE) {
+                    Some(("x", "' onclick='alert(1)' data-y='"))
+                } else {
+                    None
+                }
+            }
             QuoteCtx::Unquoted => {
-                // Handle nested double-quoted JS inside double-quoted event handler
-                // (`<div onmouseover="x="` . $tainted . `">`) where even quote count made
-                // `quote_context_before` see `Unquoted` even though `"` directly brackets the hole.
                 if tag_tail.ends_with('"') && echo_lit_after_hole.starts_with('"') {
-                    cs.contains(CharSet::DOUBLE_QUOTE)
+                    if cs.contains(CharSet::DOUBLE_QUOTE) {
+                        require_node_growth = false;
+                        Some(("x", "\";alert(1);//"))
+                    } else {
+                        None
+                    }
+                } else if after_full.trim_start().starts_with('=') {
+                    if cs.contains(CharSet::SPACE) {
+                        Some(("data-x=1 data-y", "x=1 onclick=alert(1) data-y"))
+                    } else if cs.contains(CharSet::GT) && cs.contains(CharSet::LT) {
+                        Some(("data-x", "x=1/><script>x</script><div data-y"))
+                    } else {
+                        None
+                    }
+                } else if cs.contains(CharSet::SPACE) {
+                    Some(("x", "x onclick=alert(1)"))
+                } else if cs.contains(CharSet::GT) && cs.contains(CharSet::LT) {
+                    Some(("x", "x/><script>x</script><div data-y=1"))
                 } else {
-                    cs.intersects(CharSet::SPACE.union(CharSet::GT).union(CharSet::LT))
+                    None
                 }
             }
         }
+    } else if cs.contains(CharSet::LT) && cs.contains(CharSet::GT) {
+        Some(("x", "<script>x</script>"))
     } else {
-        cs.contains(CharSet::LT) && cs.contains(CharSet::GT)
+        None
     };
-    if vulnerable {
-        let after_php = source
-            .get((span.end as usize).min(source.len())..)
-            .and_then(|s| s.split_once("?>").map(|(_, r)| r))
-            .unwrap_or("</body></html>");
-        let sample_html = if in_script {
-            format!("{combined_before}alert(1);{after_php}")
+
+    let Some((benign_probe, breakout_probe)) = probe_pair else {
+        return false;
+    };
+
+    let use_local_fragment = if in_script || in_style || in_comment {
+        false
+    } else if in_open_tag {
+        let tag_tail = combined_before
+            .rfind('<')
+            .map(|p| &combined_before[p..])
+            .unwrap_or("");
+        matches!(quote_context_before(tag_tail), QuoteCtx::Unquoted)
+            && !(tag_tail.ends_with('"') && echo_lit_after_hole.starts_with('"'))
+    } else {
+        true
+    };
+
+    let verified = if !use_local_fragment {
+        let _ = require_node_growth;
+        let breakout_html = format!("{combined_before}{breakout_probe}{after_full}");
+        HTML_PARSER.with(|p| p.borrow_mut().parse(&breakout_html).is_ok())
+    } else if in_open_tag {
+        let tag_start = combined_before.rfind('<').unwrap_or(0);
+        let tag_prefix = &combined_before[tag_start..];
+        let tag_suffix = if let Some(gt) = after_full.find('>') {
+            &after_full[..=gt]
         } else {
-            format!("{combined_before}<script>x</script>{after_php}")
+            ">"
         };
-        let parses_html = HTML_PARSER.with(|p| {
+        let tag_name = tag_prefix[1..]
+            .split(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+            .next()
+            .unwrap_or("");
+        let close_tail = if tag_suffix.ends_with("/>") || tag_name.is_empty() {
+            String::new()
+        } else {
+            format!("</{tag_name}>")
+        };
+        HTML_PARSER.with(|p| {
             let mut parser = p.borrow_mut();
-            parser.parse(&sample_html).is_ok()
+            let benign_open =
+                format!("<html><body>{tag_prefix}{benign_probe}{tag_suffix}</body></html>");
+            let benign_closed = format!(
+                "<html><body>{tag_prefix}{benign_probe}{tag_suffix}{close_tail}</body></html>"
+            );
+            let (use_close, benign_nodes) = if !close_tail.is_empty()
+                && let Ok(t) = parser.parse(&benign_closed)
+                && !t.root().has_error()
+            {
+                (true, count_ast_nodes(t.root()))
+            } else if let Ok(t) = parser.parse(&benign_open)
+                && !t.root().has_error()
+            {
+                (false, count_ast_nodes(t.root()))
+            } else {
+                return false;
+            };
+            let breakout_frag = if use_close {
+                format!(
+                    "<html><body>{tag_prefix}{breakout_probe}{tag_suffix}{close_tail}</body></html>"
+                )
+            } else {
+                format!("<html><body>{tag_prefix}{breakout_probe}{tag_suffix}</body></html>")
+            };
+            let Ok(bt) = parser.parse(&breakout_frag) else {
+                return false;
+            };
+            !bt.root().has_error() && count_ast_nodes(bt.root()) > benign_nodes
+        })
+    } else {
+        let benign_frag = format!("<html><body>{benign_probe}</body></html>");
+        let breakout_frag = format!("<html><body>{breakout_probe}</body></html>");
+        HTML_PARSER.with(|p| {
+            let mut parser = p.borrow_mut();
+            let Ok(bt_benign) = parser.parse(&benign_frag) else {
+                return false;
+            };
+            if bt_benign.root().has_error() {
+                return false;
+            }
+            let benign_nodes = count_ast_nodes(bt_benign.root());
+            let Ok(bt_breakout) = parser.parse(&breakout_frag) else {
+                return false;
+            };
+            !bt_breakout.root().has_error() && count_ast_nodes(bt_breakout.root()) > benign_nodes
+        })
+    };
+    if verified {
+        out.push(RawFinding {
+            layer: AnalysisLayer::CsmiTier1,
+            violation: ViolationKind::CrossSiteScripting,
+            rule_tag: "csmi_m3_php_html_echo".to_string(),
+            span,
+            line_override: None,
+            message: format!("CSMI M3 PHP echo into HTML context (in_script={in_script})"),
         });
-        if parses_html {
-            out.push(RawFinding {
-                layer: AnalysisLayer::CsmiTier1,
-                violation: ViolationKind::CrossSiteScripting,
-                rule_tag: "csmi_m3_php_html_echo".to_string(),
-                span,
-                line_override: None,
-                message: format!("CSMI M3 PHP echo into HTML context (in_script={in_script})"),
-            });
-        }
+        true
+    } else {
+        false
     }
 }
 
@@ -1605,7 +1938,8 @@ pub fn check_shell_template_breakout(
     span: Span,
     out: &mut Vec<RawFinding>,
 ) {
-    let StringTemplate::Template(segs) = tpl else {
+    let templates = tpl.iter_templates();
+    if templates.is_empty() {
         let raw_ok = if matches!(language, "c" | "cpp") {
             tpl.is_sql_ldap_xpath_raw()
         } else if language == "go" {
@@ -1632,7 +1966,23 @@ pub fn check_shell_template_breakout(
             });
         }
         return;
-    };
+    }
+    for segs in templates {
+        let before = out.len();
+        check_shell_template_breakout_segs(language, segs, is_explicit_shell_vector, span, out);
+        if out.len() > before {
+            return;
+        }
+    }
+}
+
+fn check_shell_template_breakout_segs(
+    language: &str,
+    segs: &[TemplateSeg],
+    is_explicit_shell_vector: bool,
+    span: Span,
+    out: &mut Vec<RawFinding>,
+) {
     let has_ctrl_op = has_unquoted_shell_control_op(segs);
     let is_php_cmd =
         matches!(language, "php" | "php_only") && is_php_native_shell_cmd_template(segs);
@@ -1642,7 +1992,12 @@ pub fn check_shell_template_breakout(
     }
     let mut benign = String::new();
     let mut has_gated_hole = false;
-    let mut holes: Vec<(usize, QuoteCtx, CharSet)> = Vec::new();
+    let mut holes: Vec<(
+        usize,
+        QuoteCtx,
+        CharSet,
+        &std::collections::BTreeSet<String>,
+    )> = Vec::new();
 
     for (idx, seg) in segs.iter().enumerate() {
         match seg {
@@ -1657,6 +2012,7 @@ pub fn check_shell_template_breakout(
             TemplateSeg::Hole {
                 alphabet,
                 provenance,
+                excluded,
                 passed_opaque_call,
                 ..
             } => {
@@ -1668,7 +2024,7 @@ pub fn check_shell_template_breakout(
                 if gated {
                     has_gated_hole = true;
                     let qctx = quote_context_before(&benign);
-                    holes.push((idx, qctx, alphabet.may));
+                    holes.push((idx, qctx, alphabet.may, excluded));
                 }
                 benign.push_str("foo");
             }
@@ -1723,19 +2079,31 @@ pub fn check_shell_template_breakout(
         return;
     };
 
-    for (hole_idx, qctx, cs) in holes {
+    for (hole_idx, qctx, cs, excluded) in holes {
         let probe = match qctx {
             QuoteCtx::SingleQuoted => {
-                if cs.contains(CharSet::SINGLE_QUOTE) && cs.contains(CharSet::SEMI) {
+                // POSIX.1-2017 §2.2.2: backslash inside `'...'` is literal, so `"\\'"` in `excluded`
+                // MUST NOT suppress single-quote breakout; consult `alphabet.may` (`SINGLE_QUOTE`) directly.
+                if cs.contains(CharSet::SINGLE_QUOTE)
+                    && !excluded.contains("'")
+                    && cs.contains(CharSet::SEMI)
+                {
                     Some("foo'; id; '")
-                } else if cs.contains(CharSet::SINGLE_QUOTE) && cs.contains(CharSet::PIPE) {
+                } else if cs.contains(CharSet::SINGLE_QUOTE)
+                    && !excluded.contains("'")
+                    && cs.contains(CharSet::PIPE)
+                {
                     Some("foo'|id|'")
                 } else {
                     None
                 }
             }
             QuoteCtx::DoubleQuoted => {
-                if cs.contains(CharSet::DOUBLE_QUOTE) && cs.contains(CharSet::SEMI) {
+                if cs.contains(CharSet::DOUBLE_QUOTE)
+                    && !excluded.contains("\"")
+                    && !excluded.contains("\\\"")
+                    && cs.contains(CharSet::SEMI)
+                {
                     Some("foo\"; id; \"")
                 } else if cs.contains(CharSet::BACKTICK) {
                     Some("`id`")
@@ -1793,5 +2161,238 @@ pub fn check_shell_template_breakout(
             });
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hole_with(excluded: &[&str], passed_opaque_call: bool) -> TemplateSeg {
+        let mut tpl = StringTemplate::Unknown {
+            alphabet: DualAlphabet::TOP,
+            provenance: Provenance::NativeExternal,
+            excluded: Default::default(),
+            passed_opaque_call,
+            param_idx: None,
+        };
+        for sub in excluded {
+            tpl = tpl.exclude_substring(sub);
+        }
+        let StringTemplate::Unknown {
+            alphabet,
+            provenance,
+            excluded,
+            passed_opaque_call,
+            param_idx,
+        } = tpl
+        else {
+            unreachable!();
+        };
+        TemplateSeg::Hole {
+            alphabet,
+            provenance,
+            excluded,
+            from_format_spec: false,
+            passed_opaque_call,
+            param_idx,
+        }
+    }
+
+    #[test]
+    fn sql_bind_placeholders_normalize_symmetrically_and_keep_backslash_safe() {
+        let sp = Span::new(0, 10);
+
+        // JDBC `?` with quoted hole: `SELECT * from USERS where USERNAME=? and PASSWORD='` + x + `'`
+        let tpl1 = StringTemplate::Template(vec![
+            TemplateSeg::Lit(String::from(
+                "SELECT * from USERS where USERNAME=? and PASSWORD='",
+            )),
+            hole_with(&[], false),
+            TemplateSeg::Lit(String::from("'")),
+        ]);
+        let mut out = Vec::new();
+        check_sql_template_breakout(&tpl1, sp, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].violation, ViolationKind::SqlInjection);
+
+        // End-of-string `WHERE id=?`
+        let tpl_eos = StringTemplate::Template(vec![
+            TemplateSeg::Lit(String::from("SELECT * FROM users WHERE name='")),
+            hole_with(&[], false),
+            TemplateSeg::Lit(String::from("' AND id=?")),
+        ]);
+        out.clear();
+        check_sql_template_breakout(&tpl_eos, sp, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].violation, ViolationKind::SqlInjection);
+
+        // Unquoted `WHERE id=?`
+        let norm_eos = normalize_sql_bind_placeholders("SELECT * FROM users WHERE id=?");
+        assert_eq!(norm_eos.as_bytes().last(), Some(&b'1'));
+
+        // PostgreSQL `$1` / named `:user_id` placeholders (preserving `::int` casts)
+        let tpl_pg = StringTemplate::Template(vec![
+            TemplateSeg::Lit(String::from(
+                "SELECT * FROM users WHERE id=$1::int AND tenant=:tenant_id AND name='",
+            )),
+            hole_with(&[], false),
+            TemplateSeg::Lit(String::from("'")),
+        ]);
+        out.clear();
+        check_sql_template_breakout(&tpl_pg, sp, &mut out);
+        assert_eq!(out.len(), 1);
+
+        // Backslash-escaped single quote in SQL stays safe
+        let tpl_bs_safe = StringTemplate::Template(vec![
+            TemplateSeg::Lit(String::from("SELECT * FROM users WHERE id=? AND name='")),
+            hole_with(&["\\'"], false),
+            TemplateSeg::Lit(String::from("'")),
+        ]);
+        out.clear();
+        check_sql_template_breakout(&tpl_bs_safe, sp, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn posix_single_quote_shell_fires_after_backslash_escape_and_template_set() {
+        let sp = Span::new(0, 10);
+
+        // POSIX `'...'` after `exclude_substring("\\'")` MUST still detect command injection
+        let tpl_bs = StringTemplate::Template(vec![
+            TemplateSeg::Lit(String::from("ls '")),
+            hole_with(&["\\'"], false),
+            TemplateSeg::Lit(String::from("'")),
+        ]);
+        let mut out = Vec::new();
+        check_shell_template_breakout("php", &tpl_bs, false, sp, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].violation, ViolationKind::CommandInjection);
+
+        // True single-quote removal (`exclude_substring("'")`) MUST protect POSIX `'...'`
+        let tpl_sq_removed = StringTemplate::Template(vec![
+            TemplateSeg::Lit(String::from("ls '")),
+            hole_with(&["'"], false),
+            TemplateSeg::Lit(String::from("'")),
+        ]);
+        out.clear();
+        check_shell_template_breakout("php", &tpl_sq_removed, false, sp, &mut out);
+        assert!(out.is_empty());
+
+        // TemplateSet with one safe and one unsafe branch triggers on the unsafe branch
+        let joined = tpl_sq_removed.join(&tpl_bs);
+        out.clear();
+        check_shell_template_breakout("php", &joined, false, sp, &mut out);
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn php_html_echo_context_sensitive_and_multi_php_blocks() {
+        let mut raw_val = AbstractVal::unknown();
+        raw_val.str_val = StringTemplate::Unknown {
+            alphabet: DualAlphabet::TOP,
+            provenance: Provenance::NativeExternal,
+            excluded: Default::default(),
+            passed_opaque_call: false,
+            param_idx: None,
+        };
+
+        let mut no_lt_gt_val = AbstractVal::unknown();
+        no_lt_gt_val.str_val = StringTemplate::Unknown {
+            alphabet: DualAlphabet::TOP
+                .narrow(CharSet::ALL.difference(CharSet::LT).difference(CharSet::GT)),
+            provenance: Provenance::NativeExternal,
+            excluded: Default::default(),
+            passed_opaque_call: false,
+            param_idx: None,
+        };
+
+        let check_src = |src: &str, v: &AbstractVal| -> Vec<RawFinding> {
+            let marker = "$x";
+            let pos = src.rfind(marker).unwrap_or(0);
+            let sp = Span::new(pos as u32, (pos + marker.len()) as u32);
+            let mut out = Vec::new();
+            check_php_html_echo(v, sp, src, &mut out);
+            out
+        };
+
+        // 1. Multi-<?php?> blocks + HTML body text
+        let s_body =
+            "<html><body><?php $a=1; ?><p><?php echo $x; ?></p><?php $b=2; ?></body></html>";
+        assert_eq!(check_src(s_body, &raw_val).len(), 1);
+        assert!(check_src(s_body, &no_lt_gt_val).is_empty());
+
+        // 2. Attribute-name hole `<div $x=bob />` (vulnerable even when `<` and `>` are filtered!)
+        let s_attr_name = "<html><body><div <?php echo $x; ?>=bob /></body></html>";
+        assert_eq!(check_src(s_attr_name, &no_lt_gt_val).len(), 1);
+
+        // 3. Unquoted attribute value `<div id=$x></div>`
+        let s_unq_attr = "<html><body><div id=<?php echo $x; ?>></div></body></html>";
+        assert_eq!(check_src(s_unq_attr, &no_lt_gt_val).len(), 1);
+
+        // 4. DoubleQuoted / SingleQuoted attribute values
+        let s_dq_attr = "<html><body><div id=\"<?php echo $x; ?>\"></div></body></html>";
+        assert_eq!(check_src(s_dq_attr, &no_lt_gt_val).len(), 1);
+        let s_sq_attr = "<html><body><div id='<?php echo $x; ?>'></div></body></html>";
+        assert_eq!(check_src(s_sq_attr, &no_lt_gt_val).len(), 1);
+
+        // 5. `<script>` context (even without `<`/`>`) and `<style>` context
+        let s_script = "<html><body><script>var v = <?php echo $x; ?>;</script></body></html>";
+        assert_eq!(check_src(s_script, &no_lt_gt_val).len(), 1);
+        let s_style = "<html><body><style>.a { <?php echo $x; ?> }</style></body></html>";
+        assert_eq!(check_src(s_style, &no_lt_gt_val).len(), 1);
+
+        // Numeric (`NUMERIC` includes `PUNCT_SAFE` like `.`/`-`) and email-sanitized (`ALNUM | PUNCT_SAFE`)
+        // inputs inside `<style>` MUST NOT fire CWE-79.
+        let mut numeric_val = AbstractVal::unknown();
+        numeric_val.str_val = StringTemplate::Unknown {
+            alphabet: DualAlphabet::from_may(CharSet::NUMERIC),
+            provenance: Provenance::NativeExternal,
+            excluded: Default::default(),
+            passed_opaque_call: false,
+            param_idx: None,
+        };
+        assert!(check_src(s_style, &numeric_val).is_empty());
+
+        let mut email_like_val = AbstractVal::unknown();
+        email_like_val.str_val = StringTemplate::Unknown {
+            alphabet: DualAlphabet::from_may(
+                CharSet::ALNUM
+                    .union(CharSet::PUNCT_SAFE)
+                    .union(CharSet::AMP_DOLLAR)
+                    .union(CharSet::SINGLE_QUOTE)
+                    .union(CharSet::STAR)
+                    .union(CharSet::SLASH),
+            ),
+            provenance: Provenance::NativeExternal,
+            excluded: Default::default(),
+            passed_opaque_call: false,
+            param_idx: None,
+        };
+        assert!(check_src(s_style, &email_like_val).is_empty());
+
+        // 6. HTML comment context
+        let s_comment = "<html><body><!-- <?php echo $x; ?> --></body></html>";
+        assert_eq!(check_src(s_comment, &raw_val).len(), 1);
+        assert!(check_src(s_comment, &no_lt_gt_val).is_empty());
+
+        // 7. SARD-PHP HTML quirks (`<head/>`, unmatched `</div>`, `<div $x= bob />`, `onmouseover="x='$x'\>`)
+        let s_quirks_attr_name = "<head/><body></div><div <?php echo $x; ?>= bob /></body>";
+        assert_eq!(check_src(s_quirks_attr_name, &no_lt_gt_val).len(), 1);
+
+        let s_quirks_onmouseover =
+            "<head/><body><div onmouseover=\"x='<?php echo $x; ?>'\\>\"></div></body>";
+        assert_eq!(check_src(s_quirks_onmouseover, &no_lt_gt_val).len(), 1);
+
+        let mut sq_only_val = AbstractVal::unknown();
+        sq_only_val.str_val = StringTemplate::Unknown {
+            alphabet: DualAlphabet::from_may(CharSet::SINGLE_QUOTE),
+            provenance: Provenance::NativeExternal,
+            excluded: Default::default(),
+            passed_opaque_call: false,
+            param_idx: None,
+        };
+        let s_script_sq_only = "<html><body><script><?php echo $x; ?></script></body></html>";
+        assert_eq!(check_src(s_script_sq_only, &sq_only_val).len(), 1);
     }
 }

@@ -1042,11 +1042,46 @@ impl TemplateSeg {
     }
 }
 
+pub const MAX_TEMPLATE_SET: usize = 4;
+
+fn normalize_template_segs(segs: Vec<TemplateSeg>) -> Vec<TemplateSeg> {
+    let mut merged: Vec<TemplateSeg> = Vec::with_capacity(segs.len());
+    for seg in segs {
+        match seg {
+            TemplateSeg::Lit(s) => {
+                if s.is_empty() {
+                    continue;
+                }
+                if let Some(TemplateSeg::Lit(prev)) = merged.last_mut() {
+                    prev.push_str(&s);
+                } else {
+                    merged.push(TemplateSeg::Lit(s));
+                }
+            }
+            hole => merged.push(hole),
+        }
+    }
+    merged
+}
+
+fn push_segs(out: &mut Vec<Vec<TemplateSeg>>, segs: Vec<TemplateSeg>) -> bool {
+    let norm = normalize_template_segs(segs);
+    if out.iter().any(|existing| existing == &norm) {
+        return true;
+    }
+    if out.len() >= MAX_TEMPLATE_SET {
+        return false;
+    }
+    out.push(norm);
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StringTemplate {
     Const(String),
     ConstSet(BTreeSet<String>),
     Template(Vec<TemplateSeg>),
+    TemplateSet(Vec<Vec<TemplateSeg>>),
     Unknown {
         alphabet: DualAlphabet,
         provenance: Provenance,
@@ -1069,6 +1104,97 @@ impl Default for StringTemplate {
 }
 
 impl StringTemplate {
+    pub fn iter_templates(&self) -> Vec<&[TemplateSeg]> {
+        match self {
+            Self::Template(segs) => vec![segs.as_slice()],
+            Self::TemplateSet(variants) => variants.iter().map(Vec::as_slice).collect(),
+            Self::Const(_) | Self::ConstSet(_) | Self::Unknown { .. } => Vec::new(),
+        }
+    }
+
+    fn from_variants(mut variants: Vec<Vec<TemplateSeg>>) -> Self {
+        if variants.is_empty() {
+            return Self::Const(String::new());
+        }
+        if variants.len() == 1 {
+            let mut single = variants.pop().unwrap_or_default();
+            if single.is_empty() {
+                return Self::Const(String::new());
+            }
+            if single.len() == 1
+                && let TemplateSeg::Lit(s) = &single[0]
+            {
+                return Self::Const(s.clone());
+            }
+            return Self::Template(std::mem::take(&mut single));
+        }
+        Self::TemplateSet(variants)
+    }
+
+    fn segs_alphabet(segs: &[TemplateSeg]) -> DualAlphabet {
+        let mut acc = DualAlphabet {
+            must: CharSet::EMPTY,
+            may: CharSet::EMPTY,
+        };
+        for seg in segs {
+            match seg {
+                TemplateSeg::Lit(s) => acc = acc.concat(DualAlphabet::from_literal(s)),
+                TemplateSeg::Hole { alphabet, .. } => acc = acc.concat(*alphabet),
+            }
+        }
+        acc
+    }
+
+    fn segs_provenance(segs: &[TemplateSeg]) -> Provenance {
+        let mut p = Provenance::Const;
+        for seg in segs {
+            if let TemplateSeg::Hole { provenance, .. } = seg {
+                p = p.join(*provenance);
+            }
+        }
+        p
+    }
+
+    fn segs_has_hole(segs: &[TemplateSeg]) -> bool {
+        segs.iter().any(|s| matches!(s, TemplateSeg::Hole { .. }))
+    }
+
+    fn segs_passed_opaque(segs: &[TemplateSeg]) -> bool {
+        segs.iter().any(|s| {
+            matches!(
+                s,
+                TemplateSeg::Hole {
+                    passed_opaque_call: true,
+                    ..
+                }
+            )
+        })
+    }
+
+    fn is_const_only(&self) -> bool {
+        match self {
+            Self::Const(_) | Self::ConstSet(_) => true,
+            Self::Template(segs) => !Self::segs_has_hole(segs),
+            Self::TemplateSet(variants) => !variants.iter().any(|v| Self::segs_has_hole(v)),
+            Self::Unknown { .. } => false,
+        }
+    }
+
+    fn common_excluded_across_variants(variants: &[Vec<TemplateSeg>]) -> BTreeSet<String> {
+        let mut acc: Option<BTreeSet<String>> = None;
+        for v in variants {
+            for s in v {
+                if let TemplateSeg::Hole { excluded, .. } = s {
+                    acc = Some(match acc {
+                        None => excluded.clone(),
+                        Some(prev) => prev.intersection(excluded).cloned().collect(),
+                    });
+                }
+            }
+        }
+        acc.unwrap_or_default()
+    }
+
     pub fn as_const(&self) -> Option<&str> {
         match self {
             Self::Const(s) => Some(s.as_str()),
@@ -1080,6 +1206,11 @@ impl StringTemplate {
         match self {
             Self::Const(s) => pred(s),
             Self::ConstSet(set) => set.iter().any(|s| pred(s)),
+            Self::TemplateSet(variants) => variants.iter().any(|v| match v.as_slice() {
+                [] => pred(""),
+                [TemplateSeg::Lit(s)] => pred(s),
+                _ => false,
+            }),
             _ => false,
         }
     }
@@ -1099,16 +1230,15 @@ impl StringTemplate {
                 acc
             }
             Self::Unknown { alphabet, .. } => *alphabet,
-            Self::Template(segs) => {
-                let mut acc = DualAlphabet {
-                    must: CharSet::EMPTY,
-                    may: CharSet::EMPTY,
+            Self::Template(segs) => Self::segs_alphabet(segs),
+            Self::TemplateSet(variants) => {
+                let mut iter = variants.iter();
+                let Some(first) = iter.next() else {
+                    return DualAlphabet::from_may(CharSet::EMPTY);
                 };
-                for seg in segs {
-                    match seg {
-                        TemplateSeg::Lit(s) => acc = acc.concat(DualAlphabet::from_literal(s)),
-                        TemplateSeg::Hole { alphabet, .. } => acc = acc.concat(*alphabet),
-                    }
+                let mut acc = Self::segs_alphabet(first);
+                for v in iter {
+                    acc = acc.join(Self::segs_alphabet(v));
                 }
                 acc
             }
@@ -1123,12 +1253,11 @@ impl StringTemplate {
         match self {
             Self::Const(_) | Self::ConstSet(_) => Provenance::Const,
             Self::Unknown { provenance, .. } => *provenance,
-            Self::Template(segs) => {
+            Self::Template(segs) => Self::segs_provenance(segs),
+            Self::TemplateSet(variants) => {
                 let mut p = Provenance::Const;
-                for seg in segs {
-                    if let TemplateSeg::Hole { provenance, .. } = seg {
-                        p = p.join(*provenance);
-                    }
+                for v in variants {
+                    p = p.join(Self::segs_provenance(v));
                 }
                 p
             }
@@ -1141,15 +1270,19 @@ impl StringTemplate {
             Self::Unknown {
                 passed_opaque_call, ..
             } => *passed_opaque_call,
-            Self::Template(segs) => segs.iter().any(|s| {
-                matches!(
-                    s,
-                    TemplateSeg::Hole {
-                        passed_opaque_call: true,
-                        ..
+            Self::Template(segs) => Self::segs_passed_opaque(segs),
+            Self::TemplateSet(variants) => {
+                let mut saw_hole_variant = false;
+                for v in variants {
+                    if Self::segs_has_hole(v) {
+                        saw_hole_variant = true;
+                        if !Self::segs_passed_opaque(v) {
+                            return false;
+                        }
                     }
-                )
-            }),
+                }
+                saw_hole_variant
+            }
         }
     }
 
@@ -1166,6 +1299,28 @@ impl StringTemplate {
     }
 
     pub fn mark_passed_opaque_call(&self) -> Self {
+        let map_segs = |segs: &[TemplateSeg]| -> Vec<TemplateSeg> {
+            segs.iter()
+                .map(|seg| match seg {
+                    TemplateSeg::Lit(s) => TemplateSeg::Lit(s.clone()),
+                    TemplateSeg::Hole {
+                        alphabet,
+                        provenance,
+                        excluded,
+                        from_format_spec,
+                        param_idx,
+                        ..
+                    } => TemplateSeg::Hole {
+                        alphabet: *alphabet,
+                        provenance: *provenance,
+                        excluded: excluded.clone(),
+                        from_format_spec: *from_format_spec,
+                        passed_opaque_call: true,
+                        param_idx: *param_idx,
+                    },
+                })
+                .collect()
+        };
         match self {
             Self::Const(s) => Self::Const(s.clone()),
             Self::ConstSet(set) => Self::ConstSet(set.clone()),
@@ -1182,32 +1337,36 @@ impl StringTemplate {
                 passed_opaque_call: true,
                 param_idx: *param_idx,
             },
-            Self::Template(segs) => Self::Template(
-                segs.iter()
-                    .map(|seg| match seg {
-                        TemplateSeg::Lit(s) => TemplateSeg::Lit(s.clone()),
-                        TemplateSeg::Hole {
-                            alphabet,
-                            provenance,
-                            excluded,
-                            from_format_spec,
-                            param_idx,
-                            ..
-                        } => TemplateSeg::Hole {
-                            alphabet: *alphabet,
-                            provenance: *provenance,
-                            excluded: excluded.clone(),
-                            from_format_spec: *from_format_spec,
-                            passed_opaque_call: true,
-                            param_idx: *param_idx,
-                        },
-                    })
-                    .collect(),
-            ),
+            Self::Template(segs) => Self::Template(map_segs(segs)),
+            Self::TemplateSet(variants) => {
+                Self::TemplateSet(variants.iter().map(|v| map_segs(v)).collect())
+            }
         }
     }
 
     pub fn apply_endomorphism(&self, endo: AlphabetEndomorphism) -> Self {
+        let map_segs = |segs: &[TemplateSeg]| -> Vec<TemplateSeg> {
+            segs.iter()
+                .map(|seg| match seg {
+                    TemplateSeg::Lit(s) => TemplateSeg::Lit(s.clone()),
+                    TemplateSeg::Hole {
+                        alphabet,
+                        provenance,
+                        excluded,
+                        from_format_spec,
+                        passed_opaque_call,
+                        param_idx,
+                    } => TemplateSeg::Hole {
+                        alphabet: endo.apply(*alphabet),
+                        provenance: *provenance,
+                        excluded: excluded.clone(),
+                        from_format_spec: *from_format_spec,
+                        passed_opaque_call: *passed_opaque_call,
+                        param_idx: *param_idx,
+                    },
+                })
+                .collect()
+        };
         match self {
             Self::Const(s) => Self::Const(s.clone()),
             Self::ConstSet(set) => Self::ConstSet(set.clone()),
@@ -1224,28 +1383,10 @@ impl StringTemplate {
                 passed_opaque_call: *passed_opaque_call,
                 param_idx: *param_idx,
             },
-            Self::Template(segs) => Self::Template(
-                segs.iter()
-                    .map(|seg| match seg {
-                        TemplateSeg::Lit(s) => TemplateSeg::Lit(s.clone()),
-                        TemplateSeg::Hole {
-                            alphabet,
-                            provenance,
-                            excluded,
-                            from_format_spec,
-                            passed_opaque_call,
-                            param_idx,
-                        } => TemplateSeg::Hole {
-                            alphabet: endo.apply(*alphabet),
-                            provenance: *provenance,
-                            excluded: excluded.clone(),
-                            from_format_spec: *from_format_spec,
-                            passed_opaque_call: *passed_opaque_call,
-                            param_idx: *param_idx,
-                        },
-                    })
-                    .collect(),
-            ),
+            Self::Template(segs) => Self::Template(map_segs(segs)),
+            Self::TemplateSet(variants) => {
+                Self::TemplateSet(variants.iter().map(|v| map_segs(v)).collect())
+            }
         }
     }
 
@@ -1254,16 +1395,37 @@ impl StringTemplate {
     }
 
     pub fn exclude_substring(&self, sub: &str) -> Self {
-        let norm = match sub {
-            "\\'" => "'",
-            "\\\"" => "\"",
-            other => other,
-        };
-        let single_mask = if norm.chars().count() == 1 {
-            let c = norm.chars().next().unwrap_or(' ');
+        let single_mask = if sub.chars().count() == 1 {
+            let c = sub.chars().next().unwrap_or(' ');
             CharSet::ALL.difference(CharSet::from_char(c))
         } else {
             CharSet::ALL
+        };
+        let map_segs = |segs: &[TemplateSeg]| -> Vec<TemplateSeg> {
+            segs.iter()
+                .map(|seg| match seg {
+                    TemplateSeg::Lit(s) => TemplateSeg::Lit(s.clone()),
+                    TemplateSeg::Hole {
+                        alphabet,
+                        provenance,
+                        excluded,
+                        from_format_spec,
+                        passed_opaque_call,
+                        param_idx,
+                    } => {
+                        let mut ex = excluded.clone();
+                        ex.insert(sub.to_string());
+                        TemplateSeg::Hole {
+                            alphabet: alphabet.narrow(single_mask),
+                            provenance: *provenance,
+                            excluded: ex,
+                            from_format_spec: *from_format_spec,
+                            passed_opaque_call: *passed_opaque_call,
+                            param_idx: *param_idx,
+                        }
+                    }
+                })
+                .collect()
         };
         match self {
             Self::Const(s) => Self::Const(s.clone()),
@@ -1276,7 +1438,7 @@ impl StringTemplate {
                 param_idx,
             } => {
                 let mut ex = excluded.clone();
-                ex.insert(norm.to_string());
+                ex.insert(sub.to_string());
                 Self::Unknown {
                     alphabet: alphabet.narrow(single_mask),
                     provenance: *provenance,
@@ -1285,32 +1447,10 @@ impl StringTemplate {
                     param_idx: *param_idx,
                 }
             }
-            Self::Template(segs) => Self::Template(
-                segs.iter()
-                    .map(|seg| match seg {
-                        TemplateSeg::Lit(s) => TemplateSeg::Lit(s.clone()),
-                        TemplateSeg::Hole {
-                            alphabet,
-                            provenance,
-                            excluded,
-                            from_format_spec,
-                            passed_opaque_call,
-                            param_idx,
-                        } => {
-                            let mut ex = excluded.clone();
-                            ex.insert(norm.to_string());
-                            TemplateSeg::Hole {
-                                alphabet: alphabet.narrow(single_mask),
-                                provenance: *provenance,
-                                excluded: ex,
-                                from_format_spec: *from_format_spec,
-                                passed_opaque_call: *passed_opaque_call,
-                                param_idx: *param_idx,
-                            }
-                        }
-                    })
-                    .collect(),
-            ),
+            Self::Template(segs) => Self::Template(map_segs(segs)),
+            Self::TemplateSet(variants) => {
+                Self::TemplateSet(variants.iter().map(|v| map_segs(v)).collect())
+            }
         }
     }
 
@@ -1364,10 +1504,72 @@ impl StringTemplate {
                 }
                 acc
             }
+            Self::TemplateSet(variants) => {
+                let mut iter = variants.iter();
+                let Some(first) = iter.next() else {
+                    return Self::Const(String::new());
+                };
+                let mut acc = Self::Template(first.clone()).substitute_params(arg_vals);
+                for v in iter {
+                    acc = acc.join(&Self::Template(v.clone()).substitute_params(arg_vals));
+                }
+                acc
+            }
         }
     }
 
-    pub fn concat(&self, other: &Self) -> Self {
+    fn expand_for_concat(&self) -> Vec<Self> {
+        match self {
+            Self::TemplateSet(variants) => variants
+                .iter()
+                .map(|v| Self::from_variants(vec![v.clone()]))
+                .collect(),
+            Self::ConstSet(set) if set.len() <= MAX_TEMPLATE_SET => {
+                set.iter().map(|s| Self::Const(s.clone())).collect()
+            }
+            _ => vec![self.clone()],
+        }
+    }
+
+    fn widen_set_to_unknown(&self) -> Self {
+        match self {
+            Self::TemplateSet(variants) => Self::Unknown {
+                alphabet: self.alphabet(),
+                provenance: self.provenance(),
+                excluded: Self::common_excluded_across_variants(variants),
+                passed_opaque_call: self.passed_opaque_call(),
+                param_idx: None,
+            },
+            Self::ConstSet(_) => Self::Unknown {
+                alphabet: self.alphabet(),
+                provenance: Provenance::Const,
+                excluded: BTreeSet::new(),
+                passed_opaque_call: false,
+                param_idx: None,
+            },
+            _ => self.clone(),
+        }
+    }
+
+    fn concat_overflow_fallback(&self, other: &Self) -> Self {
+        let self_const = self.is_const_only();
+        let other_const = other.is_const_only();
+        let passed_opaque_call = match (self_const, other_const) {
+            (false, true) => self.passed_opaque_call(),
+            (true, false) => other.passed_opaque_call(),
+            (false, false) => self.passed_opaque_call() && other.passed_opaque_call(),
+            (true, true) => false,
+        };
+        Self::Unknown {
+            alphabet: self.alphabet().concat(other.alphabet()),
+            provenance: self.provenance().join(other.provenance()),
+            excluded: BTreeSet::new(),
+            passed_opaque_call,
+            param_idx: None,
+        }
+    }
+
+    fn concat_single(&self, other: &Self) -> Self {
         /// Soundness & DoS cap: prevents exponential string-doubling bombs (`b = a + a; ...`)
         /// from exhausting gigabytes of RAM by widening oversized constants/templates soundly
         /// to `Self::Unknown` while preserving exact `DualAlphabet` and `Provenance`.
@@ -1377,7 +1579,7 @@ impl StringTemplate {
         if let (Self::Const(a), Self::Const(b)) = (self, other) {
             if a.len().saturating_add(b.len()) > MAX_CONST_STR_BYTES {
                 return Self::Unknown {
-                    alphabet: DualAlphabet::from_literal(a).join(DualAlphabet::from_literal(b)),
+                    alphabet: DualAlphabet::from_literal(a).concat(DualAlphabet::from_literal(b)),
                     provenance: Provenance::Const,
                     excluded: BTreeSet::new(),
                     passed_opaque_call: false,
@@ -1409,21 +1611,10 @@ impl StringTemplate {
             }
         }
         if merged.len() > MAX_TEMPLATE_SEGS || total_lit_bytes > MAX_CONST_STR_BYTES {
-            let self_const = matches!(self, Self::Const(_) | Self::ConstSet(_));
-            let other_const = matches!(other, Self::Const(_) | Self::ConstSet(_));
-            let passed_opaque_call = match (self_const, other_const) {
-                (false, true) => self.passed_opaque_call(),
-                (true, false) => other.passed_opaque_call(),
-                (false, false) => self.passed_opaque_call() && other.passed_opaque_call(),
-                (true, true) => false,
-            };
-            return Self::Unknown {
-                alphabet: self.alphabet().join(other.alphabet()),
-                provenance: self.provenance().join(other.provenance()),
-                excluded: BTreeSet::new(),
-                passed_opaque_call,
-                param_idx: None,
-            };
+            return self.concat_overflow_fallback(other);
+        }
+        if merged.is_empty() {
+            return Self::Const(String::new());
         }
         if merged.len() == 1
             && let TemplateSeg::Lit(s) = &merged[0]
@@ -1431,6 +1622,65 @@ impl StringTemplate {
             return Self::Const(s.clone());
         }
         Self::Template(merged)
+    }
+
+    pub fn concat(&self, other: &Self) -> Self {
+        if matches!(
+            (self, other),
+            (
+                Self::Const(_) | Self::Template(_) | Self::Unknown { .. },
+                Self::Const(_) | Self::Template(_) | Self::Unknown { .. }
+            )
+        ) {
+            return self.concat_single(other);
+        }
+        if let (Self::ConstSet(a), Self::Const(b)) = (self, other)
+            && a.len() <= MAX_TEMPLATE_SET
+        {
+            return Self::ConstSet(a.iter().map(|s| format!("{s}{b}")).collect());
+        }
+        if let (Self::Const(a), Self::ConstSet(b)) = (self, other)
+            && b.len() <= MAX_TEMPLATE_SET
+        {
+            return Self::ConstSet(b.iter().map(|s| format!("{a}{s}")).collect());
+        }
+        let lhs = self.expand_for_concat();
+        let rhs = other.expand_for_concat();
+        if lhs.len().saturating_mul(rhs.len()) <= MAX_TEMPLATE_SET {
+            let mut out_variants: Vec<Vec<TemplateSeg>> = Vec::new();
+            for l in &lhs {
+                for r in &rhs {
+                    match l.concat_single(r) {
+                        Self::Const(s) => {
+                            let segs = if s.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![TemplateSeg::Lit(s)]
+                            };
+                            if !push_segs(&mut out_variants, segs) {
+                                return self.concat_overflow_fallback(other);
+                            }
+                        }
+                        Self::Template(segs) => {
+                            if !push_segs(&mut out_variants, segs) {
+                                return self.concat_overflow_fallback(other);
+                            }
+                        }
+                        Self::Unknown { .. } | Self::ConstSet(_) | Self::TemplateSet(_) => {
+                            return self.concat_overflow_fallback(other);
+                        }
+                    }
+                }
+            }
+            return Self::from_variants(out_variants);
+        }
+        if lhs.len() > 1 && rhs.len() == 1 {
+            return self.widen_set_to_unknown().concat_single(&rhs[0]);
+        }
+        if lhs.len() == 1 && rhs.len() > 1 {
+            return lhs[0].concat_single(&other.widen_set_to_unknown());
+        }
+        self.concat_overflow_fallback(other)
     }
 
     pub fn push_segs(&self, out: &mut Vec<TemplateSeg>) {
@@ -1448,6 +1698,20 @@ impl StringTemplate {
                 }
             }
             Self::Template(segs) => out.extend(segs.iter().cloned()),
+            Self::TemplateSet(variants) => {
+                if variants.len() == 1 {
+                    out.extend(variants[0].iter().cloned());
+                } else {
+                    out.push(TemplateSeg::Hole {
+                        alphabet: self.alphabet(),
+                        provenance: self.provenance(),
+                        excluded: Self::common_excluded_across_variants(variants),
+                        from_format_spec: false,
+                        passed_opaque_call: self.passed_opaque_call(),
+                        param_idx: None,
+                    });
+                }
+            }
             Self::Unknown {
                 alphabet,
                 provenance,
@@ -1484,6 +1748,9 @@ impl StringTemplate {
                 set.insert(b.clone());
                 Self::ConstSet(set)
             }
+            (Self::ConstSet(a), Self::ConstSet(b)) if a.union(b).count() <= 8 => {
+                Self::ConstSet(a.union(b).cloned().collect())
+            }
             (Self::Const(a), t @ Self::Template(segs))
             | (t @ Self::Template(segs), Self::Const(a))
                 if a.is_empty()
@@ -1495,25 +1762,73 @@ impl StringTemplate {
             {
                 t.clone()
             }
-            _ => {
-                let self_const = matches!(self, Self::Const(_) | Self::ConstSet(_));
-                let other_const = matches!(other, Self::Const(_) | Self::ConstSet(_));
-                // Joining a sanitized (`passed_opaque_call = true`) branch with a `Const` branch
-                // (e.g. `if (validate($san)) $t = $san; else $t = "";`) MUST preserve `passed_opaque_call = true`!
-                let passed_opaque_call = match (self_const, other_const) {
-                    (false, true) => self.passed_opaque_call(),
-                    (true, false) => other.passed_opaque_call(),
-                    (false, false) => self.passed_opaque_call() && other.passed_opaque_call(),
-                    (true, true) => false,
-                };
-                Self::Unknown {
-                    alphabet: self.alphabet().join(other.alphabet()),
-                    provenance: self.provenance().join(other.provenance()),
-                    excluded: BTreeSet::new(),
-                    passed_opaque_call,
-                    param_idx: None,
-                }
+            (Self::Const(a), t @ Self::TemplateSet(variants))
+            | (t @ Self::TemplateSet(variants), Self::Const(a))
+                if a.is_empty()
+                    || variants.iter().all(|segs| {
+                        matches!(
+                            segs.first(),
+                            Some(TemplateSeg::Lit(prefix))
+                                if prefix == a || (!prefix.is_empty() && a.starts_with(prefix))
+                        )
+                    }) =>
+            {
+                t.clone()
             }
+            (Self::Template(a), Self::Template(b)) => {
+                let mut variants = Vec::new();
+                push_segs(&mut variants, a.clone());
+                push_segs(&mut variants, b.clone());
+                Self::from_variants(variants)
+            }
+            (Self::TemplateSet(ts), Self::Template(b))
+            | (Self::Template(b), Self::TemplateSet(ts)) => {
+                let mut variants = Vec::new();
+                for v in ts {
+                    if !push_segs(&mut variants, v.clone()) {
+                        return self.join_unknown_fallback(other);
+                    }
+                }
+                if !push_segs(&mut variants, b.clone()) {
+                    return self.join_unknown_fallback(other);
+                }
+                Self::from_variants(variants)
+            }
+            (Self::TemplateSet(a), Self::TemplateSet(b)) => {
+                let mut variants = Vec::new();
+                for v in a {
+                    if !push_segs(&mut variants, v.clone()) {
+                        return self.join_unknown_fallback(other);
+                    }
+                }
+                for v in b {
+                    if !push_segs(&mut variants, v.clone()) {
+                        return self.join_unknown_fallback(other);
+                    }
+                }
+                Self::from_variants(variants)
+            }
+            _ => self.join_unknown_fallback(other),
+        }
+    }
+
+    fn join_unknown_fallback(&self, other: &Self) -> Self {
+        let self_const = self.is_const_only();
+        let other_const = other.is_const_only();
+        // Joining a sanitized (`passed_opaque_call = true`) branch with a `Const` branch
+        // (e.g. `if (validate($san)) $t = $san; else $t = "";`) MUST preserve `passed_opaque_call = true`!
+        let passed_opaque_call = match (self_const, other_const) {
+            (false, true) => self.passed_opaque_call(),
+            (true, false) => other.passed_opaque_call(),
+            (false, false) => self.passed_opaque_call() && other.passed_opaque_call(),
+            (true, true) => false,
+        };
+        Self::Unknown {
+            alphabet: self.alphabet().join(other.alphabet()),
+            provenance: self.provenance().join(other.provenance()),
+            excluded: BTreeSet::new(),
+            passed_opaque_call,
+            param_idx: None,
         }
     }
 }
@@ -2503,4 +2818,162 @@ fn pred_key_mentions(pred_key: &str, var: &str) -> bool {
     pred_key
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .any(|tok| tok == var)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ext_hole(passed_opaque_call: bool) -> TemplateSeg {
+        TemplateSeg::Hole {
+            alphabet: DualAlphabet::TOP,
+            provenance: Provenance::NativeExternal,
+            excluded: BTreeSet::new(),
+            from_format_spec: false,
+            passed_opaque_call,
+            param_idx: None,
+        }
+    }
+
+    #[test]
+    fn template_set_join_and_overflow_semantics() {
+        let t1 = StringTemplate::Template(vec![
+            TemplateSeg::Lit(String::from("SELECT * FROM a WHERE x='")),
+            ext_hole(false),
+            TemplateSeg::Lit(String::from("'")),
+        ]);
+        let t2 = StringTemplate::Template(vec![
+            TemplateSeg::Lit(String::from("SELECT * FROM b WHERE y='")),
+            ext_hole(false),
+            TemplateSeg::Lit(String::from("'")),
+        ]);
+        let joined = t1.join(&t2);
+        assert!(matches!(joined, StringTemplate::TemplateSet(_)));
+        assert_eq!(joined.iter_templates().len(), 2);
+        assert!(joined.is_direct_raw());
+
+        // Deduplicates identical variants
+        assert_eq!(joined.join(&t1).iter_templates().len(), 2);
+
+        // Const("") and prefix-matching Const("/tmp/") preserve Template; non-matching Const widens to Unknown
+        let c_empty = StringTemplate::Const(String::new());
+        let c_empty_join = c_empty.join(&t1);
+        assert_eq!(c_empty_join, t1);
+
+        let path_tpl = StringTemplate::Template(vec![
+            TemplateSeg::Lit(String::from("/tmp/")),
+            ext_hole(false),
+        ]);
+        let path_const = StringTemplate::Const(String::from("/tmp/foo"));
+        assert_eq!(path_const.join(&path_tpl), path_tpl);
+
+        let c1 = StringTemplate::Const(String::from("SELECT 1"));
+        let cj = c1.join(&t1);
+        assert!(matches!(cj, StringTemplate::Unknown { .. }));
+        assert_eq!(cj.iter_templates().len(), 0);
+
+        let mut cs2 = BTreeSet::new();
+        cs2.insert(String::from("SELECT 1"));
+        cs2.insert(String::from("SELECT 2"));
+        let cs_joined = StringTemplate::ConstSet(cs2).join(&t1);
+        assert!(matches!(cs_joined, StringTemplate::Unknown { .. }));
+        assert_eq!(cs_joined.iter_templates().len(), 0);
+
+        // 5th distinct Template overflows to Unknown
+        let t3 = StringTemplate::Template(vec![
+            TemplateSeg::Lit(String::from("SELECT * FROM c WHERE z=")),
+            ext_hole(false),
+        ]);
+        let t4 = StringTemplate::Template(vec![
+            TemplateSeg::Lit(String::from("SELECT * FROM d WHERE w=")),
+            ext_hole(false),
+        ]);
+        let t5 = StringTemplate::Template(vec![
+            TemplateSeg::Lit(String::from("SELECT * FROM e WHERE v=")),
+            ext_hole(false),
+        ]);
+        let four = joined.join(&t3).join(&t4);
+        assert_eq!(four.iter_templates().len(), 4);
+        let five = four.join(&t5);
+        assert!(matches!(five, StringTemplate::Unknown { .. }));
+    }
+
+    #[test]
+    fn template_set_bounded_cartesian_concat_and_sanitization() {
+        let a1 =
+            StringTemplate::Template(vec![TemplateSeg::Lit(String::from("A")), ext_hole(false)]);
+        let a2 =
+            StringTemplate::Template(vec![TemplateSeg::Lit(String::from("B")), ext_hole(false)]);
+        let b1 =
+            StringTemplate::Template(vec![TemplateSeg::Lit(String::from("X")), ext_hole(false)]);
+        let b2 =
+            StringTemplate::Template(vec![TemplateSeg::Lit(String::from("Y")), ext_hole(false)]);
+        let set_a = a1.join(&a2);
+        let set_b = b1.join(&b2);
+        let prod = set_a.concat(&set_b);
+        assert_eq!(prod.iter_templates().len(), 4);
+
+        // 3 * 2 = 6 > 4 falls back cleanly without panicking or exploding
+        let a3 =
+            StringTemplate::Template(vec![TemplateSeg::Lit(String::from("C")), ext_hole(false)]);
+        let set_a3 = set_a.join(&a3);
+        let overflow = set_a3.concat(&set_b);
+        assert!(matches!(
+            overflow,
+            StringTemplate::Template(_) | StringTemplate::Unknown { .. }
+        ));
+        assert!(overflow.provenance().is_direct_raw_prov());
+
+        // Sanitized + Unsanitized TemplateSet preserves rawness of unsanitized branch
+        let san = StringTemplate::Template(vec![
+            TemplateSeg::Lit(String::from("SELECT * FROM a WHERE x='")),
+            ext_hole(true),
+        ]);
+        let mixed = san.join(&t_raw());
+        assert!(!mixed.passed_opaque_call());
+        assert!(mixed.is_direct_raw());
+
+        // Sanitized + Const preserves passed_opaque_call
+        let san_plus_const = san.join(&StringTemplate::Const(String::from("SELECT 1")));
+        assert!(san_plus_const.passed_opaque_call());
+        assert!(!san_plus_const.is_direct_raw());
+    }
+
+    fn t_raw() -> StringTemplate {
+        StringTemplate::Template(vec![
+            TemplateSeg::Lit(String::from("SELECT * FROM b WHERE y='")),
+            ext_hole(false),
+        ])
+    }
+
+    #[test]
+    fn exclude_substring_preserves_posix_single_quote_under_backslash() {
+        let raw = StringTemplate::Unknown {
+            alphabet: DualAlphabet::TOP,
+            provenance: Provenance::NativeExternal,
+            excluded: BTreeSet::new(),
+            passed_opaque_call: false,
+            param_idx: None,
+        };
+        let bs_sq = raw.exclude_substring("\\'");
+        assert!(bs_sq.charset().contains(CharSet::SINGLE_QUOTE));
+        if let StringTemplate::Unknown { excluded, .. } = &bs_sq {
+            assert!(excluded.contains("\\'"));
+        } else {
+            panic!("expected Unknown");
+        }
+
+        let bs_dq = raw.exclude_substring("\\\"");
+        assert!(bs_dq.charset().contains(CharSet::DOUBLE_QUOTE));
+        if let StringTemplate::Unknown { excluded, .. } = &bs_dq {
+            assert!(excluded.contains("\\\""));
+        } else {
+            panic!("expected Unknown");
+        }
+
+        let rem_sq = raw.exclude_substring("'");
+        assert!(!rem_sq.charset().contains(CharSet::SINGLE_QUOTE));
+        let rem_dq = raw.exclude_substring("\"");
+        assert!(!rem_dq.charset().contains(CharSet::DOUBLE_QUOTE));
+    }
 }

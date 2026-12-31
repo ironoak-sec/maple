@@ -9406,3 +9406,1794 @@ header("Location: " . $u);
         rphp.findings
     );
 }
+
+#[test]
+fn m4_pillar1_php_unserialize_filters_backslash_posix_html_and_alpha() {
+    let embedded = maple::default_embedded_contracts();
+    let cfg = ScanConfig {
+        contracts: Some(embedded),
+        ..ScanConfig::default()
+    };
+
+    // 1. `unserialize` structural passthrough triggers SQLi/XSS; crypto/scalar functions stay negative.
+    let php_unser = r#"<?php
+$raw = $_GET['payload'];
+$obj = unserialize($raw);
+$q = "SELECT * FROM items WHERE id = '" . $obj . "'";
+mysqli_query($conn, $q);
+
+$safe_md5 = md5($raw);
+$safe_sha = sha1($raw);
+$safe_hex = bin2hex($raw);
+$safe_crc = crc32($raw);
+?><div><?php echo $obj; ?></div><div><?php echo $safe_md5 . $safe_sha . $safe_hex . $safe_crc; ?></div>"#;
+    let r_unser = scan_memory(
+        vec![("unser.php".to_string(), "php", php_unser.to_string())],
+        &cfg,
+    );
+    assert_eq!(
+        r_unser
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::CrossSiteScripting)
+            .count(),
+        1,
+        "Expected exact 1 XSS from unserialize (0 FP from md5/sha1/bin2hex/crc32); got: {:?}",
+        r_unser.findings
+    );
+    assert_eq!(
+        r_unser
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::SqlInjection)
+            .count(),
+        1,
+        "Expected exact 1 SQLi from unserialize; got: {:?}",
+        r_unser.findings
+    );
+
+    // 2. `FILTER_VALIDATE_EMAIL` preserves quotes/LT/GT (XSS TP), `FILTER_SANITIZE_FULL_SPECIAL_CHARS` escapes HTML (0 XSS FP),
+    //    `FILTER_UNSAFE_RAW` (2-arg) is passthrough (XSS TP).
+    let php_filters = r#"<?php
+$email = $_GET['email'];
+$safe_full = filter_var($_GET['bio'], FILTER_SANITIZE_FULL_SPECIAL_CHARS);
+$raw2 = filter_var($_GET['raw2'], FILTER_UNSAFE_RAW);
+?>
+<div><?php if (filter_var($email, FILTER_VALIDATE_EMAIL)) { echo $email; } ?></div>
+<div><?php echo $safe_full; ?></div>
+<div><?php echo $raw2; ?></div>"#;
+    let r_flt = scan_memory(
+        vec![("filters.php".to_string(), "php", php_filters.to_string())],
+        &cfg,
+    );
+    assert_eq!(
+        r_flt
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::CrossSiteScripting)
+            .count(),
+        2,
+        "Expected 2 XSS (FILTER_VALIDATE_EMAIL + 2-arg FILTER_UNSAFE_RAW) and 0 FP on FILTER_SANITIZE_FULL_SPECIAL_CHARS; got: {:?}",
+        r_flt.findings
+    );
+
+    // 3. `mysqli_real_escape_string($link, $str)` (`ret_param_mask == 0x02`, `FLAG_BACKSLASH_ESCAPES_QUOTES`) & `addslashes`:
+    //    - Safe in SQL single-quoted & double-quoted contexts (0 SQLi FP)
+    //    - Vulnerable in unquoted shell (CWE-78 TP: SPACE, `;`, `|` preserved)
+    //    - Vulnerable in unquoted HTML context (CWE-79 TP: `<`, `>`, SPACE preserved)
+    let php_mysqli_esc = r#"<?php
+$raw = $_GET['u'];
+$esc = mysqli_real_escape_string($link, $raw);
+$add = addslashes($raw);
+$sql1 = "SELECT * FROM users WHERE name = '" . $esc . "'";
+mysqli_query($link, $sql1);
+$sql2 = "SELECT * FROM users WHERE name = '" . $add . "'";
+mysqli_query($link, $sql2);
+$cmd = "ls " . $esc;
+system($cmd);
+?>
+<div><?php echo $esc; ?></div>"#;
+    let r_esc = scan_memory(
+        vec![("esc.php".to_string(), "php", php_mysqli_esc.to_string())],
+        &cfg,
+    );
+    assert!(
+        r_esc
+            .findings
+            .iter()
+            .all(|f| f.violation() != ViolationKind::SqlInjection),
+        "mysqli_real_escape_string & addslashes must protect single-quoted SQL; got: {:?}",
+        r_esc.findings
+    );
+    assert!(
+        r_esc
+            .findings
+            .iter()
+            .any(|f| f.violation() == ViolationKind::CommandInjection),
+        "mysqli_real_escape_string must NOT protect unquoted shell; got: {:?}",
+        r_esc.findings
+    );
+    assert!(
+        r_esc
+            .findings
+            .iter()
+            .any(|f| f.violation() == ViolationKind::CrossSiteScripting),
+        "mysqli_real_escape_string must NOT protect unquoted HTML; got: {:?}",
+        r_esc.findings
+    );
+
+    // Alpha-renaming invariance for `mysqli_real_escape_string` + `addslashes`.
+    let php_mysqli_alpha = r#"<?php
+$v_0 = $_GET['u'];
+$v_1 = mysqli_real_escape_string($v_2, $v_0);
+$v_5 = addslashes($v_0);
+$v_3 = "SELECT * FROM users WHERE name = '" . $v_1 . "'";
+mysqli_query($v_2, $v_3);
+$v_6 = "SELECT * FROM users WHERE name = '" . $v_5 . "'";
+mysqli_query($v_2, $v_6);
+$v_4 = "ls " . $v_1;
+system($v_4);
+?>
+<div><?php echo $v_1; ?></div>"#;
+    let r_esc_alpha = scan_memory(
+        vec![("esc.php".to_string(), "php", php_mysqli_alpha.to_string())],
+        &cfg,
+    );
+    let sig_orig: Vec<_> = r_esc
+        .findings
+        .iter()
+        .map(|f| (f.line, f.violation()))
+        .collect();
+    let sig_alpha: Vec<_> = r_esc_alpha
+        .findings
+        .iter()
+        .map(|f| (f.line, f.violation()))
+        .collect();
+    assert_eq!(
+        sig_orig, sig_alpha,
+        "PHP backslash escaper alpha invariance"
+    );
+
+    // 4. Context-sensitive PHP HTML sub-contexts with subsequent `<?php ... ?>` block.
+    for (fname, php_subctx) in [
+        (
+            "sub_attr.php",
+            "<html><body><div <?php echo $_GET['attr']; ?>=bob /></body></html><?php $later = 1; ?>",
+        ),
+        (
+            "sub_script.php",
+            "<html><body><script>var n = <?php echo $_GET['js']; ?>;</script></body></html><?php $later = 1; ?>",
+        ),
+        (
+            "sub_style.php",
+            "<html><body><style>p { <?php echo $_GET['css']; ?> }</style></body></html><?php $later = 1; ?>",
+        ),
+        (
+            "sub_cmt.php",
+            "<html><body><!-- <?php echo $_GET['cmt']; ?> --></body></html><?php $later = 1; ?>",
+        ),
+    ] {
+        let r_sub = scan_memory(
+            vec![(fname.to_string(), "php", php_subctx.to_string())],
+            &cfg,
+        );
+        assert_eq!(
+            r_sub
+                .findings
+                .iter()
+                .filter(|f| f.violation() == ViolationKind::CrossSiteScripting)
+                .count(),
+            1,
+            "Expected 1 XSS finding in {fname}; got: {:?}",
+            r_sub.findings
+        );
+    }
+}
+
+#[test]
+fn m4_pillar2_sql_bind_placeholders_templateset_joins_and_try_ctor() {
+    let embedded = maple::default_embedded_contracts();
+    let cfg = ScanConfig {
+        contracts: Some(embedded),
+        ..ScanConfig::default()
+    };
+
+    // 1. SQL `?` bind placeholders alongside tainted concatenation + safe all-placeholder SQL.
+    let java_sql = r#"
+import javax.servlet.http.HttpServletRequest;
+public class SqlBindDemo {
+    public void bad(HttpServletRequest req, java.sql.Statement st) throws Exception {
+        String param = req.getParameter("pw");
+        String q1 = "SELECT * FROM USERS WHERE USERNAME=? AND PASSWORD='" + param + "'";
+        st.executeQuery(q1);
+        String q2 = "UPDATE USERS SET NAME='" + param + "' WHERE ID=?";
+        st.executeUpdate(q2);
+    }
+    public void good(java.sql.Connection conn) throws Exception {
+        String q = "SELECT * FROM USERS WHERE USERNAME=? AND PASSWORD=?";
+        conn.prepareStatement(q);
+    }
+}
+"#;
+    let r_sql = scan_memory(
+        vec![("SqlBindDemo.java".to_string(), "java", java_sql.to_string())],
+        &cfg,
+    );
+    assert_eq!(
+        r_sql
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::SqlInjection)
+            .count(),
+        2,
+        "Expected 2 SQLi findings with ? bind placeholders (0 FP on pure ?); got: {:?}",
+        r_sql.findings
+    );
+
+    // 2. `TemplateSet` joins across `if/else` branches (all-tainted, mixed safe-template/tainted-template, and safe).
+    let py_tset = r#"
+def bad_both(req, flag):
+    u = req.params["u"]
+    if flag:
+        q = "SELECT * FROM a WHERE x='" + u + "'"
+    else:
+        q = "SELECT * FROM b WHERE y='" + u + "'"
+    db.exec(q)
+
+def bad_mixed(req, flag):
+    u = req.params["u"]
+    if flag:
+        q = "SELECT * FROM a WHERE x='%d'" % int(u)
+    else:
+        q = "SELECT * FROM b WHERE y='" + u + "'"
+    db.exec(q)
+
+def good_const(flag):
+    if flag:
+        q = "SELECT * FROM a WHERE x='safe1'"
+    else:
+        q = "SELECT * FROM b WHERE y='safe2'"
+    db.exec(q)
+"#;
+    let r_ts = scan_memory(
+        vec![("tset.py".to_string(), "python", py_tset.to_string())],
+        &cfg,
+    );
+    assert_eq!(
+        r_ts.findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::SqlInjection)
+            .count(),
+        2,
+        "Expected 2 TemplateSet SQLi findings (both + mixed, 0 FP on safe); got: {:?}",
+        r_ts.findings
+    );
+
+    // 2b. Constant-suffix `.=` (`ConcatAssign`) must NOT re-emit duplicate SQLi on an already-checked template
+    //     (reproduces codeigniter4 Postgre/Connection.php:341), while sink call & dynamic `.=` still fire.
+    let php_concat_assign = r#"<?php
+function query_with_const_suffix($db, $table) {
+    $sql = "SELECT * FROM cols WHERE tbl = '" . $_GET['t'] . "'";
+    $sql .= ' ORDER BY "ordinal_position"';
+    $db->query($sql);
+}
+function query_with_dynamic_suffix($db) {
+    $sql = "SELECT * FROM cols WHERE id = 1";
+    $sql .= " AND name = '" . $_GET['n'] . "'";
+}
+?>"#;
+    let r_ca = scan_memory(
+        vec![(
+            "concat_assign.php".to_string(),
+            "php",
+            php_concat_assign.to_string(),
+        )],
+        &cfg,
+    );
+    let ca_lines: Vec<u32> = r_ca
+        .findings
+        .iter()
+        .filter(|f| f.violation() == ViolationKind::SqlInjection)
+        .map(|f| f.line)
+        .collect();
+    assert!(
+        !ca_lines.contains(&4),
+        "Constant suffix `$sql .= ' ORDER BY ...'` on line 4 must NOT duplicate SQLi; got lines: {ca_lines:?}"
+    );
+    assert_eq!(
+        ca_lines,
+        vec![5, 9],
+        "Sink `$db->query($sql)` (line 5) and dynamic `.=` (line 9) must fire with zero duplicate on line 4; got lines: {ca_lines:?}"
+    );
+
+    // 3. `try { uri = new URI(data); } catch ...` constructor refinement (Java & C#) + host-checked negatives + alpha.
+    let java_try_ctor = r#"
+import java.net.URI;
+import java.net.URISyntaxException;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+public class RedirectCtor {
+    public void badDeadUri(HttpServletRequest req, HttpServletResponse response) throws Exception {
+        String data = req.getParameter("target");
+        if (data != null) {
+            try {
+                URI uri = new URI(data);
+            } catch (URISyntaxException e) {
+                return;
+            }
+            response.sendRedirect(data);
+        }
+    }
+    public void goodHostCheckedInsideTry(HttpServletRequest req, HttpServletResponse response) throws Exception {
+        String data = req.getParameter("target");
+        if (data != null) {
+            try {
+                URI uri = new URI(data);
+                if (!"example.com".equals(uri.getHost())) {
+                    return;
+                }
+            } catch (URISyntaxException e) {
+                return;
+            }
+            response.sendRedirect(data);
+        }
+    }
+    public void goodHostCheckedAfterTry(HttpServletRequest req, HttpServletResponse response) throws Exception {
+        String data = req.getParameter("target");
+        URI uri = null;
+        try {
+            uri = new URI(data);
+        } catch (URISyntaxException e) {
+            return;
+        }
+        if (!"example.com".equals(uri.getHost())) {
+            return;
+        }
+        response.sendRedirect(data);
+    }
+    public void goodNonCtorValidator(HttpServletRequest req, HttpServletResponse response) throws Exception {
+        String data = req.getParameter("target");
+        try {
+            validateSafeUrl(data);
+        } catch (Exception e) {
+            return;
+        }
+        response.sendRedirect(data);
+    }
+}
+"#;
+    let r_jtry = scan_memory(
+        vec![(
+            "RedirectCtor.java".to_string(),
+            "java",
+            java_try_ctor.to_string(),
+        )],
+        &cfg,
+    );
+    assert_eq!(
+        r_jtry
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::OpenRedirect)
+            .count(),
+        1,
+        "Expected exact 1 Java CWE-601 OpenRedirect from unused new URI(data); got: {:?}",
+        r_jtry.findings
+    );
+    assert!(
+        r_jtry
+            .findings
+            .iter()
+            .all(|f| f.violation() != ViolationKind::HttpHeaderInjection),
+        "new URI(data) narrows NEWLINE|SPACE -> 0 CRLF FP; got: {:?}",
+        r_jtry.findings
+    );
+
+    let java_try_alpha = r#"
+import java.net.URI;
+import java.net.URISyntaxException;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+public class SymCls {
+    public void m0(HttpServletRequest p0, HttpServletResponse p1) throws Exception {
+        String v0 = p0.getParameter("target");
+        if (v0 != null) {
+            try {
+                URI v1 = new URI(v0);
+            } catch (URISyntaxException e0) {
+                return;
+            }
+            p1.sendRedirect(v0);
+        }
+    }
+    public void m1(HttpServletRequest p0, HttpServletResponse p1) throws Exception {
+        String v0 = p0.getParameter("target");
+        URI v1 = null;
+        try {
+            v1 = new URI(v0);
+        } catch (URISyntaxException e0) {
+            return;
+        }
+        if (!"example.com".equals(v1.getHost())) {
+            return;
+        }
+        p1.sendRedirect(v0);
+    }
+}
+"#;
+    let r_jtry_alpha = scan_memory(
+        vec![(
+            "SymCls.java".to_string(),
+            "java",
+            java_try_alpha.to_string(),
+        )],
+        &cfg,
+    );
+    assert_eq!(
+        r_jtry_alpha
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::OpenRedirect)
+            .count(),
+        1,
+        "Alpha-renamed Java try/catch URI constructor must yield identical 1 OpenRedirect; got: {:?}",
+        r_jtry_alpha.findings
+    );
+
+    let cs_try_ctor = r#"
+using System;
+using System.Web;
+public class CsRedirectCtor {
+    public void BadDeadUri(HttpRequest req, HttpResponse resp) {
+        string data = req.Params["url"];
+        if (data != null) {
+            try {
+                Uri uri = new Uri(data);
+            } catch (UriFormatException e) {
+                return;
+            }
+            resp.AddHeader("Location", data);
+        }
+    }
+    public void GoodHostChecked(HttpRequest req, HttpResponse resp) {
+        string data = req.Params["url"];
+        Uri uri = null;
+        try {
+            uri = new Uri(data);
+        } catch (UriFormatException e) {
+            return;
+        }
+        if (uri.Host != "example.com") {
+            return;
+        }
+        resp.AddHeader("Location", data);
+    }
+}
+"#;
+    let r_cstry = scan_memory(
+        vec![(
+            "CsRedirectCtor.cs".to_string(),
+            "csharp",
+            cs_try_ctor.to_string(),
+        )],
+        &cfg,
+    );
+    assert_eq!(
+        r_cstry
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::OpenRedirect)
+            .count(),
+        1,
+        "Expected exact 1 C# CWE-601 OpenRedirect from unused new Uri(data); got: {:?}",
+        r_cstry.findings
+    );
+}
+
+#[test]
+fn m4_pillar3_resource_graph_cwe404_cwe675_and_ws_ax4_cwe253() {
+    let cfg = ScanConfig::default();
+
+    let c_src = r#"
+#include <stdlib.h>
+
+void good_f1(void) { FILE *f = fopen("a.txt", "r"); if (f != NULL) { fclose(f); } }
+void good_f2(void) { FILE *f = fopen("b.txt", "r"); fclose((FILE *)f); }
+void good_f3(void) { FILE *f = freopen("c.txt", "w", stdin); fclose(f); }
+void good_f4(void) { FILE *f = freopen("d.txt", "w", stdin); if (f != NULL) { fclose(f); } }
+void good_w1(void) { HANDLE h = CreateFile("x", 0, 0, 0, 0, 0, 0); if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); } }
+void good_w2(void) { HANDLE h = CreateFile("y", 0, 0, 0, 0, 0, 0); CloseHandle((HANDLE)h); }
+void good_f5(void) { FILE *f = fopen("e.txt", "r"); fflush(f); fclose(f); }
+
+void bad_cwe404(void) {
+    FILE *data = fopen("m.txt", "w+");
+    if (data != NULL) {
+        CloseHandle((HANDLE)data);
+    }
+}
+
+void bad_cwe675(void) {
+    FILE *data = fopen("d.txt", "w+");
+    fclose(data);
+    fclose(data);
+}
+
+void good_guarded_close(void) {
+    FILE *data = fopen("g.txt", "w+");
+    fclose(data);
+    if (data != NULL) {
+        fclose(data);
+    }
+}
+
+void good_reassigned_close(void) {
+    FILE *data = fopen("r.txt", "w+");
+    fclose(data);
+    data = NULL;
+    fclose(data);
+}
+
+void good_ptr_checks(void) {
+    void *p1 = my_open_ptr("a");
+    if (p1 == NULL) return;
+    void *p2 = my_open_ptr("b");
+    if (p2 != NULL) { }
+}
+
+size_t get_unsigned_len(void) {
+    return 10;
+}
+
+void bad_cwe253_ptr_and_unsigned(void) {
+    if (my_open_ptr("z") < 0) {
+        return;
+    }
+    if (get_unsigned_len() < 0) {
+        return;
+    }
+}
+
+void good_cwe253_controls(FILE *fp) {
+    if (fclose(fp) == 0) {
+        return;
+    }
+    if ((ssize_t)get_unsigned_len() < 0) {
+        return;
+    }
+}
+"#;
+    let res = scan_memory(vec![("res.c".to_string(), "c", c_src.to_string())], &cfg);
+    assert_eq!(
+        res.findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::MismatchedResourceRelease)
+            .count(),
+        1,
+        "Expected exact 1 CWE-404 MismatchedResourceRelease; got: {:?}",
+        res.findings
+    );
+    assert_eq!(
+        res.findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::DoubleResourceRelease)
+            .count(),
+        1,
+        "Expected exact 1 CWE-675 DoubleResourceRelease; got: {:?}",
+        res.findings
+    );
+    assert_eq!(
+        res.findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::VacuousReturnCheck)
+            .count(),
+        2,
+        "Expected exact 2 CWE-253 VacuousReturnCheck (direct ptr call + unsigned call); got: {:?}",
+        res.findings
+    );
+    assert!(
+        res.findings.iter().all(|f| {
+            !matches!(
+                f.violation(),
+                ViolationKind::MemoryLeak | ViolationKind::DoubleFree
+            )
+        }),
+        "ResourceGraph must not emit duplicate CWE-401/415 findings; got: {:?}",
+        res.findings
+    );
+
+    // Alpha-renaming invariance on CWE-404 / CWE-675 / CWE-253.
+    let c_alpha = r#"
+#include <stdlib.h>
+
+void fn_0(void) { FILE *v0 = fopen("a.txt", "r"); if (v0 != NULL) { fclose(v0); } }
+void fn_1(void) { FILE *v0 = fopen("b.txt", "r"); fclose((FILE *)v0); }
+void fn_2(void) { FILE *v0 = freopen("c.txt", "w", stdin); fclose(v0); }
+void fn_3(void) { FILE *v0 = freopen("d.txt", "w", stdin); if (v0 != NULL) { fclose(v0); } }
+void fn_4(void) { HANDLE v0 = CreateFile("x", 0, 0, 0, 0, 0, 0); if (v0 != INVALID_HANDLE_VALUE) { CloseHandle(v0); } }
+void fn_5(void) { HANDLE v0 = CreateFile("y", 0, 0, 0, 0, 0, 0); CloseHandle((HANDLE)v0); }
+void fn_6(void) { FILE *v0 = fopen("e.txt", "r"); fflush(v0); fclose(v0); }
+
+void fn_bad_404(void) {
+    FILE *x0 = fopen("m.txt", "w+");
+    if (x0 != NULL) {
+        CloseHandle((HANDLE)x0);
+    }
+}
+
+void fn_bad_675(void) {
+    FILE *x0 = fopen("d.txt", "w+");
+    fclose(x0);
+    fclose(x0);
+}
+
+void fn_ptr_0(void) {
+    void *q0 = ext_ptr_fn("a");
+    if (q0 == NULL) return;
+    void *q1 = ext_ptr_fn("b");
+    if (q1 != NULL) { }
+}
+
+size_t fn_uns_0(void) {
+    return 10;
+}
+
+void fn_bad_253(void) {
+    if (ext_ptr_fn("z") < 0) {
+        return;
+    }
+    if (fn_uns_0() < 0) {
+        return;
+    }
+}
+"#;
+    let res_alpha = scan_memory(
+        vec![("res_alpha.c".to_string(), "c", c_alpha.to_string())],
+        &cfg,
+    );
+    assert_eq!(
+        res_alpha
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::MismatchedResourceRelease)
+            .count(),
+        1
+    );
+    assert_eq!(
+        res_alpha
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::DoubleResourceRelease)
+            .count(),
+        1
+    );
+    assert_eq!(
+        res_alpha
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::VacuousReturnCheck)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn m4_pillar4_asm_isa_fortified_r8_rsp_const_append_and_ax4() {
+    let cfg = ScanConfig::default();
+
+    let asm_src = r#"
+.section __TEXT,__const
+L_fmt:
+    .asciz "%s/%s"
+L_dir:
+    .asciz "/var/data"
+L_mode:
+    .asciz "r"
+L_cmd:
+    .asciz "ls \000"
+
+.text
+.globl _main
+_main:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $256, %rsp
+    movl %edi, -4(%rbp)
+    movq %rsi, -16(%rbp)
+
+    movq -16(%rbp), %rax
+    movq 8(%rax), %rax
+    movq %rax, (%rsp)
+    leaq -64(%rbp), %rdi
+    movl $64, %esi
+    movl $0, %edx
+    movq $64, %rcx
+    leaq L_fmt(%rip), %r8
+    leaq L_dir(%rip), %r9
+    movb $0, %al
+    callq ___snprintf_chk
+    leaq -64(%rbp), %rdi
+    leaq L_mode(%rip), %rsi
+    callq _fopen
+
+    leaq -192(%rbp), %rdi
+    leaq L_cmd(%rip), %rsi
+    movq $4, %rdx
+    callq _memcpy
+    movq -16(%rbp), %rax
+    movq 8(%rax), %rsi
+    leaq -192(%rbp), %rdi
+    movq $32, %rdx
+    movq $64, %rcx
+    callq ___strncat_chk
+    leaq -192(%rbp), %rdi
+    callq _system
+
+    addq $256, %rsp
+    popq %rbp
+    retq
+
+.globl _bad_ptr_cmp
+_bad_ptr_cmp:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $16, %rsp
+    movl $16, %edi
+    callq _malloc
+    movq %rax, -8(%rbp)
+    cmpq $0, -8(%rbp)
+    jae L_ok
+    xorl %eax, %eax
+L_ok:
+    leave
+    retq
+
+.globl _good_const_cmd_and_null_check
+_good_const_cmd_and_null_check:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $16, %rsp
+    leaq L_cmd(%rip), %rdi
+    callq _system
+    movl $16, %edi
+    callq _malloc
+    cmpq $0, %rax
+    je L_done
+    movq %rax, %rdi
+    callq _free
+L_done:
+    leave
+    retq
+"#;
+    let r_asm = scan_memory(
+        vec![("fortified.s".to_string(), "asm", asm_src.to_string())],
+        &cfg,
+    );
+    let kinds: Vec<ViolationKind> = r_asm.findings.iter().map(|f| f.violation()).collect();
+    assert!(
+        kinds.contains(&ViolationKind::PathTraversal),
+        "Expected CWE-22 PathTraversal from fortified %r8/(%rsp) -> _fopen; got: {:?}",
+        r_asm.findings
+    );
+    assert!(
+        kinds.contains(&ViolationKind::CommandInjection),
+        "Expected CWE-78 CommandInjection from .const \\000 + stack append -> _system; got: {:?}",
+        r_asm.findings
+    );
+    assert!(
+        kinds.contains(&ViolationKind::VacuousReturnCheck),
+        "Expected CWE-253 VacuousReturnCheck from cmpq $0, slot; jae; got: {:?}",
+        r_asm.findings
+    );
+    assert_eq!(
+        r_asm.findings.len(),
+        3,
+        "Expected exact 3 findings (0 FP on constant _system and je); got: {:?}",
+        r_asm.findings
+    );
+
+    // Alpha-renaming of assembly labels/symbols preserves exact verdicts!
+    let asm_alpha = asm_src
+        .replace("L_fmt", "L_s0")
+        .replace("L_dir", "L_s1")
+        .replace("L_mode", "L_s2")
+        .replace("L_cmd", "L_s3")
+        .replace("_bad_ptr_cmp", "_fn_2")
+        .replace("_good_const_cmd_and_null_check", "_fn_3")
+        .replace("L_ok", "L_b0")
+        .replace("L_done", "L_b1");
+    let r_asm_alpha = scan_memory(
+        vec![("fortified_alpha.s".to_string(), "asm", asm_alpha)],
+        &cfg,
+    );
+    let sig_orig: Vec<_> = r_asm
+        .findings
+        .iter()
+        .map(|f| (f.line, f.violation()))
+        .collect();
+    let sig_alpha: Vec<_> = r_asm_alpha
+        .findings
+        .iter()
+        .map(|f| (f.line, f.violation()))
+        .collect();
+    assert_eq!(sig_orig, sig_alpha, "asm_isa v2 alpha-renaming invariance");
+}
+
+#[test]
+fn gate2_regression_deref_assign_ax4() {
+    let cfg = ScanConfig::default();
+    // 1. Dereferenced pointer write `(*fd_ptr = socket(...)) < 0` must NOT fire Ax4 `ax4_pointer_lt_zero`
+    //    (reproduces libevent/evutil.c:548 regression).
+    let deref_assign_c = r#"
+int connect_fd(int *fd_ptr, int family) {
+    if (*fd_ptr < 0) {
+        if ((*fd_ptr = socket(family, 1, 0)) < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+"#;
+    let r_deref = scan_memory(
+        vec![("sock.c".to_string(), "c", deref_assign_c.to_string())],
+        &cfg,
+    );
+    assert_eq!(
+        r_deref
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::VacuousReturnCheck)
+            .count(),
+        0,
+        "(*fd_ptr = socket(...)) < 0 compares an int, not a pointer; got: {:?}",
+        r_deref.findings
+    );
+}
+
+#[test]
+fn gate2_regression_preproc_else_cwe675() {
+    let cfg = ScanConfig::default();
+    // 2. Mutually exclusive `#ifdef ... #else ... #endif` cleanup must NOT fire CWE-675
+    //    (reproduces curl/lib/http.c:1162 & redis/src/tls.c:452 regressions).
+    let preproc_c = r#"
+#include <stdio.h>
+void seed_1(void) { FILE *f = fopen("a", "r"); if (f) fclose(f); }
+void seed_2(void) { FILE *f = fopen("b", "r"); if (f) fclose(f); }
+void load_cfg(const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+#ifdef USE_V3
+    {
+        int ok = 1;
+        fclose(fp);
+        if (!ok) return;
+    }
+#else
+    fclose(fp);
+#endif
+}
+"#;
+    let r_preproc = scan_memory(
+        vec![("preproc.c".to_string(), "c", preproc_c.to_string())],
+        &cfg,
+    );
+    assert_eq!(
+        r_preproc
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::DoubleResourceRelease)
+            .count(),
+        0,
+        "Mutually exclusive #ifdef/#else releases must not fire CWE-675; got: {:?}",
+        r_preproc.findings
+    );
+}
+
+#[test]
+fn gate2_regression_static_helper_tu_cwe404() {
+    let cfg = ScanConfig::default();
+    // 3. `static` helpers with identical names in separate C translation units must NOT cross-pollinate
+    //    ResourceGraph families (reproduces juliet_c_cpp CWE404_*_42_good.c regressions).
+    let tu_a = r#"
+#include <stdio.h>
+void seed_f1(void) { FILE *f = fopen("a.txt", "r"); if (f != NULL) fclose(f); }
+void seed_f2(void) { FILE *f = fopen("b.txt", "r"); if (f != NULL) fclose(f); }
+static FILE *helper_src(void) { return fopen("c.txt", "r"); }
+void use_a1(void) {
+    FILE *f = helper_src();
+    if (f != NULL) { fclose(f); }
+}
+"#;
+    let tu_a2 = r#"
+#include <stdio.h>
+static FILE *helper_src(void) { return fopen("d.txt", "r"); }
+void use_a2(void) {
+    FILE *f = helper_src();
+    if (f != NULL) { fclose(f); }
+}
+"#;
+    let tu_b = r#"
+void seed_w1(void) { void *h = CreateFile("x", 0, 0, 0, 0, 0, 0); if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+void seed_w2(void) { void *h = CreateFile("y", 0, 0, 0, 0, 0, 0); if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+static void *helper_src(void) { return CreateFile("z", 0, 0, 0, 0, 0, 0); }
+void use_b(void) {
+    void *h = helper_src();
+    if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); }
+}
+"#;
+    let r_tu = scan_memory(
+        vec![
+            ("tu_a.c".to_string(), "c", tu_a.to_string()),
+            ("tu_a2.c".to_string(), "c", tu_a2.to_string()),
+            ("tu_b.c".to_string(), "c", tu_b.to_string()),
+        ],
+        &cfg,
+    );
+    assert_eq!(
+        r_tu.findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::MismatchedResourceRelease)
+            .count(),
+        0,
+        "Static helpers in separate C files must not mix ResourceGraph families; got: {:?}",
+        r_tu.findings
+    );
+}
+
+#[test]
+fn gate2_regression_asm_validated_pt() {
+    let cfg = ScanConfig::default();
+    // 4a. x86_64 fortified `___snprintf_chk` followed by `_is_valid_path`/`_realpath` before `_fopen`
+    //     must NOT fire CWE-22 eagerly on `___snprintf_chk` (reproduces castle_22-7.S regression).
+    let asm_validated_pt = r#"
+.section __TEXT,__cstring,cstring_literals
+L_.base:
+    .asciz "/var/www"
+L_.fmt:
+    .asciz "%s/%s"
+L_.mode:
+    .asciz "r"
+.text
+.globl _is_valid_path
+_is_valid_path:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $2080, %rsp
+    leaq -1040(%rbp), %rsi
+    callq _realpath$DARWIN_EXTSN
+    cmpq $0, %rax
+    jne L_rp_ok
+    movl $0, %eax
+    jmp L_vp_ret
+L_rp_ok:
+    leaq -2064(%rbp), %rsi
+    leaq L_.base(%rip), %rdi
+    callq _realpath$DARWIN_EXTSN
+    leaq -2064(%rbp), %rdi
+    callq _strlen
+    leaq -1040(%rbp), %rdi
+    leaq -2064(%rbp), %rsi
+    movq %rax, %rdx
+    callq _strncmp
+    cmpl $0, %eax
+    je L_vp_ok
+    movl $0, %eax
+    jmp L_vp_ret
+L_vp_ok:
+    movl $1, %eax
+L_vp_ret:
+    addq $2080, %rsp
+    popq %rbp
+    retq
+
+.globl _main
+_main:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $1088, %rsp
+    movq %rsi, -16(%rbp)
+    movq -16(%rbp), %rax
+    movq 8(%rax), %rax
+    movq %rax, (%rsp)
+    leaq -1040(%rbp), %rdi
+    movl $1024, %ecx
+    xorl %edx, %edx
+    leaq L_.fmt(%rip), %r8
+    leaq L_.base(%rip), %r9
+    movq %rcx, %rsi
+    movb $0, %al
+    callq ___snprintf_chk
+    leaq -1040(%rbp), %rdi
+    callq _is_valid_path
+    cmpl $0, %eax
+    jne L_open
+    movl $1, %eax
+    jmp L_done
+L_open:
+    leaq -1040(%rbp), %rdi
+    leaq L_.mode(%rip), %rsi
+    callq _fopen
+L_done:
+    addq $1088, %rsp
+    popq %rbp
+    retq
+"#;
+    let r_asm_pt = scan_memory(
+        vec![(
+            "validated_pt.s".to_string(),
+            "asm",
+            asm_validated_pt.to_string(),
+        )],
+        &cfg,
+    );
+    assert_eq!(
+        r_asm_pt
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::PathTraversal)
+            .count(),
+        0,
+        "Validated _realpath/_is_valid_path before _fopen must not fire CWE-22 at ___snprintf_chk; got: {:?}",
+        r_asm_pt.findings
+    );
+}
+
+#[test]
+fn gate2_regression_asm_regex_snprintf() {
+    let cfg = ScanConfig::default();
+    // 4b. x86_64 `regcomp("^[a-zA-Z0-9 %._-]+$")` + `regexec` before `___snprintf_chk` + `_system`
+    //     must preserve regex narrowing (reproduces bp_c_standalone_00139.S regression).
+    let asm_regex_cmd = r#"
+.section __TEXT,__cstring,cstring_literals
+L_.env:
+    .asciz "USER_INPUT"
+L_.re:
+    .asciz "^[a-zA-Z0-9 %._-]+$"
+L_.safe:
+    .asciz "default"
+L_.fmt:
+    .asciz "ls %s"
+.text
+.globl _check_cmd
+_check_cmd:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $608, %rsp
+    leaq L_.env(%rip), %rdi
+    callq _getenv
+    movq %rax, -552(%rbp)
+    movq -552(%rbp), %rax
+    movq %rax, -600(%rbp)
+    leaq -592(%rbp), %rdi
+    leaq L_.re(%rip), %rsi
+    movl $1, %edx
+    callq _regcomp
+    cmpl $0, %eax
+    jne L_sn
+    movq -552(%rbp), %rsi
+    leaq -592(%rbp), %rdi
+    xorl %edx, %edx
+    xorl %ecx, %ecx
+    xorl %r8d, %r8d
+    callq _regexec
+    cmpl $0, %eax
+    je L_sn
+    leaq L_.safe(%rip), %rax
+    movq %rax, -600(%rbp)
+L_sn:
+    leaq -528(%rbp), %rdi
+    movq -600(%rbp), %r9
+    movl $512, %ecx
+    xorl %edx, %edx
+    leaq L_.fmt(%rip), %r8
+    movq %rcx, %rsi
+    movb $0, %al
+    callq ___snprintf_chk
+    leaq -528(%rbp), %rdi
+    callq _system
+    addq $608, %rsp
+    popq %rbp
+    retq
+"#;
+    let r_asm_re = scan_memory(
+        vec![("regex_cmd.s".to_string(), "asm", asm_regex_cmd.to_string())],
+        &cfg,
+    );
+    assert_eq!(
+        r_asm_re
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::CommandInjection)
+            .count(),
+        0,
+        "regcomp/regexec allowlist must narrow %r9 in ___snprintf_chk; got: {:?}",
+        r_asm_re.findings
+    );
+}
+
+#[test]
+fn gate2_regression_asm_fortified_stack_buf_recall() {
+    let cfg = ScanConfig::default();
+    // 5. x86_64 `leaq -528(%rbp), %r9` (stack buffer populated from external input without validator)
+    //    into `___snprintf_chk` `"ls %s"` -> `_system` must NOT be dropped as `LocalDerived`
+    //    (reproduces -79 TP loss in compiled_asm / bp_c_standalone_00034.S).
+    let asm_stack_cmd = r#"
+.section __TEXT,__cstring,cstring_literals
+L_.env:
+    .asciz "USER_INPUT"
+L_.fmt:
+    .asciz "ls %s"
+.text
+.globl _vuln_cmd
+_vuln_cmd:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $1088, %rsp
+    leaq L_.env(%rip), %rdi
+    callq _getenv
+    movq %rax, -1064(%rbp)
+    movq $0, -1072(%rbp)
+L_loop:
+    movq -1064(%rbp), %rax
+    movq -1072(%rbp), %rcx
+    movb (%rax,%rcx), %dl
+    cmpb $0, %dl
+    je L_done_cp
+    movq -1072(%rbp), %rax
+    movb %dl, -528(%rbp,%rax)
+    addq $1, -1072(%rbp)
+    jmp L_loop
+L_done_cp:
+    leaq -1040(%rbp), %rdi
+    leaq -528(%rbp), %r9
+    movl $512, %ecx
+    xorl %edx, %edx
+    leaq L_.fmt(%rip), %r8
+    movq %rcx, %rsi
+    movb $0, %al
+    callq ___snprintf_chk
+    leaq -1040(%rbp), %rdi
+    callq _system
+    addq $1088, %rsp
+    popq %rbp
+    retq
+"#;
+    let r_asm_tp = scan_memory(
+        vec![("stack_cmd.s".to_string(), "asm", asm_stack_cmd.to_string())],
+        &cfg,
+    );
+    assert_eq!(
+        r_asm_tp
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::CommandInjection)
+            .count(),
+        1,
+        "Fortified ___snprintf_chk with dynamic stack buffer must still detect CWE-78; got: {:?}",
+        r_asm_tp.findings
+    );
+}
+
+#[test]
+fn gate2_regression_asm_stack_guard_validator_and_nul_trunc() {
+    let cfg = ScanConfig::default();
+    // 6a. Stack-canary-protected `_is_valid_path` returning via `-2100(%rbp)` + `___stack_chk_guard`
+    //     must still be recognized as a validator before `_fopen` (reproduces castle_22-7.S FP).
+    let asm_guarded = r#"
+.section __TEXT,__cstring,cstring_literals
+L_.base:
+    .asciz "/var/www"
+L_.fmt:
+    .asciz "%s/%s"
+L_.mode:
+    .asciz "r"
+.text
+.globl _is_valid_path
+_is_valid_path:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $2112, %rsp
+    movq ___stack_chk_guard@GOTPCREL(%rip), %rax
+    movq (%rax), %rax
+    movq %rax, -8(%rbp)
+    movq %rdi, -2080(%rbp)
+    movq -2080(%rbp), %rdi
+    leaq -1040(%rbp), %rsi
+    callq _realpath$DARWIN_EXTSN
+    cmpq $0, %rax
+    jne L_rp_ok
+    movl $0, -2068(%rbp)
+    jmp L_vp_ret
+L_rp_ok:
+    leaq -2064(%rbp), %rsi
+    leaq L_.base(%rip), %rdi
+    callq _realpath$DARWIN_EXTSN
+    cmpq $0, %rax
+    jne L_cmp
+    movl $0, -2068(%rbp)
+    jmp L_vp_ret
+L_cmp:
+    leaq -2064(%rbp), %rdi
+    callq _strlen
+    leaq -1040(%rbp), %rdi
+    leaq -2064(%rbp), %rsi
+    movq %rax, %rdx
+    callq _strncmp
+    cmpl $0, %eax
+    je L_vp_ok
+    movl $0, -2068(%rbp)
+    jmp L_vp_ret
+L_vp_ok:
+    movl $1, -2068(%rbp)
+L_vp_ret:
+    movl -2068(%rbp), %eax
+    movl %eax, -2100(%rbp)
+    movq ___stack_chk_guard@GOTPCREL(%rip), %rax
+    movq (%rax), %rax
+    movq -8(%rbp), %rcx
+    cmpq %rcx, %rax
+    jne L_fail
+    movl -2100(%rbp), %eax
+    addq $2112, %rsp
+    popq %rbp
+    retq
+L_fail:
+    callq ___stack_chk_fail
+
+.globl _main
+_main:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $1088, %rsp
+    movq %rsi, -16(%rbp)
+    movq -16(%rbp), %rax
+    movq 8(%rax), %rax
+    movq %rax, (%rsp)
+    leaq -1040(%rbp), %rdi
+    movl $1024, %ecx
+    xorl %edx, %edx
+    leaq L_.fmt(%rip), %r8
+    leaq L_.base(%rip), %r9
+    movq %rcx, %rsi
+    movb $0, %al
+    callq ___snprintf_chk
+    leaq -1040(%rbp), %rdi
+    callq _is_valid_path
+    cmpl $0, %eax
+    jne L_open
+    movl $1, %eax
+    jmp L_done
+L_open:
+    leaq -1040(%rbp), %rdi
+    leaq L_.mode(%rip), %rsi
+    callq _fopen
+L_done:
+    addq $1088, %rsp
+    popq %rbp
+    retq
+"#;
+    let r_guarded = scan_memory(
+        vec![("castle_22_7.s".to_string(), "asm", asm_guarded.to_string())],
+        &cfg,
+    );
+    assert_eq!(
+        r_guarded
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::PathTraversal)
+            .count(),
+        0,
+        "Stack-canary-guarded _is_valid_path must suppress CWE-22 at _fopen; got: {:?}",
+        r_guarded.findings
+    );
+
+    // 6b. `movb $0, (%rax)` NUL-truncating `argv[1]` before `___snprintf_chk` -> `_fopen`
+    //     must clear taint on that empty string (reproduces castle_22-10.S FP).
+    let asm_nul = r#"
+.section __TEXT,__cstring,cstring_literals
+L_.base:
+    .asciz "/var/www/html"
+L_.fmt:
+    .asciz "%s/%s"
+L_.mode:
+    .asciz "r"
+.text
+.globl _main
+_main:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $1104, %rsp
+    movq %rsi, -1072(%rbp)
+    movq -1072(%rbp), %rax
+    movq 8(%rax), %rax
+    movb $0, (%rax)
+    leaq -1040(%rbp), %rdi
+    leaq L_.base(%rip), %r9
+    movq -1072(%rbp), %rax
+    movq 8(%rax), %rax
+    movl $1024, %ecx
+    xorl %edx, %edx
+    leaq L_.fmt(%rip), %r8
+    movq %rcx, %rsi
+    movq %rax, (%rsp)
+    movb $0, %al
+    callq ___snprintf_chk
+    leaq -1040(%rbp), %rdi
+    leaq L_.mode(%rip), %rsi
+    callq _fopen
+    addq $1104, %rsp
+    popq %rbp
+    retq
+"#;
+    let r_nul = scan_memory(
+        vec![("castle_22_10.s".to_string(), "asm", asm_nul.to_string())],
+        &cfg,
+    );
+    assert_eq!(
+        r_nul
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::PathTraversal)
+            .count(),
+        0,
+        "NUL-truncated argv[1] (`movb $0, (%rax)`) must not fire CWE-22; got: {:?}",
+        r_nul.findings
+    );
+}
+
+#[test]
+fn gate2_regression_asm_open_al0_path_traversal() {
+    let cfg = ScanConfig::default();
+    // 7. Root-anchored format `"/var/app/data/%s"` in `___snprintf_chk` passed to variadic `_open(path, 0)`
+    //    (`%al = 0`, `%rsi = 0`) must still detect CWE-22 (reproduces -20 bp_c_standalone CWE-22 TP loss).
+    let asm_open = r#"
+.section __TEXT,__cstring,cstring_literals
+L_.env:
+    .asciz "CONTENT_LENGTH"
+L_.fmt:
+    .asciz "/var/app/data/%s"
+.text
+.globl _vuln_open
+_vuln_open:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $1376, %rsp
+    leaq L_.env(%rip), %rdi
+    callq _getenv
+    movq %rax, -1352(%rbp)
+    leaq -1296(%rbp), %rdi
+    movq -1352(%rbp), %r9
+    movl $512, %ecx
+    xorl %edx, %edx
+    leaq L_.fmt(%rip), %r8
+    movq %rcx, %rsi
+    movb $0, %al
+    callq ___snprintf_chk
+    leaq -1296(%rbp), %rdi
+    xorl %esi, %esi
+    movb $0, %al
+    callq _open
+    addq $1376, %rsp
+    popq %rbp
+    retq
+"#;
+    let r_open = scan_memory(
+        vec![("bp_open.s".to_string(), "asm", asm_open.to_string())],
+        &cfg,
+    );
+    assert_eq!(
+        r_open
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::PathTraversal)
+            .count(),
+        1,
+        "Root-anchored `___snprintf_chk` -> `_open(path, 0)` (`%al = 0`) must detect CWE-22; got: {:?}",
+        r_open.findings
+    );
+}
+
+#[test]
+fn gate2_regression_asm_buf_init_before_fgets() {
+    let cfg = ScanConfig::default();
+    // 8. `char buf[256] = "";` emits `movb $0, -272(%rbp)` before `fgets(buf, ...)` / `fread(buf, ...)`.
+    //    `allowlisted_buf_slots` must NOT survive external buffer writes (reproduces -33 TP drop in compiled_asm).
+    let asm_buf_init = r#"
+.section __TEXT,__cstring,cstring_literals
+L_.xpath_empty:
+    .asciz "<users/>"
+L_.fmt:
+    .asciz "//user[@name='%s']"
+.text
+.globl _vuln_xpath
+_vuln_xpath:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $832, %rsp
+    movb $0, -272(%rbp)
+    leaq -272(%rbp), %rdi
+    movq ___stdinp@GOTPCREL(%rip), %rax
+    movq (%rax), %rdx
+    movl $256, %esi
+    callq _fgets
+    leaq -272(%rbp), %rax
+    movq %rax, -808(%rbp)
+    leaq L_.xpath_empty(%rip), %rdi
+    movl $8, %esi
+    xorl %edx, %edx
+    xorl %ecx, %ecx
+    xorl %r8d, %r8d
+    callq _xmlReadMemory
+    movq %rax, %rdi
+    callq _xmlXPathNewContext
+    movq %rax, -824(%rbp)
+    leaq -784(%rbp), %rdi
+    movq -808(%rbp), %r9
+    movl $512, %ecx
+    xorl %edx, %edx
+    leaq L_.fmt(%rip), %r8
+    movq %rcx, %rsi
+    movb $0, %al
+    callq ___snprintf_chk
+    leaq -784(%rbp), %rdi
+    movq -824(%rbp), %rsi
+    callq _xmlXPathEval
+    addq $832, %rsp
+    popq %rbp
+    retq
+"#;
+    let r_buf = scan_memory(
+        vec![("buf_init.s".to_string(), "asm", asm_buf_init.to_string())],
+        &cfg,
+    );
+    assert_eq!(
+        r_buf
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::XPathInjection)
+            .count(),
+        1,
+        "`movb $0, -272(%rbp)` (`char buf[] = \"\";`) before `fgets` must not suppress CWE-643; got: {:?}",
+        r_buf.findings
+    );
+}
+
+#[test]
+fn gate2_regression_asm_buf_init_before_fread() {
+    let cfg = ScanConfig::default();
+    // 9. `char buf[256] = ""; if (len > 0) fread(buf, 1, len, stdin);` (`%esi = 1` <= 16!)
+    //    must invalidate `movb $0, -272(%rbp)` (`Const("")` / `allowlisted_buf_slots`) and detect CWE-22.
+    let asm_fread = r#"
+.section __TEXT,__cstring,cstring_literals
+L_.env:
+    .asciz "CONTENT_LENGTH"
+L_.fmt1:
+    .asciz "%s"
+L_.fmt2:
+    .asciz "/var/app/data/%s"
+.text
+.globl _vuln_fread_open
+_vuln_fread_open:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $1376, %rsp
+    movb $0, -272(%rbp)
+    movq $0, -1320(%rbp)
+    leaq L_.env(%rip), %rdi
+    callq _getenv
+    movq %rax, -1328(%rbp)
+    cmpq $0, -1328(%rbp)
+    je L_skip_len
+    movq -1328(%rbp), %rdi
+    xorl %esi, %esi
+    movl $10, %edx
+    callq _strtol
+    movq %rax, -1320(%rbp)
+L_skip_len:
+    cmpq $0, -1320(%rbp)
+    jle L_after_read
+    leaq -272(%rbp), %rdi
+    movq -1320(%rbp), %rdx
+    movq ___stdinp@GOTPCREL(%rip), %rax
+    movq (%rax), %rcx
+    movl $1, %esi
+    callq _fread
+    movb $0, -272(%rbp,%rax)
+L_after_read:
+    leaq -272(%rbp), %rax
+    movq %rax, -1352(%rbp)
+    leaq -784(%rbp), %rdi
+    movq -1352(%rbp), %r9
+    movl $512, %ecx
+    xorl %edx, %edx
+    leaq L_.fmt1(%rip), %r8
+    movq %rcx, %rsi
+    movb $0, %al
+    callq ___snprintf_chk
+    leaq -1296(%rbp), %rdi
+    leaq -784(%rbp), %r9
+    movl $512, %ecx
+    xorl %edx, %edx
+    leaq L_.fmt2(%rip), %r8
+    movq %rcx, %rsi
+    movb $0, %al
+    callq ___snprintf_chk
+    leaq -1296(%rbp), %rdi
+    xorl %esi, %esi
+    movb $0, %al
+    callq _open
+    addq $1376, %rsp
+    popq %rbp
+    retq
+"#;
+    let r_fread = scan_memory(
+        vec![("fread_open.s".to_string(), "asm", asm_fread.to_string())],
+        &cfg,
+    );
+    assert_eq!(
+        r_fread
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::PathTraversal)
+            .count(),
+        1,
+        "`fread(buf, 1, len, stdin)` after `movb $0, -272(%rbp)` must clear allowlist and detect CWE-22; got: {:?}",
+        r_fread.findings
+    );
+}
+
+#[test]
+fn gate2_regression_asm_1arg_remove_path_traversal() {
+    let cfg = ScanConfig::default();
+    // 10. Root-anchored format `"/var/app/data/%s"` in `___snprintf_chk` passed to 1-arg `_remove(path)`
+    //     must still detect CWE-22 (reproduces remaining 10 bp_c_standalone CWE-22 FNs: 418 vs >= 423 TP).
+    let asm_remove = r#"
+.section __TEXT,__cstring,cstring_literals
+L_.fmt:
+    .asciz "/var/app/data/%s"
+.text
+.globl _vuln_remove
+_vuln_remove:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $816, %rsp
+    leaq -272(%rbp), %rdi
+    movq ___stdinp@GOTPCREL(%rip), %rax
+    movq (%rax), %rdx
+    movl $256, %esi
+    callq _fgets
+    leaq -784(%rbp), %rdi
+    leaq -272(%rbp), %r9
+    movl $512, %ecx
+    xorl %edx, %edx
+    leaq L_.fmt(%rip), %r8
+    movq %rcx, %rsi
+    movb $0, %al
+    callq ___snprintf_chk
+    leaq -784(%rbp), %rdi
+    callq _remove
+    addq $816, %rsp
+    popq %rbp
+    retq
+"#;
+    let r_rem = scan_memory(
+        vec![("bp_remove.s".to_string(), "asm", asm_remove.to_string())],
+        &cfg,
+    );
+    assert_eq!(
+        r_rem
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::PathTraversal)
+            .count(),
+        1,
+        "Root-anchored `___snprintf_chk` -> 1-arg `_remove(path)` must detect CWE-22; got: {:?}",
+        r_rem.findings
+    );
+}
+
+#[test]
+fn gate1_regression_cpp_const_template_prefix_and_while_replace() {
+    let cfg = ScanConfig::default();
+
+    // 1. C++ `char dataBuffer[256] = "/tmp/";` + `fgets` + `else { data[0] = '\0'; }` + `fopen(data, "wb+")`:
+    //    must preserve `"/tmp/"` prefix + `FreshExt` across `else` and detect CWE-23/22 PathTraversal.
+    let cpp_cwe23 = r#"
+#include <stdio.h>
+#include <string.h>
+void bad_cwe23(void) {
+    char dataBuffer[256] = "/tmp/";
+    char *data = dataBuffer;
+    size_t dataLen = strlen(data);
+    if (fgets(data + dataLen, (int)(256 - dataLen), stdin) != NULL) {
+        dataLen = strlen(data);
+        if (dataLen > 0 && data[dataLen - 1] == '\n') {
+            data[dataLen - 1] = '\0';
+        }
+    } else {
+        data[0] = '\0';
+    }
+    FILE *pFile = fopen(data, "wb+");
+    if (pFile != NULL) {
+        fclose(pFile);
+    }
+}
+"#;
+    let r_pt = scan_memory(
+        vec![("cwe23.cpp".to_string(), "cpp", cpp_cwe23.to_string())],
+        &cfg,
+    );
+    assert_eq!(
+        r_pt.findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::PathTraversal)
+            .count(),
+        1,
+        "C++ `/tmp/` prefix + fgets + fopen(\"wb+\") must detect CWE-23 PathTraversal; got: {:?}",
+        r_pt.findings
+    );
+
+    // 2. C++ `std::string page = "<section title=\"{{name}}\">";` + `while (...) { page.replace(...); }`
+    //    + `res.set_content(page, "text/html");` -> benchproctor XSS TP.
+    let cpp_xss = r#"
+#include <string>
+void handle_req(const Request &req, Response &res) {
+    std::string raw = req.get_param_value("name");
+    std::string page = "<section title=\"{{name}}\"></section>";
+    size_t pos = page.find("{{name}}");
+    while (pos != std::string::npos) {
+        page.replace(pos, 8, raw);
+        pos = page.find("{{name}}", pos + raw.size());
+    }
+    res.set_content(page, "text/html");
+}
+"#;
+    let r_xss = scan_memory(
+        vec![("bp_xss.cpp".to_string(), "cpp", cpp_xss.to_string())],
+        &cfg,
+    );
+    assert!(
+        r_xss
+            .findings
+            .iter()
+            .any(|f| f.violation() == ViolationKind::CrossSiteScripting),
+        "C++ while-loop `page.replace(...)` -> `res.set_content(page, \"text/html\")` must detect XSS; got: {:?}",
+        r_xss.findings
+    );
+}
+
+#[test]
+fn gate1_regression_php_ldap_quote_ctx_and_html_fragments() {
+    let embedded = maple::default_embedded_contracts();
+    let cfg = ScanConfig {
+        contracts: Some(embedded),
+        ..ScanConfig::default()
+    };
+
+    // 1. PHP `FILTER_SANITIZE_FULL_SPECIAL_CHARS` in single-quoted LDAP filter (`0` FP) vs unquoted LDAP (`1` TP).
+    let php_ldap = r#"<?php
+$raw = $_GET['user'];
+$san = filter_var($raw, FILTER_SANITIZE_FULL_SPECIAL_CHARS);
+$q_safe = "name='" . $san . "'";
+ldap_search($ds, "o=My Company, c=US", $q_safe);
+$q_vuln = "name=" . $san;
+ldap_search($ds, "o=My Company, c=US", $q_vuln);
+?>"#;
+    let r_ldap = scan_memory(
+        vec![("ldap_q.php".to_string(), "php", php_ldap.to_string())],
+        &cfg,
+    );
+    let ldap_lines: Vec<u32> = r_ldap
+        .findings
+        .iter()
+        .filter(|f| f.violation() == ViolationKind::LdapInjection)
+        .map(|f| f.line)
+        .collect();
+    assert_eq!(
+        ldap_lines,
+        vec![7],
+        "Expected 0 FP on single-quoted FILTER_SANITIZE_FULL_SPECIAL_CHARS LDAP (line 5) and 1 TP on unquoted (line 7); got: {:?}",
+        r_ldap.findings
+    );
+
+    // 2. `addslashes` in HTML attribute-name hole `<!DOCTYPE html><html><head/><body><div <?php echo $x; ?>= bob /></div></body></html>` -> 1 XSS TP.
+    let php_attr_addslashes = r#"<?php
+$x = addslashes($_GET['attr']);
+?><!DOCTYPE html><html><head/><body><div <?php echo $x; ?>= bob /></body></html>"#;
+    let r_attr = scan_memory(
+        vec![(
+            "attr_addslashes.php".to_string(),
+            "php",
+            php_attr_addslashes.to_string(),
+        )],
+        &cfg,
+    );
+    assert_eq!(
+        r_attr
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::CrossSiteScripting)
+            .count(),
+        1,
+        "addslashes into unquoted HTML attribute-name position must detect XSS; got: {:?}",
+        r_attr.findings
+    );
+
+    // 2b. RFC 4515 `(&(cn='...'))` with `FILTER_SANITIZE_FULL_SPECIAL_CHARS` must NOT fire `csmi_m4_ldap_filter`
+    //     on the single-quoted filter (`juliet_php_full` CWE-90 safe slice), while unquoted `(&(cn=...))` fires.
+    let php_rfc4515 = r#"<?php
+$raw = `cat /tmp/tainted.txt`;
+$san = filter_var($raw, FILTER_SANITIZE_FULL_SPECIAL_CHARS);
+$q_safe = "(&(objectCategory=person)(objectClass=user)(cn='" . $san . "'))";
+ldap_search($ds, "o=My Company, c=US", $q_safe);
+$q_vuln = "(&(objectCategory=person)(objectClass=user)(cn=" . $san . "))";
+ldap_search($ds, "o=My Company, c=US", $q_vuln);
+?>"#;
+    let r_rfc = scan_memory(
+        vec![(
+            "ldap_rfc4515.php".to_string(),
+            "php",
+            php_rfc4515.to_string(),
+        )],
+        &cfg,
+    );
+    let rfc_lines: Vec<u32> = r_rfc
+        .findings
+        .iter()
+        .filter(|f| f.violation() == ViolationKind::LdapInjection)
+        .map(|f| f.line)
+        .collect();
+    assert!(
+        !rfc_lines.contains(&5) && rfc_lines.contains(&7),
+        "Expected 0 FP on single-quoted RFC 4515 LDAP filter with FILTER_SANITIZE_FULL_SPECIAL_CHARS (line 5) and TP on unquoted (line 7); got: {:?}",
+        r_rfc.findings
+    );
+
+    // 3. `FILTER_SANITIZE_EMAIL` in `<script><?php echo $t; ?></script>` -> 1 XSS TP.
+    let php_script_email = r#"<?php
+$t = filter_var($_GET['cb'], FILTER_SANITIZE_EMAIL);
+?><script><?php echo $t; ?></script>"#;
+    let r_script = scan_memory(
+        vec![(
+            "script_email.php".to_string(),
+            "php",
+            php_script_email.to_string(),
+        )],
+        &cfg,
+    );
+    assert_eq!(
+        r_script
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::CrossSiteScripting)
+            .count(),
+        1,
+        "FILTER_SANITIZE_EMAIL inside `<script>` must detect XSS; got: {:?}",
+        r_script.findings
+    );
+
+    // 4. `proc_open` -> `stream_get_contents` -> `floatval` -> `<div><?php echo $f; ?></div>`: 0 XSS FP!
+    let php_proc_float = r#"<?php
+$descspec = array(0 => array("pipe", "r"), 1 => array("pipe", "w"));
+$proc = proc_open("more /tmp/tainted.txt", $descspec, $pipes);
+$raw = stream_get_contents($pipes[1]);
+$f = floatval($raw);
+?><div><?php echo $f; ?></div>"#;
+    let r_proc = scan_memory(
+        vec![(
+            "proc_float.php".to_string(),
+            "php",
+            php_proc_float.to_string(),
+        )],
+        &cfg,
+    );
+    assert_eq!(
+        r_proc
+            .findings
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::CrossSiteScripting)
+            .count(),
+        0,
+        "proc_open -> stream_get_contents -> floatval must yield 0 XSS FP; got: {:?}",
+        r_proc.findings
+    );
+}

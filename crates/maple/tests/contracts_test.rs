@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use maple::contracts::FLAG_BACKSLASH_ESCAPES_QUOTES;
 use maple::{
     CONTRACT_KIND_CLASS_CTOR, CONTRACT_KIND_MODULE_FN, CONTRACT_KIND_TYPE_METHOD, ContractArchive,
     ContractKey, ContractValue, FLAG_PROVEN_PASSTHROUGH, FLAG_PROVEN_SANITIZER, FLAG_PROVEN_SINK,
@@ -16,7 +17,7 @@ use maple::{
     SINK_PATH_TRAVERSAL, SINK_SSRF, SINK_XSS_HTML, ScanConfig, ViolationKind, build_from_memory,
     default_embedded_contracts, scan_memory,
 };
-use maple_dewpds::contracts::compile_graph;
+use maple_dewpds::contracts::{compile_directories, compile_graph};
 
 #[test]
 fn mapc1_binary_roundtrip_determinism_and_zero_qualifier_rejection() {
@@ -1185,13 +1186,27 @@ def fetch_url(url, data=None):
     );
     let arch = compile_graph(&c_ext_graph, None, None, None, "demo");
 
-    // Rule C1: `php::demo_slashes` escapes `'`, `"`, `\` and keeps `<`, `>`, `;`.
+    // Rule C1: `php::demo_slashes` prepends `\` before `'`, `"`, `\`, clearing
+    // `SINGLE_QUOTE`/`DOUBLE_QUOTE` (Loop 35 0-FP parity) while setting `FLAG_BACKSLASH_ESCAPES_QUOTES`.
     let sl = arch
         .lookup("php", CONTRACT_KIND_MODULE_FN, "php", "demo_slashes", 1)
         .expect("demo_slashes compiled from C switch loop");
     assert_ne!(sl.flags & FLAG_PROVEN_SANITIZER, 0);
-    assert_eq!(sl.keep_may_bits() & (1 << 2), 0, "SINGLE_QUOTE escaped");
-    assert_eq!(sl.keep_may_bits() & (1 << 3), 0, "DOUBLE_QUOTE escaped");
+    assert_ne!(
+        sl.flags & FLAG_BACKSLASH_ESCAPES_QUOTES,
+        0,
+        "backslash-quote escaper must set FLAG_BACKSLASH_ESCAPES_QUOTES"
+    );
+    assert_eq!(
+        sl.keep_may_bits() & (1 << 2),
+        0,
+        "SINGLE_QUOTE cleared by backslash escaper"
+    );
+    assert_eq!(
+        sl.keep_may_bits() & (1 << 3),
+        0,
+        "DOUBLE_QUOTE cleared by backslash escaper"
+    );
     assert_ne!(sl.keep_may_bits() & (1 << 5), 0, "LT survives");
 
     // Quote-wrapping escaper MUST be excluded (no false positive on single-quoted shell wrapper).
@@ -1231,16 +1246,34 @@ def fetch_url(url, data=None):
     assert_ne!(vem.flags & FLAG_PROVEN_PASSTHROUGH, 0);
     assert_eq!(vem.keep_may_bits(), 0xFFFF);
 
+    // Arity-2 default-flag specialization (`flags == 0`): `DEMO_FLAG_SPEC::demo_filter/2`
+    // strips `<`, `>`, `&`, `'`, `"` (without dynamic `FLAG_NO_QUOTES`), while `/3` remains excluded.
+    let spec2 = arch
+        .lookup(
+            "php",
+            CONTRACT_KIND_MODULE_FN,
+            "DEMO_FLAG_SPEC",
+            "demo_filter",
+            2,
+        )
+        .expect("DEMO_FLAG_SPEC/2 specialized at default flags == 0");
+    assert_ne!(spec2.flags & FLAG_PROVEN_SANITIZER, 0);
+    assert_eq!(spec2.keep_may_bits() & (1 << 5), 0, "LT escaped at arity 2");
+    assert_eq!(
+        spec2.keep_may_bits() & (1 << 2),
+        0,
+        "SINGLE_QUOTE escaped at arity 2 (flags == 0)"
+    );
     assert!(
         arch.lookup(
             "php",
             CONTRACT_KIND_MODULE_FN,
             "DEMO_FLAG_SPEC",
             "demo_filter",
-            2
+            3
         )
         .is_none(),
-        "flag-dependent C 256-table handler must be excluded"
+        "flag-dependent C 256-table handler at dynamic arity 3 must be excluded"
     );
 
     // Mechanical Python RFC 9110 RedirectHandler -> OpenerFactory -> fetch_url SSRF.
@@ -1478,4 +1511,587 @@ def get(url, **kwargs):
         0,
         "addslashes escapes backslash only and MUST preserve CharSet::SLASH"
     );
+}
+
+#[test]
+fn m1_contract_value_layout_and_backslash_flag_join() {
+    assert_eq!(std::mem::size_of::<ContractValue>(), 16);
+    assert_eq!(FLAG_BACKSLASH_ESCAPES_QUOTES, 0x0080);
+
+    let bs_esc = ContractValue {
+        ret_param_mask: 0x01,
+        keep_mask: 0xFFFF,
+        flags: FLAG_PROVEN_SANITIZER | FLAG_BACKSLASH_ESCAPES_QUOTES,
+        provenance_hops: 1,
+        ..ContractValue::default()
+    };
+    let noop = ContractValue {
+        ret_param_mask: 0x01,
+        keep_mask: 0xFFFF,
+        flags: FLAG_PROVEN_PASSTHROUGH,
+        provenance_hops: 0,
+        ..ContractValue::default()
+    };
+    // Sound join with an unescaped branch drops FLAG_BACKSLASH_ESCAPES_QUOTES -> passthrough.
+    let joined_unescaped = bs_esc.join(noop);
+    assert_eq!(joined_unescaped.flags & FLAG_BACKSLASH_ESCAPES_QUOTES, 0);
+    assert_ne!(joined_unescaped.flags & FLAG_PROVEN_PASSTHROUGH, 0);
+
+    // Sound join of two backslash-quote escapers (or with quote-stripping) preserves the bit.
+    let joined_self = bs_esc.join(bs_esc);
+    assert_ne!(joined_self.flags & FLAG_BACKSLASH_ESCAPES_QUOTES, 0);
+    assert_ne!(joined_self.flags & FLAG_PROVEN_SANITIZER, 0);
+    assert_eq!(joined_self.flags & FLAG_PROVEN_PASSTHROUGH, 0);
+
+    let strip_quotes = ContractValue {
+        ret_param_mask: 0x01,
+        keep_mask: (0xFFFFu32) & !((1 << 2) | (1 << 3)),
+        flags: FLAG_PROVEN_SANITIZER,
+        provenance_hops: 1,
+        ..ContractValue::default()
+    };
+    let joined_with_strip = bs_esc.join(strip_quotes);
+    assert_ne!(joined_with_strip.flags & FLAG_BACKSLASH_ESCAPES_QUOTES, 0);
+    assert_ne!(joined_with_strip.flags & FLAG_PROVEN_SANITIZER, 0);
+    assert_eq!(joined_with_strip.flags & FLAG_PROVEN_PASSTHROUGH, 0);
+}
+
+#[test]
+fn m1_re2c_structural_passthrough_and_negative_crypto_scalar() {
+    let dir = std::env::temp_dir().join(format!("maple_m1_re2c_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    std::fs::write(
+        dir.join("decode_helper.re"),
+        r#"
+#define YYCURSOR cursor
+#define YYLIMIT limit
+#define UNSER_PARAMS zval *rval, const unsigned char **p, const unsigned char *max, void *var_hash
+#define UNSER_PASSTHRU rval, p, max, var_hash
+
+static int helper_decode_internal(UNSER_PARAMS) {
+    const unsigned char *cursor, *limit, *start;
+    limit = max;
+    cursor = *p;
+    start = cursor;
+/*!re2c
+"s:" uiv ":" ["] {
+    size_t len = 4;
+    char *str = (char*)YYCURSOR;
+    YYCURSOR += len;
+    *p = YYCURSOR;
+    zend_string *zstr = zend_string_finit_fast(str, len, true);
+    ZVAL_STR(rval, zstr);
+    return 1;
+}
+*/
+    return 0;
+}
+
+PHPAPI int helper_decode_entry(UNSER_PARAMS) {
+    return helper_decode_internal(UNSER_PASSTHRU);
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.join("var_demo.c"),
+        r#"
+static void helper_decode_with_opts(zval *return_value, const char *buf, const size_t buf_len) {
+    const unsigned char *p = (const unsigned char*)buf;
+    void *var_hash = NULL;
+    if (!helper_decode_entry(return_value, &p, p + buf_len, &var_hash)) {
+        RETVAL_FALSE;
+    }
+}
+
+PHP_FUNCTION(demo_unserialize) {
+    char *buf = NULL;
+    size_t buf_len;
+    void *options = NULL;
+    ZEND_PARSE_PARAMETERS_START(1, 2)
+        Z_PARAM_STRING(buf, buf_len)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_ARRAY_HT(options)
+    ZEND_PARSE_PARAMETERS_END();
+    helper_decode_with_opts(return_value, buf, buf_len, options);
+}
+
+PHP_FUNCTION(demo_bin2hex) {
+    char *str = NULL;
+    size_t len;
+    static char hex[] = "0123456789abcdef";
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_STRING(str, len)
+    ZEND_PARSE_PARAMETERS_END();
+    zend_string *res = zend_string_safe_alloc(2, len, 0, 0);
+    for (size_t i = 0; i < len; i++) {
+        ZSTR_VAL(res)[2 * i] = hex[((unsigned char)str[i]) >> 4];
+    }
+    RETURN_STR(res);
+}
+
+PHP_FUNCTION(demo_md5) {
+    char *arg = NULL;
+    size_t arg_len;
+    unsigned char digest[16];
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_STRING(arg, arg_len)
+    ZEND_PARSE_PARAMETERS_END();
+    PHP_MD5_CTX ctx;
+    PHP_MD5Init(&ctx);
+    PHP_MD5Update(&ctx, arg, arg_len);
+    PHP_MD5Final(digest, &ctx);
+    RETURN_STRINGL((char*)digest, 16);
+}
+
+PHP_FUNCTION(demo_heap_hash) {
+    char *arg = NULL;
+    size_t arg_len;
+    unsigned char *out = emalloc(64);
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_STRING(arg, arg_len)
+    ZEND_PARSE_PARAMETERS_END();
+    PHP_HASH_CTX ctx;
+    HashInit(&ctx);
+    HashUpdate(&ctx, arg, arg_len);
+    HashFinal(out, &ctx);
+    RETURN_STRINGL((char*)out, 64);
+}
+
+PHP_FUNCTION(demo_crc32) {
+    char *p = NULL;
+    size_t nr;
+    uint32_t crc = 0;
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_STRING(p, nr)
+    ZEND_PARSE_PARAMETERS_END();
+    crc = helper_crc_update(crc, p, nr);
+    RETURN_LONG(crc);
+}
+
+PHP_FUNCTION(demo_stream_get_contents) {
+    php_stream *stream;
+    zend_long maxlen = -1;
+    zend_string *contents;
+    ZEND_PARSE_PARAMETERS_START(1, 2)
+        PHP_Z_PARAM_STREAM(stream)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_LONG(maxlen)
+    ZEND_PARSE_PARAMETERS_END();
+    if ((contents = php_stream_copy_to_mem(stream, maxlen, 0))) {
+        RETURN_STR(contents);
+    }
+    RETURN_EMPTY_STRING();
+}
+
+PHP_FUNCTION(demo_stream_select) {
+    zval *r_array, *w_array, *e_array;
+    zend_long sec = 0;
+    ZEND_PARSE_PARAMETERS_START(4, 4)
+        Z_PARAM_ARRAY_EX2(r_array, 1, 1, 0)
+        Z_PARAM_ARRAY_EX2(w_array, 1, 1, 0)
+        Z_PARAM_ARRAY_EX2(e_array, 1, 1, 0)
+        Z_PARAM_LONG(sec)
+    ZEND_PARSE_PARAMETERS_END();
+    zend_string *res = helper_stream_select(r_array, w_array, e_array, sec);
+    RETURN_STR(res);
+}
+
+PHP_FUNCTION(demo_stream_bucket_new) {
+    zval zbucket;
+    php_stream *stream;
+    char *buffer;
+    char *pbuffer;
+    size_t buffer_len;
+    ZEND_PARSE_PARAMETERS_START(2, 2)
+        PHP_Z_PARAM_STREAM(stream)
+        Z_PARAM_STRING(buffer, buffer_len)
+    ZEND_PARSE_PARAMETERS_END();
+    pbuffer = pemalloc(buffer_len, 0);
+    memcpy(pbuffer, buffer, buffer_len);
+    ZVAL_RES(&zbucket, zend_register_resource(pbuffer, 1));
+    object_init_ex(return_value, stream_bucket_class_entry);
+    zend_update_property_stringl(return_value, "data", 4, pbuffer, buffer_len);
+}
+"#,
+    )
+    .unwrap();
+
+    let arch =
+        compile_directories(std::slice::from_ref(&dir), 1).expect("compile synthetic re2c+c");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let unser = arch
+        .lookup("php", CONTRACT_KIND_MODULE_FN, "php", "demo_unserialize", 1)
+        .expect("demo_unserialize must emit FLAG_PROVEN_PASSTHROUGH via .re helper");
+    assert_ne!(unser.flags & FLAG_PROVEN_PASSTHROUGH, 0);
+    assert_eq!(unser.ret_param_mask, 0x01);
+    assert_eq!(unser.keep_mask, 0xFFFF);
+
+    for (rejected, arity) in [
+        ("demo_bin2hex", 1usize),
+        ("demo_md5", 1usize),
+        ("demo_heap_hash", 1usize),
+        ("demo_crc32", 1usize),
+        ("demo_stream_get_contents", 1usize),
+        ("demo_stream_select", 4usize),
+        ("demo_stream_bucket_new", 2usize),
+    ] {
+        assert!(
+            arch.lookup("php", CONTRACT_KIND_MODULE_FN, "php", rejected, arity)
+                .is_none(),
+            "{rejected}/{arity} must NOT emit false passthrough"
+        );
+    }
+}
+
+#[test]
+fn m1_cross_ext_struct_table_and_arity2_flag_specialization() {
+    let base = std::env::temp_dir().join(format!("maple_m1_c_ext_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let lib_dir = base.join("lib_cset");
+    let api_dir = base.join("api_wrap");
+    let flt_dir = base.join("flt");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    std::fs::create_dir_all(&api_dir).unwrap();
+    std::fs::create_dir_all(&flt_dir).unwrap();
+
+    // Non-exporting C library (0 `PHP_FUNCTION` exports) exporting helper + static struct table.
+    std::fs::write(
+        lib_dir.join("lib_cset.h"),
+        r#"
+#define DEMO_METHODS_START(cls) struct st_##cls##_methods demo_##cls##_methods = {
+#define DEMO_METHODS_END }
+#define demo_real_escape(c, dst, src, len) ((c)->m->esc_fn((c), (dst), (src), (len)))
+struct st_demo_conn_methods {
+    int (*init_fn)(void *c);
+    unsigned long (*esc_fn)(void *c, char *dst, const char *src, size_t len);
+};
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        lib_dir.join("lib_cset.c"),
+        r#"
+static unsigned long cset_escape_slashes(char *newstr, const char *escapestr, size_t len) {
+    const char *end = escapestr + len;
+    for (; escapestr < end; escapestr++) {
+        char esc = '\0';
+        switch (*escapestr) {
+            case 0: esc = '0'; break;
+            case '\n': esc = 'n'; break;
+            case '\\':
+            case '\'':
+            case '"': esc = *escapestr; break;
+        }
+        if (esc) {
+            *newstr++ = '\\';
+            *newstr++ = esc;
+        } else {
+            *newstr++ = *escapestr;
+        }
+    }
+    return 0;
+}
+
+static unsigned long demo_conn_esc_impl(void *conn, char *newstr, const char *escapestr, size_t len) {
+    unsigned long ret = cset_escape_slashes(newstr, escapestr, len);
+    return ret;
+}
+
+DEMO_METHODS_START(demo_conn)
+    NULL,
+    demo_conn_esc_impl
+DEMO_METHODS_END;
+"#,
+    )
+    .unwrap();
+
+    // Downstream wrapper taking `(conn, str)` (`"Os"`) with ret_param_mask == 0x02.
+    std::fs::write(
+        api_dir.join("api_wrap.c"),
+        r#"
+PHP_FUNCTION(demo_conn_escape) {
+    void *conn = NULL;
+    char *escapestr = NULL;
+    size_t escapestr_len = 0;
+    zend_string *newstr = NULL;
+    if (zend_parse_method_parameters(ZEND_NUM_ARGS(), getThis(), "Os", &conn, demo_cls, &escapestr, &escapestr_len) == FAILURE) {
+        RETURN_THROWS();
+    }
+    newstr = zend_string_safe_alloc(2, escapestr_len, 0, 0);
+    ZSTR_LEN(newstr) = demo_real_escape(conn, ZSTR_VAL(newstr), escapestr, escapestr_len);
+    newstr = zend_string_truncate(newstr, ZSTR_LEN(newstr), 0);
+    RETURN_NEW_STR(newstr);
+}
+"#,
+    )
+    .unwrap();
+
+    // Arity-2 default-flag specialization (`flags == 0`).
+    std::fs::write(
+        flt_dir.join("flt.c"),
+        r#"
+static void flt_raw(zval *value, long flags) {
+    if (flags & DEMO_FLAG_ENCODE_LOW) {
+        for (size_t i = 0; i < 4; i++) {
+            switch (value[i]) {
+                case '<': out[i] = 'x'; break;
+                case '>': out[i] = 'y'; break;
+                case '\'': out[i] = 'z'; break;
+            }
+        }
+    }
+}
+
+static void flt_full_html(zval *value, long flags) {
+    int quotes = ENT_QUOTES;
+    if (flags & DEMO_FLAG_NO_ENCODE_QUOTES) {
+        quotes = ENT_NOQUOTES;
+    }
+    demo_html_escape(value, quotes);
+}
+
+static void demo_html_escape(zval *v, int q) {
+    for (size_t i = 0; i < 4; i++) {
+        switch (v[i]) {
+            case '<': out[i] = 'a'; break;
+            case '>': out[i] = 'b'; break;
+            case '\'': out[i] = 'c'; break;
+            case '"': out[i] = 'd'; break;
+        }
+    }
+}
+
+static const struct demo_flt_entry demo_flt_list[] = {
+    { "raw", DEMO_FILTER_UNSAFE_RAW, flt_raw },
+    { "full", DEMO_FILTER_FULL_HTML, flt_full_html },
+    { "spec", DEMO_FILTER_SPECIAL, flt_raw },
+};
+
+static void demo_flt_dispatch(zval *val, long flags) {
+    (void)demo_flt_list;
+    (void)val;
+    (void)flags;
+}
+
+PHP_FUNCTION(demo_filter_var) {
+    if (zend_parse_parameters(ZEND_NUM_ARGS(), "z|l", &val, &flags) == FAILURE) {
+        RETURN_FALSE;
+    }
+    demo_flt_dispatch(val, flags);
+    RETURN_TRUE;
+}
+"#,
+    )
+    .unwrap();
+
+    let arch = compile_directories(&[lib_dir, api_dir, flt_dir], 1)
+        .expect("compile cross-extension + arity2");
+    let _ = std::fs::remove_dir_all(&base);
+
+    let esc = arch
+        .lookup("php", CONTRACT_KIND_MODULE_FN, "php", "demo_conn_escape", 2)
+        .expect("demo_conn_escape resolved through lib_cset struct table");
+    assert_eq!(esc.ret_param_mask, 0x02, "escapestr is param 1 (mask 0x02)");
+    assert_ne!(esc.flags & FLAG_BACKSLASH_ESCAPES_QUOTES, 0);
+    assert_ne!(esc.flags & FLAG_PROVEN_SANITIZER, 0);
+
+    let raw2 = arch
+        .lookup(
+            "php",
+            CONTRACT_KIND_MODULE_FN,
+            "DEMO_FILTER_UNSAFE_RAW",
+            "demo_filter_var",
+            2,
+        )
+        .expect("arity-2 unsafe_raw specialized to passthrough");
+    assert_ne!(raw2.flags & FLAG_PROVEN_PASSTHROUGH, 0);
+    assert!(
+        arch.lookup(
+            "php",
+            CONTRACT_KIND_MODULE_FN,
+            "DEMO_FILTER_UNSAFE_RAW",
+            "demo_filter_var",
+            3,
+        )
+        .is_none(),
+        "arity-3 unsafe_raw with dynamic flags must remain excluded"
+    );
+
+    let full2 = arch
+        .lookup(
+            "php",
+            CONTRACT_KIND_MODULE_FN,
+            "DEMO_FILTER_FULL_HTML",
+            "demo_filter_var",
+            2,
+        )
+        .expect("arity-2 full_html specialized when flags == 0");
+    assert_ne!(full2.flags & FLAG_PROVEN_SANITIZER, 0);
+    assert_eq!(full2.keep_may_bits() & (1 << 5), 0, "LT escaped");
+}
+
+#[test]
+fn m1_embedded_stdlib_archive_php_c_ext_and_filter_contracts() {
+    let embedded = default_embedded_contracts();
+
+    // 1) `unserialize`: structural passthrough from `.re` + `.c` (`ret_param_mask == 0x01`).
+    for arity in [1usize, 2usize] {
+        let unser = embedded
+            .lookup("php", CONTRACT_KIND_MODULE_FN, "php", "unserialize", arity)
+            .expect("embedded archive must contain php::unserialize");
+        assert_ne!(unser.flags & FLAG_PROVEN_PASSTHROUGH, 0);
+        assert_eq!(unser.ret_param_mask, 0x01);
+        assert_eq!(unser.keep_mask, 0xFFFF);
+    }
+
+    // 2) Non-passthrough negative invariants: crypto digests, encodings, scalar int returners, quote-wrappers,
+    //    and stream/resource/array handle functions (`stream_get_contents`, `stream_select`, `stream_bucket_new`, `vfprintf`).
+    for (fn_name, arity) in [
+        ("md5", 1usize),
+        ("sha1", 1usize),
+        ("bin2hex", 1usize),
+        ("crc32", 1usize),
+        ("crypt", 2usize),
+        ("escapeshellarg", 1usize),
+        ("stream_get_contents", 1usize),
+        ("stream_select", 4usize),
+        ("stream_bucket_new", 2usize),
+        ("vfprintf", 3usize),
+    ] {
+        assert!(
+            embedded
+                .lookup("php", CONTRACT_KIND_MODULE_FN, "php", fn_name, arity)
+                .is_none(),
+            "embedded archive must NOT emit {fn_name}/{arity}"
+        );
+    }
+
+    // 3) Backslash-quote escapers (`addslashes`, `mysqli_real_escape_string`, `FILTER_SANITIZE_ADD_SLASHES`).
+    let addslashes_v = embedded
+        .lookup("php", CONTRACT_KIND_MODULE_FN, "php", "addslashes", 1)
+        .expect("embedded archive must contain php::addslashes");
+    assert_ne!(addslashes_v.flags & FLAG_BACKSLASH_ESCAPES_QUOTES, 0);
+    assert_ne!(addslashes_v.flags & FLAG_PROVEN_SANITIZER, 0);
+    assert_eq!(
+        addslashes_v.keep_may_bits() & (1 << 2),
+        0,
+        "SINGLE_QUOTE cleared by backslash escaper"
+    );
+    assert_eq!(
+        addslashes_v.keep_may_bits() & (1 << 3),
+        0,
+        "DOUBLE_QUOTE cleared by backslash escaper"
+    );
+
+    let mysqli_esc = embedded
+        .lookup(
+            "php",
+            CONTRACT_KIND_MODULE_FN,
+            "php",
+            "mysqli_real_escape_string",
+            2,
+        )
+        .expect("embedded archive must contain php::mysqli_real_escape_string/2");
+    assert_eq!(mysqli_esc.ret_param_mask, 0x02);
+    assert_ne!(mysqli_esc.flags & FLAG_BACKSLASH_ESCAPES_QUOTES, 0);
+    assert_ne!(mysqli_esc.flags & FLAG_PROVEN_SANITIZER, 0);
+    assert_eq!(
+        mysqli_esc.keep_may_bits() & (1 << 2),
+        0,
+        "SINGLE_QUOTE cleared by backslash escaper"
+    );
+    assert_eq!(
+        mysqli_esc.keep_may_bits() & (1 << 3),
+        0,
+        "DOUBLE_QUOTE cleared by backslash escaper"
+    );
+    for bit in [4u32, 5, 6, 7, 8, 9, 11, 12, 14] {
+        assert_ne!(
+            mysqli_esc.keep_may_bits() & (1 << bit),
+            0,
+            "mysqli_real_escape_string must retain unquoted sink metachar bit {bit}"
+        );
+    }
+
+    let add_slashes_f = embedded
+        .lookup(
+            "php",
+            CONTRACT_KIND_MODULE_FN,
+            "FILTER_SANITIZE_ADD_SLASHES",
+            "filter_var",
+            2,
+        )
+        .expect("embedded archive must contain FILTER_SANITIZE_ADD_SLASHES::filter_var");
+    assert_ne!(add_slashes_f.flags & FLAG_BACKSLASH_ESCAPES_QUOTES, 0);
+    assert_eq!(
+        add_slashes_f.keep_may_bits() & (1 << 2),
+        0,
+        "SINGLE_QUOTE cleared by FILTER_SANITIZE_ADD_SLASHES"
+    );
+    assert_eq!(
+        add_slashes_f.keep_may_bits() & (1 << 3),
+        0,
+        "DOUBLE_QUOTE cleared by FILTER_SANITIZE_ADD_SLASHES"
+    );
+
+    // 4) Arity-2 default-flag specialization (`flags == 0` -> exact min_arity=2, max_arity=2).
+    for c_id in [
+        "FILTER_SANITIZE_FULL_SPECIAL_CHARS",
+        "FILTER_SANITIZE_SPECIAL_CHARS",
+        "FILTER_UNSAFE_RAW",
+    ] {
+        assert!(
+            embedded
+                .lookup("php", CONTRACT_KIND_MODULE_FN, c_id, "filter_var", 2)
+                .is_some(),
+            "embedded archive must contain {c_id}::filter_var/2"
+        );
+        assert!(
+            embedded
+                .lookup("php", CONTRACT_KIND_MODULE_FN, c_id, "filter_var", 3)
+                .is_none(),
+            "embedded archive must keep {c_id}::filter_var/3 dynamic-flag excluded"
+        );
+    }
+    let full_sc = embedded
+        .lookup(
+            "php",
+            CONTRACT_KIND_MODULE_FN,
+            "FILTER_SANITIZE_FULL_SPECIAL_CHARS",
+            "filter_var",
+            2,
+        )
+        .unwrap();
+    assert_eq!(full_sc.keep_may_bits() & (1 << 5), 0, "LT escaped");
+    assert_eq!(
+        full_sc.keep_may_bits() & (1 << 2),
+        0,
+        "SINGLE_QUOTE escaped at default flags"
+    );
+
+    let unsafe_raw = embedded
+        .lookup(
+            "php",
+            CONTRACT_KIND_MODULE_FN,
+            "FILTER_UNSAFE_RAW",
+            "filter_var",
+            2,
+        )
+        .unwrap();
+    assert_ne!(unsafe_raw.flags & FLAG_PROVEN_PASSTHROUGH, 0);
+    assert_eq!(unsafe_raw.keep_mask, 0xFFFF);
+
+    // 5) PCRE / URL validators preserve quotes for XSS/SQLi detection.
+    for c_id in ["FILTER_VALIDATE_EMAIL", "FILTER_VALIDATE_URL"] {
+        let v = embedded
+            .lookup("php", CONTRACT_KIND_MODULE_FN, c_id, "filter_var", 2)
+            .unwrap_or_else(|| panic!("embedded archive must contain {c_id}::filter_var/2"));
+        assert_ne!(v.keep_may_bits() & (1 << 2), 0, "{c_id} keeps SINGLE_QUOTE");
+        assert_ne!(v.keep_may_bits() & (1 << 3), 0, "{c_id} keeps DOUBLE_QUOTE");
+    }
 }

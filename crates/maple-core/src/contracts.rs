@@ -42,6 +42,7 @@ pub const FLAG_PROVEN_SOURCE: u16 = 1 << 3;
 pub const FLAG_RETURNS_ERR_TUPLE: u16 = 1 << 4;
 pub const FLAG_TOTAL_SAFE_INT: u16 = 1 << 5;
 pub const FLAG_STRIP_SLASH: u16 = 1 << 6;
+pub const FLAG_BACKSLASH_ESCAPES_QUOTES: u16 = 1 << 7;
 
 const HEADER_BYTES: usize = 32;
 const RECORD_BYTES: usize = 40;
@@ -215,6 +216,8 @@ pub struct ContractValue {
     pub provenance_hops: u16,
 }
 
+const _: () = assert!(std::mem::size_of::<ContractValue>() == 16);
+
 impl ContractValue {
     #[inline]
     pub const fn keep_may_bits(self) -> u16 {
@@ -250,12 +253,27 @@ impl ContractValue {
         let sink_param_mask = self.sink_param_mask | other.sink_param_mask;
         let source_effects = self.source_effects | other.source_effects;
         let mut flags = (self.flags | other.flags)
-            & !(FLAG_PROVEN_PASSTHROUGH | FLAG_PROVEN_SANITIZER | FLAG_STRIP_SLASH);
+            & !(FLAG_PROVEN_PASSTHROUGH
+                | FLAG_PROVEN_SANITIZER
+                | FLAG_STRIP_SLASH
+                | FLAG_BACKSLASH_ESCAPES_QUOTES);
+        let self_bs = (self.flags & FLAG_BACKSLASH_ESCAPES_QUOTES) != 0;
+        let other_bs = (other.flags & FLAG_BACKSLASH_ESCAPES_QUOTES) != 0;
+        let self_strips_quotes =
+            self.ret_param_mask != 0 && (self.keep_may_bits() & ((1 << 2) | (1 << 3))) == 0;
+        let other_strips_quotes =
+            other.ret_param_mask != 0 && (other.keep_may_bits() & ((1 << 2) | (1 << 3))) == 0;
+        let joined_bs = (self_bs || other_bs)
+            && (self.ret_param_mask == 0 || self_bs || self_strips_quotes)
+            && (other.ret_param_mask == 0 || other_bs || other_strips_quotes);
         if ret_param_mask != 0 {
-            if keep_may == 0xFFFF {
+            if keep_may == 0xFFFF && !joined_bs {
                 flags |= FLAG_PROVEN_PASSTHROUGH;
             } else {
                 flags |= FLAG_PROVEN_SANITIZER;
+                if joined_bs {
+                    flags |= FLAG_BACKSLASH_ESCAPES_QUOTES;
+                }
                 if (keep_may & (1 << 14)) == 0 {
                     flags |= FLAG_STRIP_SLASH;
                 }

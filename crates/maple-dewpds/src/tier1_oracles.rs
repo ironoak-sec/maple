@@ -277,40 +277,47 @@ pub fn check_jca_cipher_transform_literal(s: &str, span: Span, out: &mut Vec<Raw
 
 /// M4-LDAP: RFC 4515 LDAP Compound Filter breakout (`CWE-90`).
 pub fn check_ldap_filter_breakout(tpl: &StringTemplate, span: Span, out: &mut Vec<RawFinding>) {
-    let StringTemplate::Template(segs) = tpl else {
-        return;
-    };
-    let mut benign = String::new();
-    let mut vuln_hole = false;
-    for seg in segs {
-        match seg {
-            TemplateSeg::Lit(s) => benign.push_str(s),
-            TemplateSeg::Hole {
-                alphabet, excluded, ..
-            } => {
-                if seg.is_sql_ldap_xpath_raw()
-                    && alphabet.may.intersects(CharSet::PAREN.union(CharSet::STAR))
-                    && !excluded.contains(")")
-                    && !excluded.contains("*")
-                {
-                    vuln_hole = true;
+    for segs in tpl.iter_templates() {
+        let mut benign = String::new();
+        let mut vuln_hole = false;
+        for seg in segs {
+            match seg {
+                TemplateSeg::Lit(s) => benign.push_str(s),
+                TemplateSeg::Hole {
+                    alphabet, excluded, ..
+                } => {
+                    if seg.is_sql_ldap_xpath_raw() {
+                        let (in_single, in_double) = ldap_quote_ctx(&benign);
+                        let can_break = if in_single {
+                            alphabet.may.contains(CharSet::SINGLE_QUOTE) && !excluded.contains("'")
+                        } else if in_double {
+                            alphabet.may.contains(CharSet::DOUBLE_QUOTE) && !excluded.contains("\"")
+                        } else {
+                            alphabet.may.intersects(CharSet::PAREN.union(CharSet::STAR))
+                                && !excluded.contains(")")
+                                && !excluded.contains("*")
+                        };
+                        if can_break {
+                            vuln_hole = true;
+                        }
+                    }
+                    benign.push_str("foo");
                 }
-                benign.push_str("foo");
             }
         }
-    }
-    if vuln_hole && is_rfc4515_ldap_filter(benign.trim()) {
-        out.push(RawFinding {
-            layer: AnalysisLayer::CsmiTier1,
-            violation: ViolationKind::LdapInjection,
-            rule_tag: "csmi_m4_ldap_filter".to_string(),
-            span,
-            line_override: None,
-            message:
-                "CSMI M4 RFC 4515 LDAP filter interpolation with unescaped filter metacharacters"
-                    .to_string(),
-        });
-        return;
+        if vuln_hole && is_rfc4515_ldap_filter(benign.trim()) {
+            out.push(RawFinding {
+                layer: AnalysisLayer::CsmiTier1,
+                violation: ViolationKind::LdapInjection,
+                rule_tag: "csmi_m4_ldap_filter".to_string(),
+                span,
+                line_override: None,
+                message:
+                    "CSMI M4 RFC 4515 LDAP filter interpolation with unescaped filter metacharacters"
+                        .to_string(),
+            });
+            return;
+        }
     }
     check_rfc4514_ldap_dn_breakout(tpl, span, out);
 }
@@ -320,12 +327,6 @@ pub fn check_ldap_filter_breakout(tpl: &StringTemplate, span: Span, out: &mut Ve
 /// RFC 4514/4519 hierarchical RDN suffix (`,ou=`, `,dc=`, `,o=`, `,cn=`) and an unescaped external
 /// hole sits inside an RDN value without M1/CSMI metacharacter exclusion.
 pub fn check_rfc4514_ldap_dn_breakout(tpl: &StringTemplate, span: Span, out: &mut Vec<RawFinding>) {
-    let StringTemplate::Template(segs) = tpl else {
-        return;
-    };
-    let mut benign = String::new();
-    let mut vuln_hole = false;
-    let mut has_const_hier_rdn = false;
     // RFC 4514 §2.4 DN metacharacters (`\`, `;`, `<`, `>`, `"`) not admitted by safe identifier regexes.
     let rfc4514_meta = CharSet::SLASH
         .union(CharSet::SEMI)
@@ -333,44 +334,51 @@ pub fn check_rfc4514_ldap_dn_breakout(tpl: &StringTemplate, span: Span, out: &mu
         .union(CharSet::GT)
         .union(CharSet::DOUBLE_QUOTE);
 
-    for seg in segs {
-        match seg {
-            TemplateSeg::Lit(s) => {
-                let lo = s.to_ascii_lowercase();
-                if has_rfc4514_hier_suffix(&lo) {
-                    has_const_hier_rdn = true;
+    for segs in tpl.iter_templates() {
+        let mut benign = String::new();
+        let mut vuln_hole = false;
+        let mut has_const_hier_rdn = false;
+
+        for seg in segs {
+            match seg {
+                TemplateSeg::Lit(s) => {
+                    let lo = s.to_ascii_lowercase();
+                    if has_rfc4514_hier_suffix(&lo) {
+                        has_const_hier_rdn = true;
+                    }
+                    benign.push_str(s);
                 }
-                benign.push_str(s);
-            }
-            TemplateSeg::Hole {
-                alphabet, excluded, ..
-            } => {
-                let cur_rdn = benign.rsplit(',').next().unwrap_or(&benign);
-                let in_rdn_value = cur_rdn.contains('=');
-                if in_rdn_value
-                    && seg.is_sql_ldap_xpath_raw()
-                    && alphabet.may.intersects(rfc4514_meta)
-                    && !excluded.contains(",")
-                    && !excluded.contains("=")
-                    && !excluded.contains("+")
-                {
-                    vuln_hole = true;
+                TemplateSeg::Hole {
+                    alphabet, excluded, ..
+                } => {
+                    let cur_rdn = benign.rsplit(',').next().unwrap_or(&benign);
+                    let in_rdn_value = cur_rdn.contains('=');
+                    if in_rdn_value
+                        && seg.is_sql_ldap_xpath_raw()
+                        && alphabet.may.intersects(rfc4514_meta)
+                        && !excluded.contains(",")
+                        && !excluded.contains("=")
+                        && !excluded.contains("+")
+                    {
+                        vuln_hole = true;
+                    }
+                    benign.push_str("foo");
                 }
-                benign.push_str("foo");
             }
         }
-    }
-    if vuln_hole && has_const_hier_rdn && is_rfc4514_dn_literal(benign.trim()) {
-        out.push(RawFinding {
-            layer: AnalysisLayer::CsmiTier1,
-            violation: ViolationKind::LdapInjection,
-            rule_tag: "tier1_rfc4514_ldap_dn".to_string(),
-            span,
-            line_override: None,
-            message:
-                "Tier-1 RFC 4514: LDAP Distinguished Name interpolation with unescaped DN metacharacters"
-                    .to_string(),
-        });
+        if vuln_hole && has_const_hier_rdn && is_rfc4514_dn_literal(benign.trim()) {
+            out.push(RawFinding {
+                layer: AnalysisLayer::CsmiTier1,
+                violation: ViolationKind::LdapInjection,
+                rule_tag: "tier1_rfc4514_ldap_dn".to_string(),
+                span,
+                line_override: None,
+                message:
+                    "Tier-1 RFC 4514: LDAP Distinguished Name interpolation with unescaped DN metacharacters"
+                        .to_string(),
+            });
+            return;
+        }
     }
 }
 
@@ -435,72 +443,69 @@ fn is_rfc4515_ldap_filter(s: &str) -> bool {
 /// M4-XPath: W3C XPath 1.0 LocationPath with Predicate breakout (`CWE-643`).
 /// Requires strict `DirectRaw` provenance inside a predicate `[...]` to avoid FPs.
 pub fn check_xpath_predicate_breakout(tpl: &StringTemplate, span: Span, out: &mut Vec<RawFinding>) {
-    let StringTemplate::Template(segs) = tpl else {
-        return;
-    };
-    let mut benign = String::new();
-    let mut hole_in_pred_vuln = false;
-    let mut bracket_depth = 0i32;
+    for segs in tpl.iter_templates() {
+        let mut benign = String::new();
+        let mut hole_in_pred_vuln = false;
+        let mut bracket_depth = 0i32;
 
-    for seg in segs {
-        match seg {
-            TemplateSeg::Lit(s) => {
-                for ch in s.chars() {
-                    if ch == '[' {
-                        bracket_depth += 1;
-                    } else if ch == ']' {
-                        bracket_depth = (bracket_depth - 1).max(0);
+        for seg in segs {
+            match seg {
+                TemplateSeg::Lit(s) => {
+                    for ch in s.chars() {
+                        if ch == '[' {
+                            bracket_depth += 1;
+                        } else if ch == ']' {
+                            bracket_depth = (bracket_depth - 1).max(0);
+                        }
                     }
+                    benign.push_str(s);
                 }
-                benign.push_str(s);
-            }
-            TemplateSeg::Hole {
-                alphabet, excluded, ..
-            } => {
-                if bracket_depth > 0 && seg.is_sql_ldap_xpath_raw() {
-                    let cs = alphabet.may;
-                    let in_single = count_unescaped(&benign, '\'') % 2 == 1
-                        || benign.ends_with("\\'")
-                        || (benign.contains("\\'")
-                            && benign.bytes().filter(|&b| b == b'\'').count() % 2 == 1);
-                    let in_double = count_unescaped(&benign, '"') % 2 == 1
-                        || benign.ends_with("\\\"")
-                        || (benign.contains("\\\"")
-                            && benign.bytes().filter(|&b| b == b'"').count() % 2 == 1);
-                    let can_break = if in_single {
-                        cs.contains(CharSet::SINGLE_QUOTE) && !excluded.contains("'")
-                    } else if in_double {
-                        cs.contains(CharSet::DOUBLE_QUOTE) && !excluded.contains("\"")
-                    } else {
-                        cs.intersects(
-                            CharSet::PAREN
-                                .union(CharSet::SINGLE_QUOTE)
-                                .union(CharSet::SPACE),
-                        )
-                    };
-                    if can_break {
-                        hole_in_pred_vuln = true;
+                TemplateSeg::Hole {
+                    alphabet, excluded, ..
+                } => {
+                    if bracket_depth > 0 && seg.is_sql_ldap_xpath_raw() {
+                        let cs = alphabet.may;
+                        let in_single = count_unescaped(&benign, '\'') % 2 == 1
+                            || benign.ends_with("\\'")
+                            || (benign.contains("\\'")
+                                && benign.bytes().filter(|&b| b == b'\'').count() % 2 == 1);
+                        let in_double = count_unescaped(&benign, '"') % 2 == 1
+                            || benign.ends_with("\\\"")
+                            || (benign.contains("\\\"")
+                                && benign.bytes().filter(|&b| b == b'"').count() % 2 == 1);
+                        let can_break = if in_single {
+                            cs.contains(CharSet::SINGLE_QUOTE) && !excluded.contains("'")
+                        } else if in_double {
+                            cs.contains(CharSet::DOUBLE_QUOTE) && !excluded.contains("\"")
+                        } else {
+                            cs.intersects(
+                                CharSet::PAREN
+                                    .union(CharSet::SINGLE_QUOTE)
+                                    .union(CharSet::SPACE),
+                            )
+                        };
+                        if can_break {
+                            hole_in_pred_vuln = true;
+                        }
                     }
+                    benign.push_str("foo");
                 }
-                benign.push_str("foo");
             }
         }
-    }
 
-    if !hole_in_pred_vuln {
-        return;
-    }
-    if is_xpath_location_path_with_predicate(benign.trim()) {
-        out.push(RawFinding {
-            layer: AnalysisLayer::CsmiTier1,
-            violation: ViolationKind::XPathInjection,
-            rule_tag: "csmi_m4_xpath_predicate".to_string(),
-            span,
-            line_override: None,
-            message:
-                "CSMI M4 W3C XPath 1.0 predicate interpolation with unescaped quote/syntax breakout"
-                    .to_string(),
-        });
+        if hole_in_pred_vuln && is_xpath_location_path_with_predicate(benign.trim()) {
+            out.push(RawFinding {
+                layer: AnalysisLayer::CsmiTier1,
+                violation: ViolationKind::XPathInjection,
+                rule_tag: "csmi_m4_xpath_predicate".to_string(),
+                span,
+                line_override: None,
+                message:
+                    "CSMI M4 W3C XPath 1.0 predicate interpolation with unescaped quote/syntax breakout"
+                        .to_string(),
+            });
+            return;
+        }
     }
 }
 
@@ -622,6 +627,26 @@ pub fn check_http_header_key_value(
     check_open_redirect_value(val, span, out);
 }
 
+fn template_segs_redirectable(segs: &[TemplateSeg], is_local_fresh_ext: bool) -> bool {
+    // Only flag templates where external input controls the scheme/authority
+    // (leading raw hole, or `"//" + hole`, or `"...://" + hole`), never safe relative `"/items/" + id`.
+    let mut prefix = String::new();
+    for seg in segs {
+        match seg {
+            TemplateSeg::Lit(s) => prefix.push_str(s),
+            TemplateSeg::Hole { alphabet, .. } => {
+                let p = prefix.trim_start();
+                let controls_origin = p.is_empty() || p == "//" || p.ends_with("://");
+                return controls_origin
+                    && (seg.is_direct_raw()
+                        || (is_local_fresh_ext && seg.is_sql_ldap_xpath_raw()))
+                    && alphabet.may.contains(CharSet::SLASH);
+            }
+        }
+    }
+    false
+}
+
 /// Certifies an RFC 9110 `Location` open redirect (`CWE-601`) when `val` is an unvalidated
 /// external string (or origin-controlling template) whose CSMI alphabet retains `/`.
 pub fn check_open_redirect_value(val: &AbstractVal, span: Span, out: &mut Vec<RawFinding>) {
@@ -631,30 +656,10 @@ pub fn check_open_redirect_value(val: &AbstractVal, span: Span, out: &mut Vec<Ra
                 || (val.is_local_fresh_ext && val.str_val.is_sql_ldap_xpath_raw()))
                 && val.str_val.charset().contains(CharSet::SLASH)
         }
-        StringTemplate::Template(segs) => {
-            // Only flag templates where external input controls the scheme/authority
-            // (leading raw hole, or `"//" + hole`, or `"...://" + hole`), never safe relative `"/items/" + id`.
-            let mut prefix = String::new();
-            let mut found = false;
-            for seg in segs {
-                match seg {
-                    TemplateSeg::Lit(s) => prefix.push_str(s),
-                    TemplateSeg::Hole { alphabet, .. } => {
-                        let p = prefix.trim_start();
-                        let controls_origin = p.is_empty() || p == "//" || p.ends_with("://");
-                        if controls_origin
-                            && (seg.is_direct_raw()
-                                || (val.is_local_fresh_ext && seg.is_sql_ldap_xpath_raw()))
-                            && alphabet.may.contains(CharSet::SLASH)
-                        {
-                            found = true;
-                        }
-                        break;
-                    }
-                }
-            }
-            found
-        }
+        StringTemplate::Template(segs) => template_segs_redirectable(segs, val.is_local_fresh_ext),
+        StringTemplate::TemplateSet(variants) => variants
+            .iter()
+            .any(|segs| template_segs_redirectable(segs, val.is_local_fresh_ext)),
         _ => false,
     };
     if redirectable {
@@ -673,41 +678,42 @@ pub fn check_open_redirect_value(val: &AbstractVal, span: Span, out: &mut Vec<Ra
 
 /// Checks raw HTTP header template framing (`"Location: " + x` or `"HTTP/1.1 ...\r\nHeader: " + x`).
 pub fn check_http_header_template(tpl: &StringTemplate, span: Span, out: &mut Vec<RawFinding>) {
-    let StringTemplate::Template(segs) = tpl else {
-        return;
-    };
-    let mut prefix = String::new();
     let mut saw_raw_newline_hole = false;
     let mut saw_location_hole = false;
 
-    for seg in segs {
-        match seg {
-            TemplateSeg::Lit(s) => prefix.push_str(s),
-            TemplateSeg::Hole {
-                alphabet, excluded, ..
-            } => {
-                if seg.is_direct_raw() || seg.is_sql_ldap_xpath_raw() {
-                    let trimmed = prefix.trim_end();
-                    if let Some(colon) = trimmed.rfind(':') {
-                        let line_start = trimmed[..colon].rfind('\n').map(|p| p + 1).unwrap_or(0);
-                        let hdr_key = trimmed[line_start..colon].trim().trim_matches(['\'', '"']);
-                        if is_rfc9110_location_header(hdr_key)
-                            && alphabet.may.contains(CharSet::SLASH)
-                        {
-                            saw_location_hole = true;
-                        }
-                        if seg.is_direct_raw()
-                            && prefix.contains("\r\n")
-                            && is_valid_rfc9110_header_token(hdr_key)
-                            && alphabet.may.contains(CharSet::NEWLINE)
-                            && !excluded.contains("\r")
-                            && !excluded.contains("\n")
-                        {
-                            saw_raw_newline_hole = true;
+    for segs in tpl.iter_templates() {
+        let mut prefix = String::new();
+        for seg in segs {
+            match seg {
+                TemplateSeg::Lit(s) => prefix.push_str(s),
+                TemplateSeg::Hole {
+                    alphabet, excluded, ..
+                } => {
+                    if seg.is_direct_raw() || seg.is_sql_ldap_xpath_raw() {
+                        let trimmed = prefix.trim_end();
+                        if let Some(colon) = trimmed.rfind(':') {
+                            let line_start =
+                                trimmed[..colon].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                            let hdr_key =
+                                trimmed[line_start..colon].trim().trim_matches(['\'', '"']);
+                            if is_rfc9110_location_header(hdr_key)
+                                && alphabet.may.contains(CharSet::SLASH)
+                            {
+                                saw_location_hole = true;
+                            }
+                            if seg.is_direct_raw()
+                                && prefix.contains("\r\n")
+                                && is_valid_rfc9110_header_token(hdr_key)
+                                && alphabet.may.contains(CharSet::NEWLINE)
+                                && !excluded.contains("\r")
+                                && !excluded.contains("\n")
+                            {
+                                saw_raw_newline_hole = true;
+                            }
                         }
                     }
+                    prefix.push_str("foo");
                 }
-                prefix.push_str("foo");
             }
         }
     }
@@ -755,56 +761,56 @@ pub fn check_root_anchored_path_traversal(
     span: Span,
     out: &mut Vec<RawFinding>,
 ) {
-    let StringTemplate::Template(segs) = tpl else {
-        return;
-    };
-    let Some(TemplateSeg::Lit(prefix)) = segs.first() else {
-        return;
-    };
-    let pb = prefix.as_bytes();
-    let is_posix_root_dir = pb.len() >= 4
-        && pb[0] == b'/'
-        && pb[1] != b'/'
-        && pb[pb.len() - 1] == b'/'
-        && !prefix.contains("://")
-        && pb
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'));
-    let is_win_root_dir = pb.len() >= 4
-        && pb[0].is_ascii_alphabetic()
-        && pb[1] == b':'
-        && pb[2] == b'\\'
-        && pb[pb.len() - 1] == b'\\'
-        && pb
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'\\' | b':' | b'_' | b'-' | b'.'));
-    if !is_posix_root_dir && !is_win_root_dir {
-        return;
-    }
-    let has_traversal_hole = segs.iter().skip(1).any(|seg| {
-        if let TemplateSeg::Hole {
-            alphabet, excluded, ..
-        } = seg
-            && seg.is_sql_ldap_xpath_raw()
-            && alphabet.may.contains(CharSet::SLASH)
-            && !excluded.iter().any(|e| e.contains("..") || e.contains('/'))
-        {
-            true
-        } else {
-            false
+    for segs in tpl.iter_templates() {
+        let Some(TemplateSeg::Lit(prefix)) = segs.first() else {
+            continue;
+        };
+        let pb = prefix.as_bytes();
+        let is_posix_root_dir = pb.len() >= 4
+            && pb[0] == b'/'
+            && pb[1] != b'/'
+            && pb[pb.len() - 1] == b'/'
+            && !prefix.contains("://")
+            && pb
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'));
+        let is_win_root_dir = pb.len() >= 4
+            && pb[0].is_ascii_alphabetic()
+            && pb[1] == b':'
+            && pb[2] == b'\\'
+            && pb[pb.len() - 1] == b'\\'
+            && pb.iter().all(|&b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'\\' | b':' | b'_' | b'-' | b'.')
+            });
+        if !is_posix_root_dir && !is_win_root_dir {
+            continue;
         }
-    });
-    if has_traversal_hole {
-        out.push(RawFinding {
-            layer: AnalysisLayer::CsmiTier1,
-            violation: ViolationKind::PathTraversal,
-            rule_tag: "tier1_root_anchored_path_traversal".to_string(),
-            span,
-            line_override: None,
-            message:
-                "Tier-1 R6: root-anchored directory prefix concatenated with unvalidated path input"
-                    .to_string(),
+        let has_traversal_hole = segs.iter().skip(1).any(|seg| {
+            if let TemplateSeg::Hole {
+                alphabet, excluded, ..
+            } = seg
+                && seg.is_sql_ldap_xpath_raw()
+                && alphabet.may.contains(CharSet::SLASH)
+                && !excluded.iter().any(|e| e.contains("..") || e.contains('/'))
+            {
+                true
+            } else {
+                false
+            }
         });
+        if has_traversal_hole {
+            out.push(RawFinding {
+                layer: AnalysisLayer::CsmiTier1,
+                violation: ViolationKind::PathTraversal,
+                rule_tag: "tier1_root_anchored_path_traversal".to_string(),
+                span,
+                line_override: None,
+                message:
+                    "Tier-1 R6: root-anchored directory prefix concatenated with unvalidated path input"
+                        .to_string(),
+            });
+            return;
+        }
     }
 }
 
@@ -821,35 +827,34 @@ pub fn check_rfc3986_query_splitting(
     if !is_local_fresh_ext {
         return;
     }
-    let StringTemplate::Template(segs) = tpl else {
-        return;
-    };
-    let mut prefix = String::new();
-    for seg in segs {
-        match seg {
-            TemplateSeg::Lit(s) => prefix.push_str(s),
-            TemplateSeg::Hole {
-                alphabet, excluded, ..
-            } => {
-                if seg.is_sql_ldap_xpath_raw()
-                    && alphabet.may.contains(CharSet::NEWLINE)
-                    && !excluded.contains("\r")
-                    && !excluded.contains("\n")
-                    && has_rfc3986_query_key_eq_suffix(&prefix)
-                {
-                    out.push(RawFinding {
-                        layer: AnalysisLayer::CsmiTier1,
-                        violation: ViolationKind::HttpHeaderInjection,
-                        rule_tag: "tier1_rfc3986_query_splitting".to_string(),
-                        span,
-                        line_override: None,
-                        message:
-                            "Tier-1 L7: unencoded local external value interpolated into RFC 3986 `?key=` query literal"
-                                .to_string(),
-                    });
-                    return;
+    for segs in tpl.iter_templates() {
+        let mut prefix = String::new();
+        for seg in segs {
+            match seg {
+                TemplateSeg::Lit(s) => prefix.push_str(s),
+                TemplateSeg::Hole {
+                    alphabet, excluded, ..
+                } => {
+                    if seg.is_sql_ldap_xpath_raw()
+                        && alphabet.may.contains(CharSet::NEWLINE)
+                        && !excluded.contains("\r")
+                        && !excluded.contains("\n")
+                        && has_rfc3986_query_key_eq_suffix(&prefix)
+                    {
+                        out.push(RawFinding {
+                            layer: AnalysisLayer::CsmiTier1,
+                            violation: ViolationKind::HttpHeaderInjection,
+                            rule_tag: "tier1_rfc3986_query_splitting".to_string(),
+                            span,
+                            line_override: None,
+                            message:
+                                "Tier-1 L7: unencoded local external value interpolated into RFC 3986 `?key=` query literal"
+                                    .to_string(),
+                        });
+                        return;
+                    }
+                    prefix.push_str("foo");
                 }
-                prefix.push_str("foo");
             }
         }
     }
@@ -907,6 +912,26 @@ fn is_rfc4514_dn_literal(s: &str) -> bool {
     rdn_count >= 2
 }
 
+fn ldap_quote_ctx(prefix: &str) -> (bool, bool) {
+    let mut in_s = false;
+    let mut in_d = false;
+    let mut esc = false;
+    for ch in prefix.chars() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if ch == '\\' && (in_s || in_d) {
+            esc = true;
+        } else if ch == '\'' && !in_d {
+            in_s = !in_s;
+        } else if ch == '"' && !in_s {
+            in_d = !in_d;
+        }
+    }
+    (in_s, in_d)
+}
+
 /// Pure RFC 4514 + RFC 4515 LDAP Sibling-Argument Oracle (`CWE-90`):
 /// When a call passes a constant RFC 4514 Distinguished Name (base DN) alongside a sibling
 /// filter template (`"name='" + x + "'"` or `"uid=" + x`) with an unfiltered external hole,
@@ -929,34 +954,44 @@ pub fn check_rfc4514_ldap_sibling_args(
         if idx == dn_idx {
             continue;
         }
-        let StringTemplate::Template(segs) = &av.str_val else {
-            continue;
-        };
-        let mut prefix = String::new();
-        for seg in segs {
-            match seg {
-                TemplateSeg::Lit(s) => prefix.push_str(s),
-                TemplateSeg::Hole { alphabet, .. } => {
-                    let has_eq = prefix.contains('=');
-                    if has_eq
-                        && seg.is_sql_ldap_xpath_raw()
-                        && alphabet.may.intersects(
-                            CharSet::SINGLE_QUOTE
-                                .union(CharSet::PAREN)
-                                .union(CharSet::STAR),
-                        )
-                    {
-                        out.push(RawFinding {
-                            layer: AnalysisLayer::CsmiTier1,
-                            violation: ViolationKind::LdapInjection,
-                            rule_tag: "tier1_rfc4514_ldap_sibling_filter".to_string(),
-                            span,
-                            line_override: None,
-                            message: "Tier-1 RFC 4514/4515: unescaped external input interpolated into LDAP filter paired with base DN".to_string(),
-                        });
-                        return;
+        for segs in av.str_val.iter_templates() {
+            let mut prefix = String::new();
+            for seg in segs {
+                match seg {
+                    TemplateSeg::Lit(s) => prefix.push_str(s),
+                    TemplateSeg::Hole {
+                        alphabet, excluded, ..
+                    } => {
+                        let has_eq = prefix.contains('=');
+                        if has_eq && seg.is_sql_ldap_xpath_raw() {
+                            let (in_single, in_double) = ldap_quote_ctx(&prefix);
+                            let can_break = if in_single {
+                                alphabet.may.contains(CharSet::SINGLE_QUOTE)
+                                    && !excluded.contains("'")
+                            } else if in_double {
+                                alphabet.may.contains(CharSet::DOUBLE_QUOTE)
+                                    && !excluded.contains("\"")
+                            } else {
+                                alphabet.may.intersects(
+                                    CharSet::SINGLE_QUOTE
+                                        .union(CharSet::PAREN)
+                                        .union(CharSet::STAR),
+                                )
+                            };
+                            if can_break {
+                                out.push(RawFinding {
+                                    layer: AnalysisLayer::CsmiTier1,
+                                    violation: ViolationKind::LdapInjection,
+                                    rule_tag: "tier1_rfc4514_ldap_sibling_filter".to_string(),
+                                    span,
+                                    line_override: None,
+                                    message: "Tier-1 RFC 4514/4515: unescaped external input interpolated into LDAP filter paired with base DN".to_string(),
+                                });
+                                return;
+                            }
+                        }
+                        prefix.push('x');
                     }
-                    prefix.push('x');
                 }
             }
         }
@@ -1195,42 +1230,49 @@ pub fn check_rfc6265_brace_options_src(
     false
 }
 
+fn materialize_segs_const_attrs(segs: &[TemplateSeg]) -> Option<String> {
+    // Must begin with a constant literal containing `=` (e.g. `"session="` or `"Set-Cookie: session="`);
+    // templates starting with a dynamic hole (e.g. `existing_header + "; SameSite=Strict"`) may already carry `Secure`.
+    let Some(TemplateSeg::Lit(first_lit)) = segs.first() else {
+        return None;
+    };
+    if !first_lit.contains('=') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut seen_semi = false;
+    for seg in segs {
+        match seg {
+            TemplateSeg::Lit(s) => {
+                if s.contains(';') {
+                    seen_semi = true;
+                }
+                out.push_str(s);
+            }
+            TemplateSeg::Hole { .. } => {
+                if seen_semi {
+                    // Dynamic attribute suffix may conditionally append `; Secure` — abstain for 0 FP!
+                    return None;
+                }
+                out.push('x');
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Materializes an RFC 6265 `Set-Cookie` `StringTemplate` ONLY when all dynamic holes appear
 /// BEFORE the first `;` (i.e., inside the cookie value, leaving the attribute suffix 100% constant!).
-fn materialize_cookie_template_const_attrs(tpl: &StringTemplate) -> Option<String> {
+fn materialize_cookie_templates_const_attrs(tpl: &StringTemplate) -> Vec<String> {
     match tpl {
-        StringTemplate::Const(s) => Some(s.clone()),
-        StringTemplate::Template(segs) => {
-            // Must begin with a constant literal containing `=` (e.g. `"session="` or `"Set-Cookie: session="`);
-            // templates starting with a dynamic hole (e.g. `existing_header + "; SameSite=Strict"`) may already carry `Secure`.
-            let Some(TemplateSeg::Lit(first_lit)) = segs.first() else {
-                return None;
-            };
-            if !first_lit.contains('=') {
-                return None;
-            }
-            let mut out = String::new();
-            let mut seen_semi = false;
-            for seg in segs {
-                match seg {
-                    TemplateSeg::Lit(s) => {
-                        if s.contains(';') {
-                            seen_semi = true;
-                        }
-                        out.push_str(s);
-                    }
-                    TemplateSeg::Hole { .. } => {
-                        if seen_semi {
-                            // Dynamic attribute suffix may conditionally append `; Secure` — abstain for 0 FP!
-                            return None;
-                        }
-                        out.push('x');
-                    }
-                }
-            }
-            Some(out)
-        }
-        _ => None,
+        StringTemplate::Const(s) => vec![s.clone()],
+        StringTemplate::ConstSet(set) => set.iter().cloned().collect(),
+        StringTemplate::Template(segs) => materialize_segs_const_attrs(segs).into_iter().collect(),
+        StringTemplate::TemplateSet(variants) => variants
+            .iter()
+            .filter_map(|segs| materialize_segs_const_attrs(segs))
+            .collect(),
+        StringTemplate::Unknown { .. } => Vec::new(),
     }
 }
 
@@ -1242,13 +1284,16 @@ pub fn check_rfc6265_cookie_template(
     span: Span,
     out: &mut Vec<RawFinding>,
 ) {
-    let Some(concrete) = materialize_cookie_template_const_attrs(tpl) else {
-        return;
-    };
-    if require_header_prefix {
-        check_rfc6265_set_cookie_literal(&concrete, span, out);
-    } else {
-        check_rfc6265_cookie_value(&concrete, span, out);
+    for concrete in materialize_cookie_templates_const_attrs(tpl) {
+        let before = out.len();
+        if require_header_prefix {
+            check_rfc6265_set_cookie_literal(&concrete, span, out);
+        } else {
+            check_rfc6265_cookie_value(&concrete, span, out);
+        }
+        if out.len() > before {
+            return;
+        }
     }
 }
 
@@ -1259,51 +1304,51 @@ pub fn check_rfc6265_standalone_cookie_tpl(
     span: Span,
     out: &mut Vec<RawFinding>,
 ) {
-    let Some(concrete) = materialize_cookie_template_const_attrs(tpl) else {
-        return;
-    };
-    let trimmed = concrete.trim();
-    let Some((first_pair, rest)) = trimmed.split_once(';') else {
-        return;
-    };
-    let Some((cname, _)) = first_pair.split_once('=') else {
-        return;
-    };
-    let cname = cname.trim();
-    if cname.is_empty()
-        || cname.len() > 48
-        || !cname
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    {
-        return;
-    }
-    let mut has_secure = false;
-    let mut has_httponly = false;
-    let mut has_samesite = false;
-    for part in rest.split(';') {
-        let p = part.trim();
-        if is_rfc6265_secure_attr(p) {
-            has_secure = true;
-        } else if is_rfc6265_httponly_or_samesite(p) {
-            if p.contains('=') {
-                has_samesite = true;
-            } else {
-                has_httponly = true;
+    for concrete in materialize_cookie_templates_const_attrs(tpl) {
+        let trimmed = concrete.trim();
+        let Some((first_pair, rest)) = trimmed.split_once(';') else {
+            continue;
+        };
+        let Some((cname, _)) = first_pair.split_once('=') else {
+            continue;
+        };
+        let cname = cname.trim();
+        if cname.is_empty()
+            || cname.len() > 48
+            || !cname
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            continue;
+        }
+        let mut has_secure = false;
+        let mut has_httponly = false;
+        let mut has_samesite = false;
+        for part in rest.split(';') {
+            let p = part.trim();
+            if is_rfc6265_secure_attr(p) {
+                has_secure = true;
+            } else if is_rfc6265_httponly_or_samesite(p) {
+                if p.contains('=') {
+                    has_samesite = true;
+                } else {
+                    has_httponly = true;
+                }
             }
         }
-    }
-    if has_httponly && has_samesite && !has_secure {
-        out.push(RawFinding {
-            layer: AnalysisLayer::CsmiTier1,
-            violation: ViolationKind::InsecureCookie,
-            rule_tag: "tier1_rfc6265_cookie_no_secure".to_string(),
-            span,
-            line_override: None,
-            message:
-                "Tier-1 RFC 6265: cookie value sets `HttpOnly` and `SameSite` without `Secure`"
-                    .to_string(),
-        });
+        if has_httponly && has_samesite && !has_secure {
+            out.push(RawFinding {
+                layer: AnalysisLayer::CsmiTier1,
+                violation: ViolationKind::InsecureCookie,
+                rule_tag: "tier1_rfc6265_cookie_no_secure".to_string(),
+                span,
+                line_override: None,
+                message:
+                    "Tier-1 RFC 6265: cookie value sets `HttpOnly` and `SameSite` without `Secure`"
+                        .to_string(),
+            });
+            return;
+        }
     }
 }
 
@@ -2533,10 +2578,16 @@ pub fn check_csharp_code_injection(
     if language != "csharp" {
         return;
     }
-    let StringTemplate::Template(segs) = tpl else {
-        return;
-    };
+    for segs in tpl.iter_templates() {
+        let before = out.len();
+        check_csharp_code_injection_segs(segs, span, out);
+        if out.len() > before {
+            return;
+        }
+    }
+}
 
+fn check_csharp_code_injection_segs(segs: &[TemplateSeg], span: Span, out: &mut Vec<RawFinding>) {
     let mut const_has_lbrace = false;
     let mut const_has_rbrace = false;
     let mut const_has_semi = false;
@@ -2655,9 +2706,16 @@ pub fn check_php_code_injection(
     if !matches!(language, "php" | "php_only") {
         return;
     }
-    let StringTemplate::Template(segs) = tpl else {
-        return;
-    };
+    for segs in tpl.iter_templates() {
+        let before = out.len();
+        check_php_code_injection_segs(segs, span, out);
+        if out.len() > before {
+            return;
+        }
+    }
+}
+
+fn check_php_code_injection_segs(segs: &[TemplateSeg], span: Span, out: &mut Vec<RawFinding>) {
     let Some(TemplateSeg::Lit(first_lit)) = segs.first() else {
         return;
     };
@@ -2759,5 +2817,86 @@ pub fn check_php_code_injection(
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{DualAlphabet, Provenance};
+
+    #[test]
+    fn rfc4514_ldap_sibling_respects_quote_context() {
+        let sp = Span::new(0, 10);
+        let dn = AbstractVal::const_str(String::from("o=My Company, c=US"));
+        let sanitized_no_sq = StringTemplate::Unknown {
+            alphabet: DualAlphabet::from_may(
+                CharSet::ALNUM
+                    .union(CharSet::PAREN)
+                    .union(CharSet::STAR)
+                    .union(CharSet::SPACE),
+            ),
+            provenance: Provenance::NativeExternal,
+            excluded: ["'"].into_iter().map(String::from).collect(),
+            passed_opaque_call: false,
+            param_idx: None,
+        };
+        let StringTemplate::Unknown {
+            alphabet,
+            provenance,
+            excluded,
+            passed_opaque_call,
+            param_idx,
+        } = sanitized_no_sq
+        else {
+            unreachable!();
+        };
+        let hole = TemplateSeg::Hole {
+            alphabet,
+            provenance,
+            excluded,
+            from_format_spec: false,
+            passed_opaque_call,
+            param_idx,
+        };
+
+        // Single-quoted `"name='" + sanitized_no_sq + "'"` MUST NOT fire when `'` was removed
+        let mut quoted_arg = AbstractVal::unknown();
+        quoted_arg.str_val = StringTemplate::Template(vec![
+            TemplateSeg::Lit(String::from("name='")),
+            hole.clone(),
+            TemplateSeg::Lit(String::from("'")),
+        ]);
+        let mut out = Vec::new();
+        check_rfc4514_ldap_sibling_args(&[dn.clone(), quoted_arg], sp, &mut out);
+        assert!(out.is_empty());
+
+        // Unquoted `"name=" + sanitized_no_sq` DOES fire via PAREN|STAR
+        let mut unquoted_arg = AbstractVal::unknown();
+        unquoted_arg.str_val =
+            StringTemplate::Template(vec![TemplateSeg::Lit(String::from("name=")), hole.clone()]);
+        check_rfc4514_ldap_sibling_args(&[dn, unquoted_arg], sp, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].violation, ViolationKind::LdapInjection);
+
+        // Compound RFC 4515 filter: single-quoted `(cn='" + sanitized_no_sq + "')` MUST NOT fire
+        let quoted_filter = StringTemplate::Template(vec![
+            TemplateSeg::Lit(String::from("(&(objectCategory=person)(cn='")),
+            hole.clone(),
+            TemplateSeg::Lit(String::from("'))")),
+        ]);
+        out.clear();
+        check_ldap_filter_breakout(&quoted_filter, sp, &mut out);
+        assert!(out.is_empty());
+
+        // Compound RFC 4515 filter: unquoted `(cn=" + sanitized_no_sq + ")` DOES fire
+        let unquoted_filter = StringTemplate::Template(vec![
+            TemplateSeg::Lit(String::from("(&(objectCategory=person)(cn=")),
+            hole,
+            TemplateSeg::Lit(String::from("))")),
+        ]);
+        check_ldap_filter_breakout(&unquoted_filter, sp, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].violation, ViolationKind::LdapInjection);
     }
 }

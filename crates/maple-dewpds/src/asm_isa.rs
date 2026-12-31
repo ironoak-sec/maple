@@ -14,14 +14,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use ironoak_hir::Span;
 use maple_core::axioms::{
     AsmDir, AsmOp, is_c_alloc, is_c_free, is_c_noreturn, is_gas_rbp, is_gas_rip,
-    is_gas_text_section_line, is_shell_vector_bin, is_shell_vector_flag, parse_gas_directive,
-    parse_x86_64_op,
+    is_gas_text_section_line, is_shell_vector_bin, is_shell_vector_flag, is_std_program_entry,
+    parse_gas_directive, parse_x86_64_op,
 };
 use maple_core::{AnalysisLayer, RawDoc, ViolationKind};
 
 use crate::csmi::{
     FmtSlotKind, apply_format_template, check_shell_template_breakout, check_sql_template_breakout,
-    parse_format_literal,
+    parse_format_literal, parse_format_literal_indexed,
 };
 use crate::domain::{AbstractVal, CharSet, DualAlphabet, Provenance, StringTemplate};
 use crate::epistemic::RawFinding;
@@ -54,6 +54,47 @@ fn parse_asm_extra_op(op: &str) -> Option<AsmExtraOp> {
 
 fn is_al_reg_tok(tok: &str) -> bool {
     matches!(tok.trim().as_bytes(), [b'%', b'a', b'l'])
+}
+
+fn is_gas_rsp(tok: &str) -> bool {
+    matches!(tok.trim().as_bytes(), [b'%', b'r' | b'e', b's', b'p'])
+}
+
+fn is_iso_c_file_mode(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 3 {
+        return false;
+    }
+    if !matches!(b[0], b'r' | b'w' | b'a') {
+        return false;
+    }
+    let mut seen_bt = false;
+    let mut seen_plus = false;
+    let mut seen_x = false;
+    for &c in &b[1..] {
+        match c {
+            b'b' | b't' => {
+                if seen_bt {
+                    return false;
+                }
+                seen_bt = true;
+            }
+            b'+' => {
+                if seen_plus {
+                    return false;
+                }
+                seen_plus = true;
+            }
+            b'x' => {
+                if seen_x || b[0] != b'w' {
+                    return false;
+                }
+                seen_x = true;
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -220,6 +261,8 @@ struct AsmVal {
     loop_hi: Option<i128>,
     from_slot: Option<i64>,
     const_sym: Option<String>,
+    pub str_val: StringTemplate,
+    is_argv_ptr: bool,
     heap_offset_nonzero: bool,
     /// When loaded via an indexed stack-slot array (`movq -800(%rbp,%rax,8), %rdi`) in a small counted loop
     /// where two distinct indices hold the same `LiveHeap(aid)`, records `Some(aid)` for double-free detection.
@@ -244,6 +287,10 @@ struct AsmVal {
     validator_zero_is_ok: bool,
     /// True iff a descending loop `cmpl $0, slot; jl` reaches exact `0` inside the loop body.
     loop_reaches_zero: bool,
+    /// When a 1-arg boolean validator returns, records the validated stack slot.
+    validates_slot: Option<i64>,
+    /// Offset in `argv` (`0`, `8`, `16`, ...) when loaded via `argv` pointer.
+    argv_elem_off: Option<i64>,
 }
 
 impl Default for AsmVal {
@@ -260,6 +307,8 @@ impl AsmVal {
             loop_hi: None,
             from_slot: None,
             const_sym: None,
+            str_val: StringTemplate::default(),
+            is_argv_ptr: false,
             heap_offset_nonzero: false,
             loop_dup_free_aid: None,
             is_orig_param0: false,
@@ -272,6 +321,8 @@ impl AsmVal {
             from_validator_call: false,
             validator_zero_is_ok: false,
             loop_reaches_zero: false,
+            validates_slot: None,
+            argv_elem_off: None,
         }
     }
 
@@ -286,6 +337,8 @@ impl AsmVal {
             loop_hi: None,
             from_slot: None,
             const_sym: None,
+            str_val: StringTemplate::Const(v.to_string()),
+            is_argv_ptr: false,
             heap_offset_nonzero: false,
             loop_dup_free_aid: None,
             is_orig_param0: false,
@@ -298,6 +351,8 @@ impl AsmVal {
             from_validator_call: false,
             validator_zero_is_ok: false,
             loop_reaches_zero: false,
+            validates_slot: None,
+            argv_elem_off: None,
         }
     }
 
@@ -324,6 +379,8 @@ impl AsmVal {
             } else {
                 None
             },
+            str_val: self.str_val.join(&other.str_val),
+            is_argv_ptr: self.is_argv_ptr || other.is_argv_ptr,
             heap_offset_nonzero: self.heap_offset_nonzero || other.heap_offset_nonzero,
             loop_dup_free_aid: if self.loop_dup_free_aid == other.loop_dup_free_aid {
                 self.loop_dup_free_aid
@@ -352,6 +409,16 @@ impl AsmVal {
             from_validator_call: self.from_validator_call && other.from_validator_call,
             validator_zero_is_ok: self.validator_zero_is_ok && other.validator_zero_is_ok,
             loop_reaches_zero: self.loop_reaches_zero || other.loop_reaches_zero,
+            validates_slot: if self.validates_slot == other.validates_slot {
+                self.validates_slot
+            } else {
+                None
+            },
+            argv_elem_off: if self.argv_elem_off == other.argv_elem_off {
+                self.argv_elem_off
+            } else {
+                None
+            },
         }
     }
 }
@@ -366,6 +433,7 @@ enum CmpTarget {
 struct CmpState {
     target: CmpTarget,
     imm: i128,
+    is_cmpq: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -373,6 +441,7 @@ struct FrameState {
     reachable: bool,
     regs: BTreeMap<Reg, AsmVal>,
     slots: BTreeMap<i64, AsmVal>,
+    rsp_slots: BTreeMap<i64, AsmVal>,
     /// Stack slots written on one incoming branch of a join but uninitialized on another.
     maybe_uninit_slots: BTreeSet<i64>,
     addr_taken_slots: BTreeSet<i64>,
@@ -391,6 +460,10 @@ struct FrameState {
     stack_buf_written_cap: BTreeMap<i64, i128>,
     /// Stack slots whose buffer contents are allowlisted constants.
     allowlisted_buf_slots: BTreeSet<i64>,
+    /// Canonicalized buffer slot mapping `(dst_slot -> src_slot)` from 2-arg path canonicalizers.
+    canonicalized_from: BTreeMap<i64, i64>,
+    /// `argv` element byte offsets (`0`, `8`, ...) explicitly NUL-truncated via `movb $0, (%reg)`.
+    nul_truncated_argv_offs: BTreeSet<i64>,
     last_cmp: Option<CmpState>,
     next_alloc_id: u32,
 }
@@ -401,6 +474,7 @@ impl FrameState {
             reachable: true,
             regs: BTreeMap::new(),
             slots: BTreeMap::new(),
+            rsp_slots: BTreeMap::new(),
             maybe_uninit_slots: BTreeSet::new(),
             addr_taken_slots: BTreeSet::new(),
             stack_arrays: BTreeMap::new(),
@@ -411,6 +485,8 @@ impl FrameState {
             slot_len_bounded_le: BTreeMap::new(),
             stack_buf_written_cap: BTreeMap::new(),
             allowlisted_buf_slots: BTreeSet::new(),
+            canonicalized_from: BTreeMap::new(),
+            nul_truncated_argv_offs: BTreeSet::new(),
             last_cmp: None,
             next_alloc_id: 1,
         }
@@ -482,6 +558,12 @@ impl FrameState {
                 maybe_uninit_slots.insert(k);
             }
         }
+        let mut rsp_slots = BTreeMap::new();
+        for (&k, v1) in &self.rsp_slots {
+            if let Some(v2) = other.rsp_slots.get(&k) {
+                rsp_slots.insert(k, v1.join(v2));
+            }
+        }
         let mut stack_arrays = self.stack_arrays.clone();
         for (&k, &sz) in &other.stack_arrays {
             stack_arrays.entry(k).or_insert(sz);
@@ -507,6 +589,7 @@ impl FrameState {
             reachable: true,
             regs,
             slots,
+            rsp_slots,
             maybe_uninit_slots,
             addr_taken_slots: self
                 .addr_taken_slots
@@ -525,6 +608,17 @@ impl FrameState {
                 .intersection(&other.allowlisted_buf_slots)
                 .copied()
                 .collect(),
+            canonicalized_from: self
+                .canonicalized_from
+                .iter()
+                .filter(|(k, v)| other.canonicalized_from.get(k) == Some(*v))
+                .map(|(k, v)| (*k, *v))
+                .collect(),
+            nul_truncated_argv_offs: self
+                .nul_truncated_argv_offs
+                .intersection(&other.nul_truncated_argv_offs)
+                .copied()
+                .collect(),
             last_cmp: None,
             next_alloc_id: self.next_alloc_id.max(other.next_alloc_id),
         }
@@ -536,6 +630,7 @@ struct AsmInst<'a> {
     line: u32,
     op: Option<AsmOp>,
     extra_op: Option<AsmExtraOp>,
+    is_cmpq: bool,
     ops: Vec<&'a str>,
 }
 
@@ -554,6 +649,7 @@ struct AsmFn<'a> {
 #[derive(Clone, Debug)]
 enum MemOperand {
     RbpSlot(i64),
+    RspSlot(i64),
     RbpIndexed {
         base_off: i64,
         idx_reg: Reg,
@@ -612,6 +708,14 @@ fn collect_const_strings(source: &str) -> BTreeMap<String, String> {
         if line.is_empty() {
             continue;
         }
+        let first_tok = line.split_whitespace().next().unwrap_or("");
+        if matches!(
+            parse_gas_directive(first_tok),
+            Some(AsmDir::Section | AsmDir::Text)
+        ) {
+            cur_label = None;
+            continue;
+        }
         if let Some(lbl) = line.strip_suffix(':') {
             cur_label = Some(lbl.trim().to_string());
             continue;
@@ -631,28 +735,94 @@ fn collect_const_strings(source: &str) -> BTreeMap<String, String> {
 }
 
 fn unescape_gas_str(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some('\\') => out.push('\\'),
-                Some('"') => out.push('"'),
-                Some('\'') => out.push('\''),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 1;
+            match bytes[i] {
+                b'n' => {
+                    out.push(b'\n');
+                    i += 1;
                 }
-                None => break,
+                b'r' => {
+                    out.push(b'\r');
+                    i += 1;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 1;
+                }
+                b'b' => {
+                    out.push(0x08);
+                    i += 1;
+                }
+                b'f' => {
+                    out.push(0x0c);
+                    i += 1;
+                }
+                b'v' => {
+                    out.push(0x0b);
+                    i += 1;
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 1;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 1;
+                }
+                b'\'' => {
+                    out.push(b'\'');
+                    i += 1;
+                }
+                b'0'..=b'7' => {
+                    let mut val = 0u8;
+                    let mut count = 0usize;
+                    while i < bytes.len() && count < 3 && matches!(bytes[i], b'0'..=b'7') {
+                        val = val.wrapping_mul(8).wrapping_add(bytes[i] - b'0');
+                        i += 1;
+                        count += 1;
+                    }
+                    out.push(val);
+                }
+                b'x' => {
+                    i += 1;
+                    let mut val = 0u8;
+                    let mut count = 0usize;
+                    while i < bytes.len() && count < 2 && bytes[i].is_ascii_hexdigit() {
+                        let d = match bytes[i] {
+                            b'0'..=b'9' => bytes[i] - b'0',
+                            b'a'..=b'f' => bytes[i] - b'a' + 10,
+                            _ => bytes[i] - b'A' + 10,
+                        };
+                        val = val.wrapping_mul(16).wrapping_add(d);
+                        i += 1;
+                        count += 1;
+                    }
+                    if count > 0 {
+                        out.push(val);
+                    } else {
+                        out.push(b'x');
+                    }
+                }
+                other => {
+                    out.push(b'\\');
+                    out.push(other);
+                    i += 1;
+                }
             }
         } else {
-            out.push(c);
+            out.push(bytes[i]);
+            i += 1;
         }
     }
-    out
+    while out.last() == Some(&0) {
+        out.pop();
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn collect_const_array_sizes(source: &str) -> BTreeMap<String, usize> {
@@ -774,11 +944,13 @@ fn parse_asm_functions(source: &str) -> Vec<AsmFn<'_>> {
         if let Some((op_s, rest)) = split_op_and_operands(line) {
             let op = parse_x86_64_op(op_s);
             let extra_op = parse_asm_extra_op(op_s);
+            let is_cmpq = matches!(op_s.as_bytes(), [b'c', b'm', b'p', b'q']);
             let ops = split_operands(rest);
             cur_bb.insts.push(AsmInst {
                 line: line_no,
                 op,
                 extra_op,
+                is_cmpq,
                 ops,
             });
         }
@@ -914,43 +1086,174 @@ fn fn_swaps_rdi_rsi(f: &AsmFn<'_>) -> bool {
 /// - `Some(false)`: returns `{0, 1}` (non-zero is valid)
 /// - `Some(true)`: returns `{0, -1}` (`>= 0` / `== 0` is valid)
 fn fn_is_bool_validator(f: &AsmFn<'_>) -> Option<bool> {
-    if f.blocks.len() < 2 {
+    #[derive(Clone, Default)]
+    struct BoolState {
+        eax: BTreeSet<i128>,
+        eax_unknown: bool,
+        slots: BTreeMap<i64, (BTreeSet<i128>, bool)>,
+    }
+
+    impl BoolState {
+        fn join_from(&mut self, other: &Self) {
+            self.eax.extend(other.eax.iter().copied());
+            self.eax_unknown |= other.eax_unknown;
+            for (&off, (vals, unk)) in &other.slots {
+                let entry = self.slots.entry(off).or_default();
+                entry.0.extend(vals.iter().copied());
+                entry.1 |= *unk;
+            }
+        }
+    }
+
+    let n_bb = f.blocks.len();
+    if n_bb < 2 {
         return None;
     }
-    let mut saw_zero = false;
-    let mut saw_one = false;
-    let mut saw_neg_one = false;
-    let mut saw_other_const = false;
+    let mut lbl_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
+    for (i, bb) in f.blocks.iter().enumerate() {
+        lbl_to_idx.insert(bb.label.as_str(), i);
+    }
+
+    let mut in_states: Vec<Option<BoolState>> = vec![None; n_bb];
+    in_states[0] = Some(BoolState {
+        eax: BTreeSet::new(),
+        eax_unknown: true,
+        slots: BTreeMap::new(),
+    });
+
     let mut saw_cond = false;
-    for bb in &f.blocks {
-        for inst in &bb.insts {
-            if let Some(op) = inst.op {
+    let mut returned_consts: BTreeSet<i128> = BTreeSet::new();
+    let mut saw_unknown_ret = false;
+
+    for pass in 0..2 {
+        for bb_idx in 0..n_bb {
+            let Some(mut st) = in_states[bb_idx].clone() else {
+                continue;
+            };
+            let bb = &f.blocks[bb_idx];
+            let mut fell_through = true;
+
+            for inst in &bb.insts {
+                let Some(op) = inst.op else {
+                    if let Some(dst) = inst.ops.last() {
+                        if Reg::parse(dst) == Some(Reg::Rax) {
+                            st.eax.clear();
+                            st.eax_unknown = true;
+                        } else if let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(dst) {
+                            st.slots.insert(off, (BTreeSet::new(), true));
+                        }
+                    }
+                    continue;
+                };
                 if is_cond_branch_op(op) {
                     saw_cond = true;
-                }
-                if op == AsmOp::MovL
-                    && inst.ops.len() == 2
-                    && matches!(
-                        parse_mem_operand(inst.ops[1]),
-                        Some(MemOperand::RbpSlot(-4))
-                    )
-                    && let Some(imm) = parse_imm(inst.ops[0])
-                {
-                    match imm {
-                        0 => saw_zero = true,
-                        1 => saw_one = true,
-                        -1 => saw_neg_one = true,
-                        _ => saw_other_const = true,
+                    if let Some(target) = inst.ops.first()
+                        && let Some(&t_idx) = lbl_to_idx.get(target.trim())
+                    {
+                        match &mut in_states[t_idx] {
+                            Some(prev) => prev.join_from(&st),
+                            None => in_states[t_idx] = Some(st.clone()),
+                        }
                     }
+                    continue;
+                }
+                if op == AsmOp::Jmp {
+                    if let Some(target) = inst.ops.first()
+                        && let Some(&t_idx) = lbl_to_idx.get(target.trim())
+                    {
+                        match &mut in_states[t_idx] {
+                            Some(prev) => prev.join_from(&st),
+                            None => in_states[t_idx] = Some(st.clone()),
+                        }
+                    }
+                    fell_through = false;
+                    break;
+                }
+                if op == AsmOp::Ret {
+                    if pass == 1 {
+                        if st.eax_unknown || st.eax.is_empty() {
+                            saw_unknown_ret = true;
+                        } else {
+                            returned_consts.extend(st.eax.iter().copied());
+                        }
+                    }
+                    fell_through = false;
+                    break;
+                }
+                if op == AsmOp::Call {
+                    st.eax.clear();
+                    st.eax_unknown = true;
+                    continue;
+                }
+                if matches!(op, AsmOp::Mov | AsmOp::MovQ | AsmOp::MovL) && inst.ops.len() == 2 {
+                    let src = inst.ops[0];
+                    let dst = inst.ops[1];
+                    let (src_vals, src_unk) = if let Some(imm) = parse_imm(src) {
+                        (BTreeSet::from([imm]), false)
+                    } else if Reg::parse(src) == Some(Reg::Rax) {
+                        (st.eax.clone(), st.eax_unknown)
+                    } else if let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(src) {
+                        st.slots
+                            .get(&off)
+                            .cloned()
+                            .unwrap_or_else(|| (BTreeSet::new(), true))
+                    } else {
+                        (BTreeSet::new(), true)
+                    };
+                    if Reg::parse(dst) == Some(Reg::Rax) {
+                        st.eax = src_vals;
+                        st.eax_unknown = src_unk;
+                    } else if let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(dst) {
+                        st.slots.insert(off, (src_vals, src_unk));
+                    }
+                    continue;
+                }
+                if op == AsmOp::Xor && inst.ops.len() == 2 {
+                    if let (Some(r1), Some(r2)) = (Reg::parse(inst.ops[0]), Reg::parse(inst.ops[1]))
+                        && r2 == Reg::Rax
+                    {
+                        if r1 == r2 {
+                            st.eax = BTreeSet::from([0]);
+                            st.eax_unknown = false;
+                        } else {
+                            st.eax.clear();
+                            st.eax_unknown = true;
+                        }
+                    }
+                    continue;
+                }
+                if matches!(op, AsmOp::LeaQ | AsmOp::Add | AsmOp::Sub | AsmOp::Div)
+                    && inst
+                        .ops
+                        .last()
+                        .is_some_and(|d| Reg::parse(d) == Some(Reg::Rax))
+                {
+                    st.eax.clear();
+                    st.eax_unknown = true;
+                }
+            }
+
+            if fell_through && bb_idx + 1 < n_bb {
+                match &mut in_states[bb_idx + 1] {
+                    Some(prev) => prev.join_from(&st),
+                    None => in_states[bb_idx + 1] = Some(st),
                 }
             }
         }
     }
-    if saw_cond && saw_zero && !saw_other_const {
-        if saw_one && !saw_neg_one {
+
+    if !saw_cond || saw_unknown_ret {
+        return None;
+    }
+    let has_zero = returned_consts.contains(&0);
+    let has_one = returned_consts.contains(&1);
+    let has_neg_one = returned_consts.contains(&-1);
+    let has_other = returned_consts.iter().any(|&v| v != 0 && v != 1 && v != -1);
+    if has_zero && !has_other {
+        if has_one && !has_neg_one {
             return Some(false);
         }
-        if saw_neg_one && !saw_one {
+        if has_neg_one && !has_one {
             return Some(true);
         }
     }
@@ -969,6 +1272,8 @@ struct FnAsmMeta {
     returned_allocs: BTreeSet<u32>,
     alloc_lines: BTreeMap<u32, u32>,
     reported_leaks: BTreeSet<u32>,
+    reported_pt_slots: BTreeSet<i64>,
+    reported_cmdi_slots: BTreeSet<i64>,
     must_enter_loops: BTreeSet<usize>,
     loop_freed_allocs: BTreeMap<usize, BTreeSet<u32>>,
     reported_self_rec: bool,
@@ -1096,6 +1401,7 @@ fn check_asm_infinite_loops(
                         local_cmp = Some(CmpState {
                             target: CmpTarget::Slot(off),
                             imm,
+                            is_cmpq: inst.is_cmpq,
                         });
                     } else {
                         local_cmp = None;
@@ -1134,6 +1440,7 @@ fn check_asm_infinite_loops(
                 Some(CmpState {
                     target: CmpTarget::Slot(off),
                     imm,
+                    ..
                 }),
             ) = &exit_branches[0]
             && *eb_bb == hdr_idx
@@ -1261,7 +1568,19 @@ fn analyze_asm_fn(
     let mut entry_st = FrameState::new();
     let mut p0 = AsmVal::unknown();
     p0.is_orig_param0 = true;
+    p0.str_val = StringTemplate::Unknown {
+        alphabet: DualAlphabet::TOP,
+        provenance: Provenance::EntryParam,
+        excluded: BTreeSet::new(),
+        passed_opaque_call: false,
+        param_idx: Some(0),
+    };
     entry_st.regs.insert(Reg::Rdi, p0);
+    if is_std_program_entry(f.name.trim_start_matches('_')) {
+        let mut p1 = AsmVal::unknown();
+        p1.is_argv_ptr = true;
+        entry_st.regs.insert(Reg::Rsi, p1);
+    }
     in_states[0] = Some(entry_st);
 
     for pass in 0..2 {
@@ -1310,6 +1629,32 @@ fn analyze_asm_fn(
                 if let Some(cond_op) = inst.op
                     && is_cond_branch_op(cond_op)
                 {
+                    if emit
+                        && matches!(cond_op, AsmOp::Jae | AsmOp::Jb)
+                        && let Some(ref cmp) = st.last_cmp
+                        && cmp.is_cmpq
+                        && cmp.imm == 0
+                    {
+                        let cmp_val = match cmp.target {
+                            CmpTarget::Slot(off) => st.get_slot(off),
+                            CmpTarget::Reg(r) => st.get_reg(r),
+                        };
+                        if matches!(
+                            cmp_val.ptr,
+                            PtrState::MaybeNullExt
+                                | PtrState::MaybeNullHeap(_)
+                                | PtrState::LiveHeap(_)
+                        ) {
+                            findings.push(RawFinding {
+                                layer: AnalysisLayer::Epistemic,
+                                violation: ViolationKind::VacuousReturnCheck,
+                                rule_tag: "asm_ax4_vacuous_ptr_cmp".to_string(),
+                                span: Span::new(0, 0),
+                                line_override: Some(inst.line),
+                                message: "Layer B x86_64 ISA Ax4: unsigned branch (`jae`/`jb`) after `cmpq $0` on pointer is vacuously false/true".to_string(),
+                            });
+                        }
+                    }
                     let target_idx = inst
                         .ops
                         .first()
@@ -1529,6 +1874,9 @@ fn split_cond_branch(
         if let Some(cmp_slot) = cur_val.cmp_const_slot {
             let eq_st = if taken_is_null { &mut taken } else { &mut fall };
             eq_st.allowlisted_buf_slots.insert(cmp_slot);
+            if let Some(&orig_slot) = eq_st.canonicalized_from.get(&cmp_slot) {
+                eq_st.allowlisted_buf_slots.insert(orig_slot);
+            }
             if let Some(v) = eq_st.slots.get_mut(&cmp_slot) {
                 v.is_const_allowlisted = true;
             }
@@ -1540,12 +1888,16 @@ fn split_cond_branch(
         }
         // Intra-file boolean predicate validator check:
         if cur_val.from_validator_call {
-            if cur_val.validator_zero_is_ok {
-                let ok_st = if taken_is_null { &mut taken } else { &mut fall };
-                ok_st.has_validator_guard = true;
+            let ok_st = if cur_val.validator_zero_is_ok {
+                if taken_is_null { &mut taken } else { &mut fall }
+            } else if taken_is_null {
+                &mut fall
             } else {
-                let ok_st = if taken_is_null { &mut fall } else { &mut taken };
-                ok_st.has_validator_guard = true;
+                &mut taken
+            };
+            ok_st.has_validator_guard = true;
+            if let Some(vslot) = cur_val.validates_slot {
+                ok_st.allowlisted_buf_slots.insert(vslot);
             }
         }
     }
@@ -1560,6 +1912,9 @@ fn split_cond_branch(
             &mut fall
         };
         ok_st.has_validator_guard = true;
+        if let Some(vslot) = cur_val.validates_slot {
+            ok_st.allowlisted_buf_slots.insert(vslot);
+        }
     }
 
     // Refine dominating integer upper bounds (`<= K` / `< K`) and buffer-length bounds (`strlen(slot) < K`)!
@@ -1988,34 +2343,134 @@ fn exec_asm_inst(
 
             // SysV AMD64 variadic format calls (`%al == 0`):
             // - FORTIFY `sprintf(dst, 0, obj_sz, fmt_in_%rcx, src_in_%r8)` -> unbounded `%s` into fixed <= 64B buffer
-            // - FORTIFY `snprintf(dst, sz, 0, obj_sz, fmt_in_%r8, arg_in_%r9)` -> CSMI M2a+M3 SQL/Shell/LDAP/XPath oracles!
+            // - FORTIFY `snprintf(dst, sz, 0, obj_sz, fmt_in_%r8, arg_in_%r9, ...)` -> CSMI M2a+M3 + stack-slot `StringTemplate`!
             // - Non-literal format string (`CWE-134`) in 1-arg variadic (`%rdi`) or FORTIFY `snprintf` (`%r8`)!
             // - Explicit POSIX shell vector (`is_shell_vector_bin` in `%rdi`, `is_shell_vector_flag` in `%rdx`, dynamic `%rcx`)!
             let was_al_zero = st.al_explicit_zero;
-            if st.get_reg(Reg::Rax).int_val == Some(0) {
-                let rcx_fmt = st
-                    .get_reg(Reg::Rcx)
+            let rax_is_zero = st.get_reg(Reg::Rax).int_val == Some(0);
+            let rsi_v = st.get_reg(Reg::Rsi);
+            let rdx_v = st.get_reg(Reg::Rdx);
+            let rcx_v = st.get_reg(Reg::Rcx);
+            let r8_v = st.get_reg(Reg::R8);
+            let r9_v = st.get_reg(Reg::R9);
+            let has_rsi = st.regs.contains_key(&Reg::Rsi);
+            let has_rdx = st.regs.contains_key(&Reg::Rdx);
+            let has_rcx = st.regs.contains_key(&Reg::Rcx);
+            let has_rdi = st.regs.contains_key(&Reg::Rdi);
+
+            let mut updated_slot_str: Option<(i64, StringTemplate)> = None;
+
+            // 1. `_memcpy`-shape stack slot copy: `(dst_stack, const_sym, size > 0)`.
+            if !was_al_zero
+                && !ictx.defined_fns.contains(raw_sym)
+                && let PtrState::StackSlot(dst_off) = rdi.ptr
+                && let Some(ref sym) = rsi_v.const_sym
+                && let Some(s) = ictx.const_strings.get(sym)
+                && rdx_v.int_val.is_some_and(|n| n > 0)
+            {
+                updated_slot_str = Some((dst_off, StringTemplate::Const(s.clone())));
+            }
+
+            // 2. Fortified variadic format call into stack slot (`%al == 0`, `%rdi` = StackSlot, `%rsi` + `%rcx` bounds, `%rdx` flag, `%r8` const format).
+            let mut r8_built_tpl: Option<StringTemplate> = None;
+            if (was_al_zero || rax_is_zero)
+                && !ictx.defined_fns.contains(raw_sym)
+                && let PtrState::StackSlot(dst_off) = rdi.ptr
+                && (rsi_v.int_val.is_some() || rsi_v.upper_bounded_le.is_some())
+                && (rcx_v.int_val.is_some() || rcx_v.upper_bounded_le.is_some())
+                && rdx_v.int_val.is_some()
+                && let Some(ref fmt_sym) = r8_v.const_sym
+                && let Some(fmt_str) = ictx.const_strings.get(fmt_sym)
+                && let Some((_, _, arg_indices)) = parse_format_literal_indexed(fmt_str)
+            {
+                let max_idx = arg_indices.iter().copied().max().unwrap_or(0);
+                let mut args_vec = Vec::with_capacity(max_idx + 1);
+                for a_i in 0..=max_idx {
+                    let av = if a_i == 0 {
+                        r9_v.clone()
+                    } else {
+                        st.rsp_slots
+                            .get(&(((a_i - 1) as i64) * 8))
+                            .cloned()
+                            .unwrap_or_default()
+                    };
+                    args_vec.push(asm_val_to_abstract(&av, st, ictx.const_strings));
+                }
+                if let Some(tpl) = apply_format_template(fmt_str, &args_vec) {
+                    r8_built_tpl = Some(tpl.clone());
+                    updated_slot_str = Some((dst_off, tpl));
+                }
+            }
+
+            // 3. 4-arg stack-buffer append (`!was_al_zero`, `%rdi` = StackSlot with Const/Template, `%rsi` = dynamic/external, `%rdx` + `%rcx` bounds).
+            if updated_slot_str.is_none()
+                && !was_al_zero
+                && !ictx.defined_fns.contains(raw_sym)
+                && let PtrState::StackSlot(dst_off) = rdi.ptr
+                && has_rsi
+                && has_rdx
+                && has_rcx
+                && !st.regs.contains_key(&Reg::R8)
+                && (rdx_v.int_val.is_some()
+                    || rdx_v.upper_bounded_le.is_some()
+                    || rdx_v.from_ext_int)
+                && (rcx_v.int_val.is_some() || rcx_v.upper_bounded_le.is_some())
+                && let Some(dst_slot) = st.slots.get(&dst_off)
+                && matches!(
+                    dst_slot.str_val,
+                    StringTemplate::Const(_) | StringTemplate::Template(_)
+                )
+            {
+                let src_str = resolve_str_val(&rsi_v, st, ictx.const_strings);
+                let src_dyn = if src_str.is_sql_ldap_xpath_raw() {
+                    Some(src_str)
+                } else if rsi_v.from_ext_int
+                    && !rsi_v.is_const_allowlisted
+                    && rsi_v.const_sym.is_none()
+                {
+                    Some(StringTemplate::Unknown {
+                        alphabet: DualAlphabet::from_may(st.regex_mask),
+                        provenance: Provenance::NativeExternal,
+                        excluded: BTreeSet::new(),
+                        passed_opaque_call: false,
+                        param_idx: None,
+                    })
+                } else {
+                    None
+                };
+                if let Some(ext_tpl) = src_dyn {
+                    updated_slot_str = Some((dst_off, dst_slot.str_val.concat(&ext_tpl)));
+                }
+            }
+
+            if rax_is_zero {
+                let rcx_fmt = rcx_v
                     .const_sym
-                    .and_then(|s| ictx.const_strings.get(&s));
-                let r8_fmt = st
-                    .get_reg(Reg::R8)
+                    .as_ref()
+                    .and_then(|s| ictx.const_strings.get(s));
+                let r8_fmt = r8_v
                     .const_sym
-                    .and_then(|s| ictx.const_strings.get(&s));
+                    .as_ref()
+                    .and_then(|s| ictx.const_strings.get(s));
                 // Track FORTIFY `snprintf(dst_stack, sz, 0, obj_sz, fmt, arg)` buffer write capacity & allowlist propagation.
-                if st.get_reg(Reg::Rdx).int_val == Some(0)
+                if rdx_v.int_val == Some(0)
                     && let PtrState::StackSlot(dst_off) = rdi.ptr
-                    && let Some(sz) = st.get_reg(Reg::Rsi).int_val
+                    && let Some(sz) = rsi_v.int_val
                     && sz > 0
                 {
                     st.stack_buf_written_cap
                         .entry(dst_off)
                         .and_modify(|e| *e = (*e).max(sz))
                         .or_insert(sz);
-                    let r9v = st.get_reg(Reg::R9);
-                    let r9_allow = r9v.const_sym.is_some()
-                        || r9v.is_const_allowlisted
-                        || matches!(r9v.ptr, PtrState::StackSlot(so) if st.allowlisted_buf_slots.contains(&so));
-                    if r9_allow && r8_fmt.is_some() {
+                    let r9_allow = r9_v.const_sym.is_some()
+                        || r9_v.is_const_allowlisted
+                        || matches!(r9_v.ptr, PtrState::StackSlot(so) if st.allowlisted_buf_slots.contains(&so));
+                    if r9_allow
+                        && r8_fmt.is_some()
+                        && r8_built_tpl
+                            .as_ref()
+                            .is_none_or(|t| !t.is_sql_ldap_xpath_raw())
+                    {
                         st.allowlisted_buf_slots.insert(dst_off);
                     } else {
                         st.allowlisted_buf_slots.remove(&dst_off);
@@ -2026,11 +2481,10 @@ fn exec_asm_inst(
                     if let Some(ref bin_sym) = rdi.const_sym
                         && let Some(bin_lit) = ictx.const_strings.get(bin_sym)
                         && is_shell_vector_bin(bin_lit)
-                        && let Some(ref flag_sym) = st.get_reg(Reg::Rdx).const_sym
+                        && let Some(ref flag_sym) = rdx_v.const_sym
                         && let Some(flag_lit) = ictx.const_strings.get(flag_sym)
                         && is_shell_vector_flag(flag_lit)
                     {
-                        let rcx_v = st.get_reg(Reg::Rcx);
                         let rcx_allow = rcx_v.const_sym.is_some()
                             || rcx_v.is_const_allowlisted
                             || matches!(rcx_v.ptr, PtrState::StackSlot(so) if st.allowlisted_buf_slots.contains(&so));
@@ -2051,18 +2505,18 @@ fn exec_asm_inst(
                                     "Layer C x86_64 ISA: unvalidated dynamic command passed to POSIX shell vector `{bin_lit} {flag_lit}` via `{raw_sym}`"
                                 ),
                             });
+                            if let PtrState::StackSlot(cmd_off) = rcx_v.ptr {
+                                ictx.meta.reported_cmdi_slots.insert(cmd_off);
+                            }
                         }
                     }
 
-                    if st.get_reg(Reg::Rsi).int_val == Some(0)
+                    if rsi_v.int_val == Some(0)
                         && let Some(fmt_str) = rcx_fmt
                         && let Some((_, slots)) = parse_format_literal(fmt_str)
                         && slots.contains(&FmtSlotKind::StringLike)
                     {
-                        let dst_small_stack = st
-                            .get_reg(Reg::Rdx)
-                            .int_val
-                            .is_some_and(|n| (1..=64).contains(&n));
+                        let dst_small_stack = rdx_v.int_val.is_some_and(|n| (1..=64).contains(&n));
                         let dst_small_heap = rdi
                             .ptr
                             .alloc_id()
@@ -2081,7 +2535,7 @@ fn exec_asm_inst(
                             });
                         }
                     }
-                    let (csmi_fmt, csmi_arg_reg) = if st.get_reg(Reg::Rdx).int_val == Some(0) {
+                    let (csmi_fmt, csmi_arg_reg) = if rdx_v.int_val == Some(0) {
                         if r8_fmt.is_some() {
                             (r8_fmt, Reg::R9)
                         } else {
@@ -2098,8 +2552,17 @@ fn exec_asm_inst(
                         .as_ref()
                         .and_then(|s| ictx.const_strings.get(s));
                     let arg_is_allowlisted = csmi_arg_val.is_const_allowlisted
-                        || matches!(csmi_arg_val.ptr, PtrState::StackSlot(so) if st.allowlisted_buf_slots.contains(&so));
-                    if let Some(fmt_str) = csmi_fmt
+                        || matches!(csmi_arg_val.ptr, PtrState::StackSlot(so) if st.allowlisted_buf_slots.contains(&so))
+                        || csmi_arg_val
+                            .from_slot
+                            .is_some_and(|so| st.allowlisted_buf_slots.contains(&so));
+                    let tpl_opt = if csmi_arg_reg == Reg::R9 && r8_built_tpl.is_some() {
+                        if arg_is_const_lit.is_some() || arg_is_allowlisted {
+                            None
+                        } else {
+                            r8_built_tpl
+                        }
+                    } else if let Some(fmt_str) = csmi_fmt
                         && arg_is_const_lit.is_none()
                         && !arg_is_allowlisted
                         && let Some((_, slots)) = parse_format_literal(fmt_str)
@@ -2114,38 +2577,35 @@ fn exec_asm_inst(
                             param_idx: None,
                         };
                         let args_vec = vec![hole_arg; slots.len()];
-                        if let Some(tpl) = apply_format_template(fmt_str, &args_vec) {
-                            let mut csmi_out = Vec::new();
-                            check_sql_template_breakout(&tpl, Span::new(0, 0), &mut csmi_out);
-                            if !st.has_validator_guard {
-                                check_shell_template_breakout(
-                                    "c",
-                                    &tpl,
-                                    false,
-                                    Span::new(0, 0),
-                                    &mut csmi_out,
-                                );
-                            }
-                            check_ldap_filter_breakout(&tpl, Span::new(0, 0), &mut csmi_out);
-                            check_rfc4514_ldap_dn_breakout(&tpl, Span::new(0, 0), &mut csmi_out);
-                            check_xpath_predicate_breakout(&tpl, Span::new(0, 0), &mut csmi_out);
-                            if !st.has_validator_guard
-                                && let Some(prefix_before_pct) = fmt_str.split('%').next()
-                                && !ictx
-                                    .const_strings
-                                    .values()
-                                    .any(|cs| cs == prefix_before_pct)
+                        apply_format_template(fmt_str, &args_vec)
+                    } else {
+                        None
+                    };
+                    if let Some(_fmt_str) = csmi_fmt
+                        && let Some(tpl) = tpl_opt
+                    {
+                        let mut csmi_out = Vec::new();
+                        check_sql_template_breakout(&tpl, Span::new(0, 0), &mut csmi_out);
+                        if !st.has_validator_guard {
+                            check_shell_template_breakout(
+                                "c",
+                                &tpl,
+                                false,
+                                Span::new(0, 0),
+                                &mut csmi_out,
+                            );
+                        }
+                        check_ldap_filter_breakout(&tpl, Span::new(0, 0), &mut csmi_out);
+                        check_rfc4514_ldap_dn_breakout(&tpl, Span::new(0, 0), &mut csmi_out);
+                        check_xpath_predicate_breakout(&tpl, Span::new(0, 0), &mut csmi_out);
+                        for mut f in csmi_out {
+                            f.line_override = Some(line);
+                            if let PtrState::StackSlot(dst_off) = rdi.ptr
+                                && f.violation == ViolationKind::CommandInjection
                             {
-                                check_root_anchored_path_traversal(
-                                    &tpl,
-                                    Span::new(0, 0),
-                                    &mut csmi_out,
-                                );
+                                ictx.meta.reported_cmdi_slots.insert(dst_off);
                             }
-                            for mut f in csmi_out {
-                                f.line_override = Some(line);
-                                findings.push(f);
-                            }
+                            findings.push(f);
                         }
                     }
 
@@ -2154,15 +2614,15 @@ fn exec_asm_inst(
                     {
                         let is_1arg_non_lit = rdi.const_sym.is_none()
                             && !rdi.is_const_allowlisted
-                            && !st.regs.contains_key(&Reg::Rsi)
-                            && !st.regs.contains_key(&Reg::Rdx)
-                            && !st.regs.contains_key(&Reg::Rcx);
-                        let is_fortify_snprintf_non_lit = st.get_reg(Reg::Rdx).int_val == Some(0)
-                            && st.get_reg(Reg::Rsi).int_val.is_some_and(|n| n > 0)
-                            && st.get_reg(Reg::Rsi).int_val == st.get_reg(Reg::Rcx).int_val
+                            && !has_rsi
+                            && !has_rdx
+                            && !has_rcx;
+                        let is_fortify_snprintf_non_lit = rdx_v.int_val == Some(0)
+                            && rsi_v.int_val.is_some_and(|n| n > 0)
+                            && rsi_v.int_val == rcx_v.int_val
                             && st.regs.contains_key(&Reg::R8)
                             && r8_fmt.is_none()
-                            && !st.get_reg(Reg::R8).is_const_allowlisted
+                            && !r8_v.is_const_allowlisted
                             && !st.regs.contains_key(&Reg::R9);
                         if is_1arg_non_lit || is_fortify_snprintf_non_lit {
                             findings.push(RawFinding {
@@ -2175,6 +2635,103 @@ fn exec_asm_inst(
                                     "Layer C x86_64 ISA: non-literal format argument passed to variadic `{raw_sym}` (`%al == 0`)"
                                 ),
                             });
+                        }
+                    }
+                }
+            }
+
+            // Downstream 1-arg shell (`system`-shape), 2-arg file-mode path (`fopen`-shape), and
+            // 2/3-arg variadic `%al == 0` integer-flag file-open (`_open(path, 0)`) sink verification
+            // consuming stack-slot `StringTemplate`s.
+            if emit && !ictx.defined_fns.contains(raw_sym) && !st.has_validator_guard {
+                let rdi_allowlisted = rdi.is_const_allowlisted
+                    || matches!(rdi.ptr, PtrState::StackSlot(off) if st.allowlisted_buf_slots.contains(&off))
+                    || rdi
+                        .from_slot
+                        .is_some_and(|off| st.allowlisted_buf_slots.contains(&off));
+                if !was_al_zero && has_rdi && !has_rsi && !has_rdx {
+                    let already_cmdi = matches!(
+                        rdi.ptr,
+                        PtrState::StackSlot(off) if ictx.meta.reported_cmdi_slots.contains(&off)
+                    );
+                    let already_pt = matches!(
+                        rdi.ptr,
+                        PtrState::StackSlot(off) if ictx.meta.reported_pt_slots.contains(&off)
+                    );
+                    let is_strict_1arg_ext =
+                        !has_rcx && !st.regs.contains_key(&Reg::R8) && rdi.const_sym.is_none();
+                    if !rdi_allowlisted && (!already_cmdi || (!already_pt && is_strict_1arg_ext)) {
+                        let tpl = resolve_str_val(&rdi, st, ictx.const_strings)
+                            .narrow_charset(st.regex_mask);
+                        if !already_cmdi {
+                            let mut csmi_out = Vec::new();
+                            check_shell_template_breakout(
+                                "c",
+                                &tpl,
+                                false,
+                                Span::new(0, 0),
+                                &mut csmi_out,
+                            );
+                            for mut f in csmi_out {
+                                f.line_override = Some(line);
+                                findings.push(f);
+                            }
+                        }
+                        if !already_pt && is_strict_1arg_ext {
+                            let mut pt_out = Vec::new();
+                            check_root_anchored_path_traversal(&tpl, Span::new(0, 0), &mut pt_out);
+                            for mut f in pt_out {
+                                f.line_override = Some(line);
+                                if let PtrState::StackSlot(off) = rdi.ptr {
+                                    ictx.meta.reported_pt_slots.insert(off);
+                                }
+                                findings.push(f);
+                            }
+                        }
+                    }
+                } else if !was_al_zero
+                    && has_rdi
+                    && has_rsi
+                    && !has_rdx
+                    && let Some(ref mode_sym) = rsi_v.const_sym
+                    && let Some(mode_str) = ictx.const_strings.get(mode_sym)
+                    && is_iso_c_file_mode(mode_str)
+                {
+                    let already = matches!(
+                        rdi.ptr,
+                        PtrState::StackSlot(off) if ictx.meta.reported_pt_slots.contains(&off)
+                    );
+                    if !already && !rdi_allowlisted {
+                        let tpl = resolve_str_val(&rdi, st, ictx.const_strings)
+                            .narrow_charset(st.regex_mask);
+                        let mut pt_out = Vec::new();
+                        check_root_anchored_path_traversal(&tpl, Span::new(0, 0), &mut pt_out);
+                        for mut f in pt_out {
+                            f.line_override = Some(line);
+                            findings.push(f);
+                        }
+                    }
+                } else if (was_al_zero || rax_is_zero)
+                    && has_rdi
+                    && has_rsi
+                    && !has_rcx
+                    && !st.regs.contains_key(&Reg::R8)
+                    && rdi.const_sym.is_none()
+                    && rsi_v.int_val.is_some_and(|fl| (0..=0xFFFF).contains(&fl))
+                    && (!has_rdx || rdx_v.int_val.is_some())
+                {
+                    let already = matches!(
+                        rdi.ptr,
+                        PtrState::StackSlot(off) if ictx.meta.reported_pt_slots.contains(&off)
+                    );
+                    if !already && !rdi_allowlisted {
+                        let tpl = resolve_str_val(&rdi, st, ictx.const_strings)
+                            .narrow_charset(st.regex_mask);
+                        let mut pt_out = Vec::new();
+                        check_root_anchored_path_traversal(&tpl, Span::new(0, 0), &mut pt_out);
+                        for mut f in pt_out {
+                            f.line_override = Some(line);
+                            findings.push(f);
                         }
                     }
                 }
@@ -2325,24 +2882,52 @@ fn exec_asm_inst(
                 PtrState::StackSlot(o) => Some(o),
                 _ => None,
             });
+            let rsi_is_allowlisted = rsi_for_ret.const_sym.is_some()
+                || rsi_for_ret.is_const_allowlisted
+                || rsi_slot.is_some_and(|so| st.allowlisted_buf_slots.contains(&so));
+            let rdi_is_allowlisted = rdi.const_sym.is_some()
+                || rdi.is_const_allowlisted
+                || rdi_slot.is_some_and(|so| st.allowlisted_buf_slots.contains(&so));
             let cmp_const_slot_opt = if !ictx.defined_fns.contains(raw_sym)
+                && !was_al_zero
                 && has_rdi
                 && has_rsi
-                && !has_rdx
-                && rsi_for_ret.const_sym.is_some()
+                && (!has_rdx || !has_rcx)
+                && rsi_is_allowlisted
             {
                 rdi_slot
             } else if !ictx.defined_fns.contains(raw_sym)
+                && !was_al_zero
                 && has_rdi
                 && has_rsi
-                && !has_rdx
-                && rdi.const_sym.is_some()
+                && (!has_rdx || !has_rcx)
+                && rdi_is_allowlisted
             {
                 rsi_slot
             } else {
                 None
             };
+            // Track 2-arg path canonicalization (`realpath(src, dst_slot)`).
+            if !ictx.defined_fns.contains(raw_sym)
+                && !was_al_zero
+                && has_rdi
+                && has_rsi
+                && !has_rdx
+                && let PtrState::StackSlot(dst_s) = rsi_for_ret.ptr
+            {
+                if rdi_is_allowlisted {
+                    st.allowlisted_buf_slots.insert(dst_s);
+                } else if let Some(src_s) = rdi_slot {
+                    st.canonicalized_from.insert(dst_s, src_s);
+                }
+            }
             let validator_info = ictx.bool_validators.get(raw_sym).copied();
+            let validates_slot_opt = if validator_info.is_some() && has_rdi && !has_rsi && !has_rdx
+            {
+                rdi_slot
+            } else {
+                None
+            };
             let is_1arg_intra_passthrough = ictx.defined_fns.contains(raw_sym)
                 && validator_info.is_none()
                 && has_rdi
@@ -2356,17 +2941,57 @@ fn exec_asm_inst(
                 && !is_fortify_copy
                 && has_rdi)
                 || is_1arg_intra_passthrough;
-            // Track stack buffer fill capacity for 3-arg stream reads (`fgets(buf, sz, stream)`).
-            if let PtrState::StackSlot(dst_off) = rdi.ptr
-                && let Some(sz) = rsi_for_ret.int_val
-                && sz > 16
-                && has_rdx
+            // Track stack buffer fill capacity for 3-arg (`fgets(buf, sz, stream)`) and
+            // 4-arg (`fread(buf, elem_sz, count, stream)`) stream reads.
+            let is_fgets_shape = has_rdx
+                && !has_rcx
                 && !was_al_zero
+                && rsi_for_ret.int_val.is_some_and(|sz| sz > 16);
+            let is_fread_shape = !ictx.defined_fns.contains(raw_sym)
+                && !was_al_zero
+                && has_rdx
+                && has_rcx
+                && !st.regs.contains_key(&Reg::R8)
+                && rsi_for_ret
+                    .int_val
+                    .is_some_and(|elem_sz| (1..=16).contains(&elem_sz))
+                && rdx_v.const_sym.is_none()
+                && rdx_v.ptr == PtrState::Unknown
+                && (rdx_v.int_val.is_some_and(|n| n > 16)
+                    || (rdx_v.int_val.is_none()
+                        && (rdx_v.from_ext_int || rdx_v.upper_bounded_le.is_some())));
+            if let PtrState::StackSlot(dst_off) = rdi.ptr
+                && (is_fgets_shape || is_fread_shape)
             {
-                st.stack_buf_written_cap
-                    .entry(dst_off)
-                    .and_modify(|e| *e = (*e).max(sz))
-                    .or_insert(sz);
+                if let Some(sz) = if is_fgets_shape {
+                    rsi_for_ret.int_val
+                } else {
+                    rdx_v
+                        .int_val
+                        .and_then(|cnt| rsi_for_ret.int_val.map(|elem| elem * cnt))
+                } && sz > 16
+                {
+                    st.stack_buf_written_cap
+                        .entry(dst_off)
+                        .and_modify(|e| *e = (*e).max(sz))
+                        .or_insert(sz);
+                }
+                st.allowlisted_buf_slots.remove(&dst_off);
+                if let Some(slot_entry) = st.slots.get_mut(&dst_off) {
+                    slot_entry.is_const_allowlisted = false;
+                }
+                if updated_slot_str.is_none() {
+                    updated_slot_str = Some((
+                        dst_off,
+                        StringTemplate::Unknown {
+                            alphabet: DualAlphabet::from_may(st.regex_mask),
+                            provenance: Provenance::NativeExternal,
+                            excluded: BTreeSet::new(),
+                            passed_opaque_call: false,
+                            param_idx: None,
+                        },
+                    ));
+                }
             }
             let ext_multi_arg = !ictx.defined_fns.contains(raw_sym)
                 && !is_sysv_variadic_fmt
@@ -2374,9 +2999,22 @@ fn exec_asm_inst(
                 && has_rdi
                 && has_rsi;
             for &off in &st.addr_taken_slots {
-                st.slots.insert(off, AsmVal::unknown());
+                let saved_str = st.slots.get(&off).map(|v| v.str_val.clone());
+                let mut reset_v = AsmVal::unknown();
+                if let Some(sv) = saved_str {
+                    reset_v.str_val = sv;
+                }
+                st.slots.insert(off, reset_v);
             }
             clobber_caller_saved(st);
+            if let Some((dst_off, ref new_tpl)) = updated_slot_str {
+                let slot_entry = st.slots.entry(dst_off).or_default();
+                slot_entry.str_val = new_tpl.clone();
+                if new_tpl.is_sql_ldap_xpath_raw() {
+                    slot_entry.is_const_allowlisted = false;
+                    st.allowlisted_buf_slots.remove(&dst_off);
+                }
+            }
             let mut ret_v = AsmVal::unknown();
             if ext_multi_arg {
                 ret_v.ptr = PtrState::MaybeNullExt;
@@ -2384,11 +3022,30 @@ fn exec_asm_inst(
             if is_ext_int_ret {
                 ret_v.from_ext_int = true;
             }
+            if !ictx.defined_fns.contains(raw_sym)
+                && !was_al_zero
+                && !is_sysv_variadic_fmt
+                && !is_fortify_copy
+                && has_rdi
+            {
+                if let Some((_, ref slot_tpl)) = updated_slot_str {
+                    ret_v.str_val = slot_tpl.clone();
+                } else {
+                    ret_v.str_val = StringTemplate::Unknown {
+                        alphabet: DualAlphabet::from_may(st.regex_mask),
+                        provenance: Provenance::NativeExternal,
+                        excluded: BTreeSet::new(),
+                        passed_opaque_call: false,
+                        param_idx: None,
+                    };
+                }
+            }
             ret_v.len_of_slot = len_slot_opt;
             ret_v.cmp_const_slot = cmp_const_slot_opt;
             if let Some(zero_is_ok) = validator_info {
                 ret_v.from_validator_call = true;
                 ret_v.validator_zero_is_ok = zero_is_ok;
+                ret_v.validates_slot = validates_slot_opt;
             }
             st.regs.insert(Reg::Rax, ret_v);
         }
@@ -2415,6 +3072,9 @@ fn exec_asm_inst(
                     av.ptr = PtrState::StackSlot(off);
                     st.addr_taken_slots.insert(off);
                 } else if let Some(MemOperand::RipSym(sym)) = parse_mem_operand(inst.ops[0]) {
+                    if let Some(s) = ictx.const_strings.get(&sym) {
+                        av.str_val = StringTemplate::Const(s.clone());
+                    }
                     av.const_sym = Some(sym);
                     av.is_const_allowlisted = true;
                 }
@@ -2442,11 +3102,13 @@ fn exec_asm_inst(
                     st.last_cmp = Some(CmpState {
                         target: CmpTarget::Slot(off),
                         imm,
+                        is_cmpq: inst.is_cmpq,
                     });
                 } else if let Some(r) = Reg::parse(inst.ops[1]) {
                     st.last_cmp = Some(CmpState {
                         target: CmpTarget::Reg(r),
                         imm,
+                        is_cmpq: inst.is_cmpq,
                     });
                 }
             } else {
@@ -2460,6 +3122,7 @@ fn exec_asm_inst(
                 st.last_cmp = Some(CmpState {
                     target: CmpTarget::Reg(r1),
                     imm: 0,
+                    is_cmpq: false,
                 });
             } else {
                 st.last_cmp = None;
@@ -2527,6 +3190,14 @@ fn exec_asm_inst(
                 av.from_ext_int = next_from_ext;
                 av.upper_bounded_le = next_ub;
                 av.unbounded_32bit_arith = cur.unbounded_32bit_arith || next_unbounded_32;
+                av.is_argv_ptr = cur.is_argv_ptr;
+                if cur.is_argv_ptr
+                    && op == AsmOp::Add
+                    && let Some(d) = src_v.int_val
+                {
+                    av.argv_elem_off =
+                        Some(cur.argv_elem_off.unwrap_or(0).saturating_add(d as i64));
+                }
                 st.regs.insert(dst_r, av);
             }
         }
@@ -2542,8 +3213,33 @@ fn exec_asm_inst(
                 val.from_slot = Some(off);
             }
             if let Some(MemOperand::RipSym(sym)) = parse_mem_operand(src) {
+                if let Some(s) = ictx.const_strings.get(&sym) {
+                    val.str_val = StringTemplate::Const(s.clone());
+                }
                 val.const_sym = Some(sym);
                 val.is_const_allowlisted = true;
+            }
+            if let Some(MemOperand::RegDeref(r)) = parse_mem_operand(src) {
+                let rv = st.get_reg(r);
+                if rv.is_argv_ptr {
+                    let eff_off = rv
+                        .argv_elem_off
+                        .unwrap_or(0)
+                        .saturating_add(parse_mem_disp(src));
+                    val.argv_elem_off = Some(eff_off);
+                    if st.nul_truncated_argv_offs.contains(&eff_off) {
+                        val.str_val = StringTemplate::Const(String::new());
+                        val.is_const_allowlisted = true;
+                    } else {
+                        val.str_val = StringTemplate::Unknown {
+                            alphabet: DualAlphabet::from_may(st.regex_mask),
+                            provenance: Provenance::NativeExternal,
+                            excluded: BTreeSet::new(),
+                            passed_opaque_call: false,
+                            param_idx: None,
+                        };
+                    }
+                }
             }
             if let Some(dst_r) = Reg::parse(dst) {
                 if dst_r == Reg::Rax {
@@ -2552,7 +3248,17 @@ fn exec_asm_inst(
                         && val.int_val == Some(0);
                 }
                 st.regs.insert(dst_r, val);
+            } else if let Some(MemOperand::RspSlot(off)) = parse_mem_operand(dst) {
+                st.rsp_slots.insert(off, val);
             } else if let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(dst) {
+                if inst.extra_op == Some(AsmExtraOp::MovB) && val.int_val == Some(0) {
+                    val.str_val = StringTemplate::Const(String::new());
+                } else if val.const_sym.is_none()
+                    && !val.is_const_allowlisted
+                    && val.str_val.as_const().is_none()
+                {
+                    st.allowlisted_buf_slots.remove(&off);
+                }
                 if let Some(ref sym) = val.const_sym
                     && !sym.contains('+')
                     && let Some(&sz) = ictx.const_sizes.get(sym)
@@ -2593,10 +3299,41 @@ fn exec_asm_inst(
                 && base_off < 0
             {
                 st.stack_buf_written_cap.entry(base_off).or_insert(512);
-            } else if matches!(
-                parse_mem_operand(dst),
-                Some(MemOperand::RegDeref(_) | MemOperand::RipSym(_))
-            ) && let Some(aid) = val.ptr.alloc_id()
+                if !(inst.extra_op == Some(AsmExtraOp::MovB) && val.int_val == Some(0)) {
+                    st.allowlisted_buf_slots.remove(&base_off);
+                    if let Some(slot_entry) = st.slots.get_mut(&base_off) {
+                        slot_entry.is_const_allowlisted = false;
+                    }
+                }
+            } else if let Some(MemOperand::RegDeref(dr)) = parse_mem_operand(dst) {
+                if inst.extra_op == Some(AsmExtraOp::MovB)
+                    && val.int_val == Some(0)
+                    && parse_mem_disp(dst) == 0
+                {
+                    let dr_v = st.get_reg(dr);
+                    if let Some(argv_off) = dr_v.argv_elem_off {
+                        st.nul_truncated_argv_offs.insert(argv_off);
+                    }
+                    if let Some(so) = dr_v.from_slot.or(match dr_v.ptr {
+                        PtrState::StackSlot(s) => Some(s),
+                        _ => None,
+                    }) {
+                        let slot_entry = st.slots.entry(so).or_default();
+                        slot_entry.str_val = StringTemplate::Const(String::new());
+                        slot_entry.is_const_allowlisted = true;
+                        st.allowlisted_buf_slots.insert(so);
+                    }
+                    if let Some(r_entry) = st.regs.get_mut(&dr) {
+                        r_entry.str_val = StringTemplate::Const(String::new());
+                        r_entry.is_const_allowlisted = true;
+                    }
+                }
+                if let Some(aid) = val.ptr.alloc_id() {
+                    ictx.meta.escaped_allocs.insert(aid);
+                    ictx.meta.non_ret_escaped_allocs.insert(aid);
+                }
+            } else if matches!(parse_mem_operand(dst), Some(MemOperand::RipSym(_)))
+                && let Some(aid) = val.ptr.alloc_id()
             {
                 ictx.meta.escaped_allocs.insert(aid);
                 ictx.meta.non_ret_escaped_allocs.insert(aid);
@@ -2798,6 +3535,9 @@ fn eval_asm_operand(operand: &str, st: &FrameState) -> AsmVal {
     if let Some(MemOperand::RbpSlot(off)) = parse_mem_operand(operand) {
         return st.get_slot(off);
     }
+    if let Some(MemOperand::RspSlot(off)) = parse_mem_operand(operand) {
+        return st.rsp_slots.get(&off).cloned().unwrap_or_default();
+    }
     if let Some(MemOperand::RbpIndexed {
         base_off,
         idx_reg,
@@ -2844,6 +3584,7 @@ fn eval_asm_operand(operand: &str, st: &FrameState) -> AsmVal {
 
 fn clobber_caller_saved(st: &mut FrameState) {
     st.regs.retain(|r, _| !r.is_caller_saved());
+    st.rsp_slots.clear();
     st.al_explicit_zero = false;
     st.last_cmp = None;
 }
@@ -2854,6 +3595,19 @@ fn parse_imm(s: &str) -> Option<i128> {
         i128::from_str_radix(&raw[2..], 16).ok()
     } else {
         raw.parse::<i128>().ok()
+    }
+}
+
+fn parse_mem_disp(s: &str) -> i64 {
+    let t = s.trim();
+    let Some(lp) = t.find('(') else {
+        return 0;
+    };
+    let disp_s = t[..lp].trim();
+    if disp_s.is_empty() {
+        0
+    } else {
+        disp_s.parse::<i64>().unwrap_or(0)
     }
 }
 
@@ -2878,6 +3632,14 @@ fn parse_mem_operand(s: &str) -> Option<MemOperand> {
             disp_s.parse::<i64>().ok()?
         };
         return Some(MemOperand::RbpSlot(off));
+    }
+    if parts.len() == 1 && is_gas_rsp(parts[0]) {
+        let off = if disp_s.is_empty() {
+            0
+        } else {
+            disp_s.parse::<i64>().ok()?
+        };
+        return Some(MemOperand::RspSlot(off));
     }
     if parts.len() >= 2 && is_gas_rbp(parts[0]) {
         let base_off = disp_s.parse::<i64>().ok()?;
@@ -2962,4 +3724,161 @@ fn is_cond_branch_op(op: AsmOp) -> bool {
 
 fn is_branch_op(op: AsmOp) -> bool {
     op == AsmOp::Jmp || is_cond_branch_op(op)
+}
+
+fn resolve_str_val(
+    av: &AsmVal,
+    st: &FrameState,
+    const_strings: &BTreeMap<String, String>,
+) -> StringTemplate {
+    if let Some(ref sym) = av.const_sym
+        && let Some(s) = const_strings.get(sym)
+    {
+        return StringTemplate::Const(s.clone());
+    }
+    if let PtrState::StackSlot(off) = av.ptr
+        && let Some(sv) = st.slots.get(&off)
+        && !matches!(
+            sv.str_val,
+            StringTemplate::Unknown {
+                provenance: Provenance::LocalDerived,
+                ..
+            }
+        )
+    {
+        return sv.str_val.clone();
+    }
+    av.str_val.clone()
+}
+
+fn asm_val_to_abstract(
+    av: &AsmVal,
+    st: &FrameState,
+    const_strings: &BTreeMap<String, String>,
+) -> AbstractVal {
+    let mut out = AbstractVal::unknown();
+    if let Some(n) = av.int_val {
+        out.num = crate::domain::DualInterval::exact(n);
+    }
+    let mut s = resolve_str_val(av, st, const_strings);
+    let allowlisted = av.is_const_allowlisted
+        || matches!(av.ptr, PtrState::StackSlot(so) if st.allowlisted_buf_slots.contains(&so))
+        || av
+            .from_slot
+            .is_some_and(|so| st.allowlisted_buf_slots.contains(&so));
+    if matches!(
+        s,
+        StringTemplate::Unknown {
+            provenance: Provenance::LocalDerived,
+            ..
+        }
+    ) && av.int_val.is_none()
+        && !allowlisted
+    {
+        s = StringTemplate::Unknown {
+            alphabet: DualAlphabet::from_may(st.regex_mask),
+            provenance: Provenance::FreshExt,
+            excluded: BTreeSet::new(),
+            passed_opaque_call: st.has_validator_guard,
+            param_idx: None,
+        };
+    } else {
+        s = s.narrow_charset(st.regex_mask);
+    }
+    if (allowlisted || st.has_validator_guard) && s.as_const().is_none() {
+        s = s.mark_passed_opaque_call();
+    }
+    out.str_val = s;
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asm_isa_v2_fortified_format_append_and_ax4() {
+        let asm_src = r#"
+    .section __TEXT,__cstring,cstring_literals
+L_.fmt:
+    .asciz "%s/%s"
+L_.dir:
+    .asciz "/var/data"
+L_.mode:
+    .asciz "r"
+    .section __TEXT,__const
+L_.cmd_prefix:
+    .asciz "/usr/bin/cat \000\000\000"
+    .text
+_main:
+    pushq %rbp
+    movq %rsp, %rbp
+    subq $256, %rsp
+    movl %edi, -4(%rbp)
+    movq %rsi, -16(%rbp)
+
+    # 1. Fortified snprintf with %r8 format and (%rsp) 7th arg -> fopen CWE-22
+    movq -16(%rbp), %rax
+    movq 8(%rax), %rax
+    movq %rax, (%rsp)
+    leaq -128(%rbp), %rdi
+    movl $100, %esi
+    movl $0, %edx
+    movq $100, %rcx
+    leaq L_.fmt(%rip), %r8
+    leaq L_.dir(%rip), %r9
+    movb $0, %al
+    callq ___snprintf_chk
+    leaq -128(%rbp), %rdi
+    leaq L_.mode(%rip), %rsi
+    callq _fopen
+
+    # 2. Pure-ISA Ax4 vacuous pointer cmpq $0; jae -> CWE-253
+    cmpq $0, %rax
+    jae LBB_after_cmp
+LBB_after_cmp:
+
+    # 3. .const \000-padded memcpy + 4-arg append + system -> CWE-78
+    leaq -240(%rbp), %rdi
+    leaq L_.cmd_prefix(%rip), %rsi
+    movq $64, %rdx
+    callq _memcpy
+    movq -16(%rbp), %rax
+    movq 8(%rax), %rsi
+    leaq -240(%rbp), %rdi
+    movq $32, %rdx
+    movq $64, %rcx
+    callq ___strncat_chk
+    leaq -240(%rbp), %rdi
+    callq _system
+
+    addq $256, %rsp
+    popq %rbp
+    retq
+"#;
+        let doc = RawDoc {
+            path: String::from("castle_v2.S"),
+            language: "asm",
+            source: asm_src.to_string(),
+        };
+        let findings = analyze_asm_doc(&doc);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.violation == ViolationKind::PathTraversal),
+            "expected CWE-22 PathTraversal: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.violation == ViolationKind::VacuousReturnCheck),
+            "expected CWE-253 VacuousReturnCheck: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.violation == ViolationKind::CommandInjection),
+            "expected CWE-78 CommandInjection: {findings:?}"
+        );
+    }
 }

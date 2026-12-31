@@ -9,9 +9,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ironoak_hir::{BinOp, HirExpr, HirFile, HirFn, HirLiteral, HirStmt, HirType, Span};
-use maple_core::axioms::{is_assert_kw, is_receiver_ident, is_string_type_name};
-use maple_core::{AnalysisLayer, CodeGraph, ViolationKind};
+use ironoak_hir::{
+    AssignOp, BinOp, HirExpr, HirFile, HirFn, HirLiteral, HirStmt, HirTarget, HirType, HirTypeKind,
+    HirVisibility, Span, UnaryOp, parse_type,
+};
+use maple_core::axioms::{
+    is_assert_kw, is_c_alloc, is_c_free, is_null_ident, is_receiver_ident, is_string_type_name,
+    strip_c_type_qualifier_prefix,
+};
+use maple_core::{AnalysisLayer, CodeGraph, ViolationKind, is_test_path};
 
 use crate::csmi::parse_format_literal;
 use crate::domain::{AbstractVal, Provenance};
@@ -28,6 +34,18 @@ pub struct LockGraph {
     pub order_edges: BTreeMap<(String, String), (usize, String, Span)>,
     /// Workspace functions that acquire or release a global lock (`fn_name -> touched lock vars`).
     pub fn_touched_locks: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Workspace-wide generalized `EAP-RP` value-returning resource-family graph (`CWE-404` & `CWE-675`).
+#[derive(Clone, Debug, Default)]
+pub struct ResourceGraph {
+    pub pairs: BTreeSet<(String, String)>,
+    pub votes: BTreeMap<(String, String), usize>,
+    pub acquire_family: BTreeMap<String, String>,
+    pub release_family: BTreeMap<String, String>,
+    pub consecutive_in_nontest: BTreeSet<String>,
+    pub(crate) inrepo_accessors: BTreeSet<String>,
+    pub(crate) inrepo_rel_param_types: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Run file-level pure structural Layer A checks (`CWE-674`, `CWE-835`, `EAP-RP` double-lock).
@@ -1329,5 +1347,1668 @@ pub fn check_unconditional_assert_zero(
             line_override: None,
             message: "Layer A CWE-617: unconditionally reachable assert(false/0)".to_string(),
         });
+    }
+}
+
+// ============================================================================
+// Generalized EAP-RP Resource-Family Algebra (`CWE-404` & `CWE-675`)
+// ============================================================================
+
+fn unwrap_cast_expr(mut expr: &HirExpr) -> &HirExpr {
+    while let HirExpr::Cast { expr: inner, .. } = expr {
+        expr = inner;
+    }
+    expr
+}
+
+fn is_sentinel_ident(name: &str) -> bool {
+    if is_null_ident(name) {
+        return true;
+    }
+    let bytes = name.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_uppercase() {
+        return false;
+    }
+    let mut uppers = 0usize;
+    for &b in bytes {
+        if b.is_ascii_lowercase() {
+            return false;
+        }
+        if b.is_ascii_uppercase() {
+            uppers += 1;
+        } else if !b.is_ascii_digit() && b != b'_' {
+            return false;
+        }
+    }
+    uppers >= 2
+}
+
+fn is_sentinel_expr(expr: &HirExpr) -> bool {
+    match unwrap_cast_expr(expr) {
+        HirExpr::Lit {
+            value: HirLiteral::Null | HirLiteral::Int(0),
+            ..
+        } => true,
+        HirExpr::Lit {
+            value: HirLiteral::Int(-1),
+            ..
+        } => true,
+        HirExpr::Unary {
+            op: UnaryOp::Neg,
+            operand,
+            ..
+        } => matches!(
+            operand.as_ref(),
+            HirExpr::Lit {
+                value: HirLiteral::Int(1),
+                ..
+            }
+        ),
+        HirExpr::Ident { name, .. } => is_sentinel_ident(name),
+        _ => false,
+    }
+}
+
+fn extract_acq_call_name(expr: &HirExpr) -> Option<String> {
+    if let HirExpr::Call {
+        callee,
+        is_new: false,
+        ..
+    } = unwrap_cast_expr(expr)
+        && let HirExpr::Ident { name, .. } = callee.as_ref()
+        && !is_c_alloc(name)
+        && !is_c_free(name)
+        && !is_all_caps_macro_name(name)
+    {
+        return Some(name.clone());
+    }
+    None
+}
+
+fn extract_1arg_release_call(expr: &HirExpr) -> Option<(String, String, Span)> {
+    if let HirExpr::Call {
+        callee,
+        args,
+        is_new: false,
+        span,
+        ..
+    } = unwrap_cast_expr(expr)
+        && args.len() == 1
+        && let HirExpr::Ident { name: rel_fn, .. } = callee.as_ref()
+        && !is_c_alloc(rel_fn)
+        && !is_c_free(rel_fn)
+        && !is_all_caps_macro_name(rel_fn)
+        && let HirExpr::Ident { name: var_name, .. } = unwrap_cast_expr(&args[0].value)
+    {
+        return Some((rel_fn.clone(), var_name.clone(), *span));
+    }
+    None
+}
+
+fn extract_cond_acq(cond: &HirExpr) -> Option<(String, String)> {
+    match cond {
+        HirExpr::AssignExpr {
+            target: HirTarget::Ident(v),
+            op: AssignOp::Assign,
+            value,
+            ..
+        } => extract_acq_call_name(value).map(|acq| (v.clone(), acq)),
+        HirExpr::Binary { left, right, .. } => {
+            extract_cond_acq(left).or_else(|| extract_cond_acq(right))
+        }
+        HirExpr::Unary { operand, .. } | HirExpr::Cast { expr: operand, .. } => {
+            extract_cond_acq(operand)
+        }
+        _ => None,
+    }
+}
+
+fn is_null_sentinel_eq_guard(cond: &HirExpr, var: &str) -> bool {
+    match cond {
+        HirExpr::Unary {
+            op: UnaryOp::Not,
+            operand,
+            ..
+        } => matches!(unwrap_cast_expr(operand), HirExpr::Ident { name, .. } if name == var),
+        HirExpr::Binary {
+            op: BinOp::Eq,
+            left,
+            right,
+            ..
+        } => {
+            (matches!(unwrap_cast_expr(left), HirExpr::Ident { name, .. } if name == var)
+                && is_sentinel_expr(right))
+                || (matches!(unwrap_cast_expr(right), HirExpr::Ident { name, .. } if name == var)
+                    && is_sentinel_expr(left))
+        }
+        HirExpr::Binary {
+            op: BinOp::Lt,
+            left,
+            right,
+            ..
+        } => {
+            matches!(unwrap_cast_expr(left), HirExpr::Ident { name, .. } if name == var)
+                && matches!(
+                    unwrap_cast_expr(right),
+                    HirExpr::Lit {
+                        value: HirLiteral::Int(0),
+                        ..
+                    }
+                )
+        }
+        _ => false,
+    }
+}
+
+fn is_non_sentinel_guard_for(cond: &HirExpr, var: &str) -> bool {
+    match cond {
+        HirExpr::Ident { name, .. } => name == var,
+        HirExpr::Binary {
+            op: BinOp::Ne,
+            left,
+            right,
+            ..
+        } => {
+            (matches!(unwrap_cast_expr(left), HirExpr::Ident { name, .. } if name == var)
+                && is_sentinel_expr(right))
+                || (matches!(unwrap_cast_expr(right), HirExpr::Ident { name, .. } if name == var)
+                    && is_sentinel_expr(left))
+        }
+        HirExpr::Binary {
+            op: BinOp::Ge,
+            left,
+            right,
+            ..
+        } => {
+            matches!(unwrap_cast_expr(left), HirExpr::Ident { name, .. } if name == var)
+                && matches!(
+                    unwrap_cast_expr(right),
+                    HirExpr::Lit {
+                        value: HirLiteral::Int(0),
+                        ..
+                    }
+                )
+        }
+        HirExpr::Binary {
+            op: BinOp::Gt,
+            left,
+            right,
+            ..
+        } => {
+            matches!(unwrap_cast_expr(left), HirExpr::Ident { name, .. } if name == var)
+                && is_sentinel_expr(right)
+        }
+        HirExpr::Binary {
+            op: BinOp::And,
+            left,
+            right,
+            ..
+        } => is_non_sentinel_guard_for(left, var) || is_non_sentinel_guard_for(right, var),
+        _ => false,
+    }
+}
+
+fn expr_mentions_var(expr: &HirExpr, var: &str) -> bool {
+    match expr {
+        HirExpr::Ident { name, .. } => name == var,
+        HirExpr::Field { base, .. }
+        | HirExpr::Deref { expr: base, .. }
+        | HirExpr::AddressOf { expr: base, .. }
+        | HirExpr::Unary { operand: base, .. }
+        | HirExpr::Cast { expr: base, .. }
+        | HirExpr::Delete { expr: base, .. } => expr_mentions_var(base, var),
+        HirExpr::Index { base, index, .. } => {
+            expr_mentions_var(base, var) || expr_mentions_var(index, var)
+        }
+        HirExpr::Binary { left, right, .. } => {
+            expr_mentions_var(left, var) || expr_mentions_var(right, var)
+        }
+        HirExpr::Call { callee, args, .. } => {
+            expr_mentions_var(callee, var) || args.iter().any(|a| expr_mentions_var(&a.value, var))
+        }
+        HirExpr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            expr_mentions_var(cond, var)
+                || expr_mentions_var(then_expr, var)
+                || expr_mentions_var(else_expr, var)
+        }
+        HirExpr::AssignExpr { target, value, .. } => {
+            target_mentions_var(target, var) || expr_mentions_var(value, var)
+        }
+        HirExpr::Comma { exprs, .. }
+        | HirExpr::List {
+            elements: exprs, ..
+        } => exprs.iter().any(|e| expr_mentions_var(e, var)),
+        _ => false,
+    }
+}
+
+fn target_mentions_var(target: &HirTarget, var: &str) -> bool {
+    match target {
+        HirTarget::Ident(n) => n == var,
+        HirTarget::Field { base, .. } => expr_mentions_var(base, var),
+        HirTarget::Index { base, index } => {
+            expr_mentions_var(base, var) || expr_mentions_var(index, var)
+        }
+        _ => false,
+    }
+}
+
+fn stmts_mention_var(stmts: &[HirStmt], var: &str) -> bool {
+    stmts.iter().any(|st| match st {
+        HirStmt::VarDecl { init, .. } => init.as_ref().is_some_and(|e| expr_mentions_var(e, var)),
+        HirStmt::Assign { target, value, .. } => {
+            target_mentions_var(target, var) || expr_mentions_var(value, var)
+        }
+        HirStmt::Expr { expr, .. } => expr_mentions_var(expr, var),
+        HirStmt::Return { value, .. } => value.as_ref().is_some_and(|e| expr_mentions_var(e, var)),
+        HirStmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            expr_mentions_var(cond, var)
+                || stmts_mention_var(then_body, var)
+                || stmts_mention_var(else_body, var)
+        }
+        HirStmt::Loop {
+            init,
+            cond,
+            update,
+            body,
+            ..
+        } => {
+            init.as_deref()
+                .is_some_and(|s| stmts_mention_var(std::slice::from_ref(s), var))
+                || cond.as_ref().is_some_and(|e| expr_mentions_var(e, var))
+                || update
+                    .as_deref()
+                    .is_some_and(|s| stmts_mention_var(std::slice::from_ref(s), var))
+                || stmts_mention_var(body, var)
+        }
+        HirStmt::Switch {
+            scrutinee,
+            arms,
+            default,
+            ..
+        } => {
+            expr_mentions_var(scrutinee, var)
+                || arms.iter().any(|a| stmts_mention_var(&a.body, var))
+                || stmts_mention_var(default, var)
+        }
+        HirStmt::Block { stmts: b, .. }
+        | HirStmt::ScopedResource { body: b, .. }
+        | HirStmt::Defer { body: b, .. } => stmts_mention_var(b, var),
+        HirStmt::Try {
+            resources,
+            body,
+            catches,
+            finally,
+            ..
+        } => {
+            stmts_mention_var(resources, var)
+                || stmts_mention_var(body, var)
+                || catches.iter().any(|c| stmts_mention_var(&c.body, var))
+                || stmts_mention_var(finally, var)
+        }
+        HirStmt::Label { stmt: Some(s), .. } => {
+            stmts_mention_var(std::slice::from_ref(s.as_ref()), var)
+        }
+        _ => false,
+    })
+}
+
+/// Returns `true` iff `var` is read, used, returned, or dereferenced after the current statement
+/// along a reachable execution continuation (stopping cleanly on `var = ...` overwrites or exits).
+/// When `ignore_rel_fn` is `Some(r)`, consecutive `r(var)` calls do not count as live-handle uses
+/// for terminal-ratio calculation.
+fn var_has_subsequent_use(
+    var: &str,
+    rest: &[HirStmt],
+    outer_conts: &[&[HirStmt]],
+    ignore_rel_fn: Option<&str>,
+) -> bool {
+    enum FlowOutcome {
+        Used,
+        TerminatedOrKilled,
+        Fallthrough,
+    }
+
+    fn check_seq(var: &str, stmts: &[HirStmt], ignore_rel_fn: Option<&str>) -> FlowOutcome {
+        for st in stmts {
+            match st {
+                HirStmt::Assign {
+                    target: HirTarget::Ident(t),
+                    op: AssignOp::Assign,
+                    value,
+                    ..
+                } if t == var => {
+                    if expr_mentions_var(value, var) {
+                        return FlowOutcome::Used;
+                    }
+                    return FlowOutcome::TerminatedOrKilled;
+                }
+                HirStmt::Assign { target, value, .. } => {
+                    if target_mentions_var(target, var) || expr_mentions_var(value, var) {
+                        return FlowOutcome::Used;
+                    }
+                }
+                HirStmt::VarDecl {
+                    target: HirTarget::Ident(t),
+                    init,
+                    ..
+                } => {
+                    if init.as_ref().is_some_and(|e| expr_mentions_var(e, var)) {
+                        return FlowOutcome::Used;
+                    }
+                    if t == var {
+                        return FlowOutcome::TerminatedOrKilled;
+                    }
+                }
+                HirStmt::VarDecl { init, .. } => {
+                    if init.as_ref().is_some_and(|e| expr_mentions_var(e, var)) {
+                        return FlowOutcome::Used;
+                    }
+                }
+                HirStmt::Expr { expr, .. } => {
+                    let is_ignored_same_rel = ignore_rel_fn.is_some_and(|rf| {
+                        extract_1arg_release_call(expr)
+                            .is_some_and(|(r2, v2, _)| r2 == rf && v2 == var)
+                    });
+                    if !is_ignored_same_rel && expr_mentions_var(expr, var) {
+                        return FlowOutcome::Used;
+                    }
+                    if let HirExpr::Call { callee, .. } = unwrap_cast_expr(expr)
+                        && let HirExpr::Ident { name, .. } = callee.as_ref()
+                        && maple_core::axioms::is_c_noreturn(name)
+                    {
+                        return FlowOutcome::TerminatedOrKilled;
+                    }
+                }
+                HirStmt::Return { value, .. } => {
+                    if let Some(e) = value {
+                        let is_bare_ident_for_ratio = ignore_rel_fn.is_some()
+                            && matches!(unwrap_cast_expr(e), HirExpr::Ident { name, .. } if name == var);
+                        if !is_bare_ident_for_ratio && expr_mentions_var(e, var) {
+                            return FlowOutcome::Used;
+                        }
+                    }
+                    return FlowOutcome::TerminatedOrKilled;
+                }
+                HirStmt::Goto { .. }
+                | HirStmt::Break { .. }
+                | HirStmt::Continue { .. }
+                | HirStmt::Throw { .. } => {
+                    return FlowOutcome::TerminatedOrKilled;
+                }
+                HirStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    if expr_mentions_var(cond, var) {
+                        return FlowOutcome::Used;
+                    }
+                    let t_out = check_seq(var, then_body, ignore_rel_fn);
+                    if matches!(t_out, FlowOutcome::Used) {
+                        return FlowOutcome::Used;
+                    }
+                    let e_out = check_seq(var, else_body, ignore_rel_fn);
+                    if matches!(e_out, FlowOutcome::Used) {
+                        return FlowOutcome::Used;
+                    }
+                    if matches!(t_out, FlowOutcome::TerminatedOrKilled)
+                        && matches!(e_out, FlowOutcome::TerminatedOrKilled)
+                    {
+                        return FlowOutcome::TerminatedOrKilled;
+                    }
+                }
+                HirStmt::Block { stmts: inner, .. } => {
+                    let b_out = check_seq(var, inner, ignore_rel_fn);
+                    if !matches!(b_out, FlowOutcome::Fallthrough) {
+                        return b_out;
+                    }
+                }
+                HirStmt::Loop {
+                    init,
+                    cond,
+                    update,
+                    body,
+                    ..
+                } => {
+                    if init
+                        .as_deref()
+                        .is_some_and(|s| stmts_mention_var(std::slice::from_ref(s), var))
+                        || cond.as_ref().is_some_and(|e| expr_mentions_var(e, var))
+                        || update
+                            .as_deref()
+                            .is_some_and(|s| stmts_mention_var(std::slice::from_ref(s), var))
+                        || stmts_mention_var(body, var)
+                    {
+                        return FlowOutcome::Used;
+                    }
+                }
+                HirStmt::Switch {
+                    scrutinee,
+                    arms,
+                    default,
+                    ..
+                } => {
+                    if expr_mentions_var(scrutinee, var)
+                        || arms.iter().any(|a| stmts_mention_var(&a.body, var))
+                        || stmts_mention_var(default, var)
+                    {
+                        return FlowOutcome::Used;
+                    }
+                }
+                HirStmt::Label {
+                    stmt: Some(inner), ..
+                } => {
+                    let l_out = check_seq(var, std::slice::from_ref(inner.as_ref()), ignore_rel_fn);
+                    if !matches!(l_out, FlowOutcome::Fallthrough) {
+                        return l_out;
+                    }
+                }
+                _ => {}
+            }
+        }
+        FlowOutcome::Fallthrough
+    }
+
+    match check_seq(var, rest, ignore_rel_fn) {
+        FlowOutcome::Used => return true,
+        FlowOutcome::TerminatedOrKilled => return false,
+        FlowOutcome::Fallthrough => {}
+    }
+    for cont in outer_conts {
+        match check_seq(var, cont, ignore_rel_fn) {
+            FlowOutcome::Used => return true,
+            FlowOutcome::TerminatedOrKilled => return false,
+            FlowOutcome::Fallthrough => {}
+        }
+    }
+    false
+}
+
+struct VoteAccum {
+    votes: BTreeMap<(String, String), usize>,
+    all_total: BTreeMap<String, usize>,
+    all_term: BTreeMap<String, usize>,
+    nontest_total: BTreeMap<String, usize>,
+    nontest_term: BTreeMap<String, usize>,
+    consecutive_in_nontest: BTreeSet<String>,
+}
+
+impl VoteAccum {
+    fn new() -> Self {
+        Self {
+            votes: BTreeMap::new(),
+            all_total: BTreeMap::new(),
+            all_term: BTreeMap::new(),
+            nontest_total: BTreeMap::new(),
+            nontest_term: BTreeMap::new(),
+            consecutive_in_nontest: BTreeSet::new(),
+        }
+    }
+}
+
+fn collect_resource_votes_block(
+    stmts: &[HirStmt],
+    outer_conts: &[&[HirStmt]],
+    in_loop: bool,
+    is_nontest: bool,
+    local_static_fns: &BTreeSet<String>,
+    acq_vars: &mut BTreeMap<String, String>,
+    acc: &mut VoteAccum,
+) {
+    for (idx, st) in stmts.iter().enumerate() {
+        let rest = &stmts[idx + 1..];
+        let mut next_conts: Vec<&[HirStmt]> = Vec::with_capacity(outer_conts.len() + 1);
+        next_conts.push(rest);
+        next_conts.extend_from_slice(outer_conts);
+
+        match st {
+            HirStmt::VarDecl {
+                target: HirTarget::Ident(v),
+                init: Some(init_e),
+                ..
+            } => {
+                if let Some(acq) = extract_acq_call_name(init_e)
+                    && !local_static_fns.contains(&acq)
+                {
+                    acq_vars.insert(v.clone(), acq);
+                } else {
+                    acq_vars.remove(v);
+                }
+            }
+            HirStmt::Assign {
+                target: HirTarget::Ident(v),
+                op: AssignOp::Assign,
+                value,
+                ..
+            } => {
+                if let Some(acq) = extract_acq_call_name(value)
+                    && !local_static_fns.contains(&acq)
+                {
+                    acq_vars.insert(v.clone(), acq);
+                } else {
+                    acq_vars.remove(v);
+                }
+            }
+            HirStmt::Expr { expr, .. } => {
+                if let Some((rel_fn, var_name, _)) = extract_1arg_release_call(expr)
+                    && !local_static_fns.contains(&rel_fn)
+                {
+                    let loop_reused = in_loop
+                        && stmts_mention_var(&stmts[..idx], &var_name)
+                        && !var_reassigned_in_slice(&var_name, rest);
+                    let used_after_strict =
+                        loop_reused || var_has_subsequent_use(&var_name, rest, outer_conts, None);
+                    let used_after_ratio = loop_reused
+                        || var_has_subsequent_use(&var_name, rest, outer_conts, Some(&rel_fn));
+                    let is_terminal_vote = !used_after_strict;
+                    let is_terminal_ratio = !used_after_ratio;
+
+                    *acc.all_total.entry(rel_fn.clone()).or_insert(0) += 1;
+                    if is_terminal_ratio {
+                        *acc.all_term.entry(rel_fn.clone()).or_insert(0) += 1;
+                    }
+                    if is_nontest {
+                        *acc.nontest_total.entry(rel_fn.clone()).or_insert(0) += 1;
+                        if is_terminal_ratio {
+                            *acc.nontest_term.entry(rel_fn.clone()).or_insert(0) += 1;
+                        }
+                        if !acq_vars.contains_key(&var_name)
+                            && has_consecutive_same_release_in_slice(&rel_fn, &var_name, rest)
+                        {
+                            acc.consecutive_in_nontest.insert(rel_fn.clone());
+                        }
+                    }
+                    if is_terminal_vote
+                        && let Some(acq_fn) = acq_vars.get(&var_name)
+                        && acq_fn != &rel_fn
+                    {
+                        *acc.votes
+                            .entry((acq_fn.clone(), rel_fn.clone()))
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+            HirStmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                let mut then_acq = acq_vars.clone();
+                let mut else_acq = acq_vars.clone();
+                if let Some((v, acq)) = extract_cond_acq(cond)
+                    && !local_static_fns.contains(&acq)
+                {
+                    then_acq.insert(v, acq);
+                }
+                collect_resource_votes_block(
+                    then_body,
+                    &next_conts,
+                    in_loop,
+                    is_nontest,
+                    local_static_fns,
+                    &mut then_acq,
+                    acc,
+                );
+                collect_resource_votes_block(
+                    else_body,
+                    &next_conts,
+                    in_loop,
+                    is_nontest,
+                    local_static_fns,
+                    &mut else_acq,
+                    acc,
+                );
+                if else_body.is_empty() && stmts_unconditionally_exit(then_body) {
+                    // Early-return null/error guard: outer `acq_vars` remain active!
+                } else if is_const_true_cond(cond) {
+                    *acq_vars = then_acq;
+                } else if is_const_false_cond(cond) {
+                    *acq_vars = else_acq;
+                } else {
+                    for (k, v_t) in &then_acq {
+                        if else_acq.get(k) == Some(v_t) {
+                            acq_vars.insert(k.clone(), v_t.clone());
+                        }
+                    }
+                }
+            }
+            HirStmt::Loop { body, .. } => {
+                let mut loop_acq = acq_vars.clone();
+                collect_resource_votes_block(
+                    body,
+                    &next_conts,
+                    true,
+                    is_nontest,
+                    local_static_fns,
+                    &mut loop_acq,
+                    acc,
+                );
+            }
+            HirStmt::Block { stmts: inner, .. } => {
+                collect_resource_votes_block(
+                    inner,
+                    &next_conts,
+                    in_loop,
+                    is_nontest,
+                    local_static_fns,
+                    acq_vars,
+                    acc,
+                );
+            }
+            HirStmt::Switch { arms, default, .. } => {
+                for a in arms {
+                    let mut arm_acq = acq_vars.clone();
+                    collect_resource_votes_block(
+                        &a.body,
+                        &next_conts,
+                        in_loop,
+                        is_nontest,
+                        local_static_fns,
+                        &mut arm_acq,
+                        acc,
+                    );
+                }
+                let mut def_acq = acq_vars.clone();
+                collect_resource_votes_block(
+                    default,
+                    &next_conts,
+                    in_loop,
+                    is_nontest,
+                    local_static_fns,
+                    &mut def_acq,
+                    acc,
+                );
+            }
+            HirStmt::Label {
+                stmt: Some(inner), ..
+            } => {
+                collect_resource_votes_block(
+                    std::slice::from_ref(inner.as_ref()),
+                    &next_conts,
+                    in_loop,
+                    is_nontest,
+                    local_static_fns,
+                    acq_vars,
+                    acc,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn var_reassigned_in_slice(var: &str, stmts: &[HirStmt]) -> bool {
+    stmts.iter().any(|st| {
+        matches!(
+            st,
+            HirStmt::Assign {
+                target: HirTarget::Ident(t),
+                op: AssignOp::Assign,
+                ..
+            } if t == var
+        )
+    })
+}
+
+fn has_consecutive_same_release_in_slice(rel_fn: &str, var: &str, rest: &[HirStmt]) -> bool {
+    for st in rest {
+        match st {
+            HirStmt::Expr { expr, .. } => {
+                if let Some((r2, v2, _)) = extract_1arg_release_call(expr)
+                    && r2 == rel_fn
+                    && v2 == var
+                {
+                    return true;
+                }
+                if expr_mentions_var(expr, var) {
+                    return false;
+                }
+            }
+            HirStmt::Assign {
+                target: HirTarget::Ident(t),
+                ..
+            } if t == var => return false,
+            HirStmt::If { cond, .. } if expr_mentions_var(cond, var) => return false,
+            HirStmt::Return { .. } | HirStmt::Goto { .. } | HirStmt::Break { .. } => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn stmts_unconditionally_exit(stmts: &[HirStmt]) -> bool {
+    stmts.iter().any(|st| match st {
+        HirStmt::Return { .. }
+        | HirStmt::Goto { .. }
+        | HirStmt::Break { .. }
+        | HirStmt::Continue { .. }
+        | HirStmt::Throw { .. } => true,
+        HirStmt::Expr { expr, .. } => matches!(
+            unwrap_cast_expr(expr),
+            HirExpr::Call { callee, .. }
+                if matches!(callee.as_ref(), HirExpr::Ident { name, .. } if maple_core::axioms::is_c_noreturn(name))
+        ),
+        HirStmt::Block { stmts: inner, .. } => stmts_unconditionally_exit(inner),
+        _ => false,
+    })
+}
+
+fn is_const_true_cond(cond: &HirExpr) -> bool {
+    match cond {
+        HirExpr::Lit {
+            value: HirLiteral::Bool(true),
+            ..
+        } => true,
+        HirExpr::Lit {
+            value: HirLiteral::Int(n),
+            ..
+        } => *n != 0,
+        HirExpr::Binary {
+            op: BinOp::Eq,
+            left,
+            right,
+            ..
+        } => match (left.as_ref(), right.as_ref()) {
+            (
+                HirExpr::Lit {
+                    value: HirLiteral::Int(a),
+                    ..
+                },
+                HirExpr::Lit {
+                    value: HirLiteral::Int(b),
+                    ..
+                },
+            ) => a == b,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_const_false_cond(cond: &HirExpr) -> bool {
+    match cond {
+        HirExpr::Lit {
+            value: HirLiteral::Bool(false),
+            ..
+        } => true,
+        HirExpr::Lit {
+            value: HirLiteral::Int(0),
+            ..
+        } => true,
+        HirExpr::Binary {
+            op: BinOp::Ne,
+            left,
+            right,
+            ..
+        } => match (left.as_ref(), right.as_ref()) {
+            (
+                HirExpr::Lit {
+                    value: HirLiteral::Int(a),
+                    ..
+                },
+                HirExpr::Lit {
+                    value: HirLiteral::Int(b),
+                    ..
+                },
+            ) => a == b,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn collect_static_fn_names(hir: &HirFile) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for f in &hir.functions {
+        if !f.name.is_empty() && (f.is_static || f.visibility == HirVisibility::Private) {
+            out.insert(f.name.clone());
+        }
+    }
+    collect_local_var_names_stmts(&hir.top_stmts, &mut out);
+    out
+}
+
+fn collect_local_var_names_stmts(stmts: &[HirStmt], out: &mut BTreeSet<String>) {
+    for st in stmts {
+        match st {
+            HirStmt::VarDecl {
+                target: HirTarget::Ident(v),
+                ..
+            }
+            | HirStmt::Assign {
+                target: HirTarget::Ident(v),
+                ..
+            } => {
+                if !v.is_empty() {
+                    out.insert(v.clone());
+                }
+            }
+            HirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_local_var_names_stmts(then_body, out);
+                collect_local_var_names_stmts(else_body, out);
+            }
+            HirStmt::Loop { body, .. } | HirStmt::Block { stmts: body, .. } => {
+                collect_local_var_names_stmts(body, out);
+            }
+            HirStmt::Switch { arms, default, .. } => {
+                for a in arms {
+                    collect_local_var_names_stmts(&a.body, out);
+                }
+                collect_local_var_names_stmts(default, out);
+            }
+            HirStmt::Label {
+                stmt: Some(inner), ..
+            } => {
+                collect_local_var_names_stmts(std::slice::from_ref(inner.as_ref()), out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_fn_excluded_callees(f: &HirFn, base_excluded: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut out = base_excluded.clone();
+    for p in &f.params {
+        if !p.name.is_empty() {
+            out.insert(p.name.clone());
+        }
+    }
+    collect_local_var_names_stmts(&f.body, &mut out);
+    out
+}
+
+fn is_single_expr_accessor_fn(f: &HirFn) -> bool {
+    f.body.len() == 1
+        && matches!(
+            &f.body[0],
+            HirStmt::Return { value: Some(e), .. } if !expr_has_any_call_or_raw(e)
+        )
+}
+
+fn canonical_c_struct_ptr_name(language: &str, raw_ty: &str) -> Option<String> {
+    let parsed = parse_type(language, raw_ty);
+    if parsed.pointer_depth == 0 || !matches!(parsed.kind, HirTypeKind::Named) {
+        return None;
+    }
+    let mut s = raw_ty.trim().trim_end_matches(['*', '&', ' ']).trim();
+    while let Some(rest) = strip_c_type_qualifier_prefix(s) {
+        s = rest;
+    }
+    let base = s.split_whitespace().last().unwrap_or("").trim();
+    if base.is_empty() {
+        None
+    } else {
+        Some(base.to_string())
+    }
+}
+
+/// Whole-workspace `EAP-RP` resource acquisition/release family discovery (`CWE-404` & `CWE-675`).
+pub fn build_workspace_resource_graph(graph: &CodeGraph) -> ResourceGraph {
+    let mut acc = VoteAccum::new();
+    let mut inrepo_accessors: BTreeSet<String> = BTreeSet::new();
+    let mut inrepo_rel_param_types: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for gf in &graph.files {
+        if !matches!(gf.language, "c" | "cpp") {
+            continue;
+        }
+        let is_nontest = !is_test_path(&gf.path);
+        let local_static_fns = collect_static_fn_names(&gf.hir);
+        for f in &gf.hir.functions {
+            if !f.name.is_empty() && !f.body.is_empty() {
+                if is_single_expr_accessor_fn(f) {
+                    inrepo_accessors.insert(f.name.clone());
+                }
+                if f.params.len() == 1
+                    && let Some(ty_str) = f.params[0].ty.as_deref()
+                    && let Some(sname) = canonical_c_struct_ptr_name(gf.language, ty_str)
+                {
+                    inrepo_rel_param_types
+                        .entry(f.name.clone())
+                        .or_default()
+                        .insert(sname);
+                }
+            }
+            let mut acq_vars = BTreeMap::new();
+            let excluded_callees = collect_fn_excluded_callees(f, &local_static_fns);
+            collect_resource_votes_block(
+                &f.body,
+                &[],
+                false,
+                is_nontest,
+                &excluded_callees,
+                &mut acq_vars,
+                &mut acc,
+            );
+        }
+        for cls in &gf.hir.classes {
+            for m in &cls.methods {
+                let mut acq_vars = BTreeMap::new();
+                let excluded_callees = collect_fn_excluded_callees(m, &local_static_fns);
+                collect_resource_votes_block(
+                    &m.body,
+                    &[],
+                    false,
+                    is_nontest,
+                    &excluded_callees,
+                    &mut acq_vars,
+                    &mut acc,
+                );
+            }
+        }
+    }
+
+    // Filter candidate releasers by >= 90% terminal ratio (preferring non-test statistics).
+    let mut valid_releasers: BTreeSet<String> = BTreeSet::new();
+    for (r, &tot) in &acc.all_total {
+        let nt_tot = acc.nontest_total.get(r).copied().unwrap_or(0);
+        if nt_tot > 0 {
+            let nt_term = acc.nontest_term.get(r).copied().unwrap_or(0);
+            if nt_term.saturating_mul(10) >= nt_tot.saturating_mul(9) {
+                valid_releasers.insert(r.clone());
+            }
+        } else if tot > 0 {
+            let term = acc.all_term.get(r).copied().unwrap_or(0);
+            if term.saturating_mul(10) >= tot.saturating_mul(9) {
+                valid_releasers.insert(r.clone());
+            }
+        }
+    }
+
+    let mut rg = ResourceGraph {
+        votes: acc.votes,
+        consecutive_in_nontest: acc.consecutive_in_nontest,
+        inrepo_accessors,
+        inrepo_rel_param_types,
+        ..ResourceGraph::default()
+    };
+
+    // Group votes by constructor `A` and enforce strict dominance.
+    let mut by_acq: BTreeMap<&str, Vec<(&str, usize)>> = BTreeMap::new();
+    for ((a, r), &cnt) in &rg.votes {
+        if valid_releasers.contains(r) && !rg.inrepo_accessors.contains(a) {
+            by_acq
+                .entry(a.as_str())
+                .or_default()
+                .push((r.as_str(), cnt));
+        }
+    }
+
+    for (a, mut cands) in by_acq {
+        cands.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(y.0)));
+        let Some(&(r1, v1)) = cands.first() else {
+            continue;
+        };
+        if v1 < 2 {
+            continue;
+        }
+        let rev = rg
+            .votes
+            .get(&(r1.to_string(), a.to_string()))
+            .copied()
+            .unwrap_or(0);
+        if v1 <= rev {
+            continue;
+        }
+        let strictly_dominant = cands.iter().skip(1).all(|&(_, v2)| v1 > v2);
+        if strictly_dominant {
+            rg.pairs.insert((a.to_string(), r1.to_string()));
+            rg.acquire_family.insert(a.to_string(), r1.to_string());
+            rg.release_family.insert(r1.to_string(), r1.to_string());
+        }
+    }
+
+    rg
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ResourceHandleState {
+    Live { acq_fn: String, family: String },
+    Released { rel_fn: String, rel_span: Span },
+}
+
+fn join_resource_states(
+    a: &BTreeMap<String, ResourceHandleState>,
+    b: &BTreeMap<String, ResourceHandleState>,
+) -> BTreeMap<String, ResourceHandleState> {
+    let mut out = BTreeMap::new();
+    for (k, va) in a {
+        if let Some(vb) = b.get(k) {
+            match (va, vb) {
+                (
+                    ResourceHandleState::Live {
+                        acq_fn: a1,
+                        family: f1,
+                    },
+                    ResourceHandleState::Live {
+                        acq_fn: a2,
+                        family: f2,
+                    },
+                ) if f1 == f2 => {
+                    let acq_fn = if a1 == a2 { a1.clone() } else { a2.clone() };
+                    out.insert(
+                        k.clone(),
+                        ResourceHandleState::Live {
+                            acq_fn,
+                            family: f1.clone(),
+                        },
+                    );
+                }
+                (
+                    ResourceHandleState::Released {
+                        rel_fn: r1,
+                        rel_span: s1,
+                    },
+                    ResourceHandleState::Released {
+                        rel_fn: r2,
+                        rel_span: s2,
+                    },
+                ) if r1 == r2 => {
+                    let rel_span = if s1.start >= s2.start { *s1 } else { *s2 };
+                    out.insert(
+                        k.clone(),
+                        ResourceHandleState::Released {
+                            rel_fn: r1.clone(),
+                            rel_span,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn separated_by_preproc_else(source: &str, first_end: u32, second_start: u32) -> bool {
+    if source.is_empty() || first_end >= second_start {
+        return false;
+    }
+    let s = (first_end as usize).min(source.len());
+    let e = (second_start as usize).min(source.len());
+    let slice = &source[s..e];
+    let mut depth: i32 = 0;
+    let mut saw_else_at_zero = false;
+    for line in slice.lines() {
+        let t = line.trim_start();
+        let Some(after_hash) = t.strip_prefix('#') else {
+            continue;
+        };
+        let kw = after_hash
+            .trim_start()
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("");
+        if matches!(kw.as_bytes(), [b'i', b'f']) || kw == "ifdef" || kw == "ifndef" {
+            depth += 1;
+        } else if kw == "endif" {
+            if depth == 0 && saw_else_at_zero {
+                saw_else_at_zero = false;
+            }
+            depth -= 1;
+            if depth < 0 {
+                depth = 0;
+            }
+        } else if (kw == "else" || kw == "elif") && depth == 0 {
+            saw_else_at_zero = true;
+        }
+    }
+    saw_else_at_zero
+}
+
+/// Checks a single `(acq_fn, rel_fn)` pair against `ResourceGraph` for `CWE-404` (`MismatchedResourceRelease`).
+pub fn check_mismatched_resource_release(
+    acq_fn: &str,
+    rel_fn: &str,
+    rg: &ResourceGraph,
+    span: Span,
+    out: &mut Vec<RawFinding>,
+) -> bool {
+    if rg.inrepo_accessors.contains(acq_fn) {
+        return false;
+    }
+    let Some(f1) = rg.acquire_family.get(acq_fn) else {
+        return false;
+    };
+    let Some(f2) = rg.release_family.get(rel_fn) else {
+        return false;
+    };
+    if f1 == f2 {
+        return false;
+    }
+    if let (Some(t1), Some(t2)) = (
+        rg.inrepo_rel_param_types.get(f1),
+        rg.inrepo_rel_param_types.get(rel_fn),
+    ) && t1.intersection(t2).next().is_some()
+    {
+        return false;
+    }
+    // Verify disjoint family `F2` has >= 1 constructor `A' != acq_fn` where `votes(A', R2) > votes(A', R1)`.
+    let has_disjoint_ctor = rg.acquire_family.iter().any(|(a_prime, fam)| {
+        fam == f2 && a_prime != acq_fn && {
+            let v_r2 = rg
+                .votes
+                .get(&(a_prime.clone(), rel_fn.to_string()))
+                .copied()
+                .unwrap_or(0);
+            let v_r1 = rg
+                .votes
+                .get(&(a_prime.clone(), f1.clone()))
+                .copied()
+                .unwrap_or(0);
+            v_r2 > v_r1
+        }
+    });
+    if !has_disjoint_ctor {
+        return false;
+    }
+    let v1 = rg
+        .votes
+        .get(&(acq_fn.to_string(), f1.clone()))
+        .copied()
+        .unwrap_or(0);
+    let v2 = rg
+        .votes
+        .get(&(acq_fn.to_string(), rel_fn.to_string()))
+        .copied()
+        .unwrap_or(0);
+    if v1 > v2 {
+        out.push(RawFinding {
+            layer: AnalysisLayer::CoreDualWpds,
+            violation: ViolationKind::MismatchedResourceRelease,
+            rule_tag: "eap_rp_mismatched_resource_release".to_string(),
+            span,
+            line_override: None,
+            message: format!(
+                "Layer A EAP-RP CWE-404: resource from `{acq_fn}` (family `{f1}`) released by disjoint releaser `{rel_fn}` (family `{f2}`)"
+            ),
+        });
+        return true;
+    }
+    false
+}
+
+/// Checks a file's functions & methods for `CWE-404` (`MismatchedResourceRelease`) and
+/// `CWE-675` (`DoubleResourceRelease`) using the workspace `ResourceGraph`.
+pub fn check_resource_lifecycle(hir: &HirFile, rg: &ResourceGraph, findings: &mut Vec<RawFinding>) {
+    check_resource_lifecycle_with_source(hir, "", rg, findings);
+}
+
+/// Source-aware variant of [`check_resource_lifecycle`] that suppresses `CWE-675` across
+/// mutually exclusive preprocessor `#if ... #else/#elif ... #endif` branches.
+pub fn check_resource_lifecycle_with_source(
+    hir: &HirFile,
+    source: &str,
+    rg: &ResourceGraph,
+    findings: &mut Vec<RawFinding>,
+) {
+    if !matches!(hir.language, "c" | "cpp") || rg.release_family.is_empty() {
+        return;
+    }
+    let local_static_fns = collect_static_fn_names(hir);
+    for f in &hir.functions {
+        let mut state = BTreeMap::new();
+        let excluded_callees = collect_fn_excluded_callees(f, &local_static_fns);
+        check_resource_stmts(&f.body, source, rg, &excluded_callees, &mut state, findings);
+    }
+    for cls in &hir.classes {
+        for m in &cls.methods {
+            let mut state = BTreeMap::new();
+            let excluded_callees = collect_fn_excluded_callees(m, &local_static_fns);
+            check_resource_stmts(&m.body, source, rg, &excluded_callees, &mut state, findings);
+        }
+    }
+}
+
+fn check_resource_stmts(
+    stmts: &[HirStmt],
+    source: &str,
+    rg: &ResourceGraph,
+    local_static_fns: &BTreeSet<String>,
+    state: &mut BTreeMap<String, ResourceHandleState>,
+    out: &mut Vec<RawFinding>,
+) {
+    for (idx, st) in stmts.iter().enumerate() {
+        match st {
+            HirStmt::VarDecl {
+                target: HirTarget::Ident(v),
+                init: Some(init_e),
+                ..
+            } => {
+                if let Some(acq) = extract_acq_call_name(init_e)
+                    && !local_static_fns.contains(&acq)
+                    && let Some(fam) = rg.acquire_family.get(&acq)
+                {
+                    state.insert(
+                        v.clone(),
+                        ResourceHandleState::Live {
+                            acq_fn: acq,
+                            family: fam.clone(),
+                        },
+                    );
+                } else {
+                    state.remove(v);
+                }
+            }
+            HirStmt::Assign {
+                target: HirTarget::Ident(v),
+                op: AssignOp::Assign,
+                value,
+                ..
+            } => {
+                if let Some(acq) = extract_acq_call_name(value)
+                    && !local_static_fns.contains(&acq)
+                    && let Some(fam) = rg.acquire_family.get(&acq)
+                {
+                    state.insert(
+                        v.clone(),
+                        ResourceHandleState::Live {
+                            acq_fn: acq,
+                            family: fam.clone(),
+                        },
+                    );
+                } else {
+                    state.remove(v);
+                }
+            }
+            HirStmt::Expr { expr, .. } => {
+                if let Some((rel_fn, var_name, span)) = extract_1arg_release_call(expr)
+                    && !local_static_fns.contains(&rel_fn)
+                {
+                    match state.get(&var_name).cloned() {
+                        Some(ResourceHandleState::Live { acq_fn, family }) => {
+                            if check_mismatched_resource_release(&acq_fn, &rel_fn, rg, span, out)
+                                || family == rel_fn
+                                || rg.release_family.contains_key(&rel_fn)
+                            {
+                                state.insert(
+                                    var_name,
+                                    ResourceHandleState::Released {
+                                        rel_fn,
+                                        rel_span: span,
+                                    },
+                                );
+                            }
+                        }
+                        Some(ResourceHandleState::Released {
+                            rel_fn: prev_rel,
+                            rel_span: prev_span,
+                        }) => {
+                            if prev_rel == rel_fn
+                                && rg.release_family.contains_key(&rel_fn)
+                                && !rg.consecutive_in_nontest.contains(&rel_fn)
+                            {
+                                if separated_by_preproc_else(source, prev_span.end, span.start) {
+                                    state.insert(
+                                        var_name,
+                                        ResourceHandleState::Released {
+                                            rel_fn,
+                                            rel_span: span,
+                                        },
+                                    );
+                                } else {
+                                    out.push(RawFinding {
+                                        layer: AnalysisLayer::CoreDualWpds,
+                                        violation: ViolationKind::DoubleResourceRelease,
+                                        rule_tag: "eap_rp_double_resource_release".to_string(),
+                                        span,
+                                        line_override: None,
+                                        message: format!(
+                                            "Layer A EAP-RP CWE-675: resource `{var_name}` released twice via `{rel_fn}` without intervening re-acquisition or guard"
+                                        ),
+                                    });
+                                    state.remove(&var_name);
+                                }
+                            }
+                        }
+                        None => {
+                            if rg.release_family.contains_key(&rel_fn) {
+                                state.insert(
+                                    var_name,
+                                    ResourceHandleState::Released {
+                                        rel_fn,
+                                        rel_span: span,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            HirStmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                let cond_acq = extract_cond_acq(cond);
+                if is_const_true_cond(cond) {
+                    if let Some((v, acq)) = cond_acq
+                        && !local_static_fns.contains(&acq)
+                        && let Some(fam) = rg.acquire_family.get(&acq)
+                    {
+                        state.insert(
+                            v,
+                            ResourceHandleState::Live {
+                                acq_fn: acq,
+                                family: fam.clone(),
+                            },
+                        );
+                    }
+                    check_resource_stmts(then_body, source, rg, local_static_fns, state, out);
+                    continue;
+                }
+                if is_const_false_cond(cond) {
+                    check_resource_stmts(else_body, source, rg, local_static_fns, state, out);
+                    continue;
+                }
+
+                let mut then_st = state.clone();
+                let mut else_st = state.clone();
+                if let Some((ref v, ref acq)) = cond_acq
+                    && !local_static_fns.contains(acq)
+                    && let Some(fam) = rg.acquire_family.get(acq)
+                {
+                    then_st.insert(
+                        v.clone(),
+                        ResourceHandleState::Live {
+                            acq_fn: acq.clone(),
+                            family: fam.clone(),
+                        },
+                    );
+                }
+                let keys: Vec<String> = state.keys().cloned().collect();
+                for k in keys {
+                    if matches!(state.get(&k), Some(ResourceHandleState::Released { .. }))
+                        && expr_mentions_var(cond, &k)
+                    {
+                        then_st.remove(&k);
+                        else_st.remove(&k);
+                    } else if matches!(state.get(&k), Some(ResourceHandleState::Live { .. })) {
+                        if is_null_sentinel_eq_guard(cond, &k) {
+                            then_st.remove(&k);
+                        } else if is_non_sentinel_guard_for(cond, &k) {
+                            else_st.remove(&k);
+                        }
+                    }
+                }
+
+                check_resource_stmts(then_body, source, rg, local_static_fns, &mut then_st, out);
+                check_resource_stmts(else_body, source, rg, local_static_fns, &mut else_st, out);
+
+                let then_exits = stmts_unconditionally_exit(then_body);
+                let else_exits = stmts_unconditionally_exit(else_body);
+                if then_exits && !else_exits {
+                    *state = else_st;
+                } else if else_exits && !then_exits {
+                    *state = then_st;
+                } else if then_exits && else_exits {
+                    state.clear();
+                } else {
+                    *state = join_resource_states(&then_st, &else_st);
+                }
+            }
+            HirStmt::Loop { body, .. } => {
+                // Never carry `Released` across loop iterations, and drop modified handles afterwards.
+                let mut loop_st = BTreeMap::new();
+                for (k, v) in state.iter() {
+                    if matches!(v, ResourceHandleState::Live { .. }) {
+                        loop_st.insert(k.clone(), v.clone());
+                    }
+                }
+                check_resource_stmts(body, source, rg, local_static_fns, &mut loop_st, out);
+                state.retain(|k, _| !stmts_mention_var(body, k));
+            }
+            HirStmt::Block { stmts: inner, .. } => {
+                check_resource_stmts(inner, source, rg, local_static_fns, state, out);
+            }
+            HirStmt::Switch { arms, default, .. } => {
+                let base = state.clone();
+                for a in arms {
+                    let mut arm_st = base.clone();
+                    check_resource_stmts(&a.body, source, rg, local_static_fns, &mut arm_st, out);
+                }
+                let mut def_st = base;
+                check_resource_stmts(default, source, rg, local_static_fns, &mut def_st, out);
+                state.retain(|k, _| {
+                    !arms.iter().any(|a| stmts_mention_var(&a.body, k))
+                        && !stmts_mention_var(default, k)
+                });
+            }
+            HirStmt::Label {
+                stmt: Some(inner), ..
+            } => {
+                check_resource_stmts(
+                    std::slice::from_ref(inner.as_ref()),
+                    source,
+                    rg,
+                    local_static_fns,
+                    state,
+                    out,
+                );
+            }
+            HirStmt::Return { .. } | HirStmt::Throw { .. } => {
+                state.clear();
+            }
+            HirStmt::Goto { label, .. } => {
+                let jumps_to_next = stmts.get(idx + 1).is_some_and(
+                    |next_st| matches!(next_st, HirStmt::Label { name, .. } if name == label),
+                );
+                if !jumps_to_next {
+                    state.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maple_core::{ScanConfig, build_from_memory};
+
+    #[test]
+    fn resource_graph_cwe404_cwe675_structural_and_dominance() {
+        let corpus = vec![
+            (
+                "app.c".to_string(),
+                "c",
+                r#"
+                void good_f1(void) {
+                    FILE *f = fopen("a.txt", "r");
+                    if (f != NULL) { fclose(f); }
+                }
+                void good_f2(void) {
+                    FILE *f = fopen("b.txt", "r");
+                    fclose((FILE *)f);
+                }
+                void good_f3(void) {
+                    FILE *f = freopen("c.txt", "w", stdin);
+                    if (f != NULL) { fclose(f); }
+                }
+                void good_f4(void) {
+                    FILE *f = freopen("d.txt", "w", stdin);
+                    fclose(f);
+                }
+                void good_w1(void) {
+                    HANDLE h = CreateFile("x", 0, 0, 0, 0, 0, 0);
+                    if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); }
+                }
+                void good_w2(void) {
+                    HANDLE h = CreateFile("y", 0, 0, 0, 0, 0, 0);
+                    CloseHandle((HANDLE)h);
+                }
+                void helper_not_releaser(void) {
+                    FILE *f = fopen("z.txt", "r");
+                    fflush(f);
+                    fclose(f);
+                }
+                void good_f5(void) {
+                    FILE *f = fopen("e.txt", "r");
+                    fclose(f);
+                }
+                void good_f6(void) {
+                    FILE *f = fopen("f.txt", "r");
+                    fclose(f);
+                }
+                void good_f7(void) {
+                    FILE *f = fopen("g.txt", "r");
+                    fclose(f);
+                }
+                void good_f8(void) {
+                    FILE *f = fopen("h.txt", "r");
+                    fclose(f);
+                }
+                "#
+                .to_string(),
+            ),
+            (
+                "bad_404.c".to_string(),
+                "c",
+                r#"
+                void bad_mismatch(void) {
+                    FILE *data = fopen("m.txt", "w+");
+                    if (data != NULL) {
+                        CloseHandle((HANDLE)data);
+                    }
+                }
+                void bad_double(void) {
+                    FILE *data = fopen("d.txt", "w+");
+                    fclose(data);
+                    fclose(data);
+                }
+                void good_guarded_after_close(void) {
+                    FILE *data = fopen("g.txt", "w+");
+                    fclose(data);
+                    if (data != NULL) {
+                        fclose(data);
+                    }
+                }
+                void good_reassigned_after_close(void) {
+                    FILE *data = fopen("r.txt", "w+");
+                    fclose(data);
+                    data = NULL;
+                    fclose(data);
+                }
+                "#
+                .to_string(),
+            ),
+        ];
+        let graph = build_from_memory(corpus, &ScanConfig::default());
+        let rg = build_workspace_resource_graph(&graph);
+        assert!(rg.acquire_family.len() >= 3, "rg={rg:?}");
+        assert!(!rg.release_family.is_empty());
+
+        let mut findings = Vec::new();
+        check_resource_lifecycle(&graph.files[1].hir, &rg, &mut findings);
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|f| f.violation == ViolationKind::MismatchedResourceRelease)
+                .count(),
+            1
+        );
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|f| f.violation == ViolationKind::DoubleResourceRelease)
+                .count(),
+            1
+        );
+
+        let preproc_src = r#"
+void seed_1(void) { FILE *f = fopen("a", "r"); if (f) fclose(f); }
+void seed_2(void) { FILE *f = fopen("b", "r"); if (f) fclose(f); }
+FILE *bad_src(FILE *d) { d = fopen("c", "w+"); fclose(d); return d; }
+void load_cfg(const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+#ifdef USE_V3
+    {
+        int ok = 1;
+        fclose(fp);
+        if (!ok) return;
+    }
+#else
+    fclose(fp);
+#endif
+}
+"#;
+        let preproc_graph = build_from_memory(
+            vec![("preproc_unit.c".to_string(), "c", preproc_src.to_string())],
+            &ScanConfig::default(),
+        );
+        let preproc_rg = build_workspace_resource_graph(&preproc_graph);
+        assert!(!preproc_rg.release_family.is_empty());
+        let mut preproc_findings = Vec::new();
+        check_resource_lifecycle_with_source(
+            &preproc_graph.files[0].hir,
+            &preproc_graph.files[0].source,
+            &preproc_rg,
+            &mut preproc_findings,
+        );
+        assert!(
+            !preproc_findings
+                .iter()
+                .any(|f| f.violation == ViolationKind::DoubleResourceRelease),
+            "unexpected CWE-675 across #ifdef/#else: {preproc_findings:?}"
+        );
+
+        let struct_src = r#"
+typedef struct node { void *val; } node;
+typedef struct client { int fd; } client;
+void *get_node_val(node *n) { return n->val; }
+void close_a(client *c) { free_c(c); }
+void close_b(client *c) { free_c2(c); }
+client *new_client(void) { return make_c(); }
+void seed_c1(void) { client *c = new_client(); close_a(c); }
+void seed_c2(void) { client *c = new_client(); close_a(c); }
+void seed_c3(node *n) { client *c = get_node_val(n); close_b(c); }
+void seed_c4(node *n) { client *c = get_node_val(n); close_b(c); }
+void use_both(node *n) {
+    client *c = get_node_val(n);
+    close_a(c);
+}
+void use_new_with_b(void) {
+    client *c = new_client();
+    close_b(c);
+}
+"#;
+        let struct_graph = build_from_memory(
+            vec![("struct_unit.c".to_string(), "c", struct_src.to_string())],
+            &ScanConfig::default(),
+        );
+        let struct_rg = build_workspace_resource_graph(&struct_graph);
+        let mut struct_findings = Vec::new();
+        check_resource_lifecycle_with_source(
+            &struct_graph.files[0].hir,
+            &struct_graph.files[0].source,
+            &struct_rg,
+            &mut struct_findings,
+        );
+        assert!(
+            !struct_findings
+                .iter()
+                .any(|f| f.violation == ViolationKind::MismatchedResourceRelease),
+            "unexpected CWE-404 on accessor or same-struct-ptr cleanup: {struct_findings:?}"
+        );
     }
 }
