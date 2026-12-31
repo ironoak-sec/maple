@@ -8789,7 +8789,26 @@ fn eval_expr_inner(
             if let Some(k) = expr_key(base) {
                 let fk = format!("{k}.{field}");
                 if let Some(fv) = env.vars.get(&fk) {
-                    return fv.clone();
+                    let mut out = fv.clone();
+                    if out.hir_type.is_none()
+                        && let Some(fty) = bv
+                            .class_name
+                            .as_deref()
+                            .and_then(|cn| ctx.summaries.structs.field_type(cn, field))
+                            .or_else(|| {
+                                (ctx.language == "go")
+                                    .then(|| {
+                                        ctx.summaries
+                                            .structs
+                                            .consistent_field_type(field)
+                                            .filter(|t| matches!(t.kind, HirTypeKind::Float(_)))
+                                    })
+                                    .flatten()
+                            })
+                    {
+                        out.hir_type = Some(fty.clone());
+                    }
+                    return out;
                 }
                 if matches!(ctx.language, "c" | "cpp")
                     && let Some(ref last_u) = bv.union_last
@@ -8878,6 +8897,11 @@ fn eval_expr_inner(
                 .or_else(|| {
                     if matches!(ctx.language, "c" | "cpp") {
                         ctx.summaries.structs.unique_field_type(field)
+                    } else if ctx.language == "go" {
+                        ctx.summaries
+                            .structs
+                            .consistent_field_type(field)
+                            .filter(|t| matches!(t.kind, HirTypeKind::Float(_)))
                     } else {
                         None
                     }
@@ -11164,6 +11188,18 @@ fn eval_binary(
                 check_div_zero(ctx, &rv, env, span);
             }
             out.num = lv.num.div_iv(rv.num);
+            if let Some(ft) = lv
+                .hir_type
+                .as_ref()
+                .filter(|t| matches!(t.kind, HirTypeKind::Float(_)))
+                .or_else(|| {
+                    rv.hir_type
+                        .as_ref()
+                        .filter(|t| matches!(t.kind, HirTypeKind::Float(_)))
+                })
+            {
+                out.hir_type = Some(ft.clone());
+            }
             if matches!(ctx.language, "php" | "php_only") {
                 out.str_val = out.str_val.narrow_charset(CharSet::NUMERIC);
             }
@@ -11880,6 +11916,35 @@ fn eval_call(
         _ => (None, ""),
     };
 
+    // ECMA-262 §13.3.11 Tagged Template Literals (`tag`...${x}...``):
+    // A tagged template invokes `tag(cookedRawFragments, expr1, expr2, ...)` — static string
+    // fragments and interpolated values are passed separately rather than concatenated into a
+    // single raw string. Structurally, `callee` is followed directly by the template literal
+    // (optionally with TS `<T>` type arguments) with no `(` call parenthesis.
+    if matches!(ctx.language, "javascript" | "typescript")
+        && !is_new
+        && args.len() == 1
+        && let HirExpr::Template {
+            parts,
+            span: tpl_span,
+        } = &args[0].value
+    {
+        let between = ctx
+            .graph_file
+            .source
+            .get(callee.span().end as usize..tpl_span.start as usize)
+            .unwrap_or("(");
+        if !between.contains('(') {
+            let _ = eval_expr(callee, env, ctx);
+            for part in parts {
+                if let HirTemplatePart::Expr(e) = part {
+                    let _ = eval_expr(e, env, ctx);
+                }
+            }
+            return AbstractVal::unknown();
+        }
+    }
+
     // Unexpanded C/C++ header-macro & out-parameter array soundness.
     // Lowercase C functions taking non-array scalar/pointer variables receive them BY VALUE
     // (ISO C11 §6.3.2.1p2 UB if uninitialized — preserved for CWE-457 detection!).
@@ -12075,8 +12140,14 @@ fn eval_call(
         }
     }
 
-    // 0c. Go built-in `panic(...)` terminates the current path (Go Language Spec §Handling panics).
-    if ctx.language == "go" && recv_expr.is_none() && is_go_panic_kw(fn_name) {
+    // 0c. Go built-in `panic(...)` and package-qualified `os.Exit(...)` / `syscall.Exit(...)`
+    // terminate the current path (Go Language Spec §Handling panics; POSIX/ISO C `exit`).
+    if ctx.language == "go"
+        && ((recv_expr.is_none() && is_go_panic_kw(fn_name))
+            || (matches!(recv_expr, Some(HirExpr::Ident { .. }))
+                && args.len() == 1
+                && is_c_noreturn(&fn_name.to_ascii_lowercase())))
+    {
         env.reachable = false;
         return AbstractVal::unknown();
     }
@@ -12957,11 +13028,12 @@ fn eval_call(
             && !conv_ty.is_array()
             && matches!(
                 conv_ty.kind,
-                HirTypeKind::SignedInt(_) | HirTypeKind::UnsignedInt(_)
+                HirTypeKind::SignedInt(_) | HirTypeKind::UnsignedInt(_) | HirTypeKind::Float(_)
             )
         {
             let mut out = arg_vals[0].clone();
-            if ctx.emit_findings
+            if !matches!(conv_ty.kind, HirTypeKind::Float(_))
+                && ctx.emit_findings
                 && env.in_try_depth == 0
                 && out.parse_witness
                 && !out.checked_upper

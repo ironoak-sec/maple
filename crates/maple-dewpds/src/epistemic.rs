@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 
-use ironoak_hir::{BinOp, HirExpr, HirLiteral, IntOverflowBehavior, Span, UnaryOp};
+use ironoak_hir::{BinOp, HirExpr, HirLiteral, HirTypeKind, IntOverflowBehavior, Span, UnaryOp};
 use maple_core::axioms::is_null_ident;
 use maple_core::{AnalysisLayer, ViolationKind};
 
@@ -664,7 +664,13 @@ pub fn check_ax5a_mul_overflow(
     {
         return;
     }
-    if lv.is_unsigned || rv.is_unsigned {
+    let is_float = |v: &AbstractVal| {
+        v.float_const.is_some()
+            || v.hir_type
+                .as_ref()
+                .is_some_and(|t| matches!(t.kind, HirTypeKind::Float(_)))
+    };
+    if lv.is_unsigned || rv.is_unsigned || is_float(lv) || is_float(rv) {
         return;
     }
     let default_bits = sem.default_int_bits.unwrap_or(32);

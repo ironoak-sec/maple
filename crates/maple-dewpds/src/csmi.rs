@@ -1990,21 +1990,21 @@ fn check_shell_template_breakout_segs(
     if !is_explicit_shell_vector && !has_ctrl_op && !is_php_cmd && !is_cmd_prefix {
         return;
     }
-    // Display/log strings formatted with `" | "` separators (`f"{a} | {b}"`, `$"  {os} | {rid}"`)
-    // start with an interpolated hole rather than a literal shell command verb.
+    // Display/log/diagnostic strings formatted with `" | "` or `"; "` separators
+    // (`f"{a} | {b}"`, `` `${plan.dataRoot} is a symbolic link; use a real directory` ``)
+    // start with an interpolated hole (or backtick-quoted hole) rather than a literal
+    // shell command verb, and carry no unambiguous multi-char shell operator (`&&`, `$(`, `2>&1`).
     if !is_explicit_shell_vector && !is_php_cmd && !is_cmd_prefix {
         let first_non_ws_is_hole = segs.iter().find_map(|s| match s {
-            TemplateSeg::Lit(l) if l.trim().is_empty() => None,
+            TemplateSeg::Lit(l) if l.trim().is_empty() || l.trim() == "`" => None,
             TemplateSeg::Lit(_) => Some(false),
             TemplateSeg::Hole { .. } => Some(true),
         });
-        let has_non_pipe_ctrl = segs.iter().any(|s| match s {
-            TemplateSeg::Lit(l) => {
-                l.contains(';') || l.contains("&&") || l.contains("$(") || l.contains("2>&1")
-            }
+        let has_unambiguous_shell_op = segs.iter().any(|s| match s {
+            TemplateSeg::Lit(l) => l.contains("&&") || l.contains("$(") || l.contains("2>&1"),
             TemplateSeg::Hole { .. } => false,
         });
-        if first_non_ws_is_hole == Some(true) && !has_non_pipe_ctrl {
+        if first_non_ws_is_hole == Some(true) && !has_unambiguous_shell_op {
             return;
         }
     }
@@ -2079,6 +2079,34 @@ fn check_shell_template_breakout_segs(
     };
     if parts.next().is_none() || !valid_first {
         return;
+    }
+
+    // Unanchored English semicolon prose (`duplicate tool name "x" from integration "y"; skipping`,
+    // `lock entry for a:b@c has no pinned `sha`; re-lock to pin it`) parses as valid Bash
+    // `simple_command`s only because `;` is both a shell list separator and English punctuation.
+    // When the sole shell control operator is a bare `;` (no `|`, `&&`, `||`, `$(`, `2>&1`, `>`, `<`),
+    // suppress long flag-free, path-free prose clauses (>= 5 tokens before `;`).
+    if !is_explicit_shell_vector && !is_php_cmd && !is_cmd_prefix {
+        let has_non_semi_shell_op = segs.iter().any(|s| match s {
+            TemplateSeg::Lit(l) => {
+                l.contains('|')
+                    || l.contains("&&")
+                    || l.contains("$(")
+                    || l.contains("2>&1")
+                    || l.contains('>')
+                    || l.contains('<')
+            }
+            TemplateSeg::Hole { .. } => false,
+        });
+        if !has_non_semi_shell_op && let Some((before_semi, _)) = trimmed.split_once(';') {
+            let clause_toks: Vec<&str> = before_semi.split_whitespace().collect();
+            let has_shell_syntax = clause_toks
+                .iter()
+                .any(|t| t.starts_with('-') || t.starts_with('/'));
+            if clause_toks.len() >= 5 && !has_shell_syntax {
+                return;
+            }
+        }
     }
 
     let benign_cmds = BASH_PARSER.with(|p| {

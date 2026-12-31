@@ -11327,3 +11327,162 @@ int bad_uninit_scalar() {
         "Expected exact 1 UninitRead on `uninit_x` and 0 on std::vector/static Cache; got: {r_cpp_snd:?}"
     );
 }
+
+#[test]
+fn turenio_spec_soundness_go_exit_tagged_tpl_float_and_prose_semi() {
+    let cfg = ScanConfig::default();
+    let scan_one = |path: &str, lang: &'static str, src: &str| {
+        scan_memory(vec![(path.to_string(), lang, src.to_string())], &cfg).findings
+    };
+
+    // 1. Go `os.Exit(1)` terminates `if err != nil` branch (discharges CWE-476);
+    //    omitting `os.Exit`/`return` STILL fires CWE-476.
+    let go_exit = r#"
+package main
+
+import "os"
+
+type Cfg struct {
+    URL string
+}
+
+func loadCfg() (*Cfg, error) {
+    return nil, os.ErrInvalid
+}
+
+func goodExit() string {
+    cfg, err := loadCfg()
+    if err != nil {
+        os.Exit(1)
+    }
+    return cfg.URL
+}
+
+func badNoExit() string {
+    cfg, err := loadCfg()
+    if err != nil {
+        println(err)
+    }
+    return cfg.URL
+}
+"#;
+    let r_go_exit = scan_one("main.go", "go", go_exit);
+    assert_eq!(
+        r_go_exit
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::NullDeref)
+            .count(),
+        1,
+        "Expected exact 1 NullDeref in badNoExit and 0 in goodExit (os.Exit terminates); got: {r_go_exit:?}"
+    );
+
+    // 2. ECMA-262 §13.3.11 Tagged Template Literals (`sql`...${id}``) pass fragments & values
+    //    separately (0 SQLi FP); untagged `sql.raw(`...`)` and `db.query(`...`)` STILL fire CWE-89!
+    let ts_tpl = r#"
+export function goodTagged(tx: any, sql: any, id: string) {
+    return tx.run(sql`DELETE FROM items WHERE id = ${id}`);
+}
+
+export function badSqlRaw(tx: any, sql: any, id: string) {
+    return tx.run(sql.raw(`DELETE FROM items WHERE id = ${id}`));
+}
+
+export function badQuery(db: any, id: string) {
+    return db.query(`SELECT * FROM items WHERE id = ${id}`);
+}
+"#;
+    let r_ts_tpl = scan_one("repo.ts", "typescript", ts_tpl);
+    assert_eq!(
+        r_ts_tpl
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::SqlInjection)
+            .count(),
+        2,
+        "Expected exact 2 SQLi (badSqlRaw + badQuery) and 0 on tagged sql`...`; got: {r_ts_tpl:?}"
+    );
+
+    // 3. Go IEEE 754 `float64` multiplication must NOT fire signed-int `Ax5a-mul` (CWE-190),
+    //    while signed `int64` multiplication `if n > 0 { n * 1024 }` STILL fires CWE-190!
+    let go_float = r#"
+package main
+
+type Finding struct {
+    RiskScore float64 `json:"risk_score"`
+}
+
+func goodFloatStruct(f Finding) float64 {
+    if f.RiskScore > 0 {
+        return f.RiskScore * 100
+    }
+    return 0
+}
+
+func goodFloatDiv(total int, count int) bool {
+    if count <= 0 {
+        return false
+    }
+    mean := float64(total) / float64(count)
+    if mean > 0 && float64(total) > mean*3 {
+        return true
+    }
+    return false
+}
+
+func badSignedInt(n int64) int64 {
+    if n > 0 {
+        return n * 1024
+    }
+    return 0
+}
+"#;
+    let r_go_float = scan_one("score.go", "go", go_float);
+    assert_eq!(
+        r_go_float
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::SignedIntOverflow)
+            .count(),
+        1,
+        "Expected exact 1 SignedIntOverflow in badSignedInt and 0 on float64 mul; got: {r_go_float:?}"
+    );
+
+    // 4. Unanchored English semicolon prose (hole-prefixed or long flag-free clause) -> 0 CWE-78 FP;
+    //    explicit shell vector `["sh", "-c", cmd]` & unanchored `"echo " + x + "; ls"` STILL fire!
+    let ts_prose = r#"
+export function goodProse(plan: any, tool: any, entry: any, problems: string[], log: any) {
+    problems.push(`${plan.dataRoot} is a symbolic link; use a real directory`);
+    log(`duplicate tool name "${tool.name}" from integration "${entry.id}"; skipping`);
+}
+
+export function badShell(runner: any, cmd: string, arg: string) {
+    runner.spawn(["sh", "-c", "ls " + cmd]);
+    runner.exec("echo " + arg + "; ls");
+}
+"#;
+    let r_ts_prose = scan_one("prose.ts", "typescript", ts_prose);
+    assert_eq!(
+        r_ts_prose
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::CommandInjection)
+            .count(),
+        2,
+        "Expected exact 2 CMDi in badShell and 0 in goodProse; got: {r_ts_prose:?}"
+    );
+
+    let rs_prose = r#"
+pub fn good_rust_err(eco: &str, name: &str, ver: &str) -> Result<(), String> {
+    return Err(format!(
+        "lock entry for {}:{}@{} has no pinned `artifact-sha256`; re-lock to pin it",
+        eco, name, ver
+    ));
+}
+"#;
+    let r_rs_prose = scan_one("registry.rs", "rust", rs_prose);
+    assert_eq!(
+        r_rs_prose
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::CommandInjection)
+            .count(),
+        0,
+        "Expected 0 CMDi on Rust prose error message; got: {r_rs_prose:?}"
+    );
+}

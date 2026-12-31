@@ -134,7 +134,12 @@ impl StructSchema {
                     order_entry.push(f.name.clone());
                 }
                 if let Some(ref ty_str) = f.ty {
-                    let mut parsed = parse_type(language, ty_str);
+                    let ty_clean = if language == "go" {
+                        ty_str.split('`').next().unwrap_or(ty_str).trim()
+                    } else {
+                        ty_str.as_str()
+                    };
+                    let mut parsed = parse_type(language, ty_clean);
                     // Pre-C99 Flexible Array Member exemption on final struct field (`cap <= 1`).
                     if matches!(language, "c" | "cpp")
                         && idx == last_idx
@@ -247,6 +252,77 @@ impl StructSchema {
         }
     }
 
+    /// Fallback Go struct field-type recovery when `ironoak-hir` lowers Go `non_bracket_type`
+    /// fields with `f.ty == None` (e.g. `type Finding struct { RiskScore float64 `json:"..."` }`).
+    pub fn record_go_struct_fields_from_src(&mut self, classes: &[HirClass], source: &str) {
+        for cls in classes {
+            if cls.name.is_empty() {
+                continue;
+            }
+            let start = (cls.span.start as usize).min(source.len());
+            let end = (cls.span.end as usize).min(source.len());
+            let Some(raw) = source.get(start..end) else {
+                continue;
+            };
+            let Some(lb) = raw.find('{') else {
+                continue;
+            };
+            let Some(rb) = raw.rfind('}') else {
+                continue;
+            };
+            if rb <= lb {
+                continue;
+            }
+            let inner = &raw[lb + 1..rb];
+            let entry = self.fields.entry(cls.name.clone()).or_default();
+            let order_entry = self.field_order.entry(cls.name.clone()).or_default();
+            let mut depth = 0i32;
+            for line in inner.lines() {
+                let no_comment = line.split("//").next().unwrap_or(line);
+                let prev_depth = depth;
+                for ch in no_comment.chars() {
+                    match ch {
+                        '{' | '(' | '[' => depth += 1,
+                        '}' | ')' | ']' => depth = (depth - 1).max(0),
+                        _ => {}
+                    }
+                }
+                if prev_depth != 0 || depth != 0 {
+                    continue;
+                }
+                let clean = no_comment.split('`').next().unwrap_or(no_comment).trim();
+                if clean.is_empty() || clean.contains('(') || clean.contains('{') {
+                    continue;
+                }
+                let toks: Vec<&str> = clean.split_whitespace().collect();
+                if toks.len() < 2 {
+                    continue;
+                }
+                let ty_tok = toks[toks.len() - 1];
+                let parsed = parse_type("go", ty_tok);
+                if !parsed.is_primitive_scalar() && !parsed.is_pointer() && !parsed.is_array() {
+                    continue;
+                }
+                for name_part in &toks[..toks.len() - 1] {
+                    for fname in name_part
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if fname.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                            if !order_entry.contains(&fname.to_string()) {
+                                order_entry.push(fname.to_string());
+                            }
+                            entry
+                                .entry(fname.to_string())
+                                .or_insert_with(|| parsed.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn record_c_typedef_structs(&mut self, language: &str, top_stmts: &[HirStmt]) {
         if !matches!(language, "c" | "cpp") {
             return;
@@ -330,6 +406,25 @@ impl StructSchema {
                     return None;
                 }
                 found = Some(t);
+            }
+        }
+        found
+    }
+
+    /// Returns the declared `HirType` of `field` when at least one struct declares it
+    /// and every struct declaring `field` agrees on `(kind, pointer_depth, array_dims)`.
+    pub fn consistent_field_type(&self, field: &str) -> Option<&HirType> {
+        let mut found: Option<&HirType> = None;
+        for flds in self.fields.values() {
+            if let Some(t) = flds.get(field) {
+                match found {
+                    None => found = Some(t),
+                    Some(prev)
+                        if prev.kind == t.kind
+                            && prev.pointer_depth == t.pointer_depth
+                            && prev.array_dims == t.array_dims => {}
+                    Some(_) => return None,
+                }
             }
         }
         found
@@ -715,6 +810,8 @@ pub fn build_workspace_summary_with_contracts(
         structs.record_classes(gf.language, &gf.hir.classes);
         if gf.language == "cpp" {
             structs.record_cpp_class_fields_from_src(&gf.hir.classes, &gf.source);
+        } else if gf.language == "go" {
+            structs.record_go_struct_fields_from_src(&gf.hir.classes, &gf.source);
         }
         structs.record_c_typedef_structs(gf.language, &gf.hir.top_stmts);
         structs.record_c_union_types(gf.language, &gf.source);
@@ -1486,13 +1583,26 @@ fn expr_frees_var(expr: &HirExpr, pname: &str) -> bool {
 fn stmt_list_always_exits(stmts: &[HirStmt], language: &str) -> bool {
     for st in stmts {
         if let HirStmt::Expr {
-            expr: HirExpr::Call { callee, .. },
+            expr: HirExpr::Call { callee, args, .. },
             ..
         } = st
-            && let HirExpr::Ident { name, .. } = callee.as_ref()
-            && (is_c_noreturn(name) || (language == "go" && is_go_panic_kw(name)))
         {
-            return true;
+            match callee.as_ref() {
+                HirExpr::Ident { name, .. }
+                    if is_c_noreturn(name) || (language == "go" && is_go_panic_kw(name)) =>
+                {
+                    return true;
+                }
+                HirExpr::Field { base, field, .. }
+                    if language == "go"
+                        && matches!(base.as_ref(), HirExpr::Ident { .. })
+                        && args.len() == 1
+                        && is_c_noreturn(&field.to_ascii_lowercase()) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
         }
     }
     false
