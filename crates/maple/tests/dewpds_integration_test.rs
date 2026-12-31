@@ -11486,3 +11486,129 @@ pub fn good_rust_err(eco: &str, name: &str, ver: &str) -> Result<(), String> {
         "Expected 0 CMDi on Rust prose error message; got: {r_rs_prose:?}"
     );
 }
+
+#[test]
+fn turenio_wave2_ts_narrowing_py_pep308_cpp_stream_and_js_shorthand() {
+    let cfg = ScanConfig::default();
+    let scan_one = |path: &str, lang: &'static str, src: &str| {
+        scan_memory(vec![(path.to_string(), lang, src.to_string())], &cfg).findings
+    };
+
+    // 1. TypeScript ECMA-262 narrowing: `instanceof`, `!== undefined &&`, nested optional chain
+    //    `!a?.b?.c`, `a?.b !== c`, `a?.m()`, and non-nullable inline object type `{ a: T | undefined }`.
+    //    Unchecked nullable param dereference STILL fires CWE-476!
+    let ts_narrow = r#"
+export function goodInstanceof(target: EventTarget | null) {
+    if (!(target instanceof HTMLElement)) return false;
+    return target.isContentEditable;
+}
+
+export function goodInstanceofAnd(target: EventTarget | null) {
+    return target instanceof Element && !!target.closest("a");
+}
+
+export function goodUndefinedAnd(current: readonly string[] | undefined) {
+    return current !== undefined && current.length >= 2;
+}
+
+export function goodOptionalEq(result: { query: string; items: string[] } | undefined, query: string) {
+    if (result?.query !== query) return [];
+    return result.items;
+}
+
+export function goodNestedOpt(current: { api?: { id?: string } } | undefined) {
+    if (!current?.api?.id) return "";
+    return current.api.id;
+}
+
+export function goodOptCall(output: string | undefined) {
+    if (!output?.endsWith("\n")) return "";
+    return output.slice(0, -1);
+}
+
+export function goodObjWithNullableFields(input: { previous: string | undefined; next: string | undefined }) {
+    if (!input.next || !input.previous) return undefined;
+    return input.previous;
+}
+
+export function badUncheckedNullable(result: { items: string[] } | undefined) {
+    return result.items;
+}
+"#;
+    let r_ts = scan_one("narrow.ts", "typescript", ts_narrow);
+    assert_eq!(
+        r_ts.iter()
+            .filter(|f| f.violation() == ViolationKind::NullDeref)
+            .count(),
+        1,
+        "Expected exact 1 NullDeref in badUncheckedNullable and 0 in all narrowed TS functions; got: {r_ts:?}"
+    );
+
+    // 2. Python PEP 308 conditional expression `a / total if total else 0.0` (0 FP),
+    //    while unguarded `a / total` after `total = 0` STILL fires CWE-369!
+    let py_pep308 = r#"
+def good_ratio(evaded: int, items: list) -> float:
+    total = 0
+    for x in items:
+        total += 1
+    return evaded / total if total else 0.0
+
+def bad_ratio(evaded: int, cond: bool) -> float:
+    total = 0
+    if cond:
+        total = 5
+    return evaded / total
+"#;
+    let r_py = scan_one("ratio.py", "python", py_pep308);
+    assert_eq!(
+        r_py.iter()
+            .filter(|f| f.violation() == ViolationKind::DivisionByZero)
+            .count(),
+        1,
+        "Expected exact 1 DivByZero in bad_ratio and 0 in PEP 308 good_ratio; got: {r_py:?}"
+    );
+
+    // 3. ECMA-262 §13.2.5 shorthand object property `{ location }` (0 CWE-601 FP),
+    //    while explicit header map `{ Location: url }` STILL fires CWE-601!
+    let ts_loc = r#"
+export function goodShorthand(client: any, location: string) {
+    return client.list({ location });
+}
+
+export function badHeaderMap(res: any, url: string) {
+    return res.writeHead(302, { Location: url });
+}
+"#;
+    let r_loc = scan_one("loc.ts", "typescript", ts_loc);
+    assert_eq!(
+        r_loc
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::OpenRedirect)
+            .count(),
+        1,
+        "Expected exact 1 OpenRedirect in badHeaderMap and 0 on shorthand {{ location }}; got: {r_loc:?}"
+    );
+
+    // 4. ISO C++ `[over.oper]` stream extraction `s >> val` (0 CWE-190 FP),
+    //    while integer shift `int x = 1; x >> -1;` STILL fires CWE-190!
+    let cpp_stream = r#"
+struct InStream {};
+void good_stream(InStream &s) {
+    int val = -1;
+    s >> val;
+}
+int bad_shift(int x) {
+    int neg = -1;
+    return x >> neg;
+}
+"#;
+    let r_cpp = scan_one("stream.cpp", "cpp", cpp_stream);
+    assert_eq!(
+        r_cpp
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::SignedIntOverflow)
+            .count(),
+        1,
+        "Expected exact 1 SignedIntOverflow on bad_shift and 0 on C++ stream s >> val; got: {r_cpp:?}"
+    );
+}

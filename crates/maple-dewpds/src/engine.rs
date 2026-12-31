@@ -6427,12 +6427,16 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
             }
         }
         HirExpr::Call { callee, args, .. } => {
-            if truth
-                && !apply_m1_regex_guard(callee, args, env)
-                && !apply_const_array_allowlist_guard(callee, args, env)
-                && !is_delimited_regex_arg(args, env)
-            {
-                mark_opaque_predicate_args(callee, args, env, ctx);
+            if truth {
+                if expr_has_optional_chain(cond, &ctx.graph_file.source) {
+                    refine_chain_bases_nonnull(callee, env);
+                }
+                if !apply_m1_regex_guard(callee, args, env)
+                    && !apply_const_array_allowlist_guard(callee, args, env)
+                    && !is_delimited_regex_arg(args, env)
+                {
+                    mark_opaque_predicate_args(callee, args, env, ctx);
+                }
             }
         }
         HirExpr::Binary {
@@ -6543,7 +6547,7 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
                 );
             if right_is_not_null_pat && let Some(k) = expr_key(left) {
                 refine_null_var(&k, !truth, env);
-            } else if is_null_lit(right)
+            } else if is_null_or_js_undefined(right, ctx.language)
                 && let Some(k) = expr_key(left)
             {
                 refine_null_var(&k, is_null_branch, env);
@@ -6570,7 +6574,7 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
                         vv.go_err_maybe_nil_ptr = true;
                     }
                 }
-            } else if is_null_lit(left)
+            } else if is_null_or_js_undefined(left, ctx.language)
                 && let Some(k) = expr_key(right)
             {
                 refine_null_var(&k, is_null_branch, env);
@@ -6586,11 +6590,14 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
                     }
                 }
             } else if matches!(op, BinOp::Is | BinOp::IsNot)
-                && matches!(ctx.language, "kotlin" | "csharp" | "swift" | "python")
+                && matches!(
+                    ctx.language,
+                    "kotlin" | "csharp" | "swift" | "python" | "javascript" | "typescript" | "java"
+                )
                 && let Some(k) = expr_key(left)
             {
-                // Kotlin `other !is Alias<*>` / `value is String`, C# `x is Foo` / `x is not Foo`:
-                // matching a non-nullable type smart-casts `left` to non-null!
+                // Kotlin `other !is Alias<*>`, C# `x is Foo`, JS/TS/Java `x instanceof T`:
+                // matching a non-nullable type/constructor smart-casts `left` to non-null!
                 let rhs_src = ctx
                     .graph_file
                     .source
@@ -6602,6 +6609,22 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
                     matches!((op, truth), (BinOp::Is, true) | (BinOp::IsNot, false));
                 if !rhs_nullable && proves_nonnull {
                     refine_null_var(&k, false, env);
+                }
+            } else if matches!(op, BinOp::Eq | BinOp::Ne)
+                && matches!(ctx.language, "javascript" | "typescript")
+                && ((is_eq && truth) || (!is_eq && !truth))
+            {
+                // ECMA-262 §13.3.9: `a?.b === rhs` (or surviving branch of `if (a?.b !== rhs) return`)
+                // proves `a` is non-nullish whenever `rhs` is a non-nullish expression.
+                let right_non_nullish = !is_null_or_js_undefined(right, ctx.language)
+                    && expr_key(right).is_none_or(|ek| !env.local_nullable_vars.contains(&ek));
+                let left_non_nullish = !is_null_or_js_undefined(left, ctx.language)
+                    && expr_key(left).is_none_or(|ek| !env.local_nullable_vars.contains(&ek));
+                if expr_has_optional_chain(left, &ctx.graph_file.source) && right_non_nullish {
+                    refine_chain_bases_nonnull(left, env);
+                }
+                if expr_has_optional_chain(right, &ctx.graph_file.source) && left_non_nullish {
+                    refine_chain_bases_nonnull(right, env);
                 }
             }
 
@@ -7055,14 +7078,88 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
                 if let Some(k) = expr_key(base) {
                     refine_null_var(&k, !truth, env);
                 }
-            } else if truth && let Some(k) = expr_key(base) {
-                // Truthy field/optional-chain condition (`if (obj?.prop)` / `obj.prop ? ... : ...`)
-                // proves `obj` is non-null on the true branch!
-                refine_null_var(&k, false, env);
+            } else if truth {
+                // Truthy field/optional-chain condition (`if (obj?.a?.b)` / `obj.prop ? ... : ...`)
+                // proves every base along the chain is non-null on the true branch!
+                refine_chain_bases_nonnull(cond, env);
+            }
+        }
+        HirExpr::Index { .. } => {
+            if truth {
+                refine_chain_bases_nonnull(cond, env);
             }
         }
         HirExpr::Ident { name, .. } => {
             refine_null_var(name, !truth, env);
+            // Truthy scalar guard (`if total:`, `evaded / total if total else 0.0`, `if (n)`)
+            // excludes numeric zero in languages where `0`/`0.0` is falsy.
+            if truth
+                && matches!(
+                    ctx.language,
+                    "python" | "c" | "cpp" | "javascript" | "typescript" | "php" | "php_only"
+                )
+                && let Some(v) = env.vars.get_mut(name)
+            {
+                v.checked_nonzero = true;
+                v.is_exact_zero_float = false;
+                v.maybe_zero_fallthrough = false;
+                if v.num.must.is_some_and(|m| m.as_exact() == Some(0)) {
+                    v.num.must = None;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Returns `true` iff `expr` is a null literal/ident OR JS/TS `undefined`.
+fn is_null_or_js_undefined(expr: &HirExpr, language: &str) -> bool {
+    if is_null_lit(expr) {
+        return true;
+    }
+    if matches!(language, "javascript" | "typescript")
+        && let HirExpr::Ident { name, .. } = expr
+        && !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_lowercase())
+    {
+        return parse_type("typescript", &format!("T|{name}")).is_nullable;
+    }
+    false
+}
+
+/// Returns `true` iff `expr` uses ECMA-262 §13.3.9 optional chaining (`?.` / `?[`).
+fn expr_has_optional_chain(expr: &HirExpr, source: &str) -> bool {
+    match expr {
+        HirExpr::Field { optional: true, .. }
+        | HirExpr::Index { optional: true, .. }
+        | HirExpr::Call { optional: true, .. } => true,
+        HirExpr::Field { base, span, .. } | HirExpr::Index { base, span, .. } => {
+            source
+                .get(base.span().end as usize..span.end as usize)
+                .is_some_and(|s| s.contains("?.") || s.contains("?["))
+                || expr_has_optional_chain(base, source)
+        }
+        HirExpr::Call { callee, span, .. } => {
+            source
+                .get(callee.span().start as usize..span.end as usize)
+                .is_some_and(|s| s.contains("?.") || s.contains("?["))
+                || expr_has_optional_chain(callee, source)
+        }
+        _ => false,
+    }
+}
+
+/// Walks nested `Field` / `Index` / `Call` bases and marks each base non-null in `env`.
+fn refine_chain_bases_nonnull(expr: &HirExpr, env: &mut Env) {
+    match expr {
+        HirExpr::Field { base, .. } | HirExpr::Index { base, .. } => {
+            if let Some(k) = expr_key(base) {
+                refine_null_var(&k, false, env);
+            }
+            refine_chain_bases_nonnull(base, env);
+        }
+        HirExpr::Call { callee, .. } => {
+            refine_chain_bases_nonnull(callee, env);
         }
         _ => {}
     }
@@ -9855,8 +9952,14 @@ fn eval_expr_inner(
                     };
                     if let Some(ks) = key_owned {
                         if ctx.emit_findings {
+                            // ECMA-262 §13.2.5 shorthand property `{ location }` (`ke.span() == v_expr.span()`)
+                            // is a JS/TS data object property, never an HTTP response header map (`{ Location: url }`).
+                            let is_js_shorthand =
+                                matches!(ctx.language, "javascript" | "typescript")
+                                    && ke.span() == v_expr.span();
                             if ctx.language != "rust"
                                 && !(ctx.language == "go" && matches!(ke, HirExpr::Ident { .. }))
+                                && !is_js_shorthand
                                 && !env.host_allowlist_guarded
                                 && vv.str_val.is_direct_raw()
                             {
@@ -11289,8 +11392,17 @@ fn eval_binary(
                     HirTypeKind::SignedInt(b) | HirTypeKind::UnsignedInt(b) if b > 0 => Some(32),
                     _ => None,
                 });
+                let is_cpp_stream_extract = ctx.language == "cpp"
+                    && op == BinOp::Shr
+                    && lhs_bits.is_none()
+                    && (lv
+                        .hir_type
+                        .as_ref()
+                        .is_some_and(|t| t.kind == HirTypeKind::Named)
+                        || matches!(left, HirExpr::Binary { op: BinOp::Shr, .. }));
                 if matches!(ctx.language, "c" | "cpp")
                     && ctx.emit_findings
+                    && !is_cpp_stream_extract
                     && (shift < 0 || lhs_bits.is_some_and(|bits| shift >= bits))
                 {
                     let bits_label = lhs_bits.unwrap_or(64);
@@ -19966,6 +20078,12 @@ fn eval_polyglot_limit_expr_src(expr: &HirExpr, language: &str, source: &str) ->
 }
 
 fn normalize_hir_type(language: &str, mut ty: HirType) -> HirType {
+    if language == "typescript" && ty.is_nullable {
+        let raw_t = ty.raw.trim();
+        if !raw_t.ends_with('?') && !ts_type_has_top_level_nullish(raw_t) {
+            ty.is_nullable = false;
+        }
+    }
     if language == "csharp"
         && !ty.is_pointer()
         && !ty.is_array()
@@ -19981,6 +20099,33 @@ fn normalize_hir_type(language: &str, mut ty: HirType) -> HirType {
         }
     }
     ty
+}
+
+/// Returns `true` iff a TypeScript type string contains a depth-0 union member (outside `{}`, `<>`,
+/// `()`, `[]`) that is nullable (`null` / `undefined`), so `{ a: T | undefined }` is NOT nullable.
+fn ts_type_has_top_level_nullish(raw: &str) -> bool {
+    let mut depth = 0i32;
+    let mut seg_start = 0usize;
+    let check_seg = |seg: &str| {
+        let clean = seg.trim().trim_matches(['(', ')']).trim();
+        !clean.is_empty()
+            && clean.bytes().all(|b| b.is_ascii_lowercase())
+            && parse_type("typescript", &format!("T|{clean}")).is_nullable
+    };
+    for (i, ch) in raw.char_indices() {
+        match ch {
+            '{' | '<' | '(' | '[' => depth += 1,
+            '}' | '>' | ')' | ']' => depth = (depth - 1).max(0),
+            '|' if depth == 0 => {
+                if check_seg(&raw[seg_start..i]) {
+                    return true;
+                }
+                seg_start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    check_seg(&raw[seg_start..])
 }
 
 /// Parses field names declared inside an anonymous C/C++ local `struct { int id; int flags; }` specifier.
