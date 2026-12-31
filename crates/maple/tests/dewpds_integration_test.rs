@@ -11273,4 +11273,57 @@ def run_cmd(x):
         1,
         "Expected exact 1 CMDi in run_cmd and 0 in draw_label; got: {r_py:?}"
     );
+
+    // 5. ISO C99 §7.20.1.4 + ISO C++17 `[dcl.init]` fail-closed soundness controls:
+    //    - `std::clamp(int_var, 0, 5)` is NOT a C99 radix string parse (0 BOF FP)
+    //    - `std::vector<std::uint8_t> payload;` is a default-constructed template class (0 Uninit FP)
+    //    - `static struct` with `std::unordered_map` member is zero/default-initialized (0 Uninit FP)
+    //    - Plain uninitialized scalar `int bad;` STILL fires CWE-457!
+    let cpp_soundness = r#"
+#include <algorithm>
+#include <cstdint>
+#include <vector>
+#include <unordered_map>
+#include <string>
+
+struct Cache {
+    std::unordered_map<std::string, int> entries;
+};
+
+Cache& get_cache() {
+    static Cache c;
+    return c;
+}
+
+int safe_cpp(int clazz, const std::string& k) {
+    static constexpr int kBase[6] = {10, 20, 30, 40, 50, 60};
+    const int idx = std::clamp(clazz, 0, 5);
+    std::vector<std::uint8_t> payload;
+    auto& cache = get_cache();
+    int hit = cache.entries.count(k);
+    return kBase[idx] + static_cast<int>(payload.size()) + hit;
+}
+
+int bad_uninit_scalar() {
+    int uninit_x;
+    return uninit_x + 1;
+}
+"#;
+    let r_cpp_snd = scan_one("cpp_soundness.cpp", "cpp", cpp_soundness);
+    assert_eq!(
+        r_cpp_snd
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::BufferOverflow)
+            .count(),
+        0,
+        "`std::clamp(int, 0, 5)` must not trigger radix-parse BOF FP; got: {r_cpp_snd:?}"
+    );
+    assert_eq!(
+        r_cpp_snd
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::UninitRead)
+            .count(),
+        1,
+        "Expected exact 1 UninitRead on `uninit_x` and 0 on std::vector/static Cache; got: {r_cpp_snd:?}"
+    );
 }

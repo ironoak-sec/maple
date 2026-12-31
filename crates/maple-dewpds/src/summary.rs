@@ -2362,8 +2362,9 @@ fn split_c_field_decl(decl: &str) -> Option<(String, String)> {
     };
     let before_br = before_br.trim();
     let name_start = before_br
-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .map(|i| i + 1)
+        .char_indices()
+        .rfind(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
     let fname = before_br[name_start..].trim();
     if fname.is_empty() {

@@ -348,8 +348,9 @@ fn parse_c_int_literal(s: &str) -> Option<(i128, bool, bool)> {
         (false, s)
     };
     let suffix_start = rest
-        .rfind(|c: char| !matches!(c, 'u' | 'U' | 'l' | 'L'))
-        .map(|i| i + 1)
+        .char_indices()
+        .rfind(|&(_, c)| !matches!(c, 'u' | 'U' | 'l' | 'L'))
+        .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
     let clean = &rest[..suffix_start];
     let suffix = &rest[suffix_start..];

@@ -7289,8 +7289,9 @@ fn extract_c_else_header_switch_transducers(src: &str) -> Vec<(String, CharSet, 
         };
         let before_lp = hdr[..lp].trim_end();
         let name_start = before_lp
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map(|p| p + 1)
+            .char_indices()
+            .rfind(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map(|(p, c)| p + c.len_utf8())
             .unwrap_or(0);
         let fn_name = &before_lp[name_start..];
         if fn_name.is_empty() {
@@ -7601,8 +7602,9 @@ fn harvest_c_dispatch_tables(src: &str, rel_p: &str, out: &mut Vec<CDispatchTabl
         // Extract table identifier immediately before `[]`.
         let before = src[..lb].trim_end();
         let id_start = before
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map(|k| k + 1)
+            .char_indices()
+            .rfind(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map(|(k, c)| k + c.len_utf8())
             .unwrap_or(0);
         let tbl_name = &before[id_start..];
         if tbl_name.is_empty() {
@@ -11949,8 +11951,9 @@ fn extract_c_header_fn_name(hdr: &str) -> String {
     };
     let before = hdr[..lp].trim_end();
     let ns = before
-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .map(|p| p + 1)
+        .char_indices()
+        .rfind(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map(|(p, c)| p + c.len_utf8())
         .unwrap_or(0);
     let cand = &before[ns..];
     // Handle `PHP_FUNCTION(name)` macro headers where `name` is inside `(...)`.

@@ -3525,8 +3525,30 @@ fn exec_stmt_with_conts(
                         .source
                         .get(span.start as usize..ext_end)
                         .unwrap_or(raw);
+                    let line_start = ctx.graph_file.source[..span.start as usize]
+                        .rfind('\n')
+                        .map(|p| p + 1)
+                        .unwrap_or(0);
+                    let decl_with_prefix = ctx
+                        .graph_file
+                        .source
+                        .get(line_start..ext_end)
+                        .unwrap_or(full_raw);
+                    let decl_is_static_or_extern = decl_with_prefix
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .filter(|s| !s.is_empty())
+                        .take(4)
+                        .any(is_c_static_or_extern_kw);
+                    if decl_is_static_or_extern || full_raw.contains('=') {
+                        v.elements_uninit = false;
+                        v.may_be_uninit = false;
+                        if v.typestate == Typestate::Uninit {
+                            v.typestate = Typestate::Unknown;
+                        }
+                    }
                     if full_raw.contains('{') || full_raw.contains('(') {
                         v.elements_uninit = false;
+                        v.may_be_uninit = false;
                         if v.typestate == Typestate::Uninit {
                             v.typestate = Typestate::Unknown;
                         }
@@ -4285,7 +4307,7 @@ fn make_uninit_decl_val(
             return v;
         }
         let raw_clean = clean_type_name(raw_ty.unwrap_or(""));
-        if ctx.summaries.structs.fields.contains_key(&raw_clean) {
+        if let Some(struct_fields) = ctx.summaries.structs.fields.get(&raw_clean) {
             v.class_name = Some(raw_clean);
             if !ty.is_pointer() {
                 v.alloc_origin = if ctx.in_top_level || is_static_or_extern {
@@ -4294,7 +4316,18 @@ fn make_uninit_decl_val(
                     AllocOrigin::Stack
                 };
                 v.may_be_non_heap = true;
-                if matches!(ctx.language, "c" | "cpp") && !ctx.in_top_level && !is_static_or_extern
+                // ISO C++ `[class.base.init]` / `[dcl.init]`: fail-closed on C++ structs whose
+                // fields are unknown/empty or include template/qualified class members
+                // (`std::vector`, `std::unordered_map`, `std::mutex`, `std::string`).
+                let cpp_non_pod_or_unknown = ctx.language == "cpp"
+                    && (struct_fields.is_empty()
+                        || struct_fields.values().any(|ft| {
+                            !ft.is_pointer() && (ft.raw.contains('<') || ft.raw.contains("::"))
+                        }));
+                if matches!(ctx.language, "c" | "cpp")
+                    && !ctx.in_top_level
+                    && !is_static_or_extern
+                    && !cpp_non_pod_or_unknown
                 {
                     v.elements_uninit = true;
                 }
@@ -4316,6 +4349,8 @@ fn make_uninit_decl_val(
         } else if matches!(ctx.language, "c" | "cpp")
             && !ctx.in_top_level
             && !is_static_or_extern
+            && !ty.raw.contains('<')
+            && !raw_ty.is_some_and(|rt| rt.contains('<'))
             && (ty.is_primitive_scalar() || ty.is_pointer())
         {
             v.typestate = Typestate::Uninit;
@@ -4325,9 +4360,12 @@ fn make_uninit_decl_val(
             && !is_static_or_extern
             && ty.kind == HirTypeKind::Named
             && !ty.is_pointer()
+            && !ty.is_reference
             && !ty.is_array()
             && !ty.raw.contains('<')
             && !ty.raw.contains("::")
+            && !ty.raw.contains('&')
+            && !raw_ty.is_some_and(|rt| rt.contains('&') || rt.contains('<'))
         {
             if let Some(rt) = raw_ty {
                 let anon_fields = parse_anon_c_struct_fields(rt);
@@ -17426,6 +17464,12 @@ fn seed_cpp_typedef_decls(f_src: &str, env: &mut Env, ctx: &AnalyzeContext<'_>) 
             && !ty_tok.contains('<')
             && !ty_tok.contains("::")
             && !trimmed.contains('{')
+            && ctx.summaries.structs.fields.get(ty_tok).is_some_and(|sf| {
+                !sf.is_empty()
+                    && !sf.values().any(|ft| {
+                        !ft.is_pointer() && (ft.raw.contains('<') || ft.raw.contains("::"))
+                    })
+            })
         {
             let mut av = AbstractVal::unknown();
             av.hir_type = Some(parsed);
@@ -20146,7 +20190,21 @@ fn maybe_apply_w2a_strict(
             .as_ref()
             .is_some_and(|t| t.is_array() && t.kind == HirTypeKind::Char)
         && !(is_unsigned_target && args.len() == 1);
+    // ISO C99 §7.20.1.4: 3-arg radix parse `fn(str, NULL, radix)` only parses a string/char buffer,
+    // never a numeric scalar (e.g. `std::clamp(int_var, 0, 5)`).
+    let buf_is_numeric_scalar = buf_v.hir_type.as_ref().is_some_and(|t| {
+        !t.is_pointer()
+            && !t.is_array()
+            && matches!(
+                t.kind,
+                HirTypeKind::SignedInt(_)
+                    | HirTypeKind::UnsignedInt(_)
+                    | HirTypeKind::Float(_)
+                    | HirTypeKind::Bool
+            )
+    });
     let w2a_radix_ext = is_c99_radix_str_parse
+        && !buf_is_numeric_scalar
         && (is_unsigned_target || language == "cpp")
         && buf_v.str_val.as_const().is_none()
         && buf_v.num.as_exact().is_none();
@@ -22248,6 +22306,17 @@ fn try_exec_cpp_unresolved_scalar_init(raw: &str, env: &mut Env, ctx: &AnalyzeCo
         if is_radix3 {
             let src_name = args_v[0].split('.').next().unwrap_or("").trim();
             if let Some(sv) = env.vars.get(src_name)
+                && !sv.hir_type.as_ref().is_some_and(|t| {
+                    !t.is_pointer()
+                        && !t.is_array()
+                        && matches!(
+                            t.kind,
+                            HirTypeKind::SignedInt(_)
+                                | HirTypeKind::UnsignedInt(_)
+                                | HirTypeKind::Float(_)
+                                | HirTypeKind::Bool
+                        )
+                })
                 && sv.str_val.as_const().is_none()
                 && sv.str_val.is_sql_ldap_xpath_raw()
                 && !sv.str_val.passed_opaque_call()
