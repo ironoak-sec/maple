@@ -18,7 +18,7 @@ use std::time::Instant;
 use ironoak_hir::{BinOp, HirExpr, HirFn, HirLiteral, HirStmt, HirTarget, Span, UnaryOp};
 use maple_core::{
     AnalysisLayer, CertificationMint, CodeGraph, Finding, GraphFile, ProofCertificate, ScanConfig,
-    ScanReport, ViolationKind, build_from_memory, detect_language, is_test_path,
+    ScanReport, ViolationKind, build_from_memory, detect_language, is_excluded_path, is_test_path,
 };
 
 use crate::analyze_graph;
@@ -177,6 +177,9 @@ pub fn diff_repo(
     for line in stdout.lines() {
         let rel = line.trim().replace('\\', "/");
         if rel.is_empty() {
+            continue;
+        }
+        if is_excluded_path(&rel, cfg) {
             continue;
         }
         if !cfg.include_tests && is_test_path(&rel) {

@@ -124,7 +124,11 @@ impl HeaderTable {
         while i < bytes.len() {
             if bytes[i] == b'{' {
                 // Only inspect top-level / type blocks preceded by `struct` or `union` keyword tokens.
-                let prefix = &src[i.saturating_sub(64)..i];
+                let mut start = i.saturating_sub(64);
+                while start < i && !src.is_char_boundary(start) {
+                    start += 1;
+                }
+                let prefix = &src[start..i];
                 if has_struct_keyword(prefix)
                     && let Some(close) = find_matching_brace(bytes, i)
                 {
@@ -271,4 +275,20 @@ fn parse_c_int_literal(raw: &str) -> Option<i128> {
         s.parse::<i128>().ok()?
     };
     Some(if neg { -val } else { val })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_multibyte_comment_before_struct_does_not_panic() {
+        // Place a 3-byte UTF-8 em-dash `'—'` straddling the `i - 64` byte offset before `{`.
+        let src = format!(
+            "// {} header comment with em-dash\nstruct Packet {{\n    int buf[16];\n}};\n",
+            "a".repeat(30) + "—" + &"b".repeat(30)
+        );
+        let table = HeaderTable::build(&[("pkt.h".to_string(), "c", src)]);
+        assert_eq!(table.field_capacity("buf"), Some(16));
+    }
 }

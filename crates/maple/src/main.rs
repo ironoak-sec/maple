@@ -69,6 +69,32 @@ fn run_scan(args: &[String]) {
             }
             "--strict-oom" => cfg.strict_oom = true,
             "--include-tests" => cfg.include_tests = true,
+            "--exclude-dir" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --exclude-dir requires a directory name or path");
+                    process::exit(2);
+                }
+                for item in args[i].split(',') {
+                    let s = item.trim();
+                    if !s.is_empty() {
+                        cfg.exclude_dirs.push(s.to_string());
+                    }
+                }
+            }
+            "--exclude" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --exclude requires a path or pattern");
+                    process::exit(2);
+                }
+                for item in args[i].split(',') {
+                    let s = item.trim();
+                    if !s.is_empty() {
+                        cfg.exclude_paths.push(s.to_string());
+                    }
+                }
+            }
             "-h" | "--help" => {
                 print_usage();
                 return;
@@ -157,6 +183,32 @@ fn run_diff(args: &[String]) {
             }
             "--strict-oom" => cfg.strict_oom = true,
             "--include-tests" => cfg.include_tests = true,
+            "--exclude-dir" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --exclude-dir requires a directory name or path");
+                    process::exit(2);
+                }
+                for item in args[i].split(',') {
+                    let s = item.trim();
+                    if !s.is_empty() {
+                        cfg.exclude_dirs.push(s.to_string());
+                    }
+                }
+            }
+            "--exclude" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --exclude requires a path or pattern");
+                    process::exit(2);
+                }
+                for item in args[i].split(',') {
+                    let s = item.trim();
+                    if !s.is_empty() {
+                        cfg.exclude_paths.push(s.to_string());
+                    }
+                }
+            }
             "-h" | "--help" => {
                 print_usage();
                 return;
@@ -264,6 +316,8 @@ fn print_usage() {
            -o, --output <file>              Write report to file instead of stdout\n\
            --workers <N>                    Worker thread count (default: auto)\n\
            --strict-oom                     Report unchecked malloc NULL dereferences\n\
-           --include-tests                  Include test files"
+           --include-tests                  Include auto-detected test files & directories\n\
+           --exclude-dir <dir>              Exclude directory name/path (repeatable, comma-separated)\n\
+           --exclude <pattern>              Exclude path/glob pattern with `*` (repeatable, comma-separated)"
     );
 }

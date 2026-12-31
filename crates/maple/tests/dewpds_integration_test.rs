@@ -11197,3 +11197,80 @@ $f = floatval($raw);
         r_proc.findings
     );
 }
+
+#[test]
+fn dogfood_git_lan_fp_controls_html_float_cpp_init_and_display_pipe() {
+    // 1. W3C HTML5 §13.2.5.6: `<384-bit EC ... only ...>` starts with a digit, NOT an HTML tag.
+    let html_non_tag = r#"<!doctype html><html><body><script>
+const item = { threat: "NSA deprecates <384-bit EC immediately (only post-quantum allowed)>" };
+</script></body></html>"#;
+    let r_html = scan_one("arch.html", "html", html_non_tag);
+    assert!(
+        r_html.is_empty(),
+        "Non-alpha `<384-bit>` in prose must yield 0 XSS FPs; got: {r_html:?}"
+    );
+
+    // 2. Float `> 0.0` guard discharges exact-zero `div-by-zero` after `0.0` initialization.
+    let rs_float_guard = r#"
+pub fn blend(pts: &[(f64, f64)]) -> f64 {
+    let mut w_sum = 0.0;
+    let mut t_sum = 0.0;
+    for &(t, w) in pts {
+        w_sum += w;
+        t_sum += t * w;
+    }
+    if w_sum > 0.0 {
+        t_sum / w_sum
+    } else {
+        0.0
+    }
+}
+"#;
+    let r_flt = scan_one("forecast.rs", "rust", rs_float_guard);
+    assert_eq!(
+        r_flt
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::DivisionByZero)
+            .count(),
+        0,
+        "Guarded `if w_sum > 0.0 {{ t_sum / w_sum }}` must yield 0 DivisionByZero FPs; got: {r_flt:?}"
+    );
+
+    // 3. ISO C++11 [dcl.init.list]: `out = {};` value-initializes a struct, NOT a 0-capacity array.
+    let cpp_empty_init = r#"
+struct Def { int index; float scale; };
+void fill(Def& out, int idx) {
+    out = {};
+    out.index = idx;
+    out.scale = 1.0f;
+}
+"#;
+    let r_cpp = scan_one("render.cpp", "cpp", cpp_empty_init);
+    assert_eq!(
+        r_cpp
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::BufferOverflow)
+            .count(),
+        0,
+        "C++ `out = {{}}; out.index = idx;` must yield 0 BufferOverflow FPs; got: {r_cpp:?}"
+    );
+
+    // 4. Pipe-delimited UI/log string starting with hole (`f"{a} | {b}"`) yields 0 CMDi FP,
+    //    while literal command prefix (`f"cat {x} | grep ok"`) still fires CMDi TP.
+    let py_pipe = r#"
+def draw_label(a, b, draw):
+    draw.text((0, 0), f"{a} | {b} | status")
+
+def run_cmd(x):
+    import os
+    os.system(f"cat {x} | grep ok")
+"#;
+    let r_py = scan_one("preview.py", "python", py_pipe);
+    assert_eq!(
+        r_py.iter()
+            .filter(|f| f.violation() == ViolationKind::CommandInjection)
+            .count(),
+        1,
+        "Expected exact 1 CMDi in run_cmd and 0 in draw_label; got: {r_py:?}"
+    );
+}

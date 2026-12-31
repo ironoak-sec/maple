@@ -1474,8 +1474,11 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
                 && let Some(rel_end) = source[i + 3..].find("]>")
             {
                 let after_pos = i + 3 + rel_end + 2;
-                let tail_lo =
-                    source[after_pos..source.len().min(after_pos + 256)].to_ascii_lowercase();
+                let mut tail_end = source.len().min(after_pos + 256);
+                while tail_end > after_pos && !source.is_char_boundary(tail_end) {
+                    tail_end -= 1;
+                }
+                let tail_lo = source[after_pos..tail_end].to_ascii_lowercase();
                 let first_tag = tail_lo.split('>').next().unwrap_or("");
                 if tail_lo.starts_with('<')
                     && !tail_lo.starts_with("</")
@@ -1531,7 +1534,11 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
         }
         // W3C HTML5 malformed `<%3c...>` / `<<script` / `<script<` / `<script&` obfuscated tag-open injection.
         if i + 3 < n && bytes[i + 1] == b'%' {
-            let dec_head = decode_percent_encoding(&source[i + 1..n.min(i + 128)], false);
+            let mut dec_end = n.min(i + 128);
+            while dec_end > i + 1 && !source.is_char_boundary(dec_end) {
+                dec_end -= 1;
+            }
+            let dec_head = decode_percent_encoding(&source[i + 1..dec_end], false);
             let dh_lo = dec_head.to_ascii_lowercase();
             if dh_lo.starts_with('<')
                 && (has_inline_on_handler(&dh_lo) || dh_lo.contains("javascript:"))
@@ -1551,7 +1558,11 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
             }
         }
         if i + 1 < n && bytes[i + 1] == b'<' {
-            let rest_lo = source[i + 1..n.min(i + 16)].to_ascii_lowercase();
+            let mut rest_end = n.min(i + 16);
+            while rest_end > i + 1 && !source.is_char_boundary(rest_end) {
+                rest_end -= 1;
+            }
+            let rest_lo = source[i + 1..rest_end].to_ascii_lowercase();
             if rest_lo.starts_with("<script") {
                 let sp = Span::new(i as u32, n.min(i + 16) as u32);
                 out.push(RawFinding {
@@ -1569,13 +1580,14 @@ fn check_standalone_html_doc(source: &str, out: &mut Vec<RawFinding>) {
         let tag_start = i;
         let is_close = i + 1 < n && bytes[i + 1] == b'/';
         let name_start = if is_close { i + 2 } else { i + 1 };
-        let mut j = name_start;
-        while j < n && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'-' | b':')) {
-            j += 1;
-        }
-        if j == name_start {
+        // W3C HTML5 §13.2.5.6 / §13.2.5.7: valid start/end tag names MUST begin with ASCII alpha.
+        if name_start >= n || !bytes[name_start].is_ascii_alphabetic() {
             i += 1;
             continue;
+        }
+        let mut j = name_start + 1;
+        while j < n && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'-' | b':')) {
+            j += 1;
         }
         let tag_lower = source[name_start..j].to_ascii_lowercase();
         let tag_local = tag_lower.rsplit(':').next().unwrap_or(&tag_lower);

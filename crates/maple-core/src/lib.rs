@@ -27,7 +27,8 @@ pub use headers::{HeaderTable, MacroBound};
 pub use sarif::{format_json, format_sarif, format_text};
 pub use workspace::{
     CodeGraph, DEFAULT_SKIP_DIRS, GraphFile, RawDoc, ScanConfig, build_from_memory,
-    build_from_path, build_from_paths, chunk_paths, collect_paths, detect_language, is_test_path,
+    build_from_path, build_from_paths, chunk_paths, collect_paths, detect_language,
+    is_excluded_dir, is_excluded_path, is_test_path,
 };
 
 /// Architectural layer that certified a finding.

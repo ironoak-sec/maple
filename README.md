@@ -26,8 +26,11 @@ Instead of maintaining tens of thousands of framework, library, and stdlib taint
 # Build single static release binary (zero third-party dependencies)
 cargo build --release -p maple --bin maple
 
-# Scan a repository (text, json, or GitHub Code Scanning SARIF 2.1.0)
+# Scan a repository (auto-excludes test files/dirs; optional --exclude-dir / --exclude)
 ./target/release/maple scan /path/to/repo -f sarif -o maple.sarif
+
+# Exclude extra directories or wildcard patterns
+./target/release/maple scan /path/to/repo --exclude-dir fixtures,scripts --exclude '*.generated.cs'
 
 # Differential PR-mode scan against a base git ref (Delta-WPDS)
 ./target/release/maple diff /path/to/repo --base origin/main -f sarif -o diff.sarif
@@ -54,9 +57,9 @@ cargo build --release -p maple --bin maple
   - `owasp_python` (`1,230` cases): **`22.1%` TPR | `0.3%` FPR (`2` FP) | `98.0%` Precision | `+21.9%` Youden** | `batou_cve`: **`21.3%` TPR | `+19.1%` Youden** | `castle_c250`: **`30.0%` TPR | `+19.0%` Youden** | `ironoak_kotlin` (`140` cases): **`18.6%` TPR | `0.0%` FPR | `+18.6%` Youden** | `sven_cve` (`1,598` real CVEs): **`21.1%` TPR | `+17.4%` Youden** | `batou_bench` (`996` cases): **`19.9%` TPR | `+16.5%` Youden**
 
 ### 36 Production Open-Source Frameworks Across All 12 Languages
-- **40,055 files / 115,868+ functions scanned (`0` crashes, `0` timeouts): `471` total alerts (`0.0118` alerts/file; `0` delta on 33/36 frameworks, `+9` across `wordpress +7`, `symfony +1`, `cakephp +1`).**
-- **Exact `0` alerts** on 15 major frameworks: `fmt` (C++), `axum` & `ironoak` (Rust), `gin`, `gorm` & `echo` (Go), `fastapi` & `starlette` (Python), `express`, `fastify` & `koa` (JS/TS), `slim` (PHP), `spring-petclinic` (Java), `carter` (C#), `sinatra` (Ruby).
-- **1–11 alerts** across thousands of files on `cjson` (`1`), `nancy` (`1`), `fiber` (`2`), `struts` (`2` / 851 files), `tornado` (`3`), `laravel` (`4` / 1,839 files), `javalin` (`5`), `rails` (`5` / 1,669 files), `vapor` (`5`), `codeigniter4` (`7`), `dapper` (`9`), `libevent` (`11`).
+- **39,557 non-test files / 115,000+ functions scanned (`0` crashes, `0` timeouts): `461` total alerts (`0.0117` alerts/file; `-10` vs Loop 36).**
+- **Exact `0` alerts** on **16** major frameworks: `cjson` (C), `fmt` (C++), `axum` & `ironoak` (Rust), `gin`, `gorm` & `echo` (Go), `fastapi` & `starlette` (Python), `express`, `fastify` & `koa` (JS/TS), `slim` (PHP), `spring-petclinic` (Java), `carter` (C#), `sinatra` (Ruby).
+- **1–11 alerts** across thousands of files on `fiber` (`1`), `nancy` (`1`), `struts` (`2` / 851 files), `tornado` (`3`), `laravel` (`4` / 1,839 files), `javalin` (`5`), `rails` (`5` / 1,669 files), `vapor` (`5`), `codeigniter4` (`7`), `dapper` (`9`), `libevent` (`11`).
 
 ---
 

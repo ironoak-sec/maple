@@ -6581,6 +6581,7 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
                 } else if let Some(v) = env.vars.get_mut(&k) {
                     if c == 0 {
                         v.checked_nonzero = true;
+                        v.is_exact_zero_float = false;
                         v.maybe_zero_fallthrough = false;
                         if v.is_unsigned {
                             v.may_hit_type_min = false;
@@ -6617,6 +6618,7 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
                 } else if let Some(v) = env.vars.get_mut(&k) {
                     if c == 0 {
                         v.checked_nonzero = true;
+                        v.is_exact_zero_float = false;
                         v.maybe_zero_fallthrough = false;
                         if v.is_unsigned {
                             v.may_hit_type_min = false;
@@ -6718,6 +6720,26 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
             }
 
             let eff_op = if truth { *op } else { invert_cmp(*op) };
+            let float_lit_val = |e: &HirExpr| -> Option<f64> {
+                match e {
+                    HirExpr::Lit {
+                        value: HirLiteral::Float(f),
+                        ..
+                    } => Some(*f),
+                    HirExpr::Unary {
+                        op: UnaryOp::Neg,
+                        operand,
+                        ..
+                    } => match operand.as_ref() {
+                        HirExpr::Lit {
+                            value: HirLiteral::Float(f),
+                            ..
+                        } => Some(-*f),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            };
             if let Some(k) = expr_key(left) {
                 if let Some(c) =
                     eval_pure_const_num(right, env, ctx.macros, ctx.language).or_else(|| {
@@ -6725,6 +6747,28 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
                     })
                 {
                     apply_numeric_refinement(&k, eff_op, c, env);
+                } else if let Some(fv) = float_lit_val(right) {
+                    let v = env.vars.entry(k).or_default();
+                    let excludes_zero = match eff_op {
+                        BinOp::Gt => fv >= 0.0,
+                        BinOp::Ge => fv > 0.0,
+                        BinOp::Lt => fv <= 0.0,
+                        BinOp::Le => fv < 0.0,
+                        _ => false,
+                    };
+                    if excludes_zero {
+                        v.checked_nonzero = true;
+                        v.is_exact_zero_float = false;
+                        v.maybe_zero_fallthrough = false;
+                        if v.num.must.is_some_and(|m| m.as_exact() == Some(0)) {
+                            v.num.must = None;
+                        }
+                    }
+                    match eff_op {
+                        BinOp::Lt | BinOp::Le => v.checked_upper = true,
+                        BinOp::Gt | BinOp::Ge => v.checked_lower_nonneg = true,
+                        _ => {}
+                    }
                 } else {
                     let v = env.vars.entry(k).or_default();
                     match eff_op {
@@ -6740,6 +6784,29 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
                     })
                 {
                     apply_numeric_refinement(&k, flip_cmp(eff_op), c, env);
+                } else if let Some(fv) = float_lit_val(left) {
+                    let flipped = flip_cmp(eff_op);
+                    let v = env.vars.entry(k).or_default();
+                    let excludes_zero = match flipped {
+                        BinOp::Gt => fv >= 0.0,
+                        BinOp::Ge => fv > 0.0,
+                        BinOp::Lt => fv <= 0.0,
+                        BinOp::Le => fv < 0.0,
+                        _ => false,
+                    };
+                    if excludes_zero {
+                        v.checked_nonzero = true;
+                        v.is_exact_zero_float = false;
+                        v.maybe_zero_fallthrough = false;
+                        if v.num.must.is_some_and(|m| m.as_exact() == Some(0)) {
+                            v.num.must = None;
+                        }
+                    }
+                    match flipped {
+                        BinOp::Lt | BinOp::Le => v.checked_upper = true,
+                        BinOp::Gt | BinOp::Ge => v.checked_lower_nonneg = true,
+                        _ => {}
+                    }
                 } else {
                     let v = env.vars.entry(k).or_default();
                     match flip_cmp(eff_op) {
@@ -7078,6 +7145,8 @@ fn apply_numeric_refinement(k: &str, op: BinOp, c: i128, env: &mut Env) {
             if c > 0 {
                 v.checked_lower_gt_zero = true;
                 v.checked_nonzero = true;
+                v.is_exact_zero_float = false;
+                v.maybe_zero_fallthrough = false;
                 v.may_hit_type_min = false;
             }
             Interval::range(c, INF)
@@ -7090,6 +7159,8 @@ fn apply_numeric_refinement(k: &str, op: BinOp, c: i128, env: &mut Env) {
             if c >= 0 {
                 v.checked_lower_gt_zero = true;
                 v.checked_nonzero = true;
+                v.is_exact_zero_float = false;
+                v.maybe_zero_fallthrough = false;
             }
             Interval::range(c.saturating_add(1), INF)
         }
@@ -7104,6 +7175,8 @@ fn apply_numeric_refinement(k: &str, op: BinOp, c: i128, env: &mut Env) {
             if c <= 0 {
                 v.checked_upper_lt_zero = true;
                 v.checked_nonzero = true;
+                v.is_exact_zero_float = false;
+                v.maybe_zero_fallthrough = false;
             }
             Interval::range(NEG_INF, c.saturating_sub(1))
         }
@@ -9662,7 +9735,12 @@ fn eval_expr_inner(
             let mut out = AbstractVal::unknown();
             out.typestate = Typestate::Live {
                 cap_bytes: None,
-                cap_elems: Some(DualInterval::exact(elements.len() as i128)),
+                // ISO C++11 [dcl.init.list]: empty `{}` value-initializes structs/scalars, not a 0-capacity array.
+                cap_elems: if matches!(ctx.language, "c" | "cpp") && elements.is_empty() {
+                    None
+                } else {
+                    Some(DualInterval::exact(elements.len() as i128))
+                },
                 elem_size: None,
                 is_stack: true,
                 pointee_var: None,
@@ -19422,7 +19500,9 @@ fn check_signed_overflow(
 }
 
 fn check_div_zero(ctx: &mut AnalyzeContext<'_>, denom: &AbstractVal, env: &Env, span: Span) {
-    if denom.is_exact_zero_float || denom.num.must.is_some_and(|m| m.as_exact() == Some(0)) {
+    if !denom.checked_nonzero
+        && (denom.is_exact_zero_float || denom.num.must.is_some_and(|m| m.as_exact() == Some(0)))
+    {
         ctx.findings.push(RawFinding {
             layer: AnalysisLayer::CoreDualWpds,
             violation: ViolationKind::DivisionByZero,

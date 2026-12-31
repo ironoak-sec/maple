@@ -35,6 +35,12 @@ pub struct ScanConfig {
     pub max_workers: usize,
     pub include_tests: bool,
     pub strict_oom: bool,
+    /// User-supplied directory basenames or relative directory prefixes to exclude
+    /// (e.g. `"fixtures"`, `"scripts/WatchProbe"`, `"MyApp.IntegrationTests"`).
+    pub exclude_dirs: Vec<String>,
+    /// User-supplied path/file exclusion patterns supporting `*` wildcards, path prefixes,
+    /// or basenames (e.g. `"*.generated.cs"`, `"tools/*"`, `"mocks"`).
+    pub exclude_paths: Vec<String>,
     /// When scanning a huge multi-track directory (> `chunk_threshold` files),
     /// stream directory-grouped chunks of `chunk_size` files to bound peak RSS.
     pub chunk_threshold: usize,
@@ -50,6 +56,8 @@ impl Default for ScanConfig {
             max_workers: 0,
             include_tests: false,
             strict_oom: false,
+            exclude_dirs: Vec::new(),
+            exclude_paths: Vec::new(),
             chunk_threshold: 4_000,
             chunk_size: 1_500,
             contracts: None,
@@ -212,17 +220,222 @@ pub fn detect_language(path: &Path) -> Option<&'static str> {
     Language::name_for_path(path)
 }
 
-/// Returns `true` iff a relative path looks like a unit-test file (excluded unless `include_tests`).
+/// Splits a path segment or file stem into lowercase word tokens on `.`, `_`, `-`, and
+/// CamelCase boundaries (e.g. `PathExtensionsTests` -> `["path", "extensions", "tests"]`).
+fn split_path_tokens(s: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if matches!(ch, '.' | '_' | '-' | ' ') {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let is_camel_split = idx > 0
+            && ch.is_ascii_uppercase()
+            && (chars[idx - 1].is_ascii_lowercase()
+                || chars[idx - 1].is_ascii_digit()
+                || (chars[idx - 1].is_ascii_uppercase()
+                    && chars.get(idx + 1).is_some_and(char::is_ascii_lowercase)));
+        if is_camel_split && !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+        cur.push(ch.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+/// Returns `true` iff a single directory name looks like a test directory (e.g. `test`,
+/// `tests`, `__tests__`, `testing`, `testdata`, `Kavita.Common.Tests`, `unit_tests`, or
+/// top-level `spec`/`specs`).
+fn is_test_dir_segment(seg: &str, depth: usize) -> bool {
+    let trimmed = seg.trim_matches('_').to_ascii_lowercase();
+    if matches!(trimmed.as_str(), "test" | "tests" | "testing" | "testdata") {
+        return true;
+    }
+    if depth == 0 && matches!(trimmed.as_str(), "spec" | "specs") {
+        return true;
+    }
+    let toks = split_path_tokens(seg);
+    if toks.len() >= 2 {
+        let first = toks.first().map(String::as_str).unwrap_or("");
+        let last = toks.last().map(String::as_str).unwrap_or("");
+        if matches!(first, "test" | "tests") || matches!(last, "test" | "tests" | "specs") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` iff a relative path looks like a unit/integration test file or resides
+/// inside a test directory across all supported language conventions (excluded unless `include_tests`).
 pub fn is_test_path(rel_path: &str) -> bool {
-    let lower = rel_path.to_ascii_lowercase();
-    lower.contains("/tests/")
-        || lower.starts_with("tests/")
-        || lower.contains("/test/")
-        || lower.starts_with("test/")
-        || lower.contains("/test_")
-        || lower.ends_with("_test.py")
-        || lower.ends_with("_test.go")
-        || lower.ends_with("_test.rs")
+    let norm = rel_path.replace('\\', "/");
+    let trimmed = norm.trim_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return false;
+    }
+    let (dirs, file_name) = (&parts[..parts.len() - 1], parts[parts.len() - 1]);
+    for (depth, dir) in dirs.iter().enumerate() {
+        if is_test_dir_segment(dir, depth) {
+            return true;
+        }
+    }
+
+    let lower_file = file_name.to_ascii_lowercase();
+    if lower_file.ends_with("_spec.rb") {
+        return true;
+    }
+    let stem = file_name
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(file_name);
+    let stem_lo = stem.to_ascii_lowercase();
+    if matches!(stem_lo.as_str(), "test" | "tests")
+        || stem_lo.ends_with(".spec")
+        || stem_lo.ends_with("-spec")
+    {
+        return true;
+    }
+
+    let toks = split_path_tokens(stem);
+    if toks.len() >= 2 {
+        let first = toks.first().map(String::as_str).unwrap_or("");
+        let last = toks.last().map(String::as_str).unwrap_or("");
+        if matches!(first, "test" | "tests") || matches!(last, "test" | "tests") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Simple wildcard matcher supporting `*` (matches any sequence of characters).
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn normalize_excl(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_matches('/')
+        .to_string()
+}
+
+/// Returns `true` iff a directory (`rel_dir` relative to scan root, basename `dir_name`)
+/// matches any user-configured `--exclude-dir` or `--exclude` rule.
+pub fn is_excluded_dir(rel_dir: &str, dir_name: &str, cfg: &ScanConfig) -> bool {
+    let rel = normalize_excl(rel_dir);
+    for raw in &cfg.exclude_dirs {
+        let pat = normalize_excl(raw);
+        if pat.is_empty() {
+            continue;
+        }
+        if pat.contains('*') {
+            if wildcard_match(&pat, dir_name) || wildcard_match(&pat, &rel) {
+                return true;
+            }
+        } else if pat.contains('/') {
+            if rel == pat || rel.starts_with(&format!("{pat}/")) {
+                return true;
+            }
+        } else if dir_name == pat || rel == pat {
+            return true;
+        }
+    }
+    for raw in &cfg.exclude_paths {
+        let pat = normalize_excl(raw);
+        if pat.is_empty() {
+            continue;
+        }
+        if pat.contains('*') {
+            if wildcard_match(&pat, dir_name) || wildcard_match(&pat, &rel) {
+                return true;
+            }
+        } else if pat.contains('/') {
+            if rel == pat || rel.starts_with(&format!("{pat}/")) {
+                return true;
+            }
+        } else if dir_name == pat || rel == pat {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` iff a relative file path matches any user-configured `--exclude-dir`
+/// or `--exclude` rule.
+pub fn is_excluded_path(rel_path: &str, cfg: &ScanConfig) -> bool {
+    if cfg.exclude_dirs.is_empty() && cfg.exclude_paths.is_empty() {
+        return false;
+    }
+    let rel = normalize_excl(rel_path);
+    let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return false;
+    }
+    let file_name = parts[parts.len() - 1];
+    let dirs = &parts[..parts.len() - 1];
+    let mut prefix = String::new();
+    for dir in dirs {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(dir);
+        if is_excluded_dir(&prefix, dir, cfg) {
+            return true;
+        }
+    }
+    for raw in &cfg.exclude_paths {
+        let pat = normalize_excl(raw);
+        if pat.is_empty() {
+            continue;
+        }
+        if pat.contains('*') {
+            if wildcard_match(&pat, &rel) || wildcard_match(&pat, file_name) {
+                return true;
+            }
+        } else if pat.contains('/') {
+            if rel == pat || rel.starts_with(&format!("{pat}/")) {
+                return true;
+            }
+        } else if file_name == pat || rel == pat {
+            return true;
+        }
+    }
+    false
 }
 
 /// Collects all supported file paths under `root`, grouped by parent directory for chunked streaming.
@@ -256,10 +469,22 @@ pub fn collect_paths(
                 continue;
             }
             if p.is_dir() {
-                if let Some(name) = p.file_name().and_then(|n| n.to_str())
-                    && skip.contains(name)
-                {
-                    continue;
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if skip.contains(name) {
+                        continue;
+                    }
+                    let rel_dir = p
+                        .strip_prefix(root)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if is_excluded_dir(&rel_dir, name, cfg) {
+                        continue;
+                    }
+                    let depth = rel_dir.matches('/').count();
+                    if !cfg.include_tests && is_test_dir_segment(name, depth) {
+                        continue;
+                    }
                 }
                 stack.push(p);
             } else if p.is_file()
@@ -272,6 +497,9 @@ pub fn collect_paths(
                     .unwrap_or(&p)
                     .to_string_lossy()
                     .replace('\\', "/");
+                if is_excluded_path(&rel, cfg) {
+                    continue;
+                }
                 if !cfg.include_tests && is_test_path(&rel) {
                     continue;
                 }
@@ -1052,4 +1280,94 @@ fn recover_cpp_namespace_hir(src: &str) -> Option<HirFile> {
     let tree2 = parser.parse(&masked_str).ok()?;
     let hir2 = lower_to_hir("cpp", &tree2, &masked_str);
     (!hir2.functions.is_empty() || !hir2.classes.is_empty()).then_some(hir2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polyglot_test_path_auto_detection_positive_and_negative() {
+        // Positive: directories & filenames across ecosystems
+        for p in [
+            "tests/foo.rs",
+            "src/tests/bar.py",
+            "pkg/test/baz.go",
+            "UI/Web/__tests__/app.ts",
+            "Kavita.Common.Tests/Extensions/PathExtensionsTests.cs",
+            "Kavita.Server.Tests/Middleware/ClientInfoMiddlewareTests.cs",
+            "MyApp.UnitTests/Auth.cs",
+            "pkg/testdata/fixture.go",
+            "spec/models/user_spec.rb",
+            "src/foo_test.go",
+            "src/foo_test.rs",
+            "src/foo_test.py",
+            "src/test_auth.py",
+            "src/UserControllerTest.java",
+            "src/AuthTests.swift",
+            "src/ParserTest.php",
+            "src/ServiceTest.kt",
+            "src/parser_test.cpp",
+            "UI/app.spec.ts",
+            "UI/app.e2e-spec.ts",
+            "UI/app.test.tsx",
+            "app/tests.py",
+            "src/TestHelper.java",
+        ] {
+            assert!(
+                is_test_path(p),
+                "expected `{p}` to be detected as a test path"
+            );
+        }
+
+        // Negative: production source files that contain "test" or "spec" as substrings/specs
+        for p in [
+            "src/latest.rs",
+            "src/contest.py",
+            "pkg/attestation.go",
+            "src/inspector.ts",
+            "src/spec.ts",
+            "src/openapi_spec.py",
+            "src/api_spec.go",
+            "src/spec/protocol.rs",
+            "src/main.rs",
+            "Kavita.Services/BookService.cs",
+            "UI/Web/src/app/admin/manage-users.component.ts",
+        ] {
+            assert!(
+                !is_test_path(p),
+                "expected production path `{p}` NOT to be excluded as a test path"
+            );
+        }
+    }
+
+    #[test]
+    fn exclude_dir_and_exclude_pattern_matching() {
+        let cfg = ScanConfig {
+            exclude_dirs: vec![
+                "fixtures".to_string(),
+                "scripts/WatchProbe".to_string(),
+                "*Integration*".to_string(),
+            ],
+            exclude_paths: vec!["*.generated.cs".to_string(), "tools/*".to_string()],
+            ..ScanConfig::default()
+        };
+
+        assert!(is_excluded_dir("fixtures", "fixtures", &cfg));
+        assert!(is_excluded_dir("a/b/fixtures", "fixtures", &cfg));
+        assert!(is_excluded_dir("scripts/WatchProbe", "WatchProbe", &cfg));
+        assert!(is_excluded_dir(
+            "MyIntegrationSuite",
+            "MyIntegrationSuite",
+            &cfg
+        ));
+        assert!(!is_excluded_dir("src/core", "core", &cfg));
+
+        assert!(is_excluded_path("a/fixtures/data.json", &cfg));
+        assert!(is_excluded_path("scripts/WatchProbe/Models.cs", &cfg));
+        assert!(is_excluded_path("src/Models.generated.cs", &cfg));
+        assert!(is_excluded_path("tools/coverage_report.py", &cfg));
+        assert!(!is_excluded_path("src/Models.cs", &cfg));
+        assert!(!is_excluded_path("scripts/other/run.cs", &cfg));
+    }
 }

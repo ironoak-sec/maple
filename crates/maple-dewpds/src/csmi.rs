@@ -1990,6 +1990,24 @@ fn check_shell_template_breakout_segs(
     if !is_explicit_shell_vector && !has_ctrl_op && !is_php_cmd && !is_cmd_prefix {
         return;
     }
+    // Display/log strings formatted with `" | "` separators (`f"{a} | {b}"`, `$"  {os} | {rid}"`)
+    // start with an interpolated hole rather than a literal shell command verb.
+    if !is_explicit_shell_vector && !is_php_cmd && !is_cmd_prefix {
+        let first_non_ws_is_hole = segs.iter().find_map(|s| match s {
+            TemplateSeg::Lit(l) if l.trim().is_empty() => None,
+            TemplateSeg::Lit(_) => Some(false),
+            TemplateSeg::Hole { .. } => Some(true),
+        });
+        let has_non_pipe_ctrl = segs.iter().any(|s| match s {
+            TemplateSeg::Lit(l) => {
+                l.contains(';') || l.contains("&&") || l.contains("$(") || l.contains("2>&1")
+            }
+            TemplateSeg::Hole { .. } => false,
+        });
+        if first_non_ws_is_hole == Some(true) && !has_non_pipe_ctrl {
+            return;
+        }
+    }
     let mut benign = String::new();
     let mut has_gated_hole = false;
     let mut holes: Vec<(
