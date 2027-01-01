@@ -5758,6 +5758,21 @@ fn exec_if_with_conts(
                         vv.go_err_maybe_nil_ptr = false;
                     }
                 }
+            } else if ctx.language == "go"
+                && let Some((val_var, nonnil_on_else)) = detect_go_err_demorgan_nonnull(cond, env)
+            {
+                // De Morgan's Law: `!(err != nil && val == nil) === (err == nil || val != nil)`
+                // proves `val` is non-nil on every disjunct of the `else` branch (and symmetrically
+                // `err == nil || val != nil` proves `val` is non-nil on the `then` branch).
+                let target_env = if nonnil_on_else {
+                    &mut else_env
+                } else {
+                    &mut then_env
+                };
+                if let Some(vv) = target_env.vars.get_mut(&val_var) {
+                    vv.go_err_maybe_nil_ptr = false;
+                    vv.checked_nonnull = true;
+                }
             }
 
             exec_stmts_with_conts(then_body, conts, &mut then_env, ctx);
@@ -5931,6 +5946,57 @@ fn detect_go_err_nil_check(cond: &HirExpr, env: &Env) -> Option<(String, String,
     };
     let val_var = env.go_err_pairs.get(&err_name)?.clone();
     Some((err_name, val_var, matches!(op, BinOp::Ne)))
+}
+
+/// Detects Go compound guards where De Morgan's Law proves a paired `(val, err)` pointer is non-nil:
+/// - `err != nil && val == nil` -> `Some((val, true))` (`val` is non-nil on the `else` branch)
+/// - `err == nil || val != nil` -> `Some((val, false))` (`val` is non-nil on the `then` branch)
+fn detect_go_err_demorgan_nonnull(cond: &HirExpr, env: &Env) -> Option<(String, bool)> {
+    let HirExpr::Binary {
+        op: op @ (BinOp::And | BinOp::Or),
+        left,
+        right,
+        ..
+    } = cond
+    else {
+        return None;
+    };
+    let is_var_nil_cmp = |e: &HirExpr, want_ne: bool| -> Option<String> {
+        let HirExpr::Binary {
+            op: cop @ (BinOp::Eq | BinOp::Ne),
+            left: l,
+            right: r,
+            ..
+        } = e
+        else {
+            return None;
+        };
+        if matches!(cop, BinOp::Ne) != want_ne {
+            return None;
+        }
+        if is_null_lit(r) {
+            expr_key(l)
+        } else if is_null_lit(l) {
+            expr_key(r)
+        } else {
+            None
+        }
+    };
+    let want_err_ne = matches!(op, BinOp::And);
+    let want_val_ne = matches!(op, BinOp::Or);
+    let pairs = [
+        (left.as_ref(), right.as_ref()),
+        (right.as_ref(), left.as_ref()),
+    ];
+    for (err_side, val_side) in pairs {
+        if let Some((_, val_var, err_is_ne)) = detect_go_err_nil_check(err_side, env)
+            && err_is_ne == want_err_ne
+            && is_var_nil_cmp(val_side, want_val_ne).as_deref() == Some(val_var.as_str())
+        {
+            return Some((val_var, matches!(op, BinOp::And)));
+        }
+    }
+    None
 }
 
 fn check_ax2_deref_before_null(cond: &HirExpr, env: &Env, ctx: &mut AnalyzeContext<'_>) {
@@ -6387,6 +6453,26 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
                         }
                     }
                 }
+                // Disjunction non-null soundness: if BOTH `left` and `right` prove a variable `k`
+                // non-null (e.g. `(event?.type === "a" || event?.type === "b")`), then `left || right`
+                // proves `k` non-null.
+                let mut l_env = env.clone();
+                let mut r_env = env.clone();
+                refine_env_by_cond(left, true, &mut l_env, ctx);
+                refine_env_by_cond(right, true, &mut r_env, ctx);
+                let both_nonnull: Vec<String> = l_env
+                    .vars
+                    .iter()
+                    .filter(|(k, lv)| {
+                        lv.checked_nonnull
+                            && r_env.vars.get(*k).is_some_and(|rv| rv.checked_nonnull)
+                            && !env.vars.get(*k).is_some_and(|ev| ev.checked_nonnull)
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in both_nonnull {
+                    refine_null_var(&k, false, env);
+                }
             }
         }
         HirExpr::Comma { exprs, .. } => {
@@ -6395,6 +6481,10 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
             }
         }
         HirExpr::Index { base, index, .. } if truth => {
+            if let Some(k) = expr_key(cond) {
+                refine_null_var(&k, false, env);
+            }
+            refine_chain_bases_nonnull(cond, env);
             // Pure constant-key map allowlist guard (`allowed := map[string]bool{"a.json": true}; if !allowed[data] { return }`):
             // constrains `data` to the exact finite constant-key set `ConstSet(keys)`!
             if let Some(map_k) = expr_key(base)
@@ -6547,46 +6637,58 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
                 );
             if right_is_not_null_pat && let Some(k) = expr_key(left) {
                 refine_null_var(&k, !truth, env);
-            } else if is_null_or_js_undefined(right, ctx.language)
-                && let Some(k) = expr_key(left)
-            {
-                refine_null_var(&k, is_null_branch, env);
-                if ctx.language == "go" && is_null_branch {
-                    let checked_args = env
-                        .vars
-                        .get(&k)
-                        .map(|v| v.err_checked_args.clone())
-                        .unwrap_or_default();
-                    for ak in checked_args {
-                        if let Some(av) = env.vars.get_mut(&ak) {
-                            av.str_val = av.str_val.mark_passed_opaque_call();
+            } else if is_null_or_js_undefined(right, ctx.language) {
+                if !is_null_branch
+                    && matches!(ctx.language, "javascript" | "typescript")
+                    && expr_has_optional_chain(left, &ctx.graph_file.source)
+                {
+                    refine_chain_bases_nonnull(left, env);
+                }
+                if let Some(k) = expr_key(left) {
+                    refine_null_var(&k, is_null_branch, env);
+                    if ctx.language == "go" && is_null_branch {
+                        let checked_args = env
+                            .vars
+                            .get(&k)
+                            .map(|v| v.err_checked_args.clone())
+                            .unwrap_or_default();
+                        for ak in checked_args {
+                            if let Some(av) = env.vars.get_mut(&ak) {
+                                av.str_val = av.str_val.mark_passed_opaque_call();
+                            }
+                        }
+                    }
+                    if ctx.language == "go"
+                        && let Some(val_var) = env.go_err_pairs.get(&k).cloned()
+                        && let Some(vv) = env.vars.get_mut(&val_var)
+                    {
+                        if is_null_branch {
+                            vv.go_err_maybe_nil_ptr = false;
+                            vv.checked_nonnull = true;
+                        } else {
+                            vv.go_err_maybe_nil_ptr = true;
                         }
                     }
                 }
-                if ctx.language == "go"
-                    && let Some(val_var) = env.go_err_pairs.get(&k).cloned()
-                    && let Some(vv) = env.vars.get_mut(&val_var)
+            } else if is_null_or_js_undefined(left, ctx.language) {
+                if !is_null_branch
+                    && matches!(ctx.language, "javascript" | "typescript")
+                    && expr_has_optional_chain(right, &ctx.graph_file.source)
                 {
-                    if is_null_branch {
-                        vv.go_err_maybe_nil_ptr = false;
-                        vv.checked_nonnull = true;
-                    } else {
-                        vv.go_err_maybe_nil_ptr = true;
-                    }
+                    refine_chain_bases_nonnull(right, env);
                 }
-            } else if is_null_or_js_undefined(left, ctx.language)
-                && let Some(k) = expr_key(right)
-            {
-                refine_null_var(&k, is_null_branch, env);
-                if ctx.language == "go"
-                    && let Some(val_var) = env.go_err_pairs.get(&k).cloned()
-                    && let Some(vv) = env.vars.get_mut(&val_var)
-                {
-                    if is_null_branch {
-                        vv.go_err_maybe_nil_ptr = false;
-                        vv.checked_nonnull = true;
-                    } else {
-                        vv.go_err_maybe_nil_ptr = true;
+                if let Some(k) = expr_key(right) {
+                    refine_null_var(&k, is_null_branch, env);
+                    if ctx.language == "go"
+                        && let Some(val_var) = env.go_err_pairs.get(&k).cloned()
+                        && let Some(vv) = env.vars.get_mut(&val_var)
+                    {
+                        if is_null_branch {
+                            vv.go_err_maybe_nil_ptr = false;
+                            vv.checked_nonnull = true;
+                        } else {
+                            vv.go_err_maybe_nil_ptr = true;
+                        }
                     }
                 }
             } else if matches!(op, BinOp::Is | BinOp::IsNot)
@@ -7084,11 +7186,6 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
                 refine_chain_bases_nonnull(cond, env);
             }
         }
-        HirExpr::Index { .. } => {
-            if truth {
-                refine_chain_bases_nonnull(cond, env);
-            }
-        }
         HirExpr::Ident { name, .. } => {
             refine_null_var(name, !truth, env);
             // Truthy scalar guard (`if total:`, `evaded / total if total else 0.0`, `if (n)`)
@@ -7109,6 +7206,18 @@ fn refine_env_by_cond(cond: &HirExpr, truth: bool, env: &mut Env, ctx: &AnalyzeC
             }
         }
         _ => {}
+    }
+}
+
+/// Returns `true` iff `expr` is an explicit `null`/`None`/`nil` literal/ident (excluding C `0`).
+fn is_typed_null_lit(expr: &HirExpr) -> bool {
+    match expr {
+        HirExpr::Lit {
+            value: HirLiteral::Null,
+            ..
+        } => true,
+        HirExpr::Ident { name, .. } => is_null_ident(name),
+        _ => false,
     }
 }
 
@@ -9818,7 +9927,7 @@ fn eval_expr_inner(
                     ctx.language,
                     "java" | "csharp" | "javascript" | "typescript"
                 ) && cond_is_dynamic_call
-                    && (is_null_lit(else_expr) != is_null_lit(then_expr))
+                    && (is_typed_null_lit(else_expr) != is_typed_null_lit(then_expr))
                 {
                     joined.maybe_null_lookup = true;
                     joined.checked_nonnull = false;
@@ -10816,6 +10925,15 @@ fn eval_binary(
         {
             out.num = DualInterval::exact(if a != 0 || b != 0 { 1 } else { 0 });
         }
+        // Fallback to a concrete non-zero numeric literal (`x or 1`, `x || 1`, `x ?? 1`):
+        // the expression can never evaluate to `0` (discharges CWE-369 division by zero).
+        if rv.num.as_exact().is_some_and(|n| n != 0)
+            || (matches!(op, BinOp::Or) && lv.num.as_exact().is_some_and(|n| n != 0))
+        {
+            out.checked_nonzero = true;
+            out.maybe_zero_fallthrough = false;
+            out.is_exact_zero_float = false;
+        }
         // Preserve `DirectRaw`/`FreshExt` provenance across default-fallback operators (`req.query.x || ""`, `x or b'{}'`, `x ?? ""`).
         let rhs_is_empty_fallback = rv
             .str_val
@@ -11135,6 +11253,7 @@ fn eval_binary(
                     _ => None,
                 };
             }
+            out.str_val = out.str_val.narrow_charset(CharSet::NUMERIC);
             out.neg_witness = lv.neg_witness
                 || lv.parse_witness
                 || lv.num.may.lo < 0
@@ -11303,9 +11422,7 @@ fn eval_binary(
             {
                 out.hir_type = Some(ft.clone());
             }
-            if matches!(ctx.language, "php" | "php_only") {
-                out.str_val = out.str_val.narrow_charset(CharSet::NUMERIC);
-            }
+            out.str_val = out.str_val.narrow_charset(CharSet::NUMERIC);
         }
         BinOp::Mod => {
             if ctx.emit_findings {
@@ -12120,6 +12237,22 @@ fn eval_call(
     } else {
         None
     };
+    // ECMA-262 §13.3.9 Short-Circuit Optional Call (`win?.setFullScreen(!win.isFullScreen())`):
+    // arguments are only evaluated if the optional receiver/callee chain is non-nullish.
+    let is_opt_call_short_circuit = matches!(ctx.language, "javascript" | "typescript")
+        && (optional || matches!(callee, HirExpr::Field { optional: true, .. }));
+    let mut opt_arg_env_storage: Option<Env> = if is_opt_call_short_circuit {
+        let mut ae = env.clone();
+        refine_chain_bases_nonnull(callee, &mut ae);
+        if let Some(r) = recv_expr
+            && let Some(k) = expr_key(r)
+        {
+            refine_null_var(&k, false, &mut ae);
+        }
+        Some(ae)
+    } else {
+        None
+    };
     let arg_vals: Vec<AbstractVal> = args
         .iter()
         .enumerate()
@@ -12133,14 +12266,15 @@ fn eval_call(
                         || p.parsed_type(ctx.language).is_some_and(|t| t.is_reference)
                 })
             });
+            let eval_env = opt_arg_env_storage.as_mut().unwrap_or(env);
             if is_ref_arg {
                 let prev = ctx.emit_findings;
                 ctx.emit_findings = false;
-                let v = eval_expr(&a.value, env, ctx);
+                let v = eval_expr(&a.value, eval_env, ctx);
                 ctx.emit_findings = prev;
                 v
             } else {
-                eval_expr(&a.value, env, ctx)
+                eval_expr(&a.value, eval_env, ctx)
             }
         })
         .collect();
@@ -13054,10 +13188,12 @@ fn eval_call(
             out.parse_witness = true;
             out.feasible_core = Some(Interval::range(i32::MIN as i128, i32::MAX as i128));
             out.neg_witness = true;
-            out.maybe_zero_fallthrough = true;
+            if !a0.checked_nonzero {
+                out.maybe_zero_fallthrough = true;
+                out.checked_nonzero = false;
+            }
             out.checked_lower_nonneg = false;
             out.checked_upper = false;
-            out.checked_nonzero = false;
         }
         out.str_val = out.str_val.narrow_charset(CharSet::NUMERIC);
         return out;
@@ -17166,6 +17302,14 @@ fn eval_call(
                         if env.local_vars.contains(name) || env.vars.contains_key(name)
                 ) && av.str_val.as_const().is_none()
                     && av.num.as_exact().is_none()
+            }))
+        && !(ctx.language == "python"
+            && recv_expr.is_none()
+            && !args.is_empty()
+            && arg_vals.iter().all(|av| {
+                av.num.as_exact().is_some()
+                    || (!av.str_val.is_sql_ldap_xpath_raw()
+                        && av.str_val.charset() == CharSet::NUMERIC)
             }))
         && !(ctx.language == "python"
             && recv_expr.is_some()

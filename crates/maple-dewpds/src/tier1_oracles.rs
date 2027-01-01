@@ -785,6 +785,14 @@ pub fn check_root_anchored_path_traversal(
         if !is_posix_root_dir && !is_win_root_dir {
             continue;
         }
+        // RFC 3986 HTTP query-string URLs (`/automations/${id}?directory=${dir}`) are web routes,
+        // not POSIX root-anchored filesystem paths.
+        if segs
+            .iter()
+            .any(|s| matches!(s, TemplateSeg::Lit(l) if l.contains('?')))
+        {
+            continue;
+        }
         let has_traversal_hole = segs.iter().skip(1).any(|seg| {
             if let TemplateSeg::Hole {
                 alphabet, excluded, ..

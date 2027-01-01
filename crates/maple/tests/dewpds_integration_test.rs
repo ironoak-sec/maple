@@ -11612,3 +11612,138 @@ int bad_shift(int x) {
         "Expected exact 1 SignedIntOverflow on bad_shift and 0 on C++ stream s >> val; got: {r_cpp:?}"
     );
 }
+
+#[test]
+fn turenio_wave3_demorgan_go_err_ts_zero_opt_call_py_or_and_rfc3986_url() {
+    let cfg = ScanConfig::default();
+    let scan_one = |path: &str, lang: &'static str, src: &str| {
+        scan_memory(vec![(path.to_string(), lang, src.to_string())], &cfg).findings
+    };
+
+    // 1. Go De Morgan `if err != nil && res == nil { ... } else { res.Field }` (0 FP),
+    //    while dereferencing `res.Field` on an unguarded path STILL fires CWE-476!
+    let go_demorgan = r#"
+package main
+
+import "errors"
+
+type Result struct {
+    Verdict string
+}
+
+func runScan() (*Result, error) {
+    return nil, errors.New("fail")
+}
+
+func goodDeMorgan() string {
+    res, err := runScan()
+    if err != nil && res == nil {
+        return "ERROR"
+    } else {
+        return res.Verdict
+    }
+}
+
+func badUnguarded() string {
+    res, err := runScan()
+    if err != nil {
+        println(err)
+    }
+    return res.Verdict
+}
+"#;
+    let r_go = scan_one("bench.go", "go", go_demorgan);
+    assert_eq!(
+        r_go.iter()
+            .filter(|f| f.violation() == ViolationKind::NullDeref)
+            .count(),
+        1,
+        "Expected exact 1 NullDeref in badUnguarded and 0 in goodDeMorgan; got: {r_go:?}"
+    );
+
+    // 2. TypeScript: numeric `0` in ternary is NOT `null` (`isNaN(x) ? 0 : x`),
+    //    `payload?.["k"] !== undefined` refines `payload`, `win?.setFullScreen(!win.isFullScreen())`
+    //    short-circuits args, while real `cond() ? null : x` + unchecked deref STILL fires!
+    let ts_wave3 = r#"
+export function goodZeroTernary(stats: any) {
+    const cost = isNaN(stats.totalCost) ? 0 : stats.totalCost;
+    return cost.toFixed(2);
+}
+
+export function goodOptIndexUndef(payload: Record<string, unknown> | undefined) {
+    if (payload?.["outcome"] !== undefined) {
+        return payload["outcome"];
+    }
+    return null;
+}
+
+export function goodOptCallArg(win: { setFullScreen(v: boolean): void; isFullScreen(): boolean } | undefined) {
+    win?.setFullScreen(!win.isFullScreen());
+}
+
+export function badRealNullTernary(check: () => boolean, x: string) {
+    const v = check() ? null : x;
+    return v.trim();
+}
+"#;
+    let r_ts = scan_one("wave3.ts", "typescript", ts_wave3);
+    assert_eq!(
+        r_ts.iter()
+            .filter(|f| f.violation() == ViolationKind::NullDeref)
+            .count(),
+        1,
+        "Expected exact 1 NullDeref in badRealNullTernary and 0 in wave3 safe TS functions; got: {r_ts:?}"
+    );
+
+    // 3. Python `x / int(d.get("total") or 1)` (0 CWE-369 FP), `for offset in range(0, 1000, 250)`
+    //    and `min(250, n - fetched)` in query URLs (0 CWE-113 FP), while real `x / int(raw)` STILL fires!
+    let py_wave3 = r#"
+import urllib.request
+
+def good_or_one(solved: int, d: dict) -> float:
+    return solved / int(d.get("total") or 1)
+
+def good_numeric_query(n: int):
+    fetched = 0
+    while fetched < n:
+        batch = min(250, n - fetched)
+        url = f"https://example.com/search?size={batch}&from={fetched}"
+        urllib.request.urlopen(url)
+        fetched += batch
+    for offset in range(0, 1000, 250):
+        u2 = f"https://example.com/search?from={offset}"
+        urllib.request.urlopen(u2)
+"#;
+    let r_py = scan_one("py_wave3.py", "python", py_wave3);
+    assert_eq!(
+        r_py.iter()
+            .filter(|f| matches!(
+                f.violation(),
+                ViolationKind::DivisionByZero | ViolationKind::HttpHeaderInjection
+            ))
+            .count(),
+        0,
+        "Expected 0 DivByZero/HttpHeaderInjection on `or 1` and numeric range/min; got: {r_py:?}"
+    );
+
+    // 4. RFC 3986 query URL `/automations/${id}?dir=${dir}` -> 0 CWE-22 FP,
+    //    while POSIX path `/var/data/${id}` STILL fires CWE-22!
+    let ts_path = r#"
+export function goodWebRoute(nav: any, id: string, dir: string) {
+    nav(`/automations/${id}?directory=${dir}`);
+}
+
+export function badFsPath(fs: any, name: string) {
+    return fs.readFile(`/var/data/${name}`);
+}
+"#;
+    let r_path = scan_one("route.ts", "typescript", ts_path);
+    assert_eq!(
+        r_path
+            .iter()
+            .filter(|f| f.violation() == ViolationKind::PathTraversal)
+            .count(),
+        1,
+        "Expected exact 1 PathTraversal in badFsPath and 0 on RFC 3986 query route; got: {r_path:?}"
+    );
+}
